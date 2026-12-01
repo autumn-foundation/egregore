@@ -81,18 +81,70 @@ fn looks_like_a_path(spec: &str) -> bool {
         || spec.starts_with("~/")
 }
 
-/// The Hugging Face cache root, mirroring `hf-hub`'s `Cache::from_env`:
-/// `$HF_HOME/hub` when `HF_HOME` is set, otherwise `~/.cache/huggingface/hub`.
+/// The Hugging Face cache root, mirroring `hf-hub` 1.x's resolution order.
+///
+/// `$HF_HUB_CACHE`, then `$HUGGINGFACE_HUB_CACHE`, then `$HF_HOME/hub`, then
+/// `$XDG_CACHE_HOME/huggingface/hub`, otherwise `~/.cache/huggingface/hub`.
+///
+/// Staging and lookup MUST agree with the loader's own resolution, or a model
+/// staged here is invisible to the load that follows.
 #[must_use]
 pub fn hf_hub_cache_dir() -> PathBuf {
+    for var in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
+        if let Ok(cache) = std::env::var(var) {
+            return PathBuf::from(cache);
+        }
+    }
     if let Ok(home) = std::env::var("HF_HOME") {
         return PathBuf::from(home).join("hub");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg).join("huggingface").join("hub");
     }
     let mut path = dirs_home_fallback();
     path.push(".cache");
     path.push("huggingface");
     path.push("hub");
     path
+}
+
+/// Whether `revision` is a full Git commit hash (40 hex characters) — the only
+/// revision shape `hf-hub` resolves from a cached snapshot WITHOUT a network
+/// request.
+fn is_commit_revision(revision: &str) -> bool {
+    revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The cached commit revision a model id should load at, when the model is
+/// fully present in the local Hugging Face cache.
+///
+/// `hf-hub` 1.x (pulled in by `AletheiaDB` 0.3.0's `embed_anything` 0.7) goes to
+/// the network FIRST for a symbolic revision such as `main` and falls back to
+/// the cache only on a TRANSIENT failure. A reachable Hub that answers 401/404
+/// — which it does for every `local/<slug>` id this module stages — is fatal,
+/// and even a successful answer is a network round-trip at query time. A full
+/// commit hash whose snapshot exists, by contrast, is served straight from the
+/// cache. So every load passes this revision: a cached model loads with zero
+/// network traffic, exactly as it did before the upgrade, and an uncached one
+/// (`None`) keeps the loader's ordinary behavior.
+#[must_use]
+pub fn cached_hub_revision(model_id: &str) -> Option<String> {
+    let (owner, name) = model_id.split_once('/')?;
+    let repo_dir = hf_hub_cache_dir().join(format!("models--{owner}--{name}"));
+    let revision = std::fs::read_to_string(repo_dir.join("refs").join("main")).ok()?;
+    let revision = revision.trim();
+    (is_commit_revision(revision) && repo_dir.join("snapshots").join(revision).is_dir())
+        .then(|| revision.to_owned())
+}
+
+/// The snapshot revision a staged local model directory is filed under: a
+/// deterministic 40-hex commit-shaped name derived from its slug, so
+/// [`cached_hub_revision`] can load it without touching the network.
+fn staged_revision(slug: &str) -> String {
+    blake3::hash(format!("egregore-local-model:{slug}").as_bytes())
+        .to_hex()
+        .as_str()[..40]
+        .to_owned()
 }
 
 fn dirs_home_fallback() -> PathBuf {
@@ -225,7 +277,8 @@ fn has_weights_file(dir: &Path) -> bool {
 /// offline. Idempotent: re-staging the same directory is a no-op.
 ///
 /// The layout mirrors a real cached repo: `models--local--<slug>/refs/main`
-/// points at `snapshots/<slug>/`, which holds symlinks (copies on Windows)
+/// points at `snapshots/<revision>/` (a 40-hex name derived from the slug, so
+/// the load resolves it offline — see [`cached_hub_revision`]), which holds symlinks (copies on Windows)
 /// to the directory's model files.
 ///
 /// # Errors
@@ -242,7 +295,8 @@ pub fn stage_local_model_dir(dir: &Path, model_id: &str) -> Result<PathBuf, Reem
         message: error.to_string(),
     })?;
     let repo_dir = hf_hub_cache_dir().join(format!("models--local--{slug}"));
-    let snapshot_dir = repo_dir.join("snapshots").join(slug);
+    let revision = staged_revision(slug);
+    let snapshot_dir = repo_dir.join("snapshots").join(&revision);
     std::fs::create_dir_all(&snapshot_dir).map_err(|error| ReembedError::Io {
         path: snapshot_dir.clone(),
         message: error.to_string(),
@@ -278,7 +332,7 @@ pub fn stage_local_model_dir(dir: &Path, model_id: &str) -> Result<PathBuf, Reem
         path: refs_dir.clone(),
         message: error.to_string(),
     })?;
-    std::fs::write(refs_dir.join("main"), slug).map_err(|error| ReembedError::Io {
+    std::fs::write(refs_dir.join("main"), &revision).map_err(|error| ReembedError::Io {
         path: refs_dir.join("main"),
         message: error.to_string(),
     })?;
@@ -426,6 +480,7 @@ pub fn load_embedder(
     crate::embeddings::aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(crate::embeddings::DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(resolved.model_id.as_str()))
+        .revision(cached_hub_revision(&resolved.model_id).as_deref())
         .from_pretrained_hf()
         .map_err(|error| ReembedError::EmbedderLoadFailed {
             model_id: resolved.model_id.clone(),
@@ -612,6 +667,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// `hf-hub` 1.x serves a cached snapshot WITHOUT a network request only for
+    /// a full 40-hex commit revision; anything else goes to the Hub first and a
+    /// 401 for a staged `local/<slug>` id is fatal. Staged local models must
+    /// therefore be filed under a commit-shaped revision.
+    #[test]
+    fn staged_local_models_get_an_offline_loadable_commit_revision() {
+        let revision = staged_revision("3375f185d9239d15");
+        assert!(is_commit_revision(&revision), "{revision}");
+        assert_eq!(revision, staged_revision("3375f185d9239d15"));
+        assert_ne!(revision, staged_revision("0000000000000000"));
+        assert!(!is_commit_revision("main"));
+        assert!(!is_commit_revision("3375f185d9239d15"));
+        assert!(!is_commit_revision(&"g".repeat(40)));
+    }
 
     /// A Hugging Face id (`org/model`) must resolve as a hub id even though
     /// it contains a slash — the slash alone is not path-like.

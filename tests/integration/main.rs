@@ -180,6 +180,7 @@ mod semantic_index_unreadable;
 mod semantic_provenance;
 mod semantic_relevance;
 mod semantic_relevance_gate;
+mod semantic_tx_as_of;
 mod session_retrospective;
 mod similar_symbols;
 mod store_contention;

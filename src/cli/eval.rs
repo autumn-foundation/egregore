@@ -25,6 +25,7 @@ pub(crate) fn eval_semantic_cmd(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
@@ -205,6 +206,7 @@ fn build_embedded_relevance_report(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .unwrap_or_else(|error| {
             semantic_relevance_exit("embedding_model_unavailable", &error.to_string())
@@ -310,6 +312,7 @@ pub(crate) fn eval_memory_recall_cmd(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
@@ -460,6 +463,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 

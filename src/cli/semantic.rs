@@ -15,6 +15,7 @@ pub(crate) fn embed_query_text(query: &str) -> Result<Vec<f32>> {
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
@@ -239,13 +240,27 @@ pub(crate) fn enforce_index_compatibility_with(
 /// The `Result` is a serialization-failure channel only.
 #[cfg(feature = "embeddings")]
 fn refuse_verdict(verdict: &crate::embeddings::IndexCompatibility) -> Result<()> {
+    if let Some(exit_code) = print_refusal(verdict)? {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// Prints a refusing verdict's envelope + stderr line and returns its exit
+/// code, WITHOUT exiting; `None` for a non-refusal.
+///
+/// The non-exiting half of [`refuse_verdict`], for callers that must release
+/// resources (the transaction-time lane's throwaway store copy) before the
+/// process ends — `std::process::exit` runs no destructors.
+#[cfg(feature = "embeddings")]
+fn print_refusal(verdict: &crate::embeddings::IndexCompatibility) -> Result<Option<i32>> {
     let (Some(envelope), Some(exit_code)) = (verdict.to_error_envelope(), verdict.exit_code())
     else {
-        return Ok(());
+        return Ok(None);
     };
     println!("{}", serde_json::to_string(&envelope)?);
     eprintln!("semantic query refused: {}", verdict.message());
-    std::process::exit(exit_code);
+    Ok(Some(exit_code))
 }
 
 /// Embeds the query text, then re-checks the ACTUAL vector length against the
@@ -388,6 +403,21 @@ fn report_empty_semantic_result(
     index_has_hits: bool,
     index_absent: bool,
 ) -> ! {
+    std::process::exit(print_empty_semantic_result(
+        under_prefix,
+        index_has_hits,
+        index_absent,
+    ));
+}
+
+/// Prints the classified empty-result line and returns its exit code (`2`)
+/// WITHOUT exiting — the non-exiting half of [`report_empty_semantic_result`].
+#[cfg(feature = "embeddings")]
+fn print_empty_semantic_result(
+    under_prefix: Option<&str>,
+    index_has_hits: bool,
+    index_absent: bool,
+) -> i32 {
     match classify_empty_semantic_result(under_prefix, index_has_hits) {
         EmptySemanticOutcome::ScopedNoMatch => {
             let prefix = under_prefix.unwrap_or_default();
@@ -406,7 +436,7 @@ fn report_empty_semantic_result(
             );
         }
     }
-    std::process::exit(2);
+    2
 }
 
 /// Prints the issue #243 embedding-provenance envelope as the first line of a
@@ -486,6 +516,7 @@ impl PrintText for ConfidenceVerdictLine<'_> {
 /// `2` with a "scoped, no matches" outcome distinct from the "no semantic index"
 /// message.
 #[cfg(feature = "embeddings")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_semantic(
     query: &str,
     data_dir: &Path,
@@ -494,6 +525,7 @@ pub(crate) fn query_semantic(
     under: Option<&str>,
     format: OutputFormat,
     embed_model: Option<&str>,
+    tx_as_of: Option<&str>,
 ) -> Result<()> {
     // Validate + normalize the scope prefix before any store I/O so a malformed
     // input fails fast with a machine-readable diagnostic (AC5), mirroring the
@@ -518,6 +550,17 @@ pub(crate) fn query_semantic(
         }
         None => None,
     };
+
+    if let Some(raw) = tx_as_of {
+        let lane = SemanticLane {
+            query,
+            limit,
+            repo,
+            under_prefix,
+            format,
+        };
+        return query_semantic_as_of(&lane, data_dir, embed_model, raw);
+    }
 
     validate_existing_embedded_store(data_dir)?;
 
@@ -655,6 +698,283 @@ pub(crate) fn query_semantic(
         print_result(&SemanticResult::from_match(m, &index, completeness), format)?;
     }
     Ok(())
+}
+
+/// The caller-facing knobs of one `eg query semantic` answer.
+#[cfg(feature = "embeddings")]
+struct SemanticLane<'a> {
+    query: &'a str,
+    limit: usize,
+    repo: Option<&'a str>,
+    /// Already validated and trailing-slash-normalized.
+    under_prefix: Option<&'a str>,
+    format: OutputFormat,
+}
+
+/// Parses an `--tx-as-of` instant, or prints the stable `invalid_timestamp`
+/// envelope and exits 1 (before any store I/O).
+#[cfg(feature = "embeddings")]
+fn parse_tx_as_of(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+        return Ok(parsed.with_timezone(&chrono::Utc));
+    }
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "invalid_timestamp",
+            "tx_as_of": crate::embeddings::bounded_identity_field(raw),
+            "message": "--tx-as-of must be an RFC 3339 instant, e.g. 2026-12-01T00:00:00Z"
+        }
+    });
+    println!("{}", serde_json::to_string(&envelope)?);
+    std::process::exit(1);
+}
+
+/// The leading disclosure line of a transaction-time semantic answer.
+///
+/// Says which instant the answer is pinned to, on which clock, and how much
+/// history the temporal vector index rebuilt — so a consumer can never mistake
+/// an as-of answer for a current-state one.
+#[cfg(feature = "embeddings")]
+#[derive(Serialize)]
+struct TxAsOfDisclosure {
+    /// The requested instant, normalized to UTC with microsecond precision
+    /// (the engine commit clock's resolution).
+    tx_as_of: String,
+    /// Always `store_commit_clock`: the instant is compared against the
+    /// store's own commit timestamps, NOT against record body fields such as
+    /// `ingested_at`/`transaction_time` that other `--tx-as-of` lanes read.
+    clock: &'static str,
+    /// Snapshots the temporal vector index holds after its rebuild from history.
+    temporal_snapshots: usize,
+    disclaimer: &'static str,
+}
+
+/// Fixed disclaimer carried on every transaction-time semantic answer.
+#[cfg(feature = "embeddings")]
+const TX_AS_OF_DISCLAIMER: &str = "ranked by AletheiaDB's temporal vector index as of this instant on the store's commit clock; rows, tombstones, repository attribution, and the recorded embedding-model identity are all read as the store held them then; a past answer is a historical lead, never a claim about the current code";
+
+#[cfg(feature = "embeddings")]
+#[derive(Serialize)]
+struct TxAsOfLine<'a> {
+    as_of: &'a TxAsOfDisclosure,
+}
+
+#[cfg(feature = "embeddings")]
+impl PrintText for TxAsOfLine<'_> {
+    fn as_text(&self) -> String {
+        format!(
+            "as_of: {} ({}, {} temporal snapshots)",
+            self.as_of.tx_as_of, self.as_of.clock, self.as_of.temporal_snapshots
+        )
+    }
+}
+
+/// `eg query semantic --tx-as-of <instant>`: the semantic lane answered as the
+/// store knew it at a past commit-clock instant.
+///
+/// `AletheiaDB` 0.3.0 rebuilds its temporal vector index from history
+/// (upstream ADR-0063), which is what makes this answerable for an existing
+/// store at all. Enabling that index records a sidecar that every later open
+/// would rebuild, so the lane works on a THROWAWAY COPY of the store: the
+/// operator's data dir is never written. Everything happens inside
+/// [`semantic_as_of_on_copy`], which returns its exit code instead of exiting,
+/// so the copy is always removed — `std::process::exit` runs no destructors.
+#[cfg(feature = "embeddings")]
+fn query_semantic_as_of(
+    lane: &SemanticLane<'_>,
+    data_dir: &Path,
+    embed_model: Option<&str>,
+    raw_tx_as_of: &str,
+) -> Result<()> {
+    let as_of = parse_tx_as_of(raw_tx_as_of)?;
+    validate_existing_embedded_store(data_dir)?;
+
+    // Resolve `--embed-model` BEFORE the copy exists: a missing model refuses
+    // with its own exit-12 envelope from inside the resolver.
+    let mut query_embedder = match embed_model {
+        Some(raw) => QueryEmbedder::custom(raw)?,
+        None => QueryEmbedder::Default,
+    };
+
+    let exit_code = {
+        // Declared before the sink so it is dropped AFTER it.
+        let copy = tempfile::tempdir().context("failed to create a temporary store copy")?;
+        let copy_root = copy.path().join("store");
+        crate::cli::records::copy_dir_recursive(data_dir, &copy_root).with_context(|| {
+            format!(
+                "failed to copy store {} for a transaction-time read",
+                data_dir.display()
+            )
+        })?;
+        let sink = EmbeddedAletheiaSink::open_unleased_as_of(&copy_root, as_of)
+            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+        semantic_as_of_on_copy(lane, &sink, &mut query_embedder, as_of)?
+    };
+    if let Some(code) = exit_code {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// The body of [`query_semantic_as_of`] over the as-of view of the copy.
+/// Returns `Some(exit_code)` for every non-success outcome, having printed it.
+#[cfg(feature = "embeddings")]
+#[allow(clippy::too_many_lines)] // One linear refusal ladder; splitting it scatters the exit-code contract.
+fn semantic_as_of_on_copy(
+    lane: &SemanticLane<'_>,
+    sink: &EmbeddedAletheiaSink,
+    query_embedder: &mut QueryEmbedder,
+    as_of: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<i32>> {
+    use crate::embeddings::{
+        IndexCompatibility, SEMANTIC_INDEX_ABSENT_AS_OF_CODE,
+        TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE, TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE,
+        classify_index_compatibility, embedding_provenance, indexed_identities,
+    };
+
+    // The whole record set AS OF the instant: repository attribution and the
+    // recorded embedding-model identity are what the store held then.
+    let records = sink
+        .read_all_records()
+        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+    let index = query::RepositoryIndex::build(&records);
+    let selected = match crate::cli::try_resolve_repo_scope(&index, lane.repo) {
+        Ok(selected) => selected,
+        Err(diag) => {
+            eprintln!("{diag}");
+            return Ok(Some(1));
+        }
+    };
+    let query_identity = query_embedder.declared_identity()?;
+
+    // The store as it is NOW must carry a loadable vector index: the temporal
+    // index is rebuilt on top of it. Absent/unreadable keep their current-state
+    // outcomes (exit 2 / exit 11), since that is what is true of the store.
+    let declared_verdict = classify_index_compatibility(
+        &sink.embedding_index_state(),
+        &indexed_identities(&records),
+        &query_identity,
+    );
+    match declared_verdict {
+        IndexCompatibility::IndexAbsent => {
+            let provenance = embedding_provenance(&query_identity, &indexed_identities(&records));
+            print_embedding_provenance(lane.format, &provenance)?;
+            return Ok(Some(print_empty_semantic_result(
+                lane.under_prefix,
+                false,
+                true,
+            )));
+        }
+        IndexCompatibility::IndexUnreadable { .. } => return print_refusal(&declared_verdict),
+        _ => {}
+    }
+
+    // Nothing was embedded yet at the instant: an honest empty answer, worded
+    // distinctly from "this store was never embedded".
+    if !sink.view_has_embedded_nodes() {
+        eprintln!(
+            "{SEMANTIC_INDEX_ABSENT_AS_OF_CODE}: no results — the store held no embedded nodes as of {}",
+            as_of.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        );
+        return Ok(Some(2));
+    }
+
+    // Vector-space gate (#104) against the identity recorded AS OF the
+    // instant: a store re-embedded since then answers its past only for the
+    // model that built that past.
+    if let Some(code) = print_refusal(&declared_verdict)? {
+        return Ok(Some(code));
+    }
+
+    let report = sink
+        .enable_temporal_embedding_index()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    query_embedder.load()?;
+    let query_vector = query_embedder.embed(lane.query)?;
+    let measured = query_embedder.measured_identity(query_vector.len());
+    let verdict = classify_index_compatibility(
+        &sink.embedding_index_state(),
+        &indexed_identities(&records),
+        &measured,
+    );
+    if let Some(code) = print_refusal(&verdict)? {
+        return Ok(Some(code));
+    }
+
+    let disclosure = TxAsOfDisclosure {
+        tx_as_of: as_of.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        clock: "store_commit_clock",
+        temporal_snapshots: report.snapshots,
+        disclaimer: TX_AS_OF_DISCLAIMER,
+    };
+    print_result(&TxAsOfLine { as_of: &disclosure }, lane.format)?;
+    print_embedding_provenance(
+        lane.format,
+        &embedding_provenance(&measured, &indexed_identities(&records)),
+    )?;
+
+    let fetch = records.len().max(lane.limit);
+    let outcome = sink
+        .semantic_search_inner(&query_vector, fetch)
+        .with_context(|| "transaction-time semantic search failed")?;
+
+    // The store held embedded nodes at the instant (checked above), so a
+    // temporal index with no vectors there could not reach that far back —
+    // never report that as "nothing matched".
+    if !outcome.raw_hits {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE,
+                "tx_as_of": disclosure.tx_as_of,
+                "temporal_snapshots": report.snapshots,
+                "message": "the store held embedded nodes at this instant, but the temporal vector index rebuilt from history holds no vectors there: it snapshots only the newest vector-changing commits and skips history that left the hot tier or whose vectors no longer fit the current index; choose a later instant"
+            }
+        });
+        println!("{}", serde_json::to_string(&envelope)?);
+        eprintln!(
+            "semantic query refused: {TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE}: the temporal vector index does not reach {}",
+            disclosure.tx_as_of
+        );
+        return Ok(Some(TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE));
+    }
+
+    let mut matches = outcome.matches;
+    matches.retain(|m| {
+        m.kind
+            .as_deref()
+            .is_some_and(|k| k == "File" || k == "Symbol")
+    });
+    if let Some(repo) = selected.as_deref() {
+        matches.retain(|m| index.owner_of(&m.record_id) == Some(repo));
+    }
+    let total_candidates =
+        scope_and_rank_semantic_matches(&mut matches, lane.under_prefix, lane.limit);
+    if matches.is_empty() {
+        return Ok(Some(print_empty_semantic_result(
+            lane.under_prefix,
+            true,
+            false,
+        )));
+    }
+
+    let best_score = matches[0].score;
+    let verdict = crate::semantic_confidence::SemanticConfidenceVerdict::new(
+        crate::semantic_confidence::SemanticConfidence::of_best(best_score),
+        best_score,
+        total_candidates,
+    );
+    print_semantic_confidence_verdict(lane.format, &verdict)?;
+    let completeness = RowCompleteness::capped(total_candidates, lane.limit);
+    for m in &matches {
+        print_result(
+            &SemanticResult::from_match(m, &index, completeness),
+            lane.format,
+        )?;
+    }
+    Ok(None)
 }
 
 /// One agent-authored memory record recalled by meaning (issue #91).

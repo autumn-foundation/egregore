@@ -2339,6 +2339,21 @@ pub(crate) enum QuerySubcommand {
         #[cfg(feature = "embeddings")]
         #[arg(long, conflicts_with = "daemon")]
         embed_model: Option<String>,
+        /// Answer as the store knew it at this RFC 3339 instant on its own
+        /// commit clock (transaction time).
+        ///
+        /// Ranks against `AletheiaDB`'s temporal vector index, rebuilt from the
+        /// store's history on a throwaway copy (`AletheiaDB` 0.3.0), and reads
+        /// every row, tombstone, repository attribution, and the recorded
+        /// embedding-model identity as of the instant. Exit 2
+        /// `semantic_index_absent_as_of` when the store held no embedded nodes
+        /// then; exit 15 `temporal_index_coverage_exceeded` when it did but the
+        /// temporal index cannot reach back that far; exit 1
+        /// `invalid_timestamp` for a malformed instant. Not supported with
+        /// `--daemon`.
+        #[cfg(feature = "embeddings")]
+        #[arg(long, conflicts_with = "daemon")]
+        tx_as_of: Option<String>,
     },
     /// Find symbols semantically similar to a given symbol (issue #154).
     ///
@@ -9328,6 +9343,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             limit,
             format,
             embed_model,
+            tx_as_of,
         } => {
             let data_dir = require_query_data_dir("semantic", data_dir)?;
             if daemon {
@@ -9344,6 +9360,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     under.as_deref(),
                     format,
                     embed_model.as_deref(),
+                    tx_as_of.as_deref(),
                 )
             }
         }
@@ -11927,9 +11944,27 @@ pub(crate) fn resolve_repo_scope(
     index: &query::RepositoryIndex,
     repo: Option<&str>,
 ) -> Option<String> {
-    let selector = repo?;
+    match try_resolve_repo_scope(index, repo) {
+        Ok(selected) => selected,
+        Err(diag) => {
+            eprintln!("{diag}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// [`resolve_repo_scope`] without the exit: a bad selector returns the same
+/// stable diagnostic (`unknown_repository_selector` /
+/// `ambiguous_repository_selector`) for the caller to print before exiting 1.
+pub(crate) fn try_resolve_repo_scope(
+    index: &query::RepositoryIndex,
+    repo: Option<&str>,
+) -> std::result::Result<Option<String>, serde_json::Value> {
+    let Some(selector) = repo else {
+        return Ok(None);
+    };
     match index.resolve_selector(selector) {
-        Ok(id) => Some(id.to_owned()),
+        Ok(id) => Ok(Some(id.to_owned())),
         Err(err) => {
             let diag = match &err {
                 query::RepositorySelectorError::Unknown { selector } => serde_json::json!({
@@ -11945,8 +11980,7 @@ pub(crate) fn resolve_repo_scope(
                     "candidates": candidates,
                 }),
             };
-            eprintln!("{diag}");
-            std::process::exit(1);
+            Err(diag)
         }
     }
 }
@@ -12022,6 +12056,7 @@ pub(crate) fn generate_embeddings(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(model_name))
+        .revision(crate::reembed::cached_hub_revision(model_name).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
