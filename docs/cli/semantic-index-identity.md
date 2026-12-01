@@ -61,10 +61,39 @@ semantic-drift schema already defines:
 | `name` | Model name from the provider registry. |
 | `version` | Producing binary's version pin. |
 | `dim` | Dense vector dimensionality actually produced. |
-| `content_hash` | BLAKE3 hash of model weights, or `unknown` when the provider does not expose them. **Always `unknown` today** — see "What this gate does and does not detect" above. |
+| `content_hash` | BLAKE3 hash of model weights, or `unknown` when the provider does not expose them. `unknown` for the built-in default model — see "What this gate does and does not detect" above; the real weights hash for any other model (below). |
 
 No new node kind, edge label, or trust class is introduced: `EmbeddingModel` is
 an existing kind in the existing `semantic` domain.
+
+### One model, one identity: write and query agree
+
+Which identity a model records is decided in ONE place
+(`reembed::resolve_embedding_model`), shared by every `--embed` write path
+(`eg ingest`, `eg refresh`, `eg watch`, `eg init`, `eg scan --embed`),
+`eg re-embed`, and `eg query semantic --embed-model`. The split is by MODEL,
+never by command:
+
+| Model | Recorded / declared identity | Availability |
+|-------|------------------------------|--------------|
+| The built-in default (`sentence-transformers/all-MiniLM-L6-v2`), by default or named explicitly | provider `aletheiadb_re_export`, `content_hash: unknown` | Loaded as before. |
+| Any other model — a Hugging Face id or a local model directory, from `--embed-model` or an `[embeddings].model` pin | provider `huggingface` (hub id) or `local` (directory, recorded as `local/<slug>`), `content_hash` = BLAKE3 of the weights the vectors came from | Must be available locally; **never downloaded**. A missing model refuses with `embedding_model_unavailable_locally` (exit 12) before any store is created. |
+
+So a store built with `--embed-model X` answers `eg query semantic
+--embed-model X`, and an explicit `--embed-model <built-in name>` query answers a
+store built with no override.
+
+**Fixed bug.** Before this, every write path recorded the built-in scheme
+(`aletheiadb_re_export`, `unknown`) under whatever model name it was given, while
+`--embed-model` queries declared the full identity — so querying a store with
+the exact non-default model that built it was refused with
+`embedding_model_mismatch` (exit 10), and `--embed-model <directory>` could not
+be ingested at all. A store written that way still records the old identity:
+`eg re-embed --data-dir <DIR> --model <MODEL>` rewrites it in place to the full
+identity (no re-scan), after which `--embed-model <MODEL>` queries answer. Until
+then, `--embed` writes into it with the same model refuse with
+`embedding_index_identity_conflict`, since the recorded and producing identities
+differ.
 
 The record ID is **fixed**: a store has exactly one physical vector index, so it
 has exactly one identity, and a later `--embed` write supersedes the earlier one

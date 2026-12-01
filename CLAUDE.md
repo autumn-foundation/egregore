@@ -93,7 +93,21 @@ CACHE CHANGE that resolves the same model id to different weights produces a
 byte-identical identity and is NOT detected; `provider`/`name` are compile-time
 constants, so the field that varies in practice is `version`, which pins the
 PRODUCING BINARY — upgrading `eg` therefore requires re-ingesting `--embed`
-stores, deliberate per the issue's "any identity field" contract. `--daemon`
+stores, deliberate per the issue's "any identity field" contract. (That
+`unknown` holds for the BUILT-IN default model only: since the
+one-model-one-identity fix, every model ever named by `--embed-model`, an
+`[embeddings].model` pin, or `eg re-embed` resolves through ONE function,
+`reembed::resolve_embedding_model`, shared by every `--embed` write path,
+`eg re-embed`, and `eg query semantic --embed-model`. The built-in default keeps
+the built-in identity (`aletheiadb_re_export`, `unknown`) whether defaulted or
+named explicitly; any other model must be available LOCALLY — never downloaded,
+on any path; missing → `embedding_model_unavailable_locally`, exit 12, before the
+store is created — and records provider `huggingface`/`local`, the resolved id
+(`local/<slug>` for a directory), and the BLAKE3 of its weights. Before the fix
+every write recorded the built-in scheme under any name, so querying a store with
+the exact non-default model that built it refused with exit 10; such a store is
+rewritten in place by `eg re-embed --model <it>`. `eg init`'s pre-scan name
+checks compare the canonical `reembed::canonical_model_name`, not the raw spec.) `--daemon`
 does NOT apply the gate (#59/#53 own daemon wiring) and prints a one-line stderr
 disclosure saying so. Read the indexed identity with `eg inspect --data-dir` (new
 `semantic_index` block: `index_present`, `index_status`, `index_artifacts`,

@@ -240,7 +240,8 @@ pub(crate) fn ingest(
                 // records, so a config-pinned model is honored and described
                 // honestly instead of refused.
                 let (embed_model, _) = resolve_embed_model(embed_model);
-                let (vectors, dimensions, model) = generate_embeddings(&records, &embed_model)?;
+                let (vectors, dimensions, model) = generate_embeddings(&records, &embed_model)
+                    .map_err(refuse_unavailable_embed_model)?;
                 let sink =
                     EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, dimensions)
                         .map_err(|error| embedded_write_open_error(&data_dir, error))?;

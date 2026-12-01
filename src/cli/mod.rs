@@ -12018,33 +12018,45 @@ pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Opti
 /// alongside the vectors — rather than recomputed at each call site — so a write
 /// path structurally cannot create a queryable vector index without also
 /// recording which model produced it (issue #104).
+///
+/// `model_spec` is the resolved `--embed-model` > `[embeddings].model` >
+/// built-in default (issue #261). It goes through
+/// [`crate::reembed::resolve_embedding_model`] — the SAME resolution
+/// `eg query semantic --embed-model` and `eg re-embed` use — so the identity a
+/// write records is exactly the one a query naming the same model declares. A
+/// non-default model must be available locally (never downloaded); a missing
+/// one fails with [`crate::reembed::ReembedError::ModelUnavailableLocally`],
+/// which [`refuse_unavailable_embed_model`] turns into the stable exit-12
+/// envelope.
+///
+/// # Errors
+///
+/// Returns an error when the model is unavailable, fails to load, or embeds
+/// nothing usable.
 #[cfg(feature = "embeddings")]
 pub(crate) fn generate_embeddings(
     records: &[GraphRecord],
-    model_name: &str,
+    model_spec: &str,
 ) -> Result<(
     crate::embeddings::EmbeddingVectorMap,
     usize,
     crate::ir::EmbeddingModel,
 )> {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-        EmbeddingVectorKey, EmbeddingVectorMap, aletheia_embeddings, embedding_candidates,
-        embedding_model_identity,
-    };
+    use crate::embeddings::{EmbeddingVectorKey, EmbeddingVectorMap, embedding_candidates};
+
+    let choice = crate::reembed::resolve_embedding_model(model_spec)?;
 
     let candidates = embedding_candidates(records);
     if candidates.is_empty() {
         // Zero candidates still creates a queryable (empty) vector index, so it
-        // still needs an identity: the dimension is the model's declared one,
-        // since the model was never loaded to report a measured dimension. The
-        // identity records the RESOLVED model name (issue #261), not the
-        // built-in default, so a config-pinned model is described honestly even
-        // when nothing was embedded.
+        // still needs an identity: the dimension is the model's DECLARED one,
+        // since nothing was embedded to measure — read from the resolved
+        // model's own `config.json`, never assumed to be the built-in's.
+        let dimensions = choice.declared_dim()?;
         return Ok((
             EmbeddingVectorMap::new(),
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-            embedding_model_identity(model_name, DEFAULT_EMBEDDING_MODEL_DIMENSIONS),
+            dimensions,
+            choice.identity(dimensions),
         ));
     }
 
@@ -12053,26 +12065,10 @@ pub(crate) fn generate_embeddings(
         candidates.len()
     );
 
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(model_name))
-        .revision(crate::reembed::cached_hub_revision(model_name).as_deref())
-        .from_pretrained_hf()
-        .context("failed to load embedding model")?;
-
+    let embedder = choice.load().context("failed to load embedding model")?;
     let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
-
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
-    let embed_data = rt
-        .block_on(aletheia_embeddings::embed_query(&texts, &embedder, None))
-        .context("embedding generation failed")?;
-
-    let dense: Vec<Vec<f32>> = aletheia_embeddings::embed_data_to_dense_iter(embed_data, None)
-        .collect::<Result<Vec<_>, _>>()
-        .context("embedding result was not dense")?
-        .into_iter()
-        .map(|d| d.embedding)
-        .collect();
+    let dense =
+        crate::reembed::embed_texts(&embedder, &texts).context("embedding generation failed")?;
 
     let dimensions = dense.first().map_or(0, Vec::len);
     if dimensions == 0 {
@@ -12085,15 +12081,34 @@ pub(crate) fn generate_embeddings(
         .collect();
 
     // The identity records the MEASURED dimension the model actually produced,
-    // not the declared constant, so a model whose real dimension drifts from the
-    // constant is still described honestly — and the RESOLVED model name (issue
-    // #261), so a config-pinned or `--embed-model` model is never misdescribed
-    // as the built-in default.
-    Ok((
-        map,
-        dimensions,
-        embedding_model_identity(model_name, dimensions),
-    ))
+    // not the declared one, so a model whose real dimension drifts from its
+    // config is still described honestly.
+    Ok((map, dimensions, choice.identity(dimensions)))
+}
+
+/// Turns a non-default `--embed` model that is not available locally into the
+/// stable `embedding_model_unavailable_locally` envelope on stdout and exit
+/// code 12 — the same refusal `eg re-embed` and `eg query semantic
+/// --embed-model` give — and passes every other error through unchanged.
+///
+/// Use as `generate_embeddings(..).map_err(refuse_unavailable_embed_model)?`.
+#[cfg(feature = "embeddings")]
+pub(crate) fn refuse_unavailable_embed_model(error: anyhow::Error) -> anyhow::Error {
+    if let Some(crate::reembed::ReembedError::ModelUnavailableLocally {
+        spec,
+        checked,
+        missing,
+    }) = error.downcast_ref::<crate::reembed::ReembedError>()
+    {
+        let envelope = crate::reembed::model_unavailable_envelope(spec, checked, missing);
+        println!(
+            "{}",
+            serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned())
+        );
+        eprintln!("--embed refused: {error}");
+        std::process::exit(crate::reembed::REEMBED_MODEL_UNAVAILABLE_EXIT_CODE);
+    }
+    error
 }
 
 /// Renders one embedding-model identity as the allow-listed, bounded JSON object

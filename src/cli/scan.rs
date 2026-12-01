@@ -522,7 +522,8 @@ pub(crate) fn scan_refresh_cmd(
         // write-time conflict refusal below still prevents blending two
         // vector spaces when the resolved model differs from the index's.
         let (embed_model, _) = resolve_embed_model(embed_model);
-        let (vectors, dimensions, model) = generate_embeddings(&records, &embed_model)?;
+        let (vectors, dimensions, model) =
+            generate_embeddings(&records, &embed_model).map_err(refuse_unavailable_embed_model)?;
         let sink = EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, dimensions)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
         // Refuse before writing anything when the index was built by a different

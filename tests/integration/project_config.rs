@@ -843,24 +843,52 @@ fn write_repo_only_graph(path: &Path) {
     .expect("repo-only graph should be written");
 }
 
+/// Stages a deterministic fixture model under `hub_id` in an isolated HF cache
+/// inside `root`; returns `(hf_home, weights BLAKE3)`.
+#[cfg(feature = "embeddings")]
+fn stage_pinned_model(root: &Path, hub_id: &str) -> (PathBuf, String) {
+    use super::embed_fixture::{generate_fixture_model, stage_hub_model};
+    let model_dir = root.join("models").join(hub_id.replace('/', "--"));
+    generate_fixture_model(&model_dir, 384, 0x5EED_0000_0000_0261);
+    let hf_home = root.join("hf-home");
+    stage_hub_model(&hf_home, hub_id, &model_dir);
+    let weights = fs::read(model_dir.join("model.safetensors")).expect("weights should read");
+    (hf_home, blake3::hash(&weights).to_hex().to_string())
+}
+
+/// `eg` in `cwd` with an isolated HF cache and a dead Hub endpoint, so a test
+/// proves no model is ever downloaded.
+#[cfg(feature = "embeddings")]
+fn eg_offline(cwd: &Path, hf_home: &Path) -> Command {
+    let mut cmd = eg_in(cwd);
+    cmd.env("HF_HOME", hf_home)
+        .env("HF_ENDPOINT", super::embed_fixture::DEAD_HF_ENDPOINT);
+    cmd
+}
+
+#[cfg(all(feature = "embeddings", feature = "embedded-aletheiadb"))]
+fn single_indexed_identity(data_dir: &Path) -> aletheia_egregore::ir::EmbeddingModel {
+    use aletheia_egregore::{adapters::EmbeddedAletheiaSink, embeddings::indexed_identities};
+    let sink = EmbeddedAletheiaSink::open(data_dir).expect("store reopens");
+    let records = sink.read_all_records().expect("store reads back");
+    let mut identities = indexed_identities(&records);
+    assert_eq!(identities.len(), 1, "{identities:?}");
+    identities.remove(0)
+}
+
 /// A config-pinned embedding model is HONORED, not refused (issue #261): the
 /// `--embed` run succeeds and the store's vector-index identity records the
-/// pinned model name.
+/// pinned model's COMPLETE identity — the same one `eg query semantic
+/// --embed-model <it>` declares, so the store answers its own model.
 ///
 /// Uses a repository-only graph so `generate_embeddings` short-circuits with
-/// zero candidates and never downloads a model — the identity must still name
-/// the resolved model, because the index itself is still created.
+/// zero candidates and never loads the model; the identity's dimension is
+/// the one the pinned model's own `config.json` declares.
 #[test]
 #[cfg(all(feature = "embeddings", feature = "embedded-aletheiadb"))]
 fn embed_honors_config_pinned_model() {
-    use aletheia_egregore::{
-        adapters::EmbeddedAletheiaSink,
-        embeddings::{
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS, embedding_model_identity, indexed_identities,
-        },
-    };
-
     let temp = tempfile::tempdir().expect("temp dir should be created");
+    let (hf_home, weights_hash) = stage_pinned_model(temp.path(), "other-org/other-model");
     write_config(
         temp.path(),
         "[embeddings]\nmodel = \"other-org/other-model\"\n",
@@ -869,7 +897,7 @@ fn embed_honors_config_pinned_model() {
     write_repo_only_graph(&graph_path);
     let data_dir = temp.path().join("pinned-model-store");
 
-    eg_in(temp.path())
+    eg_offline(temp.path(), &hf_home)
         .arg("ingest")
         .arg(&graph_path)
         .arg("--adapter")
@@ -880,32 +908,24 @@ fn embed_honors_config_pinned_model() {
         .assert()
         .success();
 
-    let sink = EmbeddedAletheiaSink::open(&data_dir).expect("store reopens");
-    let records = sink.read_all_records().expect("store reads back");
-    let identities = indexed_identities(&records);
+    let identity = single_indexed_identity(&data_dir);
+    assert_eq!(identity.provider, "huggingface");
     assert_eq!(
-        identities,
-        vec![embedding_model_identity(
-            "other-org/other-model",
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS
-        )],
+        identity.name, "other-org/other-model",
         "the vector-index identity must name the config-pinned model"
     );
+    assert_eq!(identity.dim, 384);
+    assert_eq!(identity.content_hash, weights_hash);
 }
 
 /// `--embed-model` overrides a config-pinned model (issue #261): CLI >
-/// config > default. The store's identity records the CLI model, not the pin.
+/// config > default. The store's identity records the CLI model, not the pin —
+/// and the pin, which is not even available locally, is never consulted.
 #[test]
 #[cfg(all(feature = "embeddings", feature = "embedded-aletheiadb"))]
 fn embed_model_flag_overrides_config_pin() {
-    use aletheia_egregore::{
-        adapters::EmbeddedAletheiaSink,
-        embeddings::{
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS, embedding_model_identity, indexed_identities,
-        },
-    };
-
     let temp = tempfile::tempdir().expect("temp dir should be created");
+    let (hf_home, _) = stage_pinned_model(temp.path(), "cli-org/cli-model");
     write_config(
         temp.path(),
         "[embeddings]\nmodel = \"config-org/config-model\"\n",
@@ -914,7 +934,7 @@ fn embed_model_flag_overrides_config_pin() {
     write_repo_only_graph(&graph_path);
     let data_dir = temp.path().join("flag-overrides-store");
 
-    eg_in(temp.path())
+    eg_offline(temp.path(), &hf_home)
         .arg("ingest")
         .arg(&graph_path)
         .arg("--adapter")
@@ -927,17 +947,48 @@ fn embed_model_flag_overrides_config_pin() {
         .assert()
         .success();
 
-    let sink = EmbeddedAletheiaSink::open(&data_dir).expect("store reopens");
-    let records = sink.read_all_records().expect("store reads back");
-    let identities = indexed_identities(&records);
     assert_eq!(
-        identities,
-        vec![embedding_model_identity(
-            "cli-org/cli-model",
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS
-        )],
+        single_indexed_identity(&data_dir).name,
+        "cli-org/cli-model",
         "the vector-index identity must name the --embed-model flag value"
     );
+}
+
+/// A config-pinned model that is not available locally is refused with the
+/// stable exit-12 envelope — never downloaded, and never recorded under an
+/// identity nobody could prove — before the store is created.
+#[test]
+#[cfg(all(feature = "embeddings", feature = "embedded-aletheiadb"))]
+fn embed_refuses_a_config_pinned_model_not_available_locally() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let hf_home = temp.path().join("hf-home");
+    fs::create_dir_all(&hf_home).expect("hf home");
+    write_config(
+        temp.path(),
+        "[embeddings]\nmodel = \"absent-org/absent-model\"\n",
+    );
+    let graph_path = temp.path().join("repo-only.graph.jsonl");
+    write_repo_only_graph(&graph_path);
+    let data_dir = temp.path().join("absent-model-store");
+
+    let output = eg_offline(temp.path(), &hf_home)
+        .arg("ingest")
+        .arg(&graph_path)
+        .arg("--adapter")
+        .arg("embedded")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--embed")
+        .output()
+        .expect("ingest should run");
+    assert_eq!(output.status.code(), Some(12));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the refusal is a JSON envelope");
+    assert_eq!(
+        envelope["error"]["code"],
+        "embedding_model_unavailable_locally"
+    );
+    assert!(!data_dir.exists());
 }
 
 /// With no config pin and no flag, `--embed` records the built-in default
