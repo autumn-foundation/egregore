@@ -100,6 +100,41 @@ disclosure saying so. Read the indexed identity with `eg inspect --data-dir` (ne
 `index_dimensions`, `identity_recorded`, `indexed_models`). See
 `docs/cli/semantic-index-identity.md`.
 
+`eg query semantic <query> --tx-as-of <instant>` answers semantic search AS THE
+STORE KNEW IT at an RFC 3339 instant on the store's own COMMIT CLOCK (when each
+record version was physically written into this data dir — NOT the record-body
+`transaction_time`/`ingested_at` other `--tx-as-of` lanes read, and NOT valid
+time). It is the reason for the `AletheiaDB` 0.3.0 bump: upstream issue #3888 /
+ADR-0063 made `enable_temporal_vector_index` REBUILD its snapshots from history,
+so the temporal vector index now covers an existing store's past and survives a
+reopen (before 0.3.0 it was in-memory only and started empty at every open).
+Ranking comes from the temporal index's snapshot at the instant (so vectors a
+later `eg re-embed` overwrote in place still rank), and EVERYTHING else is read
+as of the instant too: the adapter's transaction-time read mode
+(`EmbeddedAletheiaSink::open_unleased_as_of`, `read_as_of`) routes every node and
+edge read through `get_node_at_time`/`get_edge_at_time`, so record versions,
+tombstones (a record retracted after the instant still ranks), rows, repository
+attribution, and the `#104` identity are all historical. The identity gate
+therefore compares against the model that built the store AT the instant — after
+`eg re-embed --model B` the present answers only B and the past only the original
+model (`--embed-model <it>`). Output adds one leading
+`{"as_of":{tx_as_of,clock:"store_commit_clock",temporal_snapshots,disclaimer}}`
+line ahead of the unchanged contract; byte-identical across runs (snapshots are
+rebuilt from commit timestamps, never the wall clock). Added outcomes:
+`invalid_timestamp` exit 1; `semantic_index_absent_as_of:` exit 2 (nothing
+embedded yet at the instant, worded distinctly from never-embedded);
+`temporal_index_coverage_exceeded` at NEW exit 15 (embedded nodes existed then
+but the rebuilt index holds no vectors there — upstream snapshots only the newest
+10 000 vector-changing commits, replays only hot history, and skips vectors a
+dimension-changing re-embed made unfit — never reported as "nothing matched").
+The lane NEVER writes the operator's store and nothing on the write path enables
+the temporal index: an enabled index persists a sidecar that `AletheiaDB`
+rebuilds at EVERY later open, so the lane copies the store to a temp dir, enables
+it there, and returns its exit code (never `process::exit` mid-flight) so the
+copy is always removed. Local-CLI only (conflicts with `--daemon`; not on
+`semantic-memory`/`semantic-context` yet); each query pays a store copy plus an
+in-memory rebuild. See `docs/cli/semantic-index-identity.md`.
+
 A CORRUPT vector index is no longer indistinguishable from an ABSENT one (issue
 #489). `AletheiaDB` 0.2.0 loads per-property vector indexes in parallel WITH
 ERROR ISOLATION — a corrupted or unreadable index is SKIPPED with a warning
@@ -2144,7 +2179,23 @@ operational triage. See `docs/cli/daemon-status.md` and
 
 The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
-Egregore links **`AletheiaDB` 0.2.0** (up from 0.1.1). The upgrade is a storage-substrate
+Egregore links **`AletheiaDB` 0.3.0** (up from 0.2.0). A 0.2.0-era store opens in place
+with no WAL drain; do NOT downgrade after 0.3.0 has written (its `AbortTx` WAL record and
+ADR-0061 structural versions are unreadable to 0.2.0). Its `embed_anything` 0.7 dependency
+pulls `hf-xet`, whose 1.7+ line needs `sysinfo` 0.39 (Rust 1.95, above the 1.94.1 pin), so
+`Cargo.lock` pins `hf-xet`/`xet-*` to 1.6.0 — keep that pin until the toolchain is bumped.
+`embed_anything` 0.7 also moved to `hf-hub` 1.x, which asks the Hub BEFORE the cache for a
+symbolic revision and treats a 401/404 as fatal — breaking every staged `local/<slug>` model
+(`eg re-embed --model <dir>`, `--embed-model <dir>`) whenever huggingface.co is reachable. Every
+`EmbedderBuilder` load therefore passes `.revision(reembed::cached_hub_revision(id))`: a cached
+model loads at its 40-hex commit snapshot with ZERO network traffic, staged directories are
+filed under a deterministic 40-hex revision, and `hf_hub_cache_dir` follows `hf-hub` 1.x's
+cache-root order. Any new model-load site must do the same.
+The 0.3.0 capability Egregore uses is the history-rebuilt temporal vector index (`eg query
+semantic --tx-as-of`, above); everything else in 0.3.0 is inert for Egregore. See
+`docs/cli/store-upgrade.md`.
+
+The earlier **`AletheiaDB` 0.2.0** upgrade (up from 0.1.1) was a storage-substrate
 change only: record IDs, schema versions, the JSONL contract, query output, and determinism
 are all unaffected, and a graph exported before the upgrade re-ingests byte-identically after
 it. Two operator-visible effects:

@@ -325,6 +325,93 @@ built or which cached weights it resolves. The practical consequence: **upgradin
 That is deliberate. Refusing costs a re-ingest; a silent cross-space ranking costs
 an agent acting on a fabricated answer.
 
+## Answering for the store's past (`--tx-as-of`)
+
+`eg query semantic <query> --tx-as-of <RFC 3339 instant>` answers the semantic
+lane **as the store knew it at that instant**. It exists because `AletheiaDB`
+0.3.0 (upstream issue #3888, ADR-0063) made the temporal vector index rebuild
+itself from the store's history: before 0.3.0 the index was in-memory only,
+started empty at every open, and could never answer for an existing store's
+past.
+
+```powershell
+eg query semantic "request timeout handling" --data-dir .egregore --tx-as-of 2026-11-30T18:00:00Z
+eg query semantic "request timeout handling" --data-dir .egregore --tx-as-of 2026-11-30T18:00:00Z --embed-model <model that built the store then>
+```
+
+**Which clock.** The instant is compared against the store's own **commit
+clock** — the moment each record version was physically written into this data
+dir. That is NOT the record-body `transaction_time`/`ingested_at` fields that
+`eg query transaction-time` and other `--tx-as-of` lanes read, and it is NOT
+valid time / Git commit time (use `scan-history` lanes for "the code at commit
+X"). The engine clock resolves microseconds; finer precision in the instant is
+truncated, and every commit inside the instant's microsecond is included.
+
+**What is "as of".** Everything:
+
+- **Ranking** comes from the temporal vector index's snapshot at the instant —
+  the vectors each node carried then, including vectors a later `eg re-embed`
+  has since overwritten in place.
+- **Rows** (name, path, span, kind), **tombstones** (a record retracted *after*
+  the instant still ranks; one retracted before it does not), **record
+  versions** (a version written after the instant does not exist yet), and
+  **repository attribution** (`--repo`, the `repository` field) are all read
+  from the bi-temporal store at the instant.
+- **The `#104` identity gate** compares the query embedder against the identity
+  recorded **at the instant**. After `eg re-embed --model B`, the store's present
+  answers only model B, but its past still answers only the model that built it
+  — query the past with `--embed-model <that model>`. A model that never built
+  the store at that instant is refused with the ordinary codes (`10` for same
+  dim, different model).
+
+**Output.** One additional leading JSONL line, then the unchanged contract
+(`embedding_provenance`, `confidence`, `SemanticResult` rows):
+
+```json
+{"as_of":{"tx_as_of":"2026-11-30T18:00:00.000000Z","clock":"store_commit_clock","temporal_snapshots":3,"disclaimer":"..."}}
+```
+
+`temporal_snapshots` is how many vector-changing commits the rebuilt index
+holds. Output is byte-identical across runs on an unchanged store: the
+snapshots are rebuilt from commit timestamps in history order, never from the
+wall clock.
+
+**Additional outcomes** (added cases; no existing code changes meaning):
+
+| Exit | `code` | Condition |
+|------|--------|-----------|
+| `1` | `invalid_timestamp` (stdout envelope) | `--tx-as-of` is not an RFC 3339 instant. Refused before any store I/O. |
+| `2` | `semantic_index_absent_as_of:` (stderr) | The store held **no embedded nodes** at the instant (it was embedded later). An honest empty answer, worded distinctly from `semantic_index_absent:` ("never embedded"). |
+| `15` | `temporal_index_coverage_exceeded` (stdout envelope) | The store DID hold embedded nodes at the instant, but the rebuilt temporal index holds no vectors there. Never reported as "nothing matched". |
+
+The exit-`15` case is real, not theoretical: upstream snapshots only the newest
+`DEFAULT_MAX_SNAPSHOTS` (10 000) vector-changing commits, replays only **hot**
+history (versions moved to a cold tier are skipped with a warning), and skips
+vectors whose dimension no longer fits the current index (a dimension-changing
+`eg re-embed`). Choose a later instant.
+
+The store as it is NOW must carry a loadable vector index, because the temporal
+index is rebuilt on top of it: a never-embedded store keeps exit `2`
+`semantic_index_absent`, and an unreadable index keeps exit `11`.
+
+**Never writes your store.** Enabling the temporal index records a sidecar
+(`indexes/temporal_vector_indexes.dat`) that `AletheiaDB` rebuilds at EVERY
+later open — a cost every unrelated `eg` command would then pay. So the lane
+copies the store to a temporary directory, enables the index there, answers,
+and deletes the copy; your data dir is byte-identical afterwards. Nothing on
+the write path enables the temporal index either.
+
+**Honest limits.**
+
+- Cost scales with the store: each query copies the data dir and rebuilds the
+  temporal index (one HNSW snapshot per vector-changing commit; about one in
+  ten is a full copy of the index) in memory. It is an investigation tool, not
+  a hot path.
+- `--tx-as-of` is a local-CLI surface: it conflicts with `--daemon`, and
+  `semantic-memory` / `semantic-context` do not offer it yet.
+- A past answer is a historical lead about what the store held, never a claim
+  about the current code.
+
 ## Scope
 
 - Applies to the local embedded lanes: `eg query semantic`,

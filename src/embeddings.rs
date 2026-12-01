@@ -509,6 +509,25 @@ pub const EMBEDDING_MODEL_MISMATCH_EXIT_CODE: i32 = 10;
 /// `semantic_index_absent` outcome all keep their meanings.
 pub const SEMANTIC_INDEX_UNREADABLE_EXIT_CODE: i32 = 11;
 
+/// Exit code for `temporal_index_coverage_exceeded`.
+///
+/// An `eg query semantic --tx-as-of` instant at which the store DID hold
+/// embedded nodes, but which the temporal vector index cannot reach (it
+/// snapshots only the newest
+/// `DEFAULT_MAX_SNAPSHOTS` vector-changing commits, and skips history that
+/// left the hot tier or whose vectors no longer fit the index).
+///
+/// A NEW case, not a renumbering: every code below 15 keeps its meaning.
+pub const TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE: i32 = 15;
+
+/// Stable code for [`TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE`].
+pub const TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE: &str = "temporal_index_coverage_exceeded";
+
+/// Stable stderr code for an `--tx-as-of` instant at which the store held no
+/// embedded nodes at all (exit 2, stdout empty) — distinct from
+/// `semantic_index_absent`, which describes the store as it is NOW.
+pub const SEMANTIC_INDEX_ABSENT_AS_OF_CODE: &str = "semantic_index_absent_as_of";
+
 /// Operator remedy carried by every identity refusal.
 ///
 /// Points at `eg re-embed` or re-ingest, never at editing the store: the store
