@@ -30,6 +30,14 @@ After re-embedding, semantic queries must name the new model:
 eg query semantic "query text" --data-dir <DIR> --embed-model <MODEL>
 ```
 
+`eg ingest --embed --embed-model <MODEL>` (and every other `--embed` write
+path) records exactly the identity `re-embed --model <MODEL>` does, so a store
+built directly with a model and one re-embedded to it answer the same queries.
+A store ingested with `--embed-model` by an older build recorded the built-in
+identity scheme under that name and refuses `--embed-model` queries; running
+`re-embed --model <MODEL>` on it rewrites the identity in place. See
+[`semantic-index-identity.md`](semantic-index-identity.md#one-model-one-identity-write-and-query-agree).
+
 A query with the default model (or any other model) against a re-embedded
 store is still refused by the #104 compatibility gate — the refusal is
 read-only and unchanged; `re-embed` is the explicit operator command that

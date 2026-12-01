@@ -84,6 +84,12 @@ impl QueryEmbedder {
     fn custom(raw: &str) -> Result<Self> {
         use crate::reembed::{self, ReembedError};
 
+        // Naming the built-in model explicitly is the built-in model: it must
+        // declare the SAME identity a default `--embed` write records, or a
+        // store built with no override would refuse its own model by name.
+        if reembed::is_builtin_model_spec(raw) {
+            return Ok(Self::Default);
+        }
         let spec = reembed::resolve_model_spec(raw);
         let resolved = match reembed::ensure_model_available_locally(&spec) {
             Ok(resolved) => resolved,
@@ -2891,5 +2897,27 @@ mod semantic_contract {
             "text verdict must start with the stable tag, got {text}"
         );
         assert!(!text.contains('\n'), "text verdict must be a single line");
+    }
+}
+
+#[cfg(all(test, feature = "embeddings"))]
+mod query_embedder_identity {
+    use super::*;
+
+    /// `--embed-model <built-in name>` is the built-in model: it declares the
+    /// SAME identity a default `--embed` write records, instead of resolving
+    /// the hub id (which would demand a cached copy and declare a different
+    /// provider and content hash, refusing the store's own model).
+    #[test]
+    fn naming_the_builtin_model_declares_the_builtin_identity() {
+        let embedder = QueryEmbedder::custom(crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME)
+            .expect("the built-in model never needs local files to resolve");
+        assert!(matches!(embedder, QueryEmbedder::Default));
+        assert_eq!(
+            embedder.declared_identity().expect("declared identity"),
+            crate::embeddings::default_embedding_model_identity(
+                crate::embeddings::DEFAULT_EMBEDDING_MODEL_DIMENSIONS
+            )
+        );
     }
 }

@@ -41,6 +41,7 @@ mod doc_ingest;
 mod doctor;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod embed_fixture;
+mod embed_model_identity;
 mod embeddings;
 mod encrypted_store;
 mod error_context;

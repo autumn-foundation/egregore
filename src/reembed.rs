@@ -488,6 +488,117 @@ pub fn load_embedder(
         })
 }
 
+/// Which embedding model an `--embed` write or a semantic query uses.
+///
+/// The ONE place that decides how a model spec maps to an identity, so the
+/// write side and the query side can never describe the same model
+/// differently (#104).
+///
+/// Two schemes exist, and the split is by model, never by command:
+///
+/// - the BUILT-IN default model keeps the built-in identity
+///   ([`crate::embeddings::default_embedding_model_identity`]): every store
+///   ever `--embed`ed without a model override records it, so changing it
+///   would strand them all;
+/// - ANY OTHER model is resolved from local files only (never downloaded) and
+///   records its full identity ([`target_model_identity`]): provider
+///   `huggingface`/`local`, the resolved id, and the BLAKE3 of the weights the
+///   vectors actually came from — the identity `eg re-embed` has always
+///   written and `eg query semantic --embed-model` has always declared.
+#[derive(Debug, Clone)]
+pub enum EmbeddingModelChoice {
+    /// The built-in default model (`DEFAULT_EMBEDDING_MODEL_NAME`).
+    BuiltIn,
+    /// A non-default model that passed the local-availability preflight.
+    Resolved(ResolvedLocalModel),
+}
+
+/// Whether `spec` names the built-in default model exactly.
+#[must_use]
+pub fn is_builtin_model_spec(spec: &str) -> bool {
+    spec == crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME
+}
+
+/// Resolves a model spec for a write or a query.
+///
+/// The spec is `--embed-model`, an `[embeddings].model` pin, or the built-in
+/// default.
+///
+/// # Errors
+///
+/// Returns [`ReembedError::ModelUnavailableLocally`] for a non-default model
+/// that is not available locally: Egregore never downloads one, on any path.
+pub fn resolve_embedding_model(spec: &str) -> Result<EmbeddingModelChoice, ReembedError> {
+    if is_builtin_model_spec(spec) {
+        return Ok(EmbeddingModelChoice::BuiltIn);
+    }
+    ensure_model_available_locally(&resolve_model_spec(spec)).map(EmbeddingModelChoice::Resolved)
+}
+
+/// The identity `name` a model spec records.
+///
+/// The built-in name, a hub id as given, or the `local/<slug>` id of a
+/// directory — without touching the filesystem beyond canonicalizing a
+/// directory path, so it is cheap enough for a pre-scan name check.
+#[must_use]
+pub fn canonical_model_name(spec: &str) -> String {
+    if is_builtin_model_spec(spec) {
+        return crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME.to_owned();
+    }
+    model_id_for_spec(&resolve_model_spec(spec))
+}
+
+impl EmbeddingModelChoice {
+    /// The complete identity of this model at dimension `dim`.
+    #[must_use]
+    pub fn identity(&self, dim: usize) -> crate::ir::EmbeddingModel {
+        match self {
+            Self::BuiltIn => crate::embeddings::default_embedding_model_identity(dim),
+            Self::Resolved(resolved) => target_model_identity(resolved, dim),
+        }
+    }
+
+    /// The model's declared embedding dimension, read without loading it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReembedError::Io`] when a resolved model's `config.json`
+    /// cannot be read or does not declare a dimension.
+    pub fn declared_dim(&self) -> Result<usize, ReembedError> {
+        match self {
+            Self::BuiltIn => Ok(crate::embeddings::DEFAULT_EMBEDDING_MODEL_DIMENSIONS),
+            Self::Resolved(resolved) => declared_model_dim(resolved),
+        }
+    }
+
+    /// Loads the embedder.
+    ///
+    /// The built-in model loads by its hub id (at its cached commit revision
+    /// when cached, as before); a resolved model loads through
+    /// [`load_embedder`], which stages a directory and never downloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReembedError::EmbedderLoadFailed`] when the model cannot load.
+    pub fn load(&self) -> Result<crate::embeddings::aletheia_embeddings::Embedder, ReembedError> {
+        match self {
+            Self::BuiltIn => {
+                let name = crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME;
+                crate::embeddings::aletheia_embeddings::EmbedderBuilder::new()
+                    .model_architecture(crate::embeddings::DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
+                    .model_id(Some(name))
+                    .revision(cached_hub_revision(name).as_deref())
+                    .from_pretrained_hf()
+                    .map_err(|error| ReembedError::EmbedderLoadFailed {
+                        model_id: name.to_owned(),
+                        message: error.to_string(),
+                    })
+            }
+            Self::Resolved(resolved) => load_embedder(resolved),
+        }
+    }
+}
+
 /// Embeds one text per candidate with a loaded embedder, preserving order.
 ///
 /// Uses the same tokio-runtime + `embed_query` + dense-conversion shape as the
@@ -672,6 +783,59 @@ mod tests {
     /// a full 40-hex commit revision; anything else goes to the Hub first and a
     /// 401 for a staged `local/<slug>` id is fatal. Staged local models must
     /// therefore be filed under a commit-shaped revision.
+    /// The built-in model maps to the built-in identity on BOTH sides, with no
+    /// filesystem probe: a default `--embed` store and an explicit
+    /// `--embed-model <built-in name>` query must agree.
+    #[test]
+    fn the_builtin_model_resolves_to_the_builtin_identity() {
+        let builtin = crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME;
+        assert!(is_builtin_model_spec(builtin));
+        assert!(!is_builtin_model_spec(
+            "sentence-transformers/all-MiniLM-L12-v2"
+        ));
+        let choice = resolve_embedding_model(builtin).expect("built-in never needs files");
+        assert!(matches!(choice, EmbeddingModelChoice::BuiltIn));
+        assert_eq!(
+            choice.identity(384),
+            crate::embeddings::default_embedding_model_identity(384)
+        );
+        assert_eq!(
+            choice.declared_dim().expect("built-in dim"),
+            crate::embeddings::DEFAULT_EMBEDDING_MODEL_DIMENSIONS
+        );
+        assert_eq!(canonical_model_name(builtin), builtin);
+    }
+
+    /// A non-default model records the name the resolved identity carries: a
+    /// hub id as given, a directory as its `local/<slug>` id.
+    #[test]
+    fn canonical_model_names_match_the_resolved_identity_name() {
+        assert_eq!(canonical_model_name("org/model"), "org/model");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = dir.path().to_string_lossy().into_owned();
+        let name = canonical_model_name(&spec);
+        assert!(name.starts_with("local/"), "{name}");
+        assert_eq!(
+            name,
+            model_id_for_spec(&ModelSpec::LocalDir(dir.path().into()))
+        );
+    }
+
+    /// A non-default model that is not available locally is refused, never
+    /// downloaded — the write side now shares this with re-embed and query.
+    #[test]
+    fn a_missing_non_default_model_is_unavailable_locally() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("no-model-here");
+        std::fs::create_dir_all(&missing).expect("empty dir");
+        let error = resolve_embedding_model(&missing.to_string_lossy())
+            .expect_err("an empty directory holds no model");
+        assert!(
+            matches!(error, ReembedError::ModelUnavailableLocally { .. }),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn staged_local_models_get_an_offline_loadable_commit_revision() {
         let revision = staged_revision("3375f185d9239d15");
