@@ -1,9 +1,52 @@
 # Upgrading an embedded store across `AletheiaDB` releases
 
 Egregore's embedded store (`--data-dir`) is an `AletheiaDB` data directory.
-Egregore now links `AletheiaDB` **0.3.0** (0.2.0 before it, 0.1.1 before that).
+Egregore now links `AletheiaDB` **0.4.0** (0.3.0 before it, then 0.2.0 and
+0.1.1).
 This page is for operators who have an existing `.egregore` directory written
 by an older `eg` build.
+
+## `AletheiaDB` 0.3.0 → 0.4.0
+
+**Short version:** a store written by a 0.3.0-linked `eg` opens in place. There
+is no WAL drain, no re-ingest, and no data migration. Upstream's 0.4.0 is a
+correctness release: it leaves the WAL segment version and op tags, the
+index-persistence manifest, the cold-storage format, and the `.albk` backup
+format unchanged. Record IDs, schema versions, the JSONL contract, query
+output, and determinism are unchanged for Egregore.
+
+Upstream ships no end-to-end test that opens a directory written by a released
+0.3.0 binary, so, as before, copy a store you cannot regenerate before its first
+0.4.0 open. Because the on-disk formats did not change, a 0.3.0-linked `eg` is
+not known to misread a store 0.4.0 wrote, but no one has tested that direction;
+do not rely on downgrading.
+
+What 0.4.0 changes for Egregore:
+
+- **Durability and recovery fixes apply to every embedded store.** A WAL
+  `flush()` could return before an earlier append was on disk; an open could
+  fail with `Temporal(InvalidTimeRange)` after a crash or hard stop (replay
+  closed a later head at an earlier transaction time). Both are fixed upstream
+  and need nothing from Egregore.
+- **Temporal vector snapshots are change records, not HNSWs** (upstream
+  ADR-0072). Opening a copy for
+  [`eg query semantic --tx-as-of`](semantic-index-identity.md#answering-for-the-stores-past---tx-as-of)
+  no longer builds one HNSW per vector-changing commit; an as-of search scans a
+  small snapshot exactly (up to 4 096 vectors) or builds an HNSW on first use.
+  Old snapshots can spill to `temporal_vector_spill/` under the data dir. That
+  happens only inside the throwaway copy the lane opens, which is removed after
+  the query, so it never reaches your data dir. The snapshot cap
+  (`DEFAULT_MAX_SNAPSHOTS`, 10 000) is unchanged, so the exit-15
+  `temporal_index_coverage_exceeded` contract is unchanged.
+- **Inert for Egregore:** the breaking `WHERE` null-semantics change (Egregore
+  issues no AQL/Cypher/SQL), the `with_config`/`with_wal_config` constructor
+  changes (Egregore opens every store through `with_unified_config` with an
+  explicit data dir), the AS
+  OF *traversal* fixes (Egregore reads history by id through
+  `get_node_at_time`/`get_edge_at_time`, not adjacency traversals), the
+  stricter snapshot-isolation conflict check (every embedded write holds the
+  exclusive store lease, so there is no concurrent writer to conflict with),
+  and the opt-in `crypto_profile` / `pq-tls` post-quantum work.
 
 ## `AletheiaDB` 0.2.0 → 0.3.0
 

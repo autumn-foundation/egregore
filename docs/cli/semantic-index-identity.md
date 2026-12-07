@@ -362,6 +362,15 @@ lane **as the store knew it at that instant**. It exists because `AletheiaDB`
 itself from the store's history: before 0.3.0 the index was in-memory only,
 started empty at every open, and could never answer for an existing store's
 past.
+Since 0.4.0 (upstream ADR-0072) each snapshot is a change record rather than
+an HNSW, so opening the throwaway copy no longer builds one HNSW per
+vector-changing commit; an as-of search scans a small snapshot exactly or
+builds an HNSW on first use.
+The exact scan and the live HNSW compute cosine in `f32` in a different
+order, so an as-of score can differ from the present answer's score for the
+same vectors in its last bits (about 1e-7), so only rows whose scores are that
+close could swap places. Repeated as-of runs stay byte-identical, and
+the rows themselves are unchanged.
 
 ```powershell
 eg query semantic "request timeout handling" --data-dir .egregore --tx-as-of 2026-11-30T18:00:00Z
