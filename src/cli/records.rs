@@ -183,6 +183,41 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
     }
 }
 
+/// [`load_retired_code_nodes_from_db`] for the store [`load_records_selected`]
+/// reads (same `egregore.toml` fallback); empty for a `--graph` file, whose
+/// lines already carry every retired node.
+pub(crate) fn load_retired_code_nodes_selected(
+    graph: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<Vec<GraphRecord>> {
+    if graph.is_some() {
+        return Ok(Vec::new());
+    }
+    let config_dir = config_data_dir();
+    data_dir
+        .or(config_dir.as_deref())
+        .map_or_else(|| Ok(Vec::new()), load_retired_code_nodes_from_db)
+}
+
+/// Reads the retired code-graph nodes of an embedded store (see
+/// `EmbeddedAletheiaSink::read_retired_code_nodes`): the last version of each
+/// code record a working-tree refresh deleted, which the serving read drops.
+pub(crate) fn load_retired_code_nodes_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> {
+    #[cfg(feature = "embedded-aletheiadb")]
+    {
+        validate_existing_embedded_store(data_dir)?;
+        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
+            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+        sink.read_retired_code_nodes()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+    }
+    #[cfg(not(feature = "embedded-aletheiadb"))]
+    {
+        let _ = data_dir;
+        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
+    }
+}
+
 /// Reads the tombstoned-record → attribution-parent map from an embedded
 /// store (issue #234 `--repo` scoping).
 ///

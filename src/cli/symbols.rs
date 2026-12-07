@@ -112,11 +112,13 @@ pub(crate) fn print_daemon_symbol_record(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn query_symbol_all(
-    records: &[GraphRecord],
+pub(crate) fn query_symbol_all<'a>(
+    records: &'a [GraphRecord],
+    all_records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
     name: &str,
     format: OutputFormat,
-    index: &query::RepositoryIndex,
+    index: &'a query::RepositoryIndex,
     selected_repo: Option<&str>,
     package: Option<&str>,
     freshness_code: Option<&(String, &'static str)>,
@@ -139,43 +141,7 @@ pub(crate) fn query_symbol_all(
     // one row per commit; the `union` corpus keeps every version.
     let latest_by_id: std::collections::HashMap<&str, usize> =
         if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let mut best: std::collections::HashMap<
-                &str,
-                (usize, Option<chrono::DateTime<chrono::FixedOffset>>),
-            > = std::collections::HashMap::new();
-            for (i, r) in records.iter().enumerate() {
-                let GraphRecord::Node {
-                    kind: NodeKind::Symbol,
-                    id,
-                    name: node_name,
-                    temporal,
-                    valid_time,
-                    ..
-                } = r
-                else {
-                    continue;
-                };
-                if node_name.as_deref() != Some(name) {
-                    continue;
-                }
-                let vt = temporal
-                    .as_ref()
-                    .map(|t| t.valid_time.as_str())
-                    .or(valid_time.as_deref())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                let better =
-                    best.get(id.as_str())
-                        .is_none_or(|(prev_i, prev_vt)| match (vt, *prev_vt) {
-                            (Some(a), Some(b)) => a > b || (a == b && i > *prev_i),
-                            (Some(_), None) => true,
-                            (None, Some(_)) => false,
-                            (None, None) => i > *prev_i,
-                        });
-                if better {
-                    best.insert(id.as_str(), (i, vt));
-                }
-            }
-            best.into_iter().map(|(k, (i, _))| (k, i)).collect()
+            latest_symbol_version_by_id(records, name)
         } else {
             std::collections::HashMap::new()
         };
@@ -209,6 +175,14 @@ pub(crate) fn query_symbol_all(
         })
         .filter_map(|(_, r)| symbol_result(r, name, index, records, &deleted))
         .collect();
+    push_deleted_symbol_rows(
+        &mut results,
+        all_records,
+        retired_nodes,
+        name,
+        index,
+        corpus_mode,
+    );
     if let Some(repo) = selected_repo {
         results.retain(|r| r.repository_id == Some(repo));
     }
@@ -223,7 +197,14 @@ pub(crate) fn query_symbol_all(
         std::process::exit(2);
     }
 
-    results.sort_by_key(|r| (r.span.map(|s| s.start_line), r.record_id));
+    // Live rows first, in their established order; deleted rows after them.
+    results.sort_by_key(|r| {
+        (
+            r.status.is_some(),
+            r.span.map(|s| s.start_line),
+            r.record_id,
+        )
+    });
     stamp_freshness(&mut results, freshness_code);
     // Corpus disclosure (issue #456): the caller resolved the effective corpus
     // (HEAD-anchored by default over a scan-history store, `union` under
@@ -235,6 +216,88 @@ pub(crate) fn query_symbol_all(
     }
     print_linked_design_docs(records, &results, format)?;
     Ok(())
+}
+
+/// The append index of the latest version (by valid time, then write order)
+/// of each `Symbol` record named `name` — the head-anchored keep-last.
+fn latest_symbol_version_by_id<'a>(
+    records: &'a [GraphRecord],
+    name: &str,
+) -> std::collections::HashMap<&'a str, usize> {
+    let mut best: std::collections::HashMap<
+        &str,
+        (usize, Option<chrono::DateTime<chrono::FixedOffset>>),
+    > = std::collections::HashMap::new();
+    for (i, r) in records.iter().enumerate() {
+        let GraphRecord::Node {
+            kind: NodeKind::Symbol,
+            id,
+            name: node_name,
+            temporal,
+            valid_time,
+            ..
+        } = r
+        else {
+            continue;
+        };
+        if node_name.as_deref() != Some(name) {
+            continue;
+        }
+        let vt = temporal
+            .as_ref()
+            .map(|t| t.valid_time.as_str())
+            .or(valid_time.as_deref())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let better = best
+            .get(id.as_str())
+            .is_none_or(|(prev_i, prev_vt)| match (vt, *prev_vt) {
+                (Some(a), Some(b)) => a > b || (a == b && i > *prev_i),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => i > *prev_i,
+            });
+        if better {
+            best.insert(id.as_str(), (i, vt));
+        }
+    }
+    best.into_iter().map(|(k, (i, _))| (k, i)).collect()
+}
+
+/// Appends one `status: "deleted"` row per symbol named `name` that the
+/// current code no longer has, so deleted code stays searchable from the
+/// current-state lane instead of vanishing (see [`query::deleted_symbols_named`]).
+///
+/// A union corpus already returns every historical version, so it gets no
+/// marker rows; a HEAD-anchored corpus reports committed and working-tree
+/// deletions; a snapshot store (no commits) reports working-tree deletions.
+/// `all_records` is the whole store: the corpus slice is exactly what drops
+/// a deleted symbol. Rows go through the same `--repo`/`--package`/`--role`
+/// scoping as live rows afterwards.
+fn push_deleted_symbol_rows<'a>(
+    results: &mut Vec<SymbolResult<'a>>,
+    all_records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
+    name: &str,
+    index: &'a query::RepositoryIndex,
+    corpus_mode: query::CorpusMode,
+) {
+    if matches!(corpus_mode, query::CorpusMode::Union) {
+        return;
+    }
+    let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);
+    let live: std::collections::HashSet<&str> = results.iter().map(|r| r.record_id).collect();
+    let deleted_ids = current_deleted_ids(all_records);
+    for deleted in query::deleted_symbols_named(all_records, retired_nodes, name, index, committed)
+    {
+        if live.contains(deleted.record.id()) {
+            continue;
+        }
+        if let Some(mut row) = symbol_row(deleted.record, index, all_records, &deleted_ids) {
+            row.status = Some("deleted");
+            row.deletion = Some(deleted.deletion);
+            results.push(row);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +508,8 @@ pub(crate) fn symbol_row<'a>(
         // exhaustive default — lanes that list every match keep it.
         // Selecting lanes (`--at`, `--as-of`) overwrite it after the pick.
         completeness: RowCompleteness::exhaustive(),
+        status: None,
+        deletion: None,
     })
 }
 
@@ -654,6 +719,22 @@ impl PrintText for SymbolResult<'_> {
             "{} ({}) @ {path}:{line}{commit}{freshness}{completeness}",
             self.name, self.kind
         );
+        if let Some(deletion) = &self.deletion {
+            let _ = write!(text, "\n  status: DELETED ({})", deletion.basis.as_str());
+            if let Some(sha) = &deletion.deleted_in_commit {
+                let at = deletion
+                    .deleted_at
+                    .as_deref()
+                    .map_or(String::new(), |t| format!(" at {t}"));
+                let _ = write!(text, "\n  deleted in commit: {sha}{at}");
+            }
+            if let Some(sha) = &deletion.scanned_head_commit {
+                let _ = write!(text, "\n  retired by refresh of the tree on: {sha}");
+            }
+            if let Some(tombstone) = &deletion.tombstone_record_id {
+                let _ = write!(text, "\n  tombstone: {tombstone}");
+            }
+        }
         if let Some(visibility) = self.visibility {
             let _ = write!(text, "\n  visibility: {visibility}");
         }

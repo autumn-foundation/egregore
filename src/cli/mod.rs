@@ -7517,6 +7517,14 @@ pub(crate) struct SymbolResult<'a> {
     /// exactly when a cap or selection narrowed the answer.
     #[serde(flatten)]
     completeness: RowCompleteness,
+    /// `deleted` on a row for a symbol the current code no longer has, so a
+    /// deletion stays searchable instead of vanishing. OMITTED on every live
+    /// row, whose shape is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    /// How and where a `deleted` row's symbol was removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion: Option<query::SymbolDeletion>,
 }
 
 /// Resolves the effective corpus mode for a current-state code lane and,
@@ -8934,8 +8942,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     at.map_or_else(
                         || {
                             let recs: &[GraphRecord] = filtered.as_deref().unwrap_or(&records);
+                            let retired_nodes = load_retired_code_nodes_selected(
+                                graph.as_deref(),
+                                data_dir.as_deref(),
+                            )?;
                             query_symbol_all(
                                 recs,
+                                &records,
+                                &retired_nodes,
                                 &name,
                                 format,
                                 &index,

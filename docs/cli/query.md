@@ -655,6 +655,36 @@ flag pair, and the per-category defaults — is documented once in
   `unsupported_combination`). `eg query symbol` discloses the corpus per row
   (it emits bare NDJSON rows); `subsystem`/`context` disclose it on the envelope.
 
+## Deleted symbols stay searchable (`eg query symbol`)
+
+Finding code that used to exist is one of the hardest questions to answer from
+Git alone, so a current-state `eg query symbol <name>` never makes a deletion
+unsearchable. A symbol the current code no longer has is returned as its OWN
+row, after any live rows, marked `"status": "deleted"` and carrying a
+`deletion` object that says how it left:
+
+| `deletion.basis` | Meaning | Fields |
+|---|---|---|
+| `commit` | A recorded commit at or before the stamped HEAD removed it (the same change detection as `eg query lifeline`'s `removed` event). | `deleted_in_commit`, `deleted_at` (the commit's valid time) |
+| `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed). Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
+| `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
+
+The rest of the row is the symbol's LAST recorded version (path, span,
+signature, `git_commit` of that version), so the old code can be located.
+A live row carries neither `status` nor `deletion`, so its shape is unchanged.
+`--format text` prints `status: DELETED (<basis>)` and the deletion fields
+under the row. Deleted rows go through the same `--repo`/`--package`/`--role`
+scoping as live rows; a deleted symbol whose containment edges were retired
+with it may resolve no owning repository, so an unscoped query is the reliable
+way to find it.
+
+The marker appears in the HEAD-anchored (default) and `single_snapshot`
+corpora. `--all-history` already returns every historical version as an
+ordinary row and adds none; `--at`/`--as-of` answer what existed at that point
+and are unchanged. A name that never existed still exits `2`. Records evicted
+with `eg forget-repo` are never surfaced. Other current-state lanes (`deps`,
+`path`, `context`, …) treat a deleted symbol as absent.
+
 ---
 
 ## Trust class (`trust`, issue #114)

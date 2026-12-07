@@ -1374,6 +1374,27 @@ non-source paths never appear. Rows are historical co-change leads — never pro
 dependency, and absence of coupling is not proof of independence. Output is deterministic
 and byte-identical across runs. See `docs/cli/coupling.md`.
 
+### Deleted symbols stay searchable (`eg query symbol`)
+
+`eg query symbol <name>` keeps DELETED code searchable: a symbol the current
+code no longer has comes back as its own row after any live rows, marked
+`"status": "deleted"` with a `deletion` object — `basis: commit`
+(`deleted_in_commit` + `deleted_at`, from the lifeline change detection),
+`basis: refresh` (`eg refresh` retired it from the scanned working tree; cites
+`tombstone_record_id` + `scanned_head_commit`, and claims neither a time nor
+whether the removal is committed, since tombstones carry no clock), or
+`basis: absent_at_head` (no removing commit on record). The row shows the
+symbol's last recorded version; live rows are unchanged. This also fixes `eg
+init` stores, where a refresh-deleted symbol used to answer as LIVE from the
+HEAD commit snapshot (tombstones never suppress history versions): the HEAD
+anchor now treats a code tombstone written after a symbol's last version as
+retiring it, so `deps`/`path`/`context` see it as absent while `--at`/`--as-of`
+are unchanged. Embedded stores drop tombstoned nodes from the serving read, so
+the lane reads them back via `EmbeddedAletheiaSink::read_retired_code_nodes`
+(`codegraph:` only; evicted records never surface). `eg query lifeline` now
+finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
+section of `docs/cli/query.md`.
+
 ### `eg query lifeline` (#96, #215)
 
 `eg query lifeline <symbol>` returns one symbol's chronologically ordered lifecycle events
