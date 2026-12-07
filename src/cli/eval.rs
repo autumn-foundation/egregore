@@ -29,7 +29,7 @@ pub(crate) fn eval_semantic_cmd(
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     // The shared vector index may also hold agent-memory nodes (issue #91). The
@@ -212,7 +212,7 @@ fn build_embedded_relevance_report(
             semantic_relevance_exit("embedding_model_unavailable", &error.to_string())
         });
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .unwrap_or_else(|error| semantic_relevance_exit("store_open_error", &error.to_string()));
 
     // The shared vector index may also hold agent-memory nodes (issue #91); score
@@ -316,7 +316,7 @@ pub(crate) fn eval_memory_recall_cmd(
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     let records = sink

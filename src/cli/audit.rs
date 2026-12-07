@@ -3419,7 +3419,7 @@ pub(crate) fn collect_semantic_input(
     let Some(dir) = data_dir else {
         return SemanticInput::default();
     };
-    let Ok(sink) = EmbeddedAletheiaSink::open_unleased(dir) else {
+    let Ok(sink) = EmbeddedAletheiaSink::open_read_snapshot(dir) else {
         return SemanticInput::Disabled {
             reason: "embedded_store_unavailable",
         };
