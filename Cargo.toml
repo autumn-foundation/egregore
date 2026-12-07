@@ -7,7 +7,7 @@ rust-version = "1.92"
 authors = ["Egregore Contributors"]
 description = "AletheiaDB-backed knowledge graph substrate for agentic software engineering"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/madmax983/aletheia-egregore"
+repository = "https://github.com/autumn-foundation/egregore"
 keywords = ["agents", "codegraph", "knowledge-graph", "aletheiadb"]
 categories = ["development-tools", "parser-implementations"]
 

@@ -2710,7 +2710,7 @@ fn graph_and_data_dir_agree_under_package_scope() {
 /// The epistemic caveat must be the SAME SENTENCE everywhere it is asserted.
 ///
 /// It is stated in five places — the `CrateAttribution` doc comment, the
-/// resolver module docs, `docs/cli/crate-attribution.md`, `CLAUDE.md`, and the
+/// resolver module docs, `docs/cli/crate-attribution.md`, `docs/feature-contracts.md`, and the
 /// `crate_attribution_disclaimer` value on every scoped row. Prose copies drift;
 /// this pins them. Comparison normalizes line wrapping and the sentence-initial
 /// capital, because each site wraps to its own column and two of them open a
@@ -2754,7 +2754,7 @@ fn containment_disclaimer_is_identical_everywhere_it_is_stated() {
         "src/ir.rs",
         "src/crate_attribution.rs",
         "docs/cli/crate-attribution.md",
-        "CLAUDE.md",
+        "docs/feature-contracts.md",
     ] {
         let body = fs::read_to_string(repo_root.join(relative))
             .unwrap_or_else(|_| panic!("{relative} should be readable"));
@@ -4667,7 +4667,11 @@ fn documented_attributed_kinds_match_the_code() {
             "on every path-bearing code-graph node (",
             ")",
         ),
-        ("CLAUDE.md", "Every path-bearing code-graph node (", ")"),
+        (
+            "docs/feature-contracts.md",
+            "Every path-bearing code-graph node (",
+            ")",
+        ),
         (
             "docs/cli/crate-attribution.md",
             "### Which nodes carry it",

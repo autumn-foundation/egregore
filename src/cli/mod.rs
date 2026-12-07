@@ -11695,7 +11695,7 @@ pub(crate) fn symbol_handle_selector(handle: &str) -> crate::graph_index::Select
 /// The epistemic caveat every `--package`-scoped row carries (issue #117).
 ///
 /// Stated verbatim and identically in `docs/cli/crate-attribution.md`, in
-/// `CLAUDE.md`, and on the `CrateAttribution` type. Scoping is the assertion
+/// `docs/feature-contracts.md`, and on the `CrateAttribution` type. Scoping is the assertion
 /// that needs it: an unscoped row's `manifest_repo_relative_path` already names
 /// exactly what the claim rests on.
 pub(crate) const CRATE_ATTRIBUTION_DISCLAIMER: &str = "attribution is nearest-enclosing-manifest directory containment, never proof the file is compiled into that package";
