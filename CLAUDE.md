@@ -2221,7 +2221,7 @@ evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.
-- Do not introduce network crawling or remote repository fetching in the MVP.
+- Do not introduce network crawling or remote repository fetching in the MVP. The one exception is the `eg serve` code feed (ADR 0008): it clones and fetches only the remote that a caller with the serve token names, and never crawls.
 
 ## Expected Verification
 

@@ -105,7 +105,8 @@ pub fn repo_slug(repo: &str) -> Result<String, FeedRequestError> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     if ok(owner) && ok(name) {
-        Ok(format!("{owner}__{name}"))
+        // `+` never occurs in a part, so two names never share a slug.
+        Ok(format!("{owner}+{name}"))
     } else {
         Err(FeedRequestError::BadRepo)
     }
@@ -128,13 +129,32 @@ pub fn check_remote(remote: &str, allow_local: bool) -> Result<(), FeedRequestEr
     }
 }
 
-/// The lines of `next` that `previous` does not hold, in order.
+/// The lines of `next` that `previous` does not hold, in order. The
+/// producer start time takes no part in the comparison.
 #[must_use]
 pub fn new_lines<'a>(previous: &str, next: &'a str) -> Vec<&'a str> {
-    let seen: BTreeSet<&str> = previous.lines().collect();
+    let seen: BTreeSet<String> = previous.lines().map(comparable).collect();
     next.lines()
-        .filter(|line| !line.is_empty() && !seen.contains(line))
+        .filter(|line| !line.is_empty() && !seen.contains(&comparable(line)))
         .collect()
+}
+
+/// A line without its producer start time.
+///
+/// A resumed replay stamps every record with the time of the new head
+/// commit. A record that differs only in that time is not new, so the
+/// feed does not send the whole history again on each update.
+fn comparable(line: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_owned();
+    };
+    if let Some(producer) = value
+        .get_mut("producer")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        producer.remove("producer_started_at");
+    }
+    value.to_string()
 }
 
 /// The last run of one repository.
@@ -444,8 +464,13 @@ mod tests {
 
     #[test]
     fn repo_names_are_owner_slash_name() {
-        assert_eq!(repo_slug("acme/widget").as_deref(), Ok("acme__widget"));
-        assert_eq!(repo_slug("a-b/c_d.e").as_deref(), Ok("a-b__c_d.e"));
+        assert_eq!(repo_slug("acme/widget").as_deref(), Ok("acme+widget"));
+        assert_eq!(repo_slug("a-b/c_d.e").as_deref(), Ok("a-b+c_d.e"));
+        // Two names that a doubled underscore would join to one slug.
+        assert_ne!(
+            repo_slug("acme/team__widget"),
+            repo_slug("acme__team/widget")
+        );
         for bad in [
             "", "acme", "acme/", "/widget", "a/b/c", "../x", "a/..", "a b/c", "a/c;rm",
         ] {
@@ -470,6 +495,16 @@ mod tests {
         assert_eq!(new_lines("", "a\nb\n"), vec!["a", "b"]);
         assert!(new_lines("a\nb\n", "a\nb\n").is_empty());
         assert_eq!(new_lines("a\nb\n", "b\nd\n"), vec!["d"]);
+    }
+
+    #[test]
+    fn a_new_replay_time_alone_sends_nothing() {
+        let old = r#"{"id":"x","producer":{"producer_kind":"history_replay","producer_started_at":"2026-01-01T00:00:00Z"}}"#;
+        let new = r#"{"id":"x","producer":{"producer_kind":"history_replay","producer_started_at":"2026-02-01T00:00:00Z"}}"#;
+        assert!(new_lines(old, new).is_empty());
+        // A real change still goes, with the time it has now.
+        let changed = r#"{"id":"x","summary":"new","producer":{"producer_kind":"history_replay","producer_started_at":"2026-02-01T00:00:00Z"}}"#;
+        assert_eq!(new_lines(old, changed), vec![changed]);
     }
 
     #[test]
