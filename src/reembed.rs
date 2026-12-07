@@ -434,7 +434,14 @@ pub fn load_embedder(
         stage_local_model_dir(dir, &resolved.model_id)?;
         resolved.model_id.strip_prefix("local/").map(local_revision)
     } else {
-        None
+        // The preflight resolved `refs/main` to this snapshot. Pinning its
+        // hash keeps the load in the cache and on the inspected weights.
+        resolved
+            .model_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
     };
     crate::embeddings::aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(crate::embeddings::DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
