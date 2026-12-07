@@ -2059,6 +2059,58 @@ impl std::fmt::Display for DaemonQueryRejection {
 
 impl std::error::Error for DaemonQueryRejection {}
 
+/// The ingest domain of a feed batch, named by the ID prefix of its records
+/// (ADR 0008). A feed never writes the user-context domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FeedDomain {
+    /// `codegraph:` records.
+    Codegraph,
+    /// `agent_memory:v1:` records.
+    AgentMemory,
+    /// `verification:v1:` records.
+    Verification,
+    /// `artifact:v1:` records.
+    Artifact,
+    /// `project:v1:` records.
+    Project,
+    /// `semantic:v1:` records.
+    Semantic,
+    /// `log:v<N>:` records.
+    Log,
+}
+
+impl FeedDomain {
+    /// The domain whose ID prefix `id` carries, if a feed may write it.
+    #[must_use]
+    pub fn of_id(id: &str) -> Option<Self> {
+        [
+            Self::Codegraph,
+            Self::AgentMemory,
+            Self::Verification,
+            Self::Artifact,
+            Self::Project,
+            Self::Semantic,
+            Self::Log,
+        ]
+        .into_iter()
+        .find(|domain| record_id_matches_domain(id, domain.as_str()))
+    }
+
+    /// The domain name the daemon takes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codegraph => "codegraph",
+            Self::AgentMemory => "agent_memory",
+            Self::Verification => "verification",
+            Self::Artifact => "artifact",
+            Self::Project => "project",
+            Self::Semantic => "semantic",
+            Self::Log => "log",
+        }
+    }
+}
+
 /// Client for the local Egregore daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -2194,11 +2246,39 @@ impl DaemonClient {
         )
     }
 
+    /// Sends the records of one feed batch of `eg serve` (ADR 0008) to the
+    /// daemon, under the domain that their record IDs name.
+    ///
+    /// Every record of `records` must carry the ID prefix of `domain`; the
+    /// daemon refuses the batch otherwise. A feed sends each domain of its
+    /// batch in its own call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon rejects the request or cannot be reached.
+    pub fn ingest_feed_records(
+        &self,
+        records: &[GraphRecord],
+        domain: FeedDomain,
+        session_id: &str,
+        idempotency_key: &str,
+    ) -> Result<DaemonIngestResponse> {
+        self.ingest_records_in_domain(
+            records,
+            "zerg-feed",
+            session_id,
+            idempotency_key,
+            DanglingCitationPolicy::RejectBatch,
+            domain.as_str(),
+        )
+    }
+
     /// Sends graph records to the daemon under an explicit ingest domain.
     ///
     /// Private: domain selection is a per-caller-type decision, so each
     /// caller type gets its own hardcoded-domain wrapper (`ingest_records`
-    /// for `codegraph`, `ingest_agent_memory_records` for `agent_memory`).
+    /// for `codegraph`, `ingest_agent_memory_records` for `agent_memory`,
+    /// `ingest_feed_records` for a domain that a feed record ID names).
     ///
     /// # Errors
     ///
@@ -3365,6 +3445,7 @@ const PROJECT_EDGE_LABELS: &[EdgeLabel] = &[
     EdgeLabel::RequestedReviewFrom,
     EdgeLabel::TransitionsReview,
     EdgeLabel::MentionsSymbol,
+    EdgeLabel::ReferencesTask,
 ];
 
 #[allow(clippy::too_many_lines)]
@@ -4183,14 +4264,27 @@ fn validate_project_edge(
                 crate::query::CLOSURE_TARGET_KINDS,
             )?;
         }
+        // docs/schema/project-graph.md: a Task or a GitHub Review touches a
+        // File (#514).
         EdgeLabel::TouchesFile => {
             validate_project_edge_kinds(
                 edge_id,
                 label,
                 source_kind,
-                &[NodeKind::Task],
+                &[NodeKind::Task, NodeKind::Review],
                 target_kind,
                 &[NodeKind::File],
+            )?;
+        }
+        // A GitHub Review references the Task of its issue or PR (#514).
+        EdgeLabel::ReferencesTask => {
+            validate_project_edge_kinds(
+                edge_id,
+                label,
+                source_kind,
+                &[NodeKind::Review],
+                target_kind,
+                &[NodeKind::Task],
             )?;
         }
         // Importer-only Commit-anchor edges: MERGED_AS (Task, #333) and its
@@ -4419,6 +4513,25 @@ fn project_edge(label: EdgeLabel, source: &str, target: &str, summary: &str) -> 
         summary: summary.to_owned(),
         producer: None,
     }
+}
+
+/// Whether `record` is a project edge that the daemon makes itself on ingest.
+///
+/// That is an `EXTERNAL_HANDLE`, `OWNED_BY_TASK` or
+/// `CLOSES_ACCEPTANCE_CRITERION` edge from a project node, which
+/// `validate_project_domain_records` makes from node fields. The importers write these edges too, for an embedded store. The daemon
+/// refuses a batch that holds one, so a feed leaves them to the daemon. The
+/// daemon makes each one from a field that the node must carry, so no edge
+/// is lost.
+#[must_use]
+pub fn is_daemon_synthesized_project_edge(record: &GraphRecord) -> bool {
+    let GraphRecord::Edge { label, source, .. } = record else {
+        return false;
+    };
+    matches!(
+        label,
+        EdgeLabel::ExternalHandle | EdgeLabel::OwnedByTask | EdgeLabel::ClosesAcceptanceCriterion
+    ) && source.starts_with("project:v1:")
 }
 
 fn project_edge_id(label: EdgeLabel, source: &str, target: &str) -> String {
@@ -6772,6 +6885,7 @@ fn record_id_matches_domain(id: &str, domain: &str) -> bool {
         "project" => id.starts_with("project:v1:"),
         "semantic" => id.starts_with("semantic:v1:"),
         "user_context" => id.starts_with("user_context:v1:"),
+        "log" => id.starts_with("log:v"),
         _ => true,
     }
 }
@@ -7270,6 +7384,7 @@ const VALID_AGENT_KINDS: &[&str] = &[
     "claude-code",
     "vantage",
     "rust-swe-agent",
+    "littleguy",
     "human",
     "other",
 ];
@@ -9134,6 +9249,7 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
                     | "project"
                     | "semantic"
                     | "user_context"
+                    | "log"
             ) =>
         {
             return HttpResponse::error_with_id(&request_id, ApiError::invalid_domain());
@@ -13166,6 +13282,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
                     | "project"
                     | "semantic"
                     | "user_context"
+                    | "log"
             ) =>
         {
             return HttpResponse::error_with_id(&request_id, ApiError::invalid_domain());

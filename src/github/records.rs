@@ -886,7 +886,7 @@ fn resolve_file_link(
     };
     match ctx.file_index.get(path).map(Vec::as_slice) {
         Some([file_id]) => {
-            let edge = GraphRecord::edge(
+            let edge = GraphRecord::project_edge(
                 EdgeLabel::TouchesFile,
                 review_id.to_owned(),
                 file_id.clone(),
@@ -1045,7 +1045,9 @@ fn edge_and_pack(
     touches_file: Option<GraphRecord>,
 ) -> Emitted {
     let review_id = review.id().to_owned();
-    let ref_edge = GraphRecord::edge(
+    // A project edge: the daemon takes an evidence label only on a project,
+    // agent-memory or user-context edge (#514).
+    let ref_edge = GraphRecord::project_edge(
         EdgeLabel::ReferencesTask,
         review_id,
         parent_task_id,

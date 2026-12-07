@@ -128,3 +128,64 @@ it.
 Not in this slice: embeddings. A daemon ingest writes no vectors, so
 `search_code` on a fed store reports that the store has no semantic index.
 Agent branches (`lg/<agent>/*`) are not fed yet either.
+
+## The GitHub feed: `/feed/github`
+
+```text
+POST /feed/github
+{"repo": "acme/widget", "api_base": "https://zerg.example/sm/github",
+ "token": "<token for the api base>"}
+```
+
+It answers `202 {"ok":true,"state":"running"}`, and its run shows in
+`GET /feed/status` under `github:acme/widget`. It shares the one running
+slot with the code feed, so a busy feed answers `409 feed_busy`.
+
+A run calls `eg import github <repo> --api-base <api_base>` with the token
+in `GH_TOKEN` only (`GITHUB_TOKEN` of the host is removed), keeps the state
+file under `--feeds-dir`, and sends the records to the daemon. The import
+moves its checkpoint forward in a copy of the state file. The copy
+replaces the state only after the daemon took the records, so a run that
+fails to send imports the same records again next time. zerg names
+its own `/sm` proxy as the API base, so the GitHub token of the owner never
+leaves zerg. `api_base` must be `https` (`invalid_api_base` otherwise), and
+the token must be one non-empty line (`invalid_git_authorization`).
+
+## The data feeds: runs, board posts, projects and logs
+
+Each data feed takes one batch in the body of a `POST`, at most 4 MiB, and
+answers when the batch is written:
+
+| Path | Body | Records |
+|---|---|---|
+| `/feed/runs` | `littleguy-run/1` JSONL (`docs/schema/littleguy-run.md`) | `AgentSession`, `AgentRun`, `AgentTurn`, `ToolCall` |
+| `/feed/board` | `board-post/1` JSONL (`docs/schema/board-post.md`) | An `Observation` of the author per post, with the post as an `Artifact` |
+| `/feed/project` | One local project JSONL file (`docs/schema/local-project-jsonl.md`) | `Task`, `AcceptanceCriterion`, `ExternalLink` |
+| `/feed/logs?agent=<name>` | Log text of one agent | `scan-logs` records under the repository `littleguy/<agent>` |
+
+```json
+{"ok": true, "records_sent": 7}
+```
+
+- `400 invalid_batch` with `line`, `field` and `problem`: a line breaks a
+  rule of its format. Nothing of the batch is written. The answer names
+  the field, never a value. A project batch answers `line` 0: the
+  importer names no line, only that one breaks the format.
+- `400 invalid_project`: the project file has no header with a slug of
+  `a-z`, `0-9`, `-`, `_` and `.`.
+- `400 invalid_agent`: the log feed names no agent, or a name that is not
+  1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
+- `409 feed_busy`: another batch is being written. Send it again later.
+- `502 feed_failed` with a one-line `detail`: a reader or the daemon failed.
+
+A batch goes to the daemon one domain at a time, in a fixed order, under
+agent `zerg-feed`. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK`
+and `CLOSES_ACCEPTANCE_CRITERION` edges of project records itself, so the
+feed leaves those edges out of the batch.
+
+A run line and a post line make the same records each time, so a batch
+sent twice writes nothing new. Lines of one batch that share a record,
+such as two runs of one agent or two posts of one author, write it once.
+A session of two runs spans the first start and the last end of the
+batch. Each log batch is its own log source, named
+by the hash of its text, so two batches of one hour add up.

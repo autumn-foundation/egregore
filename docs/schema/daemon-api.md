@@ -55,7 +55,7 @@ top-level fields:
 | `agent_id`       | string       | yes                 | yes                | Identifies the calling agent |
 | `session_id`     | string       | yes                 | yes                | Identifies the agent session |
 | `idempotency_key`| string       | yes                 | n/a                | Unique per `(agent_id, route)` for ≥ 24 hours |
-| `domain`         | string enum  | yes                 | optional           | `"codegraph"`, `"agent_memory"`, `"verification"`, `"artifact"`, `"project"`, or `"semantic"` |
+| `domain`         | string enum  | yes                 | optional           | `"codegraph"`, `"agent_memory"`, `"verification"`, `"artifact"`, `"project"`, `"semantic"`, `"user_context"`, or `"log"` (record IDs `log:v<N>:`, for the `eg serve` log feed) |
 | `created_at`     | RFC 3339     | yes                 | n/a                | Wall-clock time of the write |
 | `payload`        | object       | yes                 | yes                | Route-specific content |
 
