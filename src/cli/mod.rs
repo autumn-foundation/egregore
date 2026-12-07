@@ -1898,6 +1898,29 @@ pub(crate) enum ImportSource {
         #[arg(long, hide = true)]
         no_backoff: bool,
     },
+    /// Import a `littleguy-run/1` batch into agent-memory JSONL (ADR 0008).
+    ///
+    /// One line per finished run of a littleguy agent, as zerg writes it.
+    /// The format carries no prompt and no tool text. See
+    /// `docs/schema/littleguy-run.md`.
+    LittleguyRuns {
+        /// The batch file.
+        path: PathBuf,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import a `board-post/1` batch into agent-memory JSONL (ADR 0008).
+    ///
+    /// Each post becomes an `Observation` of its author, with the post as
+    /// its provenance. See `docs/schema/board-post.md`.
+    Board {
+        /// The batch file.
+        path: PathBuf,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Import repo-local design docs (ADR/PRD/Plan markdown) as artifact-domain
     /// records (issue #149).
     ///
@@ -7299,6 +7322,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 transaction_time.as_deref(),
                 no_backoff,
             ),
+            ImportSource::LittleguyRuns { path, out } => {
+                import_feed_cmd(FeedFormat::Runs, &path, &out)
+            }
+            ImportSource::Board { path, out } => import_feed_cmd(FeedFormat::Board, &path, &out),
             ImportSource::Docs {
                 repo_root,
                 root,

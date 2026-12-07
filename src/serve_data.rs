@@ -1,0 +1,423 @@
+//! The data feeds of `eg serve` (ADR 0008).
+//!
+//! zerg sends data, never records. Each feed takes one batch in the body
+//! of a `POST`, turns it into records with an Egregore reader, and sends
+//! them to the daemon before it answers. A batch that breaks a rule of its
+//! format writes nothing.
+//!
+//! | Path | Body | Reader |
+//! |---|---|---|
+//! | `/feed/runs` | `littleguy-run/1` JSONL | [`crate::feed_formats::import_littleguy_runs`] |
+//! | `/feed/board` | `board-post/1` JSONL | [`crate::feed_formats::import_board_posts`] |
+//! | `/feed/project` | One local project JSONL file | `eg import-local-tasks` |
+//! | `/feed/logs?agent=<name>` | Log text of one agent | `eg scan-logs` |
+//!
+//! The logs of an agent go under the repository `littleguy/<agent>`, so
+//! `forget-repo` can drop them as one unit. Each batch is its own log
+//! source, named by the hash of its text, so two batches of one hour sum.
+//!
+//! One batch runs at a time. A second batch while one runs answers 409
+//! `feed_busy`, and the caller sends it again later.
+
+use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
+
+use crate::daemon::{DaemonClient, FeedDomain, is_daemon_synthesized_project_edge};
+use crate::ir::GraphRecord;
+
+use crate::feed_formats::{self, FeedLineError};
+use crate::serve_feed::FeedConfig;
+
+/// The path of the run feed.
+pub const FEED_RUNS_PATH: &str = "/feed/runs";
+/// The path of the board feed.
+pub const FEED_BOARD_PATH: &str = "/feed/board";
+/// The path of the project feed.
+pub const FEED_PROJECT_PATH: &str = "/feed/project";
+/// The path of the log feed.
+pub const FEED_LOGS_PATH: &str = "/feed/logs";
+
+/// The longest batch a data feed reads.
+pub const DATA_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The longest error detail an answer carries.
+const DETAIL_MAX_CHARS: usize = 400;
+
+/// One data feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataFeed {
+    /// `littleguy-run/1`.
+    Runs,
+    /// `board-post/1`.
+    Board,
+    /// Local project JSONL.
+    Project,
+    /// Log text of one agent.
+    Logs,
+}
+
+impl DataFeed {
+    /// The feed that serves `path`, if any.
+    #[must_use]
+    pub fn from_path(path: &str) -> Option<Self> {
+        match path {
+            FEED_RUNS_PATH => Some(Self::Runs),
+            FEED_BOARD_PATH => Some(Self::Board),
+            FEED_PROJECT_PATH => Some(Self::Project),
+            FEED_LOGS_PATH => Some(Self::Logs),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Runs => "runs",
+            Self::Board => "board",
+            Self::Project => "project",
+            Self::Logs => "logs",
+        }
+    }
+}
+
+/// Why a batch was not written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataError {
+    /// A line breaks a rule of its format.
+    Invalid(FeedLineError),
+    /// The query or the header of the batch is wrong.
+    BadRequest(&'static str),
+    /// Another batch is running.
+    Busy,
+    /// A reader or the daemon failed. The detail is bounded and one line.
+    Failed(String),
+}
+
+impl DataError {
+    /// The stable code of the error.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "invalid_batch",
+            Self::BadRequest(code) => code,
+            Self::Busy => "feed_busy",
+            Self::Failed(_) => "feed_failed",
+        }
+    }
+}
+
+/// The data feeds of one `eg serve`.
+#[derive(Debug)]
+pub struct DataFeeds {
+    config: FeedConfig,
+    running: Mutex<()>,
+}
+
+impl DataFeeds {
+    /// Data feeds with `config`.
+    #[must_use]
+    pub const fn new(config: FeedConfig) -> Self {
+        Self {
+            config,
+            running: Mutex::new(()),
+        }
+    }
+
+    /// Writes one batch and answers the records sent to the daemon.
+    ///
+    /// `query` is the query string of the request, without `?`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataError`] when the batch is refused or not written.
+    pub fn write(&self, feed: DataFeed, query: &str, body: &str) -> Result<usize, DataError> {
+        let Ok(_guard) = self.running.try_lock() else {
+            return Err(DataError::Busy);
+        };
+        let jsonl = match feed {
+            DataFeed::Runs => feed_formats::import_littleguy_runs(body)
+                .map_err(DataError::Invalid)?
+                .to_jsonl()
+                .map_err(|error| failed(&error.to_string()))?,
+            DataFeed::Board => feed_formats::import_board_posts(body)
+                .map_err(DataError::Invalid)?
+                .to_jsonl()
+                .map_err(|error| failed(&error.to_string()))?,
+            DataFeed::Project => self.project(body)?,
+            DataFeed::Logs => self.logs(query, body)?,
+        };
+        // A key names this batch at this time, not only its records. A
+        // project that goes back to a state it had must be written again.
+        let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let hash = blake3::hash(jsonl.as_bytes()).to_hex().to_string();
+        send_jsonl(
+            &self.config.data_dir,
+            &jsonl,
+            &format!("{}-feed", feed.name()),
+            &format!("{}-feed:{run_id}:{hash}", feed.name()),
+        )
+        .map_err(|error| failed(&error))
+    }
+
+    /// Reads one local project JSONL file with `eg import-local-tasks`.
+    fn project(&self, body: &str) -> Result<String, DataError> {
+        let slug = project_slug(body)?;
+        let root = self.config.feeds_dir.join("project");
+        let tasks = root.join(".egregore").join("tasks");
+        std::fs::create_dir_all(&tasks).map_err(|error| failed(&format!("tasks dir: {error}")))?;
+        let file = tasks.join(format!("{slug}.jsonl"));
+        std::fs::write(&file, body).map_err(|error| failed(&format!("write: {error}")))?;
+        let out = root.join(format!("{slug}.graph.jsonl"));
+        run(
+            Command::new(&self.config.eg)
+                .arg("import-local-tasks")
+                .arg(&file)
+                .arg("--out")
+                .arg(&out)
+                .arg("--repo-root")
+                .arg(&root),
+            "eg import-local-tasks",
+        )?;
+        read_and_remove(&out)
+    }
+
+    /// Reads the log text of one agent with `eg scan-logs`.
+    fn logs(&self, query: &str, body: &str) -> Result<String, DataError> {
+        let agent = query_agent(query)?;
+        if body.contains('\0') {
+            return Err(DataError::BadRequest("invalid_log"));
+        }
+        let root = self.config.feeds_dir.join("logs");
+        let dir = root.join(&agent);
+        std::fs::create_dir_all(&dir).map_err(|error| failed(&format!("logs dir: {error}")))?;
+        let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
+        let log = dir.join(format!("{}.log", &hash[..16]));
+        std::fs::write(&log, body).map_err(|error| failed(&format!("write: {error}")))?;
+        let out = dir.join(format!("{}.graph.jsonl", &hash[..16]));
+        let scanned = run(
+            Command::new(&self.config.eg)
+                .arg("scan-logs")
+                .arg(&log)
+                .arg("--repo-path")
+                .arg(&root)
+                .arg("--repo-id-override")
+                .arg(format!("littleguy/{agent}"))
+                .arg("--out")
+                .arg(&out),
+            "eg scan-logs",
+        );
+        let _ = std::fs::remove_file(&log);
+        scanned?;
+        read_and_remove(&out)
+    }
+}
+
+/// Sends the records of a JSONL batch to the daemon that owns `data_dir`,
+/// one call per domain, and answers the records sent.
+///
+/// The domains go in a fixed order, so an edge that crosses domains finds
+/// the node it names when the node is in the same batch.
+///
+/// # Errors
+///
+/// Returns a one-line reason when a line is not a record, a record ID names
+/// no domain a feed may write, or the daemon refuses a record.
+pub fn send_jsonl(
+    data_dir: &Path,
+    jsonl: &str,
+    session_id: &str,
+    key: &str,
+) -> Result<usize, String> {
+    let mut groups: BTreeMap<FeedDomain, Vec<GraphRecord>> = BTreeMap::new();
+    for (index, line) in jsonl.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: GraphRecord = serde_json::from_str(line)
+            .map_err(|_| format!("line {} is not a graph record", index + 1))?;
+        if is_daemon_synthesized_project_edge(&record) {
+            continue;
+        }
+        let domain = FeedDomain::of_id(record.id())
+            .ok_or_else(|| format!("line {} names no domain a feed may write", index + 1))?;
+        groups.entry(domain).or_default().push(record);
+    }
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let client = DaemonClient::from_data_dir(data_dir).map_err(|error| error.to_string())?;
+    let mut sent = 0;
+    for (domain, records) in &groups {
+        let response = client
+            .ingest_feed_records(
+                records,
+                *domain,
+                session_id,
+                &format!("{key}:{}", domain.as_str()),
+            )
+            .map_err(|error| error.to_string())?;
+        if response.failed > 0 {
+            let reason = response
+                .failures
+                .first()
+                .map(|failure| failure.message.clone())
+                .unwrap_or_default();
+            return Err(format!(
+                "the daemon refused {} {} records: {reason}",
+                response.failed,
+                domain.as_str()
+            ));
+        }
+        sent += records.len();
+    }
+    Ok(sent)
+}
+
+/// The project slug of a local project JSONL file, from its header line.
+///
+/// # Errors
+///
+/// Returns `invalid_project` when the first line is not a header with a
+/// slug of 1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
+pub fn project_slug(body: &str) -> Result<String, DataError> {
+    let refused = DataError::BadRequest("invalid_project");
+    let first = body
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| refused.clone())?;
+    let header: serde_json::Value = serde_json::from_str(first).map_err(|_| refused.clone())?;
+    if header.get("kind").and_then(serde_json::Value::as_str) != Some("header") {
+        return Err(refused);
+    }
+    let slug = header
+        .get("project_slug")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let ok = (1..=64).contains(&slug.len())
+        && slug != "."
+        && slug != ".."
+        && slug.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        });
+    if ok {
+        Ok(slug.to_owned())
+    } else {
+        Err(refused)
+    }
+}
+
+/// The agent named by `agent=<name>` in a query string.
+///
+/// # Errors
+///
+/// Returns `invalid_agent` when the query names no agent, or a name that
+/// is not 1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
+pub fn query_agent(query: &str) -> Result<String, DataError> {
+    let mut agents = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("agent="));
+    match (agents.next(), agents.next()) {
+        (Some(agent), None)
+            if feed_formats::agent_name_ok(agent) && agent != "." && agent != ".." =>
+        {
+            Ok(agent.to_owned())
+        }
+        _ => Err(DataError::BadRequest("invalid_agent")),
+    }
+}
+
+fn read_and_remove(path: &Path) -> Result<String, DataError> {
+    let text = std::fs::read_to_string(path).map_err(|error| failed(&format!("read: {error}")));
+    let _ = std::fs::remove_file(path);
+    text
+}
+
+fn failed(detail: &str) -> DataError {
+    let clean: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    DataError::Failed(clean.trim().chars().take(DETAIL_MAX_CHARS).collect())
+}
+
+fn run(command: &mut Command, what: &str) -> Result<String, DataError> {
+    let output = command
+        .output()
+        .map_err(|error| failed(&format!("{what}: {error}")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        // stderr of a reader names a field or a path, never a batch value.
+        Err(failed(&format!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_name_their_feeds() {
+        assert_eq!(DataFeed::from_path("/feed/runs"), Some(DataFeed::Runs));
+        assert_eq!(DataFeed::from_path("/feed/board"), Some(DataFeed::Board));
+        assert_eq!(
+            DataFeed::from_path("/feed/project"),
+            Some(DataFeed::Project)
+        );
+        assert_eq!(DataFeed::from_path("/feed/logs"), Some(DataFeed::Logs));
+        assert_eq!(DataFeed::from_path("/feed/code"), None);
+        assert_eq!(DataFeed::from_path("/feed/runs/x"), None);
+    }
+
+    #[test]
+    fn the_log_feed_needs_one_safe_agent_name() {
+        assert_eq!(query_agent("agent=vesper").as_deref(), Ok("vesper"));
+        assert_eq!(query_agent("x=1&agent=a-b_c.d").as_deref(), Ok("a-b_c.d"));
+        for bad in [
+            "",
+            "agent=",
+            "agent=..",
+            "agent=a/b",
+            "agent=A",
+            "agent=a&agent=b",
+            "agent=a%2Fb",
+        ] {
+            assert_eq!(
+                query_agent(bad),
+                Err(DataError::BadRequest("invalid_agent")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_project_feed_needs_a_header_with_a_safe_slug() {
+        let ok = r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#;
+        assert_eq!(project_slug(ok).as_deref(), Ok("inbox"));
+        for bad in [
+            "",
+            "not json",
+            r#"{"kind":"task","project_slug":"inbox"}"#,
+            r#"{"kind":"header","project_slug":"../x"}"#,
+            r#"{"kind":"header","project_slug":".."}"#,
+            r#"{"kind":"header","project_slug":"In Box"}"#,
+            r#"{"kind":"header"}"#,
+        ] {
+            assert_eq!(
+                project_slug(bad),
+                Err(DataError::BadRequest("invalid_project")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_detail_is_bounded_and_one_line() {
+        let DataError::Failed(detail) = failed(&"x\n".repeat(1_000)) else {
+            unreachable!()
+        };
+        assert!(detail.chars().count() <= DETAIL_MAX_CHARS);
+        assert!(!detail.contains('\n'));
+    }
+}

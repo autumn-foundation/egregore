@@ -886,7 +886,15 @@ Stateless, JSON responses. `POST /feed/code` (serve token) clones or
 fetches a named repository into `--feeds-dir`, replays it with
 `scan-history --resume-from`, and sends only the new JSONL lines to the
 daemon; `GET /feed/status` reports the last run per repository. The git
-credential travels in `GIT_CONFIG_*` env only. See `docs/cli/serve.md`.
+credential travels in `GIT_CONFIG_*` env only. `POST /feed/github` runs `eg
+import github` against the API base zerg names (token in `GH_TOKEN` only).
+The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`
+(`board-post/1`), `/feed/project` (local project JSONL) and
+`/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
+one batch each, all or nothing, one daemon call per record domain (the
+daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
+import board` read the two new formats offline. See `docs/cli/serve.md`,
+`docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence
@@ -2221,7 +2229,7 @@ evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.
-- Do not introduce network crawling or remote repository fetching in the MVP. The one exception is the `eg serve` code feed (ADR 0008): it clones and fetches only the remote that a caller with the serve token names, and never crawls.
+- Do not introduce network crawling or remote repository fetching in the MVP. The exceptions are the `eg serve` code and GitHub feeds (ADR 0008): they fetch only the remote or API base that a caller with the serve token names, and never crawl.
 
 ## Expected Verification
 

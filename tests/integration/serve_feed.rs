@@ -339,3 +339,272 @@ fn a_failed_clone_is_reported_without_the_credential() {
     assert_eq!(run["state"], "failed", "{run}");
     assert!(!run.to_string().contains("secret-git-credential"), "{run}");
 }
+
+// ── Data feeds ────────────────────────────────────────────────────────────────
+
+const RUN: &str = r#"{"format":"littleguy-run/1","agent":"vesper","session":"chat-42","run":"4bf92f35","trigger":"chat","started_at":"2026-12-07T10:00:00Z","finished_at":"2026-12-07T10:01:30Z","outcome":"error","tools":[{"name":"board__post","calls":2,"errors":1},{"name":"run_code","calls":1}],"error_kinds":["tool_error"]}"#;
+
+const POST: &str = r#"{"format":"board-post/1","board":"widget","thread":"t-12","post":"p-40","author":"vesper","at":"2026-12-07T10:02:00Z","text":"The parser change broke the empty-input case."}"#;
+
+fn post_data(index: &Index, path: &str, body: &str) -> (u16, Value) {
+    let response = match ureq::post(&format!("{}{path}", index.base))
+        .set("Authorization", &format!("Bearer {TOKEN}"))
+        .send_string(body)
+    {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("transport error: {error}"),
+    };
+    let status = response.status();
+    let value = serde_json::from_str(&response.into_string().expect("body")).expect("json");
+    (status, value)
+}
+
+/// The count of stored versions of `kind` in the store, read from a copy.
+fn count(index: &Index, kind: &str) -> u64 {
+    let output = Command::new(cargo_bin("eg"))
+        .args(["inspect", "--data-dir"])
+        .arg(&index.data_dir)
+        .output()
+        .expect("inspect runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("contains no Egregore records") {
+        return 0;
+    }
+    assert!(output.status.success(), "{stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("inspect json");
+    let prefix = format!("{kind} v");
+    report["domain_counts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|classes| classes.values())
+        .filter_map(Value::as_object)
+        .flat_map(|counts| counts.iter())
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .filter_map(|(_, n)| n.as_u64())
+        .sum()
+}
+
+#[test]
+fn runs_and_posts_are_written_once_however_often_they_come() {
+    let index = start();
+    let (status, reply) = post_data(&index, "/feed/runs", RUN);
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply["records_sent"].as_u64().unwrap_or(0) > 0, "{reply}");
+    let (status, reply) = post_data(&index, "/feed/board", POST);
+    assert_eq!(status, 200, "{reply}");
+    // A batch sent again writes the same records, not new ones.
+    let (status, _) = post_data(&index, "/feed/runs", RUN);
+    assert_eq!(status, 200);
+    let (status, _) = post_data(&index, "/feed/board", POST);
+    assert_eq!(status, 200);
+    assert_eq!(count(&index, "AgentRun"), 1);
+    assert_eq!(count(&index, "ToolCall"), 2);
+    assert_eq!(count(&index, "Observation"), 1);
+    assert_eq!(count(&index, "Artifact"), 1);
+}
+
+#[test]
+fn a_batch_that_breaks_a_rule_writes_nothing() {
+    let index = start();
+    let bad = RUN.replace("\"outcome\":\"error\"", "\"outcome\":\"maybe\"");
+    let (status, reply) = post_data(&index, "/feed/runs", &format!("{RUN}\n{bad}"));
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_batch");
+    assert_eq!(reply["error"]["line"], 2);
+    assert_eq!(reply["error"]["field"], "outcome");
+    let (status, reply) = post_data(&index, "/feed/board", "{\"format\":\"board-post/1\"}");
+    assert_eq!(
+        (status, reply["error"]["field"].as_str()),
+        (400, Some("board"))
+    );
+    assert_eq!(count(&index, "AgentRun"), 0);
+}
+
+#[test]
+fn the_logs_of_an_agent_become_error_signatures() {
+    let index = start();
+    let log = "2026-12-07T10:00:00Z WARN lg::engine: model call failed: timeout after 30s\n\
+               2026-12-07T10:05:00Z ERROR lg::tools: tool board__post failed: 429\n";
+    let (status, reply) = post_data(&index, "/feed/logs?agent=vesper", log);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "ErrorSignature"), 2);
+    // A second batch of the same hour is its own log source.
+    let (status, _) = post_data(
+        &index,
+        "/feed/logs?agent=vesper",
+        "2026-12-07T10:20:00Z WARN lg::engine: model call failed: timeout after 41s\n",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(count(&index, "LogSource"), 2);
+    for query in ["", "?agent=../x", "?agent=Vesper"] {
+        let (status, reply) = post_data(&index, &format!("/feed/logs{query}"), log);
+        assert_eq!(
+            (status, reply["error"]["code"].as_str()),
+            (400, Some("invalid_agent"))
+        );
+    }
+}
+
+#[test]
+fn an_inbox_project_becomes_tasks() {
+    let index = start();
+    let project = concat!(
+        r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"open","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+    );
+    let (status, reply) = post_data(&index, "/feed/project", project);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "Task"), 1);
+    let (status, reply) = post_data(&index, "/feed/project", "{\"kind\":\"task\"}");
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_project"))
+    );
+}
+
+#[test]
+fn a_github_feed_never_echoes_its_token() {
+    let index = start();
+    let github = |body: &Value| {
+        send(
+            ureq::post(&format!("{}/feed/github", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            Some(body),
+        )
+    };
+    let (status, reply) = github(&json!({
+        "repo": "acme/widget", "api_base": "http://example.com", "token": "t",
+    }));
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_api_base"))
+    );
+    let (status, reply) = github(&json!({
+        "repo": "acme/widget", "api_base": "https://x.example", "token": "",
+    }));
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_git_authorization"))
+    );
+    // Nothing listens on port 1, so the run fails.
+    let (status, reply) = github(&json!({
+        "repo": "acme/widget", "api_base": "http://127.0.0.1:1", "token": "secret-github-token",
+    }));
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    let run = loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["github:acme/widget"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["state"], "failed", "{run}");
+    assert!(!run.to_string().contains("secret-github-token"), "{run}");
+}
+
+/// A GitHub API on loopback that answers one issue and one pull request
+/// under `/proxy`, and keeps the `Authorization` of each request.
+fn mock_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}/proxy", listener.local_addr().expect("addr"));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut first = String::new();
+            if reader.read_line(&mut first).is_err() {
+                continue;
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.trim_end().strip_prefix("Authorization: ") {
+                    log.lock().expect("log").push(value.to_owned());
+                }
+            }
+            let path = path.strip_prefix("/proxy").unwrap_or("/");
+            let body = if path.starts_with("/repos/acme/widget/issues?") {
+                json!([{
+                    "number": 1, "title": "Empty input breaks the parser", "body": "Body.",
+                    "state": "open", "labels": [], "assignees": [], "user": {"login": "mark"},
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+                    "html_url": "https://github.com/acme/widget/issues/1"
+                }])
+                .to_string()
+            } else if path.starts_with("/repos/acme/widget/pulls?") {
+                json!([{
+                    "number": 7, "title": "Fix the empty input", "body": "PR body.",
+                    "state": "open", "draft": false, "labels": [], "assignees": [],
+                    "user": {"login": "vesper"},
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+                    "head": {"ref": "lg/vesper/empty", "sha": "abc123"},
+                    "base": {"ref": "main", "sha": "def456"},
+                    "html_url": "https://github.com/acme/widget/pull/7"
+                }])
+                .to_string()
+            } else if path == "/repos/acme/widget" {
+                json!({ "full_name": "acme/widget" }).to_string()
+            } else {
+                "[]".to_owned()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\
+                 X-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: 9999999999\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (base, seen)
+}
+
+#[test]
+fn a_github_feed_imports_through_the_named_api_base() {
+    let index = start();
+    let (api_base, seen) = mock_github();
+    let (status, reply) = send(
+        ureq::post(&format!("{}/feed/github", index.base))
+            .set("Authorization", &format!("Bearer {TOKEN}")),
+        Some(&json!({ "repo": "acme/widget", "api_base": api_base, "token": "zerg-index-token" })),
+    );
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    let run = loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["github:acme/widget"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(run["records_sent"].as_u64().unwrap_or(0) > 0, "{run}");
+    assert!(count(&index, "Task") >= 2, "an issue and a pull request");
+    let seen = seen.lock().expect("log").clone();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|value| value == "Bearer zerg-index-token"),
+        "{seen:?}"
+    );
+}

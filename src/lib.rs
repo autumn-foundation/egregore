@@ -52,6 +52,8 @@ pub mod evidence_freshness;
 pub mod evidence_link_audit;
 /// Versioned SOC2 control->evidence-class catalog loader, validator, and hash-pin (issue #337).
 pub mod evidence_pack;
+/// The run and board post formats that zerg feeds to an index (ADR 0008).
+pub mod feed_formats;
 /// Operator-facing logical retraction of persisted records (issue #231).
 pub mod forget;
 /// Read-only store freshness classification (issue #82).
@@ -149,6 +151,8 @@ pub mod semantic_confidence;
 pub mod semantic_eval;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_feed;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).

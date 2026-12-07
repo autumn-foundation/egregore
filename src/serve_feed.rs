@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 /// The path that starts a code feed run.
 pub const FEED_CODE_PATH: &str = "/feed/code";
 
+/// The path that starts a GitHub feed run.
+pub const FEED_GITHUB_PATH: &str = "/feed/github";
+
 /// The path that reports feed runs.
 pub const FEED_STATUS_PATH: &str = "/feed/status";
 
@@ -58,6 +61,20 @@ pub struct CodeFeedRequest {
     pub git_authorization: Option<String>,
 }
 
+/// One request to feed the issues, pull requests and reviews of a GitHub
+/// repository, through `eg import github`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GithubFeedRequest {
+    /// `owner/name` on GitHub.
+    pub repo: String,
+    /// The REST API base. zerg names its own proxy, so the GitHub token of
+    /// the owner stays in zerg.
+    pub api_base: String,
+    /// The token for the API base. It reaches `eg import github` through
+    /// `GH_TOKEN` only, and is never stored or echoed.
+    pub token: String,
+}
+
 /// Why a feed request is refused before it runs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FeedRequestError {
@@ -70,6 +87,9 @@ pub enum FeedRequestError {
     /// The credential holds a line break.
     #[error("git_authorization must be one line")]
     BadAuthorization,
+    /// The API base is not an allowed URL.
+    #[error("api_base must be an https URL")]
+    BadApiBase,
 }
 
 impl FeedRequestError {
@@ -80,6 +100,7 @@ impl FeedRequestError {
             Self::BadRepo => "invalid_repo",
             Self::BadRemote => "invalid_remote",
             Self::BadAuthorization => "invalid_git_authorization",
+            Self::BadApiBase => "invalid_api_base",
         }
     }
 }
@@ -126,6 +147,23 @@ pub fn check_remote(remote: &str, allow_local: bool) -> Result<(), FeedRequestEr
         Ok(())
     } else {
         Err(FeedRequestError::BadRemote)
+    }
+}
+
+/// Checks an API base. `https` is always allowed; plain `http` to a
+/// loopback address only when the server allows local remotes (tests).
+///
+/// # Errors
+///
+/// Returns [`FeedRequestError::BadApiBase`] otherwise.
+pub fn check_api_base(api_base: &str, allow_local: bool) -> Result<(), FeedRequestError> {
+    let printable = !api_base.is_empty() && !api_base.chars().any(char::is_control);
+    let https = api_base.starts_with("https://") && !api_base.contains('@');
+    let local = allow_local && api_base.starts_with("http://127.0.0.1:");
+    if printable && (https || local) {
+        Ok(())
+    } else {
+        Err(FeedRequestError::BadApiBase)
     }
 }
 
@@ -253,6 +291,34 @@ impl Feeds {
             Ok(slug) => slug,
             Err(error) => return Started::Refused(error),
         };
+        let key = request.repo.clone();
+        self.spawn(key, move |config| run_code_feed(config, &request, &slug))
+    }
+
+    /// Starts a GitHub feed run on a blocking thread. Its status is under
+    /// `github:<owner>/<name>`.
+    pub fn start_github(self: &Arc<Self>, request: GithubFeedRequest) -> Started {
+        let checked = repo_slug(&request.repo).and_then(|slug| {
+            check_api_base(&request.api_base, self.config.allow_local_remotes)?;
+            if request.token.is_empty() || request.token.chars().any(char::is_control) {
+                return Err(FeedRequestError::BadAuthorization);
+            }
+            Ok(slug)
+        });
+        let slug = match checked {
+            Ok(slug) => slug,
+            Err(error) => return Started::Refused(error),
+        };
+        let key = format!("github:{}", request.repo);
+        self.spawn(key, move |config| run_github_feed(config, &request, &slug))
+    }
+
+    /// Runs `job` on its own thread when no other feed runs, and keeps its
+    /// outcome under `key`.
+    fn spawn<F>(self: &Arc<Self>, key: String, job: F) -> Started
+    where
+        F: FnOnce(&FeedConfig) -> Result<(String, usize), String> + Send + 'static,
+    {
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -262,7 +328,7 @@ impl Feeds {
         }
         let started_at = now();
         self.record(
-            &request.repo,
+            &key,
             FeedRun {
                 state: "running",
                 started_at: started_at.clone(),
@@ -274,13 +340,12 @@ impl Feeds {
         );
         let feeds = Arc::clone(self);
         std::thread::spawn(move || {
-            let outcome = run_code_feed(&feeds.config, &request, &slug);
-            let run = match outcome {
+            let run = match job(&feeds.config) {
                 Ok((head, sent)) => FeedRun {
                     state: "done",
                     started_at,
                     finished_at: Some(now()),
-                    head: Some(head),
+                    head: Some(head).filter(|head| !head.is_empty()),
                     records_sent: Some(sent),
                     error: None,
                 },
@@ -293,7 +358,7 @@ impl Feeds {
                     error: Some(bounded(&error)),
                 },
             };
-            feeds.record(&request.repo, run);
+            feeds.record(&key, run);
             feeds.busy.store(false, Ordering::Release);
         });
         Started::Running
@@ -477,6 +542,49 @@ fn run_code_feed(
     Ok((head, lines.len()))
 }
 
+/// One GitHub feed run. Answers an empty head and the records sent.
+fn run_github_feed(
+    config: &FeedConfig,
+    request: &GithubFeedRequest,
+    slug: &str,
+) -> Result<(String, usize), String> {
+    let dir = config.feeds_dir.join("github");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("feeds dir: {error}"))?;
+    let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let out = dir.join(format!("{slug}.jsonl"));
+    let state = dir.join(format!("{slug}.state.json"));
+    let _ = std::fs::remove_file(&out);
+    run(
+        Command::new(&config.eg)
+            .args(["import", "github"])
+            .arg(&request.repo)
+            .arg("--out")
+            .arg(&out)
+            .arg("--state-file")
+            .arg(&state)
+            .arg("--api-base")
+            .arg(&request.api_base)
+            // Only the token of the request. A token of the host never
+            // goes to the API base that a caller names.
+            .env_remove("GITHUB_TOKEN")
+            .env("GH_TOKEN", &request.token),
+        "eg import github",
+    )?;
+    let body = std::fs::read_to_string(&out).unwrap_or_default();
+    let lines = body.lines().filter(|line| !line.trim().is_empty()).count();
+    let sent = if lines > 0 {
+        let key = format!(
+            "github-feed:{slug}:{run_id}:{}",
+            blake3::hash(body.as_bytes()).to_hex()
+        );
+        crate::serve_data::send_jsonl(&config.data_dir, &body, "github-feed", &key)?
+    } else {
+        0
+    };
+    let _ = std::fs::remove_file(&out);
+    Ok((String::new(), sent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +614,16 @@ mod tests {
         assert!(check_remote("https://user:pw@x/y", false).is_err());
         assert!(check_remote("ssh://x/y", true).is_err());
         assert!(check_remote("https://x/y\nz", false).is_err());
+    }
+
+    #[test]
+    fn api_bases_are_https_unless_local_is_allowed() {
+        assert!(check_api_base("https://zerg.example/sm/github", false).is_ok());
+        assert!(check_api_base("http://127.0.0.1:9/x", false).is_err());
+        assert!(check_api_base("http://127.0.0.1:9/x", true).is_ok());
+        assert!(check_api_base("http://example.com/x", true).is_err());
+        assert!(check_api_base("https://u:p@x/y", false).is_err());
+        assert!(check_api_base("", false).is_err());
     }
 
     #[test]

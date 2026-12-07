@@ -340,6 +340,7 @@ const VALID_AGENT_KINDS: &[&str] = &[
     "claude-code",
     "vantage",
     "rust-swe-agent",
+    "littleguy",
     "human",
     "other",
 ];

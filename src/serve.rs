@@ -38,7 +38,8 @@ use rmcp::transport::streamable_http_server::{
 };
 
 use crate::mcp::{EgregoreMcpServer, ServedPins};
-use crate::serve_feed::{CodeFeedRequest, FeedConfig, Feeds, Started};
+use crate::serve_data::{DataError, DataFeed, DataFeeds};
+use crate::serve_feed::{CodeFeedRequest, FeedConfig, Feeds, GithubFeedRequest, Started};
 
 /// The environment variable that holds the serve token.
 pub const SERVE_TOKEN_ENV: &str = "EGREGORE_SERVE_TOKEN";
@@ -110,9 +111,13 @@ pub enum Gate {
     Unauthorized,
     /// Any other path.
     NotFound,
-    /// `/feed/code` or `/feed/status` with the right token. Agents never
-    /// reach these: zerg forwards only MCP calls to an index.
+    /// `/feed/code`, `/feed/github` or `/feed/status` with the right
+    /// token. Agents never reach these: zerg forwards only MCP calls to an
+    /// index.
     Feed,
+    /// A data feed with the right token: `/feed/runs`, `/feed/board`,
+    /// `/feed/project` or `/feed/logs`.
+    Data(DataFeed),
 }
 
 /// The header that carries the serve token when `Authorization` belongs
@@ -141,9 +146,11 @@ pub fn gate(path: &str, presented: Option<&[u8]>, token: &str) -> Gate {
     if path == HEALTH_PATH {
         return Gate::Health;
     }
-    let feed =
-        path == crate::serve_feed::FEED_CODE_PATH || path == crate::serve_feed::FEED_STATUS_PATH;
-    if path != MCP_PATH && !feed {
+    let feed = path == crate::serve_feed::FEED_CODE_PATH
+        || path == crate::serve_feed::FEED_GITHUB_PATH
+        || path == crate::serve_feed::FEED_STATUS_PATH;
+    let data = DataFeed::from_path(path);
+    if path != MCP_PATH && !feed && data.is_none() {
         return Gate::NotFound;
     }
     let Some(presented) = presented else {
@@ -155,6 +162,8 @@ pub fn gate(path: &str, presented: Option<&[u8]>, token: &str) -> Gate {
         Gate::Unauthorized
     } else if feed {
         Gate::Feed
+    } else if let Some(data) = data {
+        Gate::Data(data)
     } else {
         Gate::Mcp
     }
@@ -233,14 +242,24 @@ async fn feed(request: Request<Incoming>, feeds: Arc<Feeds>) -> Response<ServeBo
     if request.method() != http::Method::POST {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     }
+    let path = request.uri().path().to_owned();
     let limited = http_body_util::Limited::new(request.into_body(), FEED_BODY_MAX_BYTES);
     let Ok(body) = limited.collect().await else {
         return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     };
-    let Ok(parsed) = serde_json::from_slice::<CodeFeedRequest>(&body.to_bytes()) else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_feed");
+    let bytes = body.to_bytes();
+    let started = if path == crate::serve_feed::FEED_GITHUB_PATH {
+        let Ok(parsed) = serde_json::from_slice::<GithubFeedRequest>(&bytes) else {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_feed");
+        };
+        feeds.start_github(parsed)
+    } else {
+        let Ok(parsed) = serde_json::from_slice::<CodeFeedRequest>(&bytes) else {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_feed");
+        };
+        feeds.start(parsed)
     };
-    match feeds.start(parsed) {
+    match started {
         Started::Running => json_response(
             StatusCode::ACCEPTED,
             &serde_json::json!({ "ok": true, "state": "running" }),
@@ -250,11 +269,62 @@ async fn feed(request: Request<Incoming>, feeds: Arc<Feeds>) -> Response<ServeBo
     }
 }
 
+async fn data_feed(
+    request: Request<Incoming>,
+    feed: DataFeed,
+    data: Arc<DataFeeds>,
+) -> Response<ServeBody> {
+    if request.method() != http::Method::POST {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    }
+    let query = request.uri().query().unwrap_or_default().to_owned();
+    let limited =
+        http_body_util::Limited::new(request.into_body(), crate::serve_data::DATA_BODY_MAX_BYTES);
+    let Ok(body) = limited.collect().await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+    };
+    let Ok(text) = String::from_utf8(body.to_bytes().to_vec()) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_batch");
+    };
+    let written = tokio::task::spawn_blocking(move || data.write(feed, &query, &text)).await;
+    match written {
+        Ok(Ok(records)) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "ok": true, "records_sent": records }),
+        ),
+        Ok(Err(DataError::Invalid(line))) => json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_batch",
+                    "line": line.line,
+                    "field": line.field,
+                    "problem": line.problem,
+                },
+            }),
+        ),
+        Ok(Err(DataError::Busy)) => error_response(StatusCode::CONFLICT, "feed_busy"),
+        Ok(Err(error @ DataError::BadRequest(_))) => {
+            error_response(StatusCode::BAD_REQUEST, error.code())
+        }
+        Ok(Err(DataError::Failed(detail))) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &serde_json::json!({
+                "ok": false,
+                "error": { "code": "feed_failed", "detail": detail },
+            }),
+        ),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "feed_failed"),
+    }
+}
+
 async fn route(
     request: Request<Incoming>,
     token: Arc<str>,
     mcp: StreamableHttpService<EgregoreMcpServer, NeverSessionManager>,
     feeds: Arc<Feeds>,
+    data: Arc<DataFeeds>,
 ) -> Result<Response<ServeBody>, Infallible> {
     let presented = presented_token(request.headers());
     match gate(request.uri().path(), presented, &token) {
@@ -266,6 +336,7 @@ async fn route(
         Gate::Unauthorized => Ok(error_response(StatusCode::UNAUTHORIZED, "unauthorized")),
         Gate::Mcp => Ok(mcp.handle(request).await),
         Gate::Feed => Ok(feed(request, feeds).await),
+        Gate::Data(kind) => Ok(data_feed(request, kind, data).await),
     }
 }
 
@@ -294,12 +365,14 @@ async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
     println!("{}", serde_json::json!({ "listening": bound.to_string() }));
     let token: Arc<str> = Arc::from(token);
     let mcp = mcp_service(config);
-    let feeds = Arc::new(Feeds::new(FeedConfig {
+    let feed_config = FeedConfig {
         data_dir: config.data_dir.clone(),
         feeds_dir: config.feeds_dir.clone(),
         allow_local_remotes: config.allow_local_remotes,
         eg: std::env::current_exe().context("failed to find the eg binary")?,
-    }));
+    };
+    let data = Arc::new(DataFeeds::new(feed_config.clone()));
+    let feeds = Arc::new(Feeds::new(feed_config));
     loop {
         let (stream, _peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -311,9 +384,16 @@ async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
         let token = Arc::clone(&token);
         let mcp = mcp.clone();
         let feeds = Arc::clone(&feeds);
+        let data = Arc::clone(&data);
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |request| {
-                route(request, Arc::clone(&token), mcp.clone(), Arc::clone(&feeds))
+                route(
+                    request,
+                    Arc::clone(&token),
+                    mcp.clone(),
+                    Arc::clone(&feeds),
+                    Arc::clone(&data),
+                )
             });
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             if let Err(error) = builder
@@ -420,6 +500,21 @@ mod tests {
             gate("/feed/status", Some(good.as_bytes()), TOKEN),
             Gate::Feed
         );
+        assert_eq!(gate("/feed/github", None, TOKEN), Gate::Unauthorized);
+        assert_eq!(
+            gate("/feed/github", Some(good.as_bytes()), TOKEN),
+            Gate::Feed
+        );
+        for (path, feed) in [
+            ("/feed/runs", DataFeed::Runs),
+            ("/feed/board", DataFeed::Board),
+            ("/feed/project", DataFeed::Project),
+            ("/feed/logs", DataFeed::Logs),
+        ] {
+            assert_eq!(gate(path, None, TOKEN), Gate::Unauthorized, "{path}");
+            assert_eq!(gate(path, Some(b"wrong"), TOKEN), Gate::Unauthorized);
+            assert_eq!(gate(path, Some(good.as_bytes()), TOKEN), Gate::Data(feed));
+        }
     }
 
     #[test]

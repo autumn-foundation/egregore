@@ -89,6 +89,7 @@ schema version bump):
 | `claude-code` | Anthropic Claude Code |
 | `vantage` | Internal Vantage agent |
 | `rust-swe-agent` | rust-swe-agent trajectory importer |
+| `littleguy` | A littleguy agent of a zerg fleet (ADR 0008 feeds and `eg serve` writes) |
 | `human` | Human operator writing directly |
 | `other` | Any other agent kind |
 
