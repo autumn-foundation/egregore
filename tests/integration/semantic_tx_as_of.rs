@@ -130,6 +130,48 @@ fn rows(run: &AsOfRun) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Largest score gap allowed between an as-of row and the matching present row.
+///
+/// Since `AletheiaDB` 0.4.0 (upstream ADR-0072) an as-of search over a small
+/// snapshot scans it exactly, while the present answer comes from the live
+/// HNSW. Both compute cosine in `f32` but in a different order, so a score can
+/// differ in its last bits (observed: about 2e-7). Ranking, rows, and every
+/// other field must still match exactly.
+#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
+const AS_OF_SCORE_TOLERANCE: f64 = 1e-5;
+
+/// Asserts that two answers rank the same rows in the same order, with every
+/// field equal except `score`, which may differ by [`AS_OF_SCORE_TOLERANCE`].
+#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
+fn assert_same_ranking(as_of: &AsOfRun, present: &AsOfRun, context: &str) {
+    let (as_of, present) = (rows(as_of), rows(present));
+    assert_eq!(as_of.len(), present.len(), "{context}: row count differs");
+    for (index, (left, right)) in as_of.iter().zip(&present).enumerate() {
+        let score = |row: &serde_json::Value| {
+            row["score"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{context}: row {index} has no numeric score"))
+        };
+        let gap = (score(left) - score(right)).abs();
+        assert!(
+            gap <= AS_OF_SCORE_TOLERANCE,
+            "{context}: row {index} score gap {gap} exceeds {AS_OF_SCORE_TOLERANCE}"
+        );
+        let without_score = |row: &serde_json::Value| {
+            let mut row = row.clone();
+            if let Some(object) = row.as_object_mut() {
+                object.remove("score");
+            }
+            row
+        };
+        assert_eq!(
+            without_score(left),
+            without_score(right),
+            "{context}: row {index} differs"
+        );
+    }
+}
+
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 #[test]
 #[allow(clippy::too_many_lines)] // One end-to-end story: ingest, re-embed twice, query the past.
@@ -181,8 +223,8 @@ fn tx_as_of_answers_the_stores_past_after_an_in_place_reembed() {
     assert_eq!(present_b.code, 0, "{}", present_b.stderr);
     assert!(!rows(&present_b).is_empty());
 
-    // Nothing changed since the pin, so the as-of answer ranks identically and
-    // leads with its disclosure line.
+    // Nothing changed since the pin, so the as-of answer ranks identically (scores
+    // within `AS_OF_SCORE_TOLERANCE`) and leads with its disclosure line.
     let as_of_b = query(&hf_home, &data_dir, &past_model, Some(&while_b));
     assert_eq!(as_of_b.code, 0, "{}", as_of_b.stderr);
     let lines = as_of_b.lines();
@@ -196,7 +238,11 @@ fn tx_as_of_answers_the_stores_past_after_an_in_place_reembed() {
     );
     assert!(lines[1].get("embedding_provenance").is_some());
     assert!(lines[2].get("confidence").is_some());
-    assert_eq!(rows(&as_of_b), rows(&present_b));
+    assert_same_ranking(
+        &as_of_b,
+        &present_b,
+        "as-of with nothing changed since the pin",
+    );
 
     // Re-embed IN PLACE under model C: the present now belongs to C.
     reembed(&hf_home, &data_dir, &present_model);
@@ -211,10 +257,10 @@ fn tx_as_of_answers_the_stores_past_after_an_in_place_reembed() {
     let untouched = fingerprint(&data_dir);
     let past_b = query(&hf_home, &data_dir, &past_model, Some(&while_b));
     assert_eq!(past_b.code, 0, "{}", past_b.stderr);
-    assert_eq!(
-        rows(&past_b),
-        rows(&present_b),
-        "the temporal index must rank the vectors B wrote, overwritten in place since"
+    assert_same_ranking(
+        &past_b,
+        &present_b,
+        "the temporal index must rank the vectors B wrote, overwritten in place since",
     );
     let past_c = query(&hf_home, &data_dir, &present_model, Some(&while_b));
     assert_eq!(

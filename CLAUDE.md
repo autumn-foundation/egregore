@@ -71,7 +71,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 
 ## Dependency pins to respect
 
-- Egregore links **`AletheiaDB` 0.3.0**. Do not downgrade a store after 0.3.0 has written to it. See `docs/cli/store-upgrade.md`.
+- Egregore links **`AletheiaDB` 0.4.0**. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`.
 - `Cargo.lock` pins `hf-xet` / `xet-*` to 1.6.0 because 1.7+ needs Rust 1.95, above the toolchain pin. Keep that pin until the toolchain is bumped.
 - Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - The ingest preflight interner cap and the store's `max_interned_strings` both come from `adapters::preflight::MAX_INTERNED_STRINGS`; keep them one constant.
