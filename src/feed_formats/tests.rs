@@ -266,3 +266,36 @@ fn a_post_line_that_breaks_a_rule_names_its_field() {
     let twice = import_board_posts(&format!("{POST}\n{POST}")).expect_err("twice");
     assert_eq!((twice.line, twice.field.as_str()), (2, "post"));
 }
+
+/// Each record ID appears once in `graph`, as the daemon takes a batch
+/// only when no ID repeats with another payload.
+fn assert_ids_unique(graph: &Graph) {
+    let mut seen = BTreeSet::new();
+    for record in graph.records() {
+        assert!(seen.insert(record.id().to_owned()), "{} twice", record.id());
+    }
+}
+
+#[test]
+fn two_runs_of_one_session_write_one_agent_and_one_session_that_spans_both() {
+    let second = RUN
+        .replace("4bf92f35", "5c0a1b2d")
+        .replace("10:00:00Z", "09:00:00Z")
+        .replace("10:01:30Z", "11:00:00Z");
+    let graph = import_littleguy_runs(&format!("{RUN}\n{second}")).expect("valid runs");
+    assert_ids_unique(&graph);
+    assert_eq!(nodes(&graph, NodeKind::AgentRun).len(), 2);
+    let sessions = nodes(&graph, NodeKind::AgentSession);
+    assert_eq!(sessions.len(), 1);
+    let value = serde_json::to_value(sessions[0]).unwrap();
+    assert_eq!(value["observed_at"], "2026-12-07T09:00:00Z");
+    assert_eq!(value["ingested_at"], "2026-12-07T11:00:00Z");
+}
+
+#[test]
+fn two_posts_of_one_author_write_one_agent() {
+    let second = POST.replace("p-40", "p-41");
+    let graph = import_board_posts(&format!("{POST}\n{second}")).expect("valid posts");
+    assert_ids_unique(&graph);
+    assert_eq!(nodes(&graph, NodeKind::Agent).len(), 1);
+}

@@ -10,7 +10,7 @@
 //! breaks a rule writes nothing. Every record of a line is a function of
 //! that line alone, so a batch sent twice writes the same records.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,6 +61,12 @@ pub struct FeedLineError {
 }
 
 impl FeedLineError {
+    /// An error of the whole batch, with no one line to name: line 0.
+    #[must_use]
+    pub fn batch(field: impl Into<String>, problem: &'static str) -> Self {
+        Self::new(0, field, problem)
+    }
+
     fn new(line: usize, field: impl Into<String>, problem: &'static str) -> Self {
         Self {
             line,
@@ -337,9 +343,11 @@ impl RunCtx<'_> {
 /// Returns the first line that breaks a rule of the format.
 pub fn import_littleguy_runs(text: &str) -> Result<Graph, FeedLineError> {
     let lines = parse_lines::<RunLine>(text)?;
-    let mut graph = Graph::new();
     let mut seen = BTreeSet::new();
-    for (number, run, canonical) in &lines {
+    // A session spans the runs of the batch: its first start and its last
+    // end. So each run writes the same session node.
+    let mut spans: BTreeMap<(&str, &str), (Bound<'_>, Bound<'_>)> = BTreeMap::new();
+    for (number, run, _) in &lines {
         check_run(*number, run)?;
         check(
             seen.insert((run.agent.clone(), run.run.clone())),
@@ -347,12 +355,57 @@ pub fn import_littleguy_runs(text: &str) -> Result<Graph, FeedLineError> {
             "run",
             "appears twice for this agent",
         )?;
-        push_run(&mut graph, run, canonical);
+        let start = (
+            instant(*number, "started_at", &run.started_at)?,
+            run.started_at.as_str(),
+        );
+        let end = (
+            instant(*number, "finished_at", &run.finished_at)?,
+            run.finished_at.as_str(),
+        );
+        spans
+            .entry((run.agent.as_str(), run.session.as_str()))
+            .and_modify(|(first, last)| {
+                if start.0 < first.0 {
+                    *first = start;
+                }
+                if end.0 > last.0 {
+                    *last = end;
+                }
+            })
+            .or_insert((start, end));
     }
-    Ok(graph)
+    let mut graph = Graph::new();
+    for (_, run, canonical) in &lines {
+        let span = spans
+            .get(&(run.agent.as_str(), run.session.as_str()))
+            .map_or(
+                (run.started_at.as_str(), run.finished_at.as_str()),
+                |(first, last)| (first.1, last.1),
+            );
+        push_run(&mut graph, run, canonical, span);
+    }
+    Ok(unique(&graph))
 }
 
-fn push_run(graph: &mut Graph, run: &RunLine, canonical: &str) {
+/// A parsed time with the text it came from.
+type Bound<'a> = (chrono::DateTime<chrono::FixedOffset>, &'a str);
+
+/// `graph` with each record once. Two lines of one batch share records,
+/// such as the agent of two runs or the author of two posts. Each copy is
+/// the same record, and the daemon refuses a batch that repeats an ID.
+fn unique(graph: &Graph) -> Graph {
+    let mut seen = BTreeSet::new();
+    let mut out = Graph::new();
+    for record in graph.records() {
+        if seen.insert(record.id().to_owned()) {
+            out.push(record.clone());
+        }
+    }
+    out
+}
+
+fn push_run(graph: &mut Graph, run: &RunLine, canonical: &str, session_span: (&str, &str)) {
     let agent_id = agent_memory_stable_id(&["node", "agent", &run.agent, LITTLEGUY_AGENT_KIND]);
     let session_id = agent_memory_stable_id(&[
         "node",
@@ -395,9 +448,9 @@ fn push_run(graph: &mut Graph, run: &RunLine, canonical: &str) {
         "agent_id": run.agent,
         "agent_kind": LITTLEGUY_AGENT_KIND,
         "session_id": run.session,
-        // A later run of the session writes a newer version of the node.
-        "observed_at": run.started_at,
-        "ingested_at": run.finished_at,
+        // A later batch of the session writes a newer version of the node.
+        "observed_at": session_span.0,
+        "ingested_at": session_span.1,
         "summary": format!("AgentSession {} of {}", run.session, run.agent),
         "domain": "agent_memory",
         "importer_id": RUN_IMPORTER_ID,
@@ -577,7 +630,7 @@ pub fn import_board_posts(text: &str) -> Result<Graph, FeedLineError> {
         )?;
         push_post(&mut graph, *number, post)?;
     }
-    Ok(graph)
+    Ok(unique(&graph))
 }
 
 fn push_post(graph: &mut Graph, number: usize, post: &PostLine) -> Result<(), FeedLineError> {

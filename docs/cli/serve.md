@@ -143,7 +143,10 @@ slot with the code feed, so a busy feed answers `409 feed_busy`.
 
 A run calls `eg import github <repo> --api-base <api_base>` with the token
 in `GH_TOKEN` only (`GITHUB_TOKEN` of the host is removed), keeps the state
-file under `--feeds-dir`, and sends the records to the daemon. zerg names
+file under `--feeds-dir`, and sends the records to the daemon. The import
+moves its checkpoint forward in a copy of the state file. The copy
+replaces the state only after the daemon took the records, so a run that
+fails to send imports the same records again next time. zerg names
 its own `/sm` proxy as the API base, so the GitHub token of the owner never
 leaves zerg. `api_base` must be `https` (`invalid_api_base` otherwise), and
 the token must be one non-empty line (`invalid_git_authorization`).
@@ -166,7 +169,8 @@ answers when the batch is written:
 
 - `400 invalid_batch` with `line`, `field` and `problem`: a line breaks a
   rule of its format. Nothing of the batch is written. The answer names
-  the field, never a value.
+  the field, never a value. A project batch answers `line` 0: the
+  importer names no line, only that one breaks the format.
 - `400 invalid_project`: the project file has no header with a slug of
   `a-z`, `0-9`, `-`, `_` and `.`.
 - `400 invalid_agent`: the log feed names no agent, or a name that is not
@@ -180,5 +184,8 @@ and `CLOSES_ACCEPTANCE_CRITERION` edges of project records itself, so the
 feed leaves those edges out of the batch.
 
 A run line and a post line make the same records each time, so a batch
-sent twice writes nothing new. Each log batch is its own log source, named
+sent twice writes nothing new. Lines of one batch that share a record,
+such as two runs of one agent or two posts of one author, write it once.
+A session of two runs spans the first start and the last end of the
+batch. Each log batch is its own log source, named
 by the hash of its text, so two batches of one hour add up.

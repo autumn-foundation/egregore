@@ -176,7 +176,17 @@ impl DataFeeds {
                 .arg(&root),
             "eg import-local-tasks",
         )?;
-        read_and_remove(&out)
+        let _ = std::fs::remove_file(&file);
+        let jsonl = read_and_remove(&out)?;
+        // The importer skips a line that breaks the format and writes a
+        // `Diagnostic` for it. A feed writes all of a batch or none of it.
+        if has_diagnostic(&jsonl) {
+            return Err(DataError::Invalid(FeedLineError::batch(
+                "task",
+                "a line breaks the local project format",
+            )));
+        }
+        Ok(jsonl)
     }
 
     /// Reads the log text of one agent with `eg scan-logs`.
@@ -322,6 +332,14 @@ pub fn query_agent(query: &str) -> Result<String, DataError> {
         }
         _ => Err(DataError::BadRequest("invalid_agent")),
     }
+}
+
+/// Whether `jsonl` holds a `Diagnostic` node.
+fn has_diagnostic(jsonl: &str) -> bool {
+    jsonl.lines().any(|line| {
+        serde_json::from_str::<GraphRecord>(line)
+            .is_ok_and(|record| record.node_kind_name() == Some("Diagnostic"))
+    })
 }
 
 fn read_and_remove(path: &Path) -> Result<String, DataError> {

@@ -553,15 +553,49 @@ fn run_github_feed(
     let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let out = dir.join(format!("{slug}.jsonl"));
     let state = dir.join(format!("{slug}.state.json"));
+    // The import moves its checkpoint forward in its state file. A copy
+    // takes that step, and the copy becomes the state only after the
+    // daemon took the records. So a failed send imports the same records
+    // again on the next run.
+    let staged = dir.join(format!("{slug}.state.next.json"));
     let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&staged);
+    if state.exists() {
+        std::fs::copy(&state, &staged).map_err(|error| format!("state copy: {error}"))?;
+    }
+    let result = import_and_send(config, request, (&out, &staged), slug, run_id);
+    let _ = std::fs::remove_file(&out);
+    match result {
+        Ok(sent) => {
+            if staged.exists() {
+                std::fs::rename(&staged, &state).map_err(|error| format!("state: {error}"))?;
+            }
+            Ok((String::new(), sent))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(error)
+        }
+    }
+}
+
+/// Imports one repository into `out` with the state file `state`, and
+/// sends its records to the daemon. Answers the records sent.
+fn import_and_send(
+    config: &FeedConfig,
+    request: &GithubFeedRequest,
+    (out, state): (&Path, &Path),
+    slug: &str,
+    run_id: i64,
+) -> Result<usize, String> {
     run(
         Command::new(&config.eg)
             .args(["import", "github"])
             .arg(&request.repo)
             .arg("--out")
-            .arg(&out)
+            .arg(out)
             .arg("--state-file")
-            .arg(&state)
+            .arg(state)
             .arg("--api-base")
             .arg(&request.api_base)
             // Only the token of the request. A token of the host never
@@ -570,19 +604,16 @@ fn run_github_feed(
             .env("GH_TOKEN", &request.token),
         "eg import github",
     )?;
-    let body = std::fs::read_to_string(&out).unwrap_or_default();
+    let body = std::fs::read_to_string(out).unwrap_or_default();
     let lines = body.lines().filter(|line| !line.trim().is_empty()).count();
-    let sent = if lines > 0 {
-        let key = format!(
-            "github-feed:{slug}:{run_id}:{}",
-            blake3::hash(body.as_bytes()).to_hex()
-        );
-        crate::serve_data::send_jsonl(&config.data_dir, &body, "github-feed", &key)?
-    } else {
-        0
-    };
-    let _ = std::fs::remove_file(&out);
-    Ok((String::new(), sent))
+    if lines == 0 {
+        return Ok(0);
+    }
+    let key = format!(
+        "github-feed:{slug}:{run_id}:{}",
+        blake3::hash(body.as_bytes()).to_hex()
+    );
+    crate::serve_data::send_jsonl(&config.data_dir, &body, "github-feed", &key)
 }
 
 #[cfg(test)]

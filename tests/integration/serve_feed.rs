@@ -404,6 +404,19 @@ fn runs_and_posts_are_written_once_however_often_they_come() {
 }
 
 #[test]
+fn a_batch_with_two_runs_of_one_session_or_two_posts_of_one_author_is_written() {
+    let index = start();
+    let second = RUN.replace("4bf92f35", "5c0a1b2d");
+    let (status, reply) = post_data(&index, "/feed/runs", &format!("{RUN}\n{second}"));
+    assert_eq!(status, 200, "{reply}");
+    let other = POST.replace("p-40", "p-41");
+    let (status, reply) = post_data(&index, "/feed/board", &format!("{POST}\n{other}"));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "AgentRun"), 2);
+    assert_eq!(count(&index, "Observation"), 2);
+}
+
+#[test]
 fn a_batch_that_breaks_a_rule_writes_nothing() {
     let index = start();
     let bad = RUN.replace("\"outcome\":\"error\"", "\"outcome\":\"maybe\"");
@@ -456,6 +469,16 @@ fn an_inbox_project_becomes_tasks() {
     );
     let (status, reply) = post_data(&index, "/feed/project", project);
     assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "Task"), 1);
+    // A task line that breaks the format refuses the whole batch.
+    let broken = format!("{project}{{\"kind\":\"task\",\"local_id\":\"proposal-8\"}}\n");
+    let broken = broken.replace("proposal-7", "proposal-9");
+    let (status, reply) = post_data(&index, "/feed/project", &broken);
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_batch")),
+        "{reply}"
+    );
     assert_eq!(count(&index, "Task"), 1);
     let (status, reply) = post_data(&index, "/feed/project", "{\"kind\":\"task\"}");
     assert_eq!(
@@ -617,4 +640,64 @@ fn a_github_feed_imports_through_the_named_api_base() {
         seen.iter().all(|value| value == "Bearer zerg-index-token"),
         "{seen:?}"
     );
+}
+
+/// Runs one GitHub feed through `api_base` and answers its finished run.
+fn github_run(index: &Index, api_base: &str) -> Value {
+    let (status, reply) = send(
+        ureq::post(&format!("{}/feed/github", index.base))
+            .set("Authorization", &format!("Bearer {TOKEN}")),
+        Some(&json!({ "repo": "acme/widget", "api_base": api_base, "token": "zerg-index-token" })),
+    );
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["github:acme/widget"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_github_import_that_the_daemon_did_not_take_is_imported_again() {
+    let index = start();
+    let (api_base, _) = mock_github();
+    let daemon = |verb: &str| {
+        let status = Command::new(cargo_bin("egregore"))
+            .args(["daemon", verb])
+            .args(if verb == "start" {
+                &["--port", "0"][..]
+            } else {
+                &[][..]
+            })
+            .arg("--data-dir")
+            .arg(&index.data_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("daemon runs");
+        assert!(status.success(), "daemon {verb}");
+    };
+    daemon("stop");
+    let failed = github_run(&index, &api_base);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    daemon("start");
+    let started = Instant::now();
+    while active_metadata(&index.data_dir).unwrap_or(None).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "daemon ready");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // The failed run kept no checkpoint, so the issue and the pull request
+    // come again and reach the store.
+    let done = github_run(&index, &api_base);
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(count(&index, "Task") >= 2, "{done}");
 }
