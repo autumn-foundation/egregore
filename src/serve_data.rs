@@ -216,7 +216,18 @@ impl DataFeeds {
         );
         let _ = std::fs::remove_file(&log);
         scanned?;
-        read_and_remove(&out)
+        let jsonl = read_and_remove(&out)?;
+        // `scan-logs` writes the repository ID on each log record but no
+        // `Repository` node. Without the node no selector finds the
+        // repository, so `forget-repo` could not drop the logs.
+        let identity = crate::identity::compute_repository_identity(
+            &root,
+            Some(&format!("littleguy/{agent}")),
+        );
+        let (_, repository) = crate::repository_record_from_identity(&identity);
+        let line = serde_json::to_string(&repository)
+            .map_err(|error| failed(&format!("repository record: {error}")))?;
+        Ok(format!("{line}\n{jsonl}"))
     }
 }
 

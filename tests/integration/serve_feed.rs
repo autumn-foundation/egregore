@@ -449,6 +449,29 @@ fn the_logs_of_an_agent_become_error_signatures() {
     );
     assert_eq!(status, 200);
     assert_eq!(count(&index, "LogSource"), 2);
+    // The logs of an agent are one repository, so forget-repo can drop them.
+    assert!(count(&index, "Repository") >= 1);
+    let plan = Command::new(cargo_bin("eg"))
+        .args([
+            "forget-repo",
+            "littleguy/vesper",
+            "--reason",
+            "test",
+            "--data-dir",
+        ])
+        .arg(&index.data_dir)
+        .output()
+        .expect("forget-repo runs");
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&plan.stdout).expect("plan json");
+    assert!(
+        plan["planned"]["by_domain"]["log"].as_u64().unwrap_or(0) > 0,
+        "{plan}"
+    );
     for query in ["", "?agent=../x", "?agent=Vesper"] {
         let (status, reply) = post_data(&index, &format!("/feed/logs{query}"), log);
         assert_eq!(
