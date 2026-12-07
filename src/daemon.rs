@@ -8545,23 +8545,6 @@ fn file_has_pending(file: &IdempotencyFile) -> bool {
         .any(|entry| matches!(entry, IdempotencyEntry::Pending { .. }))
 }
 
-/// Copies a directory tree (store snapshot for read-only inspection).
-fn copy_store_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_store_tree(&from, &to)?;
-        } else if file_type.is_file() {
-            fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
-}
-
 /// Builds a [`WriteReceiptScan`] from an already-read file plus a store view.
 ///
 /// `open_sink` is invoked only when the file has at least one pending entry.
@@ -8627,10 +8610,10 @@ pub fn scan_write_receipts(
                 // Inspect the store through a throwaway read-only copy so the
                 // original store bytes are never touched. The tempdir guard is
                 // held across classification, then dropped (no leak).
-                let temp = tempfile::tempdir()
+                let temp = crate::adapters::read_copy::ReadCopyDir::claim(data_dir)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
                 let copy_root = temp.path().join("store");
-                copy_store_tree(data_dir, &copy_root)
+                crate::adapters::read_copy::copy_store_tree(data_dir, &copy_root)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
                 let sink = EmbeddedAletheiaSink::open_unleased(&copy_root)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;

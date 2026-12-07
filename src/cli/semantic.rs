@@ -570,7 +570,7 @@ pub(crate) fn query_semantic(
 
     validate_existing_embedded_store(data_dir)?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     // Repository attribution requires the store topology, not just the vector
@@ -805,9 +805,10 @@ fn query_semantic_as_of(
 
     let exit_code = {
         // Declared before the sink so it is dropped AFTER it.
-        let copy = tempfile::tempdir().context("failed to create a temporary store copy")?;
+        let copy = crate::adapters::read_copy::ReadCopyDir::claim(data_dir)
+            .context("failed to create a temporary store copy")?;
         let copy_root = copy.path().join("store");
-        crate::cli::records::copy_dir_recursive(data_dir, &copy_root).with_context(|| {
+        crate::adapters::read_copy::copy_store_tree(data_dir, &copy_root).with_context(|| {
             format!(
                 "failed to copy store {} for a transaction-time read",
                 data_dir.display()
@@ -1781,7 +1782,7 @@ pub(crate) fn query_semantic_memory(
 ) -> Result<()> {
     validate_existing_embedded_store(data_dir)?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     let records = sink
@@ -2397,7 +2398,7 @@ pub(crate) fn query_semantic_context(
 ) -> Result<()> {
     validate_existing_embedded_store(data_dir)?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     let records = sink

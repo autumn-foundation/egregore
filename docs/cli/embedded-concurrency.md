@@ -84,9 +84,39 @@ Read-only commands do not take the write lease. Commands documented as
 strictly read-only (`eg freshness`, `eg evidence-freshness`, `eg audit
 citations --data-dir`, `eg audit memory --data-dir`) read a throwaway
 **snapshot copy** of the store, so they succeed even while a live writer holds
-the original's lease and never mutate the store they inspect. Reads of a store
-under active write require this snapshot access; reading the live directory
-in place is only guaranteed between writes.
+the original's lease and never mutate the store they inspect.
+
+Every other `--data-dir` read (`eg query …`, `eg eval`, `eg similar`, `eg
+audit …`) reads the same kind of private copy. AletheiaDB has no read-only
+open: opening a store replays its write-ahead log and persists index files
+into the directory it opened. Before this rule, a query that opened the live
+directory while an ingest, refresh, or daemon was writing it had two processes
+rewriting the same index files, and a store left that way failed every later
+read with `read-back verification failed`. The copy is taken under the write
+lease when it is free (best effort, never blocking); the read then replays and
+persists only inside its own temporary directory, which is deleted when the
+read ends. `tests/integration/read_snapshot.rs` pins that a query over a store
+with an un-replayed WAL tail leaves every store byte unchanged.
+
+A store path that does not exist reads as an empty store and is not created.
+
+Copies live under a per-user private directory,
+`<temp>/egregore-read-copies-<uid>` on Unix (mode 0700; refused if it is a
+symlink or another user's) and `<temp>/egregore-read-copies` on Windows. Each
+read claims the lowest free slot `<store hash>-<n>` by taking an OS file lock
+on `<store hash>-<n>.lock`, holds it for the read, and removes the copy when
+it finishes. Many refusals end through `std::process::exit`, which skips that
+cleanup, so every claim also deletes the copy of any slot whose lock is free:
+the OS releases the lock however the process ended, crashes included. At most
+one abandoned copy per recently refused read survives until the next read.
+Slot names are stable rather than random because the engine prints some load
+diagnostics with the opened path, and those must stay byte-identical across
+runs. The zero-byte lock files are never deleted.
+
+`EmbeddedAletheiaSink::open_unleased` is reserved for a private copy or a
+directory whose write lease the caller holds; reads go through
+`EmbeddedAletheiaSink::open_read_snapshot` (or `readonly_audit_store` for the
+inspect/export/audit lanes, which share the same copy directory).
 
 ## Guarantees under the concurrent-writer fixture
 

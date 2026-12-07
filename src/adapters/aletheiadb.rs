@@ -469,6 +469,62 @@ impl NodeLookupIndex {
     }
 }
 
+/// A read-only [`EmbeddedAletheiaSink`] over a private copy of a store,
+/// from [`EmbeddedAletheiaSink::open_read_snapshot`]. Dereferences to the
+/// sink; dropping it closes the sink, then removes the copy.
+pub struct StoreReadSnapshot {
+    // Field order is drop order: the sink must close (and finish any
+    // background persistence) before its directory is removed.
+    sink: EmbeddedAletheiaSink,
+    _copy: super::read_copy::ReadCopyDir,
+}
+
+impl std::ops::Deref for StoreReadSnapshot {
+    type Target = EmbeddedAletheiaSink;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sink
+    }
+}
+
+/// Copies the store at `data_dir` into a private temporary directory, holding
+/// the write lease for the duration when it is free. Returns the temporary
+/// directory guard and the copied store root.
+fn copy_store_for_read(data_dir: &Path) -> AdapterResult<(super::read_copy::ReadCopyDir, PathBuf)> {
+    let rejected = |message: String| AdapterError::Rejected {
+        record_id: "embedded-store".to_owned(),
+        message,
+    };
+    let copy = super::read_copy::ReadCopyDir::claim(data_dir)
+        .map_err(|e| rejected(format!("failed to create a temporary store copy: {e}")))?;
+    let root = copy.path().join("store");
+    if !data_dir.exists() {
+        // A store that does not exist yet reads as an empty one, as a direct
+        // open would, without creating the operator's directory as a side
+        // effect of a read.
+        return Ok((copy, root));
+    }
+    if !data_dir.is_dir() {
+        return Err(rejected(format!(
+            "embedded store {} is not a directory",
+            data_dir.display()
+        )));
+    }
+    // Best effort: a held lease (a live writer) or an I/O failure taking it
+    // (read-only media) still proceeds, because the live directory is never
+    // opened either way.
+    let _lease = crate::daemon::StoreLease::try_acquire(data_dir)
+        .ok()
+        .flatten();
+    super::read_copy::copy_store_tree(data_dir, &root).map_err(|e| {
+        rejected(format!(
+            "failed to copy store {} for a read-only open: {e}",
+            data_dir.display()
+        ))
+    })?;
+    Ok((copy, root))
+}
+
 impl EmbeddedAletheiaSink {
     /// Opens an embedded `AletheiaDB` store rooted at `data_dir` and acquires
     /// the Egregore store lease.
@@ -494,9 +550,41 @@ impl EmbeddedAletheiaSink {
         Self::open_inner(data_dir, Some(lease))
     }
 
+    /// Opens a store WITHOUT the write lease, IN PLACE.
+    ///
+    /// `AletheiaDB` has no read-only open: opening replays the WAL and its
+    /// background persistence rewrites the index files under `data_dir`. So
+    /// this is only sound over a directory nothing else can be writing — a
+    /// private copy, or a store whose lease the caller already holds. Every
+    /// read of an operator's store goes through [`Self::open_read_snapshot`]
+    /// instead: opening the live directory while a writer (an ingest, a
+    /// refresh, a running daemon) works in it let both persist the same files
+    /// at once and left the store permanently unreadable.
     pub(crate) fn open_unleased(data_dir: impl AsRef<Path>) -> AdapterResult<Self> {
         let data_dir = data_dir.as_ref();
         Self::open_inner(data_dir, None)
+    }
+
+    /// Opens a read-only view of `data_dir` over a PRIVATE COPY of the store,
+    /// so the read never writes into the operator's directory.
+    ///
+    /// The copy is taken while holding the write lease when it is free, so
+    /// no writer can start halfway through it. When another writer holds the
+    /// lease the copy is still taken (the live store is never opened, so it
+    /// cannot be damaged), but it may catch that writer mid-write; such a
+    /// read can fail or miss the in-flight records — route reads that must
+    /// run alongside a writer through the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Rejected`] when `data_dir` is not a directory,
+    /// the copy fails, or the copied store cannot be opened.
+    pub(crate) fn open_read_snapshot(
+        data_dir: impl AsRef<Path>,
+    ) -> AdapterResult<StoreReadSnapshot> {
+        let (copy, root) = copy_store_for_read(data_dir.as_ref())?;
+        let sink = Self::open_inner(&root, None)?;
+        Ok(StoreReadSnapshot { sink, _copy: copy })
     }
 
     /// Opens an unleased, read-only view of the store AS OF commit time
