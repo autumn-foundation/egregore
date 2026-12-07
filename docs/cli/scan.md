@@ -114,6 +114,28 @@ appear in `skipped_by_extension`, so coverage percentages are not diluted:
 A file tracked under `target/` is excluded exactly like an untracked one: it
 never enters `files_walked` or the skip tally, and never becomes a graph node.
 
+### Skipped source files
+
+A file in an indexed language that cannot be extracted is SKIPPED, never an
+abort of the scan: it gets no `File` node, is tallied under its extension in
+`skipped_by_extension`, and is named by one `Diagnostic` whose `name` is the
+skip class. `eg scan-history` records the same class per commit, and
+`eg refresh` caches it like any other file.
+
+| `name` | Cause |
+|---|---|
+| `unreadable_source` | the file could not be read |
+| `non_utf8_source` | the bytes are not valid UTF-8 |
+| `unparseable_source` | Tree-sitter's parse root is not the language's file root |
+| `syntax_too_deep` | the file parses, but its syntax tree nests deeper than `MAX_SYNTAX_DEPTH` (512) levels |
+
+`syntax_too_deep` exists because the extractors walk the tree recursively: a
+generated file with, say, a 10 000-term `1 + 1 + …` expression or thousands of
+nested scopes used to overflow the stack and abort the whole process. Trees
+deeper than 96 levels (`INLINE_SYNTAX_DEPTH`; hand-written code stays well
+below) are walked on a dedicated large-stack thread and extract normally up to
+the 512 cap.
+
 ### Determinism
 
 The `ScanCoverage` node (with a fixed transaction time) and the stderr summary

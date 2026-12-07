@@ -35,6 +35,7 @@ mod criteria_coverage;
 mod cross_file_calls;
 mod cross_file_constructs;
 mod daemon;
+mod deep_syntax_scan;
 mod deps;
 mod deterministic_scan;
 mod doc_ingest;
