@@ -5,7 +5,7 @@ code-graph `Symbol` nodes, emitting `FRAME_RESOLVES_TO` edges (issue #322).
 
 Given a log graph (from [`scan-logs`](scan-logs.md)) whose `ErrorSignature`
 records carry structured backtrace frames, plus a code graph (from
-[`scan`](../../CLAUDE.md)), this command binds each frame to a code-graph target
+[`scan`](scan.md)), this command binds each frame to a code-graph target
 and mints one `FRAME_RESOLVES_TO` edge per bound frame — each labeled with a
 closed-set `frame_resolution` and a zero-based `frame_index`, and mirrored by an
 `EvidenceLink` on the `ErrorSignature`.
