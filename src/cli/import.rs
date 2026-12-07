@@ -482,9 +482,8 @@ pub(crate) fn resolve_components_in_filesystem_order(
                 resolved.push(name);
                 // Nonexistent components never test as symlinks and stay
                 // appended as-is — outputs need not exist yet.
-                let is_symlink = fs::symlink_metadata(&resolved)
-                    .map(|meta| meta.file_type().is_symlink())
-                    .unwrap_or(false);
+                let is_symlink =
+                    fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink());
                 if !is_symlink {
                     continue;
                 }

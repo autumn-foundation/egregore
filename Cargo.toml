@@ -60,7 +60,7 @@ pedantic = "warn"
 nursery = "warn"
 
 [dependencies]
-aletheiadb = { version = "0.2.0", default-features = false, optional = true }
+aletheiadb = { version = "0.4", default-features = false, optional = true }
 anyhow = "1.0.102"
 blake3 = "1.8.3"
 chrono = { version = "0.4.42", default-features = false, features = ["std", "clock"] }
@@ -128,7 +128,7 @@ tempfile = "3.27.0"
 # select. `default-features = false` mirrors the lib's own dependency line; the
 # fixtures use only upstream's public `config::durable_config_for_data_dir` +
 # `AletheiaDB`, so no Egregore-private item is exposed to make them work.
-aletheiadb = { version = "0.2.0", default-features = false }
+aletheiadb = { version = "0.4", default-features = false }
 # JSON Schema validation for the MCP tool I/O contract conformance tests
 # (issue #194). Draft 2020-12; pure Rust.
 jsonschema = "0.33"

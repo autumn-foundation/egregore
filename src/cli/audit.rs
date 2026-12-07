@@ -1792,8 +1792,7 @@ fn measure_ripgrep_baseline(
     let available = std::process::Command::new("rg")
         .arg("--version")
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|output| output.status.success());
     if !available {
         return skipped_ripgrep(
             &command,
@@ -2241,8 +2240,7 @@ fn init_fixture_history(work: &Path, source_dir: &Path, commits: usize) -> (Path
     let available = std::process::Command::new("git")
         .arg("--version")
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|output| output.status.success());
     if !available {
         query_latency_exit(
             "git_unavailable",
@@ -2617,8 +2615,7 @@ fn measure_symbol_latency_substitutes(
         std::process::Command::new(tool)
             .arg("--version")
             .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|output| output.status.success())
     };
 
     // symbol -> ripgrep: the equivalent text search for the exact symbol.
@@ -2883,7 +2880,7 @@ fn render_symbol_latency_text(report: &crate::symbol_latency::SymbolLatencyRepor
         }
         let _ = writeln!(out, "      note: {}", substitute.comparability_note);
     }
-    let _ = writeln!(out, "gate: {}", if report.ok { "PASS" } else { "FAIL" },);
+    let _ = writeln!(out, "gate: {}", if report.ok { "PASS" } else { "FAIL" });
     out
 }
 

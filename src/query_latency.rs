@@ -76,9 +76,7 @@ pub fn machine_info() -> MachineInfo {
     MachineInfo {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
-        parallelism: std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(0),
+        parallelism: std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get),
     }
 }
 

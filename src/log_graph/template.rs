@@ -293,10 +293,7 @@ fn match_duration(chars: &[char], i: usize) -> Option<usize> {
     }
     let mut j = i;
     let mut segments = 0;
-    loop {
-        let Some(after_num) = match_decimal(chars, j) else {
-            break;
-        };
+    while let Some(after_num) = match_decimal(chars, j) {
         let Some(after_unit) = match_unit(chars, after_num) else {
             break;
         };

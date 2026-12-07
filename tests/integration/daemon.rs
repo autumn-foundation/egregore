@@ -2992,7 +2992,7 @@ fn http_json(
 /// so the whole test binary hung until the CI job timeout killed it an hour
 /// later with no failing test named. With a deadline the same stall fails
 /// fast, names the request, and leaves the other tests to finish.
-const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 
 fn http_request(address: &str, request: &str) -> String {
     let mut stream = TcpStream::connect(address).expect("daemon should accept connections");

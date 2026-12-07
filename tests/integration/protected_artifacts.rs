@@ -665,13 +665,11 @@ fn capture_rejects_log_payload_class_in_generic_manifest() {
 
     // No blob was written for the rejected raw log bytes: exactly one blob (the
     // transcript) exists. Blob file names are the 64-hex content hash.
-    let blob_count = fs::read_dir(store.join("blobs"))
-        .map(|rd| {
-            rd.filter_map(std::result::Result::ok)
-                .filter(|e| e.file_name().to_string_lossy().len() == 64)
-                .count()
-        })
-        .unwrap_or(0);
+    let blob_count = fs::read_dir(store.join("blobs")).map_or(0, |rd| {
+        rd.filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().len() == 64)
+            .count()
+    });
     assert_eq!(blob_count, 1, "only the transcript blob was written");
 }
 
