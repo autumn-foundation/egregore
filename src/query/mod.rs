@@ -61,6 +61,7 @@ mod task_evidence;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
 mod task_ready;
 // Appended (issue #150); kept at the end to minimize cross-lane merge conflicts.
+mod blast_radius;
 mod task_overlap;
 // Appended (issue #147); kept at the end to minimize cross-lane merge conflicts.
 mod task_evidence_gate;
@@ -204,6 +205,7 @@ pub use complexity::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
 pub use task_ready::*;
 // Appended (issue #150); kept at the end to minimize cross-lane merge conflicts.
+pub use blast_radius::*;
 pub use task_overlap::*;
 // Appended (issue #147); kept at the end to minimize cross-lane merge conflicts.
 pub use task_evidence_gate::*;

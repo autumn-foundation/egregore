@@ -254,6 +254,7 @@ fn mcp_stdio_handshake_lists_tools_and_calls_symbol_context() {
         let mut sorted = names.clone();
         sorted.sort();
         let expected = vec![
+            "blast_radius".to_owned(),
             "failure_history".to_owned(),
             "inspect_store".to_owned(),
             "record_observation".to_owned(),

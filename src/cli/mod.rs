@@ -6,6 +6,7 @@ mod as_of;
 mod at;
 mod audit;
 mod belief_timeline;
+pub(crate) mod blast_radius;
 mod brief;
 mod bundle;
 mod candidates;
@@ -3032,6 +3033,47 @@ pub(crate) enum QuerySubcommand {
         /// (when both name the same agent the exclusion wins).
         #[arg(long)]
         not_agent: Option<String>,
+    },
+    /// Show the blast radius of a change: code, tests, tasks, failures and
+    /// runtime errors that a change to a handle or commit range can reach
+    /// (ADR 0008).
+    ///
+    /// Composes `change-impact`, covering tests, in-flight task footprints,
+    /// failure history and resolved runtime frames into one envelope. Every
+    /// row is a LEAD, never proof of breakage.
+    ///
+    /// Exit codes:
+    ///   0 — radius returned.
+    ///   1 — malformed / ambiguous / unsupported handle or flags.
+    ///   2 — handle or commit resolves to no live record.
+    ///
+    /// Documented in `docs/cli/blast-radius.md`.
+    BlastRadius {
+        /// Symbol record ID, exact symbol name, or repo-relative file path.
+        /// Omit when `--range` is given.
+        handle: Option<String>,
+        /// Commit range `BASE..HEAD` over a scan-history store: the anchors
+        /// are the symbols (else files) the range changed.
+        #[arg(long)]
+        range: Option<String>,
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict resolution to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Code neighborhood hop limit (1..=5).
+        #[arg(long, default_value_t = crate::query::BLAST_RADIUS_DEFAULT_DEPTH)]
+        depth: usize,
+        /// Head-anchor the corpus (the default over a history store).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of all commit snapshots.
+        #[arg(long)]
+        all_history: bool,
     },
     /// Surface graph-derived change-impact LEADS for a symbol or file handle (issue #76).
     ///
@@ -9765,6 +9807,64 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 agent.as_deref(),
                 not_agent.as_deref(),
             )
+        }
+        QuerySubcommand::BlastRadius {
+            handle,
+            range,
+            graph,
+            data_dir,
+            repo,
+            depth,
+            at_head,
+            all_history,
+        } => {
+            let selector = match (handle.as_deref(), range.as_deref()) {
+                (Some(handle), None) => blast_radius::BlastSelector::Handle(handle),
+                (None, Some(range)) => {
+                    let Some((base, head)) = blast_radius::parse_range(range) else {
+                        let diag = serde_json::json!({
+                            "ok": false,
+                            "error": {
+                                "code": "malformed_range",
+                                "message": "--range takes BASE..HEAD",
+                            },
+                        });
+                        println!("{diag}");
+                        std::process::exit(1);
+                    };
+                    blast_radius::BlastSelector::Range { base, head }
+                }
+                _ => {
+                    let diag = serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "unsupported_combination",
+                            "message": "give exactly one of HANDLE or --range",
+                        },
+                    });
+                    println!("{diag}");
+                    std::process::exit(1);
+                }
+            };
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let (payload, code) = blast_radius::blast_radius_payload(
+                &records,
+                &index,
+                selector,
+                blast_radius::BlastOptions {
+                    depth,
+                    repo_scope: selected.as_deref(),
+                    at_head,
+                    all_history,
+                },
+            );
+            println!("{payload}");
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         QuerySubcommand::ChangeImpact {
             handle,

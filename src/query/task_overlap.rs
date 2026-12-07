@@ -267,49 +267,60 @@ fn render_span(span: &SourceSpan) -> String {
     }
 }
 
-/// Resolve overlap over project-graph records.
-///
-/// Read-only and deterministic: only the latest `transaction_time` version of
-/// each node/edge participates, every traversal is over sorted maps, and rows
-/// are emitted in canonical ascending order, so repeated runs serialize
-/// byte-identically.
-pub fn task_overlap_report(
-    records: &[GraphRecord],
+/// One footprint entry per live Symbol/File handle, keyed by record ID,
+/// carrying every leg that resolved it.
+struct FootprintEntry<'a> {
+    record: &'a GraphRecord,
+    via: BTreeSet<FootprintLeg>,
+}
+
+/// Insert `target` into `footprint` when it is a live Symbol/File node.
+fn insert_handle<'a>(
+    footprint: &mut BTreeMap<&'a str, FootprintEntry<'a>>,
+    live_nodes: &BTreeMap<&'a str, &'a GraphRecord>,
+    target: &'a str,
+    leg: FootprintLeg,
+) {
+    let Some(target_record) = live_nodes.get(target) else {
+        return;
+    };
+    let GraphRecord::Node { kind, .. } = target_record else {
+        return;
+    };
+    if !matches!(kind, NodeKind::Symbol | NodeKind::File) {
+        return;
+    }
+    footprint
+        .entry(target)
+        .or_insert(FootprintEntry {
+            record: target_record,
+            via: BTreeSet::new(),
+        })
+        .via
+        .insert(leg);
+}
+
+/// Footprints of every in-flight task, plus the task identity data the
+/// overlap report renders. `None` when the records hold no `Task` node.
+struct ResolvedFootprints<'a> {
+    /// Latest live version of every task, keyed by record ID.
+    live_tasks: BTreeMap<&'a str, &'a GraphRecord>,
+    /// Display source handle of every live task.
+    source_handles: BTreeMap<&'a str, Option<String>>,
+    /// Footprint of every in-flight task (possibly empty).
+    footprints: BTreeMap<&'a str, BTreeMap<&'a str, FootprintEntry<'a>>>,
+    /// Number of in-flight tasks.
+    in_flight_tasks: usize,
+}
+
+/// Resolves the footprint of every in-flight task. The overlap report and
+/// the blast-radius `project` section both read this one function, so the
+/// two lanes cannot disagree on which code a task names.
+#[allow(clippy::too_many_lines)]
+fn resolve_footprints<'a>(
+    records: &'a [GraphRecord],
     in_flight: &BTreeSet<String>,
-) -> TaskOverlapOutcome {
-    // One footprint entry per live Symbol/File handle, keyed by record ID,
-    // carrying every leg that resolved it.
-    struct FootprintEntry<'a> {
-        record: &'a GraphRecord,
-        via: BTreeSet<FootprintLeg>,
-    }
-
-    /// Insert `target` into `footprint` when it is a live Symbol/File node.
-    fn insert_handle<'a>(
-        footprint: &mut BTreeMap<&'a str, FootprintEntry<'a>>,
-        live_nodes: &BTreeMap<&'a str, &'a GraphRecord>,
-        target: &'a str,
-        leg: FootprintLeg,
-    ) {
-        let Some(target_record) = live_nodes.get(target) else {
-            return;
-        };
-        let GraphRecord::Node { kind, .. } = target_record else {
-            return;
-        };
-        if !matches!(kind, NodeKind::Symbol | NodeKind::File) {
-            return;
-        }
-        footprint
-            .entry(target)
-            .or_insert(FootprintEntry {
-                record: target_record,
-                via: BTreeSet::new(),
-            })
-            .via
-            .insert(leg);
-    }
-
+) -> Option<ResolvedFootprints<'a>> {
     let liveness = Liveness::new(records);
 
     // ── Live Task nodes: latest version per stable ID ─────────────────────
@@ -330,7 +341,7 @@ pub fn task_overlap_report(
         }
     }
     if node_versions.is_empty() {
-        return TaskOverlapOutcome::NoProjectData;
+        return None;
     }
     let live_tasks: BTreeMap<&str, &GraphRecord> = node_versions
         .iter()
@@ -510,13 +521,111 @@ pub fn task_overlap_report(
         footprints.insert(id, footprint);
     }
 
+    let source_handles = live_tasks
+        .iter()
+        .map(|(id, node)| (*id, resolve_handle(node)))
+        .collect();
+    Some(ResolvedFootprints {
+        live_tasks,
+        source_handles,
+        footprints,
+        in_flight_tasks,
+    })
+}
+
+/// One code handle of an in-flight task footprint.
+#[derive(Debug, Clone)]
+pub struct TaskFootprintHandle<'a> {
+    /// The live `Symbol` or `File` node.
+    pub record: &'a GraphRecord,
+    /// Footprint legs that resolved it, ascending (`direct`, `session`).
+    pub via: Vec<&'static str>,
+}
+
+/// The code footprint of one in-flight task (issue #150 legs).
+#[derive(Debug, Clone)]
+pub struct InFlightTaskFootprint<'a> {
+    /// Identity of the task, as the overlap report renders it.
+    pub task: TaskIdentityRow,
+    /// Footprint handles keyed by record ID, ascending.
+    pub handles: BTreeMap<&'a str, TaskFootprintHandle<'a>>,
+}
+
+/// Footprints of every in-flight task, ascending by task record ID.
+///
+/// Returns `None` when the records hold no `Task` node at all. This is the
+/// same resolution [`task_overlap_report`] pairs over.
+#[must_use]
+pub fn in_flight_task_footprints<'a>(
+    records: &'a [GraphRecord],
+    in_flight: &BTreeSet<String>,
+) -> Option<Vec<InFlightTaskFootprint<'a>>> {
+    let resolved = resolve_footprints(records, in_flight)?;
+    Some(
+        resolved
+            .footprints
+            .iter()
+            .map(|(id, footprint)| InFlightTaskFootprint {
+                task: task_identity(&resolved, id),
+                handles: footprint
+                    .iter()
+                    .map(|(handle_id, entry)| {
+                        (
+                            *handle_id,
+                            TaskFootprintHandle {
+                                record: entry.record,
+                                via: entry.via.iter().map(|leg| leg.as_str()).collect(),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect(),
+    )
+}
+
+/// The identity row of one live task.
+fn task_identity(resolved: &ResolvedFootprints<'_>, id: &str) -> TaskIdentityRow {
+    let source_handle = resolved.source_handles.get(id).cloned().flatten();
+    match resolved.live_tasks.get(id) {
+        Some(GraphRecord::Node { title, status, .. }) => TaskIdentityRow {
+            record_id: id.to_owned(),
+            title: title.clone(),
+            status: status.clone().unwrap_or_else(|| "unknown".to_owned()),
+            source_handle,
+        },
+        _ => TaskIdentityRow {
+            record_id: id.to_owned(),
+            title: None,
+            status: "unknown".to_owned(),
+            source_handle,
+        },
+    }
+}
+
+/// Resolve overlap over project-graph records.
+///
+/// Read-only and deterministic: only the latest `transaction_time` version of
+/// each node/edge participates, every traversal is over sorted maps, and rows
+/// are emitted in canonical ascending order, so repeated runs serialize
+/// byte-identically.
+pub fn task_overlap_report(
+    records: &[GraphRecord],
+    in_flight: &BTreeSet<String>,
+) -> TaskOverlapOutcome {
+    let Some(resolved) = resolve_footprints(records, in_flight) else {
+        return TaskOverlapOutcome::NoProjectData;
+    };
+    let footprints = &resolved.footprints;
+    let live_tasks = &resolved.live_tasks;
+    let in_flight_tasks = resolved.in_flight_tasks;
     // ── Diagnostics: in-flight tasks with no resolvable footprint ─────────
     // A task lands here when it has no touch edges at all, when its edges
     // are tombstoned/superseded, or when every target is absent, tombstoned,
     // or not a Symbol/File. It is reported, never silently ignored and never
     // fabricated into a pair.
     let mut diagnostics: Vec<TaskOverlapDiagnostic> = Vec::new();
-    for (id, footprint) in &footprints {
+    for (id, footprint) in footprints {
         if footprint.is_empty() {
             diagnostics.push(TaskOverlapDiagnostic {
                 code: TaskOverlapDiagnosticCode::NoFootprint,
@@ -576,26 +685,9 @@ pub fn task_overlap_report(
             if shared.is_empty() {
                 continue;
             }
-            let identity = |id: &str| -> TaskIdentityRow {
-                let GraphRecord::Node { title, status, .. } = live_tasks[id] else {
-                    // Unreachable: live_tasks only holds nodes.
-                    return TaskIdentityRow {
-                        record_id: id.to_owned(),
-                        title: None,
-                        status: "unknown".to_owned(),
-                        source_handle: None,
-                    };
-                };
-                TaskIdentityRow {
-                    record_id: id.to_owned(),
-                    title: title.clone(),
-                    status: status.clone().unwrap_or_else(|| "unknown".to_owned()),
-                    source_handle: resolve_handle(live_tasks[id]),
-                }
-            };
             pairs.push(OverlapPairRow {
-                task_a: identity(a_id),
-                task_b: identity(b_id),
+                task_a: task_identity(&resolved, a_id),
+                task_b: task_identity(&resolved, b_id),
                 shared_handles: shared,
             });
         }

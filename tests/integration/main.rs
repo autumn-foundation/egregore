@@ -12,6 +12,7 @@ mod antigravity;
 mod asof_file_symbols;
 mod author_attribution_doc;
 mod autoindex;
+mod blast_radius;
 mod brief;
 mod bulk_ingest;
 mod bundle;

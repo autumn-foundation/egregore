@@ -864,6 +864,17 @@ at each repository's stamped HEAD; an impact lead removed before HEAD is exclude
 forces head — mutually exclusive with each other (exit 1 `unsupported_combination`), disclosed via
 `corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (issue #456; see `docs/cli/corpus-modes.md`).
 
+`eg query blast-radius <handle>` / `--range BASE..HEAD` composes the existing
+lanes into one blast-radius answer (ADR 0008): `change-impact` code leads to
+`--depth` (default 2, max 5), the tests that reach an anchor plus the anchor
+symbols no test reaches, in-flight tasks whose `task-overlap` footprint meets
+the radius (`no_project_data` without tasks), prior failures, and
+`ErrorSignature` rows whose `resolved`/`path_only` frames land in the radius.
+Range mode anchors on the symbols the range changed (else its added/modified
+files). The CLI and the MCP `blast_radius` tool share one renderer, so their
+answers agree byte for byte. Rows are leads, never proof of breakage. See
+`docs/cli/blast-radius.md`.
+
 `eg query transitive-callers <handle>` walks the transitive inbound `CALLS`/`REFERENCES`
 closure of a symbol (record ID or exact name) up to `--max-depth` (default 5) and returns
 every reachable symbol with its hop distance and one concrete shortest connecting call path

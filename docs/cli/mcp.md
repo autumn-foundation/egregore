@@ -2,7 +2,7 @@
 
 `eg mcp` is the **primary way a coding agent talks to Egregore**: a stdio
 [Model Context Protocol](https://modelcontextprotocol.io/) server exposing
-seven **read-only**, citation-bearing tools backed by the running local
+eight **read-only**, citation-bearing tools backed by the running local
 daemon. Register it once in your agent host; the agent then calls Egregore's
 evidence tools over MCP instead of shelling out to `eg query …` per question —
 which keeps tool discovery, the structured-output contract, and the citation
@@ -28,7 +28,7 @@ envelope intact.
    eg daemon status --data-dir /abs/path/to/.egregore   # confirm it is up
    ```
 
-   All seven tools fail closed when no daemon answers for `--data-dir`
+   All eight read tools fail closed when no daemon answers for `--data-dir`
    (see [Error envelope](#error-envelope) — gate on it, don't retry blindly).
 
 3. **Register the server** in your agent host with one of the copy-paste
@@ -46,7 +46,8 @@ envelope intact.
 
    The first line must contain `"serverInfo":{"name":"egregore",…}` and the
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
-   `store_freshness`, `failure_history`, `search_code`, `symbol_at`.
+   `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
+   `blast_radius`, `record_observation`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -119,7 +120,7 @@ Every tool takes an optional `data_dir` argument (string, defaults to the
 `--data-dir` the server was started with) and returns a JSON text payload.
 The top-level shape is stable: **`"ok": true`** with data fields, or
 **`"ok": false`** with an `"error"` object — never a bare string, never an
-HTTP-style status. The seven tool names are stable; the response is additive
+HTTP-style status. The tool names are stable; the response is additive
 (fields may be added, existing fields are not renamed or removed without a
 contract change — tracked by issue #194).
 
@@ -303,6 +304,18 @@ rejected with `not_implemented` — the transaction-time axis currently covers
 Stable `ok: true` fields: `symbol_name` (echoed), `selector` (`kind` +
 `value`, echoing the validated temporal selector), `symbol` (the citable
 row), `freshness`.
+
+### `blast_radius`
+
+Blast radius of a change (ADR 0008), the MCP twin of
+[`eg query blast-radius`](blast-radius.md). Give `handle` (symbol record ID,
+exact symbol name, or repo-relative file path) or `range` (`BASE..HEAD`).
+Returns code leads to `depth` hops, the tests that reach the radius and the
+symbols no test reaches, in-flight tasks whose footprint meets the radius,
+prior failures, and runtime error signatures that resolve into the radius.
+
+Arguments: `{ "handle"?: string, "range"?: string, "depth"?: integer,
+"repo"?: string, "data_dir"?: string, "repo_path"?: string }`
 
 ## Freshness stamping
 

@@ -432,6 +432,54 @@ no version at the requested commit/instant), plus the daemon codes
 
 ---
 
+### 4.9 `blast_radius`
+
+Blast radius of a change (ADR 0008), mirroring `eg query blast-radius`. The
+CLI and the tool share one renderer, so the two answers agree byte for byte
+before the `freshness` stamp.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `handle` | string | one of | Symbol record ID, exact symbol name, or repo-relative file path |
+| `range` | string | one of | `BASE..HEAD` commit range over a scan-history store. Exactly one of `handle` / `range` is required |
+| `depth` | integer | no | Code neighborhood hops; default 2, clamped to 1..=5 |
+| `repo` | string | no | Repository selector; an unknown or ambiguous selector is an error |
+| `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
+| `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
+
+**Success response**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `query` | object | stable | `{handle}` or `{range: {base, head}}` |
+| `target_type` | `"symbol"` \| `"file"` \| `"range"` | stable | |
+| `anchors` | array | stable | Record handles the radius starts from |
+| `depth` | integer | stable | The clamped depth used |
+| `disclaimer` | string | stable | Rows are leads, never proof of breakage |
+| `counts` | object | stable | `radius`, `code`, `tests`, `untested_symbols`, `tasks`, `runtime_failures`, `agent_failures`, `runtime` |
+| `code` | object | stable | The `change-impact` groups to `depth` plus `truncations` |
+| `tests.covering` | array | stable | Tests that reach an anchor, with `hop` and `anchor_id` |
+| `tests.untested_symbols` | array | stable | Anchor symbols (and symbols an anchor file defines) that no test reaches |
+| `project` | object | stable | `status` (`available` \| `no_project_data`) and in-flight `tasks`, each with `shared_handles` |
+| `history` | object | stable | `runtime_failures` and `agent_failures` rows (§5.10 subset) |
+| `runtime` | array | stable | `ErrorSignature` rows whose `resolved` or `path_only` frames land in the radius; `trust_class: runtime_observation` |
+| `diagnostics` | array | stable | Sorted, deduplicated |
+| `corpus_mode` | string | stable | Plus `corpus_mode_source` and `corpus_disclaimer` |
+| `range` | object | provisional | Range mode only: `commit_count` and the changed record IDs per class |
+| `freshness` | object | stable | §6 |
+
+**Errors** — see §5.8: `missing_argument` (neither `handle` nor `range`),
+`unsupported_combination` (both), `malformed_range`, `no_match`,
+`stale_handle`, `ambiguous_handle`, `unsupported_handle` (a task, source or
+non-code handle), `unknown_repository_selector`,
+`ambiguous_repository_selector`, the range errors of `eg query deltas`, plus
+the daemon codes.
+
+---
+
 ## 5 — Shared shapes
 
 ### 5.1 Source-fact row

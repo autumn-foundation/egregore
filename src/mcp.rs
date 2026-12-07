@@ -1,7 +1,7 @@
 //! MCP server for Egregore tools — issue #53.
 //!
 //! Implements the Model Context Protocol using the [`rmcp`] crate and exposes
-//! seven read-only tools backed by the existing daemon query, symbol-context,
+//! eight read-only tools backed by the existing daemon query, symbol-context,
 //! task-evidence, failure-history, and semantic-search contracts, plus one
 //! write tool:
 //!
@@ -252,6 +252,26 @@ pub struct SymbolAtArgs {
     /// Working-tree path the store freshness verdict is computed against
     /// (default: the MCP server's current directory, mirroring
     /// `eg freshness`'s default `.`).
+    pub repo_path: Option<String>,
+}
+
+/// Arguments for the `blast_radius` tool (ADR 0008).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlastRadiusArgs {
+    /// Symbol record ID, exact symbol name, or repo-relative file path.
+    /// Exactly one of `handle` / `range` is required.
+    pub handle: Option<String>,
+    /// Commit range `BASE..HEAD` over a scan-history store. Exactly one of
+    /// `handle` / `range` is required.
+    pub range: Option<String>,
+    /// Code neighborhood hop limit; default 2, clamped to 1..=5.
+    pub depth: Option<u64>,
+    /// Restrict resolution to one repository.
+    pub repo: Option<String>,
+    /// `AletheiaDB` data directory (default: the server's configured store).
+    pub data_dir: Option<String>,
+    /// Working-tree path the store freshness verdict is computed against
+    /// (default: the MCP server's current directory).
     pub repo_path: Option<String>,
 }
 
@@ -697,6 +717,50 @@ impl EgregoreMcpServer {
         stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
         serde_json::to_string(&payload).unwrap_or_default()
     }
+
+    /// Returns the blast radius of a change to a code handle or commit range
+    /// (ADR 0008): code leads, covering tests, untested symbols, in-flight
+    /// tasks whose footprint meets the radius, prior failures and resolved
+    /// runtime errors. Every row is a lead, never proof of breakage.
+    /// Requires a running local daemon.
+    #[tool(description = "Blast radius of a change: give `handle` (symbol \
+            record ID, exact symbol name, or repo-relative file path) or \
+            `range` (BASE..HEAD over a scan-history store). Returns code \
+            leads (callers, callees, referencing files, implementations, \
+            containing context, construction sites) to `depth` hops, the \
+            tests that reach the radius and the symbols no test reaches, \
+            in-flight tasks whose footprint meets the radius, prior runtime \
+            and agent failures, and runtime error signatures whose frames \
+            resolve into the radius. Rows are leads, never proof of \
+            breakage; absence is not proof of safety. Errors use the stable \
+            envelope (no_match, stale_handle, ambiguous_handle, \
+            unsupported_handle, missing_argument, malformed_range).")]
+    #[must_use]
+    pub fn blast_radius(&self, Parameters(args): Parameters<BlastRadiusArgs>) -> String {
+        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
+        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let client = match DaemonClient::from_data_dir(&data_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
+            }
+        };
+        let (records, _unknown, _ts) = match client.get_all_records() {
+            Ok(r) => r,
+            Err(e) => {
+                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
+            }
+        };
+        let mut payload = tool_blast_radius_from_records(
+            &records,
+            args.handle.as_deref(),
+            args.range.as_deref(),
+            args.depth,
+            args.repo.as_deref(),
+        );
+        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
+        serde_json::to_string(&payload).unwrap_or_default()
+    }
 }
 
 #[tool_handler]
@@ -705,8 +769,8 @@ impl ServerHandler for EgregoreMcpServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("egregore", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
-                "Egregore knowledge graph tools: seven read-only evidence-query, \
-                temporal-lookup, and semantic-search tools plus `record_observation`, \
+                "Egregore knowledge graph tools: eight read-only evidence-query, \
+                temporal-lookup, blast-radius, and semantic-search tools plus `record_observation`, \
                 which records an evidence-backed agent observation into the `agent_memory` \
                 domain (it enforces the same provenance contract as \
                 `eg write observation` and can never write into the \
@@ -730,6 +794,77 @@ impl ServerHandler for EgregoreMcpServer {
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/// Builds the `blast_radius` tool payload from an in-memory record set.
+///
+/// The same renderer serves `eg query blast-radius`, so the CLI and MCP
+/// answers agree byte for byte. Exactly one of `handle` / `range` must be
+/// given; otherwise the answer is a `missing_argument` or
+/// `unsupported_combination` error envelope.
+#[must_use]
+pub fn tool_blast_radius_from_records(
+    records: &[GraphRecord],
+    handle: Option<&str>,
+    range: Option<&str>,
+    depth: Option<u64>,
+    repo: Option<&str>,
+) -> Value {
+    use crate::cli::blast_radius::{
+        BlastOptions, BlastSelector, blast_radius_payload, parse_range,
+    };
+    let handle = handle.filter(|h| !h.is_empty());
+    let range = range.filter(|r| !r.is_empty());
+    let selector = match (handle, range) {
+        (Some(handle), None) => BlastSelector::Handle(handle),
+        (None, Some(range)) => match parse_range(range) {
+            Some((base, head)) => BlastSelector::Range { base, head },
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": { "code": "malformed_range", "message": "range takes BASE..HEAD" },
+                });
+            }
+        },
+        (None, None) => return missing_argument_error("handle"),
+        (Some(_), Some(_)) => {
+            return json!({
+                "ok": false,
+                "error": {
+                    "code": "unsupported_combination",
+                    "message": "give exactly one of handle or range",
+                },
+            });
+        }
+    };
+    let index = query::RepositoryIndex::build(records);
+    let scope = match repo {
+        None => None,
+        Some(selector) => match index.resolve_selector(selector) {
+            Ok(id) => Some(id.to_owned()),
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "error": { "code": err.code(), "selector": selector },
+                });
+            }
+        },
+    };
+    let depth = depth.map_or(query::BLAST_RADIUS_DEFAULT_DEPTH, |d| {
+        usize::try_from(d).unwrap_or(query::BLAST_RADIUS_MAX_DEPTH)
+    });
+    let (payload, _code) = blast_radius_payload(
+        records,
+        &index,
+        selector,
+        BlastOptions {
+            depth,
+            repo_scope: scope.as_deref(),
+            at_head: false,
+            all_history: false,
+        },
+    );
+    payload
+}
 
 /// Starts the MCP stdio server using the rmcp transport layer.
 ///
