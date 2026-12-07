@@ -890,11 +890,245 @@ fn invalidated_record_tombstone(
     }
 }
 
+/// Tombstones for the working-tree code records a COLD refresh would
+/// otherwise leave live.
+///
+/// The incremental scan retires a deleted file's records, and the records a
+/// rebuilt file no longer produces, by diffing against the previous cache
+/// entry. With no cache there is nothing to diff, so a refresh of a store
+/// bootstrapped WITHOUT one — by `eg init`, by `eg scan` + `eg ingest` (the
+/// bootstrap `eg refresh`'s own `no_prior_scan` message prescribes), after a
+/// failed refresh deleted the cache, or after an operator deleted it as the
+/// `repository_identity_mismatch` remedy says — re-ingested the current tree
+/// but tombstoned NOTHING: every symbol of a deleted file, and every old name
+/// of a renamed function, stayed live forever.
+///
+/// This recovers the missing diff from the store itself: every live,
+/// non-temporal record the working-tree scan producers
+/// (`code_graph_extractor`, `incremental_cache`) wrote for `repository_id`
+/// that `refreshed` no longer contains is tombstoned. History-replay versions
+/// (which carry a commit stamp) are never touched, other repositories'
+/// records are never touched, and records other producers wrote into the code
+/// domain (agent claims, imported diagnostics) are never touched.
+///
+/// `store_records` must be the store's current-state read in write order, as
+/// [`crate::adapters::aletheiadb::EmbeddedAletheiaSink::read_all_records`]
+/// returns it.
+#[must_use]
+pub fn cold_refresh_stale_tombstones(
+    store_records: &[GraphRecord],
+    refreshed: &[GraphRecord],
+    repository_id: &str,
+    transaction_time: &str,
+) -> Vec<GraphRecord> {
+    use crate::ir::NodeKind;
+    use crate::query::{RepositoryIndex, liveness::Liveness};
+
+    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
+    let index = RepositoryIndex::build(store_records);
+    let liveness = Liveness::new(store_records);
+    let owned = |id: &str| index.owner_of(id) == Some(repository_id);
+    let mut stale: BTreeSet<&str> = BTreeSet::new();
+    for record in store_records {
+        let (id, producer, belongs) = match record {
+            GraphRecord::Node {
+                id,
+                kind,
+                temporal: None,
+                producer,
+                ..
+            } if *kind != NodeKind::Repository => (id.as_str(), producer, owned(id)),
+            GraphRecord::Edge {
+                id,
+                source,
+                target,
+                temporal: None,
+                producer,
+                ..
+            } => (id.as_str(), producer, owned(source) || owned(target)),
+            _ => continue,
+        };
+        let from_working_tree_scan = producer.as_ref().is_some_and(|p| {
+            matches!(
+                p.producer_kind,
+                ProducerKind::CodeGraphExtractor | ProducerKind::IncrementalCache
+            )
+        });
+        if belongs && from_working_tree_scan && !refreshed_ids.contains(id) && !liveness.deleted(id)
+        {
+            stale.insert(id);
+        }
+    }
+    stale
+        .into_iter()
+        .map(|deleted_id| GraphRecord::Tombstone {
+            id: stable_id(&["tombstone", "cold-refresh", deleted_id, transaction_time]),
+            schema_version: SCHEMA_VERSION,
+            deleted_id: deleted_id.to_owned(),
+            summary: format!(
+                "Retired stale working-tree record {deleted_id}: not produced by a cold-cache refresh"
+            ),
+            producer: None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{UNREADABLE_SOURCE_CACHE_HASH, file_hash, scan_repository_incremental_at};
     use crate::fs::SourceFile;
     use crate::ir::{GraphRecord, NodeKind, stable_id};
+
+    /// The cold-refresh diff retires exactly the stale working-tree records of
+    /// THIS repository: never a history version, never another repository's
+    /// record, never a record another producer wrote, never one already
+    /// tombstoned, never one the refresh re-produced.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn cold_refresh_retires_only_this_repositorys_stale_working_tree_records() {
+        use crate::ir::{ProducerKind, TemporalMetadata};
+        use std::collections::BTreeSet;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let make_repo = |name: &str, files: &[(&str, &str)]| {
+            let root = temp.path().join(name);
+            for (path, body) in files {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            }
+            crate::scan_repository(&root)
+                .expect("scan")
+                .records()
+                .to_vec()
+        };
+        let before = make_repo(
+            "a",
+            &[
+                ("src/lib.rs", "pub fn keep() {}\n"),
+                ("src/gone.rs", "pub fn gone() {}\n"),
+            ],
+        );
+        let neighbour = make_repo("b", &[("src/gone.rs", "pub fn gone() {}\n")]);
+        let repo_a = before
+            .iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    GraphRecord::Node {
+                        kind: NodeKind::Repository,
+                        ..
+                    }
+                )
+            })
+            .map(|r| r.id().to_owned())
+            .unwrap();
+
+        let gone_symbol = before
+            .iter()
+            .find(|r| matches!(r, GraphRecord::Node { name: Some(n), kind: NodeKind::Symbol, .. } if n == "gone::gone"))
+            .cloned()
+            .unwrap();
+        // A history-replay version of a stale id, and an agent-written record
+        // in the code domain: both must survive.
+        let mut history_version = gone_symbol.clone();
+        if let GraphRecord::Node { temporal, .. } = &mut history_version {
+            *temporal = Some(TemporalMetadata {
+                git_commit: "c".repeat(40),
+                git_parent_commits: Vec::new(),
+                valid_time: "2026-01-01T00:00:00Z".to_owned(),
+                author_time: None,
+                observed_at: "2026-01-01T00:00:00Z".to_owned(),
+                valid_time_source: None,
+            });
+        }
+        let mut foreign_producer = gone_symbol.clone();
+        if let GraphRecord::Node {
+            id,
+            producer: Some(p),
+            ..
+        } = &mut foreign_producer
+        {
+            *id = format!("{id}-imported");
+            p.producer_kind = ProducerKind::ObservationWriter;
+        }
+
+        let mut store: Vec<GraphRecord> = before.clone();
+        store.extend(neighbour.clone());
+        store.push(foreign_producer.clone());
+        store.push(history_version);
+        // A record already tombstoned must not be tombstoned again.
+        let already_gone = before
+            .iter()
+            .find(|r| matches!(r, GraphRecord::Node { kind: NodeKind::File, repo_relative_path: Some(p), .. } if p == "src/gone.rs"))
+            .map(|r| r.id().to_owned())
+            .unwrap();
+        store.push(GraphRecord::Tombstone {
+            id: "tomb".to_owned(),
+            schema_version: crate::ir::SCHEMA_VERSION,
+            deleted_id: already_gone.clone(),
+            summary: String::new(),
+            producer: None,
+        });
+
+        // The refreshed tree: everything except `src/gone.rs`'s records and the
+        // edges that point at them.
+        let gone_ids: BTreeSet<&str> = before
+            .iter()
+            .filter(|r| matches!(r, GraphRecord::Node { repo_relative_path: Some(p), .. } if p == "src/gone.rs"))
+            .map(GraphRecord::id)
+            .collect();
+        let refreshed: Vec<GraphRecord> = before
+            .iter()
+            .filter(|r| match r {
+                GraphRecord::Node { id, .. } => !gone_ids.contains(id.as_str()),
+                GraphRecord::Edge { target, .. } => !gone_ids.contains(target.as_str()),
+                GraphRecord::Tombstone { .. } => true,
+            })
+            .cloned()
+            .collect();
+
+        let retired: BTreeSet<String> = super::cold_refresh_stale_tombstones(
+            &store,
+            &refreshed,
+            &repo_a,
+            "2026-02-01T00:00:00Z",
+        )
+        .iter()
+        .map(|t| match t {
+            GraphRecord::Tombstone { deleted_id, .. } => deleted_id.clone(),
+            other => panic!("expected tombstones only, got {other:?}"),
+        })
+        .collect();
+
+        assert!(
+            retired.contains(gone_symbol.id()),
+            "stale symbol retired: {retired:?}"
+        );
+        assert!(
+            !retired.contains(&already_gone),
+            "an already-tombstoned id is left alone"
+        );
+        assert!(
+            !retired.contains(foreign_producer.id()),
+            "other producers' records survive"
+        );
+        for record in &neighbour {
+            assert!(
+                !retired.contains(record.id()),
+                "another repository's record survives"
+            );
+        }
+        for record in &refreshed {
+            assert!(
+                !retired.contains(record.id()),
+                "a re-produced record survives"
+            );
+        }
+        assert!(
+            super::cold_refresh_stale_tombstones(&store, &store, &repo_a, "t").is_empty(),
+            "nothing is stale when the refresh re-produces everything"
+        );
+    }
 
     /// Collects the record IDs of every live `Diagnostic` node whose `name`
     /// matches `class` (e.g. `non_utf8_source`) in an assembled graph.
