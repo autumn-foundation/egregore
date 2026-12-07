@@ -100,7 +100,9 @@ A run:
 
 1. Clones the repository into `--feeds-dir` (default `<data-dir>.feeds`,
    beside the store, never in it), or fetches it and resets to the newest
-   commit of its default branch.
+   commit of its default branch. Each run points `origin` at the remote it
+   names and fetches the remote `HEAD`, so a moved repository or a renamed
+   default branch feeds from where it is now.
 2. Runs `eg scan-history --repo-id-override <repo>`, resuming from the last
    output. A history that cannot resume (a force push) replays in full.
 3. Sends only the lines that are new since the last output to the daemon,

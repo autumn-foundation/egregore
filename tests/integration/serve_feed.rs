@@ -243,6 +243,46 @@ fn a_moved_remote_feeds_from_the_new_remote() {
 }
 
 #[test]
+fn a_new_default_branch_feeds_from_its_head() {
+    let index = start();
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+    git(&index.repo, &["branch", "-m", "main", "trunk"]);
+    commit(
+        &index.repo,
+        "src/trunk.rs",
+        "pub fn trunk_probe() {}\n",
+        "trunk",
+    );
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    let found = symbol_context(&index, "trunk::trunk_probe");
+    assert_eq!(found["ok"], true, "{found}");
+}
+
+#[test]
+fn a_history_that_returns_to_a_fed_head_is_written_again() {
+    let index = start();
+    assert_eq!(feed_and_wait(&index)["state"], "done");
+    commit(
+        &index.repo,
+        "src/back.rs",
+        "pub fn back_probe() {}\n",
+        "back",
+    );
+    let ahead = feed_and_wait(&index);
+    assert_eq!(ahead["state"], "done", "{ahead}");
+    let head = ahead["head"].as_str().expect("head").to_owned();
+    git(&index.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(feed_and_wait(&index)["state"], "done");
+    git(&index.repo, &["reset", "-q", "--hard", &head]);
+    let again = feed_and_wait(&index);
+    assert_eq!(again["state"], "done", "{again}");
+    let found = symbol_context(&index, "back::back_probe");
+    assert_eq!(found["ok"], true, "{found}");
+}
+
+#[test]
 fn feeds_refuse_bad_requests_and_need_the_token() {
     let index = start();
     let (status, _) = send(

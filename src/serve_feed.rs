@@ -357,12 +357,15 @@ fn sync_clone(request: &CodeFeedRequest, clone: &Path) -> Result<String, String>
             "git remote set-url",
         )?;
         run(
+            // `HEAD` names the default branch of the remote now. The
+            // refspec that the clone kept names the branch it had then,
+            // which a rename or a move leaves behind.
             git(request).arg("-C").arg(clone).args([
                 "fetch",
                 "--quiet",
                 "--no-tags",
-                "--prune",
                 "origin",
+                "HEAD",
             ]),
             "git fetch",
         )?;
@@ -421,6 +424,8 @@ fn run_code_feed(
     slug: &str,
 ) -> Result<(String, usize), String> {
     let dir = &config.feeds_dir;
+    // One feed runs at a time, so the start time in nanoseconds names it.
+    let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     std::fs::create_dir_all(dir).map_err(|error| format!("feeds dir: {error}"))?;
     let clone = dir.join(slug);
     let frontier = dir.join(format!("{slug}.history.jsonl"));
@@ -447,8 +452,11 @@ fn run_code_feed(
         let mut body = lines.join("\n");
         body.push('\n');
         std::fs::write(&delta, &body).map_err(|error| format!("write: {error}"))?;
+        // A key names this run, not only its delta. A history that goes
+        // back and returns makes the same delta again, and a key the
+        // daemon has seen answers from its cache without a write.
         let key = format!(
-            "code-feed:{slug}:{}",
+            "code-feed:{slug}:{run_id}:{}",
             blake3::hash(body.as_bytes()).to_hex()
         );
         run(
