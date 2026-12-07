@@ -3445,6 +3445,7 @@ const PROJECT_EDGE_LABELS: &[EdgeLabel] = &[
     EdgeLabel::RequestedReviewFrom,
     EdgeLabel::TransitionsReview,
     EdgeLabel::MentionsSymbol,
+    EdgeLabel::ReferencesTask,
 ];
 
 #[allow(clippy::too_many_lines)]
@@ -4263,14 +4264,27 @@ fn validate_project_edge(
                 crate::query::CLOSURE_TARGET_KINDS,
             )?;
         }
+        // docs/schema/project-graph.md: a Task or a GitHub Review touches a
+        // File (#514).
         EdgeLabel::TouchesFile => {
             validate_project_edge_kinds(
                 edge_id,
                 label,
                 source_kind,
-                &[NodeKind::Task],
+                &[NodeKind::Task, NodeKind::Review],
                 target_kind,
                 &[NodeKind::File],
+            )?;
+        }
+        // A GitHub Review references the Task of its issue or PR (#514).
+        EdgeLabel::ReferencesTask => {
+            validate_project_edge_kinds(
+                edge_id,
+                label,
+                source_kind,
+                &[NodeKind::Review],
+                target_kind,
+                &[NodeKind::Task],
             )?;
         }
         // Importer-only Commit-anchor edges: MERGED_AS (Task, #333) and its

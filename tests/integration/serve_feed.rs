@@ -613,6 +613,16 @@ fn mock_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
                     "html_url": "https://github.com/acme/widget/pull/7"
                 }])
                 .to_string()
+            } else if path.starts_with("/repos/acme/widget/issues/comments?") {
+                // A comment makes a review with a `REFERENCES_TASK` edge
+                // between two project nodes.
+                json!([{
+                    "id": 501, "body": "Reproduced on main.", "user": {"login": "mark"},
+                    "issue_url": "https://api.github.com/repos/acme/widget/issues/1",
+                    "created_at": "2026-12-02T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+                    "html_url": "https://github.com/acme/widget/issues/1#issuecomment-501"
+                }])
+                .to_string()
             } else if path == "/repos/acme/widget" {
                 json!({ "full_name": "acme/widget" }).to_string()
             } else {
@@ -657,6 +667,7 @@ fn a_github_feed_imports_through_the_named_api_base() {
     assert_eq!(run["state"], "done", "{run}");
     assert!(run["records_sent"].as_u64().unwrap_or(0) > 0, "{run}");
     assert!(count(&index, "Task") >= 2, "an issue and a pull request");
+    assert!(count(&index, "Review") >= 1, "the comment");
     let seen = seen.lock().expect("log").clone();
     assert!(!seen.is_empty());
     assert!(
