@@ -875,6 +875,15 @@ files). The CLI and the MCP `blast_radius` tool share one renderer, so their
 answers agree byte for byte. Rows are leads, never proof of breakage. See
 `docs/cli/blast-radius.md`.
 
+`eg serve` serves the `eg mcp` tools over streamable HTTP for a fleet of
+agents (ADR 0008): `/mcp` needs `Authorization: Bearer $EGREGORE_SERVE_TOKEN`
+(32+ chars, env only, refused at start otherwise; 401 before any tool),
+`/health` answers without a token, and the store, freshness working tree and
+allowed `Host` values are pinned by flags, never by tool arguments. A write
+needs `Egregore-Author: agent=<name>; session=<id>`, which replaces the call's
+own agent/session arguments (`author_required` / `author_malformed` otherwise).
+Stateless, JSON responses. See `docs/cli/serve.md`.
+
 `eg query transitive-callers <handle>` walks the transitive inbound `CALLS`/`REFERENCES`
 closure of a symbol (record ID or exact name) up to `--max-depth` (default 5) and returns
 every reachable symbol with its hop distance and one concrete shortest connecting call path

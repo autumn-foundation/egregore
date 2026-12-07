@@ -63,7 +63,7 @@ use anyhow::Context as _;
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{Implementation, ServerCapabilities, ServerInfo},
+    model::{Extensions, Implementation, ServerCapabilities, ServerInfo},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -285,6 +285,147 @@ pub struct BlastRadiusArgs {
 #[derive(Clone)]
 pub struct EgregoreMcpServer {
     default_data_dir: PathBuf,
+    /// Set under `eg serve` (ADR 0008). The store and the working tree are
+    /// pinned, and a write needs the trusted author header.
+    served: Option<ServedPins>,
+}
+
+/// What `eg serve` pins for every call (ADR 0008).
+///
+/// A caller over HTTP must not choose a store or a working tree on the
+/// index host, so the `data_dir` and `repo_path` arguments are ignored.
+#[derive(Clone, Debug)]
+pub struct ServedPins {
+    /// Working tree the freshness verdict is computed against.
+    pub repo_path: PathBuf,
+}
+
+impl EgregoreMcpServer {
+    /// The store a call reads: the argument over stdio, the pinned store
+    /// under `eg serve`.
+    fn data_dir_for(&self, requested: Option<&str>) -> PathBuf {
+        if self.served.is_some() {
+            return self.default_data_dir.clone();
+        }
+        opt_data_dir(requested, &self.default_data_dir)
+    }
+
+    /// The working tree a freshness verdict reads: the argument over stdio,
+    /// the pinned tree under `eg serve`.
+    fn repo_path_for(&self, requested: Option<&str>) -> PathBuf {
+        self.served.as_ref().map_or_else(
+            || opt_repo_path(requested),
+            |pins| pins.repo_path.clone(),
+        )
+    }
+
+    /// The author of a write under `eg serve`, read from the trusted
+    /// `Egregore-Author` header. Over stdio there is no header and the
+    /// caller's arguments stand, so this returns `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `author_required` or `author_malformed` envelope when the
+    /// server is served and the header is absent or malformed.
+    fn served_author(&self, extensions: &Extensions) -> Result<Option<Author>, Value> {
+        if self.served.is_none() {
+            return Ok(None);
+        }
+        let header = extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.headers.get(AUTHOR_HEADER))
+            .map(|value| value.to_str().unwrap_or_default().to_owned());
+        let Some(header) = header else {
+            return Err(json!({
+                "ok": false,
+                "error": {
+                    "code": "author_required",
+                    "message": "a write under eg serve needs the Egregore-Author header",
+                },
+            }));
+        };
+        parse_author(&header).map(Some).map_err(|message| {
+            json!({
+                "ok": false,
+                "error": { "code": "author_malformed", "message": message },
+            })
+        })
+    }
+}
+
+/// The header that names the author of a write under `eg serve`.
+pub const AUTHOR_HEADER: &str = "egregore-author";
+
+/// The longest agent name or session id the author header may carry.
+pub const AUTHOR_FIELD_MAX_CHARS: usize = 128;
+
+/// The author of a write, from the `Egregore-Author` header (ADR 0008).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Author {
+    /// Agent name.
+    pub agent: String,
+    /// Session id.
+    pub session: String,
+}
+
+/// Parses `agent=<name>; session=<id>`.
+///
+/// Both keys are required, each once. A value is 1 to
+/// [`AUTHOR_FIELD_MAX_CHARS`] characters of ASCII letters, digits, `-`,
+/// `_`, `.`, `:` and `/`. The header is trusted only because the caller
+/// holds the serve token, so the parser stays strict.
+///
+/// # Errors
+///
+/// Returns a one-line reason when the header does not have that shape.
+pub fn parse_author(header: &str) -> Result<Author, String> {
+    let mut agent = None;
+    let mut session = None;
+    for part in header.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!(
+                "expected key=value, got `{}`",
+                sanitize_header(part)
+            ));
+        };
+        let value = value.trim();
+        let valid = !value.is_empty()
+            && value.chars().count() <= AUTHOR_FIELD_MAX_CHARS
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'));
+        if !valid {
+            return Err(format!(
+                "invalid value for `{}`",
+                sanitize_header(key.trim())
+            ));
+        }
+        let slot = match key.trim() {
+            "agent" => &mut agent,
+            "session" => &mut session,
+            other => return Err(format!("unknown key `{}`", sanitize_header(other))),
+        };
+        if slot.replace(value.to_owned()).is_some() {
+            return Err(format!("duplicate key `{}`", key.trim()));
+        }
+    }
+    match (agent, session) {
+        (Some(agent), Some(session)) => Ok(Author { agent, session }),
+        (None, _) => Err("missing agent".to_owned()),
+        (_, None) => Err("missing session".to_owned()),
+    }
+}
+
+/// Keeps an echoed header fragment printable and short.
+fn sanitize_header(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(AUTHOR_FIELD_MAX_CHARS)
+        .collect()
 }
 
 #[tool_router]
@@ -293,7 +434,21 @@ impl EgregoreMcpServer {
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
     pub fn new(default_data_dir: PathBuf) -> Self {
-        Self { default_data_dir }
+        Self {
+            default_data_dir,
+            served: None,
+        }
+    }
+
+    /// Create the server that `eg serve` runs (ADR 0008): the store and
+    /// working tree are pinned, and writes need the author header.
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn served(data_dir: PathBuf, pins: ServedPins) -> Self {
+        Self {
+            default_data_dir: data_dir,
+            served: Some(pins),
+        }
     }
 
     /// Returns a structured summary of the Egregore store: record counts by
@@ -306,8 +461,8 @@ impl EgregoreMcpServer {
             trust in the cited handles. Requires a running local daemon.")]
     #[must_use]
     pub fn inspect_store(&self, Parameters(args): Parameters<InspectStoreArgs>) -> String {
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let payload = run_inspect_store(&data_dir, &repo_path);
         serde_json::to_string(&payload).unwrap_or_default()
     }
@@ -349,8 +504,8 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("symbol_name");
             return serde_json::to_string(&err).unwrap_or_default();
         }
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {
@@ -385,8 +540,8 @@ impl EgregoreMcpServer {
             working-tree state) so agents can gate trust in the cited handles.")]
     #[must_use]
     pub fn task_evidence(&self, Parameters(args): Parameters<TaskEvidenceArgs>) -> String {
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {
@@ -415,8 +570,8 @@ impl EgregoreMcpServer {
             daemon.")]
     #[must_use]
     pub fn store_freshness(&self, Parameters(args): Parameters<StoreFreshnessArgs>) -> String {
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {
@@ -477,8 +632,8 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("handle");
             return serde_json::to_string(&err).unwrap_or_default();
         }
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {
@@ -533,10 +688,25 @@ impl EgregoreMcpServer {
             the citable handle for the observation. Requires a running local \
             daemon.")]
     #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the rmcp tool router hands each extractor over by value"
+    )]
     pub fn record_observation(
         &self,
-        Parameters(args): Parameters<RecordObservationArgs>,
+        Parameters(mut args): Parameters<RecordObservationArgs>,
+        extensions: Extensions,
     ) -> String {
+        // Under `eg serve` the trusted header names the author, and the
+        // caller's own agent and session arguments are ignored (ADR 0008).
+        match self.served_author(&extensions) {
+            Ok(Some(author)) => {
+                args.agent_id = Some(author.agent);
+                args.session_id = Some(author.session);
+            }
+            Ok(None) => {}
+            Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
+        }
         let req = match record_observation_request_from_args(&args) {
             Ok(req) => req,
             Err(error) => {
@@ -544,7 +714,7 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
             }
         };
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {
@@ -619,8 +789,8 @@ impl EgregoreMcpServer {
         }
         #[cfg(feature = "embeddings")]
         {
-            let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-            let repo_path = opt_repo_path(args.repo_path.as_deref());
+            let data_dir = self.data_dir_for(args.data_dir.as_deref());
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
             let limit = search_code_effective_limit(args.limit);
             // Discover the daemon BEFORE loading the embedding model, so a
             // missing or stale daemon surfaces `daemon_not_running` /
@@ -699,8 +869,8 @@ impl EgregoreMcpServer {
             Ok(selector) => selector,
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
         };
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(client) => client,
             Err(e) => {
@@ -737,8 +907,8 @@ impl EgregoreMcpServer {
             unsupported_handle, missing_argument, malformed_range).")]
     #[must_use]
     pub fn blast_radius(&self, Parameters(args): Parameters<BlastRadiusArgs>) -> String {
-        let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
-        let repo_path = opt_repo_path(args.repo_path.as_deref());
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {

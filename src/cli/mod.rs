@@ -1712,6 +1712,33 @@ pub(crate) enum Commands {
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
     },
+    /// Serve the MCP tools over streamable HTTP for a fleet of agents
+    /// (ADR 0008).
+    ///
+    /// Every request to `/mcp` needs `Authorization: Bearer <token>`, where
+    /// the token comes from `EGREGORE_SERVE_TOKEN` (32 characters or more).
+    /// The store and working tree are pinned. A write needs the
+    /// `Egregore-Author: agent=<name>; session=<id>` header. `/health`
+    /// answers without a token. Requires a running local daemon for the
+    /// store. Documented in `docs/cli/serve.md`.
+    #[cfg(feature = "embedded-aletheiadb")]
+    Serve {
+        /// `AletheiaDB` data directory (default: `.egregore`).
+        #[arg(long, default_value = ".egregore")]
+        data_dir: PathBuf,
+        /// Address to listen on. Port 0 picks a free port; the bound
+        /// address is printed as `{"listening":"<addr>"}`.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+        /// Working tree freshness verdicts read (default: the current
+        /// directory).
+        #[arg(long)]
+        repo_path: Option<PathBuf>,
+        /// Extra `Host` header value to accept beyond loopback, such as the
+        /// Sprite URL host. Repeat for several.
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+    },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
     /// By default Egregore stores only content hashes and handles for raw payloads
@@ -7363,6 +7390,18 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         Commands::Repair { action } => repair_cmd(action),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Mcp { data_dir } => crate::mcp::run_stdio(&data_dir),
+        #[cfg(feature = "embedded-aletheiadb")]
+        Commands::Serve {
+            data_dir,
+            listen,
+            repo_path,
+            allowed_hosts,
+        } => crate::serve::run_serve(&crate::serve::ServeConfig {
+            data_dir,
+            repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
+            listen,
+            allowed_hosts,
+        }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),
         Commands::Audit { subcommand } => audit_cmd(subcommand),
