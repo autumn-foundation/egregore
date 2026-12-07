@@ -183,6 +183,7 @@ mod semantic_provenance;
 mod semantic_relevance;
 mod semantic_relevance_gate;
 mod serve;
+mod serve_feed;
 mod session_retrospective;
 mod similar_symbols;
 mod store_contention;

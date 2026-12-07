@@ -882,7 +882,11 @@ agents (ADR 0008): `/mcp` needs `Authorization: Bearer $EGREGORE_SERVE_TOKEN`
 allowed `Host` values are pinned by flags, never by tool arguments. A write
 needs `Egregore-Author: agent=<name>; session=<id>`, which replaces the call's
 own agent/session arguments (`author_required` / `author_malformed` otherwise).
-Stateless, JSON responses. See `docs/cli/serve.md`.
+Stateless, JSON responses. `POST /feed/code` (serve token) clones or
+fetches a named repository into `--feeds-dir`, replays it with
+`scan-history --resume-from`, and sends only the new JSONL lines to the
+daemon; `GET /feed/status` reports the last run per repository. The git
+credential travels in `GIT_CONFIG_*` env only. See `docs/cli/serve.md`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

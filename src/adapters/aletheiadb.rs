@@ -2815,12 +2815,22 @@ impl GraphSink for EmbeddedAletheiaSink {
             };
         };
 
-        match self.read_handle(record.id(), handle)? {
-            read_back if read_back == *record => Ok(()),
-            _ => Err(AdapterError::ReadBack {
-                record_id: record.id().to_owned(),
-                message: "record mismatch".to_owned(),
-            }),
+        if self.read_handle(record.id(), handle)? == *record {
+            return Ok(());
+        }
+        // The handle names the last version this sink wrote. One stable ID
+        // can name several physical versions, and a long-lived sink (the
+        // daemon) keeps handles from earlier batches. So a record the
+        // store holds under another version still verifies, through the
+        // same `Matched` check a skipped write uses.
+        match self.expected_record_state(record)? {
+            ExpectedRecordState::Matched => Ok(()),
+            ExpectedRecordState::Mismatched | ExpectedRecordState::Missing => {
+                Err(AdapterError::ReadBack {
+                    record_id: record.id().to_owned(),
+                    message: "record mismatch".to_owned(),
+                })
+            }
         }
     }
 }
@@ -10323,6 +10333,51 @@ mod tests {
             reingest_report.failures
         );
         assert_eq!(reingest_report.succeeded, tree_batch.len());
+    }
+
+    /// Regression test: the daemon keeps ONE sink open across batches, so
+    /// the handle of a record written by an earlier batch survives into a
+    /// later one. A later re-ingest whose write is skipped as Matched
+    /// against ANOTHER physical version of the same ID must still verify.
+    /// Comparing against the stale handle failed every history re-ingest
+    /// through the daemon with "record mismatch" (the `eg serve` code feed
+    /// found it).
+    #[test]
+    fn long_lived_sink_reingest_verifies_against_any_matching_version() {
+        use crate::adapters::ingest_records;
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("long-lived-sink-store");
+        let file_id = stable_id(&["node", "file", "src/lib.rs"]);
+        let symbol_id = stable_id(&["node", "symbol", "src/lib.rs", "stable"]);
+        let tree_edge = GraphRecord::edge(
+            EdgeLabel::Defines,
+            file_id.clone(),
+            symbol_id.clone(),
+            Some("1.0".to_owned()),
+            "defines edge".to_owned(),
+        );
+        let history_edge = tree_edge.clone().with_temporal(temporal_observed(
+            "deadbeef",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:01Z",
+        ));
+        let tree_batch = vec![
+            file_record(&file_id, "file"),
+            current_symbol_record(&symbol_id, "symbol", 10),
+            tree_edge,
+        ];
+
+        // One sink for every batch, as the daemon holds it.
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        for (name, batch) in [
+            ("tree", tree_batch.clone()),
+            ("history", vec![history_edge]),
+            ("tree again", tree_batch),
+        ] {
+            let report = ingest_records(&batch, &mut sink);
+            assert_eq!(report.failed, 0, "{name} batch: {:?}", report.failures);
+        }
     }
 }
 

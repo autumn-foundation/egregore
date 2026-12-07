@@ -5,6 +5,7 @@
 //! check answers `daemon_not_running`. That is enough to prove which layer
 //! refused or passed a request.
 
+#![cfg(feature = "embedded-aletheiadb")]
 use std::{
     io::{BufRead as _, BufReader},
     process::{Child, Command, Stdio},

@@ -6,6 +6,7 @@
 //! it. Task `t-open` names `caller`; `t-done` is closed. Signature `sig:hit`
 //! resolves to `caller`; `sig:amb` names the anchor only ambiguously.
 
+#![cfg(feature = "embedded-aletheiadb")]
 use std::{
     fs,
     path::{Path, PathBuf},

@@ -1738,6 +1738,13 @@ pub(crate) enum Commands {
         /// Sprite URL host. Repeat for several.
         #[arg(long = "allowed-host")]
         allowed_hosts: Vec<String>,
+        /// Folder for feed clones and replay outputs (default:
+        /// `<data-dir>.feeds`, beside the store).
+        #[arg(long)]
+        feeds_dir: Option<PathBuf>,
+        /// Accept `file://` feed remotes. For tests only.
+        #[arg(long, hide = true)]
+        allow_local_remotes: bool,
     },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
@@ -7445,11 +7452,15 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             listen,
             repo_path,
             allowed_hosts,
+            feeds_dir,
+            allow_local_remotes,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
+            feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
             listen,
             allowed_hosts,
+            allow_local_remotes,
         }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),

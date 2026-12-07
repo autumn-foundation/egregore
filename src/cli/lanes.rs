@@ -129,6 +129,20 @@ const LANE_TABLE: &[(&str, LaneStatic)] = &[
         },
     ),
     (
+        "blast-radius",
+        LaneStatic {
+            store_mode: StoreMode::Structural,
+            trust_classes: &[
+                "source_derived",
+                "project_state",
+                "agent_unverified",
+                "runtime_observation",
+            ],
+            citable_handles: true,
+            freshness: &["ingest_snapshot"],
+        },
+    ),
+    (
         "blind-spots",
         LaneStatic {
             store_mode: StoreMode::Structural,

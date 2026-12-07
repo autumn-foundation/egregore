@@ -69,3 +69,55 @@ zerg gateway probes each upstream and does so.
 
 `eg serve` runs until it is stopped. It exits 1 when the token is missing
 or short, or the address cannot be bound.
+
+## The code feed: `/feed/code` and `/feed/status`
+
+zerg feeds the index of an owner (zerg ADR `a-shared-index`). It sends
+data, never records. For code it names a repository and a git remote, and
+`eg serve` does the rest on its own host. Both paths need the serve token.
+Agents never reach them: zerg forwards only MCP calls to an index.
+
+```text
+POST /feed/code
+Authorization: Bearer $EGREGORE_SERVE_TOKEN
+{"repo": "acme/widget",
+ "remote": "https://zerg.example/git/acme/widget.git",
+ "git_authorization": "Bearer <short-lived token>"}
+```
+
+- `202 {"ok":true,"state":"running"}`: the run started.
+- `409 feed_busy`: another run is busy. Try again later.
+- `400 invalid_repo` (not `owner/name` of letters, digits, `-`, `_`, `.`),
+  `invalid_remote` (not `https`, or carries a user), `invalid_git_authorization`
+  (holds a line break), `invalid_feed` (the body does not parse).
+
+A run:
+
+1. Clones the repository into `--feeds-dir` (default `<data-dir>.feeds`,
+   beside the store, never in it), or fetches it and resets to the newest
+   commit of its default branch.
+2. Runs `eg scan-history --repo-id-override <repo>`, resuming from the last
+   output. A history that cannot resume (a force push) replays in full.
+3. Sends only the lines that are new since the last output to the daemon,
+   with `eg ingest --adapter daemon` as agent `zerg-feed`. Lines are sorted
+   and deterministic, so the set difference is exactly the new records.
+
+`git_authorization` reaches git through `GIT_CONFIG_*` environment
+variables only. It is never on a command line, in a file, or in a status
+answer.
+
+`GET /feed/status` answers the last run of each repository:
+
+```json
+{"ok": true, "repos": {"acme/widget": {"state": "done",
+  "started_at": "...", "finished_at": "...",
+  "head": "<sha>", "records_sent": 42}}}
+```
+
+A failed run carries `error`, one line of at most 400 characters. The
+status lives in memory, so a restart forgets it, and the next run rebuilds
+it.
+
+Not in this slice: embeddings. A daemon ingest writes no vectors, so
+`search_code` on a fed store reports that the store has no semantic index.
+Agent branches (`lg/<agent>/*`) are not fed yet either.

@@ -12,13 +12,9 @@ use aletheia_egregore::evidence::{
     build_observation_records,
 };
 use aletheia_egregore::ir::{Domain, EdgeLabel, EvidenceLink, GraphRecord, NodeKind};
-use aletheia_egregore::mcp::{
-    RecordDecisionArgs, RecordFailureArgs, record_decision_outcome_from_args,
-    record_failure_outcome_from_args,
-};
 use assert_cmd::Command;
 use predicates::prelude::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const SYMBOL_TARGET: &str =
     "codegraph:v9:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -155,96 +151,108 @@ fn decision_ids_are_stable_and_distinct_from_observations() {
     assert_ne!(a.record_id, observation.record_id);
 }
 
-fn decision_args(extra: &Value) -> RecordDecisionArgs {
-    let mut base = json!({
-        "agent_id": "vesper",
-        "session_id": "run-42",
-        "observed_at": "2026-12-07T10:00:00Z",
-        "source_handle": "src/lib.rs:sha256:abc",
-        "decision_text": "Keep the parser single pass",
-        "rationale_summary": "Scan time",
-        "scope": "src/parser",
-        "confidence": 0.8,
-        "evidence": [{ "target_record_id": SYMBOL_TARGET, "target_domain": "codegraph" }]
-    });
-    if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
-        for (k, v) in extra {
-            base.insert(k.clone(), v.clone());
+/// The MCP argument builders exist only with the embedded store.
+#[cfg(feature = "embedded-aletheiadb")]
+mod mcp_args {
+    use super::{NodeKind, SYMBOL_TARGET, node_of};
+    use aletheia_egregore::ir::GraphRecord;
+    use aletheia_egregore::mcp::{
+        RecordDecisionArgs, RecordFailureArgs, record_decision_outcome_from_args,
+        record_failure_outcome_from_args,
+    };
+    use serde_json::{Value, json};
+
+    fn decision_args(extra: &Value) -> RecordDecisionArgs {
+        let mut base = json!({
+            "agent_id": "vesper",
+            "session_id": "run-42",
+            "observed_at": "2026-12-07T10:00:00Z",
+            "source_handle": "src/lib.rs:sha256:abc",
+            "decision_text": "Keep the parser single pass",
+            "rationale_summary": "Scan time",
+            "scope": "src/parser",
+            "confidence": 0.8,
+            "evidence": [{ "target_record_id": SYMBOL_TARGET, "target_domain": "codegraph" }]
+        });
+        if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(base).expect("args deserialize")
+    }
+
+    fn transport_of(records: &[GraphRecord]) -> Vec<Option<String>> {
+        records
+            .iter()
+            .map(|r| match r {
+                GraphRecord::Node { producer, .. }
+                | GraphRecord::Edge { producer, .. }
+                | GraphRecord::Tombstone { producer, .. } => producer
+                    .as_ref()
+                    .and_then(|p| p.producer_components.get("transport").cloned()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mcp_decision_args_build_a_decision_stamped_mcp() {
+        let outcome = record_decision_outcome_from_args(&decision_args(&json!({}))).expect("valid");
+        assert!(node_of(&outcome.records, NodeKind::Decision).is_some());
+        assert!(
+            transport_of(&outcome.records)
+                .iter()
+                .all(|t| t.as_deref() == Some("mcp")),
+            "every record carries the MCP producer"
+        );
+    }
+
+    #[test]
+    fn mcp_decision_args_name_the_missing_field() {
+        for (field, patch) in [
+            ("confidence", json!({ "confidence": null })),
+            ("evidence", json!({ "evidence": [] })),
+            ("scope", json!({ "scope": "" })),
+            ("decision_text", json!({ "decision_text": null })),
+            ("agent_id", json!({ "agent_id": "" })),
+        ] {
+            let err = record_decision_outcome_from_args(&decision_args(&patch))
+                .expect_err("must be rejected");
+            assert_eq!(err.field, field, "{patch}");
         }
     }
-    serde_json::from_value(base).expect("args deserialize")
-}
 
-fn transport_of(records: &[GraphRecord]) -> Vec<Option<String>> {
-    records
-        .iter()
-        .map(|r| match r {
-            GraphRecord::Node { producer, .. }
-            | GraphRecord::Edge { producer, .. }
-            | GraphRecord::Tombstone { producer, .. } => producer
-                .as_ref()
-                .and_then(|p| p.producer_components.get("transport").cloned()),
-        })
-        .collect()
-}
-
-#[test]
-fn mcp_decision_args_build_a_decision_stamped_mcp() {
-    let outcome = record_decision_outcome_from_args(&decision_args(&json!({}))).expect("valid");
-    assert!(node_of(&outcome.records, NodeKind::Decision).is_some());
-    assert!(
-        transport_of(&outcome.records)
-            .iter()
-            .all(|t| t.as_deref() == Some("mcp")),
-        "every record carries the MCP producer"
-    );
-}
-
-#[test]
-fn mcp_decision_args_name_the_missing_field() {
-    for (field, patch) in [
-        ("confidence", json!({ "confidence": null })),
-        ("evidence", json!({ "evidence": [] })),
-        ("scope", json!({ "scope": "" })),
-        ("decision_text", json!({ "decision_text": null })),
-        ("agent_id", json!({ "agent_id": "" })),
-    ] {
-        let err = record_decision_outcome_from_args(&decision_args(&patch))
-            .expect_err("must be rejected");
-        assert_eq!(err.field, field, "{patch}");
+    #[test]
+    fn mcp_failure_args_build_a_failure_stamped_mcp() {
+        let args: RecordFailureArgs = serde_json::from_value(json!({
+            "agent_id": "vesper",
+            "session_id": "run-42",
+            "observed_at": "2026-12-07T10:00:00Z",
+            "source_handle": "ci/log.txt",
+            "failure_kind": "command_failure",
+            "text": "cargo test failed",
+            "exit_code": 101,
+            "failed_on": [SYMBOL_TARGET]
+        }))
+        .expect("args deserialize");
+        let outcome = record_failure_outcome_from_args(&args).expect("valid");
+        assert!(node_of(&outcome.records, NodeKind::Failure).is_some());
+        assert!(
+            transport_of(&outcome.records)
+                .iter()
+                .all(|t| t.as_deref() == Some("mcp"))
+        );
+        let missing: RecordFailureArgs = serde_json::from_value(json!({
+            "agent_id": "vesper",
+            "session_id": "run-42",
+            "source_handle": "ci/log.txt",
+            "text": "cargo test failed",
+            "failed_on": [SYMBOL_TARGET]
+        }))
+        .expect("args deserialize");
+        let err = record_failure_outcome_from_args(&missing).expect_err("no failure_kind");
+        assert_eq!(err.field, "failure_kind");
     }
-}
-
-#[test]
-fn mcp_failure_args_build_a_failure_stamped_mcp() {
-    let args: RecordFailureArgs = serde_json::from_value(json!({
-        "agent_id": "vesper",
-        "session_id": "run-42",
-        "observed_at": "2026-12-07T10:00:00Z",
-        "source_handle": "ci/log.txt",
-        "failure_kind": "command_failure",
-        "text": "cargo test failed",
-        "exit_code": 101,
-        "failed_on": [SYMBOL_TARGET]
-    }))
-    .expect("args deserialize");
-    let outcome = record_failure_outcome_from_args(&args).expect("valid");
-    assert!(node_of(&outcome.records, NodeKind::Failure).is_some());
-    assert!(
-        transport_of(&outcome.records)
-            .iter()
-            .all(|t| t.as_deref() == Some("mcp"))
-    );
-    let missing: RecordFailureArgs = serde_json::from_value(json!({
-        "agent_id": "vesper",
-        "session_id": "run-42",
-        "source_handle": "ci/log.txt",
-        "text": "cargo test failed",
-        "failed_on": [SYMBOL_TARGET]
-    }))
-    .expect("args deserialize");
-    let err = record_failure_outcome_from_args(&missing).expect_err("no failure_kind");
-    assert_eq!(err.field, "failure_kind");
 }
 
 fn eg() -> Command {

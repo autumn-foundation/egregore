@@ -1,0 +1,55 @@
+# Publishes the Linux x86_64 `eg` that zerg installs on the index Sprite of
+# each owner (ADR 0008). Each push to trunk replaces the `edge`
+# prerelease. Each `v*` tag makes a release that does not change, for a
+# fleet to pin. zerg reads the SHA-256 beside the binary before it runs it.
+name: Release
+
+on:
+  push:
+    branches: [trunk]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Two runs never publish at once, and a run is never cancelled halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ASSET: eg-x86_64-unknown-linux-gnu
+
+jobs:
+  linux:
+    name: Linux x86_64 eg
+    # The oldest supported runner, so the binary needs an old glibc only.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the release binary and its SHA-256
+        run: |
+          cargo build --release --locked --bin eg
+          mkdir -p dist
+          cp target/release/eg "dist/$ASSET"
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+          ./dist/$ASSET --version
+      - name: Replace the edge prerelease
+        if: github.ref == 'refs/heads/trunk'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete edge --cleanup-tag --yes || true
+          gh release create edge dist/* --prerelease --target "$GITHUB_SHA" \
+            --title "edge" --notes "The newest build of trunk, $GITHUB_SHA. Pin a version release for a fleet that must not change."
+      - name: Publish the version release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes "eg $GITHUB_REF_NAME for Linux x86_64."
