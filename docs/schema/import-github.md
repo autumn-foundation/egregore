@@ -89,10 +89,13 @@ Rules:
     exhausted with no fallback; apply the section 4 rate-limit backoff (wait
     until `X-RateLimit-Reset`, then retry Step 1). Exit non-zero with a
     `github_rate_limit_anon` diagnostic if the wait would exceed 5 minutes.
+  - `401` with **token available** → the API base is a proxy that holds the
+    credential, such as zerg's `/sm` (ADR 0008), and refuses a call with no
+    token. Proceed to Step 2 with the token.
   - `401` / `403` without rate-limit indicator → exit with `github_auth_rejected`.
 
-  **Step 2 — Authenticated re-probe** (only when Step 1 returned 404 and a token
-  is available): `GET /repos/{owner}/{repo}` with `Authorization: Bearer <token>`.
+  **Step 2 — Authenticated re-probe** (only when Step 1 returned 404 or 401 and
+  a token is available): `GET /repos/{owner}/{repo}` with `Authorization: Bearer <token>`.
   - `200 OK` → private repository with valid credentials; proceed.
   - `404 Not Found` → repository does not exist or token lacks sufficient access.
     Exit non-zero with `github_repo_not_found`; do NOT use `github_auth_missing`.

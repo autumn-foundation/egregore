@@ -528,6 +528,7 @@ fn mock_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
                 continue;
             }
             let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let mut authorized = false;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
@@ -535,7 +536,16 @@ fn mock_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
                 }
                 if let Some(value) = line.trim_end().strip_prefix("Authorization: ") {
                     log.lock().expect("log").push(value.to_owned());
+                    authorized = true;
                 }
+            }
+            // zerg's `/sm` proxy answers 401 to a call with no token, as a
+            // proxy that holds the credential does.
+            if !authorized {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
             }
             let path = path.strip_prefix("/proxy").unwrap_or("/");
             let body = if path.starts_with("/repos/acme/widget/issues?") {
