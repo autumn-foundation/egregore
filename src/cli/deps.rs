@@ -189,63 +189,15 @@ pub(crate) fn query_deps_cmd(
     // each repository's stamped `source_snapshot` HEAD) when a snapshot exists;
     // `--all-history` opts into the union of all commit snapshots and `--at-head`
     // makes the default explicit. `--at`/`--as-of` still pin a single commit.
-    let has_snapshot = query::store_has_source_snapshot(records);
-    let (corpus_mode, corpus_mode_source) = match query::resolve_corpus_mode(
+    let (corpus_mode, corpus_mode_source, head_view) = resolve_current_state_corpus(
+        records,
+        index,
         at.is_some() || as_of.is_some(),
         at_head,
         all_history,
-        has_snapshot,
-    ) {
-        Ok(pair) => pair,
-        Err(message) => {
-            let envelope = serde_json::json!({
-                "ok": false,
-                "error": { "code": "unsupported_combination", "message": message },
-            });
-            println!("{}", serde_json::to_string(&envelope)?);
-            std::process::exit(1);
-        }
-    };
-
-    // ── temporal narrowing: one commit's snapshot view (issue #123 AC4) ───────
-    // Reuses the transitive-callers commit-view resolver: both verbs answer
-    // from the same single-commit history slice.
-    let mut at_commit: Option<String> = None;
-    let filtered: Option<Vec<GraphRecord>> =
-        if matches!(corpus_mode, query::CorpusMode::CommitPinned) {
-            let sha = resolve_transitive_commit_view(records, index, repo_scope, at, as_of);
-            let view: Vec<GraphRecord> = records
-                .iter()
-                .filter(|r| match r {
-                    GraphRecord::Node {
-                        temporal: Some(t), ..
-                    }
-                    | GraphRecord::Edge {
-                        temporal: Some(t), ..
-                    } => t.git_commit == sha,
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            at_commit = Some(sha);
-            Some(view)
-        } else if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            // Head-anchor: drop every record not current at its owning repository's
-            // stamped HEAD BEFORE traversal, so a dependency (edge or target) removed
-            // at HEAD does not appear. Snapshot-less stores never reach here (the
-            // default resolves to SingleSnapshot). See `query::non_head_current_record_ids`.
-            let non_current = query::non_head_current_record_ids(records, index);
-            let view: Vec<GraphRecord> = records
-                .iter()
-                .filter(|r| !non_current.contains(r.id()))
-                .cloned()
-                .collect();
-            Some(view)
-        } else {
-            // Union / SingleSnapshot: keep the full record set; `symbol_dependencies`
-            // applies its keep-last-per-id / latest-edge-version liveness itself.
-            None
-        };
+    )?;
+    let (pinned_view, at_commit) = narrow_to_commit_view(records, index, repo_scope, at, as_of);
+    let filtered = pinned_view.or(head_view);
     let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
 
     // ── handle resolution (symbol record ID or exact symbol name only) ────────
