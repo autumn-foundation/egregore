@@ -6,6 +6,7 @@ mod as_of;
 mod at;
 mod audit;
 mod belief_timeline;
+pub(crate) mod blast_radius;
 mod brief;
 mod bundle;
 mod candidates;
@@ -1711,6 +1712,40 @@ pub(crate) enum Commands {
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
     },
+    /// Serve the MCP tools over streamable HTTP for a fleet of agents
+    /// (ADR 0008).
+    ///
+    /// Every request to `/mcp` needs `Authorization: Bearer <token>`, where
+    /// the token comes from `EGREGORE_SERVE_TOKEN` (32 characters or more).
+    /// The store and working tree are pinned. A write needs the
+    /// `Egregore-Author: agent=<name>; session=<id>` header. `/health`
+    /// answers without a token. Requires a running local daemon for the
+    /// store. Documented in `docs/cli/serve.md`.
+    #[cfg(feature = "embedded-aletheiadb")]
+    Serve {
+        /// `AletheiaDB` data directory (default: `.egregore`).
+        #[arg(long, default_value = ".egregore")]
+        data_dir: PathBuf,
+        /// Address to listen on. Port 0 picks a free port; the bound
+        /// address is printed as `{"listening":"<addr>"}`.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+        /// Working tree freshness verdicts read (default: the current
+        /// directory).
+        #[arg(long)]
+        repo_path: Option<PathBuf>,
+        /// Extra `Host` header value to accept beyond loopback, such as the
+        /// Sprite URL host. Repeat for several.
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+        /// Folder for feed clones and replay outputs (default:
+        /// `<data-dir>.feeds`, beside the store).
+        #[arg(long)]
+        feeds_dir: Option<PathBuf>,
+        /// Accept `file://` feed remotes. For tests only.
+        #[arg(long, hide = true)]
+        allow_local_remotes: bool,
+    },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
     /// By default Egregore stores only content hashes and handles for raw payloads
@@ -3032,6 +3067,47 @@ pub(crate) enum QuerySubcommand {
         /// (when both name the same agent the exclusion wins).
         #[arg(long)]
         not_agent: Option<String>,
+    },
+    /// Show the blast radius of a change: code, tests, tasks, failures and
+    /// runtime errors that a change to a handle or commit range can reach
+    /// (ADR 0008).
+    ///
+    /// Composes `change-impact`, covering tests, in-flight task footprints,
+    /// failure history and resolved runtime frames into one envelope. Every
+    /// row is a LEAD, never proof of breakage.
+    ///
+    /// Exit codes:
+    ///   0 — radius returned.
+    ///   1 — malformed / ambiguous / unsupported handle or flags.
+    ///   2 — handle or commit resolves to no live record.
+    ///
+    /// Documented in `docs/cli/blast-radius.md`.
+    BlastRadius {
+        /// Symbol record ID, exact symbol name, or repo-relative file path.
+        /// Omit when `--range` is given.
+        handle: Option<String>,
+        /// Commit range `BASE..HEAD` over a scan-history store: the anchors
+        /// are the symbols (else files) the range changed.
+        #[arg(long)]
+        range: Option<String>,
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict resolution to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Code neighborhood hop limit (1..=5).
+        #[arg(long, default_value_t = crate::query::BLAST_RADIUS_DEFAULT_DEPTH)]
+        depth: usize,
+        /// Head-anchor the corpus (the default over a history store).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of all commit snapshots.
+        #[arg(long)]
+        all_history: bool,
     },
     /// Surface graph-derived change-impact LEADS for a symbol or file handle (issue #76).
     ///
@@ -5992,6 +6068,55 @@ pub(crate) enum WriteKind {
         #[arg(long, required = true)]
         out: PathBuf,
     },
+    /// Write a typed live-authored `Decision` record in the agent-memory
+    /// domain (ADR 0008).
+    ///
+    /// A decision states what was decided, its scope, and why, and cites at
+    /// least one evidence target, like an observation. It is not `eg
+    /// decide`, which promotes a candidate into user context. Missing
+    /// required fields fail with the machine-readable `missing_field`
+    /// envelope on stderr, which never echoes the decision text.
+    Decision {
+        /// Stable agent identity; required.
+        #[arg(long, default_value = "")]
+        agent_id: String,
+        /// Agent kind (`other`, `claude-code`, `vantage`, `codex`,
+        /// `rust-swe-agent`, `human`).
+        #[arg(long, default_value = "other")]
+        agent_kind: String,
+        /// Active session identifier; required.
+        #[arg(long, default_value = "")]
+        session_id: String,
+        /// RFC 3339 decision timestamp; required.
+        #[arg(long, default_value = "")]
+        observed_at: String,
+        /// Citable source artifact path or hash; required.
+        #[arg(long, default_value = "")]
+        source_handle: String,
+        /// The decision, stated directly; required.
+        #[arg(long, default_value = "")]
+        decision: String,
+        /// Why the decision was made; required.
+        #[arg(long, default_value = "")]
+        rationale: String,
+        /// Repository, module or task the decision covers; required.
+        #[arg(long, default_value = "")]
+        scope: String,
+        /// Confidence in `[0.0, 1.0]`.
+        #[arg(long, default_value_t = 0.9)]
+        confidence: f64,
+        /// Stable record IDs to cite as evidence (repeatable). At least one
+        /// is required.
+        #[arg(long, num_args = 0..)]
+        evidence_target: Vec<String>,
+        /// Domain of the evidence targets: `codegraph` (`OBSERVES`) or
+        /// `verification` (`VALIDATED_BY`).
+        #[arg(long, default_value = "codegraph")]
+        evidence_domain: String,
+        /// Output JSONL path for the produced records.
+        #[arg(long, required = true)]
+        out: PathBuf,
+    },
     /// Write a typed live-authored `Failure` record in the agent-memory domain.
     ///
     /// Records a failed attempt as a citable node: provenance (`agent_id`,
@@ -7321,6 +7446,22 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         Commands::Repair { action } => repair_cmd(action),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Mcp { data_dir } => crate::mcp::run_stdio(&data_dir),
+        #[cfg(feature = "embedded-aletheiadb")]
+        Commands::Serve {
+            data_dir,
+            listen,
+            repo_path,
+            allowed_hosts,
+            feeds_dir,
+            allow_local_remotes,
+        } => crate::serve::run_serve(&crate::serve::ServeConfig {
+            feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
+            data_dir,
+            repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
+            listen,
+            allowed_hosts,
+            allow_local_remotes,
+        }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),
         Commands::Audit { subcommand } => audit_cmd(subcommand),
@@ -9765,6 +9906,64 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 agent.as_deref(),
                 not_agent.as_deref(),
             )
+        }
+        QuerySubcommand::BlastRadius {
+            handle,
+            range,
+            graph,
+            data_dir,
+            repo,
+            depth,
+            at_head,
+            all_history,
+        } => {
+            let selector = match (handle.as_deref(), range.as_deref()) {
+                (Some(handle), None) => blast_radius::BlastSelector::Handle(handle),
+                (None, Some(range)) => {
+                    let Some((base, head)) = blast_radius::parse_range(range) else {
+                        let diag = serde_json::json!({
+                            "ok": false,
+                            "error": {
+                                "code": "malformed_range",
+                                "message": "--range takes BASE..HEAD",
+                            },
+                        });
+                        println!("{diag}");
+                        std::process::exit(1);
+                    };
+                    blast_radius::BlastSelector::Range { base, head }
+                }
+                _ => {
+                    let diag = serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "unsupported_combination",
+                            "message": "give exactly one of HANDLE or --range",
+                        },
+                    });
+                    println!("{diag}");
+                    std::process::exit(1);
+                }
+            };
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let (payload, code) = blast_radius::blast_radius_payload(
+                &records,
+                &index,
+                selector,
+                blast_radius::BlastOptions {
+                    depth,
+                    repo_scope: selected.as_deref(),
+                    at_head,
+                    all_history,
+                },
+            );
+            println!("{payload}");
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         QuerySubcommand::ChangeImpact {
             handle,

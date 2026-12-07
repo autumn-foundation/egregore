@@ -153,6 +153,12 @@ fn tool_router_registers_exactly_seven_required_read_tools() {
     assert_eq!(failures.name, "failure_history", "fifth tool name");
     assert_eq!(search.name, "search_code", "sixth tool name");
     assert_eq!(temporal.name, "symbol_at", "seventh tool name");
+    let blast = EgregoreMcpServer::blast_radius_tool_attr();
+    assert_eq!(blast.name, "blast_radius", "eighth read tool name");
+    let failure = EgregoreMcpServer::record_failure_tool_attr();
+    assert_eq!(failure.name, "record_failure", "failure write tool name");
+    let decision = EgregoreMcpServer::record_decision_tool_attr();
+    assert_eq!(decision.name, "record_decision", "decision write tool name");
 }
 
 /// Each registered tool must have a non-empty description and an object input schema.
@@ -166,6 +172,9 @@ fn all_tools_have_nonempty_description_and_object_input_schema() {
         EgregoreMcpServer::failure_history_tool_attr(),
         EgregoreMcpServer::search_code_tool_attr(),
         EgregoreMcpServer::symbol_at_tool_attr(),
+        EgregoreMcpServer::blast_radius_tool_attr(),
+        EgregoreMcpServer::record_failure_tool_attr(),
+        EgregoreMcpServer::record_decision_tool_attr(),
     ] {
         let name = tool.name.as_ref();
         assert!(

@@ -147,6 +147,10 @@ pub mod scip;
 pub mod semantic_confidence;
 /// Semantic search relevance evaluation harness (issue #58).
 pub mod semantic_eval;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve_feed;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).
 pub mod supersede_write;
 /// Time-to-first-citable-answer product gate (issue #57).

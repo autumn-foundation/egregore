@@ -510,7 +510,7 @@ enum AuthVerdict {
 /// Differences accumulate with bitwise OR and no data-dependent branches, so
 /// validation time does not leak token content. Length mismatch short-circuits:
 /// daemon tokens are fixed-length, so length is not a secret.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }

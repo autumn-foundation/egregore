@@ -36,7 +36,7 @@ use aletheia_egregore::{
     },
     mcp_contract::{MCP_CONTRACT_TOOLS, error_schema, response_schema},
 };
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{handler::server::wrapper::Parameters, model::Extensions};
 use serde_json::Value;
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -592,7 +592,10 @@ fn round_trip_write_then_read_back() {
     );
 
     // Write over MCP.
-    let raw = server.record_observation(Parameters(valid_args(&data_dir, &widget_id, "codegraph")));
+    let raw = server.record_observation(
+        Parameters(valid_args(&data_dir, &widget_id, "codegraph")),
+        Extensions::default(),
+    );
     let payload: Value =
         serde_json::from_str(&raw).expect("record_observation must return a JSON payload");
     assert_eq!(
@@ -681,11 +684,10 @@ fn dangling_evidence_target_rejected_atomically() {
     let server = EgregoreMcpServer::new(data_dir.clone());
 
     let before_ids = live_record_ids(&client);
-    let raw = server.record_observation(Parameters(valid_args(
-        &data_dir,
-        DANGLING_SYMBOL_ID,
-        "codegraph",
-    )));
+    let raw = server.record_observation(
+        Parameters(valid_args(&data_dir, DANGLING_SYMBOL_ID, "codegraph")),
+        Extensions::default(),
+    );
     let payload: Value =
         serde_json::from_str(&raw).expect("record_observation must return a JSON payload");
     assert_eq!(
@@ -725,7 +727,7 @@ fn malformed_calls_against_live_daemon_write_nothing() {
     for (name, mutate) in malformed_fixtures() {
         let mut args = valid_args(&data_dir, &widget_id, "codegraph");
         mutate(&mut args);
-        let raw = server.record_observation(Parameters(args));
+        let raw = server.record_observation(Parameters(args), Extensions::default());
         let payload: Value =
             serde_json::from_str(&raw).expect("record_observation must return a JSON payload");
         assert_eq!(
@@ -759,11 +761,10 @@ fn missing_daemon_returns_structured_daemon_error() {
     fs::create_dir_all(&data_dir).expect("should create data dir");
     let server = EgregoreMcpServer::new(data_dir.clone());
 
-    let raw = server.record_observation(Parameters(valid_args(
-        &data_dir,
-        DANGLING_SYMBOL_ID,
-        "codegraph",
-    )));
+    let raw = server.record_observation(
+        Parameters(valid_args(&data_dir, DANGLING_SYMBOL_ID, "codegraph")),
+        Extensions::default(),
+    );
     let payload: Value =
         serde_json::from_str(&raw).expect("record_observation must return a JSON payload");
     assert_eq!(
@@ -790,20 +791,18 @@ fn identical_retry_is_idempotent() {
     let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client should connect");
     let server = EgregoreMcpServer::new(data_dir.clone());
 
-    let first: Value = serde_json::from_str(&server.record_observation(Parameters(valid_args(
-        &data_dir,
-        &widget_id,
-        "codegraph",
-    ))))
+    let first: Value = serde_json::from_str(&server.record_observation(
+        Parameters(valid_args(&data_dir, &widget_id, "codegraph")),
+        Extensions::default(),
+    ))
     .expect("first write must return JSON");
     assert_eq!(first["ok"], Value::from(true), "first write must succeed");
     let after_first = live_record_ids(&client);
 
-    let second: Value = serde_json::from_str(&server.record_observation(Parameters(valid_args(
-        &data_dir,
-        &widget_id,
-        "codegraph",
-    ))))
+    let second: Value = serde_json::from_str(&server.record_observation(
+        Parameters(valid_args(&data_dir, &widget_id, "codegraph")),
+        Extensions::default(),
+    ))
     .expect("retry must return JSON");
     assert_eq!(second["ok"], Value::from(true), "retry must succeed");
     assert_eq!(

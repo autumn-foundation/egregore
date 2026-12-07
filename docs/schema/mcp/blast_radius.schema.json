@@ -1,0 +1,472 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "description": "Blast radius of a change to a code handle or commit range: code leads, covering tests, untested symbols, in-flight tasks, prior failures and runtime errors (ADR 0008).",
+  "properties": {
+    "anchors": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "repo_relative_path": {
+            "type": "string"
+          },
+          "span": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "record_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "code": {
+      "additionalProperties": true,
+      "properties": {
+        "construction_sites": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "containing_context": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "direct_callees": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "direct_callers": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "implementation_symbols": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "referencing_files": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "truncations": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "direct_callers",
+        "direct_callees",
+        "referencing_files",
+        "implementation_symbols",
+        "containing_context",
+        "construction_sites",
+        "truncations"
+      ],
+      "type": "object"
+    },
+    "corpus_mode": {
+      "type": "string"
+    },
+    "counts": {
+      "additionalProperties": true,
+      "properties": {
+        "agent_failures": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "integer"
+        },
+        "radius": {
+          "type": "integer"
+        },
+        "runtime": {
+          "type": "integer"
+        },
+        "runtime_failures": {
+          "type": "integer"
+        },
+        "tasks": {
+          "type": "integer"
+        },
+        "tests": {
+          "type": "integer"
+        },
+        "untested_symbols": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "radius",
+        "code",
+        "tests",
+        "untested_symbols",
+        "tasks",
+        "runtime_failures",
+        "agent_failures",
+        "runtime"
+      ],
+      "type": "object"
+    },
+    "depth": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "diagnostics": {
+      "type": "array"
+    },
+    "disclaimer": {
+      "type": "string"
+    },
+    "freshness": {
+      "additionalProperties": true,
+      "properties": {
+        "current_dirty": {
+          "type": "boolean"
+        },
+        "current_head": {
+          "additionalProperties": true,
+          "properties": {
+            "sha": {
+              "type": "string"
+            },
+            "state": {
+              "enum": [
+                "commit",
+                "no_git",
+                "unborn_head"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        "fresh": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "repo_path": {
+          "type": "string"
+        },
+        "repository_id": {
+          "type": "string"
+        },
+        "stored_snapshot": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "properties": {
+                "dirty": {
+                  "type": "boolean"
+                },
+                "head": {
+                  "additionalProperties": true,
+                  "properties": {
+                    "sha": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "commit",
+                        "no_git",
+                        "unborn_head"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                },
+                "repository_id": {
+                  "type": "string"
+                },
+                "scanned_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "head",
+                "dirty",
+                "repository_id",
+                "scanned_at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Explicit marker for a pre-stamping store — never a silent absence, never a false `fresh`.",
+              "properties": {
+                "state": {
+                  "const": "pre_stamping"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "verdict": {
+          "enum": [
+            "fresh",
+            "stale_head",
+            "stale_dirty",
+            "unknown"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "verdict",
+        "fresh",
+        "repository_id",
+        "repo_path",
+        "stored_snapshot",
+        "current_head",
+        "current_dirty",
+        "message"
+      ],
+      "type": "object"
+    },
+    "history": {
+      "additionalProperties": true,
+      "properties": {
+        "agent_failures": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "repo_relative_path": {
+                "type": "string"
+              },
+              "span": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "record_id"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "runtime_failures": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "repo_relative_path": {
+                "type": "string"
+              },
+              "span": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "record_id"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "runtime_failures",
+        "agent_failures"
+      ],
+      "type": "object"
+    },
+    "ok": {
+      "const": true
+    },
+    "project": {
+      "additionalProperties": true,
+      "properties": {
+        "status": {
+          "enum": [
+            "available",
+            "no_project_data"
+          ],
+          "type": "string"
+        },
+        "tasks": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "status",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "query": {
+      "type": "object"
+    },
+    "runtime": {
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "repo_relative_path": {
+            "type": "string"
+          },
+          "span": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "record_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "target_type": {
+      "enum": [
+        "symbol",
+        "file",
+        "range"
+      ],
+      "type": "string"
+    },
+    "tests": {
+      "additionalProperties": true,
+      "properties": {
+        "covering": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "repo_relative_path": {
+                "type": "string"
+              },
+              "span": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "record_id"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "untested_symbols": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "repo_relative_path": {
+                "type": "string"
+              },
+              "span": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "record_id"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "covering",
+        "untested_symbols"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "ok",
+    "query",
+    "target_type",
+    "anchors",
+    "depth",
+    "disclaimer",
+    "counts",
+    "code",
+    "tests",
+    "project",
+    "history",
+    "runtime",
+    "diagnostics",
+    "corpus_mode",
+    "freshness"
+  ],
+  "title": "Egregore MCP tool response: blast_radius",
+  "type": "object"
+}

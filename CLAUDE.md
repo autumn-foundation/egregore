@@ -864,6 +864,38 @@ at each repository's stamped HEAD; an impact lead removed before HEAD is exclude
 forces head — mutually exclusive with each other (exit 1 `unsupported_combination`), disclosed via
 `corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (issue #456; see `docs/cli/corpus-modes.md`).
 
+`eg query blast-radius <handle>` / `--range BASE..HEAD` composes the existing
+lanes into one blast-radius answer (ADR 0008): `change-impact` code leads to
+`--depth` (default 2, max 5), the tests that reach an anchor plus the anchor
+symbols no test reaches, in-flight tasks whose `task-overlap` footprint meets
+the radius (`no_project_data` without tasks), prior failures, and
+`ErrorSignature` rows whose `resolved`/`path_only` frames land in the radius.
+Range mode anchors on the symbols the range changed (else its added/modified
+files). The CLI and the MCP `blast_radius` tool share one renderer, so their
+answers agree byte for byte. Rows are leads, never proof of breakage. See
+`docs/cli/blast-radius.md`.
+
+`eg serve` serves the `eg mcp` tools over streamable HTTP for a fleet of
+agents (ADR 0008): `/mcp` needs `Authorization: Bearer $EGREGORE_SERVE_TOKEN`
+(32+ chars, env only, refused at start otherwise; 401 before any tool),
+`/health` answers without a token, and the store, freshness working tree and
+allowed `Host` values are pinned by flags, never by tool arguments. A write
+needs `Egregore-Author: agent=<name>; session=<id>`, which replaces the call's
+own agent/session arguments (`author_required` / `author_malformed` otherwise).
+Stateless, JSON responses. `POST /feed/code` (serve token) clones or
+fetches a named repository into `--feeds-dir`, replays it with
+`scan-history --resume-from`, and sends only the new JSONL lines to the
+daemon; `GET /feed/status` reports the last run per repository. The git
+credential travels in `GIT_CONFIG_*` env only. See `docs/cli/serve.md`.
+
+`eg write decision` (and the MCP `record_decision` tool) records a
+live-authored `Decision` (decision, rationale, scope, confidence, evidence
+targets) into the agent-memory domain, with the provenance contract of
+`eg write observation`; scope is part of the record ID. The MCP
+`record_failure` tool wraps `eg write failure`. Both write tools stamp the
+MCP producer and, under `eg serve`, take the author from the
+`Egregore-Author` header (ADR 0008). See `docs/cli/write-decision.md`.
+
 `eg query transitive-callers <handle>` walks the transitive inbound `CALLS`/`REFERENCES`
 closure of a symbol (record ID or exact name) up to `--max-depth` (default 5) and returns
 every reachable symbol with its hop distance and one concrete shortest connecting call path
@@ -2189,7 +2221,7 @@ evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.
-- Do not introduce network crawling or remote repository fetching in the MVP.
+- Do not introduce network crawling or remote repository fetching in the MVP. The one exception is the `eg serve` code feed (ADR 0008): it clones and fetches only the remote that a caller with the serve token names, and never crawls.
 
 ## Expected Verification
 

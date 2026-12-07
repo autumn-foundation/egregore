@@ -92,8 +92,8 @@ The tier of every response field is recorded in the per-tool tables below.
 
 ## 4 — Tools
 
-Seven tools are read-only; `record_observation` (§4.6) is the single write
-tool. All tool *inputs* are JSON objects; every tool accepts `data_dir`
+Eight tools are read-only. Three are write tools: `record_observation`
+(§4.6), `record_failure` (§4.10) and `record_decision` (§4.11). All tool *inputs* are JSON objects; every tool accepts `data_dir`
 (default `.egregore`) to locate the store. The read tools additionally accept
 `repo_path` (default: the server's current directory) for the working tree the
 freshness verdict is computed against.
@@ -429,6 +429,114 @@ carries `commit_prefix` and `matching_commits`), `ambiguous_repository`
 `repositories` and `includes_unattributed_rows`), `no_match` (the symbol has
 no version at the requested commit/instant), plus the daemon codes
 (`daemon_not_running` / `daemon_stale` when no usable daemon is discovered).
+
+---
+
+### 4.9 `blast_radius`
+
+Blast radius of a change (ADR 0008), mirroring `eg query blast-radius`. The
+CLI and the tool share one renderer, so the two answers agree byte for byte
+before the `freshness` stamp.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `handle` | string | one of | Symbol record ID, exact symbol name, or repo-relative file path |
+| `range` | string | one of | `BASE..HEAD` commit range over a scan-history store. Exactly one of `handle` / `range` is required |
+| `depth` | integer | no | Code neighborhood hops; default 2, clamped to 1..=5 |
+| `repo` | string | no | Repository selector; an unknown or ambiguous selector is an error |
+| `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
+| `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
+
+**Success response**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `query` | object | stable | `{handle}` or `{range: {base, head}}` |
+| `target_type` | `"symbol"` \| `"file"` \| `"range"` | stable | |
+| `anchors` | array | stable | Record handles the radius starts from |
+| `depth` | integer | stable | The clamped depth used |
+| `disclaimer` | string | stable | Rows are leads, never proof of breakage |
+| `counts` | object | stable | `radius`, `code`, `tests`, `untested_symbols`, `tasks`, `runtime_failures`, `agent_failures`, `runtime` |
+| `code` | object | stable | The `change-impact` groups to `depth` plus `truncations` |
+| `tests.covering` | array | stable | Tests that reach an anchor, with `hop` and `anchor_id` |
+| `tests.untested_symbols` | array | stable | Anchor symbols (and symbols an anchor file defines) that no test reaches |
+| `project` | object | stable | `status` (`available` \| `no_project_data`) and in-flight `tasks`, each with `shared_handles` |
+| `history` | object | stable | `runtime_failures` and `agent_failures` rows (§5.10 subset) |
+| `runtime` | array | stable | `ErrorSignature` rows whose `resolved` or `path_only` frames land in the radius; `trust_class: runtime_observation` |
+| `diagnostics` | array | stable | Sorted, deduplicated |
+| `corpus_mode` | string | stable | Plus `corpus_mode_source` and `corpus_disclaimer` |
+| `range` | object | provisional | Range mode only: `commit_count` and the changed record IDs per class |
+| `freshness` | object | stable | §6 |
+
+**Errors** — see §5.8: `missing_argument` (neither `handle` nor `range`),
+`unsupported_combination` (both), `malformed_range`, `no_match`,
+`stale_handle`, `ambiguous_handle`, `unsupported_handle` (a task, source or
+non-code handle), `unknown_repository_selector`,
+`ambiguous_repository_selector`, the range errors of `eg query deltas`, plus
+the daemon codes.
+
+---
+
+### 4.10 `record_failure`
+
+Records a live-authored `Failure` into the `agent_memory` domain (ADR 0008),
+with the same rules as [`eg write failure`](../cli/write-failure.md). The
+write rules of §4.6 hold: MCP producer envelope, `agent_memory` domain only,
+`RejectBatch`, and an idempotent retry. Under `eg serve` the
+`Egregore-Author` header replaces `agent_id` and `session_id`.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `agent_id` | string | yes | Replaced by the author header under `eg serve` |
+| `agent_kind` | string | no | Published enum; defaults to `other` |
+| `session_id` | string | yes | Replaced by the author header under `eg serve` |
+| `observed_at` | string | no | RFC 3339; defaults to now |
+| `source_handle` | string | yes | Citable source artifact path or hash |
+| `failure_kind` | string | yes | `command_failure`, `patch_invalid`, `assumption_rejected` or `workflow_blocked` |
+| `text` | string | yes | What failed; redacted and bounded before storage |
+| `exit_code` | integer | no | `command_failure` and `patch_invalid` only |
+| `failed_on` | array of string | one of | Code or artifact record IDs (`FAILED_ON`) |
+| `references_task` | array of string | one of | Task record IDs (`REFERENCES_TASK`). At least one of `failed_on` / `references_task` |
+| `data_dir` | string | no | Ignored under `eg serve` |
+
+**Success response**: `ok`, `record_id` (the new `Failure` node), and
+`records_written`, all stable.
+
+**Errors**: as §4.6, plus `author_required` and `author_malformed` under
+`eg serve`.
+
+### 4.11 `record_decision`
+
+Records a live-authored `Decision` into the `agent_memory` domain (ADR 0008),
+with the same rules as `eg write decision`. A decision is an agent claim. It
+is never evidence for itself. The write rules of §4.6 hold.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `agent_id` | string | yes | Replaced by the author header under `eg serve` |
+| `agent_kind` | string | no | Published enum; defaults to `other` |
+| `session_id` | string | yes | Replaced by the author header under `eg serve` |
+| `observed_at` | string | no | RFC 3339; defaults to now |
+| `source_handle` | string | yes | Citable source artifact path or hash |
+| `decision_text` | string | yes | The decision |
+| `rationale_summary` | string | yes | Why |
+| `scope` | string | yes | Repository, module or task the decision covers; part of the record ID |
+| `confidence` | number | yes | In `[0.0, 1.0]` |
+| `evidence` | array | yes | As §4.6: at least one `{target_record_id, target_domain}`, domain `codegraph` or `verification` |
+| `data_dir` | string | no | Ignored under `eg serve` |
+
+**Success response**: `ok`, `record_id` (the new `Decision` node), and
+`records_written`, all stable.
+
+**Errors**: as §4.6, plus `author_required` and `author_malformed` under
+`eg serve`.
 
 ---
 

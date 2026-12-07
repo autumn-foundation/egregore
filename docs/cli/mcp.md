@@ -2,7 +2,7 @@
 
 `eg mcp` is the **primary way a coding agent talks to Egregore**: a stdio
 [Model Context Protocol](https://modelcontextprotocol.io/) server exposing
-seven **read-only**, citation-bearing tools backed by the running local
+eight **read-only**, citation-bearing tools backed by the running local
 daemon. Register it once in your agent host; the agent then calls Egregore's
 evidence tools over MCP instead of shelling out to `eg query …` per question —
 which keeps tool discovery, the structured-output contract, and the citation
@@ -28,7 +28,7 @@ envelope intact.
    eg daemon status --data-dir /abs/path/to/.egregore   # confirm it is up
    ```
 
-   All seven tools fail closed when no daemon answers for `--data-dir`
+   All eight read tools fail closed when no daemon answers for `--data-dir`
    (see [Error envelope](#error-envelope) — gate on it, don't retry blindly).
 
 3. **Register the server** in your agent host with one of the copy-paste
@@ -46,7 +46,9 @@ envelope intact.
 
    The first line must contain `"serverInfo":{"name":"egregore",…}` and the
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
-   `store_freshness`, `failure_history`, `search_code`, `symbol_at`.
+   `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
+   `blast_radius`, `record_observation`, `record_failure`,
+   `record_decision`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -119,7 +121,7 @@ Every tool takes an optional `data_dir` argument (string, defaults to the
 `--data-dir` the server was started with) and returns a JSON text payload.
 The top-level shape is stable: **`"ok": true`** with data fields, or
 **`"ok": false`** with an `"error"` object — never a bare string, never an
-HTTP-style status. The seven tool names are stable; the response is additive
+HTTP-style status. The tool names are stable; the response is additive
 (fields may be added, existing fields are not renamed or removed without a
 contract change — tracked by issue #194).
 
@@ -304,6 +306,28 @@ Stable `ok: true` fields: `symbol_name` (echoed), `selector` (`kind` +
 `value`, echoing the validated temporal selector), `symbol` (the citable
 row), `freshness`.
 
+### `blast_radius`
+
+Blast radius of a change (ADR 0008), the MCP twin of
+[`eg query blast-radius`](blast-radius.md). Give `handle` (symbol record ID,
+exact symbol name, or repo-relative file path) or `range` (`BASE..HEAD`).
+Returns code leads to `depth` hops, the tests that reach the radius and the
+symbols no test reaches, in-flight tasks whose footprint meets the radius,
+prior failures, and runtime error signatures that resolve into the radius.
+
+Arguments: `{ "handle"?: string, "range"?: string, "depth"?: integer,
+"repo"?: string, "data_dir"?: string, "repo_path"?: string }`
+
+### `record_failure` and `record_decision`
+
+Write tools (ADR 0008), the MCP twins of
+[`eg write failure`](write-failure.md) and `eg write decision`. They take the
+provenance fields of `record_observation`. `record_failure` adds
+`failure_kind`, `text`, an optional `exit_code`, and `failed_on` and/or
+`references_task`. `record_decision` adds `decision_text`,
+`rationale_summary`, `scope`, `confidence` and `evidence`. Both return the
+new `record_id`. See `docs/schema/mcp.md` §4.10 and §4.11.
+
 ## Freshness stamping
 
 Every successful tool response carries a non-fatal, machine-readable
@@ -353,10 +377,11 @@ handle to the user; these are answerable states, not infrastructure failures.
 
 ## Read-only boundary
 
-This slice ships **no write tools and no raw-text tools**: you cannot ingest
-records, write observations, or fetch protected payloads (transcripts, patch
-bodies, issue bodies) through MCP. Those surfaces exist only in the CLI and
-daemon HTTP API today. The tool surface is additive by design:
+The only write tools are `record_observation`, `record_failure` and
+`record_decision`, and each writes only into the `agent_memory` domain. There
+are no raw-text tools: you cannot ingest arbitrary records or fetch protected
+payloads (transcripts, patch bodies, issue bodies) through MCP. Those
+surfaces exist only in the CLI and daemon HTTP API today. The tool surface is additive by design:
 
 - #181 — semantic-search tool
 - #182 — temporal-lookup tool

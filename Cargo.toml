@@ -33,6 +33,10 @@ embedded-aletheiadb = [
     "aletheiadb/encryption",
     "dep:rmcp",
     "dep:tokio",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
 ]
 embeddings = ["embedded-aletheiadb", "aletheiadb/embeddings", "dep:tokio"]
 nova = ["embedded-aletheiadb", "aletheiadb/nova"]
@@ -88,11 +92,18 @@ scip = "0.9"
 # decode surface in-memory (byte-for-byte determinism + in-process round-trip
 # validation); cargo unifies this with scip's transitive pin.
 protobuf = "3.7"
-rmcp = { version = "1.7.0", features = ["macros", "server", "transport-io"], optional = true }
+rmcp = { version = "1.7.0", features = ["macros", "server", "transport-io", "transport-streamable-http-server"], optional = true }
+# `eg serve` (ADR 0008): rmcp's streamable HTTP service is a tower service, and
+# hyper drives it over a TCP listener. All four are already in the lock file
+# through rmcp and the HTTP clients, so they add no new crate.
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server", "service"], optional = true }
 # Unconditional: JSON Schema export (issue #226) derives `JsonSchema` on the
 # IR types, and `eg schema export` must work under --no-default-features.
 schemars = "1"
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net"], optional = true }
 ureq = "2.12"
 zeroize = "1.8.2"
 tree-sitter = "0.26.8"

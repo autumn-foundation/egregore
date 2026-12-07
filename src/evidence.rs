@@ -152,6 +152,29 @@ pub struct ObservationRequest {
     pub supersession: Option<crate::supersede_write::SupersessionTarget>,
 }
 
+/// Typed request for writing a live-authored `Decision` node (ADR 0008).
+///
+/// A `Decision` lives in the **agent-memory** domain. It shares the
+/// observation provenance contract and evidence rules, and adds the
+/// decision shape of `docs/schema/agent-memory.md`: the decision itself,
+/// its scope, and a non-empty rationale. This is not `eg decide`, which
+/// promotes a candidate into user context.
+pub struct DecisionRequest {
+    /// Provenance fields required on every agent-memory write.
+    pub provenance: EvidenceProvenance,
+    /// The decision, stated directly; must be non-empty.
+    pub decision_text: String,
+    /// Why the decision was made; must be non-empty.
+    pub rationale_summary: String,
+    /// The repository, module or task the decision covers; must be
+    /// non-empty.
+    pub scope: String,
+    /// Confidence in `[0.0, 1.0]`.
+    pub confidence: f64,
+    /// Evidence citations. At least one is required.
+    pub evidence_links: Vec<EvidenceLink>,
+}
+
 /// Typed request for writing a `CommandRun` (command evidence) record.
 ///
 /// `CommandRun` nodes live in the **verification** domain (`verification:v1:` prefix).
@@ -1325,6 +1348,171 @@ pub fn build_observation_records_with_producer(
         record_id: obs_id,
         records,
     })
+}
+
+/// The redacted fields that turn an observation node into a decision node.
+struct DecisionFields<'a> {
+    id: &'a str,
+    agent_id: &'a str,
+    decision_text: &'a str,
+    rationale: &'a str,
+    scope: &'a str,
+    redacted: bool,
+}
+
+/// Rewrites the observation node the shared builder made into the decision
+/// node, so the provenance, confidence and evidence checks run once.
+fn into_decision_node(mut node: GraphRecord, fields: &DecisionFields<'_>) -> GraphRecord {
+    if let GraphRecord::Node {
+        id,
+        kind,
+        decision_text,
+        rationale_summary,
+        text,
+        summary,
+        redaction_policy_version,
+        ..
+    } = &mut node
+    {
+        fields.id.clone_into(id);
+        *kind = NodeKind::Decision;
+        *decision_text = Some(fields.decision_text.to_owned());
+        *rationale_summary = Some(fields.rationale.to_owned());
+        *text = Some(fields.decision_text.to_owned());
+        *summary = format!(
+            "Decision by {} on {}: {}",
+            fields.agent_id,
+            fields.scope,
+            fields.decision_text.chars().take(60).collect::<String>()
+        );
+        *redaction_policy_version = fields
+            .redacted
+            .then(|| crate::redaction::REDACTION_POLICY_VERSION.to_owned());
+    }
+    node
+}
+
+/// Builds a typed live-authored `Decision` record batch (ADR 0008).
+///
+/// The batch has the same shape as an observation write: the agent, the
+/// session, `SESSION_OF`, the decision node and its `AUTHORED_BY` edge. The
+/// decision and the rationale are redacted before they are hashed or stored.
+/// The record ID is content-addressed over a `"decision"` discriminator,
+/// the provenance, the scope, both redacted texts, the confidence and the
+/// canonical evidence links, so an identical retry converges to a no-op
+/// and the keyspace never meets an observation's.
+///
+/// # Errors
+///
+/// Returns a [`ProvenanceError`] when a required field is missing or
+/// invalid. Messages never echo the decision text.
+pub fn build_decision_records_with_producer(
+    req: &DecisionRequest,
+    producer: &Producer,
+) -> Result<EvidenceWriteOutcome, ProvenanceError> {
+    if req.decision_text.trim().is_empty() {
+        return Err(ProvenanceError::missing("decision_text"));
+    }
+    if req.rationale_summary.trim().is_empty() {
+        return Err(ProvenanceError::missing("rationale_summary"));
+    }
+    if req.scope.trim().is_empty() {
+        return Err(ProvenanceError::missing("scope"));
+    }
+    // The observation builder runs the shared provenance, confidence and
+    // evidence checks and builds the agent and session records. Its node is
+    // then rewritten into the decision node.
+    let observation = ObservationRequest {
+        provenance: req.provenance.clone(),
+        text: req.decision_text.clone(),
+        confidence: req.confidence,
+        evidence_links: req.evidence_links.clone(),
+        supersession: None,
+    };
+    let base = build_observation_records_with_producer(&observation, producer)?;
+    let agent_kind = effective_agent_kind(&req.provenance);
+    let session_node_id = agent_memory_stable_id(&[
+        "node",
+        "agent_session",
+        &req.provenance.agent_id,
+        &req.provenance.session_id,
+        agent_kind,
+        &req.provenance.observed_at,
+    ]);
+
+    let decision_text = crate::redaction::redact_value(&req.decision_text);
+    let rationale = crate::redaction::redact_value(&req.rationale_summary);
+    let scope = crate::redaction::redact_value(&req.scope);
+    let redacted_any = [&decision_text, &rationale, &scope]
+        .iter()
+        .any(|text| crate::redaction::is_redacted(text));
+    let hash = |text: &str| blake3::hash(text.as_bytes()).to_hex().to_string();
+    let mut links = req.evidence_links.clone();
+    sort_evidence_links(&mut links);
+    let decision_id = agent_memory_stable_id(&[
+        "node",
+        "decision",
+        "live",
+        &req.provenance.agent_id,
+        &req.provenance.session_id,
+        &req.provenance.observed_at,
+        agent_kind,
+        &req.confidence.to_string(),
+        &hash(&scope),
+        &hash(&decision_text),
+        &hash(&rationale),
+        &evidence_links_hash(&links),
+        req.provenance.source_handle.as_deref().unwrap_or(""),
+    ]);
+
+    let mut records = Vec::with_capacity(base.records.len());
+    for record in base.records {
+        match record {
+            GraphRecord::Node {
+                kind: NodeKind::Observation,
+                ..
+            } => {
+                let fields = DecisionFields {
+                    id: &decision_id,
+                    agent_id: &req.provenance.agent_id,
+                    decision_text: &decision_text,
+                    rationale: &rationale,
+                    scope: &scope,
+                    redacted: redacted_any,
+                };
+                records.push(into_decision_node(record, &fields));
+            }
+            GraphRecord::Edge {
+                label: EdgeLabel::AuthoredBy,
+                ..
+            } => {
+                let mut edge = build_authored_by_edge(&decision_id, &session_node_id);
+                if let GraphRecord::Edge { producer: p, .. } = &mut edge {
+                    *p = Some(producer.clone());
+                }
+                records.push(edge);
+            }
+            other => records.push(other),
+        }
+    }
+    Ok(EvidenceWriteOutcome {
+        evidence_handle: decision_id.clone(),
+        record_id: decision_id,
+        records,
+    })
+}
+
+/// Builds a `Decision` record batch stamped with the CLI writer's producer
+/// envelope (`eg write decision`).
+///
+/// # Errors
+///
+/// Returns a [`ProvenanceError`] when a required field is missing or
+/// invalid.
+pub fn build_decision_records(
+    req: &DecisionRequest,
+) -> Result<EvidenceWriteOutcome, ProvenanceError> {
+    build_decision_records_with_producer(req, &evidence_producer())
 }
 
 /// Builds a typed `Observation` record batch stamped with the CLI writer's
