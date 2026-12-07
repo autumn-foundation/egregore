@@ -169,6 +169,29 @@ fn mcp_without_the_token_is_unauthorized() {
 }
 
 #[test]
+fn the_token_may_come_in_its_own_header_behind_a_proxy() {
+    // A Sprite URL takes `Authorization` for its org token, so zerg sends
+    // the serve token as `Egregore-Token`.
+    let served = start(&[]);
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let send = |token: &str| {
+        let response = match ureq::post(&format!("{}/mcp", served.base))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream")
+            .set("Authorization", "Bearer the-org-token-of-the-proxy")
+            .set("Egregore-Token", token)
+            .send_string(&list.to_string())
+        {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("transport error: {error}"),
+        };
+        response.status()
+    };
+    assert_eq!(send(TOKEN), 200);
+    assert_eq!(send("wrong"), 401);
+}
+
+#[test]
 fn tools_list_names_every_tool() {
     let served = start(&[]);
     let (status, body) = post(

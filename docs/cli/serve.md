@@ -25,8 +25,13 @@ On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 
 ## The serve token
 
-- Every `/mcp` request needs `Authorization: Bearer <token>`. A missing or
-  wrong token answers 401 `unauthorized` before any tool runs.
+- Every `/mcp` request needs the token, as `Authorization: Bearer <token>`
+  or as `Egregore-Token: <token>`. A missing or wrong token answers 401
+  `unauthorized` before any tool runs.
+- Use `Egregore-Token` when a proxy in front of `eg serve` takes
+  `Authorization` for itself. A Sprite URL does: zerg sends its org token
+  there. When both headers are present, `Egregore-Token` decides, and a
+  wrong one does not fall back to the bearer.
 - The token comes from `EGREGORE_SERVE_TOKEN` only, never a flag or a
   file. `eg serve` refuses to start when it is unset or shorter than 32
   characters.

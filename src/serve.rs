@@ -6,9 +6,11 @@
 //!
 //! - It serves rmcp's streamable HTTP transport at `/mcp`, in stateless
 //!   mode with JSON responses, so a call needs no session.
-//! - Every request needs `Authorization: Bearer <serve token>`. The token
-//!   comes from `EGREGORE_SERVE_TOKEN` only. A missing or wrong token
-//!   answers 401 before any tool runs.
+//! - Every request needs the serve token, as `Authorization: Bearer
+//!   <token>` or as `Egregore-Token: <token>`. The second form is for a
+//!   host whose proxy takes `Authorization` itself, as a Sprite URL does.
+//!   The token comes from `EGREGORE_SERVE_TOKEN` only. A missing or wrong
+//!   token answers 401 before any tool runs.
 //! - The store and the working tree are pinned. A caller cannot pick a
 //!   path on the index host through `data_dir` or `repo_path`.
 //! - A write needs the `Egregore-Author` header, which zerg sets from the
@@ -113,12 +115,29 @@ pub enum Gate {
     Feed,
 }
 
-/// Decides what to do with a request, before any tool runs.
+/// The header that carries the serve token when `Authorization` belongs
+/// to a proxy in front of `eg serve`.
+pub const TOKEN_HEADER: &str = "egregore-token";
+
+/// The serve token that a request presents: the `Egregore-Token` header
+/// when it is there, else the bearer token of `Authorization`.
+#[must_use]
+pub fn presented_token(headers: &http::HeaderMap) -> Option<&[u8]> {
+    if let Some(value) = headers.get(TOKEN_HEADER) {
+        return Some(value.as_bytes());
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+}
+
+/// Decides what to do with a request, before any tool runs. `presented` is
+/// the token that the request carries ([`presented_token`]).
 ///
 /// The token comparison hashes both sides first, so it takes the same time
 /// whatever the presented length is.
 #[must_use]
-pub fn gate(path: &str, authorization: Option<&[u8]>, token: &str) -> Gate {
+pub fn gate(path: &str, presented: Option<&[u8]>, token: &str) -> Gate {
     if path == HEALTH_PATH {
         return Gate::Health;
     }
@@ -127,7 +146,6 @@ pub fn gate(path: &str, authorization: Option<&[u8]>, token: &str) -> Gate {
     if path != MCP_PATH && !feed {
         return Gate::NotFound;
     }
-    let presented = authorization.and_then(|value| value.strip_prefix(b"Bearer "));
     let Some(presented) = presented else {
         return Gate::Unauthorized;
     };
@@ -238,11 +256,8 @@ async fn route(
     mcp: StreamableHttpService<EgregoreMcpServer, NeverSessionManager>,
     feeds: Arc<Feeds>,
 ) -> Result<Response<ServeBody>, Infallible> {
-    let authorization = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .map(header::HeaderValue::as_bytes);
-    match gate(request.uri().path(), authorization, &token) {
+    let presented = presented_token(request.headers());
+    match gate(request.uri().path(), presented, &token) {
         Gate::Health => Ok(json_response(
             StatusCode::OK,
             &serde_json::json!({ "ok": true }),
@@ -341,21 +356,52 @@ mod tests {
     #[test]
     fn mcp_needs_the_bearer_token() {
         assert_eq!(gate("/mcp", None, TOKEN), Gate::Unauthorized);
+        assert_eq!(gate("/mcp", Some(b"nope"), TOKEN), Gate::Unauthorized);
+        assert_eq!(gate("/mcp", Some(TOKEN.as_bytes()), TOKEN), Gate::Mcp);
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> http::HeaderMap {
+        let mut map = http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                *name,
+                http::HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn the_token_comes_from_its_own_header_or_the_bearer() {
+        let bearer = format!("Bearer {TOKEN}");
         assert_eq!(
-            gate("/mcp", Some(b"Bearer nope"), TOKEN),
-            Gate::Unauthorized
+            presented_token(&headers(&[("authorization", &bearer)])),
+            Some(TOKEN.as_bytes())
         );
         assert_eq!(
-            gate("/mcp", Some(TOKEN.as_bytes()), TOKEN),
+            presented_token(&headers(&[("egregore-token", TOKEN)])),
+            Some(TOKEN.as_bytes())
+        );
+        // A proxy in front owns `Authorization`: the own header wins.
+        let both = headers(&[
+            ("authorization", "Bearer org-token"),
+            ("egregore-token", TOKEN),
+        ]);
+        assert_eq!(presented_token(&both), Some(TOKEN.as_bytes()));
+        assert_eq!(gate("/mcp", presented_token(&both), TOKEN), Gate::Mcp);
+        // A wrong own header does not fall back to a right bearer.
+        let wrong = headers(&[("authorization", &bearer), ("egregore-token", "nope")]);
+        assert_eq!(
+            gate("/mcp", presented_token(&wrong), TOKEN),
             Gate::Unauthorized
         );
-        let good = format!("Bearer {TOKEN}");
-        assert_eq!(gate("/mcp", Some(good.as_bytes()), TOKEN), Gate::Mcp);
+        assert_eq!(presented_token(&headers(&[("authorization", TOKEN)])), None);
+        assert_eq!(presented_token(&headers(&[])), None);
     }
 
     #[test]
     fn other_paths_are_not_found_even_with_a_token() {
-        let good = format!("Bearer {TOKEN}");
+        let good = TOKEN;
         assert_eq!(gate("/", Some(good.as_bytes()), TOKEN), Gate::NotFound);
         assert_eq!(gate("/mcp/x", Some(good.as_bytes()), TOKEN), Gate::NotFound);
         assert_eq!(
@@ -366,7 +412,7 @@ mod tests {
 
     #[test]
     fn feeds_need_the_bearer_token() {
-        let good = format!("Bearer {TOKEN}");
+        let good = TOKEN;
         assert_eq!(gate("/feed/code", None, TOKEN), Gate::Unauthorized);
         assert_eq!(gate("/feed/status", None, TOKEN), Gate::Unauthorized);
         assert_eq!(gate("/feed/code", Some(good.as_bytes()), TOKEN), Gate::Feed);
