@@ -31,6 +31,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      # numkong (through AletheiaDB) needs GCC 13 for its AVX-512 FP16
+      # kernels. Ubuntu 22.04 ships GCC 11. GCC 13 from the toolchain PPA
+      # keeps the old glibc that the Sprites need. The 22.04 assembler
+      # lacks the AMX-FP16, AVX-VNNI-INT8 and AVX10.2 instructions, so
+      # those three numkong targets are off. Their CPUs use older kernels.
+      - name: Install GCC 13
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y gcc-13 g++-13
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc-13" >> "$GITHUB_ENV"
+          echo "NK_TARGET_GRANITEAMX=0" >> "$GITHUB_ENV"
+          echo "NK_TARGET_SIERRA=0" >> "$GITHUB_ENV"
+          echo "NK_TARGET_DIAMOND=0" >> "$GITHUB_ENV"
       - name: Build the release binary and its SHA-256
         run: |
           cargo build --release --locked --bin eg
