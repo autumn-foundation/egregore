@@ -7,3 +7,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0004: Stable Symbol Identity](0004-symbol-identity.md)
 - [0006: Tamper-Evidence via the AletheiaDB Provenance Hash Chain](0006-tamper-evidence-provenance-chain.md)
 - [0007: Ambiguous Symbol Recall Is Disambiguated, Never Merged](0007-ambiguous-symbol-disambiguation.md)
+- [0008: A Served Index for a Fleet of Agents](0008-a-served-index.md)
