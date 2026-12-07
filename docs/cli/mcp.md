@@ -47,7 +47,8 @@ envelope intact.
    The first line must contain `"serverInfo":{"name":"egregore",…}` and the
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
    `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
-   `blast_radius`, `record_observation`.
+   `blast_radius`, `record_observation`, `record_failure`,
+   `record_decision`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -317,6 +318,16 @@ prior failures, and runtime error signatures that resolve into the radius.
 Arguments: `{ "handle"?: string, "range"?: string, "depth"?: integer,
 "repo"?: string, "data_dir"?: string, "repo_path"?: string }`
 
+### `record_failure` and `record_decision`
+
+Write tools (ADR 0008), the MCP twins of
+[`eg write failure`](write-failure.md) and `eg write decision`. They take the
+provenance fields of `record_observation`. `record_failure` adds
+`failure_kind`, `text`, an optional `exit_code`, and `failed_on` and/or
+`references_task`. `record_decision` adds `decision_text`,
+`rationale_summary`, `scope`, `confidence` and `evidence`. Both return the
+new `record_id`. See `docs/schema/mcp.md` §4.10 and §4.11.
+
 ## Freshness stamping
 
 Every successful tool response carries a non-fatal, machine-readable
@@ -366,10 +377,11 @@ handle to the user; these are answerable states, not infrastructure failures.
 
 ## Read-only boundary
 
-This slice ships **no write tools and no raw-text tools**: you cannot ingest
-records, write observations, or fetch protected payloads (transcripts, patch
-bodies, issue bodies) through MCP. Those surfaces exist only in the CLI and
-daemon HTTP API today. The tool surface is additive by design:
+The only write tools are `record_observation`, `record_failure` and
+`record_decision`, and each writes only into the `agent_memory` domain. There
+are no raw-text tools: you cannot ingest arbitrary records or fetch protected
+payloads (transcripts, patch bodies, issue bodies) through MCP. Those
+surfaces exist only in the CLI and daemon HTTP API today. The tool surface is additive by design:
 
 - #181 — semantic-search tool
 - #182 — temporal-lookup tool

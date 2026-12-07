@@ -204,6 +204,21 @@ fn spawn_mcp_server(data_dir: &Path) -> Child {
 
 // ── The smoke test ────────────────────────────────────────────────────────────
 
+/// Every tool `tools/list` must return, sorted by name.
+const SORTED_TOOL_NAMES: [&str; 11] = [
+    "blast_radius",
+    "failure_history",
+    "inspect_store",
+    "record_decision",
+    "record_failure",
+    "record_observation",
+    "search_code",
+    "store_freshness",
+    "symbol_at",
+    "symbol_context",
+    "task_evidence",
+];
+
 /// `initialize` → `tools/list` → one `tools/call`, all over the real stdio
 /// transport against a seeded store, against the real `eg mcp` binary.
 #[test]
@@ -253,17 +268,7 @@ fn mcp_stdio_handshake_lists_tools_and_calls_symbol_context() {
             .collect::<Result<Vec<_>, _>>()?;
         let mut sorted = names.clone();
         sorted.sort();
-        let expected = vec![
-            "blast_radius".to_owned(),
-            "failure_history".to_owned(),
-            "inspect_store".to_owned(),
-            "record_observation".to_owned(),
-            "search_code".to_owned(),
-            "store_freshness".to_owned(),
-            "symbol_at".to_owned(),
-            "symbol_context".to_owned(),
-            "task_evidence".to_owned(),
-        ];
+        let expected: Vec<String> = SORTED_TOOL_NAMES.iter().map(|n| (*n).to_owned()).collect();
         if sorted != expected {
             return Err(format!(
                 "tools/list must return exactly {expected:?}, got {names:?}"

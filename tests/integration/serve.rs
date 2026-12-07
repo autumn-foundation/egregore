@@ -185,7 +185,9 @@ fn tools_list_names_every_tool() {
         .collect();
     names.sort_unstable();
     assert!(names.contains(&"blast_radius"), "{names:?}");
-    assert!(names.contains(&"record_observation"), "{names:?}");
+    for tool in ["record_observation", "record_failure", "record_decision"] {
+        assert!(names.contains(&tool), "{names:?}");
+    }
 }
 
 #[test]
@@ -194,6 +196,15 @@ fn a_write_without_the_author_header_is_refused() {
     let reply = call(&served, None, "record_observation", &observation_args());
     assert_eq!(reply["ok"], false);
     assert_eq!(reply["error"]["code"], "author_required");
+}
+
+#[test]
+fn every_write_tool_needs_the_author_header() {
+    let served = start(&[]);
+    for tool in ["record_failure", "record_decision"] {
+        let reply = call(&served, None, tool, &json!({}));
+        assert_eq!(reply["error"]["code"], "author_required", "{tool}: {reply}");
+    }
 }
 
 #[test]

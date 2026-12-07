@@ -44,7 +44,8 @@ On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 
 ## Who wrote it: `Egregore-Author`
 
-A write tool (`record_observation` today) needs the header
+A write tool (`record_observation`, `record_failure`, `record_decision`)
+needs the header
 `Egregore-Author: agent=<name>; session=<id>`. Each value is 1 to 128
 characters of ASCII letters, digits, `-`, `_`, `.`, `:` and `/`; both keys
 appear once, and no other key is allowed. Under `eg serve` the header

@@ -275,6 +275,67 @@ pub struct BlastRadiusArgs {
     pub repo_path: Option<String>,
 }
 
+/// Parameters for the `record_failure` write tool (ADR 0008).
+///
+/// Wraps `eg write failure`: a reserved failure kind, a redacted
+/// description, and at least one of `failed_on` / `references_task`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecordFailureArgs {
+    /// Stable agent identity. Under `eg serve` the author header replaces it.
+    pub agent_id: Option<String>,
+    /// Agent kind from the published enum; defaults to `other`.
+    pub agent_kind: Option<String>,
+    /// Session identifier. Under `eg serve` the author header replaces it.
+    pub session_id: Option<String>,
+    /// RFC 3339 timestamp; defaults to now.
+    pub observed_at: Option<String>,
+    /// Citable source artifact path or hash; required.
+    pub source_handle: Option<String>,
+    /// `command_failure`, `patch_invalid`, `assumption_rejected` or
+    /// `workflow_blocked`; required.
+    pub failure_kind: Option<String>,
+    /// What failed; required. Redacted and bounded before storage.
+    pub text: Option<String>,
+    /// Exit code, for `command_failure` and `patch_invalid` only.
+    pub exit_code: Option<i64>,
+    /// Code or artifact record IDs the attempt failed on (`FAILED_ON`).
+    pub failed_on: Option<Vec<String>>,
+    /// Task record IDs the failure relates to (`REFERENCES_TASK`).
+    pub references_task: Option<Vec<String>>,
+    /// `AletheiaDB` data directory (ignored under `eg serve`).
+    pub data_dir: Option<String>,
+}
+
+/// Parameters for the `record_decision` write tool (ADR 0008).
+///
+/// Wraps `eg write decision`: the decision, its scope and rationale, and at
+/// least one evidence target, as `record_observation` takes them.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecordDecisionArgs {
+    /// Stable agent identity. Under `eg serve` the author header replaces it.
+    pub agent_id: Option<String>,
+    /// Agent kind from the published enum; defaults to `other`.
+    pub agent_kind: Option<String>,
+    /// Session identifier. Under `eg serve` the author header replaces it.
+    pub session_id: Option<String>,
+    /// RFC 3339 timestamp; defaults to now.
+    pub observed_at: Option<String>,
+    /// Citable source artifact path or hash; required.
+    pub source_handle: Option<String>,
+    /// The decision, stated directly; required.
+    pub decision_text: Option<String>,
+    /// Why the decision was made; required.
+    pub rationale_summary: Option<String>,
+    /// Repository, module or task the decision covers; required.
+    pub scope: Option<String>,
+    /// Confidence in `[0.0, 1.0]`; required.
+    pub confidence: Option<f64>,
+    /// Evidence targets; at least one, each `codegraph` or `verification`.
+    pub evidence: Option<Vec<RecordObservationEvidenceTarget>>,
+    /// `AletheiaDB` data directory (ignored under `eg serve`).
+    pub data_dir: Option<String>,
+}
+
 // ── MCP server ────────────────────────────────────────────────────────────────
 
 /// MCP server that exposes the Egregore evidence-query and semantic-search
@@ -313,10 +374,9 @@ impl EgregoreMcpServer {
     /// The working tree a freshness verdict reads: the argument over stdio,
     /// the pinned tree under `eg serve`.
     fn repo_path_for(&self, requested: Option<&str>) -> PathBuf {
-        self.served.as_ref().map_or_else(
-            || opt_repo_path(requested),
-            |pins| pins.repo_path.clone(),
-        )
+        self.served
+            .as_ref()
+            .map_or_else(|| opt_repo_path(requested), |pins| pins.repo_path.clone())
     }
 
     /// The author of a write under `eg serve`, read from the trusted
@@ -351,6 +411,150 @@ impl EgregoreMcpServer {
             })
         })
     }
+}
+
+impl EgregoreMcpServer {
+    /// Sends a built agent-memory batch to the daemon and renders the
+    /// stable write envelope. Shared by every write tool.
+    fn ingest_outcome(
+        &self,
+        data_dir: Option<&str>,
+        outcome: &crate::evidence::EvidenceWriteOutcome,
+        agent_id: &str,
+        session_id: &str,
+    ) -> String {
+        let data_dir = self.data_dir_for(data_dir);
+        let client = match DaemonClient::from_data_dir(&data_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
+            }
+        };
+        match client.ingest_agent_memory_records(
+            &outcome.records,
+            agent_id,
+            session_id,
+            &outcome.record_id,
+            DanglingCitationPolicy::RejectBatch,
+        ) {
+            Ok(response) if response.failed == 0 => serde_json::to_string(&json!({
+                "ok": true,
+                "record_id": outcome.record_id,
+                "records_written": response.succeeded,
+            }))
+            .unwrap_or_default(),
+            Ok(response) => {
+                let detail = response
+                    .failures
+                    .first()
+                    .map(|failure| failure.message.clone())
+                    .unwrap_or_default();
+                serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
+            }
+            Err(error) => {
+                serde_json::to_string(&write_failed_error(&error.to_string())).unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// Stamps the MCP producer envelope on every record of a batch, so a write
+/// over MCP is told apart from the same write from the CLI. The envelope is
+/// never an identity input, so the record IDs do not move.
+fn stamp_mcp_producer(outcome: &mut crate::evidence::EvidenceWriteOutcome, observed_at: &str) {
+    let producer = mcp_observation_producer(observed_at);
+    for record in &mut outcome.records {
+        match record {
+            GraphRecord::Node { producer: p, .. }
+            | GraphRecord::Edge { producer: p, .. }
+            | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone()),
+        }
+    }
+}
+
+fn required_arg(field: &str, value: Option<&str>) -> Result<String, ProvenanceError> {
+    match value {
+        Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
+        _ => Err(ProvenanceError::missing(field)),
+    }
+}
+
+/// Builds the `record_failure` batch from tool arguments.
+///
+/// # Errors
+///
+/// Returns a [`ProvenanceError`] naming the first missing or invalid field.
+pub fn record_failure_outcome_from_args(
+    args: &RecordFailureArgs,
+) -> Result<crate::evidence::EvidenceWriteOutcome, ProvenanceError> {
+    let observed_at = args.observed_at.clone().unwrap_or_else(now_rfc3339);
+    let req = crate::evidence::FailureRequest {
+        provenance: EvidenceProvenance {
+            agent_id: required_arg("agent_id", args.agent_id.as_deref())?,
+            agent_kind: args
+                .agent_kind
+                .clone()
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| "other".to_owned()),
+            session_id: required_arg("session_id", args.session_id.as_deref())?,
+            observed_at: observed_at.clone(),
+            source_handle: Some(required_arg(
+                "source_handle",
+                args.source_handle.as_deref(),
+            )?),
+        },
+        failure_kind: required_arg("failure_kind", args.failure_kind.as_deref())?,
+        text: required_arg("text", args.text.as_deref())?,
+        exit_code: args.exit_code,
+        failed_on: args.failed_on.clone().unwrap_or_default(),
+        references_task: args.references_task.clone().unwrap_or_default(),
+    };
+    let mut outcome = crate::evidence::build_failure_records(&req)?;
+    stamp_mcp_producer(&mut outcome, &observed_at);
+    Ok(outcome)
+}
+
+/// Builds the `record_decision` batch from tool arguments.
+///
+/// # Errors
+///
+/// Returns a [`ProvenanceError`] naming the first missing or invalid field.
+pub fn record_decision_outcome_from_args(
+    args: &RecordDecisionArgs,
+) -> Result<crate::evidence::EvidenceWriteOutcome, ProvenanceError> {
+    let confidence = args
+        .confidence
+        .ok_or_else(|| ProvenanceError::missing("confidence"))?;
+    let targets = args.evidence.as_deref().unwrap_or_default();
+    if targets.is_empty() {
+        return Err(ProvenanceError::missing("evidence"));
+    }
+    let evidence_links = targets
+        .iter()
+        .map(|target| record_observation_evidence_link(target, confidence))
+        .collect::<Result<Vec<_>, _>>()?;
+    let observed_at = args.observed_at.clone().unwrap_or_else(now_rfc3339);
+    let req = crate::evidence::DecisionRequest {
+        provenance: EvidenceProvenance {
+            agent_id: required_arg("agent_id", args.agent_id.as_deref())?,
+            agent_kind: args.agent_kind.clone().unwrap_or_default(),
+            session_id: required_arg("session_id", args.session_id.as_deref())?,
+            observed_at: observed_at.clone(),
+            source_handle: Some(required_arg(
+                "source_handle",
+                args.source_handle.as_deref(),
+            )?),
+        },
+        decision_text: required_arg("decision_text", args.decision_text.as_deref())?,
+        rationale_summary: required_arg("rationale_summary", args.rationale_summary.as_deref())?,
+        scope: required_arg("scope", args.scope.as_deref())?,
+        confidence,
+        evidence_links,
+    };
+    crate::evidence::build_decision_records_with_producer(
+        &req,
+        &mcp_observation_producer(&observed_at),
+    )
 }
 
 /// The header that names the author of a write under `eg serve`.
@@ -931,6 +1135,91 @@ impl EgregoreMcpServer {
         stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
         serde_json::to_string(&payload).unwrap_or_default()
     }
+
+    /// Records a live-authored failure into the `agent_memory` domain
+    /// (ADR 0008), with the same rules as `eg write failure`.
+    #[tool(description = "Records a failed attempt into the agent_memory \
+            domain, as `eg write failure` does: failure_kind (command_failure, \
+            patch_invalid, assumption_rejected, workflow_blocked), text \
+            (redacted, bounded), source_handle, optional exit_code, and at \
+            least one of failed_on (code or artifact record IDs) or \
+            references_task (task record IDs). Under `eg serve` the author \
+            comes from the Egregore-Author header. Returns the new record_id. \
+            Requires a running local daemon.")]
+    #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the rmcp tool router hands each extractor over by value"
+    )]
+    pub fn record_failure(
+        &self,
+        Parameters(mut args): Parameters<RecordFailureArgs>,
+        extensions: Extensions,
+    ) -> String {
+        match self.served_author(&extensions) {
+            Ok(Some(author)) => {
+                args.agent_id = Some(author.agent);
+                args.session_id = Some(author.session);
+            }
+            Ok(None) => {}
+            Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
+        }
+        let outcome = match record_failure_outcome_from_args(&args) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return serde_json::to_string(&provenance_error_payload(&error))
+                    .unwrap_or_default();
+            }
+        };
+        self.ingest_outcome(
+            args.data_dir.as_deref(),
+            &outcome,
+            args.agent_id.as_deref().unwrap_or_default(),
+            args.session_id.as_deref().unwrap_or_default(),
+        )
+    }
+
+    /// Records a live-authored decision into the `agent_memory` domain
+    /// (ADR 0008), with the same rules as `eg write decision`.
+    #[tool(description = "Records a decision into the agent_memory domain, \
+            as `eg write decision` does: decision_text, rationale_summary, \
+            scope, confidence in [0,1], source_handle, and at least one \
+            evidence target (codegraph or verification). A decision is an \
+            agent claim, never evidence for itself. Under `eg serve` the \
+            author comes from the Egregore-Author header. Returns the new \
+            record_id. Requires a running local daemon.")]
+    #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the rmcp tool router hands each extractor over by value"
+    )]
+    pub fn record_decision(
+        &self,
+        Parameters(mut args): Parameters<RecordDecisionArgs>,
+        extensions: Extensions,
+    ) -> String {
+        match self.served_author(&extensions) {
+            Ok(Some(author)) => {
+                args.agent_id = Some(author.agent);
+                args.session_id = Some(author.session);
+            }
+            Ok(None) => {}
+            Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
+        }
+        let outcome = match record_decision_outcome_from_args(&args) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return serde_json::to_string(&provenance_error_payload(&error))
+                    .unwrap_or_default();
+            }
+        };
+        self.ingest_outcome(
+            args.data_dir.as_deref(),
+            &outcome,
+            args.agent_id.as_deref().unwrap_or_default(),
+            args.session_id.as_deref().unwrap_or_default(),
+        )
+    }
 }
 
 #[tool_handler]
@@ -940,11 +1229,12 @@ impl ServerHandler for EgregoreMcpServer {
             .with_server_info(Implementation::new("egregore", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
                 "Egregore knowledge graph tools: eight read-only evidence-query, \
-                temporal-lookup, blast-radius, and semantic-search tools plus `record_observation`, \
-                which records an evidence-backed agent observation into the `agent_memory` \
-                domain (it enforces the same provenance contract as \
-                `eg write observation` and can never write into the \
-                deterministic codegraph domain). \
+                temporal-lookup, blast-radius, and semantic-search tools plus three \
+                write tools, `record_observation`, `record_failure` and \
+                `record_decision`, which record evidence-backed agent claims \
+                into the `agent_memory` domain (they enforce the same \
+                provenance contract as `eg write observation|failure|decision` \
+                and can never write into the deterministic codegraph domain). \
                 Connect to a running local daemon (`eg daemon`) to query the \
                 code-graph, agent observations, and task evidence. \
                 `search_code` answers natural-language code questions against \

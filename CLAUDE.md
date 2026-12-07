@@ -884,6 +884,14 @@ needs `Egregore-Author: agent=<name>; session=<id>`, which replaces the call's
 own agent/session arguments (`author_required` / `author_malformed` otherwise).
 Stateless, JSON responses. See `docs/cli/serve.md`.
 
+`eg write decision` (and the MCP `record_decision` tool) records a
+live-authored `Decision` (decision, rationale, scope, confidence, evidence
+targets) into the agent-memory domain, with the provenance contract of
+`eg write observation`; scope is part of the record ID. The MCP
+`record_failure` tool wraps `eg write failure`. Both write tools stamp the
+MCP producer and, under `eg serve`, take the author from the
+`Egregore-Author` header (ADR 0008). See `docs/cli/write-decision.md`.
+
 `eg query transitive-callers <handle>` walks the transitive inbound `CALLS`/`REFERENCES`
 closure of a symbol (record ID or exact name) up to `--max-depth` (default 5) and returns
 every reachable symbol with its hop distance and one concrete shortest connecting call path

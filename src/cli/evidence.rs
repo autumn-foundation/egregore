@@ -90,6 +90,39 @@ fn resolve_supersession_target(
     })
 }
 
+/// The evidence relation an observation-class write uses for a target
+/// domain: `OBSERVES` for `codegraph`, `VALIDATED_BY` for `verification`.
+/// Any other domain is refused, because the daemon rejects it.
+pub(crate) fn observation_relation(domain: &str) -> Option<&'static str> {
+    match domain {
+        "codegraph" => Some(EdgeLabel::Observes.as_str()),
+        "verification" => Some(EdgeLabel::ValidatedBy.as_str()),
+        _ => None,
+    }
+}
+
+/// Builds one evidence link per target, all in one domain and relation.
+pub(crate) fn evidence_links_for(
+    targets: Vec<String>,
+    domain: &str,
+    relation: &str,
+    confidence: f64,
+) -> Vec<EvidenceLink> {
+    targets
+        .into_iter()
+        .map(|target_id| EvidenceLink {
+            target_record_id: Some(target_id),
+            target_domain: domain.to_owned(),
+            relation: relation.to_owned(),
+            confidence: confidence.to_string(),
+            as_of_commit: None,
+            target_repo_relative_path: None,
+            target_span: None,
+            target_git_commit: None,
+        })
+        .collect()
+}
+
 /// Handles `eg write <kind>` subcommands.
 ///
 /// On provenance failure the function writes a JSON error to stderr
@@ -348,6 +381,45 @@ pub(crate) fn write_evidence(kind: WriteKind) -> Result<()> {
             };
             let outcome =
                 build_verification_records(&req).unwrap_or_else(|e| write_evidence_error(&e));
+            write_evidence_outcome(&outcome.records, &out, &outcome.record_id, None)
+        }
+        WriteKind::Decision {
+            agent_id,
+            agent_kind,
+            session_id,
+            observed_at,
+            source_handle,
+            decision,
+            rationale,
+            scope,
+            confidence,
+            evidence_target,
+            evidence_domain,
+            out,
+        } => {
+            let Some(relation) = observation_relation(&evidence_domain) else {
+                write_evidence_error(&crate::evidence::ProvenanceError::invalid(
+                    "evidence_domain",
+                ));
+            };
+            let evidence_links =
+                evidence_links_for(evidence_target, &evidence_domain, relation, confidence);
+            let req = crate::evidence::DecisionRequest {
+                provenance: EvidenceProvenance {
+                    agent_id,
+                    agent_kind,
+                    session_id,
+                    observed_at,
+                    source_handle: Some(source_handle),
+                },
+                decision_text: decision,
+                rationale_summary: rationale,
+                scope,
+                confidence,
+                evidence_links,
+            };
+            let outcome = crate::evidence::build_decision_records(&req)
+                .unwrap_or_else(|e| write_evidence_error(&e));
             write_evidence_outcome(&outcome.records, &out, &outcome.record_id, None)
         }
         WriteKind::Failure {

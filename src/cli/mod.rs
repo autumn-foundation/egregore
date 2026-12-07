@@ -6061,6 +6061,55 @@ pub(crate) enum WriteKind {
         #[arg(long, required = true)]
         out: PathBuf,
     },
+    /// Write a typed live-authored `Decision` record in the agent-memory
+    /// domain (ADR 0008).
+    ///
+    /// A decision states what was decided, its scope, and why, and cites at
+    /// least one evidence target, like an observation. It is not `eg
+    /// decide`, which promotes a candidate into user context. Missing
+    /// required fields fail with the machine-readable `missing_field`
+    /// envelope on stderr, which never echoes the decision text.
+    Decision {
+        /// Stable agent identity; required.
+        #[arg(long, default_value = "")]
+        agent_id: String,
+        /// Agent kind (`other`, `claude-code`, `vantage`, `codex`,
+        /// `rust-swe-agent`, `human`).
+        #[arg(long, default_value = "other")]
+        agent_kind: String,
+        /// Active session identifier; required.
+        #[arg(long, default_value = "")]
+        session_id: String,
+        /// RFC 3339 decision timestamp; required.
+        #[arg(long, default_value = "")]
+        observed_at: String,
+        /// Citable source artifact path or hash; required.
+        #[arg(long, default_value = "")]
+        source_handle: String,
+        /// The decision, stated directly; required.
+        #[arg(long, default_value = "")]
+        decision: String,
+        /// Why the decision was made; required.
+        #[arg(long, default_value = "")]
+        rationale: String,
+        /// Repository, module or task the decision covers; required.
+        #[arg(long, default_value = "")]
+        scope: String,
+        /// Confidence in `[0.0, 1.0]`.
+        #[arg(long, default_value_t = 0.9)]
+        confidence: f64,
+        /// Stable record IDs to cite as evidence (repeatable). At least one
+        /// is required.
+        #[arg(long, num_args = 0..)]
+        evidence_target: Vec<String>,
+        /// Domain of the evidence targets: `codegraph` (`OBSERVES`) or
+        /// `verification` (`VALIDATED_BY`).
+        #[arg(long, default_value = "codegraph")]
+        evidence_domain: String,
+        /// Output JSONL path for the produced records.
+        #[arg(long, required = true)]
+        out: PathBuf,
+    },
     /// Write a typed live-authored `Failure` record in the agent-memory domain.
     ///
     /// Records a failed attempt as a citable node: provenance (`agent_id`,

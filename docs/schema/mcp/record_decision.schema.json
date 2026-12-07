@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "description": "Live-authored agent decision recorded into the agent_memory domain (ADR 0008).",
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "record_id": {
+      "description": "Stable content-addressed ID of the new Decision node (agent_memory domain); the citable handle.",
+      "type": "string"
+    },
+    "records_written": {
+      "description": "Records the daemon accepted in the write batch.",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "ok",
+    "record_id"
+  ],
+  "title": "Egregore MCP tool response: record_decision",
+  "type": "object"
+}

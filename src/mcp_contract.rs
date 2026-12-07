@@ -46,7 +46,7 @@ pub const MCP_CONTRACT_VERSION: u32 = 1;
 /// Tool names covered by the frozen contract, in `tool_router` registration
 /// order. Any new MCP tool (e.g. #181, #182) must extend this
 /// list and register its schema here before it ships.
-pub const MCP_CONTRACT_TOOLS: [&str; 9] = [
+pub const MCP_CONTRACT_TOOLS: [&str; 11] = [
     "inspect_store",
     "symbol_context",
     "task_evidence",
@@ -56,6 +56,8 @@ pub const MCP_CONTRACT_TOOLS: [&str; 9] = [
     "search_code",
     "symbol_at",
     "blast_radius",
+    "record_failure",
+    "record_decision",
 ];
 
 /// Returns the published JSON Schema (Draft 2020-12) for a shipped tool's
@@ -82,6 +84,16 @@ pub fn response_schema(tool_name: &str) -> Option<Value> {
         "search_code" => Some(search_code_schema()),
         "symbol_at" => Some(symbol_at_schema()),
         "blast_radius" => Some(blast_radius_schema()),
+        "record_failure" => Some(agent_write_schema(
+            "record_failure",
+            "Live-authored agent failure recorded into the agent_memory domain (ADR 0008).",
+            "Failure",
+        )),
+        "record_decision" => Some(agent_write_schema(
+            "record_decision",
+            "Live-authored agent decision recorded into the agent_memory domain (ADR 0008).",
+            "Decision",
+        )),
         _ => None,
     }
 }
@@ -993,6 +1005,29 @@ fn blast_radius_schema() -> Value {
             "diagnostics": { "type": "array" },
             "corpus_mode": { "type": "string" },
             "freshness": freshness_schema()
+        }
+    });
+    merge_objects(schema, body)
+}
+
+/// Success schema for the ADR 0008 write tools, which answer exactly like
+/// `record_observation`: the new record ID plus the accepted batch size.
+fn agent_write_schema(tool: &str, title: &str, kind: &str) -> Value {
+    let schema = schema_head(tool, title);
+    let body = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["ok", "record_id"],
+        "properties": {
+            "ok": { "const": true },
+            "record_id": {
+                "type": "string",
+                "description": format!("Stable content-addressed ID of the new {kind} node (agent_memory domain); the citable handle.")
+            },
+            "records_written": {
+                "type": "integer",
+                "description": "Records the daemon accepted in the write batch."
+            }
         }
     });
     merge_objects(schema, body)

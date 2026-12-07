@@ -278,7 +278,9 @@ fn every_shipped_tool_has_a_published_schema() {
             "record_observation",
             "search_code",
             "symbol_at",
-            "blast_radius"
+            "blast_radius",
+            "record_failure",
+            "record_decision"
         ],
         "contract covers exactly the shipped tools in registration order"
     );
