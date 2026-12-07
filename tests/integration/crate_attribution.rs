@@ -2613,15 +2613,39 @@ fn package_scoped_query_does_not_mutate_the_store() {
     let data_dir = temp.path().join("store");
     ingest_embedded(&graph_path, &data_dir);
 
-    // The embedded store rewrites its own index files whenever it is OPENED,
-    // including for a plain read — pre-existing behavior, unrelated to this
-    // slice. What must hold is that `--package` writes NOTHING BEYOND that: the
-    // set of files, and every non-index file's bytes, are unchanged, and the
-    // scoped read touches exactly the same files an unscoped read does.
+    // The embedded store rewrites its own index files under `indexes/`
+    // whenever it is OPENED, including for a plain read — pre-existing
+    // behavior, unrelated to this slice. WHICH index files a given open
+    // rewrites depends on whether `AletheiaDB`'s background persistence worker
+    // ran a periodic cycle before shutdown; since 0.4.0 a close no longer
+    // waits out the worker's one-second sleep, so that set varies from run to
+    // run and cannot be compared between two reads. What must hold is that
+    // `--package` writes NOTHING BEYOND the store's own index persistence: the
+    // set of files is unchanged, and every file outside `indexes/` keeps its
+    // bytes. The unscoped read is held to the same rule, so the scoped lane is
+    // compared against a baseline that actually holds.
+    let touched_outside_indexes = |before: &BTreeMap<String, Vec<u8>>,
+                                   after: &BTreeMap<String, Vec<u8>>|
+     -> BTreeSet<String> {
+        after
+            .iter()
+            .filter(|(path, bytes)| before.get(*path) != Some(*bytes))
+            .map(|(path, _)| path.clone())
+            .filter(|path| !path.starts_with("indexes/"))
+            .collect()
+    };
+
     let unscoped_before = snapshot_tree(&data_dir);
     assert!(
         !unscoped_before.is_empty(),
         "anti-vacuity: the store must have files"
+    );
+    assert!(
+        unscoped_before
+            .keys()
+            .any(|path| !path.starts_with("indexes/")),
+        "anti-vacuity: the store must have files outside indexes/: {:?}",
+        unscoped_before.keys().collect::<Vec<_>>()
     );
     let unscoped = run_query(&[
         "query",
@@ -2632,11 +2656,16 @@ fn package_scoped_query_does_not_mutate_the_store() {
     ]);
     assert_eq!(unscoped.code, 0, "stderr: {}", unscoped.stderr);
     let after_unscoped = snapshot_tree(&data_dir);
-    let touched_by_unscoped: BTreeSet<&String> = after_unscoped
-        .iter()
-        .filter(|(path, bytes)| unscoped_before.get(*path) != Some(*bytes))
-        .map(|(path, _)| path)
-        .collect();
+    assert_eq!(
+        unscoped_before.keys().collect::<BTreeSet<_>>(),
+        after_unscoped.keys().collect::<BTreeSet<_>>(),
+        "an unscoped read must create or remove no store file"
+    );
+    assert_eq!(
+        touched_outside_indexes(&unscoped_before, &after_unscoped),
+        BTreeSet::new(),
+        "an unscoped read must write nothing outside the store's index files"
+    );
 
     let run = run_query(&[
         "query",
@@ -2656,14 +2685,10 @@ fn package_scoped_query_does_not_mutate_the_store() {
         after_scoped.keys().collect::<BTreeSet<_>>(),
         "a scoped query must create or remove no store file"
     );
-    let touched_by_scoped: BTreeSet<&String> = after_scoped
-        .iter()
-        .filter(|(path, bytes)| after_unscoped.get(*path) != Some(*bytes))
-        .map(|(path, _)| path)
-        .collect();
-    assert!(
-        touched_by_scoped.is_subset(&touched_by_unscoped),
-        "package scoping must write nothing an unscoped read does not: {touched_by_scoped:?} vs {touched_by_unscoped:?}"
+    assert_eq!(
+        touched_outside_indexes(&after_unscoped, &after_scoped),
+        BTreeSet::new(),
+        "package scoping must write nothing outside the store's index files"
     );
 }
 
