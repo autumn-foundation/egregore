@@ -115,24 +115,26 @@ pub fn extract_file_source(
             path: file.path.clone(),
         });
     }
-
-    let mut extractor = RustExtractor::new(
-        file,
-        file_id,
-        repository_id,
-        graph,
-        source,
-        file_level_cfg_gates(root, source),
-    );
-    extractor.walk(root);
-    extractor.resolve_pending_impl_edges();
-    extractor.finalize_use_imports();
-    extractor.emit_reference_edges();
-    // File-level `#![cfg(...)]` gates (issue #190): the scan funnel stamps
-    // them on the `File` node it emitted before extraction, so the file's own
-    // record carries the same gate every symbol in it inherits.
-    extractor.facts.file_cfg_gates = extractor.file_cfg_gates.clone();
-    Ok(extractor.facts)
+    super::common::walk_within_stack_budget(root, &file.path, || {
+        let root = tree.root_node();
+        let mut extractor = RustExtractor::new(
+            file,
+            file_id,
+            repository_id,
+            graph,
+            source,
+            file_level_cfg_gates(root, source),
+        );
+        extractor.walk(root);
+        extractor.resolve_pending_impl_edges();
+        extractor.finalize_use_imports();
+        extractor.emit_reference_edges();
+        // File-level `#![cfg(...)]` gates (issue #190): the scan funnel stamps
+        // them on the `File` node it emitted before extraction, so the file's own
+        // record carries the same gate every symbol in it inherits.
+        extractor.facts.file_cfg_gates = extractor.file_cfg_gates.clone();
+        Ok(extractor.facts)
+    })
 }
 
 /// Tree-sitter node kinds whose text never yields reference edges (issue #134):

@@ -1,10 +1,129 @@
 //! Language-neutral extraction helpers shared by the per-language extractors.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use tree_sitter::Node;
 
-use crate::ir::{EdgeLabel, Graph, GraphRecord, SourceSpan};
+use crate::{
+    error::{CodegraphError, Result},
+    ir::{EdgeLabel, Graph, GraphRecord, SourceSpan},
+};
+
+/// Deepest syntax-tree nesting the extractors walk on the CALLER's stack.
+///
+/// The per-language extractors walk the Tree-sitter tree RECURSIVELY (the
+/// module/function/impl scope stack rides the call stack), so a tree nested
+/// deeper than the thread stack can hold — a generated 5 000-term
+/// `a + b + …` expression, a long builder chain, deeply nested modules,
+/// closures, `use` trees, or TypeScript functions — used to overflow the stack
+/// and ABORT the whole process (`SIGABRT`, not a catchable panic), taking every
+/// other file of the scan or history replay down with it. Tree-sitter itself
+/// parses such input fine; only our walk was bounded.
+///
+/// A tree at most this deep is walked inline: it fits a 2 MiB stack (the
+/// smallest Rust gives a spawned thread) even in an unoptimized debug build,
+/// which a test pins for every extractor. It is deliberately conservative
+/// because the heaviest frames (nested `mod`/`fn`/`impl` scopes) cost tens of
+/// KiB per level in debug; real files still sit below it (Egregore's own
+/// 290k-line tree peaks at 76), so the dedicated thread is the rare path.
+pub const INLINE_SYNTAX_DEPTH: usize = 96;
+
+/// Deepest syntax-tree nesting the extractors walk at all.
+///
+/// A tree deeper than [`INLINE_SYNTAX_DEPTH`] but at most this deep is walked
+/// on a dedicated thread with a [`DEEP_SYNTAX_STACK_BYTES`] stack, so
+/// generated code still extracts fully. A tree deeper than this is refused
+/// with [`CodegraphError::SyntaxTooDeep`], which the scan funnel and history
+/// replay turn into a per-file `syntax_too_deep` skip diagnostic.
+///
+/// The cap is about TIME as much as stack: extracting nested scopes is
+/// super-linear in nesting depth (each symbol re-walks its ancestor chain), so
+/// a 512-deep nest of `mod`/`fn` scopes already costs seconds in a debug
+/// build, and doubling the cap multiplies that roughly eightfold.
+pub const MAX_SYNTAX_DEPTH: usize = 512;
+
+/// Stack reserved for walking a tree deeper than [`INLINE_SYNTAX_DEPTH`].
+///
+/// Address space only: the OS commits stack pages as they are touched, so a
+/// shallow walk costs nothing near this. Sized so the heaviest extractor
+/// frame at [`MAX_SYNTAX_DEPTH`] fits in an unoptimized debug build, which a
+/// test pins for every extractor.
+pub const DEEP_SYNTAX_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Returns `true` when any node of the tree rooted at `root` sits more than
+/// `limit` levels below `root`.
+///
+/// Iterative (a single [`tree_sitter::TreeCursor`]), so it is safe on input of
+/// any depth, and it stops at the first node past the limit.
+#[must_use]
+pub fn syntax_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0_usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return false;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+        }
+    }
+}
+
+/// Runs an extractor's recursive `walk` over the tree rooted at `root` on a
+/// stack that can hold it.
+///
+/// A tree within [`INLINE_SYNTAX_DEPTH`] is walked inline. A deeper one, up to
+/// [`MAX_SYNTAX_DEPTH`], is walked on a scoped thread with a
+/// [`DEEP_SYNTAX_STACK_BYTES`] stack (a panic there is resumed on the caller,
+/// exactly as if the walk had run inline). Anything deeper — or a deep tree
+/// whose walker thread cannot be spawned — is refused with
+/// [`CodegraphError::SyntaxTooDeep`] BEFORE any recursion, so no input can
+/// overflow the stack.
+///
+/// # Errors
+///
+/// Returns [`CodegraphError::SyntaxTooDeep`] for a tree that cannot be walked
+/// safely, or whatever `walk` returns.
+pub fn walk_within_stack_budget<R: Send>(
+    root: Node<'_>,
+    path: &Path,
+    walk: impl FnOnce() -> Result<R> + Send,
+) -> Result<R> {
+    if !syntax_depth_exceeds(root, INLINE_SYNTAX_DEPTH) {
+        return walk();
+    }
+    let too_deep = || CodegraphError::SyntaxTooDeep {
+        path: path.to_path_buf(),
+        limit: MAX_SYNTAX_DEPTH,
+    };
+    if syntax_depth_exceeds(root, MAX_SYNTAX_DEPTH) {
+        return Err(too_deep());
+    }
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("egregore-deep-syntax".to_owned())
+            .stack_size(DEEP_SYNTAX_STACK_BYTES)
+            .spawn_scoped(scope, walk)
+            .map_err(|_| too_deep())?;
+        handle
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
 
 /// A recorded symbol body used to emit cross-symbol reference edges.
 #[derive(Debug, Clone)]
@@ -398,6 +517,205 @@ pub fn contains_identifier(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_with(language: &tree_sitter::Language, source: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(language).expect("grammar loads");
+        parser.parse(source, None).expect("source parses")
+    }
+
+    fn recursive_depth(node: Node<'_>) -> usize {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .map(|child| 1 + recursive_depth(child))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The iterative probe agrees with a straightforward recursive depth
+    /// count, exactly at the boundary.
+    #[test]
+    fn syntax_depth_exceeds_matches_recursive_depth_at_the_boundary() {
+        for source in [
+            "",
+            "fn f() {}",
+            "mod a { fn f() { let x = (1 + 2) * g(h(3)); } }",
+        ] {
+            let tree = parse_with(&tree_sitter_rust::LANGUAGE.into(), source);
+            let depth = recursive_depth(tree.root_node());
+            assert!(!syntax_depth_exceeds(tree.root_node(), depth), "{source:?}");
+            if depth > 0 {
+                assert!(
+                    syntax_depth_exceeds(tree.root_node(), depth - 1),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    /// The probe itself is iterative: a 200 000-level tree (which overflows
+    /// any recursive walk) is classified without touching the stack depth.
+    #[test]
+    fn syntax_depth_probe_survives_pathological_nesting() {
+        let source = format!("fn f() {{ {} }}", vec!["1"; 200_000].join(" + "));
+        let tree = parse_with(&tree_sitter_rust::LANGUAGE.into(), &source);
+        assert!(syntax_depth_exceeds(tree.root_node(), MAX_SYNTAX_DEPTH));
+    }
+
+    /// Nesting shapes that used to overflow the recursive extractors, by
+    /// language, each as `(language grammar, repo path, generator)`.
+    /// One nesting shape: grammar, repo path, and a generator of depth `n`.
+    type DeepShape = (tree_sitter::Language, &'static str, fn(usize) -> String);
+
+    fn deep_shapes() -> Vec<DeepShape> {
+        vec![
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("fn f() -> u64 {{ {} }}", vec!["1"; n].join(" + "))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("fn f() {}{}", "{".repeat(n), "}".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("fn f() {{ x{}; }}", ".a()".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("{}{}", "mod a {".repeat(n), "}".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("fn f() {{ let x = {}1; }}", "||".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("use {}b{};", "a::{".repeat(n), "}".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("{}{}", "fn f() {".repeat(n), "}".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("{}{}", "fn f() { impl A { ".repeat(n), "} }".repeat(n))
+            }),
+            (tree_sitter_rust::LANGUAGE.into(), "a.rs", |n| {
+                format!("{}{}", "trait T { fn f() { ".repeat(n), "} }".repeat(n))
+            }),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "a.ts",
+                |n| format!("{}{}", "class A { m() { ".repeat(n), "} }".repeat(n)),
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "a.ts",
+                |n| format!("{}{}", "namespace N { ".repeat(n), "}".repeat(n)),
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "a.ts",
+                |n| format!("{}{}", "function f() {".repeat(n), "}".repeat(n)),
+            ),
+            (tree_sitter_go::LANGUAGE.into(), "a.go", |n| {
+                format!(
+                    "package m\nvar x = {}{}",
+                    "func(){".repeat(n),
+                    "}".repeat(n)
+                )
+            }),
+            // Python's indentation scanner bounds block nesting, so the deep
+            // shapes are expressions: nested lambdas and nested lists.
+            (tree_sitter_python::LANGUAGE.into(), "a.py", |n| {
+                format!("x = {}1\n", "lambda: ".repeat(n))
+            }),
+            (tree_sitter_python::LANGUAGE.into(), "a.py", |n| {
+                format!("def f():\n    return {}{}\n", "[".repeat(n), "]".repeat(n))
+            }),
+        ]
+    }
+
+    /// Largest `n` whose `shape(n)` tree stays within `limit` (depth is
+    /// monotone in `n`), plus that input and the one a step deeper.
+    fn boundary_inputs(
+        language: &tree_sitter::Language,
+        shape: fn(usize) -> String,
+        limit: usize,
+    ) -> (String, String) {
+        let fits = |n: usize| {
+            let tree = parse_with(language, &shape(n));
+            !syntax_depth_exceeds(tree.root_node(), limit)
+        };
+        let (mut lo, mut hi) = (1_usize, 4 * limit);
+        assert!(
+            fits(lo) && !fits(hi),
+            "shape must straddle the {limit} limit: {:?}",
+            &shape(1)[..shape(1).len().min(40)]
+        );
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (shape(lo), shape(hi))
+    }
+
+    /// Extracts `source` as `path` on a fresh 2 MiB-stack thread (the
+    /// smallest stack Rust gives a spawned thread), reporting an overflow as
+    /// a test failure naming the shape rather than aborting the test binary.
+    fn extract_on_small_stack(
+        path: &'static str,
+        source: String,
+    ) -> std::result::Result<(), String> {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let file = crate::fs::SourceFile {
+                    path: std::path::PathBuf::from(path),
+                    repo_relative_path: path.to_owned(),
+                };
+                let mut graph = Graph::default();
+                crate::parser::extract_source_text(
+                    &file,
+                    &source,
+                    "file:test",
+                    "repo:test",
+                    &mut graph,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            })
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("extraction thread panicked")
+    }
+
+    /// The limits are SAFE, not just present. For every shape that used to
+    /// overflow: the deepest input walked INLINE fits a 2 MiB stack, the
+    /// deepest input walked at all fits (on the dedicated deep-syntax
+    /// thread), and one level past [`MAX_SYNTAX_DEPTH`] is refused, never
+    /// walked — in whatever profile the tests run, including unoptimized
+    /// debug, where frames are largest.
+    #[test]
+    fn syntax_depth_limits_are_safe_for_every_extractor_on_a_small_stack() {
+        for (index, (language, path, shape)) in deep_shapes().into_iter().enumerate() {
+            let (inline_deepest, _) = boundary_inputs(&language, shape, INLINE_SYNTAX_DEPTH);
+            assert_eq!(
+                extract_on_small_stack(path, inline_deepest),
+                Ok(()),
+                "shape {index} ({path}) at the inline limit must extract"
+            );
+            let (deepest, beyond) = boundary_inputs(&language, shape, MAX_SYNTAX_DEPTH);
+            assert_eq!(
+                extract_on_small_stack(path, deepest),
+                Ok(()),
+                "shape {index} ({path}) at the hard limit must extract"
+            );
+            let refused = extract_on_small_stack(path, beyond)
+                .expect_err("one level past the hard limit must be refused");
+            assert!(
+                refused.contains("nests deeper than"),
+                "shape {index}: {refused}"
+            );
+        }
+    }
 
     #[test]
     fn contains_identifier_requires_token_boundaries() {

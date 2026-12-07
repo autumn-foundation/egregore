@@ -401,6 +401,11 @@ pub(crate) struct RefreshReport {
     tombstoned_files: Vec<String>,
     /// Number of tombstoned files.
     tombstoned_count: usize,
+    /// Stale working-tree records retired from the store itself because the
+    /// refresh ran with no cache to diff against (a store bootstrapped by
+    /// `eg init` or `eg scan` + `eg ingest`, or a deleted cache). Always 0
+    /// when a cache was present: the per-file diff covers those.
+    cold_cache_retired_records: usize,
     /// Total records submitted to the ingest adapter.
     ingest_attempted: usize,
     /// Records successfully written.
@@ -495,6 +500,11 @@ pub(crate) fn scan_refresh_cmd(
         }
     }
 
+    // A refresh with no cache has no previous per-file record sets to diff
+    // against, so it cannot retire what the working tree no longer produces;
+    // the store itself supplies that diff below (`cold_refresh_stale_tombstones`).
+    let cold_cache = !cache_path.exists();
+
     // Perform the incremental scan (reads cache, hashes files, rebuilds changed ones).
     // Exclude the data-dir, the cache file, and any in-tree `.egregore*` companion
     // store from the dirty probe (PR #186 A/MM1): all are refresh/store artifacts;
@@ -510,7 +520,6 @@ pub(crate) fn scan_refresh_cmd(
     )
     .with_context(|| format!("failed to scan repository {}", repo_path.display()))?;
 
-    #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
     let mut records = scan.graph.records().to_vec();
 
     // Open the embedded store and ingest the incremental graph.
@@ -542,6 +551,31 @@ pub(crate) fn scan_refresh_cmd(
     #[cfg(not(feature = "embeddings"))]
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+
+    let mut cold_cache_retired_records = 0;
+    if cold_cache {
+        let repository_id = records.iter().find_map(|record| match record {
+            GraphRecord::Node {
+                id,
+                kind: NodeKind::Repository,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        });
+        if let Some(repository_id) = repository_id {
+            let store_records = sink
+                .read_all_records()
+                .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
+            let retired = crate::incremental::cold_refresh_stale_tombstones(
+                &store_records,
+                &records,
+                &repository_id,
+                &chrono::Utc::now().to_rfc3339(),
+            );
+            cold_cache_retired_records = retired.len();
+            records.extend(retired);
+        }
+    }
 
     let ingest_report = ingest_records(&records, &mut sink);
     if !ingest_report.is_success() {
@@ -595,6 +629,7 @@ pub(crate) fn scan_refresh_cmd(
         reused_count,
         tombstoned_files,
         tombstoned_count,
+        cold_cache_retired_records,
         ingest_attempted: ingest_report.attempted,
         ingest_succeeded: ingest_report.succeeded,
         ingest_failed: ingest_report.failed,
@@ -614,6 +649,10 @@ pub(crate) fn scan_refresh_cmd(
             println!("rebuilt: {}", refresh_report.rebuilt_count);
             println!("reused: {}", refresh_report.reused_count);
             println!("tombstoned: {}", refresh_report.tombstoned_count);
+            println!(
+                "cold_cache_retired_records: {}",
+                refresh_report.cold_cache_retired_records
+            );
             println!("attempted: {}", refresh_report.ingest_attempted);
             println!("succeeded: {}", refresh_report.ingest_succeeded);
             println!("failed: {}", refresh_report.ingest_failed);

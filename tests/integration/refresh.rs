@@ -954,3 +954,135 @@ fn refresh_is_deterministic_across_five_runs() {
         "refresh must produce byte-identical rebuilt/reused/tombstoned sets across 5 independent runs"
     );
 }
+
+// ── Cold cache: the FIRST refresh after a bootstrap retires stale records ──
+
+/// The first `eg refresh` after `eg scan` + `eg ingest` has no cache to diff
+/// against. It used to re-ingest the tree but tombstone NOTHING, so a deleted
+/// file's symbols and a renamed function's old name stayed live forever (every
+/// other test in this file primes the cache with a no-op refresh first, which
+/// is why none caught it). The refresh now recovers the diff from the store —
+/// and touches neither a co-resident repository nor anything still present.
+#[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_lines)]
+#[test]
+fn first_refresh_after_bootstrap_retires_deleted_and_renamed_symbols() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn keep_me() -> usize { 1 }\npub fn old_name() -> usize { 2 }\n",
+    )
+    .expect("write lib.rs");
+    fs::write(
+        repo.join("src/gone.rs"),
+        "pub fn will_go() -> usize { 0 }\n",
+    )
+    .expect("write gone.rs");
+    git_init_commit(&repo);
+
+    // A second, unrelated repository shares the store and must be untouched.
+    let other = temp.path().join("other");
+    fs::create_dir_all(other.join("src")).expect("other src dir");
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn neighbour() -> usize { 3 }\n",
+    )
+    .expect("write other");
+    git_init_commit(&other);
+
+    let data_dir = temp.path().join("store");
+    initial_ingest(&temp, &repo, &data_dir);
+    let other_graph = temp.path().join("other.jsonl");
+    egregore()
+        .arg("scan")
+        .arg(&other)
+        .arg("--out")
+        .arg(&other_graph)
+        .assert()
+        .success();
+    egregore()
+        .arg("ingest")
+        .arg(&other_graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    // Edit BEFORE any refresh, so the first refresh runs with no cache.
+    fs::remove_file(repo.join("src/gone.rs")).expect("remove gone.rs");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn keep_me() -> usize { 1 }\npub fn new_name() -> usize { 2 }\n",
+    )
+    .expect("rename function");
+
+    let stdout = egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&stdout).expect("valid JSON");
+    assert!(
+        report["cold_cache_retired_records"].as_u64().unwrap_or(0) >= 2,
+        "the cold refresh must retire the stale records: {report}"
+    );
+
+    let symbol_exit = |name: &str| {
+        egregore()
+            .args(["query", "symbol", name, "--data-dir"])
+            .arg(&data_dir)
+            .output()
+            .expect("query should run")
+            .status
+            .code()
+    };
+    assert_eq!(
+        symbol_exit("gone::will_go"),
+        Some(2),
+        "deleted file's symbol must be gone"
+    );
+    assert_eq!(
+        symbol_exit("old_name"),
+        Some(2),
+        "renamed function's old name must be gone"
+    );
+    assert_eq!(
+        symbol_exit("new_name"),
+        Some(0),
+        "the new name must be live"
+    );
+    assert_eq!(
+        symbol_exit("keep_me"),
+        Some(0),
+        "an untouched symbol must stay live"
+    );
+    assert_eq!(
+        symbol_exit("neighbour"),
+        Some(0),
+        "a co-resident repository's symbol must never be retired"
+    );
+
+    // A second refresh now has a cache and has nothing left to retire.
+    let stdout = egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&stdout).expect("valid JSON");
+    assert_eq!(report["cold_cache_retired_records"], 0, "{report}");
+    assert_eq!(report["rebuilt_count"], 0, "{report}");
+}

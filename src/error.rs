@@ -96,6 +96,18 @@ pub enum CodegraphError {
         path: PathBuf,
     },
 
+    /// The file parsed, but its syntax tree nests deeper than the extractors'
+    /// recursive walk can safely follow
+    /// ([`crate::languages::common::MAX_SYNTAX_DEPTH`]). Like [`Self::Parse`]
+    /// it is a per-file skip, never an abort of the whole scan.
+    #[error("syntax tree for {path} nests deeper than {limit} levels")]
+    SyntaxTooDeep {
+        /// Source file path.
+        path: PathBuf,
+        /// The depth limit that was exceeded.
+        limit: usize,
+    },
+
     /// A Git command failed while replaying history.
     #[error("git command failed ({command}): {message}")]
     GitCommand {

@@ -96,6 +96,7 @@ and will not fix broken runtime state.
   "reused_count": 2,
   "tombstoned_files": [],
   "tombstoned_count": 0,
+  "cold_cache_retired_records": 0,
   "ingest_attempted": 15,
   "ingest_succeeded": 15,
   "ingest_failed": 0,
@@ -107,6 +108,21 @@ and will not fix broken runtime state.
 The caller can verify that work was proportional to the diff: `rebuilt_count` equals
 the number of changed or added files, and `tombstoned_count` equals the number of
 deleted files.
+
+### The first refresh (no cache yet)
+
+`eg init` and `eg scan` + `eg ingest` write no `codegraph-cache.json`, and a
+failed refresh deletes it. A refresh with no cache rebuilds every file, and has
+no previous per-file record sets to diff, so it reads the stored diff from the
+store instead: every live, non-history code record that a working-tree scan
+wrote for THIS repository and that the refreshed tree no longer produces is
+tombstoned, and counted in `cold_cache_retired_records`. History-replay
+versions, other repositories, and records other producers wrote are never
+touched. With a cache present this is always `0` (the per-file diff covers it).
+
+Before this, the first refresh after a bootstrap retired nothing: a file
+deleted, or a function renamed, before that refresh stayed live in every
+query forever.
 
 ---
 
