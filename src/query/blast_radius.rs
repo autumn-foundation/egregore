@@ -246,7 +246,8 @@ pub fn blast_radius<'a>(
 }
 
 /// The symbols whose covering tests the `tests` section reports: every
-/// anchor symbol, plus every symbol that an anchor file defines.
+/// anchor symbol, plus every symbol that an anchor file holds, nested
+/// modules and methods included.
 fn test_anchor_symbols<'a>(
     records: &'a [GraphRecord],
     liveness: &Liveness<'a>,
@@ -281,21 +282,41 @@ fn test_anchor_symbols<'a>(
         .filter(|record| is_symbol(record))
         .map(|record| (record.id(), record))
         .collect();
+    // A file holds its symbols through containers: an inline module
+    // CONTAINS its items, and an owner DEFINES its methods. So the walk
+    // follows both labels down from each anchor file.
+    let mut children: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
     for (index, record) in records.iter().enumerate() {
         if let GraphRecord::Edge {
             id,
-            label: EdgeLabel::Defines,
+            label: EdgeLabel::Defines | EdgeLabel::Contains,
             source,
             target,
             ..
         } = record
-            && anchor_files.contains(source.as_str())
             && !liveness.deleted(id)
             && liveness.is_latest_edge_version(id, index)
-            && let Some(symbol) = live_nodes.get(target.as_str())
-            && is_symbol(symbol)
+            && live_nodes.contains_key(target.as_str())
         {
-            symbols.insert(symbol.id(), symbol);
+            children
+                .entry(source.as_str())
+                .or_default()
+                .push(target.as_str());
+        }
+    }
+    let mut seen: BTreeSet<&'a str> = anchor_files.clone();
+    let mut frontier: Vec<&'a str> = anchor_files.into_iter().collect();
+    while let Some(parent) = frontier.pop() {
+        for &child in children.get(parent).map_or(&[][..], Vec::as_slice) {
+            if !seen.insert(child) {
+                continue;
+            }
+            if let Some(record) = live_nodes.get(child)
+                && is_symbol(record)
+            {
+                symbols.insert(record.id(), record);
+            }
+            frontier.push(child);
         }
     }
     symbols.into_values().collect()
@@ -550,6 +571,36 @@ mod tests {
         let by_file = radius_of(&records, "src/lib.rs");
         let untested: Vec<&str> = by_file.untested_symbols.iter().map(|r| r.id()).collect();
         assert_eq!(untested, vec!["sym:lonely"]);
+    }
+
+    #[test]
+    fn a_file_anchor_reaches_symbols_nested_in_its_modules() {
+        let none = json!({});
+        let nested = [
+            node(
+                "mod:inner",
+                "Module",
+                &json!({"repo_relative_path": "src/lib.rs"}),
+            ),
+            symbol("sym:method", "method", "src/lib.rs", "production"),
+            edge(
+                "e:contains-inner",
+                "CONTAINS",
+                "file:lib",
+                "mod:inner",
+                &none,
+            ),
+            edge("e:def-method", "DEFINES", "mod:inner", "sym:method", &none),
+        ];
+        let mut records = fixture();
+        records.extend(
+            nested
+                .iter()
+                .map(|l| serde_json::from_str::<GraphRecord>(l).expect("valid fixture line")),
+        );
+        let by_file = radius_of(&records, "src/lib.rs");
+        let untested: Vec<&str> = by_file.untested_symbols.iter().map(|r| r.id()).collect();
+        assert_eq!(untested, vec!["sym:lonely", "sym:method"]);
     }
 
     #[test]

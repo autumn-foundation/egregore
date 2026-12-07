@@ -153,10 +153,12 @@ fn remote(index: &Index) -> String {
 
 /// Starts a feed and waits for its run to end. Answers the run.
 fn feed_and_wait(index: &Index) -> Value {
-    let (status, reply) = feed(
-        index,
-        &json!({ "repo": "acme/widget", "remote": remote(index) }),
-    );
+    feed_from_and_wait(index, &remote(index))
+}
+
+/// Starts a feed of `acme/widget` from `remote` and waits for its run.
+fn feed_from_and_wait(index: &Index, remote: &str) -> Value {
+    let (status, reply) = feed(index, &json!({ "repo": "acme/widget", "remote": remote }));
     assert_eq!(status, 202, "{reply}");
     let started = Instant::now();
     loop {
@@ -221,6 +223,23 @@ fn a_fed_repository_answers_over_mcp_and_refeeds_send_only_new_records() {
     assert_ne!(third["head"], first["head"]);
     let second = symbol_context(&index, "more::second_probe");
     assert_eq!(second["ok"], true, "{second}");
+}
+
+#[test]
+fn a_moved_remote_feeds_from_the_new_remote() {
+    let index = start();
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+
+    let moved = index.repo.with_file_name("moved");
+    std::fs::create_dir_all(&moved).expect("moved dir");
+    git(&moved, &["init", "-q", "-b", "main"]);
+    commit(&moved, "src/lib.rs", "pub fn moved_probe() {}\n", "moved");
+    let run = feed_from_and_wait(&index, &format!("file://{}", moved.display()));
+    assert_eq!(run["state"], "done", "{run}");
+    // The clone follows the remote that the caller names, never the old one.
+    let found = symbol_context(&index, "moved_probe");
+    assert_eq!(found["ok"], true, "{found}");
 }
 
 #[test]

@@ -345,6 +345,17 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
 /// and answers that commit.
 fn sync_clone(request: &CodeFeedRequest, clone: &Path) -> Result<String, String> {
     if clone.join(".git").is_dir() {
+        // The caller names the remote on each run. A repository that moved
+        // must fetch from its new home, and its credential must never go to
+        // the old one, so the clone follows the request first.
+        run(
+            git(request)
+                .arg("-C")
+                .arg(clone)
+                .args(["remote", "set-url", "origin"])
+                .arg(&request.remote),
+            "git remote set-url",
+        )?;
         run(
             git(request).arg("-C").arg(clone).args([
                 "fetch",
