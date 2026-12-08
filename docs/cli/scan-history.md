@@ -92,6 +92,15 @@ Field notes:
 * `selected_commit_count` is always ≥ 1 — an empty window is rejected before
   any record is emitted.
 
+A windowed graph is **referentially closed**: it passes `eg validate` and
+ingests into an embedded store like a full replay. Commit ancestry
+(`PARENT_OF`) is recorded only between two replayed commits. The parents of
+the window's oldest commit (and of any merge whose other side falls outside
+the window) are never replayed, so no `PARENT_OF` edge is minted from them;
+those parent SHAs stay on each commit's `temporal.git_parent_commits` field,
+and the window node above records where history was cut. A full replay keeps
+every parent edge and is unchanged.
+
 The payload carries no paths or PII (window kind, counts, SHAs, revs, one
 UTC instant), so the node is redaction-exempt deterministic code-graph data,
 classified `SourceDerived` for trust and `CodeGraph` for blind-spot analysis.

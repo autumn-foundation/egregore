@@ -758,6 +758,7 @@ pub fn scan_repository_history_resumed(
             repo_root,
             &repository_id,
             commit,
+            None,
             &mut manifest_outcome_memo,
             &mut graph,
         )?;
@@ -938,10 +939,11 @@ fn replay_commit(
     repo_root: &Path,
     repository_id: &str,
     commit: &GitCommit,
+    replayed_shas: Option<&BTreeSet<String>>,
     manifest_outcome_memo: &mut BTreeMap<String, ManifestParseOutcome>,
     graph: &mut Graph,
 ) -> Result<()> {
-    let commit_id = replay_commit_node(repository_id, commit, graph);
+    let commit_id = replay_commit_node(repository_id, commit, replayed_shas, graph);
     // Attribution covers this commit's `Change` records too (they carry a
     // path), so its slice opens BEFORE them — earlier than the
     // resolution-labeling slice below, which must see only the replayed
@@ -982,8 +984,21 @@ fn replay_commit(
 /// Pushes the `Commit` node, its `Repository CONTAINS` edge, and one
 /// `ParentOf` edge per parent (issue #224).
 ///
+/// `replayed_shas` is the commit set of a windowed replay (issue #256): a
+/// parent outside it is never replayed, so no `Commit` node exists for it and
+/// a `ParentOf` edge from it would dangle — `eg validate` flags it and embedded
+/// ingest rejects the batch. Such parents are left to the commit's
+/// `git_parent_commits` temporal field instead, and the `HistoryReplayWindow`
+/// node already records where the window cuts. `None` (a full or resumed
+/// replay, where every parent is in the graph) keeps every parent edge.
+///
 /// Returns the commit node's stable ID so later phases can wire edges to it.
-fn replay_commit_node(repository_id: &str, commit: &GitCommit, graph: &mut Graph) -> String {
+fn replay_commit_node(
+    repository_id: &str,
+    commit: &GitCommit,
+    replayed_shas: Option<&BTreeSet<String>>,
+    graph: &mut Graph,
+) -> String {
     let commit_record = commit_record(repository_id, commit);
     let commit_id = commit_record.id().to_owned();
     graph.push(commit_record);
@@ -996,6 +1011,9 @@ fn replay_commit_node(repository_id: &str, commit: &GitCommit, graph: &mut Graph
     ));
 
     for parent in &commit.parents {
+        if replayed_shas.is_some_and(|replayed| !replayed.contains(parent)) {
+            continue;
+        }
         let parent_id = stable_id(&["node", "commit", repository_id, parent]);
         graph.push(
             GraphRecord::edge(
@@ -1495,12 +1513,18 @@ fn scan_repository_history_inner(
     // Manifest-parse memo keyed by blob OID (issue #117): a `Cargo.toml` is
     // typically unchanged across hundreds of commits, so each distinct manifest
     // blob is read and parsed exactly once for the whole replay.
+    // A windowed replay cuts history at its oldest commit; only parent links
+    // between two replayed commits can be represented (see
+    // `replay_commit_node`). A full replay keeps every parent link.
+    let replayed_shas: Option<BTreeSet<String>> = (!matches!(window, HistoryWindow::Full))
+        .then(|| resolved.commits.iter().map(|c| c.sha.clone()).collect());
     let mut manifest_outcome_memo: BTreeMap<String, ManifestParseOutcome> = BTreeMap::new();
     for commit in &resolved.commits {
         replay_commit(
             repo_root,
             &repository_id,
             commit,
+            replayed_shas.as_ref(),
             &mut manifest_outcome_memo,
             &mut graph,
         )?;
