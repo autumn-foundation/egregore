@@ -47,6 +47,7 @@ mod embed_fixture;
 mod embeddings;
 mod encrypted_store;
 mod error_context;
+mod error_owners;
 mod evidence_freshness;
 mod evidence_link_audit;
 mod evidence_pack;
