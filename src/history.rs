@@ -331,8 +331,7 @@ fn apply_since_backstop(commits: &mut Vec<GitCommit>, instant: &str) {
     if let Ok(since_utc) = chrono::DateTime::parse_from_rfc3339(instant).map(|dt| dt.to_utc()) {
         commits.retain(|commit| {
             chrono::DateTime::parse_from_rfc3339(&commit.committed_at)
-                .map(|dt| dt.to_utc() >= since_utc)
-                .unwrap_or(true)
+                .map_or(true, |dt| dt.to_utc() >= since_utc)
         });
     }
 }

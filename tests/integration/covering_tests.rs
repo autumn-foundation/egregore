@@ -692,7 +692,7 @@ mod daemon_path {
                 break;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(60),
+                start.elapsed() < Duration::from_mins(1),
                 "daemon metadata should appear at {}",
                 metadata_path.display()
             );

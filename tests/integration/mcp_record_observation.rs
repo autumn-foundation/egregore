@@ -430,7 +430,7 @@ fn start_daemon(data_dir: &Path) -> RunningDaemon {
             break;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(60),
+            start.elapsed() < Duration::from_mins(1),
             "daemon metadata should reach running at {}",
             metadata_path.display()
         );

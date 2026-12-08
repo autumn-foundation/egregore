@@ -305,7 +305,8 @@ pub fn stage_hub_model(hf_home: &Path, hub_id: &str, model_dir: &Path) {
     let repo_dir = hf_home
         .join("hub")
         .join(format!("models--{}", hub_id.replace('/', "--")));
-    let hash = "test-snapshot-167";
+    // A real cache names snapshots by 40-hex commit hash.
+    let hash = "167167167167167167167167167167167167167a";
     let snapshot = repo_dir.join("snapshots").join(hash);
     fs::create_dir_all(&snapshot).expect("snapshot dir should be created");
     for file in ["config.json", "tokenizer.json", "model.safetensors"] {

@@ -472,8 +472,7 @@ pub fn run_verifier(bin: &Path, args: &[String], timeout: Duration) -> std::io::
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
+                        .is_ok_and(|s| s.success());
                     if !killed {
                         let _ = child.kill();
                     }

@@ -172,7 +172,7 @@ fn feed_from_and_wait(index: &Index, remote: &str) -> Value {
         if run["state"] != "running" {
             return run;
         }
-        assert!(started.elapsed() < Duration::from_secs(120), "feed ends");
+        assert!(started.elapsed() < Duration::from_mins(2), "feed ends");
         thread::sleep(Duration::from_millis(200));
     }
 }
@@ -333,7 +333,7 @@ fn a_failed_clone_is_reported_without_the_credential() {
         if run["state"] != "running" {
             break run;
         }
-        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_mins(1));
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(run["state"], "failed", "{run}");
@@ -550,7 +550,7 @@ fn a_github_feed_never_echoes_its_token() {
         if run["state"] != "running" {
             break run;
         }
-        assert!(started.elapsed() < Duration::from_secs(120));
+        assert!(started.elapsed() < Duration::from_mins(2));
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(run["state"], "failed", "{run}");
@@ -661,7 +661,7 @@ fn a_github_feed_imports_through_the_named_api_base() {
         if run["state"] != "running" {
             break run;
         }
-        assert!(started.elapsed() < Duration::from_secs(120));
+        assert!(started.elapsed() < Duration::from_mins(2));
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(run["state"], "done", "{run}");
@@ -695,7 +695,7 @@ fn github_run(index: &Index, api_base: &str) -> Value {
         if run["state"] != "running" {
             break run;
         }
-        assert!(started.elapsed() < Duration::from_secs(120));
+        assert!(started.elapsed() < Duration::from_mins(2));
         thread::sleep(Duration::from_millis(100));
     }
 }

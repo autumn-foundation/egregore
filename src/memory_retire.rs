@@ -875,12 +875,11 @@ pub(crate) fn retire_event_from_node(node: &GraphRecord) -> RetireEvent {
             SUPERSEDED_BY_RELATION => {
                 event.superseded_by.clone_from(&link.target_record_id);
             }
-            DRIFTED_EVIDENCE_RELATION | CONTRADICTED_BY_RELATION | CITED_EVIDENCE_RELATION => {
+            DRIFTED_EVIDENCE_RELATION | CONTRADICTED_BY_RELATION | CITED_EVIDENCE_RELATION
                 // First evidence link wins; receipts carry at most one.
-                if event.evidence_handle.is_none() {
+                if event.evidence_handle.is_none() => {
                     event.evidence_handle.clone_from(&link.target_record_id);
                 }
-            }
             _ => {}
         }
     }

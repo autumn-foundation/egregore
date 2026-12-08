@@ -596,12 +596,12 @@ pub fn agent_track_record(records: &[GraphRecord], repo_id: Option<&str>) -> Tra
                     }
                 }
             }
-            NodeKind::Agent => {
+            NodeKind::Agent
                 // Idle agents: a live Agent node with a stamped id gets an
                 // explicit (possibly empty) row in unscoped queries. Under
                 // --repo the Agent node itself is scope-filtered above, so
                 // unrelated idle agents are not seeded.
-                if repo_id.is_none() {
+                if repo_id.is_none() => {
                     if let Some(stamped) = agent_id {
                         let accum = agents.entry(stamped.clone()).or_default();
                         if let Some(k) = agent_kind {
@@ -609,7 +609,6 @@ pub fn agent_track_record(records: &[GraphRecord], repo_id: Option<&str>) -> Tra
                         }
                     }
                 }
-            }
             _ => {}
         }
     }

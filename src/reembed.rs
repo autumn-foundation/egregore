@@ -242,7 +242,8 @@ pub fn stage_local_model_dir(dir: &Path, model_id: &str) -> Result<PathBuf, Reem
         message: error.to_string(),
     })?;
     let repo_dir = hf_hub_cache_dir().join(format!("models--local--{slug}"));
-    let snapshot_dir = repo_dir.join("snapshots").join(slug);
+    let revision = local_revision(slug);
+    let snapshot_dir = repo_dir.join("snapshots").join(&revision);
     std::fs::create_dir_all(&snapshot_dir).map_err(|error| ReembedError::Io {
         path: snapshot_dir.clone(),
         message: error.to_string(),
@@ -278,11 +279,20 @@ pub fn stage_local_model_dir(dir: &Path, model_id: &str) -> Result<PathBuf, Reem
         path: refs_dir.clone(),
         message: error.to_string(),
     })?;
-    std::fs::write(refs_dir.join("main"), slug).map_err(|error| ReembedError::Io {
+    std::fs::write(refs_dir.join("main"), &revision).map_err(|error| ReembedError::Io {
         path: refs_dir.join("main"),
         message: error.to_string(),
     })?;
     Ok(snapshot_dir)
+}
+
+/// Returns the 40-hex pseudo commit that names a staged local snapshot.
+///
+/// hf-hub 1.0 reads the cache without the network only for a revision that
+/// looks like a commit hash. A local directory has no commit, so the slug
+/// hash stands in for one.
+fn local_revision(slug: &str) -> String {
+    blake3::hash(slug.as_bytes()).to_hex()[..40].to_owned()
 }
 
 /// Copies `src` to `dst` unless `dst` already holds the same bytes.
@@ -420,12 +430,23 @@ pub fn target_model_identity(
 pub fn load_embedder(
     resolved: &ResolvedLocalModel,
 ) -> Result<crate::embeddings::aletheia_embeddings::Embedder, ReembedError> {
-    if let ModelSpec::LocalDir(dir) = &resolved.spec {
+    let revision = if let ModelSpec::LocalDir(dir) = &resolved.spec {
         stage_local_model_dir(dir, &resolved.model_id)?;
-    }
+        resolved.model_id.strip_prefix("local/").map(local_revision)
+    } else {
+        // The preflight resolved `refs/main` to this snapshot. Pinning its
+        // hash keeps the load in the cache and on the inspected weights.
+        resolved
+            .model_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    };
     crate::embeddings::aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(crate::embeddings::DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(resolved.model_id.as_str()))
+        .revision(revision.as_deref())
         .from_pretrained_hf()
         .map_err(|error| ReembedError::EmbedderLoadFailed {
             model_id: resolved.model_id.clone(),

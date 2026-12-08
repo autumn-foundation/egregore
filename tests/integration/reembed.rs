@@ -566,6 +566,26 @@ fn reembed_vectors_are_deterministic() {
     assert_ne!(first[0], first[1], "different texts must embed differently");
 }
 
+/// A cached hub id re-embeds with the network dead: the load pins the
+/// snapshot that the preflight resolved, so hf-hub stays in the cache.
+#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
+#[test]
+fn reembed_cached_hub_model_loads_offline() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let (data_dir, hf_home) = ingest_embedded_store_with_model_a(temp.path());
+    let model_b_dir = temp.path().join("models/hub-b");
+    generate_fixture_model(&model_b_dir, 384, 0x0B0B_0B0B_0B0B_0B0B);
+    stage_hub_model(&hf_home, "egregore-test/hub-b", &model_b_dir);
+
+    let (code, report, stderr) =
+        run_reembed(&hf_home, &data_dir, Path::new("egregore-test/hub-b"), &[]);
+    assert_eq!(
+        code, 0,
+        "cached hub re-embed should succeed offline: {stderr}"
+    );
+    assert_eq!(report["ok"], serde_json::json!(true));
+}
+
 /// AC8, store half: two independent ingest → re-embed runs produce
 /// byte-identical top-k answers.
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]

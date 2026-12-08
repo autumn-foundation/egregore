@@ -2255,7 +2255,7 @@ version with the `rustfmt` and `clippy` components:
 
 ```toml
 [toolchain]
-channel = "1.94.1"
+channel = "1.95.0"
 components = ["rustfmt", "clippy"]
 ```
 

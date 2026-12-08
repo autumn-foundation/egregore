@@ -915,9 +915,7 @@ fn read_existing_store(
     repo_id_override: Option<&str>,
     head_sha: Option<&str>,
 ) -> Result<Option<ExistingStoreState>> {
-    let has_store = fs::read_dir(data_dir)
-        .map(|mut entries| entries.next().is_some())
-        .unwrap_or(false);
+    let has_store = fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_some());
     if !has_store {
         return Ok(None);
     }
