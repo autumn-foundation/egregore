@@ -47,3 +47,23 @@ Profile at 10 commits: `expected_record_state` is 66.8% of instructions
 group-commit waits.
 
 Re-ingest of every window reports `inserted: 0, unchanged: N, failed: 0`.
+
+## After: batch same-ID observations at distinct commits
+
+Change: the bulk driver's interference test now exempts a repeated stable
+ID when every occurrence is a temporal node or edge at a distinct
+`git_commit` (`independent_temporal_observation_ids` in
+`src/adapters/aletheiadb.rs`). Same-commit duplicates, mixed
+temporal/current occurrences and tombstone targets stay per-record.
+
+| commits | records | write_tx | edge_reads | Ir | wall (s) | export sha256 |
+|---:|---:|---:|---:|---:|---:|---|
+| 10 | 2,683 | 46 (−97.9%) | 43,257 (−95.4%) | 729,811,278 (−65.7%) | 0.68 | `bae85db4…3f327` (same) |
+| 25 | 6,673 | 138 (−97.5%) | 309,864 (−94.8%) | 2,088,983,620 (−81.9%) | 2.02 | `176949b1…f833c5fd` (same) |
+| 50 | 11,792 | 295 (−96.9%) | 1,161,637 (−93.8%) | 4,691,467,196 (−86.3%) | 3.81 | `91b2c54f…2f79` (same) |
+
+Scaling shape: baseline write_tx grew with records (0.81–0.83 per record)
+and edge_reads grew quadratically (×19.7 for ×4.4 records); after, write_tx
+is 0.017–0.025 per record and edge_reads ×26.9 over the same range comes
+from the one per-ingest edge-index build plus the remaining per-record
+fallbacks (same-commit CALLS duplicates and in-chunk endpoint splits).
