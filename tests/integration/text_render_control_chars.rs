@@ -1,0 +1,179 @@
+//! Hostile repository content never reaches a terminal raw through a
+//! `--format text` render.
+//!
+//! Threat model: an attacker who controls the CONTENT of a repository — a
+//! tracked filename, or the text of a `// TODO` comment — can make an operator
+//! who runs `eg scan` and then any of these query lanes with `--format text`
+//! receive raw ANSI escape sequences (clear the screen, retitle the window,
+//! recolour or overwrite earlier lines) or forged output lines. Both values are
+//! ordinary Unix bytes the scan records faithfully, so the scan is right to
+//! keep them; the render is where they must be neutralized. The JSON output is
+//! not affected (`serde_json` escapes control characters), and the lanes that
+//! already route store-read values through `embeddings::sanitized_handle`
+//! (`resolve`, `origin`, `diagnostics`) are the precedent this pins.
+//!
+//! Every lane below is driven through the real `egregore` binary over a graph
+//! the real `eg scan` / `eg scan-history` produced from a crafted Git fixture.
+#![cfg(unix)]
+
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
+
+const ESC: char = '\u{1b}';
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .stdin(Stdio::null())
+        .output()
+        .expect("git should execute");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A two-commit repository whose content carries terminal control sequences:
+/// a tracked filename with an SGR escape, and a TODO note with a clear-screen,
+/// an OSC window-title escape and a carriage return.
+fn hostile_repo(root: &Path) -> (String, String) {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "warden@example.invalid"]);
+    git(&repo, &["config", "user.name", "Warden"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"hostile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        format!(
+            "pub fn helper() -> u32 {{ 1 }}\n\
+             // TODO: harmless{ESC}[2J{ESC}]0;PWNED{ESC}\\\rFORGED\n\
+             mod x;\n"
+        ),
+    )
+    .expect("write lib");
+    let evil = repo.join(format!("src/evil{ESC}[31mRED.rs"));
+    std::fs::write(
+        &evil,
+        "// FIXME note\n\
+         pub fn evil() -> u32 { crate::helper().unwrap() }\n\
+         pub unsafe fn raw() {}\n",
+    )
+    .expect("write evil");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("src/other.rs"), "pub fn other() -> u32 { 2 }\n")
+        .expect("write other");
+    std::fs::write(
+        &evil,
+        "// FIXME note\n\
+         pub fn evil() -> u32 { crate::helper().unwrap() + 1 }\n\
+         pub unsafe fn raw() {}\n\
+         pub fn added() {}\n",
+    )
+    .expect("rewrite evil");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "two"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    (base, head)
+}
+
+fn eg(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_egregore"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("egregore should execute")
+}
+
+/// Any control character other than the line separator the renderer itself
+/// writes. A `\n` inside a VALUE would forge a line, but the fixture's values
+/// carry `\r`/ESC, which this catches directly.
+fn raw_controls(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect()
+}
+
+#[test]
+fn text_renders_neutralize_control_characters_from_repository_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (base, head) = hostile_repo(dir.path());
+    let repo = dir.path().join("repo");
+    let graph = dir.path().join("g.jsonl");
+    let history = dir.path().join("h.jsonl");
+    let repo_s = repo.to_str().expect("utf-8 path");
+    let graph_s = graph.to_str().expect("utf-8 path");
+    let history_s = history.to_str().expect("utf-8 path");
+    for (cmd, out) in [("scan", graph_s), ("scan-history", history_s)] {
+        let output = eg(&[cmd, repo_s, "--out", out, "--no-index"]);
+        assert!(
+            output.status.success(),
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let lanes: Vec<Vec<&str>> = vec![
+        vec!["debt-markers", "--graph", graph_s],
+        vec!["unsafe-sites", "--graph", graph_s],
+        vec!["unwrap-expect", "--graph", graph_s],
+        vec!["undocumented", "--graph", graph_s],
+        vec!["transitive-callers", "helper", "--graph", graph_s],
+        vec!["complexity", "--graph", graph_s],
+        vec!["dead-code", "--graph", graph_s],
+        vec!["blind-spots", "--graph", graph_s],
+        vec!["churn", "--graph", history_s],
+        vec!["recency", "--graph", history_s],
+        vec!["ownership", "--graph", history_s],
+        vec![
+            "public-api-deltas",
+            &base,
+            &head,
+            "--include-internal",
+            "--graph",
+            history_s,
+        ],
+    ];
+
+    let mut leaks = Vec::new();
+    for lane in &lanes {
+        let mut args = vec!["query"];
+        args.extend(lane.iter().copied());
+        args.extend(["--format", "text"]);
+        let output = eg(&args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // The lane must actually render the hostile row, or the check below
+        // would pass vacuously.
+        assert!(
+            stdout.contains("[31mRED") || stdout.contains("PWNED"),
+            "{} rendered no hostile row (exit {:?}): {stdout}\n{}",
+            lane[0],
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let controls = raw_controls(&stdout);
+        if !controls.is_empty() {
+            leaks.push(format!("{}: {controls:?}", lane[0]));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "raw control characters reached --format text output:\n{}",
+        leaks.join("\n")
+    );
+}
