@@ -1,5 +1,3 @@
-#![allow(missing_docs)]
-
 //! Onramp clean-room harness: first answer from a bounded-history store.
 //!
 //! Follows the README's manual onboarding sequence ("5. Manual alternative")
@@ -17,6 +15,10 @@
 //! Baseline (trunk c54c567): step 4, the history ingest, exited 1 with
 //! `source node ... has not been written` — the windowed replay emitted a
 //! `PARENT_OF` edge from the out-of-window parent of its oldest commit.
+
+#![allow(missing_docs)]
+// The journey ingests into an embedded store, which needs the embedded adapter.
+#![cfg(feature = "embedded-aletheiadb")]
 
 use std::{
     fmt::Write as _,
