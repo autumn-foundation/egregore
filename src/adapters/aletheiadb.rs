@@ -169,6 +169,10 @@ pub struct EmbeddedAletheiaSink {
     /// Held for the store's lifetime; released on drop. Test-only.
     #[cfg(test)]
     _store_gate_permit: embedded_store_gate::StorePermit,
+    /// Records the bulk driver routed to the exact per-record path (one
+    /// transaction each) instead of a chunk transaction. Test-only probe.
+    #[cfg(test)]
+    per_record_fallback_writes: usize,
 }
 
 /// Default number of records committed per bulk transaction, matching
@@ -576,6 +580,8 @@ impl EmbeddedAletheiaSink {
             embedding_vectors: BTreeMap::new(),
             #[cfg(test)]
             _store_gate_permit: store_gate_permit,
+            #[cfg(test)]
+            per_record_fallback_writes: 0,
         };
         sink.rebuild_lookup_indexes()?;
         Ok(sink)
@@ -4300,6 +4306,24 @@ impl EmbeddedAletheiaSink {
         }
     }
 
+    /// Writes one record through the exact per-record path from inside the
+    /// bulk driver (its own transaction) and keeps the bulk edge index exact.
+    fn bulk_fallback_write(
+        &mut self,
+        record: &GraphRecord,
+        edge_index: &mut Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>>,
+    ) -> AdapterResult<WriteOutcome> {
+        #[cfg(test)]
+        {
+            self.per_record_fallback_writes += 1;
+        }
+        let result = write_and_verify(record, self);
+        if matches!(result, Ok(WriteOutcome::Inserted)) {
+            self.note_bulk_edge_write(edge_index, record);
+        }
+        result
+    }
+
     /// Runs a chunk through the exact per-record path (the degradation
     /// used whenever a bulk snapshot cannot be built), maintaining the
     /// bulk edge index for later chunks.
@@ -4310,13 +4334,7 @@ impl EmbeddedAletheiaSink {
     ) -> Vec<AdapterResult<WriteOutcome>> {
         chunk
             .iter()
-            .map(|record| {
-                let result = write_and_verify(record, self);
-                if matches!(result, Ok(WriteOutcome::Inserted)) {
-                    self.note_bulk_edge_write(edge_index, record);
-                }
-                result
-            })
+            .map(|record| self.bulk_fallback_write(record, edge_index))
             .collect()
     }
 
@@ -4330,8 +4348,10 @@ impl EmbeddedAletheiaSink {
     /// and, for edges, one full store scan per record.
     ///
     /// Records whose outcome can depend on another record in the same call
-    /// — a stable ID occurring more than once, and a tombstone whose target
-    /// is part of the call — are *interference* records: they are written
+    /// — a stable ID occurring more than once (unless every occurrence is a
+    /// temporal observation at a distinct commit, see
+    /// [`independent_temporal_observation_ids`]), and a tombstone whose
+    /// target is part of the call — are *interference* records: they are written
     /// through the exact per-record path at their stream position, with
     /// pending chunks committed first, so sequential semantics (supersede,
     /// revive-after-tombstone, staleness) are preserved bit for bit. A
@@ -4350,10 +4370,26 @@ impl EmbeddedAletheiaSink {
             *id_counts.entry(record.id()).or_default() += 1;
         }
         let input_ids: BTreeSet<&str> = id_counts.keys().copied().collect();
+        // An actively tombstoned ID is order-sensitive even across distinct
+        // commits: the first revival makes the tombstone stale, so later
+        // matching observations become `unchanged`. Keep those (and every
+        // ID if the tombstone set cannot be read) on the per-record path.
+        let mut independent = independent_temporal_observation_ids(records);
+        // A tombstone in this call does the same for its target once it
+        // commits, so its target keeps the per-record path too.
+        match self.active_deleted_ids() {
+            Ok(deleted) => independent.retain(|id| !deleted.contains(*id)),
+            Err(_) => independent.clear(),
+        }
+        for record in records {
+            if let GraphRecord::Tombstone { deleted_id, .. } = record {
+                independent.remove(deleted_id.as_str());
+            }
+        }
         let interference: Vec<bool> = records
             .iter()
             .map(|record| {
-                id_counts[record.id()] > 1
+                (id_counts[record.id()] > 1 && !independent.contains(record.id()))
                     || matches!(
                         record,
                         GraphRecord::Tombstone { deleted_id, .. }
@@ -4368,10 +4404,7 @@ impl EmbeddedAletheiaSink {
         let mut position = 0;
         while position < records.len() {
             if interference[position] {
-                let result = write_and_verify(records[position], self);
-                if matches!(result, Ok(WriteOutcome::Inserted)) {
-                    self.note_bulk_edge_write(&mut edge_index, records[position]);
-                }
+                let result = self.bulk_fallback_write(records[position], &mut edge_index);
                 results[position] = Some(result);
                 position += 1;
                 continue;
@@ -4411,10 +4444,7 @@ impl EmbeddedAletheiaSink {
             ChunkPass::Done(results) => results,
             ChunkPass::SplitAt(slot) => {
                 let mut results = self.write_chunk_bulk(&chunk[..slot], edge_index);
-                let single = write_and_verify(chunk[slot], self);
-                if matches!(single, Ok(WriteOutcome::Inserted)) {
-                    self.note_bulk_edge_write(edge_index, chunk[slot]);
-                }
+                let single = self.bulk_fallback_write(chunk[slot], edge_index);
                 results.push(single);
                 results.extend(self.write_chunk_bulk(&chunk[slot + 1..], edge_index));
                 results
@@ -4619,11 +4649,7 @@ impl EmbeddedAletheiaSink {
                     if tx_failed {
                         // The chunk transaction rolled back: redo this
                         // record through the exact per-record path.
-                        let result = write_and_verify(record, self);
-                        if matches!(result, Ok(WriteOutcome::Inserted)) {
-                            self.note_bulk_edge_write(edge_index, record);
-                        }
-                        results[slot] = Some(result);
+                        results[slot] = Some(self.bulk_fallback_write(record, edge_index));
                         continue;
                     }
                     let write = created
@@ -5966,6 +5992,66 @@ fn temporal_read_key_from_properties<'a>(
         observed_at: required_rfc3339_property(record_id, "observed_at", get("observed_at"))?,
         git_commit,
     }))
+}
+
+/// Stable IDs whose repeated occurrences in one bulk call are provably
+/// order-independent, so the bulk driver may batch them instead of
+/// degrading each to its own per-record transaction.
+///
+/// An ID qualifies when EVERY occurrence is a temporal node or edge whose
+/// observation key parses, and no two occurrences share a `git_commit` —
+/// the shape `eg scan-history` emits for one record observed at many
+/// commits. Such occurrences never influence each other's write:
+///
+/// - a temporal node is classified against its own observation key
+///   ([`NodeLookupIndex::node_for_observation`]); distinct commits are
+///   distinct keys, so a pending sibling can never be the version it
+///   matches;
+/// - an edge is classified `Matched` only against a stored version EQUAL to
+///   it, and a sibling with a different commit is never equal, so a pending
+///   sibling can only turn `Mismatched` into `Missing` — both write;
+/// - edge endpoints resolve against nodes, never against other edges, and a
+///   pending in-chunk endpoint write still splits the chunk
+///   ([`BulkEndpoint::PerRecord`]);
+/// - writes, sequence stamps, bookkeeping, and verification still run in
+///   stream order, so physical IDs and handles match the sequential path.
+///
+/// Anything else repeated — a same-commit duplicate, a non-temporal
+/// occurrence, an unparseable key, a tombstone — stays interference, and the
+/// caller also removes IDs that are actively tombstoned in the store or
+/// targeted by a tombstone in the same call (the first revival makes the
+/// tombstone stale, which changes how every later observation classifies).
+fn independent_temporal_observation_ids<'a>(records: &[&'a GraphRecord]) -> BTreeSet<&'a str> {
+    let mut commits_by_id: BTreeMap<&'a str, Option<BTreeSet<&'a str>>> = BTreeMap::new();
+    for &record in records {
+        let commit = match record {
+            GraphRecord::Node {
+                temporal: Some(temporal),
+                ..
+            }
+            | GraphRecord::Edge {
+                temporal: Some(temporal),
+                ..
+            } if temporal_read_key_from_metadata(record.id(), temporal).is_some() => {
+                Some(temporal.git_commit.as_str())
+            }
+            _ => None,
+        };
+        let entry = commits_by_id
+            .entry(record.id())
+            .or_insert_with(|| Some(BTreeSet::new()));
+        let still_independent = match (entry.as_mut(), commit) {
+            (Some(seen), Some(commit)) => seen.insert(commit),
+            _ => false,
+        };
+        if !still_independent {
+            *entry = None;
+        }
+    }
+    commits_by_id
+        .into_iter()
+        .filter_map(|(id, commits)| commits.map(|_| id))
+        .collect()
 }
 
 fn temporal_read_key_from_metadata(
@@ -10794,6 +10880,241 @@ mod bulk_tests {
                 .is_some(),
             "revived node must be readable"
         );
+    }
+
+    /// History-shaped batch: every stable ID is observed at several
+    /// commits (one temporal observation per commit), the shape
+    /// `eg scan-history` emits for ~80% of its records.
+    fn history_shaped_batch() -> Vec<GraphRecord> {
+        let mut records = Vec::new();
+        for commit in ["c1", "c2", "c3"] {
+            records.push(b_temporal_node(
+                "codegraph:v1:hist-a",
+                &format!("a at {commit}"),
+                commit,
+            ));
+            records.push(b_temporal_node("codegraph:v1:hist-b", "b", commit));
+            records.push(b_temporal_edge(
+                "codegraph:v1:hist-e",
+                "codegraph:v1:hist-a",
+                "codegraph:v1:hist-b",
+                commit,
+            ));
+        }
+        records
+    }
+
+    fn physical_records(sink: &EmbeddedAletheiaSink) -> Vec<GraphRecord> {
+        let mut records = sink
+            .read_all_records_including_superseded()
+            .expect("read all physical records");
+        records.sort_by(|a, b| {
+            serde_json::to_string(a)
+                .expect("serialize")
+                .cmp(&serde_json::to_string(b).expect("serialize"))
+        });
+        records
+    }
+
+    fn open_wide_pair(temp: &tempfile::TempDir) -> (EmbeddedAletheiaSink, EmbeddedAletheiaSink) {
+        let mut per_record =
+            EmbeddedAletheiaSink::open(temp.path().join("per-record")).expect("open per-record");
+        per_record.set_bulk_writes(false, 1000);
+        let mut bulk = EmbeddedAletheiaSink::open(temp.path().join("bulk")).expect("open bulk");
+        bulk.set_bulk_writes(true, 1000);
+        (per_record, bulk)
+    }
+
+    /// Same-ID temporal observations at DISTINCT commits are independent
+    /// writes (classification and endpoint resolution are commit-keyed), so
+    /// the bulk driver batches them instead of degrading every one to its
+    /// own transaction. The store, the report, and every physical version
+    /// must still match the sequential path exactly.
+    #[test]
+    fn bulk_batches_same_id_observations_at_distinct_commits() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = history_shaped_batch();
+
+        let report_a = ingest_records_with_policy(
+            &records,
+            &mut per_record,
+            DanglingCitationPolicy::Quarantine,
+        );
+        let report_b =
+            ingest_records_with_policy(&records, &mut bulk, DanglingCitationPolicy::Quarantine);
+        assert_eq!(report_a, report_b, "bulk and per-record reports must agree");
+        assert!(report_b.is_success(), "{report_b:?}");
+        assert_eq!(report_b.inserted, records.len());
+        assert_eq!(sorted_records(&per_record), sorted_records(&bulk));
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+        // Only the FIRST edge falls back: its endpoints are pending writes in
+        // the same chunk (the existing order-sensitivity split). Every other
+        // same-ID observation — two more nodes per ID and two more edges —
+        // now commits in a chunk transaction.
+        assert_eq!(
+            bulk.per_record_fallback_writes, 1,
+            "distinct-commit observations must not fall back to per-record transactions"
+        );
+
+        // Idempotent re-ingest: all unchanged, still batched.
+        let again_a = ingest_records_with_policy(
+            &records,
+            &mut per_record,
+            DanglingCitationPolicy::Quarantine,
+        );
+        let again_b =
+            ingest_records_with_policy(&records, &mut bulk, DanglingCitationPolicy::Quarantine);
+        assert_eq!(again_a, again_b);
+        assert_eq!(again_b.unchanged, records.len());
+        assert_eq!(
+            bulk.per_record_fallback_writes, 1,
+            "re-ingest adds no fallback"
+        );
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+    }
+
+    /// Re-ingesting distinct-commit observations of an ACTIVELY TOMBSTONED
+    /// ID is order-sensitive: the first revival makes the tombstone stale,
+    /// so the sequential path reports every later matching observation
+    /// `unchanged`. Such IDs keep the per-record path (Codex review on #525).
+    #[test]
+    fn bulk_keeps_tombstoned_distinct_commit_observations_per_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = history_shaped_batch();
+        let tombstones = vec![b_tombstone("codegraph:v1:hist-te", "codegraph:v1:hist-e")];
+        for sink in [&mut per_record, &mut bulk] {
+            let first =
+                ingest_records_with_policy(&records, sink, DanglingCitationPolicy::Quarantine);
+            assert!(first.is_success(), "{first:?}");
+            let delete =
+                ingest_records_with_policy(&tombstones, sink, DanglingCitationPolicy::Quarantine);
+            assert!(delete.is_success(), "{delete:?}");
+        }
+        // Re-emit the edge observations alone (no in-chunk node writes, so
+        // nothing else splits the chunk).
+        let observations: Vec<GraphRecord> = records
+            .iter()
+            .filter(|record| record.id() == "codegraph:v1:hist-e")
+            .cloned()
+            .collect();
+        let fallbacks_before = bulk.per_record_fallback_writes;
+        let revive_a = ingest_records_with_policy(
+            &observations,
+            &mut per_record,
+            DanglingCitationPolicy::Quarantine,
+        );
+        let revive_b = ingest_records_with_policy(
+            &observations,
+            &mut bulk,
+            DanglingCitationPolicy::Quarantine,
+        );
+        assert_eq!(revive_a, revive_b, "bulk and per-record reports must agree");
+        assert!(revive_b.is_success(), "{revive_b:?}");
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+        assert_eq!(
+            bulk.per_record_fallback_writes - fallbacks_before,
+            3,
+            "the three observations of the tombstoned ID go per-record"
+        );
+    }
+
+    /// A tombstone EARLIER IN THE SAME CALL makes its target order-sensitive
+    /// too: the public sink API does not sort, so tombstone-then-observations
+    /// must revive once and report the rest unchanged (Codex review on #525).
+    #[test]
+    fn bulk_keeps_in_call_tombstone_targets_per_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = history_shaped_batch();
+        for sink in [&mut per_record, &mut bulk] {
+            let first =
+                ingest_records_with_policy(&records, sink, DanglingCitationPolicy::Quarantine);
+            assert!(first.is_success(), "{first:?}");
+        }
+        let mut call = vec![b_tombstone("codegraph:v1:hist-te", "codegraph:v1:hist-e")];
+        call.extend(
+            records
+                .iter()
+                .filter(|record| record.id() == "codegraph:v1:hist-e")
+                .cloned(),
+        );
+        let refs: Vec<&GraphRecord> = call.iter().collect();
+        let outcome = |results: Vec<AdapterResult<WriteOutcome>>| -> Vec<String> {
+            results
+                .into_iter()
+                .map(|result| format!("{result:?}"))
+                .collect()
+        };
+        let results_a = outcome(per_record.write_and_verify_records(&refs));
+        let results_b = outcome(bulk.write_and_verify_records(&refs));
+        assert_eq!(
+            results_a, results_b,
+            "bulk and per-record results must agree"
+        );
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+    }
+
+    /// A stable ID observed TWICE AT THE SAME COMMIT is order-sensitive (the
+    /// second observation can supersede or match the first), so it keeps the
+    /// exact per-record path.
+    #[test]
+    fn bulk_keeps_same_commit_duplicate_observations_per_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = vec![
+            b_temporal_node("codegraph:v1:same-a", "a", "c1"),
+            b_temporal_node("codegraph:v1:same-b", "b", "c1"),
+            b_temporal_edge(
+                "codegraph:v1:same-e",
+                "codegraph:v1:same-a",
+                "codegraph:v1:same-b",
+                "c1",
+            ),
+            b_temporal_edge(
+                "codegraph:v1:same-e",
+                "codegraph:v1:same-a",
+                "codegraph:v1:same-b",
+                "c1",
+            ),
+        ];
+        let report_a = ingest_records_with_policy(
+            &records,
+            &mut per_record,
+            DanglingCitationPolicy::Quarantine,
+        );
+        let report_b =
+            ingest_records_with_policy(&records, &mut bulk, DanglingCitationPolicy::Quarantine);
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_b.inserted, 3);
+        assert_eq!(report_b.unchanged, 1);
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+        assert_eq!(bulk.per_record_fallback_writes, 2);
+    }
+
+    /// One temporal and one non-temporal occurrence of the same ID interact
+    /// through the latest-version lookup, so they also stay per-record.
+    #[test]
+    fn bulk_keeps_mixed_temporal_and_current_duplicates_per_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = vec![
+            b_temporal_node("codegraph:v1:mix-a", "a then", "c1"),
+            b_node("codegraph:v1:mix-a", "a now"),
+            b_node("codegraph:v1:mix-b", "b"),
+        ];
+        let report_a = ingest_records_with_policy(
+            &records,
+            &mut per_record,
+            DanglingCitationPolicy::Quarantine,
+        );
+        let report_b =
+            ingest_records_with_policy(&records, &mut bulk, DanglingCitationPolicy::Quarantine);
+        assert_eq!(report_a, report_b);
+        assert!(report_b.is_success(), "{report_b:?}");
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+        assert_eq!(bulk.per_record_fallback_writes, 2);
     }
 
     #[test]

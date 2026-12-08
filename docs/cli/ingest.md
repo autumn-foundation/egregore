@@ -29,13 +29,21 @@ with the same message it would have produced per-record. An edge whose
 endpoint resolution could depend on a node write pending in the same
 chunk (a temporal edge, or an edge to a node being rewritten) is likewise
 routed through the per-record path at its exact stream position, after
-the pending writes commit. The ingest report and the resulting store are
-identical either way; only the cost changes. Measured on this repo's
+the pending writes commit. A stable ID that occurs more than once in one
+ingest also takes the per-record path, EXCEPT when every occurrence is a
+temporal observation at a distinct commit — the shape `eg scan-history`
+emits for most of its records — because those observations are classified
+and resolved per commit and cannot affect one another. The ingest report and
+the resulting store are identical either way; only the cost changes. Measured on this repo's
 dogfood corpora (debug build, 2026-10-28): the 14,613-record hipp graph
 ingests in 10.1 s instead of 720.5 s through `--no-bulk` with the same
 binary (856 s with the previous release binary), and a 1,805-record
 LintSuppression-heavy slice in 3.4 s instead of 64.0 s — with
-byte-identical `eg export` dumps from the two paths' stores.
+byte-identical `eg export` dumps from the two paths' stores. For
+`scan-history` graphs, batching distinct-commit observations cut write
+transactions per record from 0.81 to 0.025 (itoa, 50 commits, 11,792 records:
+108 s to 3.8 s), with byte-identical exports; see
+[`docs/perf/ingest-baselines.md`](../perf/ingest-baselines.md).
 
 - `--bulk-batch-size <N>` sets the records committed per transaction
   (default 1000, matching `AletheiaDB`'s importer default).
