@@ -4375,9 +4375,16 @@ impl EmbeddedAletheiaSink {
         // matching observations become `unchanged`. Keep those (and every
         // ID if the tombstone set cannot be read) on the per-record path.
         let mut independent = independent_temporal_observation_ids(records);
+        // A tombstone in this call does the same for its target once it
+        // commits, so its target keeps the per-record path too.
         match self.active_deleted_ids() {
             Ok(deleted) => independent.retain(|id| !deleted.contains(*id)),
             Err(_) => independent.clear(),
+        }
+        for record in records {
+            if let GraphRecord::Tombstone { deleted_id, .. } = record {
+                independent.remove(deleted_id.as_str());
+            }
         }
         let interference: Vec<bool> = records
             .iter()
@@ -6011,9 +6018,9 @@ fn temporal_read_key_from_properties<'a>(
 ///
 /// Anything else repeated — a same-commit duplicate, a non-temporal
 /// occurrence, an unparseable key, a tombstone — stays interference, and the
-/// caller also removes IDs that are actively tombstoned in the store (the
-/// first revival makes the tombstone stale, which changes how every later
-/// observation of the ID classifies).
+/// caller also removes IDs that are actively tombstoned in the store or
+/// targeted by a tombstone in the same call (the first revival makes the
+/// tombstone stale, which changes how every later observation classifies).
 fn independent_temporal_observation_ids<'a>(records: &[&'a GraphRecord]) -> BTreeSet<&'a str> {
     let mut commits_by_id: BTreeMap<&'a str, Option<BTreeSet<&'a str>>> = BTreeMap::new();
     for &record in records {
@@ -11011,6 +11018,42 @@ mod bulk_tests {
             3,
             "the three observations of the tombstoned ID go per-record"
         );
+    }
+
+    /// A tombstone EARLIER IN THE SAME CALL makes its target order-sensitive
+    /// too: the public sink API does not sort, so tombstone-then-observations
+    /// must revive once and report the rest unchanged (Codex review on #525).
+    #[test]
+    fn bulk_keeps_in_call_tombstone_targets_per_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = history_shaped_batch();
+        for sink in [&mut per_record, &mut bulk] {
+            let first =
+                ingest_records_with_policy(&records, sink, DanglingCitationPolicy::Quarantine);
+            assert!(first.is_success(), "{first:?}");
+        }
+        let mut call = vec![b_tombstone("codegraph:v1:hist-te", "codegraph:v1:hist-e")];
+        call.extend(
+            records
+                .iter()
+                .filter(|record| record.id() == "codegraph:v1:hist-e")
+                .cloned(),
+        );
+        let refs: Vec<&GraphRecord> = call.iter().collect();
+        let outcome = |results: Vec<AdapterResult<WriteOutcome>>| -> Vec<String> {
+            results
+                .into_iter()
+                .map(|result| format!("{result:?}"))
+                .collect()
+        };
+        let results_a = outcome(per_record.write_and_verify_records(&refs));
+        let results_b = outcome(bulk.write_and_verify_records(&refs));
+        assert_eq!(
+            results_a, results_b,
+            "bulk and per-record results must agree"
+        );
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
     }
 
     /// A stable ID observed TWICE AT THE SAME COMMIT is order-sensitive (the
