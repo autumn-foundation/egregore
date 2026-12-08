@@ -128,7 +128,28 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         );
     }
 
+    // Lanes that take a handle name the hostile symbol or file. The handle is
+    // what an operator copies from an earlier answer, and every line these
+    // lanes print — header and rows — carries store-read values too.
+    let evil_symbol = format!("evil{ESC}[31mRED::evil");
+    let evil_file = format!("src/evil{ESC}[31mRED.rs");
+    let evil_line = format!("{evil_file}:2");
     let lanes: Vec<Vec<&str>> = vec![
+        vec!["transitive-callees", &evil_symbol, "--graph", graph_s],
+        vec!["deps", &evil_symbol, "--graph", graph_s],
+        vec!["path", &evil_symbol, "helper", "--graph", graph_s],
+        vec!["symbol", &evil_symbol, "--graph", graph_s],
+        vec!["locate", &evil_line, "--graph", graph_s],
+        vec!["lifeline", &evil_symbol, "--graph", history_s],
+        vec![
+            "coupling",
+            &evil_file,
+            "--min-support",
+            "1",
+            "--graph",
+            history_s,
+        ],
+        vec!["file", &evil_file, "--at", &head, "--graph", history_s],
         vec!["debt-markers", "--graph", graph_s],
         vec!["unsafe-sites", "--graph", graph_s],
         vec!["unwrap-expect", "--graph", graph_s],
