@@ -1,6 +1,6 @@
 //! Language-neutral extraction helpers shared by the per-language extractors.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use tree_sitter::Node;
 
@@ -88,8 +88,13 @@ pub fn emit_reference_edges(
 ) {
     for body in bodies {
         let shadowed = shadowed_names.get(&body.id);
+        // One linear pass over the body replaces a substring search per
+        // (body, definition) pair, which made this pass quadratic in file size.
+        let identifiers = IdentifierIndex::new(&body.text);
         for (name, target_id) in definitions {
-            if body.id == *target_id || name == &body.name || !contains_identifier(&body.text, name)
+            if body.id == *target_id
+                || name == &body.name
+                || !identifiers.contains_identifier(&body.text, name)
             {
                 continue;
             }
@@ -98,7 +103,7 @@ pub fn emit_reference_edges(
             {
                 continue;
             }
-            if looks_like_call(&body.text, name) {
+            if identifiers.looks_like_call(&body.text, name) {
                 // Issue #267: trait-dispatch pairs are repo-wide owned; the
                 // textual pass stays silent so it never shadows the owning
                 // pass's resolution-labeled edge with an unlabeled twin.
@@ -353,6 +358,81 @@ const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// True when `name` is a non-empty run of identifier bytes only.
+fn is_plain_identifier(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_ident_byte)
+}
+
+/// The maximal identifier-byte runs of one text, for answering
+/// [`contains_identifier`] and [`looks_like_call`] without a substring search.
+///
+/// For a name made only of identifier bytes, an occurrence flanked by
+/// non-identifier bytes is exactly a maximal run equal to the name, and a
+/// call occurrence (`name(` at a token start) is exactly such a run followed
+/// by `(`. Names containing any other byte (`::`, `.`, non-ASCII) fall back to
+/// the substring functions, so every answer is identical to theirs.
+struct IdentifierIndex<'text> {
+    tokens: HashSet<&'text str>,
+    called: HashSet<&'text str>,
+}
+
+impl<'text> IdentifierIndex<'text> {
+    fn new(text: &'text str) -> Self {
+        let bytes = text.as_bytes();
+        let mut tokens = HashSet::new();
+        let mut called = HashSet::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if !is_ident_byte(bytes[index]) {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < bytes.len() && is_ident_byte(bytes[index]) {
+                index += 1;
+            }
+            // Both ends are ASCII bytes or the text bounds, so the slice is
+            // on char boundaries.
+            let token = &text[start..index];
+            tokens.insert(token);
+            if bytes.get(index) == Some(&b'(') {
+                called.insert(token);
+            }
+        }
+        Self { tokens, called }
+    }
+
+    /// Same answer as [`contains_identifier`] on the indexed text.
+    ///
+    /// Every identifier run inside a matching occurrence of `name` is a
+    /// maximal run of the text: interior runs are flanked by the name's own
+    /// non-identifier bytes, and the outer runs by the token-boundary check.
+    /// So a name with any run missing from the index cannot match, which
+    /// settles most path-qualified names (`module::Type::method`) without a
+    /// substring search.
+    fn contains_identifier(&self, text: &str, name: &str) -> bool {
+        if is_plain_identifier(name) {
+            return self.tokens.contains(name);
+        }
+        let every_run_present = name
+            .split(|c: char| !c.is_ascii() || !is_ident_byte(c as u8))
+            .filter(|run| !run.is_empty())
+            .all(|run| self.tokens.contains(run));
+        every_run_present && contains_identifier(text, name)
+    }
+
+    /// Same answer as [`looks_like_call`] on the indexed text.
+    fn looks_like_call(&self, text: &str, name: &str) -> bool {
+        let simple_name = name.rsplit("::").next().unwrap_or(name);
+        let simple_name = simple_name.rsplit('.').next().unwrap_or(simple_name);
+        if is_plain_identifier(simple_name) {
+            self.called.contains(simple_name)
+        } else {
+            looks_like_call(text, name)
+        }
+    }
+}
+
 /// True when `text` invokes `name` — i.e. the (possibly path-qualified) simple
 /// name is immediately followed by `(`, as a direct call `name(`, an associated
 /// call `::name(`, or a method call `.name(`.
@@ -413,6 +493,95 @@ mod tests {
         // identifier must be rejected without panicking on a char boundary.
         assert!(!contains_identifier("xéx", "é"));
         assert!(contains_identifier("call(é)", "é"));
+    }
+
+    /// Deterministic xorshift stream; no external crate needed.
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn random_text(state: &mut u64, alphabet: &[&str], max_len: u64) -> String {
+        let len = next_random(state) % (max_len + 1);
+        (0..len)
+            .map(|_| {
+                let pick = usize::try_from(next_random(state) % alphabet.len() as u64)
+                    .expect("alphabet index fits usize");
+                alphabet[pick]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identifier_index_agrees_with_substring_matchers() {
+        // The index must give byte-for-byte the same verdicts as the substring
+        // functions it replaces in `emit_reference_edges`, for plain names,
+        // path-qualified names, dotted names, and non-ASCII names alike.
+        let text_alphabet = [
+            "a", "b", "ab", "_", "1", "(", ")", " ", "::", ":", ".", "é", "x", "\n", "{",
+        ];
+        let name_alphabet = ["a", "b", "_", "1", "::", ":", ".", "é", "x", "("];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let (mut contained, mut called) = (0_usize, 0_usize);
+        for _ in 0..4_000 {
+            let text = random_text(&mut state, &text_alphabet, 24);
+            let index = IdentifierIndex::new(&text);
+            for _ in 0..16 {
+                let name = random_text(&mut state, &name_alphabet, 5);
+                assert_eq!(
+                    index.contains_identifier(&text, &name),
+                    contains_identifier(&text, &name),
+                    "contains_identifier({text:?}, {name:?})"
+                );
+                assert_eq!(
+                    index.looks_like_call(&text, &name),
+                    looks_like_call(&text, &name),
+                    "looks_like_call({text:?}, {name:?})"
+                );
+                contained += usize::from(contains_identifier(&text, &name));
+                called += usize::from(looks_like_call(&text, &name));
+            }
+        }
+        // Guard against a vacuous sample: both verdicts must occur often.
+        assert!(contained > 1_000 && called > 250, "{contained} {called}");
+    }
+
+    #[test]
+    fn identifier_index_handles_known_edge_cases() {
+        let text = "prerun(); let e: ParseError = x; Type::assoc(é) obj.method()";
+        let index = IdentifierIndex::new(text);
+        for name in [
+            "run",
+            "prerun",
+            "Error",
+            "ParseError",
+            "assoc",
+            "Type::assoc",
+            "method",
+            "obj.method",
+            "é",
+            "",
+            "x",
+            "e",
+            "Type::other",
+            "Other::assoc",
+            "::assoc",
+            "assoc(é",
+            "ype::assoc",
+        ] {
+            assert_eq!(
+                index.contains_identifier(text, name),
+                contains_identifier(text, name),
+                "contains_identifier {name:?}"
+            );
+            assert_eq!(
+                index.looks_like_call(text, name),
+                looks_like_call(text, name),
+                "looks_like_call {name:?}"
+            );
+        }
     }
 
     #[test]
