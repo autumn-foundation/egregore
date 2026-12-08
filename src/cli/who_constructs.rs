@@ -331,7 +331,7 @@ pub(crate) fn query_who_constructs_cmd(
         }
         OutputFormat::Text => {
             // Human-readable only; the exact format is unstable by contract.
-            println!(
+            text_line!(
                 "constructors of {} ({target_id}): {} — construction-site leads, not proof a field addition breaks",
                 target_name.as_deref().unwrap_or("?"),
                 rows_json.len(),
@@ -346,7 +346,7 @@ pub(crate) fn query_who_constructs_cmd(
                 } else {
                     "fru_safe"
                 };
-                println!("  {}{location}  [{risk}]", row.name.unwrap_or("?"));
+                text_line!("  {}{location}  [{risk}]", row.name.unwrap_or("?"));
             }
         }
     }

@@ -67,7 +67,7 @@ pub(crate) fn query_lifeline_cmd(
                     }
                 }
                 OutputFormat::Text => {
-                    println!("Advisory temporal facts: where and when this symbol changed");
+                    text_line!("Advisory temporal facts: where and when this symbol changed");
                     for ev in &events {
                         let citation = match (&ev.repo_relative_path, &ev.span) {
                             (Some(path), Some(span)) => {
@@ -89,12 +89,17 @@ pub(crate) fn query_lifeline_cmd(
                             (Some(score), Some(id)) => format!(" drift={score:.4} ({id})"),
                             _ => " drift=absent".to_string(),
                         };
-                        println!(
+                        text_line!(
                             "[{}] commit={} valid_time={} record_id={}{}{}",
-                            ev.event_type, ev.commit, ev.valid_time, ev.record_id, citation, drift
+                            ev.event_type,
+                            ev.commit,
+                            ev.valid_time,
+                            ev.record_id,
+                            citation,
+                            drift
                         );
                     }
-                    println!("corpus: {}", corpus_mode.as_str());
+                    text_line!("corpus: {}", corpus_mode.as_str());
                 }
             }
             Ok(())

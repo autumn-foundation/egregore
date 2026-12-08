@@ -151,27 +151,30 @@ pub(crate) fn query_undocumented_cmd(
             println!("{output}");
         }
         OutputFormat::Text => {
+            // Paths, module-qualified names and diagnostic details carry
+            // repository content (a module is named after its file), so
+            // neutralize control characters before they reach a terminal.
+            let safe = crate::embeddings::sanitized_handle;
             println!(
                 "Undocumented public API symbols (doc-comment presence only — never doc quality). \
                  Capability: {capability}."
             );
             for item in &report.items {
-                let citation = match (item.repo_relative_path, item.span) {
+                let citation = match (item.repo_relative_path.map(safe), item.span) {
                     (Some(path), Some(span)) => {
                         format!(" @ {path}:{}-{}", span.start_line, span.end_line)
                     }
                     (Some(path), None) => format!(" @ {path}"),
                     (None, _) => String::new(),
                 };
-                let reexport = item
-                    .target
-                    .as_deref()
-                    .map_or_else(String::new, |target| format!(" via pub use {target}"));
+                let reexport = item.target.as_deref().map_or_else(String::new, |target| {
+                    format!(" via pub use {}", safe(target))
+                });
                 println!(
                     "- {} [{}] {}{}{} evidence={} ({})",
-                    item.path,
-                    item.kind,
-                    item.visibility,
+                    safe(&item.path),
+                    safe(&item.kind),
+                    safe(item.visibility),
                     reexport,
                     citation,
                     item.evidence.join(","),
@@ -190,7 +193,7 @@ pub(crate) fn query_undocumented_cmd(
                 report.counts.doc_capture_missing
             );
             for d in &report.diagnostics {
-                println!("diagnostic: {}: {}", d.code, d.detail);
+                println!("diagnostic: {}: {}", d.code, safe(&d.detail));
             }
             println!("corpus: {corpus_mode}");
         }

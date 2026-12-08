@@ -101,7 +101,8 @@ pub(crate) fn print_daemon_symbol_record(
                             format!(" [cfg: {joined}]")
                         }
                     });
-            println!("{name} ({kind}) @ {path}:{line}{commit}{role_suffix}{cfg_suffix}");
+            // Daemon-read values are store content: sanitize the line.
+            text_line!("{name} ({kind}) @ {path}:{line}{commit}{role_suffix}{cfg_suffix}");
         }
     }
     Ok(())

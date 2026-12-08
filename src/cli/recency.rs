@@ -34,10 +34,11 @@ pub(crate) fn query_recency_cmd(
                             .as_deref()
                             .or(anchor.repository_id.as_deref())
                             .unwrap_or("(unattributed)");
-                        println!(
+                        let line = format!(
                             "anchor {} @ {} [{scope}]",
                             anchor.commit_sha, anchor.valid_time
                         );
+                        println!("{}", crate::embeddings::sanitized_handle(&line));
                     }
                     for symbol in &report.symbols {
                         let span = symbol.span.map_or_else(
@@ -49,7 +50,9 @@ pub(crate) fn query_recency_cmd(
                             },
                             |s| format!("{}-{}", s.start_line, s.end_line),
                         );
-                        println!(
+                        // Paths and module-qualified names carry repository
+                        // content: neutralize control characters.
+                        let line = format!(
                             "{}. {}:{} {} dormant={}d last_change={} ({})",
                             symbol.rank,
                             symbol.repo_relative_path,
@@ -59,6 +62,7 @@ pub(crate) fn query_recency_cmd(
                             symbol.last_change_commit,
                             symbol.record_id
                         );
+                        println!("{}", crate::embeddings::sanitized_handle(&line));
                     }
                     if report.truncated {
                         println!(

@@ -62,6 +62,9 @@ pub(crate) fn query_coupling_cmd(
 /// Deterministic human-readable rendering of a co-change coupling report.
 pub(crate) fn render_coupling_text(report: &query::CoChangeCoupling<'_>) -> String {
     use std::fmt::Write as _;
+    // Paths and details carry repository content (tracked filenames): every
+    // store-read value is control-sanitized before it is rendered.
+    use crate::embeddings::sanitized_handle as safe;
 
     let mut out = String::new();
     let scope_detail = match report.scope.selector {
@@ -77,7 +80,7 @@ pub(crate) fn render_coupling_text(report: &query::CoChangeCoupling<'_>) -> Stri
     let _ = writeln!(
         out,
         "co-change coupling for {} — {} in-scope change(s) across {} commit(s) [{}{}]",
-        report.target.repo_relative_path,
+        safe(report.target.repo_relative_path),
         report.target.change_count,
         report.scope.commit_count,
         report.scope.selector,
@@ -98,7 +101,7 @@ pub(crate) fn render_coupling_text(report: &query::CoChangeCoupling<'_>) -> Stri
         let _ = writeln!(
             out,
             "  {}  co_changes={}  partner_changes={}  coupling={:.4}  confidence={:.4}  last={}",
-            partner.repo_relative_path,
+            safe(partner.repo_relative_path),
             partner.co_change_count,
             partner.partner_change_count,
             partner.coupling,
@@ -107,7 +110,7 @@ pub(crate) fn render_coupling_text(report: &query::CoChangeCoupling<'_>) -> Stri
         );
     }
     for diagnostic in &report.diagnostics {
-        let _ = writeln!(out, "  [{}] {}", diagnostic.code, diagnostic.detail);
+        let _ = writeln!(out, "  [{}] {}", diagnostic.code, safe(&diagnostic.detail));
     }
     let _ = writeln!(out, "note: {}", report.disclaimer);
     let _ = writeln!(out, "corpus: {}", report.corpus_mode);

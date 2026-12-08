@@ -401,7 +401,7 @@ pub(crate) fn query_path_cmd(
             let from_name = header.from.name.unwrap_or("?");
             let to_name = header.to.name.unwrap_or("?");
             if ctx.path_found {
-                println!(
+                text_line!(
                     "path {from_name} -> {to_name}: {} hop(s) over resolved CALLS edges — reachability lead, not proof of runtime control flow",
                     ctx.steps.len()
                 );
@@ -413,10 +413,10 @@ pub(crate) fn query_path_cmd(
                             .span
                             .map_or_else(|| format!(" {p}"), |s| format!(" {p}:{}", s.start_line))
                     });
-                    println!("  {}. {from} -CALLS-> {to}{location}", hop.index);
+                    text_line!("  {}. {from} -CALLS-> {to}{location}", hop.index);
                 }
             } else {
-                println!(
+                text_line!(
                     "no resolved CALLS path from {from_name} to {to_name} — not proof of non-reachability"
                 );
             }

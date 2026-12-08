@@ -289,11 +289,11 @@ pub(crate) fn query_cycles_cmd(
         }
         OutputFormat::Text => {
             if ctx.cycles.is_empty() {
-                println!("no dependency cycles detected");
+                text_line!("no dependency cycles detected");
             } else {
-                println!("{} dependency cycle(s) detected", ctx.cycles.len());
+                text_line!("{} dependency cycle(s) detected", ctx.cycles.len());
                 for (i, cycle) in ctx.cycles.iter().enumerate() {
-                    println!(
+                    text_line!(
                         "cycle {} (length {}): {}",
                         i + 1,
                         cycle.members.len(),
@@ -302,9 +302,9 @@ pub(crate) fn query_cycles_cmd(
                 }
             }
             for d in &ctx.diagnostics {
-                println!("[{}] {}", d.code, d.detail);
+                text_line!("[{}] {}", d.code, d.detail);
             }
-            println!("corpus: {}", corpus_mode.as_str());
+            text_line!("corpus: {}", corpus_mode.as_str());
         }
     }
     Ok(())

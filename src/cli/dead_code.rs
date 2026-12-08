@@ -205,12 +205,19 @@ fn print_dead_code_text(
         } else {
             ""
         };
-        println!(
+        // Names and paths carry repository content (a module is named after
+        // its file): neutralize control characters before the terminal.
+        let line = format!(
             "- {} [{}] incoming_calls={}{via_cluster}{citation} ({})",
             candidate.name, candidate.kind, candidate.incoming_calls, candidate.record_id,
         );
+        println!("{}", crate::embeddings::sanitized_handle(&line));
     }
     for diagnostic in &result.diagnostics {
-        println!("diagnostic {}: {}", diagnostic.code, diagnostic.detail);
+        println!(
+            "diagnostic {}: {}",
+            diagnostic.code,
+            crate::embeddings::sanitized_handle(&diagnostic.detail)
+        );
     }
 }

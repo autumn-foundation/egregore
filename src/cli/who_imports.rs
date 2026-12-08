@@ -175,7 +175,7 @@ pub(crate) fn query_who_imports_cmd(
                 .crate_name
                 .as_deref()
                 .map_or_else(String::new, |c| format!(" (--crate {c})"));
-            println!(
+            text_line!(
                 "importers of {}{scope}: {} — import-site leads, not proof of use",
                 result.query_path,
                 rows_json.len(),
@@ -185,7 +185,7 @@ pub(crate) fn query_who_imports_cmd(
                     || row.repo_relative_path.to_owned(),
                     |s| format!("{}:{}", row.repo_relative_path, s.start_line),
                 );
-                println!("  {location}  {}", row.import_path);
+                text_line!("  {location}  {}", row.import_path);
             }
         }
     }

@@ -192,5 +192,12 @@ fn render_blind_spots_text(result: &query::BlindSpots<'_>, repo_scope: Option<&s
             diagnostic.code, diagnostic.detail
         ));
     }
-    lines.join("\n")
+    // Names, paths and details carry repository content (a module is named
+    // after its file): each line is control-sanitized before it is joined, so
+    // a value can neither drive the terminal nor forge a line.
+    lines
+        .iter()
+        .map(|line| crate::embeddings::sanitized_handle(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

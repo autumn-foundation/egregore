@@ -226,7 +226,7 @@ pub(crate) fn query_dep_usage_cmd(
         }
         OutputFormat::Text => {
             // Human-readable only; the exact format is unstable by contract.
-            println!(
+            text_line!(
                 "usage sites of {} ({}): {}",
                 path,
                 rows_json.len(),
@@ -241,9 +241,11 @@ pub(crate) fn query_dep_usage_cmd(
                     .span
                     .map_or_else(String::new, |s| format!(":{}", s.start_line));
                 let scope = if row.external { "external" } else { "internal" };
-                println!(
+                text_line!(
                     "  {}{location}  {} -> {}  [{scope}]",
-                    row.repo_relative_path, row.callee, row.import_path
+                    row.repo_relative_path,
+                    row.callee,
+                    row.import_path
                 );
             }
         }
