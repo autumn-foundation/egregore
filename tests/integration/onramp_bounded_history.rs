@@ -19,6 +19,7 @@
 //! `PARENT_OF` edge from the out-of-window parent of its oldest commit.
 
 use std::{
+    fmt::Write as _,
     fs,
     path::Path,
     process::{Command, Output, Stdio},
@@ -63,9 +64,11 @@ fn fresh_repository(repo: &Path) {
     let mut body =
         String::from("pub fn parse_widget(input: &str) -> usize {\n    input.len()\n}\n");
     for day in 1..=12 {
-        body.push_str(&format!(
-            "\npub fn step_{day}(x: usize) -> usize {{\n    parse_widget(\"{day}\") + x\n}}\n"
-        ));
+        writeln!(
+            body,
+            "\npub fn step_{day}(x: usize) -> usize {{\n    parse_widget(\"{day}\") + x\n}}"
+        )
+        .expect("writing to a String cannot fail");
         fs::write(repo.join("src/lib.rs"), &body).expect("source should be written");
         git(repo, &["add", "."], None);
         git(
