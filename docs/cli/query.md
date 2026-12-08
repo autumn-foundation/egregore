@@ -47,6 +47,7 @@ eg query origin   <SYMBOL> --graph <PATH>   [--repo <SELECTOR>] [--at <COMMIT> |
 eg query public-api       --graph <PATH>   [--repo <SELECTOR>]
 eg query undocumented     --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--include-private] [--format json|text]
 eg query ownership [PATH] --graph <PATH>   [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
+eg query error-owners <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
 eg query unreferenced     --graph <PATH>   [--repo <SELECTOR>]
 eg query dead-code        --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query deprecated-symbols --graph <PATH> [--repo <SELECTOR>] [--file <PATH>] [--format json|text]
@@ -177,6 +178,11 @@ Evidence-backed audit subcommands have their own pages:
   shares, deterministic tie-breaks, `--at`/`--as-of` time travel, and an
   explicit empirical-not-declared boundary
   ([ownership.md](ownership.md), issue #245).
+- `eg query error-owners` — **route a runtime error signature to its likely
+  owners**: follows the signature's `resolved`/`path_only` frames to the files
+  they land in and weights each author's ownership share by the frames that
+  landed there; scores are triage routing leads, never blame
+  ([error-owners.md](error-owners.md)).
 - `eg query unreferenced` — symbols with **no recorded inbound reference
   edges**, as prune-triage leads with citable handles — never proof of dead
   code ([unreferenced.md](unreferenced.md), issue #113).

@@ -40,6 +40,7 @@ mod diagnostics;
 mod doctor;
 mod drift;
 mod error_context;
+mod error_owners;
 mod eval;
 mod evidence;
 mod evidence_freshness;
@@ -178,6 +179,7 @@ pub(crate) use diagnostics::*;
 pub(crate) use doctor::*;
 pub(crate) use drift::*;
 pub(crate) use error_context::*;
+pub(crate) use error_owners::*;
 pub(crate) use eval::*;
 pub(crate) use evidence::*;
 pub(crate) use evidence_freshness::*;
@@ -4055,6 +4057,42 @@ pub(crate) enum QuerySubcommand {
         /// never read.
         #[arg(long)]
         protected_store: Option<PathBuf>,
+    },
+    /// Route a runtime error signature to its likely code owners.
+    ///
+    /// Resolves an `ErrorSignature` handle exactly as `eg query error-context`
+    /// does, follows its `resolved`/`path_only` `FRAME_RESOLVES_TO` frames to the
+    /// files they land in, and joins each file against `eg query ownership`'s
+    /// Git-authorship shares at the repository head. Each author's score is the
+    /// fraction of routed frame mass landing in commits they made, so scores lie
+    /// in `[0, 1]` and, with `unowned_frame_share`, sum to one. Ambiguous and
+    /// unresolved frames are tallied, never guessed. Rows are triage ROUTING
+    /// LEADS, never proof of fault or declared ownership. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/error-owners.md`.
+    ErrorOwners {
+        /// `log:v<N>:<hex>` `ErrorSignature` ID, unique fingerprint prefix, or
+        /// exact symbol name.
+        handle: String,
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict signature resolution and the ownership join to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Cumulative ownership-share threshold percent for the per-file bus
+        /// factor (1..=100).
+        #[arg(long, default_value_t = query::OWNERSHIP_DEFAULT_THRESHOLD_PERCENT)]
+        threshold: u32,
+        /// Maximum candidate owners returned (1..=200; the answer states
+        /// whether it was truncated).
+        #[arg(long, default_value_t = query::ERROR_OWNERS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
     },
     /// Trace a cross-domain evidence witness path between two records (issue #247).
     ///
@@ -10600,6 +10638,37 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
             query_log_deltas_cmd(&records, &base, &head, repo.as_deref(), embedded_source)
+        }
+        QuerySubcommand::ErrorOwners {
+            handle,
+            graph,
+            data_dir,
+            repo,
+            threshold,
+            limit,
+            format,
+        } => {
+            let embedded_source = data_dir.is_some();
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                // Ownership needs the Commit timeline and every File/Change
+                // version, so read the history-inclusive, log-retained view.
+                (None, Some(dir)) => load_records_from_db_history_log_retained_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::ErrorOwnersOptions {
+                repo_scope: selected.as_deref(),
+                threshold_percent: threshold,
+                limit,
+                embedded_source,
+            };
+            query_error_owners_cmd(&records, &handle, &options, format)
         }
         QuerySubcommand::ErrorContext {
             handle,
