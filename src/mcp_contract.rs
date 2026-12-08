@@ -999,7 +999,19 @@ fn search_code_schema() -> Value {
             },
             "compatibility_note": {
                 "type": "string",
-                "description": "Discloses the daemon-path embedding compatibility caveat (issue #104)."
+                "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does."
+            },
+            "tx_as_of": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Present only when the call named `tx_as_of`: the transaction-time disclosure (instant normalized to UTC microseconds, `store_commit_clock`, temporal snapshot count, disclaimer), identical to the leading `as_of` line of `eg query semantic --tx-as-of`.",
+                "required": ["tx_as_of", "clock", "temporal_snapshots", "disclaimer"],
+                "properties": {
+                    "tx_as_of": { "type": "string" },
+                    "clock": { "const": "store_commit_clock" },
+                    "temporal_snapshots": { "type": "integer" },
+                    "disclaimer": { "type": "string" }
+                }
             },
             "message": {
                 "type": "string",

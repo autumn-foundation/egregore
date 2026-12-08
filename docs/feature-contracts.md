@@ -50,7 +50,8 @@ reporting success. Same-model re-embedding is allowed and idempotent (`+1` to th
 ingest counts on a first `--embed`). The gate
 runs BEFORE the query is embedded (a refusal costs no model load), and applies to
 all three local embedded lanes (`semantic`, `semantic-memory`,
-`semantic-context`); the `--daemon` path and MCP are out of scope (#59/#53).
+`semantic-context`), and to the daemon `semantic_search` verb, `--daemon`, and
+MCP `search_code` (#59/#53; see "Daemon and MCP semantic search" below).
 Verdicts are a closed set with distinct stable codes and distinct nonzero exit
 codes: `embedding_identity_unrecorded` (7 — index present but no recorded
 identity, reported UNVERIFIABLE, never assumed compatible),
@@ -95,8 +96,7 @@ every write recorded the built-in scheme under any name, so querying a store wit
 the exact non-default model that built it refused with exit 10; such a store is
 rewritten in place by `eg re-embed --model <it>`. `eg init`'s pre-scan name
 checks compare the canonical `reembed::canonical_model_name`, not the raw spec.) `--daemon`
-does NOT apply the gate (#59/#53 own daemon wiring) and prints a one-line stderr
-disclosure saying so. Read the indexed identity with `eg inspect --data-dir` (new
+applies the same gate (#59/#53). Read the indexed identity with `eg inspect --data-dir` (new
 `semantic_index` block: `index_present`, `index_status`, `index_artifacts`,
 `index_dimensions`, `identity_recorded`, `indexed_models`). See
 `docs/cli/semantic-index-identity.md`.
@@ -134,9 +134,60 @@ The lane NEVER writes the operator's store and nothing on the write path enables
 the temporal index: an enabled index persists a sidecar that `AletheiaDB`
 rebuilds at EVERY later open, so the lane copies the store to a temp dir, enables
 it there, and returns its exit code (never `process::exit` mid-flight) so the
-copy is always removed. Local-CLI only (conflicts with `--daemon`; not on
-`semantic-memory`/`semantic-context` yet); each query pays a store copy plus an
-in-memory rebuild. See `docs/cli/semantic-index-identity.md`.
+copy is always removed. Also served over `--daemon` and MCP `search_code`
+(#59/#53, below); not on `semantic-memory`/`semantic-context` yet; each query
+pays a store copy plus an in-memory rebuild. See
+`docs/cli/semantic-index-identity.md`.
+
+### Daemon and MCP semantic search: identity gate and transaction time (#59/#53)
+
+The daemon `semantic_search` verb used to check only the vector WIDTH, so a
+store indexed by a different model of the same width returned a confident
+ranking over `--daemon` and MCP that the embedded lane refused. It now runs the
+embedded lane's full #104 verdict. The client declares the embedder's identity
+in `params.query_identity` (`{provider,name,version,dim,content_hash}`;
+`eg query semantic --daemon` and `search_code` always send it; `dim` must equal
+the vector length or the request is `bad_request`). A client that sends none
+is gated as the built-in default model at the vector's width — the old
+behavior's implicit assumption — and the result discloses
+`query_identity_basis: "assumed_default"` (`"declared"` otherwise); the
+provenance envelope names the identity that was gated. Refusals are 422 with
+the daemon's wire codes: `missing_semantic_index`, `semantic_index_unreadable`,
+`incompatible_embedding_dimension` (unchanged), plus NEW
+`embedding_identity_unrecorded`, `embedding_identity_ambiguous`,
+`embedding_model_mismatch`. Every refusal carries `error.details`: the embedded
+lane's own refusal object (allow-list only, identity values
+control-sanitized and length-capped). `eg query semantic --daemon` prints it as
+the stdout envelope with the embedded lane's exit code (7/8/9/10/11/15), so a
+`--daemon` refusal is byte-identical to a local one; MCP `search_code` returns
+it verbatim as the error envelope. The old `--daemon` stderr "does not apply the
+gate" note is gone, and `--embed-model` now works with `--daemon` (the model
+runs locally; its identity travels with the vector).
+
+`as_of.transaction_time` is accepted on `semantic_search` (and `--tx-as-of`
+over `--daemon`, `tx_as_of` on `search_code`). Under its read lock the daemon
+persists its indexes and copies the store into a private self-reclaiming
+directory, releases the lock, and runs the same ladder as the local lane on the
+copy: absent/unreadable index as today; NEW 422 `semantic_index_absent_as_of`
+(nothing embedded at the instant; the CLI keeps exit 2); the identity gate
+against the identity recorded AT the instant; NEW 422
+`temporal_index_coverage_exceeded` (details carry the local envelope; CLI exit
+15). A success adds a `tx_as_of` object to the result — the same
+`{tx_as_of,clock,temporal_snapshots,disclaimer}` disclosure, which the CLI
+prints as its leading `as_of` line and MCP adds to the payload. A malformed
+instant is 400 `bad_request` (field `as_of.transaction_time`); the CLI and MCP
+validate it first (`invalid_timestamp`). `as_of.valid_time` on
+`semantic_search` is now refused with 501 `not_implemented` instead of being
+silently ignored. Clients raise the read budget to
+`SEMANTIC_AS_OF_BUDGET_MS` (25 s) for as-of calls. HONEST LIMITS: the copy holds
+the daemon's read lock, so writes wait for it; an encrypted store is refused
+(501) because the copy is opened without key material; a declared identity is
+the client's claim (checked against the vector width and the recorded identity,
+not against weights); the `--daemon` row lines still render keys sorted and
+floats at f64 width, so answer parity with the local lane is per field, not per
+byte, for rows (the leading envelope and refusal lines are byte-identical).
+Tests: `tests/integration/daemon.rs` (#59/#53 section),
+`tests/integration/mcp_search_code.rs`, `tests/integration/semantic_tx_as_of.rs`.
 
 ### Corrupt vs absent vector index (#489)
 

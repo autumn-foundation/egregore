@@ -931,6 +931,18 @@ impl EmbeddedAletheiaSink {
         probe_persisted_vector_index(&self.data_dir, EMBEDDING_INDEX_PROPERTY)
     }
 
+    /// The directory this store was opened from.
+    ///
+    /// The daemon's transaction-time semantic search copies the store it
+    /// serves from here (while holding its read lock) into a throwaway
+    /// directory, because enabling the temporal vector index persists a
+    /// sidecar that must never land in the operator's store.
+    #[cfg(feature = "embeddings")]
+    #[must_use]
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// Enables `AletheiaDB`'s temporal vector index over the `embedding`
     /// property and rebuilds it from the store's history.
     ///

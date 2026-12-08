@@ -721,8 +721,8 @@ struct SemanticLane<'a> {
 /// envelope and exits 1 (before any store I/O).
 #[cfg(feature = "embeddings")]
 fn parse_tx_as_of(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
-        return Ok(parsed.with_timezone(&chrono::Utc));
+    if let Some(parsed) = crate::embeddings::parse_tx_as_of_instant(raw) {
+        return Ok(parsed);
     }
     let envelope = serde_json::json!({
         "ok": false,
@@ -736,34 +736,10 @@ fn parse_tx_as_of(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     std::process::exit(1);
 }
 
-/// The leading disclosure line of a transaction-time semantic answer.
-///
-/// Says which instant the answer is pinned to, on which clock, and how much
-/// history the temporal vector index rebuilt — so a consumer can never mistake
-/// an as-of answer for a current-state one.
-#[cfg(feature = "embeddings")]
-#[derive(Serialize)]
-struct TxAsOfDisclosure {
-    /// The requested instant, normalized to UTC with microsecond precision
-    /// (the engine commit clock's resolution).
-    tx_as_of: String,
-    /// Always `store_commit_clock`: the instant is compared against the
-    /// store's own commit timestamps, NOT against record body fields such as
-    /// `ingested_at`/`transaction_time` that other `--tx-as-of` lanes read.
-    clock: &'static str,
-    /// Snapshots the temporal vector index holds after its rebuild from history.
-    temporal_snapshots: usize,
-    disclaimer: &'static str,
-}
-
-/// Fixed disclaimer carried on every transaction-time semantic answer.
-#[cfg(feature = "embeddings")]
-const TX_AS_OF_DISCLAIMER: &str = "ranked by AletheiaDB's temporal vector index as of this instant on the store's commit clock; rows, tombstones, repository attribution, and the recorded embedding-model identity are all read as the store held them then; a past answer is a historical lead, never a claim about the current code";
-
 #[cfg(feature = "embeddings")]
 #[derive(Serialize)]
 struct TxAsOfLine<'a> {
-    as_of: &'a TxAsOfDisclosure,
+    as_of: &'a crate::embeddings::TxAsOfDisclosure,
 }
 
 #[cfg(feature = "embeddings")]
@@ -910,12 +886,7 @@ fn semantic_as_of_on_copy(
         return Ok(Some(code));
     }
 
-    let disclosure = TxAsOfDisclosure {
-        tx_as_of: as_of.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-        clock: "store_commit_clock",
-        temporal_snapshots: report.snapshots,
-        disclaimer: TX_AS_OF_DISCLAIMER,
-    };
+    let disclosure = crate::embeddings::TxAsOfDisclosure::new(as_of, report.snapshots);
     print_result(&TxAsOfLine { as_of: &disclosure }, lane.format)?;
     print_embedding_provenance(
         lane.format,
@@ -933,12 +904,10 @@ fn semantic_as_of_on_copy(
     if !outcome.raw_hits {
         let envelope = serde_json::json!({
             "ok": false,
-            "error": {
-                "code": TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE,
-                "tx_as_of": disclosure.tx_as_of,
-                "temporal_snapshots": report.snapshots,
-                "message": "the store held embedded nodes at this instant, but the temporal vector index rebuilt from history holds no vectors there: it snapshots only the newest vector-changing commits and skips history that left the hot tier or whose vectors no longer fit the current index; choose a later instant"
-            }
+            "error": crate::embeddings::temporal_coverage_exceeded_error(
+                &disclosure.tx_as_of,
+                report.snapshots,
+            ),
         });
         println!("{}", serde_json::to_string(&envelope)?);
         eprintln!(
@@ -2166,67 +2135,91 @@ pub(crate) fn query_semantic_memory(
 /// Semantic similarity search routed through the running daemon (issue #59).
 ///
 /// Connects to the daemon first (so a missing or stale daemon fails fast,
-/// before the model is loaded), embeds the query locally, then dispatches the
-/// `semantic_search` verb. Results are the same retrieval-lead rows the
-/// embedded path emits; the daemon owns the shared store, token, and snapshot.
+/// before the model is loaded), embeds the query locally (the built-in model,
+/// or `--embed-model`), then dispatches the `semantic_search` verb with the
+/// vector AND the embedder's identity. The daemon applies the same #104
+/// vector-space gate the embedded lane applies and answers a refusal with the
+/// embedded lane's own refusal object, which is printed here with the same
+/// exit code — so `--daemon` is never a way around the gate. `--tx-as-of`
+/// rides along as `as_of.transaction_time` (#59/#53). Results are the same
+/// retrieval-lead rows the embedded path emits; the daemon owns the shared
+/// store, token, and snapshot.
 #[cfg(feature = "embeddings")]
+#[allow(clippy::too_many_lines)] // One linear transport ladder; splitting it scatters the exit-code contract.
 pub(crate) fn query_semantic_via_daemon(
     query: &str,
     data_dir: &Path,
     limit: usize,
     repo: Option<&str>,
     format: OutputFormat,
+    embed_model: Option<&str>,
+    tx_as_of: Option<&str>,
 ) -> Result<()> {
+    // A malformed instant fails before any daemon or model I/O, exactly like
+    // the local lane.
+    let as_of = tx_as_of.map(parse_tx_as_of).transpose()?;
+
     let client = DaemonClient::from_data_dir(data_dir)
         .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
 
-    // The daemon owns the store, so the local lane cannot inspect its vector
-    // index; wiring the compatibility gate into the daemon verb is #59/#53's
-    // scope, not this slice's. Disclose the gap rather than let an agent that
-    // fell back to `--daemon` silently receive an answer the local lane would
-    // have refused (issue #104).
-    eprintln!(
-        "note: --daemon does not apply the embedding-model compatibility gate (issue #104); \
-         results are not verified to share the index's vector space — re-run without --daemon \
-         for a verified answer"
-    );
-
-    let query_vector = embed_query_text(query)?;
-    // Issue #243: the query identity reflects the actual embedder — derived
-    // from the produced vector's length, exactly as on the embedded lane.
-    let query_identity = crate::embeddings::default_embedding_model_identity(query_vector.len());
+    let mut query_embedder = match embed_model {
+        Some(raw) => QueryEmbedder::custom(raw)?,
+        None => QueryEmbedder::Default,
+    };
+    query_embedder.load()?;
+    let query_vector = query_embedder.embed(query)?;
+    // Issue #243 / #104: the identity of the embedder that actually produced
+    // the vector — the measured width, exactly as on the embedded lane. The
+    // daemon gates on it and stamps it into the provenance envelope.
+    let query_identity = query_embedder.measured_identity(query_vector.len());
     let mut params = serde_json::json!({
         "query_vector": query_vector,
         "limit": limit as u64,
+        "query_identity": query_identity,
     });
     if let Some(repo) = repo {
         params["repo"] = serde_json::json!(repo);
     }
+    let as_of_selector = as_of.map(|instant| {
+        serde_json::json!({
+            "transaction_time": crate::embeddings::format_tx_as_of(instant),
+        })
+    });
     // Issue #243: fetch the raw result object (not just the records) so the
     // answer carries the same embedding-provenance envelope the embedded lane
     // stamps. The daemon builds the envelope from the same store/index that
     // produced the ranking, so MCP consumers of this verb inherit it too.
-    let result = match client.query_verb_raw("semantic_search", &params, None) {
+    let result = match client.query_verb_raw_with_budget(
+        "semantic_search",
+        &params,
+        as_of_selector.as_ref(),
+        as_of.map(|_| crate::daemon::SEMANTIC_AS_OF_BUDGET_MS),
+    ) {
         Ok(result) => result,
         Err(error) => {
-            // A store with no vector index is a no-result answer, not a
-            // transport failure: stamp the envelope (query model from the
-            // actual local embedder, absent index) and exit 2, like the
-            // embedded lane.
-            let missing_index = error
-                .downcast_ref::<crate::daemon::DaemonQueryRejection>()
-                .is_some_and(|rejection| rejection.code == "missing_semantic_index");
-            if missing_index {
-                let provenance = crate::embeddings::embedding_provenance(&query_identity, &[]);
-                print_embedding_provenance(format, &provenance)?;
-                eprintln!(
-                    "no results — store may not have embeddings (re-run ingest with --embed)"
-                );
-                std::process::exit(2);
+            if let Some(rejection) = error.downcast_ref::<crate::daemon::DaemonQueryRejection>()
+                && let Some(code) = report_daemon_semantic_rejection(
+                    rejection,
+                    &query_identity,
+                    as_of.map(crate::embeddings::format_tx_as_of).as_deref(),
+                    format,
+                )?
+            {
+                std::process::exit(code);
             }
             return Err(surface_daemon_selector_rejection(error, repo));
         }
     };
+
+    // A transaction-time answer leads with its disclosure, exactly as on the
+    // local lane (typed round-trip keeps the field order byte-identical).
+    if as_of.is_some() {
+        let disclosure: crate::embeddings::TxAsOfDisclosure = serde_json::from_value(
+            result.get("tx_as_of").cloned().unwrap_or_default(),
+        )
+        .context("daemon semantic_search as-of result is missing its tx_as_of disclosure")?;
+        print_result(&TxAsOfLine { as_of: &disclosure }, format)?;
+    }
 
     // Deserialize into the typed envelope and re-serialize through the shared
     // printer: a raw JSON round-trip would reorder the fields (serde_json maps
@@ -2294,6 +2287,77 @@ pub(crate) fn query_semantic_via_daemon(
         print_daemon_semantic_record(&stamped, format)?;
     }
     Ok(())
+}
+
+/// Renders a `semantic_search` rejection the way the local lane renders the
+/// same outcome, returning the exit code — or `None` for a rejection that is
+/// not a semantic outcome (selector errors, transport failures), which the
+/// caller surfaces as an error.
+///
+/// - `missing_semantic_index`: provenance (query model, absent index) then the
+///   exit-2 no-embeddings line.
+/// - `semantic_index_absent_as_of`: the exit-2 coded stderr line.
+/// - every #104 refusal, `semantic_index_unreadable`, and
+///   `temporal_index_coverage_exceeded`: the daemon's `error.details` IS the
+///   local lane's refusal object, printed verbatim on stdout with the local
+///   lane's exit code.
+#[cfg(feature = "embeddings")]
+fn report_daemon_semantic_rejection(
+    rejection: &crate::daemon::DaemonQueryRejection,
+    query_identity: &crate::ir::EmbeddingModel,
+    tx_as_of: Option<&str>,
+    format: OutputFormat,
+) -> Result<Option<i32>> {
+    use crate::embeddings::{
+        SEMANTIC_INDEX_ABSENT_AS_OF_CODE, TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE,
+        semantic_refusal_exit_code,
+    };
+
+    match rejection.code.as_str() {
+        // A store with no vector index is a no-result answer, not a transport
+        // failure: stamp the envelope (query model from the actual local
+        // embedder, absent index) and exit 2, like the embedded lane.
+        "missing_semantic_index" => {
+            let provenance = crate::embeddings::embedding_provenance(query_identity, &[]);
+            print_embedding_provenance(format, &provenance)?;
+            eprintln!("no results — store may not have embeddings (re-run ingest with --embed)");
+            return Ok(Some(2));
+        }
+        SEMANTIC_INDEX_ABSENT_AS_OF_CODE => {
+            // Worded from the locally parsed instant, byte-identical to the
+            // local lane's line.
+            eprintln!(
+                "{SEMANTIC_INDEX_ABSENT_AS_OF_CODE}: no results — the store held no embedded nodes as of {}",
+                tx_as_of.unwrap_or("the requested instant")
+            );
+            return Ok(Some(2));
+        }
+        _ => {}
+    }
+    let Some(details) = rejection.details.as_ref() else {
+        return Ok(None);
+    };
+    let Some(refusal_code) = details.get("code").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(exit_code) = semantic_refusal_exit_code(refusal_code) else {
+        return Ok(None);
+    };
+    let envelope = serde_json::json!({ "ok": false, "error": details });
+    println!("{}", serde_json::to_string(&envelope)?);
+    if refusal_code == TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE {
+        eprintln!(
+            "semantic query refused: {TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE}: the temporal vector index does not reach {}",
+            tx_as_of.unwrap_or("the requested instant")
+        );
+    } else {
+        let message = details
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(rejection.message.as_str());
+        eprintln!("semantic query refused: {message}");
+    }
+    Ok(Some(exit_code))
 }
 
 /// Prints a daemon semantic result row (`serde_json::Value`) in the requested

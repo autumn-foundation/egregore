@@ -111,6 +111,15 @@ tests takes records directly).
 |---|---|---|---|
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
+| `tx_as_of` | string | no | RFC 3339 instant (#59/#53): answer as the store knew it then on its own commit clock, as `eg query semantic --tx-as-of` does. Malformed → `invalid_timestamp` (field `tx_as_of`) before any daemon contact |
+
+The daemon applies the issue #104 vector-space gate to every call against the
+built-in model's identity; a refusal is the CLI's own refusal object, returned
+as the error envelope (`embedding_identity_unrecorded`,
+`embedding_identity_ambiguous`, `embedding_dimension_mismatch`,
+`embedding_model_mismatch`, `semantic_index_unreadable`,
+`temporal_index_coverage_exceeded`, each with `message`, `remedy`, and the
+allow-listed identity fields).
 
 **Success response**
 
@@ -359,7 +368,8 @@ directly).
 | `matches[].selection_basis` | string | stable | How the threshold was derived (`corpus_calibrated_confidence_floor`) |
 | `embedding_provenance` | object \| null | stable | The issue #243 envelope forwarded verbatim: query/index model identity, metric, index fingerprint, model-match verdict |
 | `confidence` | object \| null | stable | The issue #221 verdict forwarded verbatim (verdict, best score, thresholds, selection basis) |
-| `compatibility_note` | string | provisional | Discloses the daemon-path embedding compatibility caveat (issue #104) |
+| `compatibility_note` | string | provisional | States that the daemon applied the issue #104 vector-space gate to this answer (#59/#53) |
+| `tx_as_of` | object | stable | Present only when the call named `tx_as_of` (#59/#53): `{tx_as_of, clock: "store_commit_clock", temporal_snapshots, disclaimer}` |
 | `message` | string | stable | Present only on the explicit empty answer; names the stable `no_semantic_matches` marker |
 | `freshness` | object | stable | §6 |
 
@@ -517,7 +527,9 @@ Every error shares one stable envelope:
 | `daemon_stale` | Daemon metadata stale | `message` | **Store missing or unreadable** — restart the daemon |
 | `stale_handle` | Handle named only tombstoned records | `handle` | The entity was deleted — never silently treat as `no_match` |
 | `bad_request` | Parameter combination invalid | `message` | Caller bug — e.g. both/neither `commit` and `as_of` on `symbol_at` |
-| `invalid_timestamp` | RFC 3339 instant malformed | `message` | Caller bug — `symbol_at` rejects the `as_of` before any daemon contact |
+| `invalid_timestamp` | RFC 3339 instant malformed | `message` (`field` on `search_code`) | Caller bug — `symbol_at` rejects the `as_of`, `search_code` the `tx_as_of`, before any daemon contact |
+| `embedding_identity_unrecorded` / `embedding_identity_ambiguous` / `embedding_model_mismatch` / `embedding_dimension_mismatch` | The issue #104 vector-space gate refused the store (#59/#53) | `message`, `remedy`, identity fields | `search_code` — the same refusal object `eg query semantic` prints |
+| `semantic_index_absent_as_of` / `temporal_index_coverage_exceeded` | Nothing embedded at the `tx_as_of` instant / the temporal index cannot reach it | `message` (+ `tx_as_of`, `temporal_snapshots`) | `search_code` with `tx_as_of` |
 | `not_implemented` | Selector axis not exposed on this transport | `message` | `tx_as_of` on `symbol_at` (transaction-time covers `eg query symbol` only) |
 | `ambiguous_commit_prefix` | Prefix matched >1 commit | `commit_prefix`, `matching_commits` | Caller must supply a longer prefix |
 | `ambiguous_repository` | Same-name collision across repositories | `repositories`, `includes_unattributed_rows` | Caller must query a single-repository store (issue #67) |

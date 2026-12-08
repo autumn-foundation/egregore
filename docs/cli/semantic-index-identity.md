@@ -445,8 +445,12 @@ the write path enables the temporal index either.
   temporal index (one HNSW snapshot per vector-changing commit; about one in
   ten is a full copy of the index) in memory. It is an investigation tool, not
   a hot path.
-- `--tx-as-of` is a local-CLI surface: it conflicts with `--daemon`, and
-  `semantic-memory` / `semantic-context` do not offer it yet.
+- `--tx-as-of` works locally and over `--daemon` / MCP `search_code`
+  (#59/#53); `semantic-memory` / `semantic-context` do not offer it yet.
+- Over the daemon the store is copied while the daemon holds its read lock
+  (after persisting its indexes), so writes wait for the copy to finish; an
+  encrypted store is refused with `not_implemented` (the copy is opened
+  without key material).
 - A past answer is a historical lead about what the store held, never a claim
   about the current code.
 
@@ -455,8 +459,21 @@ the write path enables the temporal index either.
 - Applies to the local embedded lanes: `eg query semantic`,
   `eg query semantic-memory`, and `eg query semantic-context` — all three read the
   same shared vector index and carry the same hazard.
-- **Not** wired into the daemon `semantic_search` verb or the MCP surface; those
-  are owned by #59/#53.
+- Applies to the daemon `semantic_search` verb and the MCP `search_code` tool
+  (#59/#53). The daemon loads no model, so the client declares the identity of
+  the embedder that produced the vector in `params.query_identity`
+  (`eg query semantic --daemon` and `search_code` always do); a client that
+  sends none is gated as the built-in default model at the vector's width, and
+  the answer says so (`query_identity_basis: "assumed_default"`). Refusals keep
+  the daemon's wire codes (`missing_semantic_index`,
+  `semantic_index_unreadable`, `incompatible_embedding_dimension`, and the new
+  `embedding_identity_unrecorded` / `embedding_identity_ambiguous` /
+  `embedding_model_mismatch`), and every refusal carries the local lane's exact
+  refusal object in `error.details`, which the CLI prints with the local exit
+  code and MCP forwards verbatim. HONEST LIMIT: a declared identity is the
+  client's claim; the daemon checks it against the vector's width and the
+  store's recorded identity, but cannot verify which weights produced the
+  vector.
 - No relevance/threshold calibration (#58), drift-signal quality (#55), or latency
   gating (#57).
 - No cross-model vector translation. Mismatched spaces are not made comparable —
