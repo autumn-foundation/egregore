@@ -31,6 +31,7 @@ mod codex;
 mod context_pack;
 mod control_catalog;
 mod corpus_flip_456;
+mod corpus_narrowing_characterization;
 mod crate_attribution;
 mod criteria_coverage;
 mod cross_file_calls;

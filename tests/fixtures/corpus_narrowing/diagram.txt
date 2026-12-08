@@ -1,0 +1,100 @@
+$ eg query diagram user
+exit: Some(0)
+--- stdout
+%% neighborhood of `user` (codegraph:v11:a287afd0365c3c869561ed5cc0e6ac9f6fbfda7b4ff4afff7a13ba80fa257007) — `eg query diagram`
+%% depth=1 max_nodes=100
+%% ordering: nodes by ascending record ID; edges by (source, target, label, edge ID)
+%% legend: node key -> stable record ID, repo-relative file/span
+%%   n0 -> codegraph:v11:004904e39c5e13b0d964772c2b51c06e590e0fa04dfe8c43c5f6e7a5a1c8e4a6 src/lib.rs:16-18 [Symbol render]
+%%   n1 -> codegraph:v11:64d0e3b6c8f4724ef0fbbe7c7da3db2e4249b21c311586eab05cb7e6697a9a81 src/lib.rs:1-32 [File src/lib.rs]
+%%   n2 -> codegraph:v11:7b329c1c87110bdfcfa2ebff4fceb307e1f7a8d80550d5973da254edf5542e7c src/lib.rs:7-9 [Symbol leaf]
+%%   n3 -> codegraph:v11:a287afd0365c3c869561ed5cc0e6ac9f6fbfda7b4ff4afff7a13ba80fa257007 src/lib.rs:11-14 [Symbol user]
+%%   n4 -> codegraph:v11:b9da93804a15d4e5871954a38a8a6feec3f5deb05fe385e1d3c53f213bed66f7 src/lib.rs:29-31 [Symbol tests::user_is_two]
+%%   n5 -> codegraph:v11:cbc4dff574649f86d9b0a5097741df449cfa971ae2ff9aa09b57650c6de9b32d src/lib.rs:11-13 [Symbol gone]
+%% truncation: depth bound 1 dropped 7 node(s) beyond the bound
+flowchart LR
+    n0["render"]
+    n1["src/lib.rs"]
+    n2["leaf"]
+    n3["user"]
+    n4["tests::user_is_two"]
+    n5["gone"]
+    classDef anchor stroke-width:3px
+    n0 -- CALLS --> n3
+    n1 -- DEFINES --> n0
+    n1 -- DEFINES --> n2
+    n1 -- DEFINES --> n3
+    n1 -- DEFINES --> n5
+    n3 -- CALLS --> n2
+    n3 -- CALLS --> n5
+    n4 -- CALLS --> n3
+    n5 -- CALLS --> n2
+    class n3 anchor
+--- stderr
+
+$ eg query diagram user --at cf6040db9afc538672178078d59d7d711a62cee3
+exit: Some(0)
+--- stdout
+%% neighborhood of `user` (codegraph:v11:a287afd0365c3c869561ed5cc0e6ac9f6fbfda7b4ff4afff7a13ba80fa257007) — `eg query diagram`
+%% depth=1 max_nodes=100
+%% ordering: nodes by ascending record ID; edges by (source, target, label, edge ID)
+%% legend: node key -> stable record ID, repo-relative file/span
+%%   n0 -> codegraph:v11:64d0e3b6c8f4724ef0fbbe7c7da3db2e4249b21c311586eab05cb7e6697a9a81 src/lib.rs:1-32 [File src/lib.rs]
+%%   n1 -> codegraph:v11:7b329c1c87110bdfcfa2ebff4fceb307e1f7a8d80550d5973da254edf5542e7c src/lib.rs:7-9 [Symbol leaf]
+%%   n2 -> codegraph:v11:a287afd0365c3c869561ed5cc0e6ac9f6fbfda7b4ff4afff7a13ba80fa257007 src/lib.rs:15-18 [Symbol user]
+%%   n3 -> codegraph:v11:b9da93804a15d4e5871954a38a8a6feec3f5deb05fe385e1d3c53f213bed66f7 src/lib.rs:29-31 [Symbol tests::user_is_two]
+%%   n4 -> codegraph:v11:cbc4dff574649f86d9b0a5097741df449cfa971ae2ff9aa09b57650c6de9b32d src/lib.rs:11-13 [Symbol gone]
+%% truncation: depth bound 1 dropped 6 node(s) beyond the bound
+flowchart LR
+    n0["src/lib.rs"]
+    n1["leaf"]
+    n2["user"]
+    n3["tests::user_is_two"]
+    n4["gone"]
+    classDef anchor stroke-width:3px
+    n0 -- DEFINES --> n1
+    n0 -- DEFINES --> n2
+    n0 -- DEFINES --> n4
+    n2 -- CALLS --> n1
+    n2 -- CALLS --> n4
+    n3 -- CALLS --> n2
+    n4 -- CALLS --> n1
+    class n2 anchor
+--- stderr
+
+$ eg query diagram user --as-of 2026-03-15T00:00:00Z
+exit: Some(0)
+--- stdout
+%% neighborhood of `user` (codegraph:v11:a287afd0365c3c869561ed5cc0e6ac9f6fbfda7b4ff4afff7a13ba80fa257007) — `eg query diagram`
+%% depth=1 max_nodes=100
+%% ordering: nodes by ascending record ID; edges by (source, target, label, edge ID)
+%% legend: node key -> stable record ID, repo-relative file/span
+%%   n0 -> codegraph:v11:64d0e3b6c8f4724ef0fbbe7c7da3db2e4249b21c311586eab05cb7e6697a9a81 src/lib.rs:1-32 [File src/lib.rs]
+%%   n1 -> codegraph:v11:7b329c1c87110bdfcfa2ebff4fceb307e1f7a8d80550d5973da254edf5542e7c src/lib.rs:7-9 [Symbol leaf]
+%%   n2 -> codegraph:v11:a287afd0365c3c869561ed5cc0e6ac9f6fbfda7b4ff4afff7a13ba80fa257007 src/lib.rs:15-18 [Symbol user]
+%%   n3 -> codegraph:v11:b9da93804a15d4e5871954a38a8a6feec3f5deb05fe385e1d3c53f213bed66f7 src/lib.rs:29-31 [Symbol tests::user_is_two]
+%%   n4 -> codegraph:v11:cbc4dff574649f86d9b0a5097741df449cfa971ae2ff9aa09b57650c6de9b32d src/lib.rs:11-13 [Symbol gone]
+%% truncation: depth bound 1 dropped 6 node(s) beyond the bound
+flowchart LR
+    n0["src/lib.rs"]
+    n1["leaf"]
+    n2["user"]
+    n3["tests::user_is_two"]
+    n4["gone"]
+    classDef anchor stroke-width:3px
+    n0 -- DEFINES --> n1
+    n0 -- DEFINES --> n2
+    n0 -- DEFINES --> n4
+    n2 -- CALLS --> n1
+    n2 -- CALLS --> n4
+    n3 -- CALLS --> n2
+    n4 -- CALLS --> n1
+    class n2 anchor
+--- stderr
+
+$ eg query diagram user --at ffffffffffff
+exit: Some(2)
+--- stdout
+{"error":{"code":"missing_commit","commit_prefix":"ffffffffffff"},"ok":false}
+--- stderr
+

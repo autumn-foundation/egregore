@@ -213,19 +213,7 @@ pub(crate) fn covering_tests_response_value(
                         ));
                     }
                 };
-            let view: Vec<GraphRecord> = records
-                .iter()
-                .filter(|r| match r {
-                    GraphRecord::Node {
-                        temporal: Some(t), ..
-                    }
-                    | GraphRecord::Edge {
-                        temporal: Some(t), ..
-                    } => t.git_commit == sha,
-                    _ => false,
-                })
-                .cloned()
-                .collect();
+            let view = commit_snapshot_view(records, &sha);
             at_commit = Some(sha);
             Some(view)
         } else if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
