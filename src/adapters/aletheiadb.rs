@@ -4370,7 +4370,15 @@ impl EmbeddedAletheiaSink {
             *id_counts.entry(record.id()).or_default() += 1;
         }
         let input_ids: BTreeSet<&str> = id_counts.keys().copied().collect();
-        let independent = independent_temporal_observation_ids(records);
+        // An actively tombstoned ID is order-sensitive even across distinct
+        // commits: the first revival makes the tombstone stale, so later
+        // matching observations become `unchanged`. Keep those (and every
+        // ID if the tombstone set cannot be read) on the per-record path.
+        let mut independent = independent_temporal_observation_ids(records);
+        match self.active_deleted_ids() {
+            Ok(deleted) => independent.retain(|id| !deleted.contains(*id)),
+            Err(_) => independent.clear(),
+        }
         let interference: Vec<bool> = records
             .iter()
             .map(|record| {
@@ -6002,7 +6010,10 @@ fn temporal_read_key_from_properties<'a>(
 ///   stream order, so physical IDs and handles match the sequential path.
 ///
 /// Anything else repeated — a same-commit duplicate, a non-temporal
-/// occurrence, an unparseable key, a tombstone — stays interference.
+/// occurrence, an unparseable key, a tombstone — stays interference, and the
+/// caller also removes IDs that are actively tombstoned in the store (the
+/// first revival makes the tombstone stale, which changes how every later
+/// observation of the ID classifies).
 fn independent_temporal_observation_ids<'a>(records: &[&'a GraphRecord]) -> BTreeSet<&'a str> {
     let mut commits_by_id: BTreeMap<&'a str, Option<BTreeSet<&'a str>>> = BTreeMap::new();
     for &record in records {
@@ -10954,6 +10965,52 @@ mod bulk_tests {
             "re-ingest adds no fallback"
         );
         assert_eq!(physical_records(&per_record), physical_records(&bulk));
+    }
+
+    /// Re-ingesting distinct-commit observations of an ACTIVELY TOMBSTONED
+    /// ID is order-sensitive: the first revival makes the tombstone stale,
+    /// so the sequential path reports every later matching observation
+    /// `unchanged`. Such IDs keep the per-record path (Codex review on #525).
+    #[test]
+    fn bulk_keeps_tombstoned_distinct_commit_observations_per_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_wide_pair(&temp);
+        let records = history_shaped_batch();
+        let tombstones = vec![b_tombstone("codegraph:v1:hist-te", "codegraph:v1:hist-e")];
+        for sink in [&mut per_record, &mut bulk] {
+            let first =
+                ingest_records_with_policy(&records, sink, DanglingCitationPolicy::Quarantine);
+            assert!(first.is_success(), "{first:?}");
+            let delete =
+                ingest_records_with_policy(&tombstones, sink, DanglingCitationPolicy::Quarantine);
+            assert!(delete.is_success(), "{delete:?}");
+        }
+        // Re-emit the edge observations alone (no in-chunk node writes, so
+        // nothing else splits the chunk).
+        let observations: Vec<GraphRecord> = records
+            .iter()
+            .filter(|record| record.id() == "codegraph:v1:hist-e")
+            .cloned()
+            .collect();
+        let fallbacks_before = bulk.per_record_fallback_writes;
+        let revive_a = ingest_records_with_policy(
+            &observations,
+            &mut per_record,
+            DanglingCitationPolicy::Quarantine,
+        );
+        let revive_b = ingest_records_with_policy(
+            &observations,
+            &mut bulk,
+            DanglingCitationPolicy::Quarantine,
+        );
+        assert_eq!(revive_a, revive_b, "bulk and per-record reports must agree");
+        assert!(revive_b.is_success(), "{revive_b:?}");
+        assert_eq!(physical_records(&per_record), physical_records(&bulk));
+        assert_eq!(
+            bulk.per_record_fallback_writes - fallbacks_before,
+            3,
+            "the three observations of the tombstoned ID go per-record"
+        );
     }
 
     /// A stable ID observed TWICE AT THE SAME COMMIT is order-sensitive (the
