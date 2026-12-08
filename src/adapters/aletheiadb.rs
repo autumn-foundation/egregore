@@ -1295,6 +1295,32 @@ impl EmbeddedAletheiaSink {
         Ok(records)
     }
 
+    /// Reads the last current-state version of every code-graph node an
+    /// active tombstone retired — the nodes [`Self::read_all_records`] drops.
+    ///
+    /// A working-tree deletion (`eg refresh` retiring a deleted file's
+    /// symbols) leaves no history snapshot on a store built without
+    /// `scan-history`, so without this read the deleted symbol is simply
+    /// absent and cannot be searched for. Only `codegraph:` IDs are returned:
+    /// agent records retracted with `eg forget` stay hidden, and so do
+    /// records evicted with `eg forget-repo` (the caller filters those, since
+    /// eviction is decided from the eviction events in the serving read).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a physical node cannot be read.
+    pub fn read_retired_code_nodes(&self) -> AdapterResult<Vec<GraphRecord>> {
+        let active_tombstoned = self.active_deleted_ids()?;
+        let mut records = Vec::new();
+        for (record_id, &node_id) in &self.node_lookup.non_temporal {
+            if record_id.starts_with("codegraph:") && active_tombstoned.contains(record_id.as_str())
+            {
+                records.push(self.read_node_record(record_id, node_id)?);
+            }
+        }
+        Ok(records)
+    }
+
     /// Collapses physical edges to one `AletheiaDB` edge per `codegraph_id`,
     /// skipping tombstoned IDs and preserving first-encounter emit order.
     ///

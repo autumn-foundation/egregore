@@ -5743,8 +5743,20 @@ fn a_tombstoned_record_does_not_make_a_package_ambiguous() {
         run.stdout, run.stderr
     );
     let rows = rows(&run.stdout);
-    assert_eq!(rows.len(), 1, "one live row");
-    assert_eq!(rows[0]["crate_attribution"]["package_name"], "util");
+    // Repository A's retired `helper` stays searchable as a row marked
+    // deleted; it is not a second LIVE owner of the package.
+    let live: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("status").is_none())
+        .collect();
+    assert_eq!(live.len(), 1, "one live row: {rows:?}");
+    assert_eq!(live[0]["crate_attribution"]["package_name"], "util");
+    assert!(
+        rows.iter()
+            .filter(|row| row.get("status").is_some())
+            .all(|row| row["status"] == "deleted"),
+        "{rows:?}"
+    );
 }
 
 /// The NEGATIVE claim needs the record-path gate too.
