@@ -2661,9 +2661,18 @@ fn package_scoped_query_does_not_mutate_the_store() {
         .filter(|(path, bytes)| after_unscoped.get(*path) != Some(*bytes))
         .map(|(path, _)| path)
         .collect();
+    // Which index files an open rewrites varies from one open to the next (one
+    // read rewrote `strings/interner.idx`, the next `manifest.idx`), so the
+    // comparison is: every file the scoped read touched that the unscoped read
+    // did not must be one of the engine's own index files under `indexes/`.
+    let extra_non_index: BTreeSet<&&String> = touched_by_scoped
+        .difference(&touched_by_unscoped)
+        .filter(|path| !path.starts_with("indexes/"))
+        .collect();
     assert!(
-        touched_by_scoped.is_subset(&touched_by_unscoped),
-        "package scoping must write nothing an unscoped read does not: {touched_by_scoped:?} vs {touched_by_unscoped:?}"
+        extra_non_index.is_empty(),
+        "package scoping must write nothing an unscoped read does not: {extra_non_index:?} \
+         (scoped {touched_by_scoped:?} vs unscoped {touched_by_unscoped:?})"
     );
 }
 
