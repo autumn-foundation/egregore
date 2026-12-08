@@ -135,6 +135,10 @@ egregore scan-history . --out history.graph.jsonl
 egregore ingest history.graph.jsonl --adapter embedded --data-dir .egregore
 ```
 
+On a long-lived repository, bound the history replay to recent commits with
+`--max-commits N`, `--since <RFC 3339>`, or `--from <rev>`; the windowed graph
+ingests the same way. See [docs/cli/scan-history.md](docs/cli/scan-history.md).
+
 `scan`, `scan-history`, and `ingest` each build the graph's sidecar index
 (`graph.jsonl.idx`, issue #447) automatically — targeted
 `eg query … --graph` lanes then seek instead of cold-scanning the whole
