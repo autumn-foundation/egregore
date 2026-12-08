@@ -1968,8 +1968,11 @@ on stdout and a distinct nonzero exit code — never a ranked result list:
 | `10` | `embedding_model_mismatch` | Same dimension, different model. |
 
 `eg query semantic-memory` and `eg query semantic-context` read the same shared
-vector index and apply the same gate. The daemon path (`--daemon`) does not —
-daemon/MCP exposure is owned by #59/#53.
+vector index and apply the same gate. So does the daemon path (#59/#53):
+`--daemon` sends the query embedder's identity with the vector, the daemon's
+`semantic_search` verb runs the same verdict, and the CLI prints the same
+refusal envelope with the same exit code. The MCP `search_code` tool returns
+the same refusal object.
 
 Read the indexed identity with `eg inspect --data-dir <DIR>`. The full contract,
 envelope shape, and the re-ingest workflow are documented in
@@ -1983,7 +1986,8 @@ envelope shape, and the re-ingest workflow are documented in
 | `--data-dir <DIR>` | yes | Embedded `AletheiaDB` store created by `eg ingest --adapter embedded --embed`. `--graph` is not accepted by this subcommand. |
 | `--limit N` | no | Maximum number of results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict retrieval leads to one repository. |
-| `--embed-model <MODEL>` | no | Model used to vectorize the query text: a local model directory, or a Hugging Face id from the local cache only (never downloaded; issue #167). Defaults to the built-in model. The store's #104 identity must match the resolved model — e.g. after `eg re-embed --model <m>`, query with `--embed-model <m>`. Conflicts with `--daemon`. |
+| `--embed-model <MODEL>` | no | Model used to vectorize the query text: a local model directory, or a Hugging Face id from the local cache only (never downloaded; issue #167). Defaults to the built-in model. The store's #104 identity must match the resolved model — e.g. after `eg re-embed --model <m>`, query with `--embed-model <m>`. With `--daemon` the model runs locally and its identity travels with the vector, so the daemon gates on it. |
+| `--tx-as-of <INSTANT>` | no | Answer as the store knew it at an RFC 3339 instant on its own commit clock (see `docs/feature-contracts.md`, "`eg query semantic --tx-as-of`"). Works with `--daemon`: the daemon answers from a private copy of the store it serves, with the same outcomes and exit codes. |
 | `--format` | no | `json` (default) or `text`. |
 
 ### JSON output fields

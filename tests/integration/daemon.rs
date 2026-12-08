@@ -12670,6 +12670,18 @@ fn semantic_fixture_query_vectors() -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// Records the vector index's embedding-model identity, as every real
+/// `--embed` ingest does (issue #104): the built-in default model at the
+/// fixture width. Without it the daemon's identity gate (#59/#53) refuses
+/// the store as `embedding_identity_unrecorded`, exactly like the local lane.
+#[cfg(feature = "embeddings")]
+fn write_default_identity(sink: &mut EmbeddedAletheiaSink) {
+    let model =
+        aletheia_egregore::embeddings::default_embedding_model_identity(SEMANTIC_FIXTURE_DIM);
+    sink.write_record(&aletheia_egregore::embeddings::embedding_index_identity_record(&model))
+        .expect("fixture embedding identity should write");
+}
+
 /// Builds a semantic-enabled fixture store with `count` embeddable symbol
 /// records carrying distinct synthetic vectors, persists the vector index, and
 /// returns the stable record IDs in creation order. The store is closed (lease
@@ -12708,6 +12720,7 @@ fn build_semantic_fixture_store(data_dir: &Path, count: usize) -> Vec<String> {
     let mut sink =
         EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, SEMANTIC_FIXTURE_DIM)
             .expect("semantic fixture store should open");
+    write_default_identity(&mut sink);
     for record in &records {
         sink.write_record(record)
             .expect("fixture semantic record should write");
@@ -12989,6 +13002,7 @@ fn daemon_semantic_search_omits_span_when_absent() {
         let mut sink =
             EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, SEMANTIC_FIXTURE_DIM)
                 .expect("store should open");
+        write_default_identity(&mut sink);
         sink.write_record(&file).expect("file record should write");
         sink.persist_indexes().expect("indexes should persist");
     }
@@ -13451,12 +13465,13 @@ fn daemon_semantic_search_no_match_is_empty_success() {
 
     // Enable an embedding index but embed no records → no candidates.
     {
-        let sink = EmbeddedAletheiaSink::open_with_embeddings(
+        let mut sink = EmbeddedAletheiaSink::open_with_embeddings(
             &data_dir,
             EmbeddingVectorMap::new(),
             SEMANTIC_FIXTURE_DIM,
         )
         .expect("empty semantic store should open");
+        write_default_identity(&mut sink);
         sink.persist_indexes().expect("indexes should persist");
     }
 
@@ -15163,4 +15178,331 @@ fn eg_query_resolve_daemon_dangling_is_exit_two() {
         serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
     assert_eq!(envelope["ok"], false);
     assert_eq!(envelope["error"]["code"], "dangling_handle");
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// #59/#53 — the #104 identity gate and transaction time on `semantic_search`
+//
+// The daemon used to check only the vector WIDTH, so a store indexed by a
+// different model of the same width answered with a confident ranking across
+// incompatible spaces. It now runs the embedded lane's full gate, and
+// `as_of.transaction_time` answers as the store knew it at a past instant.
+// ════════════════════════════════════════════════════════════════════════════
+
+#[cfg(feature = "embeddings")]
+fn semantic_symbol(name: &str, line: usize) -> GraphRecord {
+    GraphRecord::symbol(
+        stable_id(&["node", "symbol", "src/lib.rs", name]),
+        "function",
+        "src/lib.rs".to_owned(),
+        SourceSpan {
+            start_byte: 0,
+            end_byte: 10 + line,
+            start_line: line,
+            end_line: line,
+            start_column: None,
+            end_column: None,
+        },
+        name.to_owned(),
+        format!("fixture symbol {name}"),
+    )
+}
+
+/// Writes `names` (each with its synthetic vector) into the store, plus the
+/// index identity `identity` when given, then persists and closes.
+#[cfg(feature = "embeddings")]
+fn write_semantic_phase(
+    data_dir: &Path,
+    names: &[(&str, f32)],
+    identity: Option<&aletheia_egregore::ir::EmbeddingModel>,
+) -> Vec<String> {
+    let mut vectors = EmbeddingVectorMap::new();
+    let mut records = Vec::new();
+    for (index, (name, theta)) in names.iter().enumerate() {
+        let record = semantic_symbol(name, index + 1);
+        vectors.insert(
+            EmbeddingVectorKey::from_record(&record).expect("symbol must be embeddable"),
+            semantic_vec_at(*theta),
+        );
+        records.push(record);
+    }
+    let mut sink =
+        EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, SEMANTIC_FIXTURE_DIM)
+            .expect("semantic store should open");
+    if let Some(model) = identity {
+        sink.write_record(&aletheia_egregore::embeddings::embedding_index_identity_record(model))
+            .expect("identity should write");
+    }
+    for record in &records {
+        sink.write_record(record).expect("record should write");
+    }
+    sink.persist_indexes().expect("indexes should persist");
+    drop(sink);
+    records.iter().map(|r| r.id().to_owned()).collect()
+}
+
+#[cfg(feature = "embeddings")]
+fn semantic_query(
+    metadata: &DaemonMetadata,
+    params: &serde_json::Value,
+    as_of: Option<&serde_json::Value>,
+) -> (String, serde_json::Value) {
+    let mut body = serde_json::json!({
+        "request_id": "sem-gate",
+        "verb": "semantic_search",
+        "params": params,
+        "budget": { "timeout_ms": 25_000 },
+    });
+    if let Some(as_of) = as_of {
+        body["as_of"] = as_of.clone();
+    }
+    let res = http_json(metadata, "POST", "/v1/query", &body);
+    let status = res.split_whitespace().nth(1).unwrap_or_default().to_owned();
+    (status, response_json(&res))
+}
+
+#[cfg(feature = "embeddings")]
+fn other_model(dim: usize) -> aletheia_egregore::ir::EmbeddingModel {
+    let mut model = aletheia_egregore::embeddings::default_embedding_model_identity(dim);
+    "fixture/other-model".clone_into(&mut model.name);
+    model
+}
+
+#[cfg(feature = "embeddings")]
+fn pin_between_commits() -> String {
+    thread::sleep(Duration::from_millis(20));
+    let pin = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    thread::sleep(Duration::from_millis(20));
+    pin
+}
+
+/// A legacy store (vector index, no recorded identity) is UNVERIFIABLE over
+/// the daemon exactly as on the local lane — never assumed compatible.
+#[cfg(feature = "embeddings")]
+#[test]
+fn daemon_semantic_search_refuses_unrecorded_identity() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    write_semantic_phase(&data_dir, &[("a", 0.0), ("b", 1.0)], None);
+
+    let mut daemon = start_daemon(&data_dir);
+    let metadata = read_running_metadata(&data_dir);
+    let (status, body) = semantic_query(
+        &metadata,
+        &serde_json::json!({ "query_vector": semantic_vec_at(0.1) }),
+        None,
+    );
+    daemon.stop();
+
+    assert_eq!(status, "422", "{body}");
+    assert_eq!(body["error"]["code"], "embedding_identity_unrecorded");
+    let details = &body["error"]["details"];
+    assert_eq!(details["code"], "embedding_identity_unrecorded", "{body}");
+    assert_eq!(details["index_dimensions"], SEMANTIC_FIXTURE_DIM);
+    assert!(details["remedy"].as_str().is_some_and(|r| !r.is_empty()));
+    assert!(
+        details.get("query_vector").is_none() && !body.to_string().contains("0.0998"),
+        "refusals never echo the query vector: {body}"
+    );
+}
+
+/// Same width, different model: the silent-failure case. A declared identity
+/// that differs from the recorded one is refused with the CLI's exit-10 code
+/// and the differing fields; the matching identity answers, and the answer
+/// discloses where its identity came from.
+#[cfg(feature = "embeddings")]
+#[test]
+fn daemon_semantic_search_gates_on_the_declared_model_identity() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    let recorded = other_model(SEMANTIC_FIXTURE_DIM);
+    write_semantic_phase(&data_dir, &[("a", 0.0), ("b", 1.0)], Some(&recorded));
+
+    let mut daemon = start_daemon(&data_dir);
+    let metadata = read_running_metadata(&data_dir);
+    let vector = semantic_vec_at(0.1);
+    // No declared identity: the daemon assumes the built-in default model,
+    // which did NOT build this index — refused, never ranked.
+    let (assumed_status, assumed) = semantic_query(
+        &metadata,
+        &serde_json::json!({ "query_vector": vector }),
+        None,
+    );
+    // The built-in identity declared explicitly: same refusal.
+    let default_identity =
+        aletheia_egregore::embeddings::default_embedding_model_identity(SEMANTIC_FIXTURE_DIM);
+    let (declared_status, declared) = semantic_query(
+        &metadata,
+        &serde_json::json!({ "query_vector": vector, "query_identity": default_identity }),
+        None,
+    );
+    // The model that built the index answers.
+    let (ok_status, ok) = semantic_query(
+        &metadata,
+        &serde_json::json!({ "query_vector": vector, "query_identity": recorded }),
+        None,
+    );
+    // A declared width that disagrees with the vector is malformed.
+    let (bad_status, bad) = semantic_query(
+        &metadata,
+        &serde_json::json!({ "query_vector": vector, "query_identity": other_model(8) }),
+        None,
+    );
+    daemon.stop();
+
+    for (status, body) in [(&assumed_status, &assumed), (&declared_status, &declared)] {
+        assert_eq!(status, "422", "{body}");
+        assert_eq!(body["error"]["code"], "embedding_model_mismatch");
+        assert_eq!(body["error"]["details"]["code"], "embedding_model_mismatch");
+        assert_eq!(
+            body["error"]["details"]["differing_fields"],
+            serde_json::json!(["name"])
+        );
+        assert_eq!(
+            body["error"]["details"]["indexed_model"]["name"],
+            "fixture/other-model"
+        );
+    }
+    assert_eq!(assumed["error"], declared["error"]);
+
+    assert_eq!(ok_status, "200", "{ok}");
+    assert_eq!(ok["result"]["query_identity_basis"], "declared");
+    assert_eq!(
+        ok["result"]["embedding_provenance"]["query_model"]["name"], "fixture/other-model",
+        "provenance names the identity the gate checked: {ok}"
+    );
+    assert_eq!(semantic_row_ids(&ok["result"]["records"]).len(), 2);
+
+    assert_eq!(bad_status, "400", "{bad}");
+    assert_eq!(bad["error"]["field"], "params.query_identity");
+}
+
+/// `semantic_search` has no valid-time axis: naming one is refused, never
+/// silently answered with the current-state ranking.
+#[cfg(feature = "embeddings")]
+#[test]
+fn daemon_semantic_search_refuses_valid_time() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    build_semantic_fixture_store(&data_dir, 4);
+
+    let mut daemon = start_daemon(&data_dir);
+    let metadata = read_running_metadata(&data_dir);
+    let (status, body) = semantic_query(
+        &metadata,
+        &serde_json::json!({ "query_vector": semantic_vec_at(0.1) }),
+        Some(&serde_json::json!({ "valid_time": "2026-01-01T00:00:00Z" })),
+    );
+    daemon.stop();
+
+    assert_eq!(status, "501", "{body}");
+    assert_eq!(body["error"]["code"], "not_implemented");
+}
+
+/// `as_of.transaction_time` answers as the store knew itself at the instant:
+/// rows written later are invisible, the identity recorded then is the one
+/// gated on (so a store whose identity changed since answers its past for the
+/// model that built it), the answer carries the `tx_as_of` disclosure, and the
+/// distinct empty / malformed outcomes keep their own codes.
+#[cfg(feature = "embeddings")]
+#[test]
+#[allow(clippy::too_many_lines)] // One story: two phases, then every as-of outcome.
+fn daemon_semantic_search_answers_as_of_transaction_time() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    let default_identity =
+        aletheia_egregore::embeddings::default_embedding_model_identity(SEMANTIC_FIXTURE_DIM);
+
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let before_anything = pin_between_commits();
+    let past_ids = write_semantic_phase(
+        &data_dir,
+        &[("past_a", 0.0), ("past_b", 2.0), ("past_c", 4.0)],
+        Some(&default_identity),
+    );
+    let pin = pin_between_commits();
+    // The present: more rows, and the index identity superseded by another
+    // model of the same width (what an in-place re-embed records).
+    let present_ids = write_semantic_phase(
+        &data_dir,
+        &[("now_a", 0.05), ("now_b", 2.05)],
+        Some(&other_model(SEMANTIC_FIXTURE_DIM)),
+    );
+
+    let mut daemon = start_daemon(&data_dir);
+    let metadata = read_running_metadata(&data_dir);
+    let params = serde_json::json!({
+        "query_vector": semantic_vec_at(0.02),
+        "limit": 10,
+        "query_identity": default_identity,
+    });
+    let (present_status, present) = semantic_query(&metadata, &params, None);
+    let as_of = serde_json::json!({ "transaction_time": pin });
+    let (past_status, past) = semantic_query(&metadata, &params, Some(&as_of));
+    let (again_status, again) = semantic_query(&metadata, &params, Some(&as_of));
+    let mut other_params = params.clone();
+    other_params["query_identity"] = serde_json::json!(other_model(SEMANTIC_FIXTURE_DIM));
+    let (other_present_status, _) = semantic_query(&metadata, &other_params, None);
+    let (other_past_status, other_past) = semantic_query(&metadata, &other_params, Some(&as_of));
+    let (empty_status, empty) = semantic_query(
+        &metadata,
+        &params,
+        Some(&serde_json::json!({ "transaction_time": before_anything })),
+    );
+    let (bad_status, bad) = semantic_query(
+        &metadata,
+        &params,
+        Some(&serde_json::json!({ "transaction_time": "yesterday" })),
+    );
+    daemon.stop();
+
+    // The present belongs to the other model: the default identity is refused.
+    assert_eq!(present_status, "422", "{present}");
+    assert_eq!(present["error"]["code"], "embedding_model_mismatch");
+    assert_eq!(other_present_status, "200");
+
+    // The past belongs to the default model, rows and identity alike.
+    assert_eq!(past_status, "200", "{past}");
+    let rows = semantic_row_ids(&past["result"]["records"]);
+    assert_eq!(rows.len(), past_ids.len(), "{past}");
+    for id in &rows {
+        assert!(past_ids.contains(id), "row {id} was written after the pin");
+        assert!(!present_ids.contains(id));
+    }
+    let disclosure = &past["result"]["tx_as_of"];
+    assert_eq!(disclosure["tx_as_of"], pin.as_str(), "{past}");
+    assert_eq!(disclosure["clock"], "store_commit_clock");
+    assert!(disclosure["temporal_snapshots"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        disclosure["disclaimer"]
+            .as_str()
+            .is_some_and(|d| d.contains("historical lead"))
+    );
+    assert!(past["result"]["confidence"].is_object());
+    assert_eq!(
+        past["result"]["embedding_provenance"]["index_model"],
+        serde_json::json!(default_identity),
+        "the provenance names the identity recorded AT the instant: {past}"
+    );
+    assert_eq!(past["result"]["embedding_provenance"]["model_match"], true);
+
+    // Deterministic: the same pin answers byte-identically.
+    assert_eq!(again_status, "200");
+    let strip = |mut body: serde_json::Value| {
+        body["request_id"] = serde_json::Value::Null;
+        body
+    };
+    assert_eq!(strip(again), strip(past.clone()));
+
+    // The model that built the PRESENT never built the past.
+    assert_eq!(other_past_status, "422", "{other_past}");
+    assert_eq!(other_past["error"]["code"], "embedding_model_mismatch");
+
+    // Before anything was embedded: the distinct as-of empty code.
+    assert_eq!(empty_status, "422", "{empty}");
+    assert_eq!(empty["error"]["code"], "semantic_index_absent_as_of");
+
+    // A malformed instant is a field-level bad request, never a current read.
+    assert_eq!(bad_status, "400", "{bad}");
+    assert_eq!(bad["error"]["field"], "as_of.transaction_time");
 }

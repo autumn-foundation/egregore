@@ -528,6 +528,104 @@ pub const TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE: &str = "temporal_index_coverage
 /// `semantic_index_absent`, which describes the store as it is NOW.
 pub const SEMANTIC_INDEX_ABSENT_AS_OF_CODE: &str = "semantic_index_absent_as_of";
 
+/// The clock a transaction-time semantic answer is pinned on: the store's own
+/// commit clock, NOT record-body `transaction_time`/`ingested_at` fields.
+pub const TX_AS_OF_CLOCK: &str = "store_commit_clock";
+
+/// Fixed disclaimer carried on every transaction-time semantic answer, on
+/// every transport (local CLI, `--daemon`, MCP `search_code`).
+pub const TX_AS_OF_DISCLAIMER: &str = "ranked by AletheiaDB's temporal vector index as of this instant on the store's commit clock; rows, tombstones, repository attribution, and the recorded embedding-model identity are all read as the store held them then; a past answer is a historical lead, never a claim about the current code";
+
+/// The disclosure that leads every transaction-time semantic answer.
+///
+/// Says which instant the answer is pinned to, on which clock, and how much
+/// history the temporal vector index rebuilt — so a consumer can never mistake
+/// an as-of answer for a current-state one. One type for every transport: the
+/// daemon stamps it on the `semantic_search` result and the CLI re-serializes
+/// it through this struct, so the field order is byte-identical either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxAsOfDisclosure {
+    /// The requested instant, normalized to UTC with microsecond precision
+    /// (the engine commit clock's resolution).
+    pub tx_as_of: String,
+    /// Always [`TX_AS_OF_CLOCK`].
+    pub clock: String,
+    /// Snapshots the temporal vector index holds after its rebuild from history.
+    pub temporal_snapshots: usize,
+    /// Always [`TX_AS_OF_DISCLAIMER`].
+    pub disclaimer: String,
+}
+
+impl TxAsOfDisclosure {
+    /// The disclosure for an answer pinned at `as_of` over a temporal index
+    /// holding `temporal_snapshots` snapshots.
+    #[must_use]
+    pub fn new(as_of: chrono::DateTime<chrono::Utc>, temporal_snapshots: usize) -> Self {
+        Self {
+            tx_as_of: format_tx_as_of(as_of),
+            clock: TX_AS_OF_CLOCK.to_owned(),
+            temporal_snapshots,
+            disclaimer: TX_AS_OF_DISCLAIMER.to_owned(),
+        }
+    }
+}
+
+/// Normalizes a transaction-time pin to the form every disclosure and
+/// diagnostic echoes: UTC, microsecond precision, `Z` suffix.
+#[must_use]
+pub fn format_tx_as_of(as_of: chrono::DateTime<chrono::Utc>) -> String {
+    as_of.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// Parses a transaction-time pin (RFC 3339, surrounding whitespace ignored)
+/// into UTC. `None` for anything else; callers own their invalid-input
+/// envelope.
+#[must_use]
+pub fn parse_tx_as_of_instant(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|parsed| parsed.with_timezone(&chrono::Utc))
+}
+
+/// The `temporal_index_coverage_exceeded` error object.
+///
+/// Without the `{"ok": false}` wrapper: the store held embedded nodes at the
+/// instant, but the temporal vector index rebuilt from history holds no
+/// vectors there. One builder for every transport so the refusal reads identically.
+#[must_use]
+pub fn temporal_coverage_exceeded_error(
+    tx_as_of: &str,
+    temporal_snapshots: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "code": TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE,
+        "tx_as_of": tx_as_of,
+        "temporal_snapshots": temporal_snapshots,
+        "message": "the store held embedded nodes at this instant, but the temporal vector index rebuilt from history holds no vectors there: it snapshots only the newest vector-changing commits and skips history that left the hot tier or whose vectors no longer fit the current index; choose a later instant"
+    })
+}
+
+/// The distinct nonzero exit code `eg query semantic` uses for a semantic
+/// refusal code, or `None` for a code that is not one of them.
+///
+/// Lets a transport that receives a refusal by CODE (the daemon's
+/// `error.details`, an MCP envelope) end the CLI exactly as the local lane
+/// would. Covers every code [`IndexCompatibility::code`] can return plus
+/// [`TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE`]; a new refusal must be added here
+/// with its own code (the unit tests pin the mapping to `IndexCompatibility`).
+#[must_use]
+pub fn semantic_refusal_exit_code(code: &str) -> Option<i32> {
+    match code {
+        "embedding_identity_unrecorded" => Some(EMBEDDING_IDENTITY_UNRECORDED_EXIT_CODE),
+        "embedding_identity_ambiguous" => Some(EMBEDDING_IDENTITY_AMBIGUOUS_EXIT_CODE),
+        "embedding_dimension_mismatch" => Some(EMBEDDING_DIMENSION_MISMATCH_EXIT_CODE),
+        "embedding_model_mismatch" => Some(EMBEDDING_MODEL_MISMATCH_EXIT_CODE),
+        "semantic_index_unreadable" => Some(SEMANTIC_INDEX_UNREADABLE_EXIT_CODE),
+        TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE => Some(TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE),
+        _ => None,
+    }
+}
+
 /// Operator remedy carried by every identity refusal.
 ///
 /// Points at `eg re-embed` or re-ingest, never at editing the store: the store
@@ -2069,6 +2167,115 @@ mod index_identity_tests {
 // and a query/index identity mismatch is reported explicitly (never a silently
 // incomparable score).
 // ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tx_as_of_transport_tests {
+    use super::*;
+
+    fn model(name: &str, dim: u32) -> EmbeddingModel {
+        EmbeddingModel {
+            provider: "p".to_owned(),
+            name: name.to_owned(),
+            version: "1".to_owned(),
+            dim,
+            content_hash: "h".to_owned(),
+        }
+    }
+
+    /// Every refusal `IndexCompatibility` can produce maps to the SAME exit
+    /// code through its code string, so a transport that only sees the code
+    /// (`--daemon`, MCP) ends exactly like the local lane.
+    #[test]
+    fn refusal_exit_code_matches_every_compatibility_verdict() {
+        let q = model("q", 4);
+        let verdicts = [
+            IndexCompatibility::IndexUnreadable {
+                artifacts: vec![],
+                indexed: vec![],
+                query: q.clone(),
+            },
+            IndexCompatibility::IdentityUnrecorded {
+                index_dimensions: 4,
+                query: q.clone(),
+            },
+            IndexCompatibility::IdentityAmbiguous {
+                indexed: vec![model("a", 4), model("b", 4)],
+                query: q.clone(),
+            },
+            IndexCompatibility::DimensionMismatch {
+                index_dimensions: 8,
+                query_dimensions: 4,
+                indexed: vec![],
+                query: q.clone(),
+            },
+            IndexCompatibility::ModelMismatch {
+                indexed: model("a", 4),
+                query: q,
+                differing_fields: vec!["name"],
+            },
+        ];
+        for verdict in &verdicts {
+            let code = verdict.code().expect("refusal has a code");
+            assert_eq!(
+                semantic_refusal_exit_code(code),
+                verdict.exit_code(),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            semantic_refusal_exit_code(TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE),
+            Some(TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE)
+        );
+    }
+
+    /// Non-refusal codes (absent index, empty as-of, transport codes) are
+    /// never mistaken for a refusal.
+    #[test]
+    fn non_refusal_codes_have_no_refusal_exit_code() {
+        for code in [
+            "missing_semantic_index",
+            "semantic_index_absent",
+            SEMANTIC_INDEX_ABSENT_AS_OF_CODE,
+            "incompatible_embedding_dimension",
+            "bad_request",
+            "",
+        ] {
+            assert_eq!(semantic_refusal_exit_code(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn tx_as_of_parses_and_normalizes_to_utc_micros() {
+        let parsed = parse_tx_as_of_instant("  2026-12-01T01:02:03+01:00 ").expect("valid");
+        assert_eq!(format_tx_as_of(parsed), "2026-12-01T00:02:03.000000Z");
+        assert!(parse_tx_as_of_instant("yesterday").is_none());
+        assert!(parse_tx_as_of_instant("").is_none());
+        assert!(parse_tx_as_of_instant("2026-12-01").is_none());
+    }
+
+    #[test]
+    fn disclosure_round_trips_and_carries_fixed_clock_and_disclaimer() {
+        let at = parse_tx_as_of_instant("2026-12-01T00:00:00Z").expect("valid");
+        let disclosure = TxAsOfDisclosure::new(at, 3);
+        assert_eq!(disclosure.clock, TX_AS_OF_CLOCK);
+        assert_eq!(disclosure.disclaimer, TX_AS_OF_DISCLAIMER);
+        assert_eq!(disclosure.temporal_snapshots, 3);
+        let json = serde_json::to_string(&disclosure).expect("serializes");
+        // Field order is the wire contract the CLI prints byte-for-byte.
+        assert!(json.starts_with(r#"{"tx_as_of":"2026-12-01T00:00:00.000000Z","clock":"#));
+        let back: TxAsOfDisclosure = serde_json::from_str(&json).expect("round-trips");
+        assert_eq!(back, disclosure);
+    }
+
+    #[test]
+    fn coverage_error_names_code_instant_and_snapshots() {
+        let error = temporal_coverage_exceeded_error("2026-12-01T00:00:00.000000Z", 7);
+        assert_eq!(error["code"], TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE);
+        assert_eq!(error["tx_as_of"], "2026-12-01T00:00:00.000000Z");
+        assert_eq!(error["temporal_snapshots"], 7);
+        assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+}
+
 #[cfg(test)]
 mod provenance_tests {
     use super::*;

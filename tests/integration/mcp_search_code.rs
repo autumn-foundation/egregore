@@ -36,9 +36,9 @@ use aletheia_egregore::{
     daemon::DaemonQueryRejection,
     ir::{GraphRecord, SourceSpan, stable_id},
     mcp::{
-        EgregoreMcpServer, SearchCodeArgs, search_code_effective_limit,
-        search_code_rejection_error, tool_search_code_from_verb_result,
-        tool_search_code_with_vector,
+        EgregoreMcpServer, SearchCodeArgs, SearchCodeTarget, search_code_effective_limit,
+        search_code_rejection_error, search_code_tx_as_of, tool_search_code_from_verb_result,
+        tool_search_code_with_vector, tool_search_code_with_vector_at,
     },
 };
 use rmcp::{ServerHandler as _, handler::server::wrapper::Parameters};
@@ -87,6 +87,7 @@ fn empty_query_returns_missing_argument_envelope() {
             data_dir: Some("/nonexistent-data-dir".to_owned()),
             limit: None,
             repo_path: None,
+            tx_as_of: None,
         }));
         let payload: Value =
             serde_json::from_str(&raw).expect("search_code must return a JSON payload");
@@ -146,6 +147,7 @@ fn missing_daemon_returns_stable_daemon_envelope() {
         data_dir: Some("/nonexistent-data-dir-search-code".to_owned()),
         limit: None,
         repo_path: None,
+        tx_as_of: None,
     }));
     let payload: Value =
         serde_json::from_str(&raw).expect("search_code must return a JSON payload");
@@ -164,6 +166,7 @@ fn rejection(code: &str) -> DaemonQueryRejection {
         code: code.to_owned(),
         message: format!("daemon said: {code}"),
         candidates: None,
+        details: None,
     }
 }
 
@@ -456,6 +459,18 @@ fn semantic_vec_at(theta: f32) -> Vec<f32> {
     ]
 }
 
+/// Records the vector index's embedding-model identity, as every real
+/// `--embed` ingest does (issue #104): the built-in default model at the
+/// fixture width. Without it the daemon's identity gate (#59/#53) refuses
+/// the store as `embedding_identity_unrecorded`, exactly like the local lane.
+#[cfg(feature = "embeddings")]
+fn write_default_identity(sink: &mut EmbeddedAletheiaSink) {
+    let model =
+        aletheia_egregore::embeddings::default_embedding_model_identity(SEMANTIC_FIXTURE_DIM);
+    sink.write_record(&aletheia_egregore::embeddings::embedding_index_identity_record(&model))
+        .expect("fixture embedding identity should write");
+}
+
 /// Builds a semantic-enabled fixture store with `count` embeddable symbol
 /// records carrying distinct synthetic vectors, persists the vector index,
 /// and returns the store's symbol records in creation order. The store is
@@ -492,6 +507,7 @@ fn build_semantic_fixture_store(data_dir: &Path, count: usize) -> Vec<GraphRecor
     let mut sink =
         EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, SEMANTIC_FIXTURE_DIM)
             .expect("semantic fixture store should open");
+    write_default_identity(&mut sink);
     for record in &records {
         sink.write_record(record)
             .expect("fixture semantic record should write");
@@ -809,6 +825,7 @@ fn indexed_but_empty_store_returns_no_match_envelope() {
         let mut sink =
             EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, SEMANTIC_FIXTURE_DIM)
                 .expect("empty-index store should open");
+        write_default_identity(&mut sink);
         let record = GraphRecord::symbol(
             stable_id(&["node", "symbol", "src/lib.rs", "unembedded"]),
             "function",
@@ -918,4 +935,143 @@ fn repeated_queries_are_byte_identical() {
         first, second,
         "repeated runs on an unchanged store must be byte-identical"
     );
+}
+
+// ── #59/#53: the #104 identity gate and tx_as_of over search_code ───────────
+
+/// `tx_as_of` is validated before any daemon or model I/O: blank is absent,
+/// a valid instant is normalized exactly as the CLI echoes it, anything else
+/// is the stable `invalid_timestamp` envelope.
+#[test]
+fn tx_as_of_is_validated_and_normalized_before_io() {
+    assert_eq!(search_code_tx_as_of(None), Ok(None));
+    assert_eq!(search_code_tx_as_of(Some("   ")), Ok(None));
+    assert_eq!(
+        search_code_tx_as_of(Some("2026-12-01T01:00:00+01:00")),
+        Ok(Some("2026-12-01T00:00:00.000000Z".to_owned()))
+    );
+    let err = search_code_tx_as_of(Some("yesterday\u{1b}[31m")).expect_err("malformed");
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"]["code"], "invalid_timestamp");
+    assert_eq!(err["error"]["field"], "tx_as_of");
+    assert!(
+        !err.to_string().contains('\u{1b}'),
+        "the echoed value is control-sanitized: {err}"
+    );
+}
+
+/// A malformed `tx_as_of` on the rmcp method fails before the daemon probe
+/// (no daemon exists here, so reaching it would say `daemon_not_running`).
+#[test]
+fn search_code_method_rejects_malformed_tx_as_of_first() {
+    let server = EgregoreMcpServer::new(PathBuf::from(".egregore"));
+    let raw = server.search_code(Parameters(SearchCodeArgs {
+        query: Some("retry loop".to_owned()),
+        data_dir: Some("/nonexistent-data-dir-tx".to_owned()),
+        limit: None,
+        repo_path: None,
+        tx_as_of: Some("not-a-time".to_owned()),
+    }));
+    let payload: Value = serde_json::from_str(&raw).expect("valid JSON");
+    assert_eq!(payload["error"]["code"], "invalid_timestamp", "{payload}");
+}
+
+/// A daemon refusal that carries the CLI's refusal object is forwarded
+/// verbatim — one vocabulary, one field set, on both transports.
+#[test]
+fn identity_refusal_details_are_forwarded_verbatim() {
+    let details = json!({
+        "code": "embedding_model_mismatch",
+        "message": "same dim, different model",
+        "remedy": "re-embed",
+        "differing_fields": ["name"],
+    });
+    let rejection = DaemonQueryRejection {
+        code: "embedding_model_mismatch".to_owned(),
+        message: "daemon message".to_owned(),
+        candidates: None,
+        details: Some(details.clone()),
+    };
+    assert_eq!(
+        search_code_rejection_error(&rejection),
+        json!({ "ok": false, "error": details })
+    );
+    // Unrecognized detail codes are never forwarded as a refusal.
+    let odd = DaemonQueryRejection {
+        code: "bad_request".to_owned(),
+        message: "nope".to_owned(),
+        candidates: None,
+        details: Some(json!({ "code": "something_else" })),
+    };
+    assert_eq!(
+        search_code_rejection_error(&odd)["error"]["code"],
+        "bad_request"
+    );
+}
+
+/// Live: a store indexed by another model of the same width is refused with
+/// `embedding_model_mismatch` (the CLI's exit-10 refusal), never ranked; the
+/// matching identity answers; a pin before the store existed is the distinct
+/// as-of empty code; a valid pin carries the `tx_as_of` disclosure.
+#[cfg(feature = "embeddings")]
+#[test]
+fn live_tool_gates_identity_and_answers_as_of() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    thread::sleep(Duration::from_millis(20));
+    let before = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    thread::sleep(Duration::from_millis(20));
+    build_semantic_fixture_store(&data_dir, 6);
+    thread::sleep(Duration::from_millis(20));
+    let after = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
+    let _daemon = start_daemon(&data_dir);
+    let repo_path = temp.path().to_path_buf();
+    let vector = query_theta(1, 6);
+    let default_identity =
+        aletheia_egregore::embeddings::default_embedding_model_identity(SEMANTIC_FIXTURE_DIM);
+    let mut other = default_identity.clone();
+    "fixture/other-model".clone_into(&mut other.name);
+    let run = |tx: Option<&str>, identity: &aletheia_egregore::ir::EmbeddingModel| {
+        tool_search_code_with_vector_at(
+            &SearchCodeTarget {
+                data_dir: &data_dir,
+                repo_path: &repo_path,
+                tx_as_of: tx,
+            },
+            "q",
+            5,
+            &vector,
+            identity,
+        )
+    };
+
+    let refused = run(None, &other);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "embedding_model_mismatch");
+    assert_eq!(refused["error"]["differing_fields"], json!(["name"]));
+    assert!(refused["error"]["remedy"].is_string());
+
+    let current = run(None, &default_identity);
+    assert_eq!(current["ok"], true, "{current}");
+    assert!(current.get("tx_as_of").is_none());
+
+    let past = run(Some(&after), &default_identity);
+    assert_eq!(past["ok"], true, "{past}");
+    assert_eq!(past["tx_as_of"]["tx_as_of"], after.as_str());
+    assert_eq!(past["tx_as_of"]["clock"], "store_commit_clock");
+    let ids = |payload: &Value| -> Vec<Value> {
+        payload["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .map(|m| m["record_id"].clone())
+            .collect()
+    };
+    assert_eq!(ids(&past), ids(&current), "nothing changed since the pin");
+
+    let empty = run(Some(&before), &default_identity);
+    assert_eq!(empty["ok"], false, "{empty}");
+    assert_eq!(empty["error"]["code"], "semantic_index_absent_as_of");
 }

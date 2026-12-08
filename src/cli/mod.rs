@@ -2335,9 +2335,11 @@ pub(crate) enum QuerySubcommand {
         /// Defaults to the built-in model. The store's `#104` vector-index
         /// identity must match the resolved model; otherwise the query is
         /// refused — e.g. after `eg re-embed --model <m>`, query with
-        /// `--embed-model <m>`.
+        /// `--embed-model <m>`. With `--daemon` the model is resolved and run
+        /// locally and its identity is sent with the query vector, so the
+        /// daemon applies the same gate.
         #[cfg(feature = "embeddings")]
-        #[arg(long, conflicts_with = "daemon")]
+        #[arg(long)]
         embed_model: Option<String>,
         /// Answer as the store knew it at this RFC 3339 instant on its own
         /// commit clock (transaction time).
@@ -2349,10 +2351,11 @@ pub(crate) enum QuerySubcommand {
         /// `semantic_index_absent_as_of` when the store held no embedded nodes
         /// then; exit 15 `temporal_index_coverage_exceeded` when it did but the
         /// temporal index cannot reach back that far; exit 1
-        /// `invalid_timestamp` for a malformed instant. Not supported with
-        /// `--daemon`.
+        /// `invalid_timestamp` for a malformed instant. With `--daemon` the
+        /// daemon answers from a private copy of the store it serves, with the
+        /// same outcomes and exit codes.
         #[cfg(feature = "embeddings")]
-        #[arg(long, conflicts_with = "daemon")]
+        #[arg(long)]
         tx_as_of: Option<String>,
     },
     /// Find symbols semantically similar to a given symbol (issue #154).
@@ -9364,7 +9367,15 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 // `--under` conflicts with `--daemon` at the CLI layer (scoped
                 // retrieval is a local-CLI surface for this slice, issue #198),
                 // so the daemon path never receives a scope prefix.
-                query_semantic_via_daemon(&query, &data_dir, limit, repo.as_deref(), format)
+                query_semantic_via_daemon(
+                    &query,
+                    &data_dir,
+                    limit,
+                    repo.as_deref(),
+                    format,
+                    embed_model.as_deref(),
+                    tx_as_of.as_deref(),
+                )
             } else {
                 query_semantic(
                     &query,

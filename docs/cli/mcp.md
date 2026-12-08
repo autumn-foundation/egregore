@@ -252,9 +252,20 @@ with the default local model and ranks it through the daemon's
 (`confidence_band`, `selection_threshold`, `selection_basis`), the issue #243
 `embedding_provenance` envelope (query/index model identity, metric, index
 fingerprint, model-match verdict), and the issue #221 `confidence` verdict.
-Requires a running daemon and a store ingested with `--embed`.
+Requires a running daemon and a store ingested with `--embed`. The daemon
+applies the same issue #104 vector-space gate as `eg query semantic` against the
+built-in model's identity (#59/#53): a store indexed by a different model is
+refused, never ranked.
 
-Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string }`
+Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string, "tx_as_of"?: string }`
+
+`tx_as_of` (#59/#53) is an RFC 3339 instant: the answer is the ranking as the
+store knew it then on its own commit clock, exactly like
+`eg query semantic --tx-as-of`, and the payload gains a `tx_as_of` disclosure
+object (`tx_as_of` normalized to UTC microseconds, `clock:
+"store_commit_clock"`, `temporal_snapshots`, `disclaimer`). A malformed instant
+is rejected with `invalid_timestamp` (field `tx_as_of`) before any daemon
+contact or model load.
 
 `limit` defaults to 10 (the `eg query semantic` default) and is clamped to
 100, the daemon verb's ceiling. An empty query is rejected with the stable
@@ -262,7 +273,8 @@ Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit
 
 Stable `ok: true` fields: `query` (echoed), `limit` (effective),
 `matches` (ranked rows, daemon order), `embedding_provenance`,
-`confidence`, `compatibility_note`, `freshness`. An index with no vectors
+`confidence`, `compatibility_note`, `freshness`, and `tx_as_of` when
+requested. An index with no vectors
 clearing the relevance floor is a successful, explicitly-empty answer
 (`matches: []` with a `no_semantic_matches` message) — never a fabricated
 record.
@@ -271,7 +283,12 @@ Stable error codes: `missing_semantic_index` (structural-only store, never
 `--embed`ed — re-ingest to enable search), `semantic_index_unreadable`
 (present but damaged index, refused as data loss, never misreported as
 "never embedded"), `embedding_dimension_mismatch` (the issue #104 refusal:
-query embedding width disagrees with the index), `embeddings_unavailable`
+query embedding width disagrees with the index), `embedding_identity_unrecorded`,
+`embedding_identity_ambiguous`, `embedding_model_mismatch` (the rest of the #104
+gate — each envelope is the CLI's refusal object verbatim, with `remedy` and
+the allow-listed identity fields), `semantic_index_absent_as_of` and
+`temporal_index_coverage_exceeded` (with `tx_as_of`), `invalid_timestamp`,
+`embeddings_unavailable`
 (the build lacks the `embeddings` feature or the model failed to load), plus
 the daemon codes below.
 

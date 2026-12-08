@@ -230,6 +230,10 @@ pub struct SearchCodeArgs {
     /// (default: the MCP server's current directory, mirroring
     /// `eg freshness`'s default `.`).
     pub repo_path: Option<String>,
+    /// Answer as the store knew it at this RFC 3339 instant on its own commit
+    /// clock (transaction time), mirroring `eg query semantic --tx-as-of`.
+    /// Optional; blank counts as absent.
+    pub tx_as_of: Option<String>,
 }
 
 /// Arguments for the `symbol_at` tool: temporal symbol lookup (issue #181).
@@ -586,10 +590,15 @@ impl EgregoreMcpServer {
             embedded vector index, returning the same ranked matches as \
             `eg query semantic` (record_id, score, name, repo_relative_path, \
             span, plus the embedding-provenance envelope and the confidence \
-            verdict). Arguments: query (required, non-empty), data_dir \
-            (optional store path), limit (optional, default 10, max 100). \
-            Requires a running daemon (`eg daemon`) and a store ingested \
-            with --embed. Read-only and deterministic.")]
+            verdict). The daemon applies the same embedding-model \
+            compatibility gate as the CLI: a store indexed by a different \
+            model is refused with the CLI's refusal code, never ranked. \
+            Arguments: query (required, non-empty), data_dir (optional store \
+            path), limit (optional, default 10, max 100), tx_as_of (optional \
+            RFC 3339 instant: answer as the store knew it then, mirroring \
+            `eg query semantic --tx-as-of`). Requires a running daemon \
+            (`eg daemon`) and a store ingested with --embed. Read-only and \
+            deterministic.")]
     #[must_use]
     pub fn search_code(&self, Parameters(args): Parameters<SearchCodeArgs>) -> String {
         let trimmed = args.query.as_deref().map(str::trim).unwrap_or_default();
@@ -597,6 +606,11 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("query");
             return serde_json::to_string(&err).unwrap_or_default();
         }
+        // A malformed instant fails before any daemon or model I/O.
+        let tx_as_of = match search_code_tx_as_of(args.tx_as_of.as_deref()) {
+            Ok(tx_as_of) => tx_as_of,
+            Err(err) => return serde_json::to_string(&err).unwrap_or_default(),
+        };
         #[cfg(feature = "embeddings")]
         {
             let data_dir = opt_data_dir(args.data_dir.as_deref(), &self.default_data_dir);
@@ -624,12 +638,26 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
                 }
             };
-            let payload =
-                tool_search_code_with_vector(&data_dir, &repo_path, trimmed, limit, &query_vector);
+            // The identity of the embedder that produced the vector (the
+            // built-in model, at the measured width): the daemon gates on it.
+            let query_identity =
+                crate::embeddings::default_embedding_model_identity(query_vector.len());
+            let payload = tool_search_code_with_vector_at(
+                &SearchCodeTarget {
+                    data_dir: &data_dir,
+                    repo_path: &repo_path,
+                    tx_as_of: tx_as_of.as_deref(),
+                },
+                trimmed,
+                limit,
+                &query_vector,
+                &query_identity,
+            );
             serde_json::to_string(&payload).unwrap_or_default()
         }
         #[cfg(not(feature = "embeddings"))]
         {
+            let _ = tx_as_of;
             serde_json::to_string(&json!({
                 "ok": false,
                 "error": {
@@ -1787,12 +1815,72 @@ pub fn tool_search_code_with_vector(
     limit: usize,
     query_vector: &[f32],
 ) -> Value {
-    let client = match DaemonClient::from_data_dir(data_dir) {
+    tool_search_code_with_vector_at(
+        &SearchCodeTarget {
+            data_dir,
+            repo_path,
+            tx_as_of: None,
+        },
+        query,
+        limit,
+        query_vector,
+        &crate::embeddings::default_embedding_model_identity(query_vector.len()),
+    )
+}
+
+/// Where a `search_code` query runs.
+///
+/// The store, the working tree the freshness verdict is computed against, and
+/// an optional transaction-time pin (already validated and normalized by
+/// [`search_code_tx_as_of`]).
+#[derive(Debug, Clone, Copy)]
+pub struct SearchCodeTarget<'a> {
+    /// The store the daemon serves.
+    pub data_dir: &'a Path,
+    /// Working tree for the freshness verdict.
+    pub repo_path: &'a Path,
+    /// RFC 3339 transaction-time pin, or `None` for the current store.
+    pub tx_as_of: Option<&'a str>,
+}
+
+/// [`tool_search_code_with_vector`] with an explicit query-embedder identity
+/// and an optional transaction-time pin (#59/#53).
+///
+/// The identity is sent as `params.query_identity`, so the daemon applies the
+/// full #104 vector-space gate (not just a dimension check); a refusal comes
+/// back as the CLI's own refusal object (see [`search_code_rejection_error`]).
+/// With a pin, the daemon answers as the store knew it at that instant and
+/// the payload carries the `tx_as_of` disclosure.
+///
+/// Performs daemon I/O.
+#[must_use]
+pub fn tool_search_code_with_vector_at(
+    target: &SearchCodeTarget<'_>,
+    query: &str,
+    limit: usize,
+    query_vector: &[f32],
+    query_identity: &crate::ir::EmbeddingModel,
+) -> Value {
+    let client = match DaemonClient::from_data_dir(target.data_dir) {
         Ok(c) => c,
         Err(e) => return daemon_error(&e.to_string()),
     };
-    let params = json!({ "query_vector": query_vector, "limit": limit });
-    let result = match client.query_verb_raw("semantic_search", &params, None) {
+    let params = json!({
+        "query_vector": query_vector,
+        "limit": limit,
+        "query_identity": query_identity,
+    });
+    let as_of = target
+        .tx_as_of
+        .map(|instant| json!({ "transaction_time": instant }));
+    let result = match client.query_verb_raw_with_budget(
+        "semantic_search",
+        &params,
+        as_of.as_ref(),
+        target
+            .tx_as_of
+            .map(|_| crate::daemon::SEMANTIC_AS_OF_BUDGET_MS),
+    ) {
         Ok(result) => result,
         Err(e) => {
             if let Some(rejection) = e.downcast_ref::<DaemonQueryRejection>() {
@@ -1806,8 +1894,48 @@ pub fn tool_search_code_with_vector(
         Ok(r) => r,
         Err(e) => return daemon_error(&e.to_string()),
     };
-    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
+    stamp_freshness_on_payload(
+        &mut payload,
+        &records,
+        target.repo_path,
+        Some(target.data_dir),
+    );
     payload
+}
+
+/// Validates `search_code`'s optional `tx_as_of` (#59/#53).
+///
+/// Blank or absent → `Ok(None)` (the current store). A valid RFC 3339 instant
+/// → `Ok(Some(..))`, normalized to UTC with microsecond precision exactly as
+/// `eg query semantic --tx-as-of` echoes it. Anything else → the stable
+/// `invalid_timestamp` envelope, with the offending value control-sanitized
+/// and length-capped.
+///
+/// Pure: performs no I/O, so the tool validates before any daemon contact or
+/// model load.
+///
+/// # Errors
+///
+/// Returns the `invalid_timestamp` envelope for a malformed instant.
+pub fn search_code_tx_as_of(tx_as_of: Option<&str>) -> Result<Option<String>, Value> {
+    let Some(raw) = tx_as_of.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    crate::embeddings::parse_tx_as_of_instant(raw)
+        .map(|instant| Some(crate::embeddings::format_tx_as_of(instant)))
+        .ok_or_else(|| {
+            json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_timestamp",
+                    "field": "tx_as_of",
+                    "message": format!(
+                        "tx_as_of must be an RFC 3339 instant, e.g. 2026-12-01T00:00:00Z (got `{}`)",
+                        crate::embeddings::bounded_identity_field(raw)
+                    ),
+                }
+            })
+        })
 }
 
 // ── Record → JSON helpers ─────────────────────────────────────────────────────
@@ -2145,6 +2273,12 @@ pub fn search_code_effective_limit(limit: Option<u64>) -> usize {
 /// Maps a daemon `semantic_search` rejection to the tool's stable error
 /// envelope (issue #182).
 ///
+/// - A rejection whose `details` carry a recognized semantic refusal code
+///   (#59/#53: the daemon's #104 gate — `embedding_identity_unrecorded`,
+///   `embedding_identity_ambiguous`, `embedding_dimension_mismatch`,
+///   `embedding_model_mismatch`, `semantic_index_unreadable` — or
+///   `temporal_index_coverage_exceeded`) forwards that object verbatim: it is
+///   the exact refusal `eg query semantic` prints for the same store.
 /// - `missing_semantic_index` (structural-only store, never `--embed`ed) and
 ///   `semantic_index_unreadable` (damaged index, issue #489) keep the
 ///   daemon's stable codes; the former carries the re-ingest remedy.
@@ -2158,6 +2292,19 @@ pub fn search_code_effective_limit(limit: Option<u64>) -> usize {
 /// Pure: performs no I/O.
 #[must_use]
 pub fn search_code_rejection_error(rejection: &DaemonQueryRejection) -> Value {
+    // The daemon's #104 gate (and the transaction-time coverage refusal)
+    // carries the CLI's own refusal object in `error.details`: forward it
+    // verbatim so the tool and `eg query semantic` speak one vocabulary with
+    // one set of fields. Only a recognized refusal code is forwarded.
+    if let Some(details) = rejection.details.as_ref()
+        && details
+            .get("code")
+            .and_then(Value::as_str)
+            .and_then(crate::embeddings::semantic_refusal_exit_code)
+            .is_some()
+    {
+        return json!({ "ok": false, "error": details });
+    }
     match rejection.code.as_str() {
         "missing_semantic_index" => json!({
             "ok": false,
@@ -2254,8 +2401,13 @@ pub fn tool_search_code_from_verb_result(query: &str, limit: usize, result: &Val
         "matches": matches,
         "embedding_provenance": result.get("embedding_provenance").unwrap_or(&Value::Null),
         "confidence": result.get("confidence").unwrap_or(&Value::Null),
-        "compatibility_note": "daemon-path embeddings are embedded with the daemon build's model; for the local-CLI compatibility gate (identity + dimension checks, issue #104), use `eg query semantic` against the same store",
+        "compatibility_note": "the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, exactly as `eg query semantic` does; an incompatible store is refused, never ranked",
     });
+    // A transaction-time answer leads with its disclosure (#59/#53) so it can
+    // never be mistaken for a current-state one.
+    if let Some(disclosure) = result.get("tx_as_of") {
+        payload["tx_as_of"] = disclosure.clone();
+    }
     if empty {
         payload["message"] = Value::from(
             "no_semantic_matches: no records in the semantic index cleared the relevance floor",
