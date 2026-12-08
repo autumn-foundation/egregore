@@ -2656,10 +2656,21 @@ fn package_scoped_query_does_not_mutate_the_store() {
         after_scoped.keys().collect::<BTreeSet<_>>(),
         "a scoped query must create or remove no store file"
     );
+    // Which `indexes/` files an open rewrites differs between two IDENTICAL
+    // unscoped reads (measured: the interner on one open, the manifest on
+    // another), so index files cannot be compared run to run without making
+    // this test order- and timing-dependent. They are the store's own
+    // open-time rewrite, conceded above; everything else must hold.
+    let is_index = |path: &String| path.starts_with("indexes/");
+    let touched_by_unscoped: BTreeSet<&String> = touched_by_unscoped
+        .into_iter()
+        .filter(|path| !is_index(path))
+        .collect();
     let touched_by_scoped: BTreeSet<&String> = after_scoped
         .iter()
         .filter(|(path, bytes)| after_unscoped.get(*path) != Some(*bytes))
         .map(|(path, _)| path)
+        .filter(|path| !is_index(path))
         .collect();
     assert!(
         touched_by_scoped.is_subset(&touched_by_unscoped),

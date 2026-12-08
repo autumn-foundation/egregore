@@ -460,7 +460,7 @@ pub(crate) fn query_transitive_callees_cmd(
                     names.insert(id.as_str(), n.as_str());
                 }
             }
-            println!(
+            text_line!(
                 "transitive callees of {} ({target_id}) max_depth={} total={} unresolved={} — reachability leads, not proof of breakage",
                 target_name.as_deref().unwrap_or("?"),
                 ctx.max_depth,
@@ -484,7 +484,7 @@ pub(crate) fn query_transitive_callees_cmd(
                 let res = row
                     .path_resolution
                     .map_or_else(String::new, |r| format!(" [resolution={r}]"));
-                println!(
+                text_line!(
                     "{}{location} hop={} via {chain}{res}",
                     row.name.unwrap_or("?"),
                     row.hop,
@@ -495,7 +495,7 @@ pub(crate) fn query_transitive_callees_cmd(
                     row.span
                         .map_or_else(|| format!(" {p}"), |s| format!(" {p}:{}", s.start_line))
                 });
-                println!(
+                text_line!(
                     "unresolved {} {}{location} ({})",
                     row.relation,
                     row.name.unwrap_or(row.target_record_id),
@@ -503,9 +503,10 @@ pub(crate) fn query_transitive_callees_cmd(
                 );
             }
             if let Some(t) = &ctx.truncation {
-                println!(
+                text_line!(
                     "truncated at max_depth={}: {} reachable node(s) beyond the bound",
-                    t.max_depth, t.dropped_total
+                    t.max_depth,
+                    t.dropped_total
                 );
             }
         }

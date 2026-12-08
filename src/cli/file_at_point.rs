@@ -326,22 +326,22 @@ pub(crate) fn query_file_at_point(
                                 format!(" [cfg: {}]", gates.join(" && "))
                             }
                         });
-                        println!(
-                            "{} (Symbol) @ {}:{line} [{}]{role_suffix}{cfg_suffix}",
-                            row.name, row.repo_relative_path, row.commit
+                        let (name, path, commit) = (row.name, &row.repo_relative_path, row.commit);
+                        text_line!(
+                            "{name} (Symbol) @ {path}:{line} [{commit}]{role_suffix}{cfg_suffix}"
                         );
                     }
                     for diag in &result.diagnostics {
-                        println!("# {}: {}", diag.code, diag.detail);
+                        text_line!("# {}: {}", diag.code, diag.detail);
                     }
-                    println!(
+                    text_line!(
                         "# resolved_commit: {}{}",
                         result.resolved_commit,
                         result
                             .resolved_valid_time
                             .map_or(String::new(), |vt| format!(" ({vt})"))
                     );
-                    println!("# corpus: {}", corpus_mode.as_str());
+                    text_line!("# corpus: {}", corpus_mode.as_str());
                 }
             }
             Ok(())

@@ -30,8 +30,10 @@ pub(crate) fn query_complexity_cmd(
                         println!(
                             "{}. {} [{}] complexity={} ({})",
                             symbol.rank,
-                            symbol.name,
-                            symbol.symbol_kind,
+                            // A module-qualified name carries the file name,
+                            // which is repository content.
+                            crate::embeddings::sanitized_handle(&symbol.name),
+                            crate::embeddings::sanitized_handle(&symbol.symbol_kind),
                             symbol.complexity,
                             symbol.symbol_record_id
                         );

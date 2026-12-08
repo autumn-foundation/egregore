@@ -225,3 +225,4 @@ mod covering_tests;
 mod query_dead_code;
 // Appended (issue #196); kept at the end to minimize cross-lane merge conflicts.
 mod query_store_coverage;
+mod text_render_control_chars;

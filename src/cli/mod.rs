@@ -2,6 +2,22 @@
 
 #![allow(clippy::redundant_pub_crate, clippy::wildcard_imports)]
 
+/// `println!` for a `--format text` line that interpolates values read back
+/// from a graph or store.
+///
+/// Those values are repository or import content — a tracked filename, a
+/// module named after it, a comment, a Git author — so they are
+/// attacker-controlled. The formatted line goes through
+/// [`crate::embeddings::sanitized_handle`] before the newline is written, so
+/// an embedded ANSI escape cannot drive the reader's terminal and an embedded
+/// `\n`/`\r` cannot forge or overwrite a line. Nothing is truncated: a
+/// sanitized handle stays a citation.
+macro_rules! text_line {
+    ($($arg:tt)*) => {
+        println!("{}", $crate::embeddings::sanitized_handle(&format!($($arg)*)))
+    };
+}
+
 mod as_of;
 mod at;
 mod audit;

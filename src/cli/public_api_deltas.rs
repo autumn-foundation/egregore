@@ -64,6 +64,11 @@ pub(crate) fn query_public_api_deltas_cmd(
 pub(crate) fn render_public_api_deltas_text(report: &query::PublicApiDeltas<'_>) -> String {
     use std::fmt::Write as _;
 
+    // Names, paths, visibility and signature text are repository content
+    // (signatures are source text; a module is named after its file), so
+    // every store-read value is control-sanitized before it is rendered.
+    use crate::embeddings::sanitized_handle as safe;
+
     fn write_rows(out: &mut String, label: &str, rows: &[query::PublicApiDeltaRow<'_>]) {
         let _ = writeln!(out, "{label} ({}):", rows.len());
         for row in rows {
@@ -78,28 +83,28 @@ pub(crate) fn render_public_api_deltas_text(report: &query::PublicApiDeltas<'_>)
             let _ = writeln!(
                 out,
                 "- {} [{}] {}{} commit {} ({}){}",
-                row.name,
-                row.symbol_kind.unwrap_or("symbol"),
-                row.repo_relative_path,
+                safe(row.name),
+                safe(row.symbol_kind.unwrap_or("symbol")),
+                safe(row.repo_relative_path),
                 line,
-                row.commit,
-                row.valid_time.unwrap_or("valid time unrecorded"),
+                safe(row.commit),
+                safe(row.valid_time.unwrap_or("valid time unrecorded")),
                 breaking
             );
             if let (Some(before), Some(after)) = (row.before_visibility, row.after_visibility)
                 && before != after
             {
-                let _ = writeln!(out, "  visibility: {before} -> {after}");
+                let _ = writeln!(out, "  visibility: {} -> {}", safe(before), safe(after));
             }
             if let Some(before) = row.before_signature
                 && row.change_class != "added"
             {
-                let _ = writeln!(out, "  before: {before}");
+                let _ = writeln!(out, "  before: {}", safe(before));
             }
             if let Some(after) = row.after_signature
                 && row.change_class != "removed"
             {
-                let _ = writeln!(out, "  after:  {after}");
+                let _ = writeln!(out, "  after:  {}", safe(after));
             }
             if let Some(callers) = &row.internal_callers {
                 let _ = writeln!(out, "  internal callers ({}):", callers.len());
@@ -107,8 +112,8 @@ pub(crate) fn render_public_api_deltas_text(report: &query::PublicApiDeltas<'_>)
                     let _ = writeln!(
                         out,
                         "  - {} ({})",
-                        caller.name.unwrap_or("<unresolved>"),
-                        caller.record_id
+                        safe(caller.name.unwrap_or("<unresolved>")),
+                        safe(caller.record_id)
                     );
                 }
             }
@@ -154,8 +159,8 @@ pub(crate) fn render_public_api_deltas_text(report: &query::PublicApiDeltas<'_>)
             diagnostic
                 .record_id
                 .as_deref()
-                .map_or_else(String::new, |id| format!(" [{id}]")),
-            diagnostic.detail
+                .map_or_else(String::new, |id| format!(" [{}]", safe(id))),
+            safe(&diagnostic.detail)
         );
     }
     out

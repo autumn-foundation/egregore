@@ -277,7 +277,7 @@ pub(crate) fn query_manifest_deps_cmd(
             println!("{output}");
         }
         OutputFormat::Text => {
-            println!("{} dependency declaration(s)", rows.len());
+            text_line!("{} dependency declaration(s)", rows.len());
             for row in &rows {
                 let requirement = row.declared_requirement.unwrap_or("(none)");
                 let resolved = row.resolved_version.unwrap_or(row.resolution);
@@ -289,7 +289,7 @@ pub(crate) fn query_manifest_deps_cmd(
                     .declared_as
                     .map(|key| format!(" declared-as={key}"))
                     .unwrap_or_default();
-                println!(
+                text_line!(
                     "{package} {kind} {name}{declared_as} requirement={requirement} resolved={resolved} manifest={manifest}{repository} ({record_id})",
                     package = row.declaring_package,
                     kind = row.dependency_kind,
@@ -305,9 +305,9 @@ pub(crate) fn query_manifest_deps_cmd(
                     .unwrap_or_default();
                 match diagnostic.detail {
                     Some(detail) => {
-                        println!("diagnostic: {} ({detail}){record_id}", diagnostic.code);
+                        text_line!("diagnostic: {} ({detail}){record_id}", diagnostic.code);
                     }
-                    None => println!("diagnostic: {}{record_id}", diagnostic.code),
+                    None => text_line!("diagnostic: {}{record_id}", diagnostic.code),
                 }
             }
         }

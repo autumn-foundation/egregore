@@ -35,15 +35,15 @@ pub(crate) fn print_clone_classes_report(
         }
         OutputFormat::Text => {
             if report.classes.is_empty() {
-                println!(
+                text_line!(
                     "No clone classes ({}).",
                     report.empty_reason.as_deref().unwrap_or("empty")
                 );
             }
             for class in &report.classes {
-                println!("clone class {}: {} members", class.content_hash, class.size);
+                text_line!("clone class {}: {} members", class.content_hash, class.size);
                 for member in &class.members {
-                    println!(
+                    text_line!(
                         "  {} {} @ {}:{}-{}",
                         member.record_id,
                         member.qualified_name,
@@ -54,7 +54,7 @@ pub(crate) fn print_clone_classes_report(
                 }
             }
             if report.truncated {
-                println!(
+                text_line!(
                     "truncated: showing {} of {} classes (raise --limit, max {})",
                     report.returned_class_count,
                     report.total_class_count,

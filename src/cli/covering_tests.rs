@@ -441,7 +441,7 @@ pub(crate) fn query_tests_cmd(
             let target_name = header_value["target"]["name"].as_str().unwrap_or("?");
             let total = header_value["total_covering_tests"].as_u64().unwrap_or(0);
             let direct = header_value["direct_tests"].as_u64().unwrap_or(0);
-            println!(
+            text_line!(
                 "covering tests of {target_name}: {total} ({direct} direct) — reachability leads, not proof of coverage"
             );
             for row in &row_values {
@@ -450,12 +450,13 @@ pub(crate) fn query_tests_cmd(
                 let line = row["span"]["start_line"].as_u64().unwrap_or(0);
                 let coverage = row["coverage"].as_str().unwrap_or("?");
                 let hop = row["hop"].as_u64().unwrap_or(0);
-                println!("{name} {path}:{line} {coverage} hop={hop}");
+                text_line!("{name} {path}:{line} {coverage} hop={hop}");
             }
             if let Some(trunc) = header_value.get("truncation") {
-                println!(
+                text_line!(
                     "truncated at max_depth={}: {} reachable caller(s) beyond the bound",
-                    trunc["max_depth"], trunc["dropped_total"]
+                    trunc["max_depth"],
+                    trunc["dropped_total"]
                 );
             }
         }
@@ -528,7 +529,7 @@ pub(crate) fn query_tests_via_daemon(
                     let total = tests["total_covering_tests"].as_u64().unwrap_or(0);
                     let direct = tests["direct_tests"].as_u64().unwrap_or(0);
                     let target_name = tests["target"]["name"].as_str().unwrap_or("?");
-                    println!(
+                    text_line!(
                         "covering tests of {target_name}: {total} ({direct} direct) — reachability leads, not proof of coverage"
                     );
                     let no_rows: &[serde_json::Value] = &[];
@@ -538,7 +539,7 @@ pub(crate) fn query_tests_via_daemon(
                         let line = row["span"]["start_line"].as_u64().unwrap_or(0);
                         let coverage = row["coverage"].as_str().unwrap_or("?");
                         let hop = row["hop"].as_u64().unwrap_or(0);
-                        println!("{name} {path}:{line} {coverage} hop={hop}");
+                        text_line!("{name} {path}:{line} {coverage} hop={hop}");
                     }
                 }
             }

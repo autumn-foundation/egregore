@@ -299,12 +299,12 @@ pub(crate) fn query_verification_coverage_cmd(
             println!("{output}");
         }
         OutputFormat::Text => {
-            println!(
+            text_line!(
                 "Verification coverage of the public API surface (recorded evidence only — \
                  never proof of correctness). Capability: {capability}."
             );
             if !report.capability_present {
-                println!(
+                text_line!(
                     "# capability {capability}: no verification→code links recorded; the \
                      covered/uncovered partition is unavailable (absence is a prioritization \
                      signal, not proof code is untested or unsafe)."
@@ -317,11 +317,11 @@ pub(crate) fn query_verification_coverage_cmd(
                 (Some(path), None) => format!(" @ {path}"),
                 (None, _) => String::new(),
             };
-            println!("covered:");
+            text_line!("covered:");
             for item in &report.covered {
                 let citation = citation(item.repo_relative_path, item.span);
                 for ev in &item.verification {
-                    println!(
+                    text_line!(
                         "- {} [{}]{} via {}({}) <- {} [{}]",
                         item.path,
                         item.kind,
@@ -333,15 +333,18 @@ pub(crate) fn query_verification_coverage_cmd(
                     );
                 }
             }
-            println!("uncovered:");
+            text_line!("uncovered:");
             for item in &report.uncovered {
                 let citation = citation(item.repo_relative_path, item.span);
-                println!(
+                text_line!(
                     "- {} [{}]{} ({})",
-                    item.path, item.kind, citation, item.record_id
+                    item.path,
+                    item.kind,
+                    citation,
+                    item.record_id
                 );
             }
-            println!(
+            text_line!(
                 "counts: symbols_in_scope={} covered={} uncovered={} \
                  verification_records_in_store={} verification_code_links_in_store={}",
                 report.counts.symbols_in_scope,
@@ -351,9 +354,9 @@ pub(crate) fn query_verification_coverage_cmd(
                 report.counts.verification_code_links_in_store
             );
             for d in &report.diagnostics {
-                println!("diagnostic: {}: {}", d.code, d.detail);
+                text_line!("diagnostic: {}: {}", d.code, d.detail);
             }
-            println!("corpus: {corpus_mode}");
+            text_line!("corpus: {corpus_mode}");
         }
     }
     Ok(())

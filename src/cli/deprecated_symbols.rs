@@ -251,7 +251,7 @@ fn print_deprecated_symbol_text(symbol: &query::DeprecatedSymbol<'_>) {
         (Some(path), None) => format!(" @ {path}"),
         (None, _) => String::new(),
     };
-    println!(
+    text_line!(
         "- {} [{}] deprecated_since={} deprecated_note={}{citation} ({})",
         symbol.name,
         symbol.kind,
@@ -272,7 +272,7 @@ fn print_deprecated_symbol_text(symbol: &query::DeprecatedSymbol<'_>) {
             (Some(name), None, _) => name.to_owned(),
             (None, _, _) => "<unknown caller>".to_owned(),
         };
-        println!(
+        text_line!(
             "  - {} [{}] ({}) via {}",
             caller,
             site.resolution,
@@ -291,17 +291,17 @@ fn print_deprecated_symbols_text(
     corpus_mode: &str,
 ) {
     match (repo_scope, file_filter) {
-        (Some(repo), Some(file)) => println!("scope: repo={repo} file={file}"),
-        (Some(repo), None) => println!("scope: repo={repo}"),
-        (None, Some(file)) => println!("scope: file={file}"),
+        (Some(repo), Some(file)) => text_line!("scope: repo={repo} file={file}"),
+        (Some(repo), None) => text_line!("scope: repo={repo}"),
+        (None, Some(file)) => text_line!("scope: file={file}"),
         (None, None) => {}
     }
     if result.symbols.is_empty() {
         for d in &result.diagnostics {
-            println!("diagnostic: {}: {}", d.code, d.detail);
+            text_line!("diagnostic: {}: {}", d.code, d.detail);
         }
     } else {
-        println!(
+        text_line!(
             "Deprecated symbols ({}) — migration worklist. Code facts only: no replacement \
              APIs are suggested.",
             result.symbols.len()
@@ -310,7 +310,7 @@ fn print_deprecated_symbols_text(
             print_deprecated_symbol_text(symbol);
         }
     }
-    println!(
+    text_line!(
         "counts: symbols_considered={} deprecated_symbols={} resolved_call_sites={} \
          unresolved_call_edges={}",
         result.counts.symbols_considered,
@@ -319,7 +319,7 @@ fn print_deprecated_symbols_text(
         result.counts.unresolved_call_edges
     );
     for d in &result.diagnostics {
-        println!("diagnostic: {}: {}", d.code, d.detail);
+        text_line!("diagnostic: {}: {}", d.code, d.detail);
     }
-    println!("corpus: {corpus_mode}");
+    text_line!("corpus: {corpus_mode}");
 }

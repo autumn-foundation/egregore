@@ -1,4 +1,5 @@
 use super::*;
+use crate::embeddings::sanitized_handle;
 
 // ---------------------------------------------------------------------------
 // Debt-comment marker inventory (issue #218)
@@ -221,14 +222,21 @@ pub(crate) fn query_debt_markers_cmd(
 
     if format == OutputFormat::Text {
         for row in &rows {
-            let path = row.repo_relative_path.unwrap_or("(unknown)");
+            // Repository content is attacker-controlled: neutralize control
+            // characters before they reach a terminal.
+            let path = sanitized_handle(row.repo_relative_path.unwrap_or("(unknown)"));
             let line = row.span.map_or(0, |s| s.start_line);
-            let owner = row
-                .enclosing_symbol
-                .as_ref()
-                .and_then(|s| s.name)
-                .unwrap_or("(top-level)");
-            println!("{} @ {path}:{line} in {owner}: {}", row.category, row.note);
+            let owner = sanitized_handle(
+                row.enclosing_symbol
+                    .as_ref()
+                    .and_then(|s| s.name)
+                    .unwrap_or("(top-level)"),
+            );
+            println!(
+                "{} @ {path}:{line} in {owner}: {}",
+                row.category,
+                sanitized_handle(row.note)
+            );
         }
         if rows.is_empty() {
             println!("# no_markers_in_scope: scope contains zero debt markers");

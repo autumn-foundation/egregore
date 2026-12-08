@@ -33,15 +33,19 @@ pub(crate) fn query_churn_cmd(
                             .or(range.repository_id.as_deref())
                             .unwrap_or("(unattributed)");
                         println!(
-                            "range {}..{} ({} commits) [{scope}]",
-                            range.first_commit, range.last_commit, range.commit_count
+                            "range {}..{} ({} commits) [{}]",
+                            range.first_commit,
+                            range.last_commit,
+                            range.commit_count,
+                            crate::embeddings::sanitized_handle(scope)
                         );
                     }
                     for file in &report.files {
                         println!(
                             "{}. {} commits={} ({})",
                             file.rank,
-                            file.repo_relative_path,
+                            // A tracked filename is repository content.
+                            crate::embeddings::sanitized_handle(&file.repo_relative_path),
                             file.commit_count,
                             file.file_record_id
                         );

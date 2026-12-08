@@ -566,6 +566,10 @@ pub(crate) fn query_transitive_callers_cmd(
         }
         OutputFormat::Text => {
             // Human-readable only; the exact format is unstable by contract.
+            // Names and paths carry repository content (a module is named
+            // after its file), so each line is control-sanitized before it
+            // reaches a terminal.
+            let safe = crate::embeddings::sanitized_handle;
             let mut names: BTreeMap<&str, &str> = BTreeMap::new();
             names.insert(target_id.as_str(), target_name.as_deref().unwrap_or("?"));
             for row in &ctx.rows {
@@ -577,8 +581,9 @@ pub(crate) fn query_transitive_callers_cmd(
                 }
             }
             println!(
-                "transitive callers of {} ({target_id}) max_depth={} total={} — reachability leads, not proof of breakage",
-                target_name.as_deref().unwrap_or("?"),
+                "transitive callers of {} ({}) max_depth={} total={} — reachability leads, not proof of breakage",
+                safe(target_name.as_deref().unwrap_or("?")),
+                safe(target_id),
                 ctx.max_depth,
                 rows_json.len(),
             );
@@ -599,11 +604,12 @@ pub(crate) fn query_transitive_callers_cmd(
                 let res = row
                     .path_resolution
                     .map_or_else(String::new, |r| format!(" [resolution={r}]"));
-                println!(
+                let line = format!(
                     "{}{location} hop={} via {chain}{res}",
                     row.name.unwrap_or("?"),
                     row.hop,
                 );
+                println!("{}", safe(&line));
             }
             if let Some(t) = &ctx.truncation {
                 println!(

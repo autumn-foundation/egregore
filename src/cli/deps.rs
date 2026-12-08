@@ -374,7 +374,7 @@ pub(crate) fn query_deps_cmd(
         }
         OutputFormat::Text => {
             // Human-readable only; the exact format is unstable by contract.
-            println!(
+            text_line!(
                 "dependencies of {} ({target_id}) total={} unresolved={} — dependency leads, not proof of runtime behavior",
                 target_name.as_deref().unwrap_or("?"),
                 rows_json.len(),
@@ -388,7 +388,7 @@ pub(crate) fn query_deps_cmd(
                 let res = row
                     .resolution
                     .map_or_else(String::new, |r| format!(" [resolution={r}]"));
-                println!(
+                text_line!(
                     "{} {}{location}{res}",
                     row.relation,
                     row.name.unwrap_or("?")
@@ -399,7 +399,7 @@ pub(crate) fn query_deps_cmd(
                     row.span
                         .map_or_else(|| format!(" {p}"), |s| format!(" {p}:{}", s.start_line))
                 });
-                println!(
+                text_line!(
                     "unresolved {} {}{location} ({})",
                     row.relation,
                     row.name.unwrap_or(row.target_record_id),
