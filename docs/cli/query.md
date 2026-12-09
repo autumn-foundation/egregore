@@ -15,6 +15,7 @@ eg query who      <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] 
 eg query who      <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
+eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--format json|text]
 eg query semantic-context <QUERY> --data-dir <DIR> [--limit N] [--min-score F] [--repo <SELECTOR>]
 eg query semantic-memory <QUERY> --data-dir <DIR> [--limit N] [--repo <SELECTOR>] [--verified-only] [--format json|text]
@@ -183,6 +184,11 @@ Evidence-backed audit subcommands have their own pages:
   they land in and weights each author's ownership share by the frames that
   landed there; scores are triage routing leads, never blame
   ([error-owners.md](error-owners.md)).
+- `eg query drift-reach` — **rank drifted symbols by how many callers their
+  drift reaches**: `max_drift_score × transitive_caller_count` over a
+  HEAD-anchored caller walk, with the nearest callers to re-test first; rows
+  are re-test prioritization leads, never proof of breakage
+  ([drift-reach.md](drift-reach.md)).
 - `eg query unreferenced` — symbols with **no recorded inbound reference
   edges**, as prune-triage leads with citable handles — never proof of dead
   code ([unreferenced.md](unreferenced.md), issue #113).

@@ -42,6 +42,7 @@ mod deps;
 mod deterministic_scan;
 mod doc_ingest;
 mod doctor;
+mod drift_reach;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod embed_fixture;
 mod embeddings;
