@@ -87,14 +87,19 @@ POST /feed/code
 Authorization: Bearer $EGREGORE_SERVE_TOKEN
 {"repo": "acme/widget",
  "remote": "https://zerg.example/git/acme/widget.git",
- "git_authorization": "Bearer <short-lived token>"}
+ "git_authorization": "Bearer <short-lived token>",
+ "max_commits": 100}
 ```
+
+`max_commits` is optional. It narrows the history window of this run, from
+1 up to `--feed-max-commits`; it never widens it.
 
 - `202 {"ok":true,"state":"running"}`: the run started.
 - `409 feed_busy`: another run is busy. Try again later.
 - `400 invalid_repo` (not `owner/name` of letters, digits, `-`, `_`, `.`),
   `invalid_remote` (not `https`, or carries a user), `invalid_git_authorization`
-  (holds a line break), `invalid_feed` (the body does not parse).
+  (holds a line break), `invalid_max_commits` (zero, or wider than
+  `--feed-max-commits`), `invalid_feed` (the body does not parse).
 
 A run:
 
@@ -103,8 +108,12 @@ A run:
    commit of its default branch. Each run points `origin` at the remote it
    names and fetches the remote `HEAD`, so a moved repository or a renamed
    default branch feeds from where it is now.
-2. Runs `eg scan-history --repo-id-override <repo>`, resuming from the last
-   output. A history that cannot resume (a force push) replays in full.
+2. Runs `eg scan-history --repo-id-override <repo>`. A history of at most
+   `max_commits` commits resumes from the last output; one that cannot
+   resume (a force push) replays in full. A longer history replays only its
+   newest `max_commits` commits (`--max-commits`). Such an output is not a
+   frontier, so each run replays the window again, and step 3 still sends
+   only the lines that are new.
 3. Sends only the lines that are new since the last output to the daemon,
    with `eg ingest --adapter daemon` as agent `zerg-feed`. Lines are sorted
    and deterministic, so the set difference is exactly the new records.
@@ -112,6 +121,33 @@ A run:
 `git_authorization` reaches git through `GIT_CONFIG_*` environment
 variables only. It is never on a command line, in a file, or in a status
 answer.
+
+### Limits (issue #533)
+
+A served host has a fixed amount of memory and often no swap. A replay of a
+long history, or of commits whose call fan-out is large (#519), can grow
+until the host stops answering. So every code feed run is bounded:
+
+| Flag | Default | Bounds |
+|---|---|---|
+| `--feed-max-commits N` | 200 | The newest commits a run replays. |
+| `--feed-max-rss-mib N` | 4096 | The resident memory of each `eg` child (`scan-history`, `ingest`). |
+| `--feed-timeout-secs N` | 1800 | The run time of each `eg` child. |
+
+A watch checks each `eg` child every 100 ms. A child over a limit is killed,
+the last output stays the frontier, so the next run sends the same new
+lines again (the daemon answers a repeated batch once), and the run
+fails with `error_code`:
+
+- `feed_memory_exceeded`: the child passed `--feed-max-rss-mib`.
+- `feed_timed_out`: the child ran past `--feed-timeout-secs`.
+- `feed_failed`: anything else, such as a failed clone.
+
+A resume that hits a limit fails the run. It never falls back to a full
+replay, which would cost more. The memory cap reads `VmRSS` from
+`/proc/<pid>/status`, so it applies on Linux only; elsewhere only the time
+limit applies. A child that grows past the cap and ends between two checks
+is not caught.
 
 `GET /feed/status` answers the last run of each repository:
 
@@ -121,7 +157,10 @@ answer.
   "head": "<sha>", "records_sent": 42}}}
 ```
 
-A failed run carries `error`, one line of at most 400 characters. The
+A run that replayed only the newest commits of a longer history carries
+`"history_window": {"max_commits": 200, "total_commits": 418}`. A failed
+run carries `error_code` (above) and `error`, one line of at most 400
+characters, which names the step that failed. The
 status lives in memory, so a restart forgets it, and the next run rebuilds
 it.
 
