@@ -438,6 +438,71 @@ fn answer_is_byte_identical_across_runs_and_record_order() {
     assert_eq!(first, flipped, "record order must not change the answer");
 }
 
+#[test]
+fn ambiguous_frame_with_many_candidates_counts_once() {
+    let (sig_id, mut records) = fixture();
+    // `resolve-frames` mints one edge PER CANDIDATE for an ambiguous frame, all
+    // sharing frame index 4; the fixture already holds one, add two more.
+    let (alt_id, alt_node) = symbol("parse_alt", "src/cold.rs");
+    let (second_id, second_node) = symbol("parse_other", "src/hot.rs");
+    records.push(alt_node);
+    records.push(second_node);
+    records.push(frame(&sig_id, &alt_id, 4, FrameResolution::Ambiguous));
+    records.push(frame(&sig_id, &second_id, 4, FrameResolution::Ambiguous));
+    let answer = error_owners(&records, &sig_id, &options()).expect("answer");
+    assert_eq!(answer.unrouted_frames.ambiguous, 1);
+    assert_eq!(answer.unrouted_frames.unresolved, 1);
+}
+
+#[test]
+fn unattributed_target_never_borrows_another_repositorys_authors() {
+    // The history belongs to a Repository node; the frame targets carry the
+    // same relative paths but no repository attribution. Matching by path alone
+    // would hand the frames to that repository's authors.
+    let (sig_id, signature) = signature_records();
+    let history = history();
+    let repo_id = stable_id(&["node", "Repository", "other_repo"]);
+    let mut records = signature;
+    records.push(GraphRecord::node(
+        repo_id.clone(),
+        NodeKind::Repository,
+        None,
+        None,
+        Some("other_repo".to_owned()),
+        "Repository other_repo".to_owned(),
+    ));
+    for record in &history {
+        records.push(GraphRecord::edge(
+            EdgeLabel::Contains,
+            repo_id.clone(),
+            record.id().to_owned(),
+            None,
+            "contains".to_owned(),
+        ));
+    }
+    records.extend(history);
+    let answer = error_owners(&records, &sig_id, &options()).expect("answer");
+    // The `path_only` frame targets the repository's own `cold.rs` File node,
+    // so that one frame is legitimately attributed and owned by bob.
+    assert_eq!(answer.candidate_owners.len(), 1);
+    assert_eq!(
+        answer.candidate_owners[0].author_email.as_deref(),
+        Some("bob@example.com")
+    );
+    assert!((answer.candidate_owners[0].score - 0.25).abs() < EPS);
+    // The unattributed symbols in hot.rs must NOT borrow the repository's
+    // hot.rs authors by path.
+    let hot = answer
+        .routed_paths
+        .iter()
+        .find(|p| p.repo_relative_path == "src/hot.rs")
+        .expect("hot routed");
+    assert!(hot.repository_id.is_none());
+    assert_eq!(hot.ownership_status, "path_not_at_anchor");
+    assert!(hot.authors.is_empty());
+    assert!((answer.unowned_frame_share - 0.75).abs() < EPS);
+}
+
 fn write_graph(records: &[GraphRecord], path: &Path) {
     let mut out = String::new();
     for r in records {

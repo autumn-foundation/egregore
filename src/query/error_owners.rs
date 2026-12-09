@@ -300,15 +300,21 @@ pub fn error_owners(
 
     // ── route frames onto (repository, path) ─────────────────────────────────
     let mut unrouted = UnroutedFrames::default();
+    // An ambiguous frame mints one `FRAME_RESOLVES_TO` edge PER CANDIDATE, all
+    // sharing the frame index, so the tally counts distinct
+    // `(signature, frame_index)` pairs, never candidate edges.
+    let mut ambiguous_frames: BTreeSet<(&str, u32)> = BTreeSet::new();
+    let mut unresolved_frames: BTreeSet<(&str, u32)> = BTreeSet::new();
     let mut routed: BTreeMap<(Option<String>, String), BTreeSet<FrameCitation>> = BTreeMap::new();
     for block in &ctx.signatures {
         for frame in &block.frames {
             let label = frame.frame_resolution.as_str();
             if !ROUTABLE_RESOLUTIONS.contains(&label) {
+                let key = (block.record_id.as_str(), frame.frame_index);
                 if label == "ambiguous" {
-                    unrouted.ambiguous += 1;
+                    ambiguous_frames.insert(key);
                 } else {
-                    unrouted.unresolved += 1;
+                    unresolved_frames.insert(key);
                 }
                 continue;
             }
@@ -330,6 +336,9 @@ pub fn error_owners(
                 });
         }
     }
+
+    unrouted.ambiguous = ambiguous_frames.len();
+    unrouted.unresolved = unresolved_frames.len();
 
     // ── join each landed path against the ownership map ──────────────────────
     let mut routed_paths = Vec::with_capacity(routed.len());
@@ -360,11 +369,13 @@ pub fn error_owners(
         };
         match ownership {
             Ok(map) => {
+                // Join ONLY a row with the same repository attribution: an
+                // unattributed target must never borrow another repository's
+                // authors just because the relative path matches.
                 if let Some(file) = map
                     .files
                     .iter()
                     .find(|f| f.repo_relative_path == path && f.repository_id == repository_id)
-                    .or_else(|| map.files.iter().find(|f| f.repo_relative_path == path))
                 {
                     row.ownership_status = "owned";
                     row.file_record_id = Some(file.record_id.to_owned());
