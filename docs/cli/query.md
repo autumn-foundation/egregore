@@ -5,8 +5,8 @@ Query an existing graph JSONL for symbols, files, who last changed a symbol, sem
 ## Synopsis
 
 ```text
-eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
-eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <INSTANT>] [--candidate <HANDLE>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <INSTANT>] [--candidate <HANDLE>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query symbols  <PATTERN> --graph <PATH>  [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 eg query symbols  <PATTERN> --data-dir <DIR> [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
@@ -508,7 +508,9 @@ Lane semantics:
   --limit N`: top-N cuts. `total_matches` counts the candidates before the
   cut (after repository scoping), `applied_limit` echoes the effective limit.
 - `query symbol --at`, `query symbol --as-of`: single-winner selections. One
-  row is kept from `total_matches` candidates; `applied_limit` is `1`.
+  version of the answered symbol is kept from `total_matches` versions;
+  `applied_limit` is `1`. Two or more distinct same-named symbols are never
+  narrowed — they exit `1` with `ambiguous_symbol` (ADR 0007).
 - `query file`, uncapped `query symbol`, `query symbols`: exhaustive
   listings — `result_complete: true`, totals omitted.
 
@@ -1121,7 +1123,9 @@ Failures are stable, machine-readable JSON on stderr with exit code `1`:
 - **Unscoped single-answer time views** (`eg query symbol --as-of`, `--at`)
   fail closed on a collision with
   `{"code":"ambiguous_repository","repositories":[…]}` and exit `1`, because a
-  single row cannot represent two repositories. Re-run with `--repo`. Rows the
+  single row cannot represent two repositories. Re-run with `--repo`. (Two
+  distinct same-named symbols inside one repository are `ambiguous_symbol`,
+  resolved with `--candidate`; see the `eg query symbol` section.) Rows the
   store topology cannot attribute (legacy records) count as their own
   candidate group; when one contributes to the collision the diagnostic adds
   `"includes_unattributed_rows":true`.
@@ -1470,6 +1474,8 @@ eg query symbol <NAME> --graph <PATH> [--at <COMMIT>] [--format json|text]
 | `<NAME>` | yes | Exact symbol name to look up. |
 | `--graph <PATH>` | yes | Graph JSONL produced by `eg scan` or `eg scan-history`. |
 | `--at <COMMIT>` | no | Restrict to the single best record whose `git_commit` starts with this SHA prefix. Exit `1` with `error: ambiguous commit prefix` when the prefix matches more than one distinct commit SHA. Requires a history graph. |
+| `--as-of <INSTANT>` | no | The symbol's version at the most recent commit at or before this RFC 3339 instant. Mutually exclusive with `--at`. |
+| `--candidate <HANDLE>` | no | With `--at` / `--as-of` only: pick one symbol when the name is shared by several (see [Same-name symbols in time views](#same-name-symbols-in-time-views-adr-0007)). A candidate's `record_id` or `file_span_handle` (`path:start_line-end_line`). With neither selector, or with `--tx-as-of`, exits `1` with `unsupported_combination` (those lanes already list every symbol). |
 | `--repo <SELECTOR>` | no | Restrict results to one repository (see [Repository scope](#repository-scope---repo-issue-67)). |
 | `--role <ROLE>` | no | `all` (default), `production`, or `test`: keep only rows whose test-vs-production role matches (see [Test-vs-production role](#test-vs-production-role---role-issue-238)). |
 | `--format` | no | `json` (default) or `text`. |
@@ -1491,9 +1497,36 @@ eg query symbol <NAME> --graph <PATH> [--at <COMMIT>] [--format json|text]
 | `git_commit` | string | only in history graphs | Full commit SHA for history-backed records. |
 | `repository_id` | string | when attributable | Stable `Repository` record ID owning the row. Absent only for legacy graphs without repository topology. |
 | `repository` | string | when attributable | Human-usable repository identity handle, e.g. `acme/widget`. |
-| `result_complete` | boolean | yes | Completeness signal (issue #121): `true` for the full name lookup; `false` when `--at` / `--as-of` picked a single winner from several candidates. |
-| `total_matches` | number | only when narrowed | Candidate count before the `--at` / `--as-of` single-winner selection. |
+| `result_complete` | boolean | yes | Completeness signal (issue #121): `true` for the full name lookup; `false` when `--at` / `--as-of` picked one version of the answered symbol from several. Distinct same-named symbols are never narrowed this way — they are `ambiguous_symbol`. |
+| `total_matches` | number | only when narrowed | The answered symbol's version count before the `--at` / `--as-of` single-winner selection. |
 | `applied_limit` | number | only when narrowed | `1` for the single-winner selection. |
+
+### Same-name symbols in time views (ADR 0007)
+
+`--at` and `--as-of` answer with **one** symbol, so a name shared by two or
+more distinct symbols in one repository (`Foo::new` and `Bar::new`, both
+named `new`) is never resolved by picking the first: the lane exits `1` with
+an `ambiguous_symbol` envelope on stdout listing every candidate.
+
+```json
+{"ok":false,"error":{"code":"ambiguous_symbol","symbol_name":"new","message":"…","candidates":[{"record_id":"codegraph:v4:…","symbol_name":"new","repo_relative_path":"src/bar.rs","span":{"start_line":3,"end_line":9},"valid_time":"2026-02-01T00:00:00Z","file_span_handle":"src/bar.rs:3-9"},{"record_id":"codegraph:v4:…","symbol_name":"new","repo_relative_path":"src/foo.rs","span":{"start_line":12,"end_line":20},"valid_time":"2026-02-01T00:00:00Z","file_span_handle":"src/foo.rs:12-20"}]}}
+```
+
+Candidates are ordered by path, start line, record ID. Re-run with
+`--candidate <record_id|file_span_handle>` to pick one; a handle that names no
+symbol in view exits `2` with a `no_match` envelope carrying `candidate`.
+`--package`, `--role`, and `--repo` narrow the candidates first, so they can
+resolve the ambiguity too.
+
+Which symbols are "in view": each identity (stable record ID) collapses to its
+newest version at or before the commit / instant, and the identities whose
+newest version is the newest overall are kept. History replay re-emits every
+live symbol at every commit, so a symbol removed (or moved to a new file)
+before the instant is not in view and does not make the answer ambiguous — but
+it is never hidden: `--candidate <its record_id>` still returns its last
+version. `--tx-as-of` and the plain lookup are list lanes and print every
+symbol, so they are unaffected. The same rule backs the MCP `symbol_at` tool
+and the `--daemon` route.
 
 ### Example
 

@@ -304,7 +304,8 @@ citable row for that version: `record_id`, `name`, `kind`,
 `repo_relative_path`, `span`, `git_commit`, `valid_time`.
 
 Arguments: `{ "symbol_name": string (required, non-empty), "commit"?: string,
-"as_of"?: string, "tx_as_of"?: string, "data_dir"?: string, "repo_path"?: string }`
+"as_of"?: string, "tx_as_of"?: string, "candidate"?: string, "data_dir"?: string,
+"repo_path"?: string }`
 
 Without `tx_as_of`, exactly one of `commit` / `as_of` is required (both, or
 neither, is a `bad_request` parameter error, raised before any daemon is
@@ -313,8 +314,15 @@ contacted).
 yields the stable `ambiguous_commit_prefix` code (with `commit_prefix` and
 `matching_commits`). `as_of` is an RFC 3339 instant, as with `--as-of`; a
 malformed instant is rejected with `invalid_timestamp`. A same-name collision
-across repositories fails closed with `ambiguous_repository` (issue #67);
-a miss yields `no_match`.
+across repositories fails closed with `ambiguous_repository` (issue #67).
+Within one repository, two or more distinct symbols sharing the name in view
+(e.g. `Foo::new` and `Bar::new` both named `new`) fail closed with
+`ambiguous_symbol` listing `candidates` (`record_id`, `repo_relative_path`,
+`span`, `valid_time`, `file_span_handle`) — under every selector, never the
+first row (ADR 0007). Re-run with `candidate` set to one candidate's
+`record_id` or `file_span_handle`; a symbol removed before the instant is not
+in view but stays reachable through its `record_id`. A miss yields
+`no_match`.
 
 `tx_as_of` (an RFC 3339 instant) answers as the *store* knew the symbol at
 that transaction time, mirroring `eg query symbol --tx-as-of`. It works alone,

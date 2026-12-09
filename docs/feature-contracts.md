@@ -206,9 +206,30 @@ symbol deleted after the instant. Audit at the time of the change: the daemon
 takes `as_of.transaction_time` on exactly the verbs whose CLI lanes take
 `--tx-as-of` (`symbol_by_name`, `semantic_search`); every other verb refuses it
 with 501 `not_implemented`, and the other MCP tools have no CLI transaction-time
-counterpart. HONEST LIMIT: like the `commit` / `as_of` selectors, several
-distinct same-name symbols in ONE repository answer with the first in canonical
-`(span.start_line, record_id)` order. Tests: `tests/integration/mcp_symbol_at.rs`.
+counterpart. Several distinct same-name symbols in ONE repository are
+`ambiguous_symbol` (see below). Tests: `tests/integration/mcp_symbol_at.rs`.
+
+### Same-name symbols in single-answer time views (ADR 0007 amendment)
+
+`eg query symbol --at/--as-of` (local, embedded, `--daemon`) and MCP
+`symbol_at` (`commit`, `as_of`, `tx_as_of`) no longer answer a name shared by
+two or more distinct symbols in one repository with the first candidate. One
+rule, `query::select_single_identity`, serves every transport: each identity
+(stable record ID) collapses to its newest version at the commit / instant, the
+identities whose newest version is newest overall are in view, one answers, and
+two or more are `ambiguous_symbol` (CLI exit `1`, JSON envelope on stdout)
+listing `candidates` with `record_id`, `repo_relative_path`, `span`,
+`valid_time`, `file_span_handle` in path / start line / record ID order.
+`--candidate` / `candidate` (record ID or `file:span` handle) picks one; a
+handle naming none is `no_match` (CLI exit `2`). `--package` / `--role` /
+`--repo` narrow candidates first. A symbol removed before the instant is not in
+view and never causes ambiguity, but its record ID still selects its last
+version (deleted code stays searchable). The daemon `symbol_at_commit` and
+`symbol_by_name` + `as_of.valid_time` verbs now return one row per identity (not
+per repository). The `--as-of` completeness stamp (#121) counts versions of the
+answered symbol only. `--candidate` without `--at` / `--as-of`, or with
+`--tx-as-of`, is `unsupported_combination`. Tests:
+`tests/integration/ambiguous_time_views.rs`, `src/query/single_identity.rs`.
 
 ### Corrupt vs absent vector index (#489)
 

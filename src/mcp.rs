@@ -254,6 +254,12 @@ pub struct SymbolAtArgs {
     /// (valid at `as_of`, as known at `tx_as_of`); combining it with
     /// `commit` is an `unsupported_combination` error, as on the CLI.
     pub tx_as_of: Option<String>,
+    /// Disambiguates a name shared by several distinct symbols (ADR 0007):
+    /// a candidate's `record_id` or `file_span_handle`
+    /// (`path:start_line-end_line`) from a previous `ambiguous_symbol`
+    /// error. Without it, two or more distinct symbols in view yield
+    /// `ambiguous_symbol` — the tool never picks one implicitly.
+    pub candidate: Option<String>,
     /// `AletheiaDB` data directory (default: the server's configured store).
     pub data_dir: Option<String>,
     /// Working-tree path the store freshness verdict is computed against
@@ -684,8 +690,9 @@ impl EgregoreMcpServer {
     /// mirroring `eg query symbol --tx-as-of`) answers as the store knew the
     /// symbol at that transaction time, alone or together with `as_of`;
     /// `commit` + `tx_as_of` is `unsupported_combination`. An ambiguous
-    /// commit prefix yields `ambiguous_commit_prefix`; a miss yields
-    /// `no_match`. Like every read tool, a successful response carries the
+    /// commit prefix yields `ambiguous_commit_prefix`; a name shared by two or
+    /// more distinct symbols in view yields `ambiguous_symbol` with the
+    /// candidates (re-query with `candidate`); a miss yields `no_match`. Like every read tool, a successful response carries the
     /// `freshness` stamp.
     #[tool(
         description = "Looks up a symbol's state at a Git commit (full SHA or \
@@ -700,8 +707,12 @@ impl EgregoreMcpServer {
             row for that version: `record_id`, `name`, `kind`, \
             `repo_relative_path`, `span`, `git_commit`, `valid_time` (plus \
             `transaction_time` and resolver `diagnostics` for `tx_as_of`). An \
-            ambiguous commit prefix yields `ambiguous_commit_prefix`; a miss \
-            yields `no_match`. Successful responses carry a `freshness` object."
+            ambiguous commit prefix yields `ambiguous_commit_prefix`. A name \
+            shared by two or more distinct symbols yields `ambiguous_symbol` \
+            listing `candidates` (`record_id`, `repo_relative_path`, `span`, \
+            `valid_time`, `file_span_handle`); re-run with `candidate` set to \
+            one candidate's `record_id` or `file_span_handle`. A miss yields \
+            `no_match`. Successful responses carry a `freshness` object."
     )]
     #[must_use]
     pub fn symbol_at(&self, Parameters(args): Parameters<SymbolAtArgs>) -> String {
@@ -738,6 +749,7 @@ impl EgregoreMcpServer {
                 &args.symbol_name,
                 tx_as_of,
                 valid_time,
+                args.candidate.as_deref(),
             )),
             SymbolAtSelector::Commit(_) | SymbolAtSelector::AsOf(_) => None,
         };
@@ -752,8 +764,14 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let mut payload = tx_payload
-            .unwrap_or_else(|| tool_symbol_at_from_records(&records, &args.symbol_name, selector));
+        let mut payload = tx_payload.unwrap_or_else(|| {
+            tool_symbol_at_from_records(
+                &records,
+                &args.symbol_name,
+                selector,
+                args.candidate.as_deref(),
+            )
+        });
         stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
         serde_json::to_string(&payload).unwrap_or_default()
     }
@@ -1586,13 +1604,19 @@ fn symbol_at_error(code: &str, message: &str) -> Value {
 /// the CLI's distinct-prefix ambiguity scan
 /// ([`crate::cli::temporal_commit_if_prefix`]) plus
 /// [`query::symbols_at_commit`]; the as-of path reuses
-/// [`query::symbol_as_of_valid_time_by_repo`]; the transaction-time path
+/// [`query::symbols_as_of_valid_time_per_symbol`]; the transaction-time path
 /// reuses [`query::symbol_as_of_transaction_time`] (pass the
 /// history-inclusive record set, superseded versions kept, as
 /// `eg query symbol --tx-as-of` reads it). A same-name collision across
 /// repositories yields `ambiguous_repository` instead of an implicit pick
 /// (issue #67); an ambiguous commit prefix yields `ambiguous_commit_prefix`;
 /// a miss yields `no_match`.
+///
+/// Within one repository, a name shared by two or more distinct symbol
+/// identities in view is `ambiguous_symbol` listing the candidates (ADR 0007,
+/// via [`query::select_single_identity`]) — never the first one. `candidate`
+/// (a record ID or `path:start_line-end_line` handle) selects one identity;
+/// a selector naming none is `no_match`.
 ///
 /// The success payload carries the citable row — `record_id`, `name`,
 /// `kind`, `repo_relative_path`, `span`, `git_commit`, `valid_time` — whose
@@ -1606,18 +1630,20 @@ pub fn tool_symbol_at_from_records(
     records: &[GraphRecord],
     symbol_name: &str,
     selector: SymbolAtSelector<'_>,
+    candidate: Option<&str>,
 ) -> Value {
     let index = query::RepositoryIndex::build(records);
-    let record = match selector {
+    let candidate = candidate.map(str::trim).filter(|s| !s.is_empty());
+    let versions = match selector {
         SymbolAtSelector::Commit(prefix) => {
-            match commit_version_at(records, &index, symbol_name, prefix) {
-                Ok(record) => record,
+            match commit_versions_at(records, &index, symbol_name, prefix) {
+                Ok(versions) => versions,
                 Err(payload) => return payload,
             }
         }
         SymbolAtSelector::AsOf(instant) => {
-            match as_of_version_at(records, &index, symbol_name, instant) {
-                Ok(record) => record,
+            match as_of_versions_at(records, &index, symbol_name, instant) {
+                Ok(versions) => versions,
                 Err(payload) => return payload,
             }
         }
@@ -1625,7 +1651,23 @@ pub fn tool_symbol_at_from_records(
             tx_as_of,
             valid_time,
         } => {
-            return symbol_at_tx_from_records(records, &index, symbol_name, tx_as_of, valid_time);
+            return symbol_at_tx_from_records(
+                records,
+                &index,
+                symbol_name,
+                tx_as_of,
+                valid_time,
+                candidate,
+            );
+        }
+    };
+    let record = match query::select_single_identity(versions, candidate) {
+        query::SingleIdentity::One(record) => record,
+        query::SingleIdentity::Ambiguous(rows) => {
+            return ambiguous_symbol_error(symbol_name, &rows);
+        }
+        query::SingleIdentity::NoCandidate => {
+            return candidate_no_match(symbol_name, candidate);
         }
     };
     let Some(row) = symbol_at_row(record) else {
@@ -1665,6 +1707,7 @@ fn symbol_at_tx_from_records(
     symbol_name: &str,
     tx_as_of: &str,
     valid_time: Option<&str>,
+    candidate: Option<&str>,
 ) -> Value {
     let result = match query::symbol_as_of_transaction_time(
         records,
@@ -1695,7 +1738,14 @@ fn symbol_at_tx_from_records(
         .iter()
         .map(|d| json!({ "code": d.code, "message": d.message }))
         .collect();
-    shape_symbol_at_tx(symbol_name, tx_as_of, valid_time, rows, diagnostics)
+    shape_symbol_at_tx(
+        symbol_name,
+        tx_as_of,
+        valid_time,
+        candidate,
+        rows,
+        diagnostics,
+    )
 }
 
 /// Runs the `symbol_at` transaction-time view through the daemon's
@@ -1711,6 +1761,7 @@ fn symbol_at_tx_via_daemon(
     symbol_name: &str,
     tx_as_of: &str,
     valid_time: Option<&str>,
+    candidate: Option<&str>,
 ) -> Value {
     let mut as_of = json!({ "transaction_time": tx_as_of });
     if let Some(vt) = valid_time {
@@ -1729,7 +1780,7 @@ fn symbol_at_tx_via_daemon(
             return daemon_error(&e.to_string());
         }
     };
-    tool_symbol_at_from_tx_verb_result(symbol_name, tx_as_of, valid_time, &result)
+    tool_symbol_at_from_tx_verb_result(symbol_name, tx_as_of, valid_time, candidate, &result)
 }
 
 /// Shapes a daemon `symbol_by_name` transaction-time verb result into the
@@ -1745,6 +1796,7 @@ pub fn tool_symbol_at_from_tx_verb_result(
     symbol_name: &str,
     tx_as_of: &str,
     valid_time: Option<&str>,
+    candidate: Option<&str>,
     result: &Value,
 ) -> Value {
     const ROW_FIELDS: [&str; 8] = [
@@ -1793,22 +1845,32 @@ pub fn tool_symbol_at_from_tx_verb_result(
                 .collect()
         })
         .unwrap_or_default();
-    shape_symbol_at_tx(symbol_name, tx_as_of, valid_time, rows, diagnostics)
+    shape_symbol_at_tx(
+        symbol_name,
+        tx_as_of,
+        valid_time,
+        candidate,
+        rows,
+        diagnostics,
+    )
 }
 
 /// The shared tail of both transaction-time paths: fails closed on a
 /// cross-repository collision (issue #67), answers `no_match` (carrying the
 /// resolver diagnostics, so "before the first transaction" stays distinct
-/// from "not yet known") on an empty view, and otherwise returns the first
-/// row in the resolver's canonical `(span.start_line, record_id)` order —
-/// the same pick the `commit` / `as_of` selectors make.
+/// from "not yet known") on an empty view, and otherwise applies the same
+/// single-identity rule the `commit` / `as_of` selectors apply
+/// ([`query::select_single_identity`]): one identity answers, two or more
+/// are `ambiguous_symbol`, and `candidate` selects one.
 fn shape_symbol_at_tx(
     symbol_name: &str,
     tx_as_of: &str,
     valid_time: Option<&str>,
+    candidate: Option<&str>,
     rows: Vec<Value>,
     diagnostics: Vec<Value>,
 ) -> Value {
+    let candidate = candidate.map(str::trim).filter(|s| !s.is_empty());
     let groups: std::collections::BTreeSet<Option<&str>> = rows
         .iter()
         .map(|row| row.get("repository_id").and_then(Value::as_str))
@@ -1829,7 +1891,7 @@ fn shape_symbol_at_tx(
         }
         return error;
     }
-    let Some(row) = rows.into_iter().next() else {
+    if rows.is_empty() {
         let mut error = symbol_at_no_match(
             symbol_name,
             &format!(
@@ -1839,6 +1901,15 @@ fn shape_symbol_at_tx(
         );
         error["error"]["diagnostics"] = Value::Array(diagnostics);
         return error;
+    }
+    let row = match query::select_single_identity(rows, candidate) {
+        query::SingleIdentity::One(row) => row,
+        query::SingleIdentity::Ambiguous(rows) => {
+            return ambiguous_symbol_error(symbol_name, &rows);
+        }
+        query::SingleIdentity::NoCandidate => {
+            return candidate_no_match(symbol_name, candidate);
+        }
     };
     json!({
         "ok": true,
@@ -1849,19 +1920,20 @@ fn shape_symbol_at_tx(
     })
 }
 
-/// Resolves the symbol version the CLI `--at` lane would print.
+/// Resolves the candidate symbol versions the CLI `--at` lane chooses from.
 ///
 /// Scans the distinct commits matching the prefix exactly like
 /// `query_symbol_at` does: zero → `no_match`, two or more →
-/// `ambiguous_commit_prefix`, exactly one → the version at that commit, with
-/// a cross-repository collision reported as `ambiguous_repository` (never an
-/// implicit pick).
-fn commit_version_at<'records>(
+/// `ambiguous_commit_prefix`, exactly one → every same-named version at that
+/// commit, with a cross-repository collision reported as
+/// `ambiguous_repository` (never an implicit pick). The caller applies the
+/// single-identity rule.
+fn commit_versions_at<'records>(
     records: &'records [GraphRecord],
     index: &query::RepositoryIndex,
     symbol_name: &str,
     prefix: &str,
-) -> Result<&'records GraphRecord, Value> {
+) -> Result<Vec<&'records GraphRecord>, Value> {
     let matching_commits: std::collections::BTreeSet<&str> = records
         .iter()
         .filter_map(|record| crate::cli::temporal_commit_if_prefix(record, prefix))
@@ -1881,46 +1953,49 @@ fn commit_version_at<'records>(
         }));
     }
     let matches = query::symbols_at_commit(records, symbol_name, prefix);
-    check_repository_collision(index, &matches)?.ok_or_else(|| {
-        symbol_at_no_match(
+    check_repository_collision(index, &matches)?;
+    if matches.is_empty() {
+        return Err(symbol_at_no_match(
             symbol_name,
             &format!("no match found for symbol `{symbol_name}` at commit `{prefix}`"),
-        )
-    })
+        ));
+    }
+    Ok(matches)
 }
 
-/// Resolves the symbol version the CLI `--as-of` lane would print: the best
-/// record per repository at or before the instant, failing closed on a
-/// cross-repository collision (issue #67).
-fn as_of_version_at<'records>(
+/// Resolves the candidate symbol versions the CLI `--as-of` lane chooses
+/// from: the newest version of every same-named identity at or before the
+/// instant, failing closed on a cross-repository collision (issue #67). The
+/// caller applies the single-identity rule.
+fn as_of_versions_at<'records>(
     records: &'records [GraphRecord],
     index: &query::RepositoryIndex,
     symbol_name: &str,
     instant: &str,
-) -> Result<&'records GraphRecord, Value> {
-    let results =
-        match query::symbol_as_of_valid_time_by_repo(records, symbol_name, instant, index, None) {
-            Ok(results) => results,
-            Err(message) => return Err(symbol_at_error("invalid_timestamp", &message)),
-        };
-    check_repository_collision(index, &results)?.ok_or_else(|| {
-        symbol_at_no_match(
+) -> Result<Vec<&'records GraphRecord>, Value> {
+    let results = match query::symbols_as_of_valid_time_per_symbol(records, symbol_name, instant) {
+        Ok(results) => results,
+        Err(message) => return Err(symbol_at_error("invalid_timestamp", &message)),
+    };
+    check_repository_collision(index, &results)?;
+    if results.is_empty() {
+        return Err(symbol_at_no_match(
             symbol_name,
             &format!("no match found for symbol `{symbol_name}` at or before `{instant}`"),
-        )
-    })
+        ));
+    }
+    Ok(results)
 }
 
 /// Fails closed when candidate records span more than one repository group
-/// (issue #67): returns the single record when every candidate is owned by
-/// one group, `None` when there are no candidates, and the
-/// `ambiguous_repository` envelope on a collision. Mirrors the CLI's
-/// `exit_ambiguous_repository` diagnostic, including the unattributed
-/// legacy-rows flag.
-fn check_repository_collision<'records>(
+/// (issue #67): `Ok` when every candidate is owned by one group (or there
+/// are none), and the `ambiguous_repository` envelope on a collision.
+/// Mirrors the CLI's `exit_ambiguous_repository` diagnostic, including the
+/// unattributed legacy-rows flag.
+fn check_repository_collision(
     index: &query::RepositoryIndex,
-    matches: &[&'records GraphRecord],
-) -> Result<Option<&'records GraphRecord>, Value> {
+    matches: &[&GraphRecord],
+) -> Result<(), Value> {
     let groups: std::collections::BTreeSet<Option<&str>> = matches
         .iter()
         .map(|record| index.owner_of(record.id()))
@@ -1941,7 +2016,47 @@ fn check_repository_collision<'records>(
         }
         return Err(error);
     }
-    Ok(matches.first().copied())
+    Ok(())
+}
+
+/// The `ambiguous_symbol` envelope (ADR 0007): the name matches two or more
+/// distinct symbol identities in view, so the tool refuses to pick one and
+/// lists every candidate with the handles a `candidate` re-query takes.
+#[must_use]
+fn ambiguous_symbol_error(symbol_name: &str, rows: &[impl query::IdentityRow]) -> Value {
+    let candidates: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let mut entry = query::ambiguous_candidate_json(row);
+            entry["symbol_name"] = json!(symbol_name);
+            entry
+        })
+        .collect();
+    json!({
+        "ok": false,
+        "error": {
+            "code": "ambiguous_symbol",
+            "symbol_name": symbol_name,
+            "message": "the name matches more than one distinct symbol; re-run with \
+                        `candidate` set to a candidate's `record_id` or `file_span_handle`",
+            "candidates": candidates,
+        }
+    })
+}
+
+/// The `no_match` envelope for a `candidate` selector that names no symbol
+/// identity in view (never a guess).
+#[must_use]
+fn candidate_no_match(symbol_name: &str, candidate: Option<&str>) -> Value {
+    let mut error = symbol_at_no_match(
+        symbol_name,
+        &format!(
+            "no symbol `{symbol_name}` in view matches candidate `{}`",
+            crate::embeddings::bounded_identity_field(candidate.unwrap_or(""))
+        ),
+    );
+    error["error"]["candidate"] = json!(candidate.map(crate::embeddings::bounded_identity_field));
+    error
 }
 
 /// The `no_match` envelope for `symbol_at`, sharing the frozen error shape.

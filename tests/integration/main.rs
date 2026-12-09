@@ -8,6 +8,7 @@
 // that way so parallel PRs adding test files merge without conflicts.
 mod accuracy;
 mod agent_sessions;
+mod ambiguous_time_views;
 mod antigravity;
 mod asof_file_symbols;
 mod author_attribution_doc;

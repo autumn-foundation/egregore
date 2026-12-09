@@ -48,3 +48,29 @@ identities is ambiguous, not merged**:
   handle matches two distinct identities.
 - The candidate list is deterministic but carries no relevance ordering —
   that is deliberate; ranking would be a second, separate decision.
+
+## Amendment (2026-12): single-answer time views
+
+The same rule now covers every lane that answers a name with ONE symbol at a
+point in time — `eg query symbol --at/--as-of` (local, embedded, and
+`--daemon`) and the MCP `symbol_at` tool under `commit`, `as_of`, and
+`tx_as_of`. They previously returned the first candidate (lowest record ID,
+or newest valid time across identities) when two distinct symbols in one
+repository shared the name.
+
+- Each identity collapses to its newest version at the commit / instant; the
+  identities whose newest version is the newest overall are "in view"
+  (history replay re-emits every live symbol at every commit). One identity
+  answers; two or more are `ambiguous_symbol` with `candidates`
+  (`record_id`, `repo_relative_path`, `span`, `valid_time`,
+  `file_span_handle`; path, start line, record ID order).
+- `--candidate` (CLI) / `candidate` (MCP) take a record ID or `file:span`
+  handle. A symbol removed before the instant is not in view, so it never
+  makes the answer ambiguous, but it stays reachable through its record ID —
+  deleted code is never hidden.
+- The daemon `symbol_at_commit` and `symbol_by_name` + `as_of.valid_time`
+  verbs return one row per identity instead of one per repository; the
+  single-answer client applies the rule. List lanes (`query symbol` without a
+  selector, `--tx-as-of`) are unchanged.
+- One implementation, `query::select_single_identity`, serves every
+  transport, so they reach the same verdict from the same inputs.
