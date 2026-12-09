@@ -67,3 +67,49 @@ and edge_reads grew quadratically (×19.7 for ×4.4 records); after, write_tx
 is 0.017–0.025 per record and edge_reads ×26.9 over the same range comes
 from the one per-ingest edge-index build plus the remaining per-record
 fallbacks (same-commit CALLS duplicates and in-chunk endpoint splits).
+
+## Longer history: fallback edge classification scans the whole store (2026-12-09)
+
+Workload: [dtolnay/semver](https://github.com/dtolnay/semver) at
+`280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe` (712 commits), release build with
+line tables, 4 vCPU container.
+
+```sh
+git clone https://github.com/dtolnay/semver /tmp/fx/semver
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
+scripts/perf/ingest-callgrind.sh /tmp/fx/semver --commits "50 100 150 325 400" --wall
+```
+
+Records the bulk driver still writes through the per-record fallback
+(a stable ID repeated with no distinct-commit exemption) are absent from
+the newest 250 commits and appear further back. Counted from the graph
+JSONL with the same rule as `independent_temporal_observation_ids`:
+
+| commits | records | edges | fallback records | fallback edges |
+|---:|---:|---:|---:|---:|
+| 50 | 73,599 | 45,835 | 0 | 0 |
+| 150 | 221,281 | 136,627 | 0 | 0 |
+| 250 | 360,599 | 223,375 | 0 | 0 |
+| 325 | 433,626 | 269,969 | 114 | 76 |
+| 400 | 520,525 | 322,545 | 564 | 376 |
+
+Each fallback edge classifies itself with `compare_edge_record`, which
+walks every outgoing edge of every stored node and clones each one to
+read its `codegraph_id`, so the cost is fallback edges × stored edges.
+
+### Baseline (trunk `1bb0eb2`)
+
+| commits | records | write_tx | edge_reads | Ir | wall (s) |
+|---:|---:|---:|---:|---:|---:|
+| 50 | 73,599 | 76 | 63,182 | 17,804,893,880 | 5.1 |
+| 100 | 148,510 | 149 | 227,000 | 39,867,509,726 | 11.1 |
+| 150 | 221,281 | 222 | 585,877 | 71,178,615,824 | 18.6 |
+| 400 | 520,525 | 1,085 | 485,987,893 | 1,046,461,595,657 | 166 (uninstrumented, user CPU 162 s) |
+
+At 400 commits `bulk_fallback_write` is 67.0% of all instructions, nearly
+all of it `expected_record_state` → `compare_edge_record`. Uninstrumented
+wall-clock over five windows (5 / 18 / 38 / 70 / 166 s for 74k / 221k /
+361k / 434k / 521k records) bends upward exactly where fallback edges
+appear. The 400-commit callgrind run reported 2 records failed with a
+group-commit timeout (valgrind's slowdown outlasts the commit window); the
+counters above are from that run.
