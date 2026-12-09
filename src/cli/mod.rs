@@ -55,6 +55,7 @@ mod deps;
 mod diagnostics;
 mod doctor;
 mod drift;
+mod drift_reach;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -194,6 +195,7 @@ pub(crate) use deps::*;
 pub(crate) use diagnostics::*;
 pub(crate) use doctor::*;
 pub(crate) use drift::*;
+pub(crate) use drift_reach::*;
 pub(crate) use error_context::*;
 pub(crate) use error_owners::*;
 pub(crate) use eval::*;
@@ -2307,6 +2309,50 @@ pub(crate) enum QuerySubcommand {
         /// issue #238 carry no role and appear only under `all`.
         #[arg(long, default_value = "all")]
         role: RoleFilter,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Rank semantically drifted symbols by how many callers their drift reaches.
+    ///
+    /// Joins `eg query drift` with `eg query transitive-callers`: for every
+    /// symbol a live `SemanticDrift` record targets, walks its inbound
+    /// `CALLS`/`REFERENCES` closure within `--max-depth` hops and ranks by
+    /// `reach_weight = max_drift_score x transitive_caller_count`, listing the
+    /// nearest callers to re-test first. Drift records are read from the whole
+    /// store; the caller walk is HEAD-anchored by default over a scan-history
+    /// store (`--all-history` walks the union). Rows are re-test
+    /// prioritization LEADS, never proof of breakage. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
+    /// flags; 2 no `SemanticDrift` record in scope.
+    DriftReach {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict drift records to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Hop bound for each caller walk (>= 1).
+        #[arg(long, default_value_t = query::DRIFT_REACH_DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+        /// Maximum ranked rows (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::DRIFT_REACH_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Nearest callers listed under `retest_first` per row (0..=50).
+        #[arg(long, default_value_t = query::DRIFT_REACH_DEFAULT_CALLERS_PER_ROW)]
+        callers_per_row: usize,
+        /// Force the HEAD-anchored caller walk (the default over a
+        /// scan-history store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Walk callers over the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -9461,6 +9507,38 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 freshness_code.as_ref(),
                 role,
             )
+        }
+        QuerySubcommand::DriftReach {
+            graph,
+            data_dir,
+            repo,
+            max_depth,
+            limit,
+            callers_per_row,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                // Drift records anchor to past commit pairs, so read the
+                // history-inclusive view; the walk is HEAD-anchored below.
+                (None, Some(dir)) => load_records_from_db_history_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::DriftReachOptions {
+                repo_scope: selected.as_deref(),
+                max_depth,
+                limit,
+                callers_per_row,
+            };
+            query_drift_reach_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::Drift {
             graph,

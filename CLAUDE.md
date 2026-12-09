@@ -1028,6 +1028,21 @@ importers, exit 1 (`malformed_module_path`) for an empty/leading-or-trailing-`::
 interior-segment/whitespace-bearing path. Rows are import-site leads, never proof the
 imported item is used. See `docs/cli/who-imports.md`.
 
+`eg query drift-reach` ranks semantically drifted symbols by how many callers
+their drift can reach: `reach_weight = max_drift_score × transitive_caller_count`,
+joining the `SemanticDrift` records `eg query drift` ranks with the inbound
+`CALLS`/`REFERENCES` walk `eg query transitive-callers` performs (reused, not
+re-derived), and lists the nearest callers to re-test first. Drift records are
+read from the whole store (they anchor to past commit pairs); the caller walk
+is HEAD-anchored by default over a `scan-history` store (`--all-history` /
+`--at-head`, issue #427). A drift whose target is not live in the walk corpus is
+listed under `absent_targets`, never ranked with a fabricated zero; non-finite
+or negative scores are skipped and listed; every caller is tallied under the
+weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
+Rows are re-test prioritization leads, never proof of breakage. Read-only,
+byte-identical across runs and across `--graph`/`--data-dir`. See
+`docs/cli/drift-reach.md`.
+
 `eg query who-constructs <Type>` lists the symbols that construct a type via a
 `Type { … }` struct/enum literal — a read-only lookup over the extractor-minted
 `CONSTRUCTS` edges (PR #467 / issue #443), the inbound type-anchored mirror of
