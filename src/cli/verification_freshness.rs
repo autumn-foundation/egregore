@@ -407,7 +407,7 @@ pub(crate) fn query_verification_freshness_cmd(
             println!("{output}");
         }
         OutputFormat::Text => {
-            println!(
+            text_line!(
                 "Verification-freshness verdicts (freshness leads only -- never a \
                  re-judgment of pass/fail)."
             );
@@ -417,7 +417,7 @@ pub(crate) fn query_verification_freshness_cmd(
                     .repo_relative_path
                     .as_deref()
                     .unwrap_or("?");
-                println!(
+                text_line!(
                     "- {} [{}] status={} verdict={} <- {}({})",
                     entry.verification_record_id,
                     entry.verification_kind,
@@ -427,7 +427,7 @@ pub(crate) fn query_verification_freshness_cmd(
                     cited
                 );
             }
-            println!(
+            text_line!(
                 "counts: current={} stale={} unresolved={} unanchored={}",
                 counts.get("current").unwrap_or(&0),
                 counts.get("stale").unwrap_or(&0),
@@ -435,7 +435,7 @@ pub(crate) fn query_verification_freshness_cmd(
                 counts.get("unanchored").unwrap_or(&0),
             );
             for d in &diagnostics {
-                println!("diagnostic: {}: {}", d.code, d.detail);
+                text_line!("diagnostic: {}: {}", d.code, d.detail);
             }
         }
     }

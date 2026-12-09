@@ -410,6 +410,10 @@ fn classify_probe(result: Result<ureq::Response, ureq::Error>, client: &Client) 
             ProbeStep::Ok
         }
         Err(ureq::Error::Status(404, _)) => ProbeStep::NeedAuth,
+        // A proxy that holds the credential, such as zerg's `/sm`, answers
+        // 401 to a call with no token. With a token in hand, the
+        // authenticated step decides (ADR 0008).
+        Err(ureq::Error::Status(401, _)) if client.has_token() => ProbeStep::NeedAuth,
         Err(ureq::Error::Status(403, ref resp)) if is_rate_limited(resp) => {
             let (_, reset) = client.record_rate_limit(resp);
             if client.has_token() {

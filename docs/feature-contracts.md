@@ -392,6 +392,20 @@ the store, so `eg inspect --data-dir` never reports stale
 `files_walked`/`files_indexed` after files are added or removed. See
 `docs/cli/scan.md` and `docs/cli/inspect.md`.
 
+### Bounded-memory history: streamed replay and chunked ingest (#519)
+
+`scan-history` re-emits the whole tree at every commit, so its output grows with
+commits × tree size. Neither producing nor ingesting it loads it whole any more:
+replay streams commit by commit through a disk-backed external sort (byte-identical
+output; `docs/cli/scan-history.md`), and an embedded ingest without `--embed`
+(including `eg init`'s history batch) streams the file in 20,000-record chunks with the
+same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
+canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
+`eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
+`--from`/`--to`), refused before anything is written when invalid; with none given it
+still replays full history (`docs/cli/init.md`). The embedded store itself still holds
+every commit's records; per-commit delta emission is the follow-up that would shrink it.
+
 ### `eg export` JSONL dump
 
 `eg export --data-dir <dir> --out <file.jsonl>` dumps every persisted record of
@@ -1429,6 +1443,9 @@ records the resolved commit/instant. A file that existed but defined zero symbol
 explicit `empty_symbol_set` success (exit 0); an unknown path or a path absent at the point
 is a machine-readable error (exit 2); `--tx-as-of` on `query file` is reserved and returns
 `not_implemented` (exit 1). Code-facts only, read-only, and byte-identical across runs.
+Without `--at`/`--as-of` over a `scan-history` corpus the lane is HEAD-anchored by default
+(issue #519): one row per symbol, its latest version, with `corpus_mode` disclosed;
+`--all-history` restores every per-commit version and `--at-head` makes the default explicit.
 See the `eg query file` section of `docs/cli/query.md`.
 
 ### `eg query coupling` (#153)

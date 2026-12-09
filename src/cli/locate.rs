@@ -422,20 +422,23 @@ fn print_locate_text_value(value: &serde_json::Value) {
         .unwrap_or("?");
     let path = value["path"].as_str().unwrap_or("?");
     let start_line = symbol["span"]["start_line"].as_u64().unwrap_or(0);
-    println!("{name} ({kind}) @ {path}:{start_line}");
+    // Names and paths carry repository content (a module is named after its
+    // file), so every line is control-sanitized before the terminal sees it.
+    text_line!("{name} ({kind}) @ {path}:{start_line}");
     if let Some(commit) = value["resolved_commit"].as_str() {
-        println!("# resolved_commit: {commit}");
+        text_line!("# resolved_commit: {commit}");
     }
-    print!("# enclosing:");
+    let mut enclosing = String::from("# enclosing:");
     if let Some(chain) = value["enclosing_chain"].as_array() {
         for node in chain {
             let node_name = node["name"]
                 .as_str()
                 .unwrap_or_else(|| node["kind"].as_str().unwrap_or("?"));
-            print!(" {node_name}");
+            enclosing.push(' ');
+            enclosing.push_str(node_name);
         }
     }
-    println!();
+    text_line!("{enclosing}");
     let section_len = |key: &str| value[key].as_array().map_or(0, Vec::len);
     println!(
         "# source_facts={} observations={} project_state={} artifacts={} verification_evidence={} unresolved={}",

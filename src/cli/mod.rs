@@ -2,10 +2,27 @@
 
 #![allow(clippy::redundant_pub_crate, clippy::wildcard_imports)]
 
+/// `println!` for a `--format text` line that interpolates values read back
+/// from a graph or store.
+///
+/// Those values are repository or import content — a tracked filename, a
+/// module named after it, a comment, a Git author — so they are
+/// attacker-controlled. The formatted line goes through
+/// [`crate::embeddings::sanitized_handle`] before the newline is written, so
+/// an embedded ANSI escape cannot drive the reader's terminal and an embedded
+/// `\n`/`\r` cannot forge or overwrite a line. Nothing is truncated: a
+/// sanitized handle stays a citation.
+macro_rules! text_line {
+    ($($arg:tt)*) => {
+        println!("{}", $crate::embeddings::sanitized_handle(&format!($($arg)*)))
+    };
+}
+
 mod as_of;
 mod at;
 mod audit;
 mod belief_timeline;
+pub(crate) mod blast_radius;
 mod brief;
 mod bundle;
 mod candidates;
@@ -38,7 +55,9 @@ mod deps;
 mod diagnostics;
 mod doctor;
 mod drift;
+mod drift_reach;
 mod error_context;
+mod error_owners;
 mod eval;
 mod evidence;
 mod evidence_freshness;
@@ -167,6 +186,7 @@ pub(crate) use context::*;
 pub(crate) use cost::*;
 pub(crate) use coupling::*;
 pub(crate) use cycles::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use daemon::*;
 pub(crate) use dead_code::*;
 pub(crate) use debt_markers::*;
@@ -176,7 +196,9 @@ pub(crate) use deps::*;
 pub(crate) use diagnostics::*;
 pub(crate) use doctor::*;
 pub(crate) use drift::*;
+pub(crate) use drift_reach::*;
 pub(crate) use error_context::*;
+pub(crate) use error_owners::*;
 pub(crate) use eval::*;
 pub(crate) use evidence::*;
 pub(crate) use evidence_freshness::*;
@@ -185,6 +207,7 @@ pub(crate) use export::*;
 pub(crate) use failure_history::*;
 pub(crate) use failure_hotspots::*;
 pub(crate) use file_at_point::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
 pub(crate) use implementors::*;
@@ -217,6 +240,7 @@ pub(crate) use query_bench::*;
 pub(crate) use recency::*;
 pub(crate) use records::*;
 pub(crate) use redaction_audit::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use repair_cmd::*;
 pub(crate) use repos::*;
 pub(crate) use resolve::*;
@@ -227,6 +251,7 @@ pub(crate) use scan::*;
 pub(crate) use scan_logs::*;
 pub(crate) use schema::*;
 pub(crate) use schema_constraints::*;
+#[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 pub(crate) use semantic::*;
 pub(crate) use subsystem::*;
 pub(crate) use symbols::*;
@@ -250,6 +275,7 @@ pub(crate) use unwrap_expect::*;
 pub(crate) use validate::*;
 pub(crate) use verification_coverage::*;
 pub(crate) use verification_freshness::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use watch::*;
 // Appended (issue #225); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use path::*;
@@ -293,10 +319,11 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use self::record_budget::BudgetedSection;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
+use crate::{adapters::ingest_records, scan_repository_history_with_override};
 use crate::{
     adapters::{
-        DanglingCitationPolicy, DryRunSink, ingest_records, ingest_records_with_policy,
-        records_from_jsonl,
+        DanglingCitationPolicy, DryRunSink, ingest_records_with_policy, records_from_jsonl,
     },
     evidence::{
         ArtifactRequest, CommandEvidenceRequest, EvidenceProvenance, FailureRequest,
@@ -312,8 +339,7 @@ use crate::{
         SnapshotHead, SourceSpan,
     },
     link_evidence::{self, LinkOptions},
-    local_project, query, scan_repository_history_with_override,
-    scan_repository_history_with_window, scan_repository_with_exclusions,
+    local_project, query, scan_repository_with_exclusions,
     schema_version::{RecordVersion, record_version},
     traj::{self, ImportOptions},
 };
@@ -1162,6 +1188,20 @@ pub(crate) enum Commands {
         /// Include raw literal values in scanned records.
         #[arg(long)]
         raw_literals: bool,
+        /// Replay only the N most-recent commits reachable from HEAD
+        /// (issue #519; same flag as `eg scan-history`). Without any window
+        /// flag `init` replays full history.
+        #[arg(long)]
+        max_commits: Option<String>,
+        /// Replay only commits committed at or after this RFC 3339 instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// Start of a `<from>..<to>` revision range (`from` excluded).
+        #[arg(long)]
+        from: Option<String>,
+        /// End of a `<from>..<to>` revision range (`to` included).
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Ingest graph JSONL through a storage adapter.
     Ingest {
@@ -1711,6 +1751,40 @@ pub(crate) enum Commands {
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
     },
+    /// Serve the MCP tools over streamable HTTP for a fleet of agents
+    /// (ADR 0008).
+    ///
+    /// Every request to `/mcp` needs `Authorization: Bearer <token>`, where
+    /// the token comes from `EGREGORE_SERVE_TOKEN` (32 characters or more).
+    /// The store and working tree are pinned. A write needs the
+    /// `Egregore-Author: agent=<name>; session=<id>` header. `/health`
+    /// answers without a token. Requires a running local daemon for the
+    /// store. Documented in `docs/cli/serve.md`.
+    #[cfg(feature = "embedded-aletheiadb")]
+    Serve {
+        /// `AletheiaDB` data directory (default: `.egregore`).
+        #[arg(long, default_value = ".egregore")]
+        data_dir: PathBuf,
+        /// Address to listen on. Port 0 picks a free port; the bound
+        /// address is printed as `{"listening":"<addr>"}`.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+        /// Working tree freshness verdicts read (default: the current
+        /// directory).
+        #[arg(long)]
+        repo_path: Option<PathBuf>,
+        /// Extra `Host` header value to accept beyond loopback, such as the
+        /// Sprite URL host. Repeat for several.
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+        /// Folder for feed clones and replay outputs (default:
+        /// `<data-dir>.feeds`, beside the store).
+        #[arg(long)]
+        feeds_dir: Option<PathBuf>,
+        /// Accept `file://` feed remotes. For tests only.
+        #[arg(long, hide = true)]
+        allow_local_remotes: bool,
+    },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
     /// By default Egregore stores only content hashes and handles for raw payloads
@@ -1862,6 +1936,29 @@ pub(crate) enum ImportSource {
         /// Skip rate-limit/retry backoff sleeps (tests only).
         #[arg(long, hide = true)]
         no_backoff: bool,
+    },
+    /// Import a `littleguy-run/1` batch into agent-memory JSONL (ADR 0008).
+    ///
+    /// One line per finished run of a littleguy agent, as zerg writes it.
+    /// The format carries no prompt and no tool text. See
+    /// `docs/schema/littleguy-run.md`.
+    LittleguyRuns {
+        /// The batch file.
+        path: PathBuf,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import a `board-post/1` batch into agent-memory JSONL (ADR 0008).
+    ///
+    /// Each post becomes an `Observation` of its author, with the post as
+    /// its provenance. See `docs/schema/board-post.md`.
+    Board {
+        /// The batch file.
+        path: PathBuf,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Import repo-local design docs (ADR/PRD/Plan markdown) as artifact-domain
     /// records (issue #149).
@@ -2231,6 +2328,62 @@ pub(crate) enum QuerySubcommand {
         /// issue #238 carry no role and appear only under `all`.
         #[arg(long, default_value = "all")]
         role: RoleFilter,
+        /// Corpus selector (issues #427, #519): list each symbol's version
+        /// current at each repository's stamped HEAD, once. This is the
+        /// DEFAULT over a `scan-history` store; the flag makes it explicit.
+        /// Mutually exclusive with --all-history/--at/--as-of.
+        #[arg(long)]
+        at_head: bool,
+        /// Corpus selector (issues #427, #519): list every recorded version of
+        /// every symbol the file ever defined (the UNION of all commit
+        /// snapshots), so code deleted before HEAD still appears. Mutually
+        /// exclusive with --at-head/--at/--as-of.
+        #[arg(long)]
+        all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Rank semantically drifted symbols by how many callers their drift reaches.
+    ///
+    /// Joins `eg query drift` with `eg query transitive-callers`: for every
+    /// symbol a live `SemanticDrift` record targets, walks its inbound
+    /// `CALLS`/`REFERENCES` closure within `--max-depth` hops and ranks by
+    /// `reach_weight = max_drift_score x transitive_caller_count`, listing the
+    /// nearest callers to re-test first. Drift records are read from the whole
+    /// store; the caller walk is HEAD-anchored by default over a scan-history
+    /// store (`--all-history` walks the union). Rows are re-test
+    /// prioritization LEADS, never proof of breakage. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
+    /// flags; 2 no `SemanticDrift` record in scope.
+    DriftReach {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict drift records to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Hop bound for each caller walk (>= 1).
+        #[arg(long, default_value_t = query::DRIFT_REACH_DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+        /// Maximum ranked rows (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::DRIFT_REACH_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Nearest callers listed under `retest_first` per row (0..=50).
+        #[arg(long, default_value_t = query::DRIFT_REACH_DEFAULT_CALLERS_PER_ROW)]
+        callers_per_row: usize,
+        /// Force the HEAD-anchored caller walk (the default over a
+        /// scan-history store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Walk callers over the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -3050,6 +3203,47 @@ pub(crate) enum QuerySubcommand {
         /// (when both name the same agent the exclusion wins).
         #[arg(long)]
         not_agent: Option<String>,
+    },
+    /// Show the blast radius of a change: code, tests, tasks, failures and
+    /// runtime errors that a change to a handle or commit range can reach
+    /// (ADR 0008).
+    ///
+    /// Composes `change-impact`, covering tests, in-flight task footprints,
+    /// failure history and resolved runtime frames into one envelope. Every
+    /// row is a LEAD, never proof of breakage.
+    ///
+    /// Exit codes:
+    ///   0 — radius returned.
+    ///   1 — malformed / ambiguous / unsupported handle or flags.
+    ///   2 — handle or commit resolves to no live record.
+    ///
+    /// Documented in `docs/cli/blast-radius.md`.
+    BlastRadius {
+        /// Symbol record ID, exact symbol name, or repo-relative file path.
+        /// Omit when `--range` is given.
+        handle: Option<String>,
+        /// Commit range `BASE..HEAD` over a scan-history store: the anchors
+        /// are the symbols (else files) the range changed.
+        #[arg(long)]
+        range: Option<String>,
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict resolution to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Code neighborhood hop limit (1..=5).
+        #[arg(long, default_value_t = crate::query::BLAST_RADIUS_DEFAULT_DEPTH)]
+        depth: usize,
+        /// Head-anchor the corpus (the default over a history store).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of all commit snapshots.
+        #[arg(long)]
+        all_history: bool,
     },
     /// Surface graph-derived change-impact LEADS for a symbol or file handle (issue #76).
     ///
@@ -3974,6 +4168,42 @@ pub(crate) enum QuerySubcommand {
         /// never read.
         #[arg(long)]
         protected_store: Option<PathBuf>,
+    },
+    /// Route a runtime error signature to its likely code owners.
+    ///
+    /// Resolves an `ErrorSignature` handle exactly as `eg query error-context`
+    /// does, follows its `resolved`/`path_only` `FRAME_RESOLVES_TO` frames to the
+    /// files they land in, and joins each file against `eg query ownership`'s
+    /// Git-authorship shares at the repository head. Each author's score is the
+    /// fraction of routed frame mass landing in commits they made, so scores lie
+    /// in `[0, 1]` and, with `unowned_frame_share`, sum to one. Ambiguous and
+    /// unresolved frames are tallied, never guessed. Rows are triage ROUTING
+    /// LEADS, never proof of fault or declared ownership. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/error-owners.md`.
+    ErrorOwners {
+        /// `log:v<N>:<hex>` `ErrorSignature` ID, unique fingerprint prefix, or
+        /// exact symbol name.
+        handle: String,
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict signature resolution and the ownership join to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Cumulative ownership-share threshold percent for the per-file bus
+        /// factor (1..=100).
+        #[arg(long, default_value_t = query::OWNERSHIP_DEFAULT_THRESHOLD_PERCENT)]
+        threshold: u32,
+        /// Maximum candidate owners returned (1..=200; the answer states
+        /// whether it was truncated).
+        #[arg(long, default_value_t = query::ERROR_OWNERS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
     },
     /// Trace a cross-domain evidence witness path between two records (issue #247).
     ///
@@ -6010,6 +6240,55 @@ pub(crate) enum WriteKind {
         #[arg(long, required = true)]
         out: PathBuf,
     },
+    /// Write a typed live-authored `Decision` record in the agent-memory
+    /// domain (ADR 0008).
+    ///
+    /// A decision states what was decided, its scope, and why, and cites at
+    /// least one evidence target, like an observation. It is not `eg
+    /// decide`, which promotes a candidate into user context. Missing
+    /// required fields fail with the machine-readable `missing_field`
+    /// envelope on stderr, which never echoes the decision text.
+    Decision {
+        /// Stable agent identity; required.
+        #[arg(long, default_value = "")]
+        agent_id: String,
+        /// Agent kind (`other`, `claude-code`, `vantage`, `codex`,
+        /// `rust-swe-agent`, `human`).
+        #[arg(long, default_value = "other")]
+        agent_kind: String,
+        /// Active session identifier; required.
+        #[arg(long, default_value = "")]
+        session_id: String,
+        /// RFC 3339 decision timestamp; required.
+        #[arg(long, default_value = "")]
+        observed_at: String,
+        /// Citable source artifact path or hash; required.
+        #[arg(long, default_value = "")]
+        source_handle: String,
+        /// The decision, stated directly; required.
+        #[arg(long, default_value = "")]
+        decision: String,
+        /// Why the decision was made; required.
+        #[arg(long, default_value = "")]
+        rationale: String,
+        /// Repository, module or task the decision covers; required.
+        #[arg(long, default_value = "")]
+        scope: String,
+        /// Confidence in `[0.0, 1.0]`.
+        #[arg(long, default_value_t = 0.9)]
+        confidence: f64,
+        /// Stable record IDs to cite as evidence (repeatable). At least one
+        /// is required.
+        #[arg(long, num_args = 0..)]
+        evidence_target: Vec<String>,
+        /// Domain of the evidence targets: `codegraph` (`OBSERVES`) or
+        /// `verification` (`VALIDATED_BY`).
+        #[arg(long, default_value = "codegraph")]
+        evidence_domain: String,
+        /// Output JSONL path for the produced records.
+        #[arg(long, required = true)]
+        out: PathBuf,
+    },
     /// Write a typed live-authored `Failure` record in the agent-memory domain.
     ///
     /// Records a failed attempt as a citable node: provenance (`agent_id`,
@@ -7057,6 +7336,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            max_commits,
+            since,
+            from,
+            to,
         } => init_cmd(&InitArgs {
             repo_path,
             data_dir,
@@ -7067,6 +7350,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            max_commits,
+            since,
+            from,
+            to,
         }),
         #[cfg(not(feature = "embedded-aletheiadb"))]
         Commands::Init { .. } => anyhow::bail!(
@@ -7192,6 +7479,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 transaction_time.as_deref(),
                 no_backoff,
             ),
+            ImportSource::LittleguyRuns { path, out } => {
+                import_feed_cmd(FeedFormat::Runs, &path, &out)
+            }
+            ImportSource::Board { path, out } => import_feed_cmd(FeedFormat::Board, &path, &out),
             ImportSource::Docs {
                 repo_root,
                 root,
@@ -7339,6 +7630,22 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         Commands::Repair { action } => repair_cmd(action),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Mcp { data_dir } => crate::mcp::run_stdio(&data_dir),
+        #[cfg(feature = "embedded-aletheiadb")]
+        Commands::Serve {
+            data_dir,
+            listen,
+            repo_path,
+            allowed_hosts,
+            feeds_dir,
+            allow_local_remotes,
+        } => crate::serve::run_serve(&crate::serve::ServeConfig {
+            feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
+            data_dir,
+            repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
+            listen,
+            allowed_hosts,
+            allow_local_remotes,
+        }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),
         Commands::Audit { subcommand } => audit_cmd(subcommand),
@@ -9165,6 +9472,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             repo,
             repo_path,
             role,
+            at_head,
+            all_history,
             format,
         } => {
             // Transaction-time file views are reserved: reject with the
@@ -9177,6 +9486,18 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                      docs/schema/temporal-selectors.md)",
                 )?;
                 std::process::exit(1);
+            }
+            if (at.is_some() || as_of.is_some()) && (at_head || all_history) {
+                // A temporal pin and a corpus flag conflict (issue #427):
+                // the shared resolver prints `unsupported_combination` and
+                // exits 1 before any store is read.
+                resolve_current_state_corpus(
+                    &[],
+                    &query::RepositoryIndex::build(&[]),
+                    true,
+                    at_head,
+                    all_history,
+                )?;
             }
             if at.is_some() || as_of.is_some() {
                 #[cfg(feature = "embedded-aletheiadb")]
@@ -9262,15 +9583,52 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &[graph.as_deref(), data_dir.as_deref()],
                 selected.as_deref(),
             );
+            // Issue #519: HEAD-anchor the current-state listing over a
+            // `scan-history` store (`--all-history` / `--at-head`, #427).
+            let (corpus_mode, corpus_mode_source, head_view) =
+                resolve_current_state_corpus(&records, &index, false, at_head, all_history)?;
             query_file(
-                &records,
+                head_view.as_deref().unwrap_or(&records),
                 &path,
                 format,
                 &index,
                 selected.as_deref(),
                 freshness_code.as_ref(),
                 role,
+                (corpus_mode, corpus_mode_source),
             )
+        }
+        QuerySubcommand::DriftReach {
+            graph,
+            data_dir,
+            repo,
+            max_depth,
+            limit,
+            callers_per_row,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                // Drift records anchor to past commit pairs, so read the
+                // history-inclusive view; the walk is HEAD-anchored below.
+                (None, Some(dir)) => load_records_from_db_history_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::DriftReachOptions {
+                repo_scope: selected.as_deref(),
+                max_depth,
+                limit,
+                callers_per_row,
+            };
+            query_drift_reach_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::Drift {
             graph,
@@ -9807,6 +10165,64 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 agent.as_deref(),
                 not_agent.as_deref(),
             )
+        }
+        QuerySubcommand::BlastRadius {
+            handle,
+            range,
+            graph,
+            data_dir,
+            repo,
+            depth,
+            at_head,
+            all_history,
+        } => {
+            let selector = match (handle.as_deref(), range.as_deref()) {
+                (Some(handle), None) => blast_radius::BlastSelector::Handle(handle),
+                (None, Some(range)) => {
+                    let Some((base, head)) = blast_radius::parse_range(range) else {
+                        let diag = serde_json::json!({
+                            "ok": false,
+                            "error": {
+                                "code": "malformed_range",
+                                "message": "--range takes BASE..HEAD",
+                            },
+                        });
+                        println!("{diag}");
+                        std::process::exit(1);
+                    };
+                    blast_radius::BlastSelector::Range { base, head }
+                }
+                _ => {
+                    let diag = serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "unsupported_combination",
+                            "message": "give exactly one of HANDLE or --range",
+                        },
+                    });
+                    println!("{diag}");
+                    std::process::exit(1);
+                }
+            };
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let (payload, code) = blast_radius::blast_radius_payload(
+                &records,
+                &index,
+                selector,
+                blast_radius::BlastOptions {
+                    depth,
+                    repo_scope: selected.as_deref(),
+                    at_head,
+                    all_history,
+                },
+            );
+            println!("{payload}");
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         QuerySubcommand::ChangeImpact {
             handle,
@@ -10416,6 +10832,37 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
             query_log_deltas_cmd(&records, &base, &head, repo.as_deref(), embedded_source)
+        }
+        QuerySubcommand::ErrorOwners {
+            handle,
+            graph,
+            data_dir,
+            repo,
+            threshold,
+            limit,
+            format,
+        } => {
+            let embedded_source = data_dir.is_some();
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                // Ownership needs the Commit timeline and every File/Change
+                // version, so read the history-inclusive, log-retained view.
+                (None, Some(dir)) => load_records_from_db_history_log_retained_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::ErrorOwnersOptions {
+                repo_scope: selected.as_deref(),
+                threshold_percent: threshold,
+                limit,
+                embedded_source,
+            };
+            query_error_owners_cmd(&records, &handle, &options, format)
         }
         QuerySubcommand::ErrorContext {
             handle,

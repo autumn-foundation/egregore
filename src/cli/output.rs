@@ -114,7 +114,16 @@ pub(crate) fn print_result<T: Serialize + PrintText>(
             println!("{line}");
         }
         OutputFormat::Text => {
-            println!("{}", result.as_text());
+            // A text render interpolates values read back from a graph or
+            // store (paths, module-qualified names, imported text), which are
+            // attacker-controlled. Every rendered line is control-sanitized
+            // here, at the one funnel all `PrintText` lanes share, so an ANSI
+            // escape or carriage return in a value can never reach the
+            // reader's terminal. Line breaks the renderer itself wrote are
+            // kept; nothing is truncated.
+            for line in result.as_text().split('\n') {
+                println!("{}", crate::embeddings::sanitized_handle(line));
+            }
         }
     }
     Ok(())

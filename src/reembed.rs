@@ -137,16 +137,6 @@ pub fn cached_hub_revision(model_id: &str) -> Option<String> {
         .then(|| revision.to_owned())
 }
 
-/// The snapshot revision a staged local model directory is filed under: a
-/// deterministic 40-hex commit-shaped name derived from its slug, so
-/// [`cached_hub_revision`] can load it without touching the network.
-fn staged_revision(slug: &str) -> String {
-    blake3::hash(format!("egregore-local-model:{slug}").as_bytes())
-        .to_hex()
-        .as_str()[..40]
-        .to_owned()
-}
-
 fn dirs_home_fallback() -> PathBuf {
     std::env::var("HOME").map_or_else(|_| PathBuf::from("/root"), PathBuf::from)
 }
@@ -295,7 +285,7 @@ pub fn stage_local_model_dir(dir: &Path, model_id: &str) -> Result<PathBuf, Reem
         message: error.to_string(),
     })?;
     let repo_dir = hf_hub_cache_dir().join(format!("models--local--{slug}"));
-    let revision = staged_revision(slug);
+    let revision = local_revision(slug);
     let snapshot_dir = repo_dir.join("snapshots").join(&revision);
     std::fs::create_dir_all(&snapshot_dir).map_err(|error| ReembedError::Io {
         path: snapshot_dir.clone(),
@@ -337,6 +327,15 @@ pub fn stage_local_model_dir(dir: &Path, model_id: &str) -> Result<PathBuf, Reem
         message: error.to_string(),
     })?;
     Ok(snapshot_dir)
+}
+
+/// Returns the 40-hex pseudo commit that names a staged local snapshot.
+///
+/// hf-hub 1.0 reads the cache without the network only for a revision that
+/// looks like a commit hash. A local directory has no commit, so the slug
+/// hash stands in for one.
+fn local_revision(slug: &str) -> String {
+    blake3::hash(slug.as_bytes()).to_hex()[..40].to_owned()
 }
 
 /// Copies `src` to `dst` unless `dst` already holds the same bytes.
@@ -474,13 +473,23 @@ pub fn target_model_identity(
 pub fn load_embedder(
     resolved: &ResolvedLocalModel,
 ) -> Result<crate::embeddings::aletheia_embeddings::Embedder, ReembedError> {
-    if let ModelSpec::LocalDir(dir) = &resolved.spec {
+    let revision = if let ModelSpec::LocalDir(dir) = &resolved.spec {
         stage_local_model_dir(dir, &resolved.model_id)?;
-    }
+        resolved.model_id.strip_prefix("local/").map(local_revision)
+    } else {
+        // The preflight resolved `refs/main` to this snapshot. Pinning its
+        // hash keeps the load in the cache and on the inspected weights.
+        resolved
+            .model_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    };
     crate::embeddings::aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(crate::embeddings::DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(resolved.model_id.as_str()))
-        .revision(cached_hub_revision(&resolved.model_id).as_deref())
+        .revision(revision.as_deref())
         .from_pretrained_hf()
         .map_err(|error| ReembedError::EmbedderLoadFailed {
             model_id: resolved.model_id.clone(),
@@ -838,10 +847,10 @@ mod tests {
 
     #[test]
     fn staged_local_models_get_an_offline_loadable_commit_revision() {
-        let revision = staged_revision("3375f185d9239d15");
+        let revision = local_revision("3375f185d9239d15");
         assert!(is_commit_revision(&revision), "{revision}");
-        assert_eq!(revision, staged_revision("3375f185d9239d15"));
-        assert_ne!(revision, staged_revision("0000000000000000"));
+        assert_eq!(revision, local_revision("3375f185d9239d15"));
+        assert_ne!(revision, local_revision("0000000000000000"));
         assert!(!is_commit_revision("main"));
         assert!(!is_commit_revision("3375f185d9239d15"));
         assert!(!is_commit_revision(&"g".repeat(40)));

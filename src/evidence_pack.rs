@@ -2172,7 +2172,7 @@ fn build_section_records(records: Vec<GraphRecord>) -> Vec<BundleRecord> {
             }
         })
         .collect();
-    rows.sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+    rows.sort_by_key(|a| section_sort_key(&a.record));
     rows
 }
 
@@ -8992,9 +8992,7 @@ mod pack338_tests {
                     touched = true;
                 }
             }
-            section
-                .records
-                .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+            section.records.sort_by_key(|a| section_sort_key(&a.record));
         }
         assert!(touched, "coverage edge present to tamper");
 
@@ -9086,9 +9084,7 @@ mod pack338_tests {
                 br.hash =
                     blake3::hash(serde_json::to_string(&br.record).unwrap().as_bytes()).to_string();
             }
-            section
-                .records
-                .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+            section.records.sort_by_key(|a| section_sort_key(&a.record));
         }
     }
 
@@ -10605,7 +10601,7 @@ mod pack338_tests {
         // not what fails — only section membership is wrong.
         pack.sections[reviews_idx]
             .records
-            .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+            .sort_by_key(|a| section_sort_key(&a.record));
         pack.sections[reviews_idx].record_count += 1;
 
         let report = verify_pack(&pack);
@@ -10737,7 +10733,7 @@ mod pack338_tests {
         // only the unexpected-row membership rule is violated.
         pack.sections[rc_idx]
             .records
-            .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+            .sort_by_key(|a| section_sort_key(&a.record));
         pack.sections[rc_idx].record_count += 1;
 
         let report = verify_pack(&pack);
@@ -10857,7 +10853,7 @@ mod pack338_tests {
         // Keep the section canonically ordered so ordering is never what fails.
         pack.sections[rc_idx]
             .records
-            .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+            .sort_by_key(|a| section_sort_key(&a.record));
         pack.sections[rc_idx].record_count = pack.sections[rc_idx].records.len();
         // Recompute the manifest aggregates from the swapped rows so the
         // manifest-count check still passes and the new binding is the only thing
@@ -12100,9 +12096,7 @@ mod pack338_tests {
                     touched = true;
                 }
             }
-            section
-                .records
-                .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+            section.records.sort_by_key(|a| section_sort_key(&a.record));
         }
         assert!(touched, "rv01 is present as a pack row to tamper");
 
@@ -15547,8 +15541,7 @@ mod pack340_tests {
                     record: scrubbed,
                     hash,
                 });
-                sec.records
-                    .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+                sec.records.sort_by_key(|a| section_sort_key(&a.record));
                 sec.record_count = sec.records.len();
             }),
             // Smuggle a NEW FRAME_RESOLVES_TO edge sourced at sig2 (which the summary
@@ -15569,8 +15562,7 @@ mod pack340_tests {
                     record: scrubbed,
                     hash,
                 });
-                sec.records
-                    .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+                sec.records.sort_by_key(|a| section_sort_key(&a.record));
                 sec.record_count = sec.records.len();
             }),
         ];
@@ -15620,8 +15612,7 @@ mod pack340_tests {
             record: scrubbed,
             hash,
         });
-        sec.records
-            .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+        sec.records.sort_by_key(|a| section_sort_key(&a.record));
         sec.record_count = sec.records.len();
         let report = verify_pack(&pack);
         assert!(
@@ -15677,8 +15668,7 @@ mod pack340_tests {
             let json = serde_json::to_string(&br.record).unwrap();
             br.hash = blake3::hash(json.as_bytes()).to_string();
         }
-        sec.records
-            .sort_by(|a, b| section_sort_key(&a.record).cmp(&section_sort_key(&b.record)));
+        sec.records.sort_by_key(|a| section_sort_key(&a.record));
         let report = verify_pack(&pack);
         assert!(
             !report.integrity.passed,

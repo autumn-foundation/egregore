@@ -31,7 +31,9 @@ mod deprecated_symbols;
 mod deps;
 mod diagnostics;
 mod drift;
+mod drift_reach;
 mod error_context;
+mod error_owners;
 mod evidence_path;
 mod failure_history;
 mod failure_hotspots;
@@ -62,6 +64,7 @@ mod task_evidence;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
 mod task_ready;
 // Appended (issue #150); kept at the end to minimize cross-lane merge conflicts.
+mod blast_radius;
 mod task_overlap;
 // Appended (issue #147); kept at the end to minimize cross-lane merge conflicts.
 mod task_evidence_gate;
@@ -129,7 +132,9 @@ pub use deprecated_symbols::*;
 pub use deps::*;
 pub use diagnostics::*;
 pub use drift::*;
+pub use drift_reach::*;
 pub use error_context::*;
+pub use error_owners::*;
 pub use evidence_path::*;
 pub use failure_history::*;
 pub use failure_hotspots::*;
@@ -190,6 +195,7 @@ pub use brief::*;
 // The verification-outcome rule is shared with `crate::criteria_coverage` and
 // the daemon write path, but it is not public API: re-exported crate-internally
 // so the shared rule cannot fork, without widening `egregore::query`.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use trust::{
     CLOSURE_TARGET_KINDS, VERIFICATION_DOMAIN_KINDS, VerificationOutcome, has_evidence_handle,
     is_closure_target_kind, is_verification_domain_kind, is_verification_domain_record,
@@ -206,6 +212,7 @@ pub use complexity::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
 pub use task_ready::*;
 // Appended (issue #150); kept at the end to minimize cross-lane merge conflicts.
+pub use blast_radius::*;
 pub use task_overlap::*;
 // Appended (issue #147); kept at the end to minimize cross-lane merge conflicts.
 pub use task_evidence_gate::*;

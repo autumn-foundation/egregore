@@ -4569,13 +4569,12 @@ pub(crate) fn control_flow_complexity(item: Node<'_>) -> u32 {
             "function_item" | "function_signature_item" => continue,
             "if_expression" | "for_expression" | "while_expression" | "loop_expression"
             | "match_arm" | "try_expression" => score += 1,
-            "binary_expression" => {
+            "binary_expression"
                 if node
                     .child_by_field_name("operator")
-                    .is_some_and(|op| matches!(op.kind(), "&&" | "||"))
-                {
-                    score += 1;
-                }
+                    .is_some_and(|op| matches!(op.kind(), "&&" | "||")) =>
+            {
+                score += 1;
             }
             _ => {}
         }

@@ -613,3 +613,114 @@ fn windowed_replay_does_not_mutate_the_checkout() {
         "windowed replay must not mutate the checkout"
     );
 }
+
+// ── Window closure: a windowed replay is referentially closed ────────────────
+//
+// A commit window cuts history at its oldest commit, whose parents are outside
+// the window and therefore never replayed. A `PARENT_OF` edge from such a parent
+// would name a `Commit` node the graph never carries: `eg validate` reports it as
+// `dangling_edge_endpoint`, and embedded ingest rejects it ("source node ... has
+// not been written"), so the documented bounded-history path could not reach a
+// store at all. Edges between two replayed commits are kept.
+
+/// `PARENT_OF` edges in a replayed graph, as `(source, target)` id pairs.
+fn parent_of_edges(records: &[Value]) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|record| record["record_type"] == "edge" && record["label"] == "PARENT_OF")
+        .map(|record| {
+            (
+                record["source"].as_str().unwrap_or_default().to_owned(),
+                record["target"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Runs `eg validate` over `graph`, asserting zero referential defects.
+fn assert_validates_clean(graph: &Path, form: &str) {
+    let output = CargoCommand::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("validate")
+        .arg(graph)
+        .output()
+        .expect("validate should run");
+    assert!(
+        output.status.success(),
+        "{form} window must emit a referentially closed graph; eg validate reported:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn windowed_replay_has_no_dangling_parent_edges_for_every_window_form() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    let shas = seed_five_commit_repo(&repo);
+
+    let since = "2026-01-03T00:00:00Z";
+    let from = shas[1].clone();
+    let forms: [(&str, Vec<&str>); 4] = [
+        ("count", vec!["--max-commits", "3"]),
+        ("single-commit count", vec!["--max-commits", "1"]),
+        ("since", vec!["--since", since]),
+        ("range", vec!["--from", from.as_str()]),
+    ];
+    for (form, args) in forms {
+        let out = temp
+            .path()
+            .join(format!("{}.jsonl", form.replace(' ', "-")));
+        let records = scan_history_ok(&repo, &out, &args);
+        assert_validates_clean(&out, form);
+        let commit_ids: Vec<&str> = records
+            .iter()
+            .filter(|record| record["record_type"] == "node" && record["kind"] == "Commit")
+            .filter_map(|record| record["id"].as_str())
+            .collect();
+        let edges = parent_of_edges(&records);
+        for (source, target) in &edges {
+            assert!(
+                commit_ids.contains(&source.as_str()) && commit_ids.contains(&target.as_str()),
+                "{form}: PARENT_OF {source} -> {target} must join two replayed commits"
+            );
+        }
+        // A linear window of N commits keeps all N - 1 in-window parent links.
+        assert_eq!(
+            edges.len(),
+            commit_ids.len() - 1,
+            "{form}: every in-window parent link must survive"
+        );
+    }
+}
+
+#[test]
+fn windowed_replay_drops_both_out_of_window_parents_of_a_merge() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    seed_five_commit_repo(&repo);
+    let base = git_output(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+    write(&repo, "src/side.rs", "pub fn side() -> u32 { 6 }\n");
+    commit(&repo, "side", "2026-01-06T00:00:00Z");
+    git(&repo, &["checkout", "-q", &base]);
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["merge", "--no-ff", "-q", "-m", "merge side", "side"])
+        .env("GIT_AUTHOR_DATE", "2026-01-07T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-07T00:00:00Z")
+        .stdin(Stdio::null())
+        .status()
+        .expect("git merge should execute");
+    assert!(status.success(), "git merge failed");
+
+    let out = temp.path().join("merge-window.jsonl");
+    let records = scan_history_ok(&repo, &out, &["--max-commits", "1"]);
+    assert_validates_clean(&out, "merge-tip count");
+    assert!(
+        parent_of_edges(&records).is_empty(),
+        "a one-commit window over a merge has no in-window parent to link"
+    );
+}

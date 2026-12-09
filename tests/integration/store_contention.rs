@@ -38,7 +38,7 @@ const WRITERS: usize = 8;
 const RUNS: usize = 5;
 /// Failsafe ceiling for a starved writer; generous because the loop is
 /// progress-guaranteed (some writer always holds the lease and completes).
-const WRITER_DEADLINE: Duration = Duration::from_secs(120);
+const WRITER_DEADLINE: Duration = Duration::from_mins(2);
 
 fn seed_symbol_id() -> String {
     stable_id(&["node", "symbol", "src/lib.rs", "contended"])

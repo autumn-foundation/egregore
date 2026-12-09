@@ -218,6 +218,19 @@ that share the same embedded store.
 
 ---
 
+## Manifest Dependencies
+
+Declared Cargo dependencies (`DependencyDeclaration` records and the `File` node
+of a dependency-declaring `Cargo.toml`) are regenerated on every refresh rather
+than per-file cached. Their record IDs are kept in the cache, so a dependency
+removed from a manifest, a renamed package, or a deleted manifest is tombstoned on
+the next refresh, and `eg query manifest-deps` over a refreshed store matches a
+fresh `eg scan` + `eg ingest` of the same tree. A cache written before this was
+tracked has no manifest IDs to compare against, so declarations that went stale
+before the upgrade stay live until the store is rebuilt.
+
+---
+
 ## Determinism
 
 Starting from the same prior store state and applying the same working-tree change,

@@ -161,7 +161,7 @@ fn start_daemon(hf_home: &Path, data_dir: &Path) -> RunningDaemon {
             return daemon;
         }
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(60),
+            start.elapsed() < std::time::Duration::from_mins(1),
             "daemon should reach running"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));

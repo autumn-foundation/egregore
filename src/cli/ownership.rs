@@ -72,8 +72,11 @@ pub(crate) fn print_ownership_text(map: &query::OwnershipMap<'_>) {
     );
     println!("note: {}", map.disclaimer);
     println!("corpus: {}", map.corpus_mode);
+    // Paths and Git author identities are repository content (a hostile
+    // history chooses both), so every row line is control-sanitized.
+    let safe = crate::embeddings::sanitized_handle;
     for row in &map.files {
-        println!(
+        let line = format!(
             "{} bus_factor={} total_commits={} primary={} share={:.4} ({})",
             row.repo_relative_path,
             row.bus_factor,
@@ -82,17 +85,23 @@ pub(crate) fn print_ownership_text(map: &query::OwnershipMap<'_>) {
             row.primary_owner.share,
             row.record_id
         );
+        println!("{}", safe(&line));
         for author in &row.authors {
-            println!(
+            let line = format!(
                 "  author {} commits={} share={:.4}",
                 ownership_author_identity(author),
                 author.commits,
                 author.share
             );
+            println!("{}", safe(&line));
         }
     }
     for diagnostic in &map.diagnostics {
-        println!("diagnostic: {} {}", diagnostic.code, diagnostic.detail);
+        println!(
+            "diagnostic: {} {}",
+            diagnostic.code,
+            safe(&diagnostic.detail)
+        );
     }
 }
 

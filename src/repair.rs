@@ -558,9 +558,8 @@ fn run_receipt_repair_phase(
     runtime_dir: PathBuf,
     started_at: String,
 ) -> Result<RepairSessionReport> {
-    let ownership_verdict = determine_verdict(data_dir)
-        .map(|outcome| outcome.verdict)
-        .unwrap_or(OwnershipVerdict::Ambiguous);
+    let ownership_verdict =
+        determine_verdict(data_dir).map_or(OwnershipVerdict::Ambiguous, |outcome| outcome.verdict);
     let ctx = ReceiptPhaseContext {
         data_dir: data_dir.to_path_buf(),
         runtime_dir,

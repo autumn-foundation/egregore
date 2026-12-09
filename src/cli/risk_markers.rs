@@ -223,13 +223,14 @@ pub(crate) fn query_risk_markers_cmd(
                 .as_ref()
                 .and_then(|s| s.name)
                 .unwrap_or("(top-level)");
-            println!(
+            text_line!(
                 "{} {} @ {path}:{line} in {owner}",
-                row.category, row.macro_name
+                row.category,
+                row.macro_name
             );
         }
         if rows.is_empty() {
-            println!("# {RISK_MARKER_CLEAN_REASON}: {RISK_MARKER_CLEAN_MESSAGE}");
+            text_line!("# {RISK_MARKER_CLEAN_REASON}: {RISK_MARKER_CLEAN_MESSAGE}");
         }
         return Ok(());
     }

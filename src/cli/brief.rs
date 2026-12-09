@@ -321,5 +321,5 @@ fn print_state_sections(brief: &query::WorkingSetBrief<'_>, staleness: &Freshnes
         coverage.artifact,
         coverage.verification,
     );
-    println!("staleness: {} — {}", staleness.freshness, staleness.message,);
+    println!("staleness: {} — {}", staleness.freshness, staleness.message);
 }

@@ -3805,12 +3805,15 @@ fn query_file_carries_each_distinct_attribution_over_history() {
     )
     .expect("graph written");
 
+    // `--all-history`: since issue #519 the default listing is HEAD-anchored
+    // (one row per symbol); this test is about the every-version union.
     let run = run_query(&[
         "query",
         "file",
         "src/lib.rs",
         "--graph",
         graph_path.to_str().unwrap(),
+        "--all-history",
     ]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     let rows = rows(&run.stdout);

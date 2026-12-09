@@ -15,6 +15,8 @@ use crate::{
 #[cfg(feature = "embedded-aletheiadb")]
 mod aletheiadb;
 
+/// Chunked JSONL ingest that streams a graph file instead of loading it (issue #519).
+pub mod chunked;
 pub mod preflight;
 
 #[cfg(feature = "embedded-aletheiadb")]

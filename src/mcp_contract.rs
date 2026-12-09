@@ -46,7 +46,7 @@ pub const MCP_CONTRACT_VERSION: u32 = 1;
 /// Tool names covered by the frozen contract, in `tool_router` registration
 /// order. Any new MCP tool (e.g. #181, #182) must extend this
 /// list and register its schema here before it ships.
-pub const MCP_CONTRACT_TOOLS: [&str; 8] = [
+pub const MCP_CONTRACT_TOOLS: [&str; 11] = [
     "inspect_store",
     "symbol_context",
     "task_evidence",
@@ -55,6 +55,9 @@ pub const MCP_CONTRACT_TOOLS: [&str; 8] = [
     "record_observation",
     "search_code",
     "symbol_at",
+    "blast_radius",
+    "record_failure",
+    "record_decision",
 ];
 
 /// Returns the published JSON Schema (Draft 2020-12) for a shipped tool's
@@ -80,6 +83,17 @@ pub fn response_schema(tool_name: &str) -> Option<Value> {
         "record_observation" => Some(record_observation_schema()),
         "search_code" => Some(search_code_schema()),
         "symbol_at" => Some(symbol_at_schema()),
+        "blast_radius" => Some(blast_radius_schema()),
+        "record_failure" => Some(agent_write_schema(
+            "record_failure",
+            "Live-authored agent failure recorded into the agent_memory domain (ADR 0008).",
+            "Failure",
+        )),
+        "record_decision" => Some(agent_write_schema(
+            "record_decision",
+            "Live-authored agent decision recorded into the agent_memory domain (ADR 0008).",
+            "Decision",
+        )),
         _ => None,
     }
 }
@@ -891,6 +905,143 @@ fn failure_history_schema() -> Value {
             "diagnostics": { "type": "array", "items": failure_diagnostic_schema() },
             "safety_note": { "type": "string" },
             "freshness": freshness_schema()
+        }
+    });
+    merge_objects(schema, body)
+}
+
+/// One record handle in a `blast_radius` section row.
+fn blast_handle_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["record_id"],
+        "properties": {
+            "record_id": { "type": "string" },
+            "kind": { "type": "string" },
+            "name": { "type": "string" },
+            "repo_relative_path": { "type": "string" },
+            "span": { "type": "object" }
+        }
+    })
+}
+
+fn blast_radius_schema() -> Value {
+    let schema = schema_head(
+        "blast_radius",
+        "Blast radius of a change to a code handle or commit range: code leads, covering tests, untested symbols, in-flight tasks, prior failures and runtime errors (ADR 0008).",
+    );
+    let rows = json!({ "type": "array", "items": blast_handle_schema() });
+    let leads =
+        json!({ "type": "array", "items": { "type": "object", "additionalProperties": true } });
+    let body = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+            "ok", "query", "target_type", "anchors", "depth", "disclaimer",
+            "counts", "code", "tests", "project", "history", "runtime",
+            "diagnostics", "corpus_mode", "freshness"
+        ],
+        "properties": {
+            "ok": { "const": true },
+            "query": { "type": "object" },
+            "target_type": {
+                "type": "string",
+                "enum": ["symbol", "file", "range"]
+            },
+            "anchors": rows,
+            "depth": { "type": "integer", "minimum": 1 },
+            "disclaimer": { "type": "string" },
+            "counts": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": [
+                    "radius", "code", "tests", "untested_symbols", "tasks",
+                    "runtime_failures", "agent_failures", "runtime"
+                ],
+                "properties": {
+                    "radius": { "type": "integer" },
+                    "code": { "type": "integer" },
+                    "tests": { "type": "integer" },
+                    "untested_symbols": { "type": "integer" },
+                    "tasks": { "type": "integer" },
+                    "runtime_failures": { "type": "integer" },
+                    "agent_failures": { "type": "integer" },
+                    "runtime": { "type": "integer" }
+                }
+            },
+            "code": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": [
+                    "direct_callers", "direct_callees", "referencing_files",
+                    "implementation_symbols", "containing_context",
+                    "construction_sites", "truncations"
+                ],
+                "properties": {
+                    "direct_callers": leads,
+                    "direct_callees": leads,
+                    "referencing_files": leads,
+                    "implementation_symbols": leads,
+                    "containing_context": leads,
+                    "construction_sites": leads,
+                    "truncations": { "type": "array" }
+                }
+            },
+            "tests": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["covering", "untested_symbols"],
+                "properties": {
+                    "covering": rows,
+                    "untested_symbols": rows
+                }
+            },
+            "project": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["status", "tasks"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["available", "no_project_data"] },
+                    "tasks": { "type": "array" }
+                }
+            },
+            "history": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["runtime_failures", "agent_failures"],
+                "properties": {
+                    "runtime_failures": rows,
+                    "agent_failures": rows
+                }
+            },
+            "runtime": rows,
+            "diagnostics": { "type": "array" },
+            "corpus_mode": { "type": "string" },
+            "freshness": freshness_schema()
+        }
+    });
+    merge_objects(schema, body)
+}
+
+/// Success schema for the ADR 0008 write tools, which answer exactly like
+/// `record_observation`: the new record ID plus the accepted batch size.
+fn agent_write_schema(tool: &str, title: &str, kind: &str) -> Value {
+    let schema = schema_head(tool, title);
+    let body = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["ok", "record_id"],
+        "properties": {
+            "ok": { "const": true },
+            "record_id": {
+                "type": "string",
+                "description": format!("Stable content-addressed ID of the new {kind} node (agent_memory domain); the citable handle.")
+            },
+            "records_written": {
+                "type": "integer",
+                "description": "Records the daemon accepted in the write batch."
+            }
         }
     });
     merge_objects(schema, body)

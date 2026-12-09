@@ -45,12 +45,13 @@ Example invocations with exit codes for every query lane are in `docs/feature-co
 | --- | --- | --- |
 | Extraction | `scan`, `scan-history`, `refresh`, `init`, `verify-scan`, `scan-logs`, `resolve-frames`, `link-logs` | `docs/cli/scan.md`, `scan-history.md`, `refresh.md`, `init.md`, `scan-logs.md`, `resolve-frames.md`, `link-logs.md`, `crate-attribution.md` |
 | Store | `ingest`, `inspect`, `export`, `export scip`, `index`, `validate`, `forget`, `forget-repo`, `repair`, `re-embed`, `daemon status` | `docs/cli/ingest.md`, `inspect.md`, `export.md`, `export-scip.md`, `index.md`, `validate.md`, `forget.md`, `forget-repo.md`, `repair.md`, `re-embed.md`, `daemon-status.md`, `embedded-concurrency.md`, `store-upgrade.md` |
-| Structural queries | `context`, `subsystem`, `symbol(s)`, `at`, `locate`, `file`, `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `change-impact`, `cycles`, `evidence-path` | `docs/cli/query.md`, `deps.md`, `transitive-callers.md`, `transitive-callees.md`, `path.md`, `who-imports.md`, `who-constructs.md`, `change-impact.md`, `cycles.md`, `evidence-path.md`, `corpus-modes.md` |
+| Structural queries | `context`, `subsystem`, `symbol(s)`, `at`, `locate`, `file`, `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `change-impact`, `blast-radius`, `cycles`, `evidence-path` | `docs/cli/query.md`, `deps.md`, `transitive-callers.md`, `transitive-callees.md`, `path.md`, `who-imports.md`, `who-constructs.md`, `change-impact.md`, `cycles.md`, `evidence-path.md`, `corpus-modes.md`, `blast-radius.md` |
 | History queries | `deltas`, `public-api-deltas`, `lifeline`, `coupling`, `churn`, `recency`, `ownership` | `docs/cli/deltas.md`, `public-api-deltas.md`, `lifeline.md`, `coupling.md`, `churn.md`, `recency.md`, `ownership.md` |
 | Inventory queries | `public-api`, `undocumented`, `unreferenced`, `unsafe-sites`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `producer-drift` | matching `docs/cli/<name>.md` |
-| Semantic | `query semantic`, `semantic-memory`, `semantic-context` | `docs/cli/semantic-index-identity.md`, `semantic-search-guidance.md`, `semantic-memory-recall.md` |
+| Semantic | `query semantic`, `semantic-memory`, `semantic-context`, `drift-reach` | `docs/cli/semantic-index-identity.md`, `semantic-search-guidance.md`, `semantic-memory-recall.md`, `drift-reach.md` |
 | Runtime logs | `query log-deltas`, `query error-context` | `docs/cli/log-deltas.md`, `error-context.md`, `docs/schema/log-graph.md` |
-| Agent memory / project | `query sessions`, `query task`, `import github`, `write …` | `docs/cli/agent-sessions.md`, `task-queries.md`, `github-import.md`, `docs/schema/agent-memory.md` |
+| Agent memory / project | `query sessions`, `query task`, `import github`, `import littleguy-runs`, `import board`, `write …` (incl. `write decision`) | `docs/cli/agent-sessions.md`, `task-queries.md`, `github-import.md`, `write-decision.md`, `docs/schema/agent-memory.md`, `littleguy-run.md`, `board-post.md` |
+| Served index | `serve` (`/mcp`, `/feed/code`, `/feed/github`, `/feed/runs`, `/feed/board`, `/feed/project`, `/feed/logs`, `/feed/status`) | `docs/cli/serve.md`, `docs/adr/0008-a-served-index.md` |
 | Verification | `query verification-coverage`, `query verification-freshness`, `capture-tests` | `docs/cli/verification-coverage.md`, `verification-freshness.md`, `capture-tests.md` |
 | Audits | `audit citations`, `token-cost`, `schema-constraints`, `control-catalog`, `evidence-pack`, `review-coverage`, `criteria-coverage` | `docs/cli/citation-audit.md`, `token-cost.md`, `schema-constraints.md`, `control-catalog.md`, `evidence-pack.md`, `review-coverage.md`, `criteria-coverage.md` |
 | Protected artifacts | `protected capture/get/list` | `docs/cli/protected-artifacts.md` |
@@ -73,7 +74,6 @@ These hold across every surface; the per-command docs say how each lane honors t
 ## Dependency pins to respect
 
 - Egregore links **`AletheiaDB` 0.4.0**. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`.
-- `Cargo.lock` pins `hf-xet` / `xet-*` to 1.6.0 because 1.7+ needs Rust 1.95, above the toolchain pin. Keep that pin until the toolchain is bumped.
 - Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - The ingest preflight interner cap and the store's `max_interned_strings` both come from `adapters::preflight::MAX_INTERNED_STRINGS`; keep them one constant.
 
@@ -89,7 +89,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.
-- Do not introduce network crawling or remote repository fetching in the MVP.
+- Do not introduce network crawling or remote repository fetching in the MVP. The exceptions are the `eg serve` code and GitHub feeds (ADR 0008): they fetch only the remote or API base that a caller with the serve token names, and never crawl.
 
 ## Expected Verification
 
@@ -115,7 +115,7 @@ version with the `rustfmt` and `clippy` components:
 
 ```toml
 [toolchain]
-channel = "1.94.1"
+channel = "1.95.0"
 components = ["rustfmt", "clippy"]
 ```
 

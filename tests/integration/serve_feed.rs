@@ -1,0 +1,737 @@
+//! End-to-end tests for the code feed of `eg serve` (ADR 0008).
+//!
+//! A real daemon owns a fresh store. `eg serve` clones a local git
+//! repository, replays its history and sends the new records to the
+//! daemon. An MCP call through the same `eg serve` then finds the symbol.
+
+#![cfg(feature = "embedded-aletheiadb")]
+
+use std::{
+    io::{BufRead as _, BufReader},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use aletheia_egregore::{adapters::EmbeddedAletheiaSink, daemon::active_metadata};
+use assert_cmd::cargo::cargo_bin;
+use serde_json::{Value, json};
+
+const TOKEN: &str = "feed-test-token-0123456789abcdefghijkl";
+
+struct Index {
+    serve: Child,
+    base: String,
+    data_dir: PathBuf,
+    repo: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        let _ = self.serve.kill();
+        let _ = self.serve.wait();
+        let _ = Command::new(cargo_bin("egregore"))
+            .args(["daemon", "stop", "--data-dir"])
+            .arg(&self.data_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+fn commit(repo: &Path, file: &str, body: &str, message: &str) {
+    let path = repo.join(file);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+    std::fs::write(path, body).expect("write");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", message]);
+}
+
+fn start() -> Index {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("widget");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit(
+        &repo,
+        "src/lib.rs",
+        "pub fn feed_probe() -> u32 {\n    7\n}\n",
+        "first",
+    );
+
+    let data_dir = dir.path().join("store");
+    {
+        let sink = EmbeddedAletheiaSink::open(&data_dir).expect("store opens");
+        sink.persist_indexes().expect("store persists");
+    }
+    let status = Command::new(cargo_bin("egregore"))
+        .args(["daemon", "start", "--port", "0", "--data-dir"])
+        .arg(&data_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("daemon start runs");
+    assert!(status.success(), "daemon starts");
+    let started = Instant::now();
+    while active_metadata(&data_dir).unwrap_or(None).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "daemon ready");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut serve = Command::new(cargo_bin("eg"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--allow-local-remotes"])
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--repo-path")
+        .arg(&repo)
+        .env("EGREGORE_SERVE_TOKEN", TOKEN)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("eg serve starts");
+    let stdout = serve.stdout.take().expect("stdout");
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("address");
+    let announced: Value = serde_json::from_str(&line).expect("json");
+    let base = format!("http://{}", announced["listening"].as_str().expect("addr"));
+    Index {
+        serve,
+        base,
+        data_dir,
+        repo,
+        _dir: dir,
+    }
+}
+
+fn send(request: ureq::Request, body: Option<&Value>) -> (u16, Value) {
+    let result = match body {
+        Some(body) => request
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string()),
+        None => request.call(),
+    };
+    let response = match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("transport error: {error}"),
+    };
+    let status = response.status();
+    let value = serde_json::from_str(&response.into_string().expect("body")).expect("json");
+    (status, value)
+}
+
+fn feed(index: &Index, body: &Value) -> (u16, Value) {
+    send(
+        ureq::post(&format!("{}/feed/code", index.base))
+            .set("Authorization", &format!("Bearer {TOKEN}")),
+        Some(body),
+    )
+}
+
+fn remote(index: &Index) -> String {
+    format!("file://{}", index.repo.display())
+}
+
+/// Starts a feed and waits for its run to end. Answers the run.
+fn feed_and_wait(index: &Index) -> Value {
+    feed_from_and_wait(index, &remote(index))
+}
+
+/// Starts a feed of `acme/widget` from `remote` and waits for its run.
+fn feed_from_and_wait(index: &Index, remote: &str) -> Value {
+    let (status, reply) = feed(index, &json!({ "repo": "acme/widget", "remote": remote }));
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    loop {
+        let (status, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        assert_eq!(status, 200, "{body}");
+        let run = body["repos"]["acme/widget"].clone();
+        if run["state"] != "running" {
+            return run;
+        }
+        assert!(started.elapsed() < Duration::from_mins(2), "feed ends");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn symbol_context(index: &Index, name: &str) -> Value {
+    let (status, reply) = send(
+        ureq::post(&format!("{}/mcp", index.base))
+            .set("Authorization", &format!("Bearer {TOKEN}"))
+            .set("Accept", "application/json, text/event-stream"),
+        Some(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "symbol_context", "arguments": { "symbol_name": name } },
+        })),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    serde_json::from_str(text).expect("tool json")
+}
+
+#[test]
+fn a_fed_repository_answers_over_mcp_and_refeeds_send_only_new_records() {
+    let index = start();
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+    let sent_first = first["records_sent"].as_u64().expect("count");
+    assert!(sent_first > 0, "{first}");
+    assert_eq!(first["head"].as_str().map(str::len), Some(40), "{first}");
+
+    let found = symbol_context(&index, "feed_probe");
+    assert_eq!(found["ok"], true, "{found}");
+
+    let again = feed_and_wait(&index);
+    assert_eq!(again["state"], "done", "{again}");
+    assert_eq!(again["records_sent"], 0, "an unchanged repo sends nothing");
+
+    commit(
+        &index.repo,
+        "src/more.rs",
+        "pub fn second_probe() {}\n",
+        "second",
+    );
+    let third = feed_and_wait(&index);
+    assert_eq!(third["state"], "done", "{third}");
+    let sent_third = third["records_sent"].as_u64().expect("count");
+    assert!(sent_third > 0 && sent_third < sent_first * 4, "{third}");
+    assert_ne!(third["head"], first["head"]);
+    let second = symbol_context(&index, "more::second_probe");
+    assert_eq!(second["ok"], true, "{second}");
+}
+
+#[test]
+fn a_moved_remote_feeds_from_the_new_remote() {
+    let index = start();
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+
+    let moved = index.repo.with_file_name("moved");
+    std::fs::create_dir_all(&moved).expect("moved dir");
+    git(&moved, &["init", "-q", "-b", "main"]);
+    commit(&moved, "src/lib.rs", "pub fn moved_probe() {}\n", "moved");
+    let run = feed_from_and_wait(&index, &format!("file://{}", moved.display()));
+    assert_eq!(run["state"], "done", "{run}");
+    // The clone follows the remote that the caller names, never the old one.
+    let found = symbol_context(&index, "moved_probe");
+    assert_eq!(found["ok"], true, "{found}");
+}
+
+#[test]
+fn a_new_default_branch_feeds_from_its_head() {
+    let index = start();
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+    git(&index.repo, &["branch", "-m", "main", "trunk"]);
+    commit(
+        &index.repo,
+        "src/trunk.rs",
+        "pub fn trunk_probe() {}\n",
+        "trunk",
+    );
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    let found = symbol_context(&index, "trunk::trunk_probe");
+    assert_eq!(found["ok"], true, "{found}");
+}
+
+#[test]
+fn a_history_that_returns_to_a_fed_head_is_written_again() {
+    let index = start();
+    assert_eq!(feed_and_wait(&index)["state"], "done");
+    commit(
+        &index.repo,
+        "src/back.rs",
+        "pub fn back_probe() {}\n",
+        "back",
+    );
+    let ahead = feed_and_wait(&index);
+    assert_eq!(ahead["state"], "done", "{ahead}");
+    let head = ahead["head"].as_str().expect("head").to_owned();
+    git(&index.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(feed_and_wait(&index)["state"], "done");
+    git(&index.repo, &["reset", "-q", "--hard", &head]);
+    let again = feed_and_wait(&index);
+    assert_eq!(again["state"], "done", "{again}");
+    let found = symbol_context(&index, "back::back_probe");
+    assert_eq!(found["ok"], true, "{found}");
+}
+
+#[test]
+fn feeds_refuse_bad_requests_and_need_the_token() {
+    let index = start();
+    let (status, _) = send(
+        ureq::post(&format!("{}/feed/code", index.base)),
+        Some(&json!({})),
+    );
+    assert_eq!(status, 401);
+    let (status, reply) = feed(&index, &json!({ "repo": "../x", "remote": remote(&index) }));
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_repo"))
+    );
+    let (status, reply) = feed(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": "http://example.com/x.git" }),
+    );
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_remote"))
+    );
+    let (status, reply) = feed(&index, &json!({ "remote": 5 }));
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_feed"))
+    );
+}
+
+#[test]
+fn a_failed_clone_is_reported_without_the_credential() {
+    let index = start();
+    let (status, _) = feed(
+        &index,
+        &json!({
+            "repo": "acme/missing",
+            "remote": format!("file://{}/nope", index.repo.display()),
+            "git_authorization": "Bearer secret-git-credential",
+        }),
+    );
+    assert_eq!(status, 202);
+    let started = Instant::now();
+    let run = loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["acme/missing"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_mins(1));
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["state"], "failed", "{run}");
+    assert!(!run.to_string().contains("secret-git-credential"), "{run}");
+}
+
+// ── Data feeds ────────────────────────────────────────────────────────────────
+
+const RUN: &str = r#"{"format":"littleguy-run/1","agent":"vesper","session":"chat-42","run":"4bf92f35","trigger":"chat","started_at":"2026-12-07T10:00:00Z","finished_at":"2026-12-07T10:01:30Z","outcome":"error","tools":[{"name":"board__post","calls":2,"errors":1},{"name":"run_code","calls":1}],"error_kinds":["tool_error"]}"#;
+
+const POST: &str = r#"{"format":"board-post/1","board":"widget","thread":"t-12","post":"p-40","author":"vesper","at":"2026-12-07T10:02:00Z","text":"The parser change broke the empty-input case."}"#;
+
+fn post_data(index: &Index, path: &str, body: &str) -> (u16, Value) {
+    let response = match ureq::post(&format!("{}{path}", index.base))
+        .set("Authorization", &format!("Bearer {TOKEN}"))
+        .send_string(body)
+    {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("transport error: {error}"),
+    };
+    let status = response.status();
+    let value = serde_json::from_str(&response.into_string().expect("body")).expect("json");
+    (status, value)
+}
+
+/// The count of stored versions of `kind` in the store, read from a copy.
+fn count(index: &Index, kind: &str) -> u64 {
+    let output = Command::new(cargo_bin("eg"))
+        .args(["inspect", "--data-dir"])
+        .arg(&index.data_dir)
+        .output()
+        .expect("inspect runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("contains no Egregore records") {
+        return 0;
+    }
+    assert!(output.status.success(), "{stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("inspect json");
+    let prefix = format!("{kind} v");
+    report["domain_counts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|classes| classes.values())
+        .filter_map(Value::as_object)
+        .flat_map(|counts| counts.iter())
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .filter_map(|(_, n)| n.as_u64())
+        .sum()
+}
+
+#[test]
+fn runs_and_posts_are_written_once_however_often_they_come() {
+    let index = start();
+    let (status, reply) = post_data(&index, "/feed/runs", RUN);
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply["records_sent"].as_u64().unwrap_or(0) > 0, "{reply}");
+    let (status, reply) = post_data(&index, "/feed/board", POST);
+    assert_eq!(status, 200, "{reply}");
+    // A batch sent again writes the same records, not new ones.
+    let (status, _) = post_data(&index, "/feed/runs", RUN);
+    assert_eq!(status, 200);
+    let (status, _) = post_data(&index, "/feed/board", POST);
+    assert_eq!(status, 200);
+    assert_eq!(count(&index, "AgentRun"), 1);
+    assert_eq!(count(&index, "ToolCall"), 2);
+    assert_eq!(count(&index, "Observation"), 1);
+    assert_eq!(count(&index, "Artifact"), 1);
+}
+
+#[test]
+fn a_batch_with_two_runs_of_one_session_or_two_posts_of_one_author_is_written() {
+    let index = start();
+    let second = RUN.replace("4bf92f35", "5c0a1b2d");
+    let (status, reply) = post_data(&index, "/feed/runs", &format!("{RUN}\n{second}"));
+    assert_eq!(status, 200, "{reply}");
+    let other = POST.replace("p-40", "p-41");
+    let (status, reply) = post_data(&index, "/feed/board", &format!("{POST}\n{other}"));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "AgentRun"), 2);
+    assert_eq!(count(&index, "Observation"), 2);
+}
+
+#[test]
+fn a_batch_that_breaks_a_rule_writes_nothing() {
+    let index = start();
+    let bad = RUN.replace("\"outcome\":\"error\"", "\"outcome\":\"maybe\"");
+    let (status, reply) = post_data(&index, "/feed/runs", &format!("{RUN}\n{bad}"));
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_batch");
+    assert_eq!(reply["error"]["line"], 2);
+    assert_eq!(reply["error"]["field"], "outcome");
+    let (status, reply) = post_data(&index, "/feed/board", "{\"format\":\"board-post/1\"}");
+    assert_eq!(
+        (status, reply["error"]["field"].as_str()),
+        (400, Some("board"))
+    );
+    assert_eq!(count(&index, "AgentRun"), 0);
+}
+
+#[test]
+fn the_logs_of_an_agent_become_error_signatures() {
+    let index = start();
+    let log = "2026-12-07T10:00:00Z WARN lg::engine: model call failed: timeout after 30s\n\
+               2026-12-07T10:05:00Z ERROR lg::tools: tool board__post failed: 429\n";
+    let (status, reply) = post_data(&index, "/feed/logs?agent=vesper", log);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "ErrorSignature"), 2);
+    // A second batch of the same hour is its own log source.
+    let (status, _) = post_data(
+        &index,
+        "/feed/logs?agent=vesper",
+        "2026-12-07T10:20:00Z WARN lg::engine: model call failed: timeout after 41s\n",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(count(&index, "LogSource"), 2);
+    // The logs of an agent are one repository, so forget-repo can drop them.
+    assert!(count(&index, "Repository") >= 1);
+    let plan = Command::new(cargo_bin("eg"))
+        .args([
+            "forget-repo",
+            "littleguy/vesper",
+            "--reason",
+            "test",
+            "--data-dir",
+        ])
+        .arg(&index.data_dir)
+        .output()
+        .expect("forget-repo runs");
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&plan.stdout).expect("plan json");
+    assert!(
+        plan["planned"]["by_domain"]["log"].as_u64().unwrap_or(0) > 0,
+        "{plan}"
+    );
+    for query in ["", "?agent=../x", "?agent=Vesper"] {
+        let (status, reply) = post_data(&index, &format!("/feed/logs{query}"), log);
+        assert_eq!(
+            (status, reply["error"]["code"].as_str()),
+            (400, Some("invalid_agent"))
+        );
+    }
+}
+
+#[test]
+fn an_inbox_project_becomes_tasks() {
+    let index = start();
+    let project = concat!(
+        r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"open","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+    );
+    let (status, reply) = post_data(&index, "/feed/project", project);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "Task"), 1);
+    // A task line that breaks the format refuses the whole batch.
+    let broken = format!("{project}{{\"kind\":\"task\",\"local_id\":\"proposal-8\"}}\n");
+    let broken = broken.replace("proposal-7", "proposal-9");
+    let (status, reply) = post_data(&index, "/feed/project", &broken);
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_batch")),
+        "{reply}"
+    );
+    assert_eq!(count(&index, "Task"), 1);
+    let (status, reply) = post_data(&index, "/feed/project", "{\"kind\":\"task\"}");
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_project"))
+    );
+}
+
+#[test]
+fn a_github_feed_never_echoes_its_token() {
+    let index = start();
+    let github = |body: &Value| {
+        send(
+            ureq::post(&format!("{}/feed/github", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            Some(body),
+        )
+    };
+    let (status, reply) = github(&json!({
+        "repo": "acme/widget", "api_base": "http://example.com", "token": "t",
+    }));
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_api_base"))
+    );
+    let (status, reply) = github(&json!({
+        "repo": "acme/widget", "api_base": "https://x.example", "token": "",
+    }));
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_git_authorization"))
+    );
+    // Nothing listens on port 1, so the run fails.
+    let (status, reply) = github(&json!({
+        "repo": "acme/widget", "api_base": "http://127.0.0.1:1", "token": "secret-github-token",
+    }));
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    let run = loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["github:acme/widget"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_mins(2));
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["state"], "failed", "{run}");
+    assert!(!run.to_string().contains("secret-github-token"), "{run}");
+}
+
+/// A GitHub API on loopback that answers one issue and one pull request
+/// under `/proxy`, and keeps the `Authorization` of each request.
+fn mock_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}/proxy", listener.local_addr().expect("addr"));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut first = String::new();
+            if reader.read_line(&mut first).is_err() {
+                continue;
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let mut authorized = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.trim_end().strip_prefix("Authorization: ") {
+                    log.lock().expect("log").push(value.to_owned());
+                    authorized = true;
+                }
+            }
+            // zerg's `/sm` proxy answers 401 to a call with no token, as a
+            // proxy that holds the credential does.
+            if !authorized {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let path = path.strip_prefix("/proxy").unwrap_or("/");
+            let body = if path.starts_with("/repos/acme/widget/issues?") {
+                json!([{
+                    "number": 1, "title": "Empty input breaks the parser", "body": "Body.",
+                    "state": "open", "labels": [], "assignees": [], "user": {"login": "mark"},
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+                    "html_url": "https://github.com/acme/widget/issues/1"
+                }])
+                .to_string()
+            } else if path.starts_with("/repos/acme/widget/pulls?") {
+                json!([{
+                    "number": 7, "title": "Fix the empty input", "body": "PR body.",
+                    "state": "open", "draft": false, "labels": [], "assignees": [],
+                    "user": {"login": "vesper"},
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+                    "head": {"ref": "lg/vesper/empty", "sha": "abc123"},
+                    "base": {"ref": "main", "sha": "def456"},
+                    "html_url": "https://github.com/acme/widget/pull/7"
+                }])
+                .to_string()
+            } else if path.starts_with("/repos/acme/widget/issues/comments?") {
+                // A comment makes a review with a `REFERENCES_TASK` edge
+                // between two project nodes.
+                json!([{
+                    "id": 501, "body": "Reproduced on main.", "user": {"login": "mark"},
+                    "issue_url": "https://api.github.com/repos/acme/widget/issues/1",
+                    "created_at": "2026-12-02T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+                    "html_url": "https://github.com/acme/widget/issues/1#issuecomment-501"
+                }])
+                .to_string()
+            } else if path == "/repos/acme/widget" {
+                json!({ "full_name": "acme/widget" }).to_string()
+            } else {
+                "[]".to_owned()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\
+                 X-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: 9999999999\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (base, seen)
+}
+
+#[test]
+fn a_github_feed_imports_through_the_named_api_base() {
+    let index = start();
+    let (api_base, seen) = mock_github();
+    let (status, reply) = send(
+        ureq::post(&format!("{}/feed/github", index.base))
+            .set("Authorization", &format!("Bearer {TOKEN}")),
+        Some(&json!({ "repo": "acme/widget", "api_base": api_base, "token": "zerg-index-token" })),
+    );
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    let run = loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["github:acme/widget"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_mins(2));
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(run["records_sent"].as_u64().unwrap_or(0) > 0, "{run}");
+    assert!(count(&index, "Task") >= 2, "an issue and a pull request");
+    assert!(count(&index, "Review") >= 1, "the comment");
+    let seen = seen.lock().expect("log").clone();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|value| value == "Bearer zerg-index-token"),
+        "{seen:?}"
+    );
+}
+
+/// Runs one GitHub feed through `api_base` and answers its finished run.
+fn github_run(index: &Index, api_base: &str) -> Value {
+    let (status, reply) = send(
+        ureq::post(&format!("{}/feed/github", index.base))
+            .set("Authorization", &format!("Bearer {TOKEN}")),
+        Some(&json!({ "repo": "acme/widget", "api_base": api_base, "token": "zerg-index-token" })),
+    );
+    assert_eq!(status, 202, "{reply}");
+    let started = Instant::now();
+    loop {
+        let (_, body) = send(
+            ureq::get(&format!("{}/feed/status", index.base))
+                .set("Authorization", &format!("Bearer {TOKEN}")),
+            None,
+        );
+        let run = body["repos"]["github:acme/widget"].clone();
+        if run["state"] != "running" {
+            break run;
+        }
+        assert!(started.elapsed() < Duration::from_mins(2));
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_github_import_that_the_daemon_did_not_take_is_imported_again() {
+    let index = start();
+    let (api_base, _) = mock_github();
+    let daemon = |verb: &str| {
+        let status = Command::new(cargo_bin("egregore"))
+            .args(["daemon", verb])
+            .args(if verb == "start" {
+                &["--port", "0"][..]
+            } else {
+                &[][..]
+            })
+            .arg("--data-dir")
+            .arg(&index.data_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("daemon runs");
+        assert!(status.success(), "daemon {verb}");
+    };
+    daemon("stop");
+    let failed = github_run(&index, &api_base);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    daemon("start");
+    let started = Instant::now();
+    while active_metadata(&index.data_dir).unwrap_or(None).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "daemon ready");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // The failed run kept no checkpoint, so the issue and the pull request
+    // come again and reach the store.
+    let done = github_run(&index, &api_base);
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(count(&index, "Task") >= 2, "{done}");
+}

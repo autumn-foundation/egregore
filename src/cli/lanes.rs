@@ -40,6 +40,7 @@ enum StoreMode {
     /// Semantic store: an embedded store ingested with `--embed`. The lane
     /// needs a vector index and refuses to answer when the query embedder's
     /// identity does not match the recorded one.
+    #[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
     Semantic,
 }
 
@@ -126,6 +127,20 @@ const LANE_TABLE: &[(&str, LaneStatic)] = &[
             trust_classes: &["source_derived", "verification_evidence"],
             citable_handles: true,
             freshness: &["valid_time"],
+        },
+    ),
+    (
+        "blast-radius",
+        LaneStatic {
+            store_mode: StoreMode::Structural,
+            trust_classes: &[
+                "source_derived",
+                "project_state",
+                "agent_unverified",
+                "runtime_observation",
+            ],
+            citable_handles: true,
+            freshness: &["ingest_snapshot"],
         },
     ),
     (
@@ -331,6 +346,15 @@ const LANE_TABLE: &[(&str, LaneStatic)] = &[
         },
     ),
     (
+        "drift-reach",
+        LaneStatic {
+            store_mode: StoreMode::Structural,
+            trust_classes: &["source_derived"],
+            citable_handles: true,
+            freshness: &["ingest_snapshot", "valid_time"],
+        },
+    ),
+    (
         "error-context",
         LaneStatic {
             store_mode: StoreMode::Structural,
@@ -345,6 +369,15 @@ const LANE_TABLE: &[(&str, LaneStatic)] = &[
             ],
             citable_handles: true,
             freshness: &["ingest_snapshot", "store_live"],
+        },
+    ),
+    (
+        "error-owners",
+        LaneStatic {
+            store_mode: StoreMode::Structural,
+            trust_classes: &["source_derived", "runtime_observation"],
+            citable_handles: true,
+            freshness: &["ingest_snapshot", "valid_time"],
         },
     ),
     (
@@ -1284,6 +1317,7 @@ mod tests {
             .filter(|lane| lane.store_mode == StoreMode::Semantic)
             .map(|lane| lane.id.clone())
             .collect();
+        #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
         let mut expected = BTreeSet::new();
         #[cfg(feature = "embeddings")]
         {

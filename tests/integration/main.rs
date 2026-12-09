@@ -4,6 +4,14 @@
 //! test binary. Compiling them as modules of a single test target keeps
 //! link time and on-disk debug artifacts down without changing behavior.
 
+// Many fixtures and helpers serve only the embedded-store tests, which are
+// compiled out under `--no-default-features`; keep that configuration's
+// clippy gate clean without scattering per-item gates (issue #519).
+#![cfg_attr(
+    not(feature = "embedded-aletheiadb"),
+    allow(dead_code, unused_imports, clippy::missing_const_for_fn)
+)]
+
 // The module list below is alphabetized (one `mod` line per file); keep it
 // that way so parallel PRs adding test files merge without conflicts.
 mod accuracy;
@@ -12,6 +20,7 @@ mod antigravity;
 mod asof_file_symbols;
 mod author_attribution_doc;
 mod autoindex;
+mod blast_radius;
 mod brief;
 mod bulk_ingest;
 mod bundle;
@@ -30,22 +39,26 @@ mod codex;
 mod context_pack;
 mod control_catalog;
 mod corpus_flip_456;
+mod corpus_narrowing_characterization;
 mod crate_attribution;
 mod criteria_coverage;
 mod cross_file_calls;
 mod cross_file_constructs;
 mod daemon;
+mod decision_write;
 mod deep_syntax_scan;
 mod deps;
 mod deterministic_scan;
 mod doc_ingest;
 mod doctor;
+mod drift_reach;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod embed_fixture;
 mod embed_model_identity;
 mod embeddings;
 mod encrypted_store;
 mod error_context;
+mod error_owners;
 mod evidence_freshness;
 mod evidence_link_audit;
 mod evidence_pack;
@@ -53,6 +66,7 @@ mod evidence_path;
 mod evidence_write;
 mod failure_history;
 mod failure_write;
+mod feed_import;
 mod five_domain_context_join;
 mod forget;
 mod forget_repo;
@@ -61,13 +75,17 @@ mod git_scope_scan;
 mod go_scan;
 mod graph_index;
 mod history;
+#[cfg(feature = "embedded-aletheiadb")]
+mod history_reappearing_edge;
 mod history_safety;
+mod history_streaming;
 mod history_window;
 mod identity;
 mod import_github;
 mod import_github_behaviour;
 mod incremental;
 mod ingest;
+mod ingest_chunked;
 mod init;
 mod inspect_store;
 mod lane_manifest;
@@ -95,6 +113,7 @@ mod memory_health;
 mod memory_recall;
 mod memory_recall_corpus;
 mod mentions_contract;
+mod onramp_bounded_history;
 mod phantom_call_edges;
 mod policy_context;
 mod preference_approval;
@@ -121,6 +140,7 @@ mod query_dep_usage;
 mod query_deprecated_symbols;
 mod query_diagram;
 mod query_failure_hotspots;
+mod query_file_head_anchor;
 mod query_implementors;
 mod query_latency_budget;
 mod query_lifeline;
@@ -184,6 +204,8 @@ mod semantic_provenance;
 mod semantic_relevance;
 mod semantic_relevance_gate;
 mod semantic_tx_as_of;
+mod serve;
+mod serve_feed;
 mod session_retrospective;
 mod similar_symbols;
 mod store_contention;
@@ -222,3 +244,6 @@ mod covering_tests;
 mod query_dead_code;
 // Appended (issue #196); kept at the end to minimize cross-lane merge conflicts.
 mod query_store_coverage;
+mod text_render_control_chars;
+// Warden: credential URLs in scan-logs input must be redacted (database_url).
+mod scan_logs_credential_urls;

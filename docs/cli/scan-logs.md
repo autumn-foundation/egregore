@@ -14,7 +14,9 @@ one `ErrorSignature` per distinct `template-v1` fingerprint, up to five
 
 Raw log text never enters the graph. Every stored excerpt is normalized
 (`template-v1`), passed through the v1 redaction policy, and bounded to 200
-characters; record IDs and content hashes are one-way BLAKE3 digests.
+characters. Secret detection runs on both the raw line and the normalized
+template, so a credential whose detector context normalization erases (a
+`postgres://user:pw@host` URL) is still redacted; record IDs and content hashes are one-way BLAKE3 digests.
 
 ## Synopsis
 

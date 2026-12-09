@@ -89,7 +89,7 @@ fn query_over_a_store_with_an_unreplayed_wal_leaves_it_untouched() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn ingest");
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + Duration::from_mins(5);
     while dir_bytes(&store.join("wal")) < 256 * 1024 {
         if writer.try_wait().expect("poll ingest").is_some() {
             break;

@@ -52,6 +52,8 @@ pub mod evidence_freshness;
 pub mod evidence_link_audit;
 /// Versioned SOC2 control->evidence-class catalog loader, validator, and hash-pin (issue #337).
 pub mod evidence_pack;
+/// The run and board post formats that zerg feeds to an index (ADR 0008).
+pub mod feed_formats;
 /// Operator-facing logical retraction of persisted records (issue #231).
 pub mod forget;
 /// Read-only store freshness classification (issue #82).
@@ -70,6 +72,7 @@ pub mod identity;
 pub mod incremental;
 /// Stable graph intermediate representation.
 pub mod ir;
+pub mod jsonl_sort;
 /// Language-specific extractors.
 pub mod languages;
 /// Evidence-to-code-graph resolver (issue #43).
@@ -147,6 +150,12 @@ pub mod scip;
 pub mod semantic_confidence;
 /// Semantic search relevance evaluation harness (issue #58).
 pub mod semantic_eval;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve_data;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve_feed;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).
 pub mod supersede_write;
 /// Time-to-first-citable-answer product gate (issue #57).
@@ -178,10 +187,11 @@ pub use codex::import_codex;
 pub use decide::{DecideRequest, decide_candidate};
 pub use error::{CodegraphError, Result};
 pub use history::{
-    HistoryResumeOutcome, HistoryResumePoint, HistoryWindow, history_replay_tip_id,
-    history_replay_tip_repository_ids, history_resume_point, scan_repository_history,
-    scan_repository_history_resumed, scan_repository_history_with_override,
-    scan_repository_history_with_window,
+    HistoryResumeOutcome, HistoryResumePoint, HistoryWindow, StreamedHistoryStats,
+    history_replay_tip_id, history_replay_tip_repository_ids, history_resume_point,
+    scan_repository_history, scan_repository_history_resumed,
+    scan_repository_history_with_override, scan_repository_history_with_window,
+    write_repository_history_jsonl,
 };
 pub use ir::{
     AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, CallResolution,
@@ -546,7 +556,18 @@ pub(crate) static PROCESS_STARTED_AT: LazyLock<String> =
 /// historical form, and Python adds its grammar component only when present.
 pub(crate) fn languages_in_graph(graph: &Graph) -> Vec<languages::Language> {
     let mut seen = std::collections::BTreeSet::new();
-    for record in graph.records() {
+    collect_language_tags(graph.records(), &mut seen);
+    languages_from_tags(&seen)
+}
+
+/// Adds the tag of every recognized language named by a node in `records`
+/// to `seen`. Split out of [`languages_in_graph`] so a streamed producer
+/// (issue #519) can accumulate the inventory batch by batch.
+pub(crate) fn collect_language_tags(
+    records: &[GraphRecord],
+    seen: &mut std::collections::BTreeSet<&'static str>,
+) {
+    for record in records {
         if let GraphRecord::Node {
             language: Some(tag),
             ..
@@ -556,7 +577,14 @@ pub(crate) fn languages_in_graph(graph: &Graph) -> Vec<languages::Language> {
             seen.insert(language.tag());
         }
     }
-    seen.into_iter()
+}
+
+/// The languages named by an accumulated tag set, in tag order.
+pub(crate) fn languages_from_tags(
+    seen: &std::collections::BTreeSet<&'static str>,
+) -> Vec<languages::Language> {
+    seen.iter()
+        .copied()
         .filter_map(languages::Language::from_tag)
         .collect()
 }

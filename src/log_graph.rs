@@ -1033,11 +1033,24 @@ fn first_str(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) ->
 ///
 /// Returns `(redacted_template, was_redacted)`. Redaction runs on the
 /// normalized template so secrets never enter the fingerprint hash preimage.
+///
+/// Detection ALSO runs on the raw message: `template-v1` normalization is lossy
+/// and can erase the context a detector keys on while leaving the secret bytes
+/// in place (`postgres://user:pw@host` normalizes to `postgres:<PATH>:pw@host`,
+/// which no longer has the `scheme://user:password@` shape `database_url`
+/// matches). When only the raw message carries a secret, the normalized template
+/// is collapsed to one marker of the raw-detected class, hashed over the
+/// normalized template — the same scheme [`redaction::redact_value`] uses.
 fn fingerprint(message: &str) -> (String, bool) {
     let normalized = normalize_template_v1(message);
     let redacted = redaction::redact_value(&normalized);
-    let was_redacted = redacted != normalized;
-    (redacted, was_redacted)
+    if redacted != normalized {
+        return (redacted, true);
+    }
+    if let Some((class, _)) = redaction::detect_secret(message) {
+        return (redaction::redact_span(class, &normalized), true);
+    }
+    (normalized, false)
 }
 
 /// Truncates an excerpt to [`EXCERPT_MAX_CHARS`] characters (char-safe).

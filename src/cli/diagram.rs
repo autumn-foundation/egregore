@@ -379,36 +379,6 @@ fn render_diagram_text(
     out
 }
 
-/// Narrow `records` to one commit's snapshot view for `--at`/`--as-of`
-/// (issues #8/#66). Returns the owned snapshot (when a temporal selector was
-/// given) plus the resolved commit SHA.
-fn narrow_to_commit_view(
-    records: &[GraphRecord],
-    index: &query::RepositoryIndex,
-    repo_scope: Option<&str>,
-    at: Option<&str>,
-    as_of: Option<&str>,
-) -> (Option<Vec<GraphRecord>>, Option<String>) {
-    if at.is_none() && as_of.is_none() {
-        return (None, None);
-    }
-    let sha = resolve_transitive_commit_view(records, index, repo_scope, at, as_of);
-    let view: Vec<GraphRecord> = records
-        .iter()
-        .filter(|r| match r {
-            GraphRecord::Node {
-                temporal: Some(t), ..
-            }
-            | GraphRecord::Edge {
-                temporal: Some(t), ..
-            } => t.git_commit == sha,
-            _ => false,
-        })
-        .cloned()
-        .collect();
-    (Some(view), Some(sha))
-}
-
 /// Resolve the CLI handle to exactly one live symbol's record ID, exiting
 /// with the lane's documented diagnostics otherwise (never a partial
 /// render): 1 for malformed/ambiguous/unsupported input, 2 for

@@ -9,12 +9,13 @@ eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT>] [--repo <SELECTOR>] 
 eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query symbols  <PATTERN> --graph <PATH>  [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 eg query symbols  <PATTERN> --data-dir <DIR> [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
-eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
-eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
+eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--tx-as-of <RFC3339>] [--format json|text]
 eg query semantic-context <QUERY> --data-dir <DIR> [--limit N] [--min-score F] [--repo <SELECTOR>]
 eg query semantic-memory <QUERY> --data-dir <DIR> [--limit N] [--repo <SELECTOR>] [--verified-only] [--format json|text]
@@ -47,6 +48,7 @@ eg query origin   <SYMBOL> --graph <PATH>   [--repo <SELECTOR>] [--at <COMMIT> |
 eg query public-api       --graph <PATH>   [--repo <SELECTOR>]
 eg query undocumented     --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--include-private] [--format json|text]
 eg query ownership [PATH] --graph <PATH>   [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
+eg query error-owners <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
 eg query unreferenced     --graph <PATH>   [--repo <SELECTOR>]
 eg query dead-code        --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query deprecated-symbols --graph <PATH> [--repo <SELECTOR>] [--file <PATH>] [--format json|text]
@@ -177,6 +179,16 @@ Evidence-backed audit subcommands have their own pages:
   shares, deterministic tie-breaks, `--at`/`--as-of` time travel, and an
   explicit empirical-not-declared boundary
   ([ownership.md](ownership.md), issue #245).
+- `eg query error-owners` — **route a runtime error signature to its likely
+  owners**: follows the signature's `resolved`/`path_only` frames to the files
+  they land in and weights each author's ownership share by the frames that
+  landed there; scores are triage routing leads, never blame
+  ([error-owners.md](error-owners.md)).
+- `eg query drift-reach` — **rank drifted symbols by how many callers their
+  drift reaches**: `max_drift_score × transitive_caller_count` over a
+  HEAD-anchored caller walk, with the nearest callers to re-test first; rows
+  are re-test prioritization leads, never proof of breakage
+  ([drift-reach.md](drift-reach.md)).
 - `eg query unreferenced` — symbols with **no recorded inbound reference
   edges**, as prune-triage leads with citable handles — never proof of dead
   code ([unreferenced.md](unreferenced.md), issue #113).
@@ -639,7 +651,16 @@ full contract — the four `corpus_mode` values, the `--at-head`/`--all-history`
 flag pair, and the per-category defaults — is documented once in
 [Corpus scope for query lanes](corpus-modes.md).
 
-- **`eg query at`, `eg query locate`, `eg query file`, `eg query who`** are
+- **`eg query file`** (issue #519) is **HEAD-anchored** by default over a
+  `scan-history` store: it lists each symbol the file defines at HEAD **once**,
+  at its latest version, and stamps `corpus_mode` / `corpus_mode_source` /
+  `corpus_disclaimer` on each row. Before #519 it listed every commit version of
+  each live symbol, so a symbol appeared once per commit. `--all-history`
+  restores that every-version union listing (deleted symbols included);
+  `--at-head` makes the default explicit. Both are mutually exclusive with each
+  other and with `--at`/`--as-of` (exit 1 `unsupported_combination`). Over a
+  plain current-tree scan the rows are unchanged and carry no corpus fields.
+- **`eg query at`, `eg query locate`, `eg query who`** are
   **HEAD-anchored** by default (they disclose `head_anchored`, or
   `single_snapshot` over a snapshot-less store); an `--at`/`--as-of` selector
   pins a single commit (`commit_pinned`).

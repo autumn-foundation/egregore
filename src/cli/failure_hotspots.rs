@@ -196,9 +196,10 @@ pub(crate) fn query_failure_hotspots_cmd(
         }
         OutputFormat::Text => {
             // Human-readable only; the exact format is unstable by contract.
-            println!(
+            text_line!(
                 "failure hotspots ({} total, showing {}):",
-                report.total_hotspots, report.returned_hotspots
+                report.total_hotspots,
+                report.returned_hotspots
             );
             for row in &rows {
                 let location = row
@@ -207,17 +208,20 @@ pub(crate) fn query_failure_hotspots_cmd(
                 let span_text = row
                     .span
                     .map_or_else(String::new, |s| format!(":{}-{}", s.start_line, s.end_line));
-                println!(
+                text_line!(
                     "  {}. {location}{span_text}  [{}]  runs={} failures={}",
-                    row.rank, row.target_kind, row.distinct_run_count, row.failure_count
+                    row.rank,
+                    row.target_kind,
+                    row.distinct_run_count,
+                    row.failure_count
                 );
                 for f in &row.failures {
                     let when = f.observed_at.unwrap_or("undated");
-                    println!("     - {}  (run {}, {})", f.record_id, f.run, when);
+                    text_line!("     - {}  (run {}, {})", f.record_id, f.run, when);
                 }
             }
             if report.truncated {
-                println!(
+                text_line!(
                     "truncated: showing {} of {} hotspots (raise --limit, max {})",
                     report.returned_hotspots,
                     report.total_hotspots,
@@ -225,9 +229,9 @@ pub(crate) fn query_failure_hotspots_cmd(
                 );
             }
             if !header.unresolved.is_empty() {
-                println!("unresolved ({}):", header.unresolved.len());
+                text_line!("unresolved ({}):", header.unresolved.len());
                 for u in &header.unresolved {
-                    println!("  - {}  ({})", u.failure_record_id, u.reason);
+                    text_line!("  - {}  ({})", u.failure_record_id, u.reason);
                 }
             }
         }

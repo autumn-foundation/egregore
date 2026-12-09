@@ -23,7 +23,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::schema_constraints::{ConstraintAction, ConstraintProfile, SchemaConstraintReport};
+#[cfg(feature = "embedded-aletheiadb")]
+use crate::schema_constraints::SchemaConstraintReport;
+use crate::schema_constraints::{ConstraintAction, ConstraintProfile};
 // Scanning/rendering types are reachable only from the embedded lane; importing
 // them unconditionally would warn in a `--no-default-features` build, where the
 // command is a usage-error stub.

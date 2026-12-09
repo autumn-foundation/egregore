@@ -1,0 +1,311 @@
+//! End-to-end tests for `eg serve` (ADR 0008).
+//!
+//! These start the real binary on a free loopback port and talk to it over
+//! HTTP. No daemon runs, so a tool call that passes the gate and the author
+//! check answers `daemon_not_running`. That is enough to prove which layer
+//! refused or passed a request.
+
+#![cfg(feature = "embedded-aletheiadb")]
+use std::{
+    io::{BufRead as _, BufReader},
+    process::{Child, Command, Stdio},
+};
+
+use serde_json::{Value, json};
+
+const TOKEN: &str = "test-serve-token-0123456789abcdef0123";
+
+struct Served {
+    child: Child,
+    base: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn eg_path() -> std::path::PathBuf {
+    assert_cmd::cargo::cargo_bin("eg")
+}
+
+fn start(extra: &[&str]) -> Served {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let data_dir = dir.path().join(".egregore");
+    let mut child = Command::new(eg_path())
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-dir",
+            data_dir.to_str().expect("utf-8"),
+            "--repo-path",
+            dir.path().to_str().expect("utf-8"),
+        ])
+        .args(extra)
+        .env("EGREGORE_SERVE_TOKEN", TOKEN)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("eg serve starts");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("eg serve prints its address");
+    let announced: Value = serde_json::from_str(&line).expect("address line is JSON");
+    let addr = announced["listening"]
+        .as_str()
+        .expect("listening")
+        .to_owned();
+    Served {
+        child,
+        base: format!("http://{addr}"),
+        _dir: dir,
+    }
+}
+
+fn post(served: &Served, auth: Option<&str>, author: Option<&str>, body: &Value) -> (u16, Value) {
+    let mut request = ureq::post(&format!("{}/mcp", served.base))
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    if let Some(auth) = auth {
+        request = request.set("Authorization", auth);
+    }
+    if let Some(author) = author {
+        request = request.set("Egregore-Author", author);
+    }
+    let response = match request.send_string(&body.to_string()) {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("transport error: {error}"),
+    };
+    let status = response.status();
+    let text = response.into_string().expect("body");
+    let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (status, value)
+}
+
+fn bearer() -> String {
+    format!("Bearer {TOKEN}")
+}
+
+fn call(served: &Served, author: Option<&str>, tool: &str, arguments: &Value) -> Value {
+    let (status, reply) = post(
+        served,
+        Some(&bearer()),
+        author,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("tool reply carries text: {reply}"));
+    serde_json::from_str(text).expect("tool text is JSON")
+}
+
+fn observation_args() -> Value {
+    json!({
+        "agent_id": "spoofed-agent",
+        "session_id": "spoofed-session",
+        "text": "the parser drops empty input",
+        "confidence": 0.5,
+        "source_handle": "test:serve",
+        "evidence": [
+            { "target_record_id": "codegraph:v9:abc", "target_domain": "codegraph" }
+        ],
+    })
+}
+
+#[test]
+fn refuses_to_start_without_a_token() {
+    let output = Command::new(eg_path())
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env_remove("EGREGORE_SERVE_TOKEN")
+        .output()
+        .expect("eg serve runs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("EGREGORE_SERVE_TOKEN"), "{stderr}");
+}
+
+#[test]
+fn refuses_a_short_token() {
+    let output = Command::new(eg_path())
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("EGREGORE_SERVE_TOKEN", "short")
+        .output()
+        .expect("eg serve runs");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn health_answers_without_a_token() {
+    let served = start(&[]);
+    let response = ureq::get(&format!("{}/health", served.base))
+        .call()
+        .expect("health answers");
+    assert_eq!(response.status(), 200);
+    let body: Value = serde_json::from_str(&response.into_string().expect("body")).expect("json");
+    assert_eq!(body, json!({ "ok": true }));
+}
+
+#[test]
+fn mcp_without_the_token_is_unauthorized() {
+    let served = start(&[]);
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let (status, body) = post(&served, None, None, &list);
+    assert_eq!(status, 401);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    let (status, _) = post(&served, Some("Bearer wrong"), None, &list);
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn the_token_may_come_in_its_own_header_behind_a_proxy() {
+    // A Sprite URL takes `Authorization` for its org token, so zerg sends
+    // the serve token as `Egregore-Token`.
+    let served = start(&[]);
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let send = |token: &str| {
+        let response = match ureq::post(&format!("{}/mcp", served.base))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream")
+            .set("Authorization", "Bearer the-org-token-of-the-proxy")
+            .set("Egregore-Token", token)
+            .send_string(&list.to_string())
+        {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("transport error: {error}"),
+        };
+        response.status()
+    };
+    assert_eq!(send(TOKEN), 200);
+    assert_eq!(send("wrong"), 401);
+}
+
+#[test]
+fn tools_list_names_every_tool() {
+    let served = start(&[]);
+    let (status, body) = post(
+        &served,
+        Some(&bearer()),
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let mut names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    assert!(names.contains(&"blast_radius"), "{names:?}");
+    for tool in ["record_observation", "record_failure", "record_decision"] {
+        assert!(names.contains(&tool), "{names:?}");
+    }
+}
+
+#[test]
+fn a_write_without_the_author_header_is_refused() {
+    let served = start(&[]);
+    let reply = call(&served, None, "record_observation", &observation_args());
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "author_required");
+}
+
+#[test]
+fn every_write_tool_needs_the_author_header() {
+    let served = start(&[]);
+    for tool in ["record_failure", "record_decision"] {
+        let reply = call(&served, None, tool, &json!({}));
+        assert_eq!(reply["error"]["code"], "author_required", "{tool}: {reply}");
+    }
+}
+
+#[test]
+fn a_malformed_author_header_is_refused() {
+    let served = start(&[]);
+    let reply = call(
+        &served,
+        Some("agent=vesper"),
+        "record_observation",
+        &observation_args(),
+    );
+    assert_eq!(reply["error"]["code"], "author_malformed", "{reply}");
+}
+
+#[test]
+fn a_write_with_the_author_header_passes_the_author_check() {
+    let served = start(&[]);
+    let reply = call(
+        &served,
+        Some("agent=vesper; session=run-42"),
+        "record_observation",
+        &observation_args(),
+    );
+    // No daemon runs, so the call fails one layer further in.
+    let code = reply["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        code == "daemon_not_running" || code == "daemon_stale",
+        "{reply}"
+    );
+}
+
+#[test]
+fn an_unknown_host_is_refused_and_an_allowed_one_passes() {
+    let served = start(&["--allowed-host", "eg-test.sprites.app"]);
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let send = |host: &str| {
+        let request = ureq::post(&format!("{}/mcp", served.base))
+            .set("Host", host)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream")
+            .set("Authorization", &bearer());
+        match request.send_string(&list.to_string()) {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response.status(),
+            Err(error) => panic!("transport error: {error}"),
+        }
+    };
+    assert_eq!(send("evil.example"), 403);
+    assert_eq!(send("eg-test.sprites.app"), 200);
+}
+
+#[test]
+fn author_header_parses_strictly() {
+    use aletheia_egregore::mcp::{Author, parse_author};
+    assert_eq!(
+        parse_author("agent=vesper; session=run-42"),
+        Ok(Author {
+            agent: "vesper".to_owned(),
+            session: "run-42".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_author("session=s1;agent=a1").map(|a| a.agent),
+        Ok("a1".to_owned())
+    );
+    for bad in [
+        "",
+        "agent=vesper",
+        "session=s1",
+        "agent=a; agent=b; session=s",
+        "agent=a; session=s; role=admin",
+        "agent=a b; session=s",
+        "agent=; session=s",
+        "agent=a\u{1b}[2J; session=s",
+        "garbage",
+    ] {
+        assert!(parse_author(bad).is_err(), "{bad:?} must be refused");
+    }
+    let long = format!("agent={}; session=s", "a".repeat(129));
+    assert!(parse_author(&long).is_err());
+}

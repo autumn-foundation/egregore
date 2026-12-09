@@ -239,13 +239,15 @@ pub(crate) fn query_lint_suppressions_cmd(
             } else {
                 "unjustified"
             };
-            println!(
+            text_line!(
                 "{} [{}] ({}) @ {path}:{line} in {owner}",
-                row.scope, lints, justified
+                row.scope,
+                lints,
+                justified
             );
         }
         if rows.is_empty() {
-            println!("# no_suppressions_in_scope: scope contains zero lint suppressions");
+            text_line!("# no_suppressions_in_scope: scope contains zero lint suppressions");
         }
         return Ok(());
     }

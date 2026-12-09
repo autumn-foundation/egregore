@@ -482,9 +482,8 @@ pub(crate) fn resolve_components_in_filesystem_order(
                 resolved.push(name);
                 // Nonexistent components never test as symlinks and stay
                 // appended as-is — outputs need not exist yet.
-                let is_symlink = fs::symlink_metadata(&resolved)
-                    .map(|meta| meta.file_type().is_symlink())
-                    .unwrap_or(false);
+                let is_symlink =
+                    fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink());
                 if !is_symlink {
                     continue;
                 }
@@ -655,4 +654,37 @@ mod report_collision_recheck {
         ensure_report_still_distinct_after_write(&out, None)
             .expect("no report flag, nothing to recheck");
     }
+}
+
+/// Which feed format `eg import littleguy-runs` or `eg import board` reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FeedFormat {
+    /// `littleguy-run/1`.
+    Runs,
+    /// `board-post/1`.
+    Board,
+}
+
+/// Reads a feed batch file into agent-memory JSONL (ADR 0008).
+///
+/// A line that breaks a rule of the format exits 1 with its line number
+/// and field, and writes no output.
+pub(crate) fn import_feed_cmd(format: FeedFormat, path: &Path, out: &Path) -> Result<()> {
+    let text =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let graph = match format {
+        FeedFormat::Runs => crate::feed_formats::import_littleguy_runs(&text),
+        FeedFormat::Board => crate::feed_formats::import_board_posts(&text),
+    }
+    .with_context(|| format!("{} is not a valid batch", path.display()))?;
+    let jsonl = graph
+        .to_jsonl()
+        .context("failed to serialize agent-memory JSONL")?;
+    fs::write(out, jsonl).with_context(|| format!("failed to write JSONL to {}", out.display()))?;
+    println!(
+        "imported {} records from {}",
+        graph.records().len(),
+        path.display()
+    );
+    Ok(())
 }

@@ -810,11 +810,31 @@ fn cli_identical_rerun_returns_identical_batch() {
         .assert()
         .success();
 
+    // `producer_started_at` is the process start, to the second. Two runs
+    // can straddle a second boundary, so the check masks that one field.
     assert_eq!(
-        fs::read(&first_out).expect("first batch"),
-        fs::read(&second_out).expect("second batch"),
-        "identical re-runs must be byte-identical"
+        mask_started_at(&fs::read_to_string(&first_out).expect("first batch")),
+        mask_started_at(&fs::read_to_string(&second_out).expect("second batch")),
+        "identical re-runs must be byte-identical apart from the process start"
     );
+}
+
+/// Replaces each `producer_started_at` value with a fixed marker.
+fn mask_started_at(batch: &str) -> String {
+    const KEY: &str = "\"producer_started_at\":\"";
+    let mut out = String::with_capacity(batch.len());
+    let mut rest = batch;
+    while let Some(start) = rest.find(KEY) {
+        let value_start = start + KEY.len();
+        out.push_str(&rest[..value_start]);
+        out.push_str("<start>");
+        let value_end = rest[value_start..]
+            .find('"')
+            .map_or(rest.len(), |end| value_start + end);
+        rest = &rest[value_end..];
+    }
+    out.push_str(rest);
+    out
 }
 /// The `--data-dir` lane validates the target against a real embedded store
 /// (issue #184). Seeds a store with a prior observation, then supersedes it

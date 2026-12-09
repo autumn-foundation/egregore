@@ -36,7 +36,7 @@ Egregore links `AletheiaDB` 0.2.0. Storage-substrate change only — record IDs,
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.
-- Do not introduce network crawling or remote repository fetching in the MVP.
+- Do not introduce network crawling or remote repository fetching in the MVP. The exceptions are the `eg serve` code and GitHub feeds (ADR 0008): they fetch only the remote or API base that a caller with the serve token names, and never crawl.
 
 ## Expected Verification
 

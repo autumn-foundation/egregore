@@ -1,0 +1,540 @@
+//! `eg serve`: the Egregore MCP tools over streamable HTTP (ADR 0008).
+//!
+//! `eg mcp` speaks MCP over stdio to one local agent. A fleet of agents on
+//! other machines needs a network surface, and the daemon binds loopback
+//! only on purpose (ADR 0003). `eg serve` is that surface:
+//!
+//! - It serves rmcp's streamable HTTP transport at `/mcp`, in stateless
+//!   mode with JSON responses, so a call needs no session.
+//! - Every request needs the serve token, as `Authorization: Bearer
+//!   <token>` or as `Egregore-Token: <token>`. The second form is for a
+//!   host whose proxy takes `Authorization` itself, as a Sprite URL does.
+//!   The token comes from `EGREGORE_SERVE_TOKEN` only. A missing or wrong
+//!   token answers 401 before any tool runs.
+//! - The store and the working tree are pinned. A caller cannot pick a
+//!   path on the index host through `data_dir` or `repo_path`.
+//! - A write needs the `Egregore-Author` header, which zerg sets from the
+//!   calling agent's own token. The header is trusted only because the
+//!   caller holds the serve token.
+//! - `/health` answers `{"ok":true}` with no token, for a readiness probe.
+//!   It reads nothing from the store.
+//!
+//! `eg serve` is a client of the local daemon, as `eg mcp` is.
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::Context as _;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
+use hyper::body::{Bytes, Incoming};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+};
+
+use crate::mcp::{EgregoreMcpServer, ServedPins};
+use crate::serve_data::{DataError, DataFeed, DataFeeds};
+use crate::serve_feed::{CodeFeedRequest, FeedConfig, Feeds, GithubFeedRequest, Started};
+
+/// The environment variable that holds the serve token.
+pub const SERVE_TOKEN_ENV: &str = "EGREGORE_SERVE_TOKEN";
+
+/// The shortest serve token `eg serve` accepts.
+///
+/// A short token is a guessable token on a network surface.
+pub const SERVE_TOKEN_MIN_CHARS: usize = 32;
+
+/// The path that serves MCP.
+pub const MCP_PATH: &str = "/mcp";
+
+/// The path that answers a readiness probe.
+pub const HEALTH_PATH: &str = "/health";
+
+/// Settings for one `eg serve` process.
+#[derive(Clone, Debug)]
+pub struct ServeConfig {
+    /// The store every call reads and writes.
+    pub data_dir: PathBuf,
+    /// The working tree freshness verdicts read.
+    pub repo_path: PathBuf,
+    /// The address to listen on.
+    pub listen: SocketAddr,
+    /// Extra `Host` values to accept, beyond loopback. A Sprite URL goes
+    /// here.
+    pub allowed_hosts: Vec<String>,
+    /// Where feed clones and replay outputs live, outside the store.
+    pub feeds_dir: PathBuf,
+    /// Allow `file://` feed remotes. For tests only.
+    pub allow_local_remotes: bool,
+}
+
+/// Why a serve token is refused at start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServeTokenError {
+    /// The variable is not set or is empty.
+    #[error("{SERVE_TOKEN_ENV} is not set; eg serve never serves without a token")]
+    Missing,
+    /// The token is shorter than [`SERVE_TOKEN_MIN_CHARS`].
+    #[error("{SERVE_TOKEN_ENV} must be at least {SERVE_TOKEN_MIN_CHARS} characters")]
+    TooShort,
+}
+
+/// Checks a serve token read from the environment.
+///
+/// # Errors
+///
+/// Returns [`ServeTokenError`] when the token is missing or too short.
+pub fn validate_serve_token(token: Option<&str>) -> Result<String, ServeTokenError> {
+    let token = token.map(str::trim).unwrap_or_default();
+    if token.is_empty() {
+        return Err(ServeTokenError::Missing);
+    }
+    if token.chars().count() < SERVE_TOKEN_MIN_CHARS {
+        return Err(ServeTokenError::TooShort);
+    }
+    Ok(token.to_owned())
+}
+
+/// The answer of the gate in front of the MCP service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// `/health`: answer without a token.
+    Health,
+    /// `/mcp` with the right bearer token: hand to the MCP service.
+    Mcp,
+    /// `/mcp` with no token or a wrong one.
+    Unauthorized,
+    /// Any other path.
+    NotFound,
+    /// `/feed/code`, `/feed/github` or `/feed/status` with the right
+    /// token. Agents never reach these: zerg forwards only MCP calls to an
+    /// index.
+    Feed,
+    /// A data feed with the right token: `/feed/runs`, `/feed/board`,
+    /// `/feed/project` or `/feed/logs`.
+    Data(DataFeed),
+}
+
+/// The header that carries the serve token when `Authorization` belongs
+/// to a proxy in front of `eg serve`.
+pub const TOKEN_HEADER: &str = "egregore-token";
+
+/// The serve token that a request presents: the `Egregore-Token` header
+/// when it is there, else the bearer token of `Authorization`.
+#[must_use]
+pub fn presented_token(headers: &http::HeaderMap) -> Option<&[u8]> {
+    if let Some(value) = headers.get(TOKEN_HEADER) {
+        return Some(value.as_bytes());
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+}
+
+/// Decides what to do with a request, before any tool runs. `presented` is
+/// the token that the request carries ([`presented_token`]).
+///
+/// The token comparison hashes both sides first, so it takes the same time
+/// whatever the presented length is.
+#[must_use]
+pub fn gate(path: &str, presented: Option<&[u8]>, token: &str) -> Gate {
+    if path == HEALTH_PATH {
+        return Gate::Health;
+    }
+    let feed = path == crate::serve_feed::FEED_CODE_PATH
+        || path == crate::serve_feed::FEED_GITHUB_PATH
+        || path == crate::serve_feed::FEED_STATUS_PATH;
+    let data = DataFeed::from_path(path);
+    if path != MCP_PATH && !feed && data.is_none() {
+        return Gate::NotFound;
+    }
+    let Some(presented) = presented else {
+        return Gate::Unauthorized;
+    };
+    let presented = blake3::hash(presented);
+    let expected = blake3::hash(token.as_bytes());
+    if !crate::daemon::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        Gate::Unauthorized
+    } else if feed {
+        Gate::Feed
+    } else if let Some(data) = data {
+        Gate::Data(data)
+    } else {
+        Gate::Mcp
+    }
+}
+
+type ServeBody = BoxBody<Bytes, Infallible>;
+
+fn json_response(status: StatusCode, body: &serde_json::Value) -> Response<ServeBody> {
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())).boxed());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn error_response(status: StatusCode, code: &str) -> Response<ServeBody> {
+    let mut response = json_response(
+        status,
+        &serde_json::json!({ "ok": false, "error": { "code": code } }),
+    );
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+    }
+    response
+}
+
+/// The loopback hosts rmcp accepts by default, plus the configured ones.
+fn allowed_hosts(extra: &[String]) -> Vec<String> {
+    let mut hosts: Vec<String> = ["localhost", "127.0.0.1", "::1"]
+        .iter()
+        .map(|h| (*h).to_owned())
+        .collect();
+    hosts.extend(extra.iter().cloned());
+    hosts
+}
+
+/// Builds the rmcp service for one config.
+fn mcp_service(
+    config: &ServeConfig,
+) -> StreamableHttpService<EgregoreMcpServer, NeverSessionManager> {
+    let server = EgregoreMcpServer::served(
+        config.data_dir.clone(),
+        ServedPins {
+            repo_path: config.repo_path.clone(),
+        },
+    );
+    let rmcp_config = StreamableHttpServerConfig::default()
+        .with_stateful_mode(false)
+        .with_json_response(true)
+        .with_allowed_hosts(allowed_hosts(&config.allowed_hosts));
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(NeverSessionManager::default()),
+        rmcp_config,
+    )
+}
+
+/// The longest feed request body `eg serve` reads.
+const FEED_BODY_MAX_BYTES: usize = 16 * 1024;
+
+async fn feed(request: Request<Incoming>, feeds: Arc<Feeds>) -> Response<ServeBody> {
+    if request.uri().path() == crate::serve_feed::FEED_STATUS_PATH {
+        if request.method() != http::Method::GET {
+            return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
+        return json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "ok": true, "repos": feeds.status() }),
+        );
+    }
+    if request.method() != http::Method::POST {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    }
+    let path = request.uri().path().to_owned();
+    let limited = http_body_util::Limited::new(request.into_body(), FEED_BODY_MAX_BYTES);
+    let Ok(body) = limited.collect().await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+    };
+    let bytes = body.to_bytes();
+    let started = if path == crate::serve_feed::FEED_GITHUB_PATH {
+        let Ok(parsed) = serde_json::from_slice::<GithubFeedRequest>(&bytes) else {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_feed");
+        };
+        feeds.start_github(parsed)
+    } else {
+        let Ok(parsed) = serde_json::from_slice::<CodeFeedRequest>(&bytes) else {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_feed");
+        };
+        feeds.start(parsed)
+    };
+    match started {
+        Started::Running => json_response(
+            StatusCode::ACCEPTED,
+            &serde_json::json!({ "ok": true, "state": "running" }),
+        ),
+        Started::Busy => error_response(StatusCode::CONFLICT, "feed_busy"),
+        Started::Refused(error) => error_response(StatusCode::BAD_REQUEST, error.code()),
+    }
+}
+
+async fn data_feed(
+    request: Request<Incoming>,
+    feed: DataFeed,
+    data: Arc<DataFeeds>,
+) -> Response<ServeBody> {
+    if request.method() != http::Method::POST {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    }
+    let query = request.uri().query().unwrap_or_default().to_owned();
+    let limited =
+        http_body_util::Limited::new(request.into_body(), crate::serve_data::DATA_BODY_MAX_BYTES);
+    let Ok(body) = limited.collect().await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+    };
+    let Ok(text) = String::from_utf8(body.to_bytes().to_vec()) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_batch");
+    };
+    let written = tokio::task::spawn_blocking(move || data.write(feed, &query, &text)).await;
+    match written {
+        Ok(Ok(records)) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "ok": true, "records_sent": records }),
+        ),
+        Ok(Err(DataError::Invalid(line))) => json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_batch",
+                    "line": line.line,
+                    "field": line.field,
+                    "problem": line.problem,
+                },
+            }),
+        ),
+        Ok(Err(DataError::Busy)) => error_response(StatusCode::CONFLICT, "feed_busy"),
+        Ok(Err(error @ DataError::BadRequest(_))) => {
+            error_response(StatusCode::BAD_REQUEST, error.code())
+        }
+        Ok(Err(DataError::Failed(detail))) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &serde_json::json!({
+                "ok": false,
+                "error": { "code": "feed_failed", "detail": detail },
+            }),
+        ),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "feed_failed"),
+    }
+}
+
+async fn route(
+    request: Request<Incoming>,
+    token: Arc<str>,
+    mcp: StreamableHttpService<EgregoreMcpServer, NeverSessionManager>,
+    feeds: Arc<Feeds>,
+    data: Arc<DataFeeds>,
+) -> Result<Response<ServeBody>, Infallible> {
+    let presented = presented_token(request.headers());
+    match gate(request.uri().path(), presented, &token) {
+        Gate::Health => Ok(json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "ok": true }),
+        )),
+        Gate::NotFound => Ok(error_response(StatusCode::NOT_FOUND, "not_found")),
+        Gate::Unauthorized => Ok(error_response(StatusCode::UNAUTHORIZED, "unauthorized")),
+        Gate::Mcp => Ok(mcp.handle(request).await),
+        Gate::Feed => Ok(feed(request, feeds).await),
+        Gate::Data(kind) => Ok(data_feed(request, kind, data).await),
+    }
+}
+
+/// Runs `eg serve` until the process is stopped.
+///
+/// Prints one JSON line `{"listening":"<addr>"}` to stdout once the
+/// listener is bound, so a caller that asked for port 0 learns the port.
+///
+/// # Errors
+///
+/// Returns an error when the token is missing or short, the runtime cannot
+/// start, or the address cannot be bound.
+pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
+    let token = validate_serve_token(std::env::var(SERVE_TOKEN_ENV).ok().as_deref())?;
+    let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    runtime.block_on(serve(config, token))
+}
+
+async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("failed to bind {}", config.listen))?;
+    let bound = listener
+        .local_addr()
+        .context("failed to read the bound address")?;
+    println!("{}", serde_json::json!({ "listening": bound.to_string() }));
+    let token: Arc<str> = Arc::from(token);
+    let mcp = mcp_service(config);
+    let feed_config = FeedConfig {
+        data_dir: config.data_dir.clone(),
+        feeds_dir: config.feeds_dir.clone(),
+        allow_local_remotes: config.allow_local_remotes,
+        eg: std::env::current_exe().context("failed to find the eg binary")?,
+    };
+    let data = Arc::new(DataFeeds::new(feed_config.clone()));
+    let feeds = Arc::new(Feeds::new(feed_config));
+    loop {
+        let (stream, _peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("eg serve: accept failed: {error}");
+                continue;
+            }
+        };
+        let token = Arc::clone(&token);
+        let mcp = mcp.clone();
+        let feeds = Arc::clone(&feeds);
+        let data = Arc::clone(&data);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| {
+                route(
+                    request,
+                    Arc::clone(&token),
+                    mcp.clone(),
+                    Arc::clone(&feeds),
+                    Arc::clone(&data),
+                )
+            });
+            let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            if let Err(error) = builder
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                eprintln!("eg serve: connection error: {error}");
+            }
+        });
+    }
+}
+
+/// The feeds folder `eg serve` uses when the operator names none: a
+/// sibling of the store, `<data-dir>.feeds`, so no clone lands in the store.
+#[must_use]
+pub fn default_feeds_dir(data_dir: &Path) -> PathBuf {
+    let mut name = data_dir.as_os_str().to_owned();
+    name.push(".feeds");
+    PathBuf::from(name)
+}
+
+/// The repo path `eg serve` pins when the operator names none: the
+/// process's working directory, as `eg mcp` defaults to.
+#[must_use]
+pub fn default_repo_path() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn health_needs_no_token() {
+        assert_eq!(gate("/health", None, TOKEN), Gate::Health);
+    }
+
+    #[test]
+    fn mcp_needs_the_bearer_token() {
+        assert_eq!(gate("/mcp", None, TOKEN), Gate::Unauthorized);
+        assert_eq!(gate("/mcp", Some(b"nope"), TOKEN), Gate::Unauthorized);
+        assert_eq!(gate("/mcp", Some(TOKEN.as_bytes()), TOKEN), Gate::Mcp);
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> http::HeaderMap {
+        let mut map = http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                *name,
+                http::HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn the_token_comes_from_its_own_header_or_the_bearer() {
+        let bearer = format!("Bearer {TOKEN}");
+        assert_eq!(
+            presented_token(&headers(&[("authorization", &bearer)])),
+            Some(TOKEN.as_bytes())
+        );
+        assert_eq!(
+            presented_token(&headers(&[("egregore-token", TOKEN)])),
+            Some(TOKEN.as_bytes())
+        );
+        // A proxy in front owns `Authorization`: the own header wins.
+        let both = headers(&[
+            ("authorization", "Bearer org-token"),
+            ("egregore-token", TOKEN),
+        ]);
+        assert_eq!(presented_token(&both), Some(TOKEN.as_bytes()));
+        assert_eq!(gate("/mcp", presented_token(&both), TOKEN), Gate::Mcp);
+        // A wrong own header does not fall back to a right bearer.
+        let wrong = headers(&[("authorization", &bearer), ("egregore-token", "nope")]);
+        assert_eq!(
+            gate("/mcp", presented_token(&wrong), TOKEN),
+            Gate::Unauthorized
+        );
+        assert_eq!(presented_token(&headers(&[("authorization", TOKEN)])), None);
+        assert_eq!(presented_token(&headers(&[])), None);
+    }
+
+    #[test]
+    fn other_paths_are_not_found_even_with_a_token() {
+        let good = TOKEN;
+        assert_eq!(gate("/", Some(good.as_bytes()), TOKEN), Gate::NotFound);
+        assert_eq!(gate("/mcp/x", Some(good.as_bytes()), TOKEN), Gate::NotFound);
+        assert_eq!(
+            gate("/feed/x", Some(good.as_bytes()), TOKEN),
+            Gate::NotFound
+        );
+    }
+
+    #[test]
+    fn feeds_need_the_bearer_token() {
+        let good = TOKEN;
+        assert_eq!(gate("/feed/code", None, TOKEN), Gate::Unauthorized);
+        assert_eq!(gate("/feed/status", None, TOKEN), Gate::Unauthorized);
+        assert_eq!(gate("/feed/code", Some(good.as_bytes()), TOKEN), Gate::Feed);
+        assert_eq!(
+            gate("/feed/status", Some(good.as_bytes()), TOKEN),
+            Gate::Feed
+        );
+        assert_eq!(gate("/feed/github", None, TOKEN), Gate::Unauthorized);
+        assert_eq!(
+            gate("/feed/github", Some(good.as_bytes()), TOKEN),
+            Gate::Feed
+        );
+        for (path, feed) in [
+            ("/feed/runs", DataFeed::Runs),
+            ("/feed/board", DataFeed::Board),
+            ("/feed/project", DataFeed::Project),
+            ("/feed/logs", DataFeed::Logs),
+        ] {
+            assert_eq!(gate(path, None, TOKEN), Gate::Unauthorized, "{path}");
+            assert_eq!(gate(path, Some(b"wrong"), TOKEN), Gate::Unauthorized);
+            assert_eq!(gate(path, Some(good.as_bytes()), TOKEN), Gate::Data(feed));
+        }
+    }
+
+    #[test]
+    fn token_must_be_present_and_long() {
+        assert_eq!(validate_serve_token(None), Err(ServeTokenError::Missing));
+        assert_eq!(
+            validate_serve_token(Some("  ")),
+            Err(ServeTokenError::Missing)
+        );
+        assert_eq!(
+            validate_serve_token(Some("short")),
+            Err(ServeTokenError::TooShort)
+        );
+        assert_eq!(validate_serve_token(Some(TOKEN)).as_deref(), Ok(TOKEN));
+    }
+
+    #[test]
+    fn loopback_hosts_stay_allowed() {
+        let hosts = allowed_hosts(&["eg-mark.sprites.app".to_owned()]);
+        assert!(hosts.contains(&"127.0.0.1".to_owned()));
+        assert!(hosts.contains(&"eg-mark.sprites.app".to_owned()));
+    }
+}

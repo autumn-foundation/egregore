@@ -116,58 +116,15 @@ pub(crate) fn query_dep_usage_cmd(
     // `--at-head` makes the default explicit. `--at`/`--as-of` pin a single
     // commit. Mirrors `who-constructs`. All four inputs run through the shared
     // `resolve_corpus_mode`.
-    let has_snapshot = query::store_has_source_snapshot(records);
-    let (corpus_mode, corpus_mode_source) = match query::resolve_corpus_mode(
+    let (corpus_mode, corpus_mode_source, head_view) = resolve_current_state_corpus(
+        records,
+        index,
         at.is_some() || as_of.is_some(),
         at_head,
         all_history,
-        has_snapshot,
-    ) {
-        Ok(pair) => pair,
-        Err(message) => {
-            let envelope = serde_json::json!({
-                "ok": false,
-                "error": { "code": "unsupported_combination", "message": message },
-            });
-            println!("{}", serde_json::to_string(&envelope)?);
-            std::process::exit(1);
-        }
-    };
-
-    // ── temporal / head-anchor narrowing (mirrors who-constructs) ─────────────
-    let mut at_commit: Option<String> = None;
-    let filtered: Option<Vec<GraphRecord>> =
-        if matches!(corpus_mode, query::CorpusMode::CommitPinned) {
-            let sha = resolve_transitive_commit_view(records, index, repo_scope, at, as_of);
-            let view: Vec<GraphRecord> = records
-                .iter()
-                .filter(|r| match r {
-                    GraphRecord::Node {
-                        temporal: Some(t), ..
-                    }
-                    | GraphRecord::Edge {
-                        temporal: Some(t), ..
-                    } => t.git_commit == sha,
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            at_commit = Some(sha);
-            Some(view)
-        } else if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            // Drop every record not current at its owning repository's stamped
-            // HEAD BEFORE resolution, so a usage site (or the edge, or the
-            // import) removed at HEAD does not appear.
-            let non_current = query::non_head_current_record_ids(records, index);
-            let view: Vec<GraphRecord> = records
-                .iter()
-                .filter(|r| !non_current.contains(r.id()))
-                .cloned()
-                .collect();
-            Some(view)
-        } else {
-            None
-        };
+    )?;
+    let (pinned_view, at_commit) = narrow_to_commit_view(records, index, repo_scope, at, as_of);
+    let filtered = pinned_view.or(head_view);
     let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
 
     // ── usage-site resolution ─────────────────────────────────────────────────
@@ -226,7 +183,7 @@ pub(crate) fn query_dep_usage_cmd(
         }
         OutputFormat::Text => {
             // Human-readable only; the exact format is unstable by contract.
-            println!(
+            text_line!(
                 "usage sites of {} ({}): {}",
                 path,
                 rows_json.len(),
@@ -241,9 +198,11 @@ pub(crate) fn query_dep_usage_cmd(
                     .span
                     .map_or_else(String::new, |s| format!(":{}", s.start_line));
                 let scope = if row.external { "external" } else { "internal" };
-                println!(
+                text_line!(
                     "  {}{location}  {} -> {}  [{scope}]",
-                    row.repo_relative_path, row.callee, row.import_path
+                    row.repo_relative_path,
+                    row.callee,
+                    row.import_path
                 );
             }
         }

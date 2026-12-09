@@ -69,37 +69,8 @@ pub(crate) fn query_who_imports_cmd(
     // `source_snapshot` HEAD) when a snapshot exists; `--all-history` opts into
     // the union of all commit snapshots and `--at-head` makes the default
     // explicit. A snapshot-less `scan` store resolves to SingleSnapshot.
-    let has_snapshot = query::store_has_source_snapshot(records);
-    let (corpus_mode, corpus_mode_source) =
-        match query::resolve_corpus_mode(false, at_head, all_history, has_snapshot) {
-            Ok(pair) => pair,
-            Err(message) => {
-                let envelope = serde_json::json!({
-                    "ok": false,
-                    "error": { "code": "unsupported_combination", "message": message },
-                });
-                println!("{}", serde_json::to_string(&envelope)?);
-                std::process::exit(1);
-            }
-        };
-
-    // Head-anchor: drop every import (and any other record) not current at its
-    // owning repository's stamped HEAD BEFORE the lookup, so an import removed
-    // at HEAD does not appear. Union/SingleSnapshot keep the full record set;
-    // `query::who_imports` applies its own keep-last-per-id liveness.
-    let filtered: Option<Vec<GraphRecord>> =
-        if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let non_current = query::non_head_current_record_ids(records, index);
-            Some(
-                records
-                    .iter()
-                    .filter(|r| !non_current.contains(r.id()))
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            None
-        };
+    let (corpus_mode, corpus_mode_source, filtered) =
+        resolve_current_state_corpus(records, index, false, at_head, all_history)?;
     let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
 
     let result = match query::who_imports(records, module_path, crate_name, index, repo_scope) {
@@ -175,7 +146,7 @@ pub(crate) fn query_who_imports_cmd(
                 .crate_name
                 .as_deref()
                 .map_or_else(String::new, |c| format!(" (--crate {c})"));
-            println!(
+            text_line!(
                 "importers of {}{scope}: {} — import-site leads, not proof of use",
                 result.query_path,
                 rows_json.len(),
@@ -185,7 +156,7 @@ pub(crate) fn query_who_imports_cmd(
                     || row.repo_relative_path.to_owned(),
                     |s| format!("{}:{}", row.repo_relative_path, s.start_line),
                 );
-                println!("  {location}  {}", row.import_path);
+                text_line!("  {location}  {}", row.import_path);
             }
         }
     }

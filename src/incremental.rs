@@ -586,9 +586,29 @@ fn scan_repository_incremental_at_inner(
     // below would misclassify that manifest as skipped `toml`, diverging from a
     // full scan of the same tree and re-introducing the stale/flip-flop the
     // coverage node is meant to eliminate.
-    for record in crate::manifest_deps::scan_dependency_records(repo_root, &repository_id)? {
+    // Their ids are kept in the cache so a declaration (or a whole manifest)
+    // that disappears is tombstoned, the way cross-file records are above.
+    let manifest_records =
+        crate::manifest_deps::scan_dependency_records(repo_root, &repository_id)?;
+    let manifest_ids: BTreeSet<String> = manifest_records
+        .iter()
+        .map(|record| record.id().to_owned())
+        .collect();
+    for stale_id in previous_cache
+        .manifest_record_ids
+        .iter()
+        .filter(|id| !manifest_ids.contains(*id))
+    {
+        graph.push(invalidated_record_tombstone(
+            "manifest",
+            stale_id,
+            transaction_time,
+        ));
+    }
+    for record in manifest_records {
         graph.push(record.with_valid_time_inferred(transaction_time));
     }
+    next_cache.manifest_record_ids = manifest_ids.into_iter().collect();
 
     // Owning-Cargo-package attribution (issue #117), mirrored from the full-scan
     // path. It runs after every File-producing extractor (per-file source
@@ -749,6 +769,10 @@ struct CacheFile {
     /// kept so a later scan can tombstone the ones that disappear.
     #[serde(default)]
     cross_file_record_ids: Vec<String>,
+    /// Manifest dependency records emitted by the previous scan, kept so a
+    /// later scan can tombstone the ones that disappear.
+    #[serde(default)]
+    manifest_record_ids: Vec<String>,
     /// `CARGO_PKG_VERSION` of the binary that wrote this cache (issue #234).
     /// Empty for caches written before producer signatures were recorded;
     /// those always rebuild because their extractor identity is unknown.
@@ -773,6 +797,7 @@ impl Default for CacheFile {
             repository_id: String::new(),
             files: BTreeMap::new(),
             cross_file_record_ids: Vec::new(),
+            manifest_record_ids: Vec::new(),
             producer_egregore_version: String::new(),
             producer_components: BTreeMap::new(),
             raw_literals: None,
@@ -1338,5 +1363,85 @@ mod tests {
             1,
             "the skip diagnostic must be emitted on the indexed→skip transition"
         );
+    }
+
+    /// Ids of the live `DependencyDeclaration` nodes in an assembled graph.
+    fn dependency_ids(graph: &crate::ir::Graph) -> Vec<String> {
+        graph
+            .records()
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    kind: NodeKind::DependencyDeclaration,
+                    id,
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A dependency removed from a `Cargo.toml` between two refreshes must have
+    /// its `DependencyDeclaration` record tombstoned, and a deleted manifest
+    /// must lose its `File` node, so a refreshed store answers `eg query
+    /// manifest-deps` exactly as a fresh scan of the same tree. Manifest
+    /// records are regenerated every refresh rather than per-file cached, so
+    /// without tracking their ids the stale ones stayed live forever.
+    #[test]
+    fn refresh_tombstones_removed_manifest_records() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path();
+        let cache = repo.join(".egregore-cache.json");
+        let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+        std::fs::create_dir_all(repo.join("b")).expect("dir");
+        write(repo, "lib.rs", b"pub fn f() {}\n");
+        write(
+            repo,
+            "Cargo.toml",
+            format!("{manifest}\n[dependencies]\nserde = \"1\"\n").as_bytes(),
+        );
+        write(
+            repo,
+            "b/Cargo.toml",
+            b"[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n[dependencies]\nlog = \"0.4\"\n",
+        );
+        let first = scan_repository_incremental_at(repo, &cache, "2026-01-01T00:00:00Z")
+            .expect("refresh 1");
+        let stale = dependency_ids(&first.graph);
+        assert_eq!(stale.len(), 2, "refresh 1 must declare serde and log");
+        let first_ids: std::collections::BTreeSet<String> = first
+            .graph
+            .records()
+            .iter()
+            .filter(|record| !matches!(record, GraphRecord::Tombstone { .. }))
+            .map(|record| record.id().to_owned())
+            .collect();
+
+        write(repo, "Cargo.toml", manifest.as_bytes());
+        std::fs::remove_dir_all(repo.join("b")).expect("remove b");
+        let second = scan_repository_incremental_at(repo, &cache, "2026-01-02T00:00:00Z")
+            .expect("refresh 2");
+        assert!(
+            dependency_ids(&second.graph).is_empty(),
+            "no dependency is declared any more"
+        );
+        for id in &stale {
+            assert!(
+                tombstones(&second.graph, id),
+                "the removed declaration {id} must be tombstoned"
+            );
+        }
+        let second_ids: std::collections::BTreeSet<String> = second
+            .graph
+            .records()
+            .iter()
+            .map(|record| record.id().to_owned())
+            .collect();
+        for id in first_ids.difference(&second_ids) {
+            assert!(
+                tombstones(&second.graph, id),
+                "record {id} from refresh 1 vanished without a tombstone"
+            );
+        }
     }
 }

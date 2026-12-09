@@ -72,6 +72,167 @@ pub fn scan_repository_history_with_window(
     scan_repository_history_inner(repo_path, repo_id_override, window)
 }
 
+/// What a streamed history replay wrote (issue #519).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedHistoryStats {
+    /// JSONL lines written to the output.
+    pub records: usize,
+    /// Commits replayed.
+    pub commits: usize,
+    /// Sorted runs the external sort spilled to disk (0 when the whole
+    /// output fit in one in-memory run).
+    pub spilled_runs: usize,
+}
+
+/// Replays Git history straight to canonical JSONL at `out` with bounded
+/// memory (issue #519).
+///
+/// Produces the same bytes as [`scan_repository_history_with_window`] followed
+/// by [`redact_code_graph`](crate::redaction::redact_code_graph) and
+/// [`Graph::to_jsonl`], but never holds more than one commit's records plus
+/// one sort run in memory:
+///
+/// 1. each commit is replayed into its own graph, redacted, and appended to an
+///    unstamped spill file (the producer envelope names every language seen
+///    across the whole replay, so it is not known until the last commit);
+/// 2. the spill is re-read line by line, producer-stamped, re-serialized, and
+///    fed to an [`ExternalLineSorter`](crate::jsonl_sort::ExternalLineSorter)
+///    that spills sorted runs of at most `run_budget_bytes`;
+/// 3. the runs are k-way merged into `out`, replacing it atomically.
+///
+/// Peak disk use is about twice the output size, in a temporary directory
+/// beside `out` that is removed on return. The trade is deliberate: an extra
+/// serialize/parse pass buys memory that no longer grows with
+/// commits × tree size.
+///
+/// # Errors
+///
+/// Returns the replay errors of [`scan_repository_history_with_window`] plus
+/// IO errors from the spill or output files.
+pub fn write_repository_history_jsonl(
+    repo_path: impl AsRef<Path>,
+    repo_id_override: Option<&str>,
+    window: &HistoryWindow,
+    raw_literals: bool,
+    out: &Path,
+    run_budget_bytes: usize,
+) -> Result<StreamedHistoryStats> {
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+
+    let repo_root = repo_path.as_ref();
+    let spill_parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let spill_dir = tempfile::Builder::new()
+        .prefix(".egregore-history-")
+        .tempdir_in(spill_parent)
+        .map_err(|source| CodegraphError::WriteFile {
+            path: spill_parent.to_path_buf(),
+            source,
+        })?;
+    let spill_path = spill_dir.path().join("unstamped.jsonl");
+    let write_err = |source| CodegraphError::WriteFile {
+        path: spill_path.clone(),
+        source,
+    };
+    let mut spill = BufWriter::new(std::fs::File::create(&spill_path).map_err(write_err)?);
+
+    let repository_id = repository_record_from_identity(&identity::compute_repository_identity(
+        repo_root,
+        repo_id_override,
+    ))
+    .0;
+    let mut language_tags = BTreeSet::new();
+    let mut commits = 0usize;
+    // Records that cannot be redacted inside their own commit batch: the
+    // non-commit Repository batches, plus any record whose temporal metadata
+    // is not its batch's commit. Redaction groups by temporal metadata, so a
+    // group must be redacted in one call to mint exactly the per-group
+    // diagnostic the whole-graph pass would. These are a handful of records.
+    let mut residual = Graph::new();
+    let spill_records = |records: Vec<GraphRecord>, spill: &mut BufWriter<std::fs::File>| {
+        for record in records {
+            let line = serde_json::to_string(&record)?;
+            spill
+                .write_all(line.as_bytes())
+                .and_then(|()| spill.write_all(b"\n"))
+                .map_err(write_err)?;
+        }
+        Ok::<(), CodegraphError>(())
+    };
+
+    let transaction_time = replay_history_batches(
+        repo_root,
+        repo_id_override,
+        window,
+        &mut |batch| match batch {
+            ReplayBatch::Repository(graph) => {
+                crate::collect_language_tags(graph.records(), &mut language_tags);
+                residual.append(graph);
+                Ok(())
+            }
+            ReplayBatch::Commit { temporal, graph } => {
+                commits += 1;
+                crate::collect_language_tags(graph.records(), &mut language_tags);
+                let (mut own, foreign): (Vec<_>, Vec<_>) = graph
+                    .into_records()
+                    .into_iter()
+                    .partition(|record| record_temporal(record) == Some(&temporal));
+                residual.append(Graph::from_records(foreign));
+                crate::redaction::redact_code_graph(&mut own, raw_literals, &repository_id);
+                spill_records(own, &mut spill)
+            }
+        },
+    )?;
+    let mut residual = residual.into_records();
+    crate::redaction::redact_code_graph(&mut residual, raw_literals, &repository_id);
+    spill_records(residual, &mut spill)?;
+    spill.flush().map_err(write_err)?;
+    drop(spill);
+
+    let producer = history_producer(
+        &crate::languages_from_tags(&language_tags),
+        &transaction_time,
+    );
+    let mut sorter =
+        crate::jsonl_sort::ExternalLineSorter::new_in(spill_dir.path(), run_budget_bytes)?;
+    let reader = BufReader::new(std::fs::File::open(&spill_path).map_err(|source| {
+        CodegraphError::ReadFile {
+            path: spill_path.clone(),
+            source,
+        }
+    })?);
+    for line in reader.lines() {
+        let line = line.map_err(|source| CodegraphError::ReadFile {
+            path: spill_path.clone(),
+            source,
+        })?;
+        let record: GraphRecord = serde_json::from_str(&line)?;
+        sorter.push(serde_json::to_string(
+            &record.with_producer(producer.clone()),
+        )?)?;
+    }
+    let records = sorter.len();
+    let spilled_runs = sorter.spilled_runs();
+    sorter.finish(out)?;
+    Ok(StreamedHistoryStats {
+        records,
+        commits,
+        spilled_runs,
+    })
+}
+
+/// The temporal metadata a record carries, if any.
+const fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
+    match record {
+        GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
+            temporal.as_ref()
+        }
+        GraphRecord::Tombstone { .. } => None,
+    }
+}
+
 /// Commit-window selector for history replay (issue #256).
 ///
 /// The window bounds which commits are replayed; the temporal selectors
@@ -160,6 +321,19 @@ impl HistoryWindow {
         }
         Ok(Self::Full)
     }
+}
+
+/// Resolves `window` against the repository without replaying anything, so a
+/// caller can refuse an unresolvable or empty window before doing other work
+/// (issue #519: `eg init` checks its window before the tree stages write).
+///
+/// # Errors
+///
+/// Returns [`CodegraphError::HistoryWindow`] (`empty_window`,
+/// `unresolved_revision`, …) exactly as a replay would.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
+pub(crate) fn preflight_window(repo_root: &Path, window: &HistoryWindow) -> Result<()> {
+    resolve_window(repo_root, window).map(|_| ())
 }
 
 /// Normalizes a `--since` flag value to UTC `Z` RFC 3339 form (issue #256).
@@ -331,8 +505,7 @@ fn apply_since_backstop(commits: &mut Vec<GitCommit>, instant: &str) {
     if let Ok(since_utc) = chrono::DateTime::parse_from_rfc3339(instant).map(|dt| dt.to_utc()) {
         commits.retain(|commit| {
             chrono::DateTime::parse_from_rfc3339(&commit.committed_at)
-                .map(|dt| dt.to_utc() >= since_utc)
-                .unwrap_or(true)
+                .map_or(true, |dt| dt.to_utc() >= since_utc)
         });
     }
 }
@@ -431,9 +604,8 @@ fn repository_stamp(
 /// unchanged repository in separate processes differ (CCC1). History replay
 /// is committed-state-only, so the envelope is anchored to the same
 /// deterministic HEAD-committer transaction time as the snapshot.
-fn history_producer(graph: &Graph, transaction_time: &str) -> Producer {
-    let languages = crate::languages_in_graph(graph);
-    let mut producer = code_graph_producer(&languages);
+fn history_producer(languages: &[crate::languages::Language], transaction_time: &str) -> Producer {
+    let mut producer = code_graph_producer(languages);
     producer.producer_kind = ProducerKind::HistoryReplay;
     producer.producer_started_at.clear();
     producer.producer_started_at.push_str(transaction_time);
@@ -759,6 +931,7 @@ pub fn scan_repository_history_resumed(
             repo_root,
             &repository_id,
             commit,
+            None,
             &mut manifest_outcome_memo,
             &mut graph,
         )?;
@@ -779,7 +952,7 @@ pub fn scan_repository_history_resumed(
     graph.push(tip_node);
     graph.push(tip_edge);
 
-    let producer = history_producer(&graph, &transaction_time);
+    let producer = history_producer(&crate::languages_in_graph(&graph), &transaction_time);
     Ok(HistoryResumeOutcome {
         graph: stamp_resumed_repository(graph, &producer, &repository_id),
         processed: new_commits.len(),
@@ -939,10 +1112,11 @@ fn replay_commit(
     repo_root: &Path,
     repository_id: &str,
     commit: &GitCommit,
+    replayed_shas: Option<&BTreeSet<String>>,
     manifest_outcome_memo: &mut BTreeMap<String, ManifestParseOutcome>,
     graph: &mut Graph,
 ) -> Result<()> {
-    let commit_id = replay_commit_node(repository_id, commit, graph);
+    let commit_id = replay_commit_node(repository_id, commit, replayed_shas, graph);
     // Attribution covers this commit's `Change` records too (they carry a
     // path), so its slice opens BEFORE them — earlier than the
     // resolution-labeling slice below, which must see only the replayed
@@ -983,8 +1157,21 @@ fn replay_commit(
 /// Pushes the `Commit` node, its `Repository CONTAINS` edge, and one
 /// `ParentOf` edge per parent (issue #224).
 ///
+/// `replayed_shas` is the commit set of a windowed replay (issue #256): a
+/// parent outside it is never replayed, so no `Commit` node exists for it and
+/// a `ParentOf` edge from it would dangle — `eg validate` flags it and embedded
+/// ingest rejects the batch. Such parents are left to the commit's
+/// `git_parent_commits` temporal field instead, and the `HistoryReplayWindow`
+/// node already records where the window cuts. `None` (a full or resumed
+/// replay, where every parent is in the graph) keeps every parent edge.
+///
 /// Returns the commit node's stable ID so later phases can wire edges to it.
-fn replay_commit_node(repository_id: &str, commit: &GitCommit, graph: &mut Graph) -> String {
+fn replay_commit_node(
+    repository_id: &str,
+    commit: &GitCommit,
+    replayed_shas: Option<&BTreeSet<String>>,
+    graph: &mut Graph,
+) -> String {
     let commit_record = commit_record(repository_id, commit);
     let commit_id = commit_record.id().to_owned();
     graph.push(commit_record);
@@ -997,6 +1184,9 @@ fn replay_commit_node(repository_id: &str, commit: &GitCommit, graph: &mut Graph
     ));
 
     for parent in &commit.parents {
+        if replayed_shas.is_some_and(|replayed| !replayed.contains(parent)) {
+            continue;
+        }
         let parent_id = stable_id(&["node", "commit", repository_id, parent]);
         graph.push(
             GraphRecord::edge(
@@ -1430,8 +1620,55 @@ fn scan_repository_history_inner(
     repo_id_override: Option<&str>,
     window: &HistoryWindow,
 ) -> Result<Graph> {
+    let mut graph = Graph::new();
+    let transaction_time =
+        replay_history_batches(repo_path.as_ref(), repo_id_override, window, &mut |batch| {
+            graph.append(batch.into_graph());
+            Ok(())
+        })?;
+    let producer = history_producer(&crate::languages_in_graph(&graph), &transaction_time);
+    Ok(graph.stamp_producer(&producer))
+}
+
+/// One unit of replay output handed to a [`replay_history_batches`] sink.
+pub(crate) enum ReplayBatch {
+    /// Records that belong to no single commit: the `Repository` stamp, the
+    /// `HistoryReplayWindow` node, and the history-replay tip.
+    Repository(Graph),
+    /// Every record replayed at one commit, carrying that commit's temporal
+    /// metadata (issue #519: the unit of partitioned work).
+    Commit {
+        /// The commit's temporal metadata, as stamped on its records.
+        temporal: crate::ir::TemporalMetadata,
+        /// The commit's records.
+        graph: Graph,
+    },
+}
+
+impl ReplayBatch {
+    fn into_graph(self) -> Graph {
+        match self {
+            Self::Repository(graph) | Self::Commit { graph, .. } => graph,
+        }
+    }
+}
+
+/// Drives a history replay, handing each batch to `sink` as soon as it is
+/// complete instead of accumulating the whole history in memory (issue #519).
+///
+/// Batches arrive in replay order: one [`ReplayBatch::Repository`] header
+/// (Repository stamp + optional window node), one [`ReplayBatch::Commit`] per
+/// replayed commit, then (full replays only) a second `Repository` batch
+/// carrying the tip. Records are NOT yet producer-stamped: the producer names
+/// every language seen across the whole replay, so it is only known once the
+/// last batch is out. Returns the replay's transaction time.
+fn replay_history_batches(
+    repo_root: &Path,
+    repo_id_override: Option<&str>,
+    window: &HistoryWindow,
+    sink: &mut dyn FnMut(ReplayBatch) -> Result<()>,
+) -> Result<String> {
     std::sync::LazyLock::force(&PROCESS_STARTED_AT);
-    let repo_root = repo_path.as_ref();
     validate_repository(repo_root)?;
 
     let repo_identity = identity::compute_repository_identity(repo_root, repo_id_override);
@@ -1444,6 +1681,7 @@ fn scan_repository_history_inner(
     let transaction_time = stamp.transaction_time.clone();
     let mut graph = Graph::new();
     graph.push(stamp.node);
+
     // Issue #256: resolve the commit window before walking any history. The
     // full-history default resolves through the exact pre-#256 `rev-list`
     // invocation and records no window node; every windowed form records one
@@ -1507,15 +1745,32 @@ fn scan_repository_history_inner(
     // Manifest-parse memo keyed by blob OID (issue #117): a `Cargo.toml` is
     // typically unchanged across hundreds of commits, so each distinct manifest
     // blob is read and parsed exactly once for the whole replay.
+    // A windowed replay cuts history at its oldest commit; only parent links
+    // between two replayed commits can be represented (see
+    // `replay_commit_node`). A full replay keeps every parent link.
+    let replayed_shas: Option<BTreeSet<String>> = (!matches!(window, HistoryWindow::Full))
+        .then(|| resolved.commits.iter().map(|c| c.sha.clone()).collect());
     let mut manifest_outcome_memo: BTreeMap<String, ManifestParseOutcome> = BTreeMap::new();
+    sink(ReplayBatch::Repository(std::mem::take(&mut graph)))?;
+    // Issue #519: each commit replays into its own graph and is handed off
+    // before the next one starts, so peak memory tracks one commit's tree,
+    // never the whole history. Every slice-scoped pass inside
+    // `replay_commit` already keys off the commit's own slice, so a fresh
+    // per-commit graph is exactly the slice it always operated on.
     for commit in &resolved.commits {
+        let mut commit_graph = Graph::new();
         replay_commit(
             repo_root,
             &repository_id,
             commit,
+            replayed_shas.as_ref(),
             &mut manifest_outcome_memo,
-            &mut graph,
+            &mut commit_graph,
         )?;
+        sink(ReplayBatch::Commit {
+            temporal: commit.temporal(),
+            graph: commit_graph,
+        })?;
     }
 
     // Issue #224: a full, unwindowed history replay ends at a named frontier
@@ -1536,9 +1791,8 @@ fn scan_repository_history_inner(
         graph.push(tip_node);
         graph.push(tip_edge);
     }
-
-    let producer = history_producer(&graph, &transaction_time);
-    Ok(graph.stamp_producer(&producer))
+    sink(ReplayBatch::Repository(graph))?;
+    Ok(transaction_time)
 }
 
 #[derive(Debug, Clone)]

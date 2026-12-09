@@ -3,5 +3,5 @@
 # made clean trunk fail the clippy gate in some containers). Bump deliberately:
 # edit `channel` here, then re-run the full verification matrix in CLAUDE.md.
 [toolchain]
-channel = "1.94.1"
+channel = "1.95.0"
 components = ["rustfmt", "clippy"]
