@@ -522,14 +522,20 @@ fn subsystem_conflicting_flags_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn symbol_default_head_anchors_hides_deleted() {
+fn symbol_default_head_anchors_marks_deleted() {
     let (_t, path, _ids) = seed_snapshot();
-    // `gone` removed before HEAD: default has no match (exit 2).
-    egregore()
-        .args(["query", "symbol", "gone", "--graph", &g(&path)])
-        .assert()
-        .failure()
-        .code(2);
+    // `gone` removed before HEAD: the default HEAD view never answers it as
+    // LIVE, but it stays searchable as a row marked deleted, naming the
+    // commit that removed it (HEAD c2).
+    let (row, _) = run_ok(&["query", "symbol", "gone", "--graph", &g(&path)]);
+    assert_eq!(row["status"], "deleted", "{row}");
+    assert_eq!(row["deletion"]["basis"], "commit", "{row}");
+    assert_eq!(row["deletion"]["deleted_in_commit"], C2, "{row}");
+    assert_eq!(
+        row["git_commit"], C1,
+        "the last version before removal: {row}"
+    );
+    assert_eq!(row["corpus_mode"], "head_anchored");
     // Under --all-history it is found and stamped union.
     let (env, _) = run_ok(&[
         "query",

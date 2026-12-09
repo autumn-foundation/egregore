@@ -116,18 +116,24 @@ pub fn symbol_lifeline(
         }
     }
 
-    // Gather all matching Symbol nodes
+    // Gather all matching Symbol nodes. A tombstoned symbol still matches by
+    // its HISTORY versions: `eg refresh` tombstones a symbol deleted from the
+    // working tree, and its timeline up to that deletion is exactly what a
+    // caller hunting for deleted code needs. Only a repository eviction
+    // (`eg forget-repo`, a privacy action) hides the history too.
+    let evicted = crate::repo_evict::active_eviction_tombstoned_ids(records);
     let mut matching_symbol_ids = BTreeSet::new();
     for r in records {
         if let GraphRecord::Node {
             id,
             kind: NodeKind::Symbol,
             name,
+            temporal,
             ..
         } = r
         {
             let tombstoned = tombstone_map.contains_key(id.as_str());
-            if tombstoned {
+            if (tombstoned && temporal.is_none()) || evicted.contains(id.as_str()) {
                 continue;
             }
             if !is_owned(id.as_str()) {

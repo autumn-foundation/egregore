@@ -492,6 +492,22 @@ fn run_tree_stages(
 /// or refuses before the expensive scan when the store's vector index was
 /// built by a different embedding model (issue #104). Both paths leave
 /// through process exit; otherwise returns normally.
+/// The identity `name` an `--embed` write with `model` records — the built-in
+/// name, a hub id as given, or a model directory's `local/<slug>` id — so the
+/// pre-scan name checks compare like with like (a directory spec never equals
+/// the `local/<slug>` its store records).
+#[cfg(feature = "embedded-aletheiadb")]
+fn canonical_embed_model_name(model: &str) -> String {
+    #[cfg(feature = "embeddings")]
+    {
+        crate::reembed::canonical_model_name(model)
+    }
+    #[cfg(not(feature = "embeddings"))]
+    {
+        model.to_owned()
+    }
+}
+
 #[cfg(feature = "embedded-aletheiadb")]
 fn probe_idempotency_and_refuse(
     args: &InitArgs,
@@ -523,7 +539,10 @@ fn probe_idempotency_and_refuse(
     if let EmbedPlan::Attempt { model } = embed_plan
         && let Some(state) = existing
         && !state.semantic_models.is_empty()
-        && !state.semantic_models.iter().any(|m| m.name == *model)
+        && !state
+            .semantic_models
+            .iter()
+            .any(|m| m.name == canonical_embed_model_name(model))
     {
         let built_by = state
             .semantic_models
@@ -825,7 +844,10 @@ fn check_already_current(
     let semantics_ok = match embed_plan {
         // Unreachable before any ingest runs; kept exhaustive by construction.
         EmbedPlan::Skip { .. } | EmbedPlan::TreeEmbedded => true,
-        EmbedPlan::Attempt { model } => state.semantic_models.iter().any(|m| m.name == *model),
+        EmbedPlan::Attempt { model } => {
+            let name = canonical_embed_model_name(model);
+            state.semantic_models.iter().any(|m| m.name == name)
+        }
     };
     if !semantics_ok {
         return None;

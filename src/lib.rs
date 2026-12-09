@@ -807,6 +807,11 @@ pub(crate) enum SourceFileScanOutcome {
     },
 }
 
+/// Fixed summary of the `syntax_too_deep` skip diagnostic, shared by the scan
+/// funnel and history replay so both name the class identically.
+pub(crate) const SYNTAX_TOO_DEEP_SUMMARY: &str =
+    "skipped source file: syntax nests deeper than the extraction depth limit";
+
 /// Builds the `Diagnostic` node for a source file skipped during scanning
 /// (issue #438).
 ///
@@ -908,6 +913,21 @@ pub(crate) fn scan_source_file_records(
                     &repo_relative_path,
                     "unparseable_source",
                     "skipped source file: could not be parsed",
+                )),
+                repo_relative_path,
+                extension,
+            });
+        }
+        // A file that parses but nests deeper than the extractors' recursive
+        // walk can follow is the fourth skip class: before this guard it
+        // overflowed the stack and aborted the whole process.
+        Err(CodegraphError::SyntaxTooDeep { .. }) => {
+            return Ok(SourceFileScanOutcome::Skipped {
+                diagnostic: Box::new(skipped_source_diagnostic(
+                    repository_id,
+                    &repo_relative_path,
+                    "syntax_too_deep",
+                    SYNTAX_TOO_DEEP_SUMMARY,
                 )),
                 repo_relative_path,
                 extension,

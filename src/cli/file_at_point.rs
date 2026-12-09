@@ -196,6 +196,8 @@ pub(crate) fn query_file(
             // Answer completeness (issue #121): the DEFINES listing is
             // exhaustive — every symbol the file defines is printed.
             completeness: RowCompleteness::exhaustive(),
+            status: None,
+            deletion: None,
         });
     }
 

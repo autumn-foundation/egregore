@@ -2613,15 +2613,39 @@ fn package_scoped_query_does_not_mutate_the_store() {
     let data_dir = temp.path().join("store");
     ingest_embedded(&graph_path, &data_dir);
 
-    // The embedded store rewrites its own index files whenever it is OPENED,
-    // including for a plain read — pre-existing behavior, unrelated to this
-    // slice. What must hold is that `--package` writes NOTHING BEYOND that: the
-    // set of files, and every non-index file's bytes, are unchanged, and the
-    // scoped read touches exactly the same files an unscoped read does.
+    // The embedded store rewrites its own index files under `indexes/`
+    // whenever it is OPENED, including for a plain read — pre-existing
+    // behavior, unrelated to this slice. WHICH index files a given open
+    // rewrites depends on whether `AletheiaDB`'s background persistence worker
+    // ran a periodic cycle before shutdown; since 0.4.0 a close no longer
+    // waits out the worker's one-second sleep, so that set varies from run to
+    // run and cannot be compared between two reads. What must hold is that
+    // `--package` writes NOTHING BEYOND the store's own index persistence: the
+    // set of files is unchanged, and every file outside `indexes/` keeps its
+    // bytes. The unscoped read is held to the same rule, so the scoped lane is
+    // compared against a baseline that actually holds.
+    let touched_outside_indexes = |before: &BTreeMap<String, Vec<u8>>,
+                                   after: &BTreeMap<String, Vec<u8>>|
+     -> BTreeSet<String> {
+        after
+            .iter()
+            .filter(|(path, bytes)| before.get(*path) != Some(*bytes))
+            .map(|(path, _)| path.clone())
+            .filter(|path| !path.starts_with("indexes/"))
+            .collect()
+    };
+
     let unscoped_before = snapshot_tree(&data_dir);
     assert!(
         !unscoped_before.is_empty(),
         "anti-vacuity: the store must have files"
+    );
+    assert!(
+        unscoped_before
+            .keys()
+            .any(|path| !path.starts_with("indexes/")),
+        "anti-vacuity: the store must have files outside indexes/: {:?}",
+        unscoped_before.keys().collect::<Vec<_>>()
     );
     let unscoped = run_query(&[
         "query",
@@ -2632,11 +2656,16 @@ fn package_scoped_query_does_not_mutate_the_store() {
     ]);
     assert_eq!(unscoped.code, 0, "stderr: {}", unscoped.stderr);
     let after_unscoped = snapshot_tree(&data_dir);
-    let touched_by_unscoped: BTreeSet<&String> = after_unscoped
-        .iter()
-        .filter(|(path, bytes)| unscoped_before.get(*path) != Some(*bytes))
-        .map(|(path, _)| path)
-        .collect();
+    assert_eq!(
+        unscoped_before.keys().collect::<BTreeSet<_>>(),
+        after_unscoped.keys().collect::<BTreeSet<_>>(),
+        "an unscoped read must create or remove no store file"
+    );
+    assert_eq!(
+        touched_outside_indexes(&unscoped_before, &after_unscoped),
+        BTreeSet::new(),
+        "an unscoped read must write nothing outside the store's index files"
+    );
 
     let run = run_query(&[
         "query",
@@ -2656,34 +2685,10 @@ fn package_scoped_query_does_not_mutate_the_store() {
         after_scoped.keys().collect::<BTreeSet<_>>(),
         "a scoped query must create or remove no store file"
     );
-    // Which `indexes/` files an open rewrites differs between two IDENTICAL
-    // unscoped reads (measured: the interner on one open, the manifest on
-    // another), so index files cannot be compared run to run without making
-    // this test order- and timing-dependent. They are the store's own
-    // open-time rewrite, conceded above; everything else must hold.
-    let is_index = |path: &String| path.starts_with("indexes/");
-    let touched_by_unscoped: BTreeSet<&String> = touched_by_unscoped
-        .into_iter()
-        .filter(|path| !is_index(path))
-        .collect();
-    let touched_by_scoped: BTreeSet<&String> = after_scoped
-        .iter()
-        .filter(|(path, bytes)| after_unscoped.get(*path) != Some(*bytes))
-        .map(|(path, _)| path)
-        .filter(|path| !is_index(path))
-        .collect();
-    // Which index files an open rewrites varies from one open to the next (one
-    // read rewrote `strings/interner.idx`, the next `manifest.idx`), so the
-    // comparison is: every file the scoped read touched that the unscoped read
-    // did not must be one of the engine's own index files under `indexes/`.
-    let extra_non_index: BTreeSet<&&String> = touched_by_scoped
-        .difference(&touched_by_unscoped)
-        .filter(|path| !path.starts_with("indexes/"))
-        .collect();
-    assert!(
-        extra_non_index.is_empty(),
-        "package scoping must write nothing an unscoped read does not: {extra_non_index:?} \
-         (scoped {touched_by_scoped:?} vs unscoped {touched_by_unscoped:?})"
+    assert_eq!(
+        touched_outside_indexes(&after_unscoped, &after_scoped),
+        BTreeSet::new(),
+        "package scoping must write nothing outside the store's index files"
     );
 }
 
@@ -2730,7 +2735,7 @@ fn graph_and_data_dir_agree_under_package_scope() {
 /// The epistemic caveat must be the SAME SENTENCE everywhere it is asserted.
 ///
 /// It is stated in five places — the `CrateAttribution` doc comment, the
-/// resolver module docs, `docs/cli/crate-attribution.md`, `CLAUDE.md`, and the
+/// resolver module docs, `docs/cli/crate-attribution.md`, `docs/feature-contracts.md`, and the
 /// `crate_attribution_disclaimer` value on every scoped row. Prose copies drift;
 /// this pins them. Comparison normalizes line wrapping and the sentence-initial
 /// capital, because each site wraps to its own column and two of them open a
@@ -2774,7 +2779,7 @@ fn containment_disclaimer_is_identical_everywhere_it_is_stated() {
         "src/ir.rs",
         "src/crate_attribution.rs",
         "docs/cli/crate-attribution.md",
-        "CLAUDE.md",
+        "docs/feature-contracts.md",
     ] {
         let body = fs::read_to_string(repo_root.join(relative))
             .unwrap_or_else(|_| panic!("{relative} should be readable"));
@@ -4690,7 +4695,11 @@ fn documented_attributed_kinds_match_the_code() {
             "on every path-bearing code-graph node (",
             ")",
         ),
-        ("CLAUDE.md", "Every path-bearing code-graph node (", ")"),
+        (
+            "docs/feature-contracts.md",
+            "Every path-bearing code-graph node (",
+            ")",
+        ),
         (
             "docs/cli/crate-attribution.md",
             "### Which nodes carry it",
@@ -5737,8 +5746,20 @@ fn a_tombstoned_record_does_not_make_a_package_ambiguous() {
         run.stdout, run.stderr
     );
     let rows = rows(&run.stdout);
-    assert_eq!(rows.len(), 1, "one live row");
-    assert_eq!(rows[0]["crate_attribution"]["package_name"], "util");
+    // Repository A's retired `helper` stays searchable as a row marked
+    // deleted; it is not a second LIVE owner of the package.
+    let live: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("status").is_none())
+        .collect();
+    assert_eq!(live.len(), 1, "one live row: {rows:?}");
+    assert_eq!(live[0]["crate_attribution"]["package_name"], "util");
+    assert!(
+        rows.iter()
+            .filter(|row| row.get("status").is_some())
+            .all(|row| row["status"] == "deleted"),
+        "{rows:?}"
+    );
 }
 
 /// The NEGATIVE claim needs the record-path gate too.

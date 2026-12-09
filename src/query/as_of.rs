@@ -161,6 +161,11 @@ pub fn head_current_versions<'records>(
     index: &RepositoryIndex,
 ) -> Vec<&'records GraphRecord> {
     let repo_heads = collect_repo_heads(records);
+    let retired = if repo_heads.is_empty() {
+        HashSet::new()
+    } else {
+        worktree_retired_code_ids(records)
+    };
     records
         .iter()
         .filter(|record| {
@@ -168,6 +173,9 @@ pub fn head_current_versions<'records>(
             // exactly as `non_head_current_record_ids` treats that store.
             if repo_heads.is_empty() {
                 return true;
+            }
+            if retired.contains(record.id()) {
+                return false;
             }
             let Some(t) = record_temporal(record) else {
                 return true;
@@ -184,10 +192,37 @@ pub fn head_current_versions<'records>(
         .collect()
 }
 
+/// Code-graph record IDs a working-tree tombstone retired AFTER their last
+/// write — a file deleted (or a symbol removed) in the working tree and then
+/// `eg refresh`ed.
+///
+/// The HEAD anchor reads a record's commit-stamped history version at the
+/// stamped HEAD, and a tombstone never suppresses a history version (that
+/// exemption keeps `--at`/`--as-of` honest). Without this set, a symbol the
+/// working tree no longer has was therefore resurrected from the HEAD commit
+/// snapshot on every store `eg init` built (it replays history), even though
+/// `eg refresh` had tombstoned it — while additions and edits from the same
+/// refresh did show. The anchor is a CURRENT-state view, so a retirement
+/// written after the last write of the id wins there; commit-pinned views are
+/// untouched.
+///
+/// Only `codegraph:` IDs qualify: `eg forget` refuses code facts, so a code
+/// tombstone always comes from a working-tree refresh (or a repository
+/// eviction, which suppresses everywhere anyway) — never from the issue #231
+/// retraction path whose temporal exemption must hold. History replay mints no
+/// tombstones. `records` must be in write order.
+pub(super) fn worktree_retired_code_ids(records: &[GraphRecord]) -> HashSet<&str> {
+    super::liveness::Liveness::new(records)
+        .active_tombstoned_ids()
+        .into_iter()
+        .filter(|id| id.starts_with("codegraph:"))
+        .collect()
+}
+
 /// The stamped HEAD commit SHA of each live repository (`source_snapshot`,
 /// issue #82), keyed by `Repository` record ID. Tombstoned repositories and
 /// repositories with a non-`Commit` head (`no_git`/`unborn_head`) are absent.
-fn collect_repo_heads(records: &[GraphRecord]) -> HashMap<&str, &str> {
+pub(super) fn collect_repo_heads(records: &[GraphRecord]) -> HashMap<&str, &str> {
     let tombstoned: HashSet<&str> = records
         .iter()
         .filter_map(|r| match r {
@@ -333,11 +368,17 @@ pub fn non_head_current_record_ids(
             has_off_head_only.insert(id);
         }
     }
-    has_off_head_only
+    let mut not_current: HashSet<String> = has_off_head_only
         .into_iter()
         .filter(|id| !has_current.contains(id))
         .map(str::to_owned)
-        .collect()
+        .collect();
+    not_current.extend(
+        worktree_retired_code_ids(records)
+            .into_iter()
+            .map(str::to_owned),
+    );
+    not_current
 }
 
 /// Finds a symbol record by name at the most recent commit at or before `as_of`.
@@ -498,6 +539,11 @@ pub fn resolve_head_symbols<'records>(
         }
     }
 
+    let retired = if repo_heads.is_empty() {
+        HashSet::new()
+    } else {
+        worktree_retired_code_ids(records)
+    };
     let mut best: BTreeMap<Option<&str>, &GraphRecord> = BTreeMap::new();
     let mut repos_with_match = HashSet::new();
 
@@ -511,6 +557,9 @@ pub fn resolve_head_symbols<'records>(
         else {
             continue;
         };
+        if retired.contains(record.id()) {
+            continue;
+        }
         if name.as_deref() != Some(symbol_name) {
             continue;
         }
@@ -580,7 +629,7 @@ pub fn resolve_head_symbols<'records>(
             else {
                 continue;
             };
-            if name.as_deref() != Some(symbol_name) {
+            if name.as_deref() != Some(symbol_name) || retired.contains(record.id()) {
                 continue;
             }
             let owner = index.owner_of(record.id());
@@ -832,6 +881,113 @@ mod corpus_tests {
             format!("fn {name}"),
         )
         .with_temporal(temporal(commit, vt))
+    }
+
+    // ── refresh-retired symbols vs the HEAD anchor ──────────────────────────
+    fn retire(deleted_id: &str) -> GraphRecord {
+        GraphRecord::Tombstone {
+            id: format!("codegraph:tomb:{deleted_id}"),
+            schema_version: 1,
+            deleted_id: deleted_id.to_owned(),
+            summary: "retired".to_owned(),
+            producer: None,
+        }
+    }
+
+    /// A tombstone written after a symbol's HEAD snapshot (an `eg refresh`
+    /// of a working tree that deleted it) takes the symbol out of the
+    /// current HEAD view, while the history version survives for `--at`.
+    /// Before, the HEAD snapshot kept answering as live.
+    #[test]
+    fn refresh_retired_symbol_is_not_current_at_head_but_is_reported_deleted() {
+        let records = vec![
+            repo_node("codegraph:repo", Some(C2)),
+            sym("codegraph:gone", "gone", C2, T2),
+            sym("codegraph:kept", "kept", C2, T2),
+            retire("codegraph:gone"),
+        ];
+        let index = RepositoryIndex::build(&records);
+
+        let not_current = non_head_current_record_ids(&records, &index);
+        assert!(not_current.contains("codegraph:gone"));
+        assert!(!not_current.contains("codegraph:kept"));
+        let current: Vec<&str> = head_current_versions(&records, &index)
+            .into_iter()
+            .map(GraphRecord::id)
+            .collect();
+        assert!(!current.contains(&"codegraph:gone"));
+        assert!(current.contains(&"codegraph:kept"));
+
+        let deleted = crate::query::deleted_symbols_named(&records, &[], "gone", &index, true);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].record.id(), "codegraph:gone");
+        assert_eq!(
+            deleted[0].deletion.basis,
+            crate::query::DeletionBasis::Refresh
+        );
+        assert_eq!(deleted[0].deletion.scanned_head_commit.as_deref(), Some(C2));
+        assert_eq!(
+            deleted[0].deletion.tombstone_record_id.as_deref(),
+            Some("codegraph:tomb:codegraph:gone")
+        );
+        assert!(
+            crate::query::deleted_symbols_named(&records, &[], "kept", &index, true).is_empty(),
+            "a live symbol is never reported deleted"
+        );
+    }
+
+    /// A re-added symbol (written AFTER its tombstone) is live again and is
+    /// not reported deleted.
+    #[test]
+    fn re_added_symbol_is_not_reported_deleted() {
+        let records = vec![
+            repo_node("codegraph:repo", Some(C2)),
+            sym("codegraph:back", "back", C1, T1),
+            retire("codegraph:back"),
+            sym("codegraph:back", "back", C2, T2),
+        ];
+        let index = RepositoryIndex::build(&records);
+        assert!(!non_head_current_record_ids(&records, &index).contains("codegraph:back"));
+        assert!(
+            crate::query::deleted_symbols_named(&records, &[], "back", &index, true).is_empty()
+        );
+    }
+
+    /// A node the serving read dropped (supplied as a retired node) is still
+    /// found and marked; a non-code retracted record never is.
+    #[test]
+    fn retired_nodes_from_the_store_are_reported_but_only_code_records() {
+        let gone = GraphRecord::syntax_node(
+            "codegraph:flat".to_owned(),
+            NodeKind::Symbol,
+            "src/f.rs".to_owned(),
+            SourceSpan {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+                start_column: None,
+                end_column: None,
+            },
+            "flat".to_owned(),
+            "rust",
+            "fn flat".to_owned(),
+        );
+        let mut agent = gone.clone();
+        if let GraphRecord::Node { id, .. } = &mut agent {
+            *id = "agent_memory:v1:flat".to_owned();
+        }
+        let records = vec![retire("codegraph:flat"), retire("agent_memory:v1:flat")];
+        let retired = vec![gone, agent];
+        let index = RepositoryIndex::build(&records);
+        let deleted =
+            crate::query::deleted_symbols_named(&records, &retired, "flat", &index, false);
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        assert_eq!(deleted[0].record.id(), "codegraph:flat");
+        assert_eq!(
+            deleted[0].deletion.scanned_head_commit, None,
+            "no HEAD recorded"
+        );
     }
 
     // ── resolve_corpus_mode precedence ──────────────────────────────────────

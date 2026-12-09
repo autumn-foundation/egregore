@@ -1,9 +1,109 @@
-# Upgrading an embedded store to `AletheiaDB` 0.2.0
+# Upgrading an embedded store across `AletheiaDB` releases
 
 Egregore's embedded store (`--data-dir`) is an `AletheiaDB` data directory.
-Egregore now links `AletheiaDB` **0.2.0**, up from 0.1.1. This page is for
-operators who have an existing `.egregore` directory written by an older `eg`
-build.
+Egregore now links `AletheiaDB` **0.4.0** (0.3.0 before it, then 0.2.0 and
+0.1.1).
+This page is for operators who have an existing `.egregore` directory written
+by an older `eg` build.
+
+## `AletheiaDB` 0.3.0 → 0.4.0
+
+**Short version:** a store written by a 0.3.0-linked `eg` opens in place. There
+is no WAL drain, no re-ingest, and no data migration. Upstream's 0.4.0 is a
+correctness release: it leaves the WAL segment version and op tags, the
+index-persistence manifest, the cold-storage format, and the `.albk` backup
+format unchanged. Record IDs, schema versions, the JSONL contract, query
+output, and determinism are unchanged for Egregore.
+
+Upstream ships no end-to-end test that opens a directory written by a released
+0.3.0 binary, so, as before, copy a store you cannot regenerate before its first
+0.4.0 open. Because the on-disk formats did not change, a 0.3.0-linked `eg` is
+not known to misread a store 0.4.0 wrote, but no one has tested that direction;
+do not rely on downgrading.
+
+What 0.4.0 changes for Egregore:
+
+- **Durability and recovery fixes apply to every embedded store.** A WAL
+  `flush()` could return before an earlier append was on disk; an open could
+  fail with `Temporal(InvalidTimeRange)` after a crash or hard stop (replay
+  closed a later head at an earlier transaction time). Both are fixed upstream
+  and need nothing from Egregore.
+- **Temporal vector snapshots are change records, not HNSWs** (upstream
+  ADR-0072). Opening a copy for
+  [`eg query semantic --tx-as-of`](semantic-index-identity.md#answering-for-the-stores-past---tx-as-of)
+  no longer builds one HNSW per vector-changing commit; an as-of search scans a
+  small snapshot exactly (up to 4 096 vectors) or builds an HNSW on first use.
+  Old snapshots can spill to `temporal_vector_spill/` under the data dir. That
+  happens only inside the throwaway copy the lane opens, which is removed after
+  the query, so it never reaches your data dir. The snapshot cap
+  (`DEFAULT_MAX_SNAPSHOTS`, 10 000) is unchanged, so the exit-15
+  `temporal_index_coverage_exceeded` contract is unchanged.
+- **Inert for Egregore:** the breaking `WHERE` null-semantics change (Egregore
+  issues no AQL/Cypher/SQL), the `with_config`/`with_wal_config` constructor
+  changes (Egregore opens every store through `with_unified_config` with an
+  explicit data dir), the AS
+  OF *traversal* fixes (Egregore reads history by id through
+  `get_node_at_time`/`get_edge_at_time`, not adjacency traversals), the
+  stricter snapshot-isolation conflict check (every embedded write holds the
+  exclusive store lease, so there is no concurrent writer to conflict with),
+  and the opt-in `crypto_profile` / `pq-tls` post-quantum work.
+
+## `AletheiaDB` 0.2.0 → 0.3.0
+
+**Short version:** a store written by a 0.2.0-linked `eg` opens in place. There
+is no WAL drain, no re-ingest, and no data migration. Record IDs, schema
+versions, the JSONL contract, query output, and determinism are unchanged.
+
+**Do not downgrade afterwards.** Once a 0.3.0-linked `eg` has written to a data
+directory, a 0.2.0-linked `eg` must not open it again:
+
+- 0.3.0 can write a new WAL record (`AbortTx`, op tag 14) when a commit fails
+  after its WAL append. 0.2.0 reads that record as a torn tail and REPLAYS the
+  aborted transaction.
+- 0.3.0 writes *structural versions* (upstream ADR-0061: valid-time updates are
+  append-only supersessions), which 0.2.0 does not understand.
+
+Upstream ships no end-to-end test that opens a directory written by a released
+0.2.0 binary, so copy a store you cannot regenerate before its first 0.3.0
+open. Egregore's stores are regenerable from `eg scan`/`eg scan-history` JSONL
+plus your imported agent memory; the copy is for the latter.
+
+What 0.3.0 changes for Egregore:
+
+- **The temporal vector index survives a reopen** (upstream issue #3888,
+  ADR-0063). `enable_temporal_vector_index` now REBUILDS its snapshots from the
+  store's history, so it covers vectors written long before the call — before
+  0.3.0 it started empty at every open and could never answer for an existing
+  store's past. Egregore uses this for
+  [`eg query semantic --tx-as-of`](semantic-index-identity.md#answering-for-the-stores-past---tx-as-of).
+  Egregore does **not** enable the index on any write path: an enabled index is
+  recorded in a sidecar (`indexes/temporal_vector_indexes.dat`) and rebuilt at
+  EVERY later open, which would tax every unrelated command. It is enabled per
+  query on a throwaway copy of the store instead, so the sidecar never reaches
+  your data dir.
+- **Realistic default caps.** The historical per-entity version cap rose from
+  1 000 to 1 000 000 (the old cap made the 1 001st write to one entity fail —
+  reachable for long-lived fixed-id records such as the `#104` embedding
+  identity). Egregore does not override these.
+- **Model loading stays offline.** 0.3.0's `embed_anything` 0.7 moved to
+  `hf-hub` 1.x, which asks the Hub FIRST for a symbolic revision such as `main`
+  and falls back to the local cache only on a transient network failure. A
+  reachable Hub answering 401/404 — as it does for the `local/<slug>` id that
+  `eg re-embed --model <dir>` / `--embed-model <dir>` stage a model directory
+  under — was fatal, and even a successful answer meant a network round-trip
+  per query. Egregore now loads every cached model at its cached 40-hex commit
+  revision (staged directories are filed under one), which `hf-hub` serves from
+  the cache with no request at all. Egregore's cache-root lookup also follows
+  `hf-hub` 1.x's order (`HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `HF_HOME/hub`,
+  `XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`).
+- **Toolchain pin.** `embed_anything` 0.7's `hf-xet` 1.7+ line needs
+  `sysinfo` 0.39 (Rust 1.95), above this repo's 1.94.1 pin, so `Cargo.lock`
+  holds `hf-xet`/`xet-*` at 1.6.0. Drop that pin when the toolchain moves.
+- **Inert for Egregore:** the HTTP/MCP server, rate limiting, replication
+  protocol v2, and the other breaking changes in the upstream changelog live
+  behind features Egregore does not enable.
+
+## `AletheiaDB` 0.1.1 → 0.2.0
 
 **Short version:** if your old `eg` process exited cleanly, there is nothing to
 do. Every `eg` command that opens a store writes its indexes and shuts the store
@@ -11,7 +111,7 @@ down through the normal drop path, so a directory left behind by a completed
 command opens under 0.2.0 with full integrity. The one failure mode below is
 reachable only when a writer was killed mid-run.
 
-## The one refusal you can hit
+### The one refusal you can hit
 
 `AletheiaDB` 0.2.0 **refuses to open** a data directory that still holds an
 unreplayed **pre-v13 write-ahead-log tail** — the shape left behind when an
@@ -29,7 +129,7 @@ nothing**; the directory is exactly as it was.
 Egregore surfaces this as an open failure naming the data directory, stating
 that nothing was modified, and carrying the remedy plus the upstream detail.
 
-### Remedy
+#### Remedy
 
 1. **Re-open the directory once with the previous `eg` build.** It drains its
    own WAL and shuts down cleanly. Then re-run under the current build. This is
@@ -47,7 +147,7 @@ drained directory is the only migration path.
 Going forward this cannot recur: 0.2.0 writes WAL segments that carry labels as
 strings, so a hard-killed 0.2.0 writer replays correctly.
 
-## String-interner headroom
+### String-interner headroom
 
 The other operator-visible change is a **100× relaxation**. 0.1.1 capped its
 process-global string interner at a hardcoded 100 000 entries; 0.2.0 makes it
@@ -58,7 +158,7 @@ background-persistence retry loop that turned an overflow into a hang.
 Full contract — the preflight estimate, `--force`, and the exit-2 capacity
 class — is in [`ingest.md`](ingest.md#capacity-preflight-and-fatal-capacity-classification-issue-439).
 
-## Vector indexes now fail quietly — and Egregore makes that loud again
+### Vector indexes now fail quietly — and Egregore makes that loud again
 
 0.2.0 loads per-property vector indexes in parallel **with error isolation**: a
 corrupted or unreadable one is skipped with a warning instead of aborting the
@@ -85,7 +185,7 @@ permanently losing the indexed vectors. The remedy is a fresh `--data-dir`;
 Egregore performs no automatic repair. Full contract in
 [`semantic-index-identity.md`](semantic-index-identity.md#a-corrupt-index-is-not-an-absent-one-issue-489).
 
-## What did not change
+### What did not change
 
 Record IDs, schema versions, the JSONL contract, query output, and determinism
 are all unaffected: this is a storage-substrate upgrade, not a schema change. A

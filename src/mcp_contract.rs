@@ -140,7 +140,21 @@ pub fn error_schema() -> Value {
                     // repository handles and whether unattributed rows were
                     // among the colliding candidates.
                     "repositories": { "type": "array", "items": { "type": "string" } },
-                    "includes_unattributed_rows": { "type": "boolean" }
+                    "includes_unattributed_rows": { "type": "boolean" },
+                    // `symbol_at` + `tx_as_of` `no_match` carries the
+                    // transaction-time resolver's diagnostics, so "before the
+                    // first transaction" stays distinct from "not yet known".
+                    "diagnostics": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["code", "message"],
+                            "properties": {
+                                "code": { "type": "string" },
+                                "message": { "type": "string" }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1150,7 +1164,19 @@ fn search_code_schema() -> Value {
             },
             "compatibility_note": {
                 "type": "string",
-                "description": "Discloses the daemon-path embedding compatibility caveat (issue #104)."
+                "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does."
+            },
+            "tx_as_of": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Present only when the call named `tx_as_of`: the transaction-time disclosure (instant normalized to UTC microseconds, `store_commit_clock`, temporal snapshot count, disclaimer), identical to the leading `as_of` line of `eg query semantic --tx-as-of`.",
+                "required": ["tx_as_of", "clock", "temporal_snapshots", "disclaimer"],
+                "properties": {
+                    "tx_as_of": { "type": "string" },
+                    "clock": { "const": "store_commit_clock" },
+                    "temporal_snapshots": { "type": "integer" },
+                    "disclaimer": { "type": "string" }
+                }
             },
             "message": {
                 "type": "string",
@@ -1171,7 +1197,7 @@ fn search_code_schema() -> Value {
 fn symbol_at_schema() -> Value {
     let schema = schema_head(
         "symbol_at",
-        "Temporal symbol lookup: the symbol's state at a Git commit (full SHA or unique prefix) or as of an RFC 3339 valid-time instant — the temporal counterpart to `symbol_context`, mirroring `eg query symbol --at` / `--as-of` (issue #181).",
+        "Temporal symbol lookup: the symbol's state at a Git commit (full SHA or unique prefix), as of an RFC 3339 valid-time instant, or as the store knew it at an RFC 3339 transaction-time instant — the temporal counterpart to `symbol_context`, mirroring `eg query symbol --at` / `--as-of` / `--tx-as-of` (issues #181, #66).",
     );
     let body = json!({
         "type": "object",
@@ -1191,16 +1217,33 @@ fn symbol_at_schema() -> Value {
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["commit", "as_of"],
+                        "enum": ["commit", "as_of", "tx_as_of"],
                         "description": "Which temporal axis answered."
                     },
                     "value": {
                         "type": "string",
-                        "description": "The caller's commit SHA/prefix or RFC 3339 instant."
+                        "description": "The caller's commit SHA/prefix or RFC 3339 instant (the transaction-time instant for `tx_as_of`)."
+                    },
+                    "valid_time": {
+                        "type": ["string", "null"],
+                        "description": "Present only for `tx_as_of`: the caller's `as_of` valid-time instant of the bitemporal view, or null when only the transaction-time axis was requested."
                     }
                 }
             },
             "symbol": temporal_symbol_row_schema(),
+            "diagnostics": {
+                "type": "array",
+                "description": "Present only for `tx_as_of`: the transaction-time resolver's diagnostics (e.g. `after_latest_transaction`), identical to `eg query symbol --tx-as-of`.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" }
+                    }
+                }
+            },
             "freshness": freshness_schema()
         }
     });
@@ -1225,7 +1268,15 @@ fn temporal_symbol_row_schema() -> Value {
             "repo_relative_path": str_or_null(),
             "span": span_schema(),
             "git_commit": str_or_null(),
-            "valid_time": str_or_null()
+            "valid_time": str_or_null(),
+            "transaction_time": {
+                "type": ["string", "null"],
+                "description": "Present only for `tx_as_of`: the selected version's transaction-time handle."
+            },
+            "repository_id": {
+                "type": "string",
+                "description": "Present only for `tx_as_of`, when the store attributes the row to a repository: the owning `Repository` record ID."
+            }
         }
     })
 }

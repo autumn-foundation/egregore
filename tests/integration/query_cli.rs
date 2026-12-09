@@ -1131,15 +1131,28 @@ fn fixture_graph_with_tombstoned_symbol() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
-fn query_symbol_exits_2_for_tombstoned_symbol() {
+fn query_symbol_marks_tombstoned_symbol_deleted() {
     let (_temp, graph) = fixture_graph_with_tombstoned_symbol();
 
-    egregore()
+    // A tombstoned symbol is never answered as live, but stays searchable as
+    // a row marked deleted that cites the retiring tombstone.
+    let output = egregore()
         .args(["query", "symbol", "deleted_fn", "--graph"])
         .arg(&graph)
         .assert()
-        .code(2)
-        .stdout(predicate::str::is_empty());
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let rows: Vec<serde_json::Value> = String::from_utf8(output)
+        .expect("utf8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json row"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "deleted");
+    assert_eq!(rows[0]["deletion"]["basis"], "refresh");
+    assert!(rows[0]["deletion"]["tombstone_record_id"].is_string());
 }
 
 #[test]
