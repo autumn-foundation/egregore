@@ -304,22 +304,37 @@ citable row for that version: `record_id`, `name`, `kind`,
 `repo_relative_path`, `span`, `git_commit`, `valid_time`.
 
 Arguments: `{ "symbol_name": string (required, non-empty), "commit"?: string,
-"as_of"?: string, "data_dir"?: string, "repo_path"?: string }`
+"as_of"?: string, "tx_as_of"?: string, "data_dir"?: string, "repo_path"?: string }`
 
-Exactly one of `commit` / `as_of` is required (both, or neither, is a
-`bad_request` parameter error, raised before any daemon is contacted).
+Without `tx_as_of`, exactly one of `commit` / `as_of` is required (both, or
+neither, is a `bad_request` parameter error, raised before any daemon is
+contacted).
 `commit` is a full SHA or unique prefix, as with `--at`; an ambiguous prefix
 yields the stable `ambiguous_commit_prefix` code (with `commit_prefix` and
 `matching_commits`). `as_of` is an RFC 3339 instant, as with `--as-of`; a
 malformed instant is rejected with `invalid_timestamp`. A same-name collision
 across repositories fails closed with `ambiguous_repository` (issue #67);
-a miss yields `no_match`. The transaction-time selector (`tx_as_of`) is
-rejected with `not_implemented` — the transaction-time axis currently covers
-`eg query symbol` only.
+a miss yields `no_match`.
+
+`tx_as_of` (an RFC 3339 instant) answers as the *store* knew the symbol at
+that transaction time, mirroring `eg query symbol --tx-as-of`. It works alone,
+or with `as_of` for the bitemporal view (the version valid at `as_of`, as
+known at `tx_as_of`); `commit` + `tx_as_of` is `unsupported_combination`, as
+on the CLI. A malformed `tx_as_of` / `as_of` is `invalid_timestamp` with
+`field` naming the argument, raised before any daemon contact. The view runs
+on the daemon's history-inclusive `symbol_by_name` + `as_of.transaction_time`
+verb (the `--tx-as-of --daemon` lane), so superseded versions count.
+Tombstones are ignored on this axis: a symbol deleted after the instant is
+still answered, because the store knew it then. The row additionally carries
+`transaction_time` (and `repository_id` when attributed), the payload carries
+the resolver's `diagnostics` (e.g. `after_latest_transaction`), and an empty
+view is `no_match` with those diagnostics under `error.diagnostics`
+(`before_first_transaction`, `symbol_not_yet_known`, `no_named_symbol`).
 
 Stable `ok: true` fields: `symbol_name` (echoed), `selector` (`kind` +
-`value`, echoing the validated temporal selector), `symbol` (the citable
-row), `freshness`.
+`value`, echoing the validated temporal selector; `valid_time` too for
+`tx_as_of`), `symbol` (the citable row), `diagnostics` (for `tx_as_of`),
+`freshness`.
 
 ## Freshness stamping
 

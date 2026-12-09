@@ -189,6 +189,27 @@ byte, for rows (the leading envelope and refusal lines are byte-identical).
 Tests: `tests/integration/daemon.rs` (#59/#53 section),
 `tests/integration/mcp_search_code.rs`, `tests/integration/semantic_tx_as_of.rs`.
 
+### MCP `symbol_at` + `tx_as_of`
+
+MCP `symbol_at` accepts `tx_as_of` (RFC 3339), closing the last daemon/MCP
+transaction-time gap: it answers as the store knew the symbol at that
+instant, through the daemon's `symbol_by_name` + `as_of.transaction_time` verb
+(the `eg query symbol --tx-as-of --daemon` lane, history-inclusive, so
+superseded versions count). `as_of` alongside it is the valid-time axis of the
+bitemporal view; `commit` + `tx_as_of` is `unsupported_combination`, as on the
+CLI. Malformed instants are `invalid_timestamp` with `field`, echo
+control-sanitized and length-capped, before any daemon contact. The row adds
+`transaction_time` (+ `repository_id`), the payload adds the resolver
+`diagnostics`, an empty view is `no_match` carrying them, and a cross-repository
+collision fails closed (`ambiguous_repository`). Tombstones do not hide a
+symbol deleted after the instant. Audit at the time of the change: the daemon
+takes `as_of.transaction_time` on exactly the verbs whose CLI lanes take
+`--tx-as-of` (`symbol_by_name`, `semantic_search`); every other verb refuses it
+with 501 `not_implemented`, and the other MCP tools have no CLI transaction-time
+counterpart. HONEST LIMIT: like the `commit` / `as_of` selectors, several
+distinct same-name symbols in ONE repository answer with the first in canonical
+`(span.start_line, record_id)` order. Tests: `tests/integration/mcp_symbol_at.rs`.
+
 ### Corrupt vs absent vector index (#489)
 
 A CORRUPT vector index is no longer indistinguishable from an ABSENT one (issue
