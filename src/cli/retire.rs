@@ -1,8 +1,10 @@
 use super::*;
 
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use std::io::Write as _;
 
 use crate::graph_index::Selector;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use crate::memory_retire::{
     ReinstateRequest, RetireError, RetireReason, RetireRequest, RetirementStateLabel,
     reinstate_from_records, retire_from_records,

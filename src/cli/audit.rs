@@ -1,4 +1,5 @@
 use super::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use std::process::Stdio;
 
 /// Routes `eg audit` subcommands.
@@ -1326,6 +1327,7 @@ fn sample_query_latency(
 /// (issue #255) and inserts the result into `sources`. When the
 /// `embedded-aletheiadb` feature is disabled, inserts an explicit skip record
 /// instead of silently dropping the source.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_variables))]
 fn measure_data_dir_latency(
     exe: &Path,
     graph_path: &Path,
@@ -1335,6 +1337,7 @@ fn measure_data_dir_latency(
 ) {
     #[cfg(not(feature = "embedded-aletheiadb"))]
     use crate::query_latency::skipped_source;
+    #[cfg(feature = "embedded-aletheiadb")]
     use crate::query_latency::summarize;
 
     #[cfg(feature = "embedded-aletheiadb")]

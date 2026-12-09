@@ -222,6 +222,7 @@ pub(crate) fn load_tombstoned_record_parents_from_db(
 /// With the embedded feature this is a throwaway copy of the store, so the audit
 /// never re-persists or otherwise mutates the original. Without the feature the
 /// path is returned unchanged (the subsequent read bails on the missing feature).
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(clippy::unnecessary_wraps))]
 pub(crate) fn readonly_audit_store(
     data_dir: &Path,
 ) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
@@ -276,6 +277,7 @@ pub(crate) fn load_records_from_data_dir_readonly(data_dir: &Path) -> Result<Vec
 /// duplicate `ErrorSignature` / `LogOccurrenceBucket` versions that differing
 /// `scan-logs` ingests append, exactly as the `--graph` path does over
 /// concatenated JSONL. Non-log kinds keep their single current-state record.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
 pub(crate) fn load_records_from_db_log_retained(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
@@ -428,6 +430,7 @@ pub(crate) fn load_records_from_db_history_readonly(data_dir: &Path) -> Result<V
 /// `ErrorSignature` rewrites collapsed to a single observation (never
 /// double-counted) while every non-log superseded/temporal version stays intact
 /// for valid-time reconstruction.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
 pub(crate) fn load_records_from_db_history_log_retained(
     data_dir: &Path,
 ) -> Result<Vec<GraphRecord>> {
