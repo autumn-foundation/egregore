@@ -50,7 +50,7 @@ pub(crate) fn query_file_via_daemon(
 // query file
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn query_file(
     records: &[GraphRecord],
     path: &str,
@@ -59,8 +59,23 @@ pub(crate) fn query_file(
     selected_repo: Option<&str>,
     freshness_code: Option<&(String, &'static str)>,
     role: RoleFilter,
+    corpus: (query::CorpusMode, query::CorpusModeSource),
 ) -> Result<()> {
     let deleted = current_deleted_ids(records);
+    // Issue #519: over a `scan-history` store the current-state listing is
+    // HEAD-anchored (the caller already dropped symbols not current at HEAD)
+    // and shows ONE row per symbol: the latest version of each record ID,
+    // by the same valid-time-then-write-order rule `eg query symbol` uses.
+    // Before, every commit snapshot of every symbol was listed, so a
+    // first-time user saw each function once per commit. `--all-history`
+    // restores that union listing.
+    let (corpus_mode, corpus_mode_source) = corpus;
+    let head_anchored = matches!(corpus_mode, query::CorpusMode::HeadAnchored);
+    let latest_by_id = if head_anchored {
+        latest_symbol_version_by_id(records, path)
+    } else {
+        std::collections::HashMap::new()
+    };
 
     let file_exists = records.iter().any(|r| {
         let GraphRecord::Node {
@@ -85,7 +100,14 @@ pub(crate) fn query_file(
     let mut excluded_repos: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
 
     let mut is_first = true;
-    for r in records {
+    for (index_in_records, r) in records.iter().enumerate() {
+        if head_anchored
+            && latest_by_id
+                .get(r.id())
+                .is_some_and(|latest| *latest != index_in_records)
+        {
+            continue;
+        }
         let GraphRecord::Node {
             id,
             kind: NodeKind::Symbol,
@@ -225,10 +247,75 @@ pub(crate) fn query_file(
         }
     }
     stamp_freshness(&mut results, freshness_code);
+    // Corpus disclosure (issue #427) rides each row, as in `eg query symbol`.
+    // A plain current-tree scan has only one corpus (head == union), so its
+    // rows stay unstamped and byte-identical to before; only a store carrying
+    // commit history discloses which corpus answered.
+    let has_history = records.iter().any(|r| {
+        matches!(
+            r,
+            GraphRecord::Node {
+                temporal: Some(_),
+                ..
+            } | GraphRecord::Edge {
+                temporal: Some(_),
+                ..
+            }
+        )
+    });
+    if has_history {
+        stamp_symbol_corpus(&mut results, corpus_mode, corpus_mode_source);
+    }
     for result in &results {
         print_result(result, format)?;
     }
     Ok(())
+}
+
+/// Index of the latest version of each `Symbol` record defined at `path`:
+/// greatest valid time (temporal `valid_time`, else the node's own), ties and
+/// time-less versions broken by write order — the `eg query symbol` rule.
+fn latest_symbol_version_by_id<'a>(
+    records: &'a [GraphRecord],
+    path: &str,
+) -> std::collections::HashMap<&'a str, usize> {
+    let mut best: std::collections::HashMap<
+        &str,
+        (usize, Option<chrono::DateTime<chrono::FixedOffset>>),
+    > = std::collections::HashMap::new();
+    for (i, r) in records.iter().enumerate() {
+        let GraphRecord::Node {
+            id,
+            kind: NodeKind::Symbol,
+            repo_relative_path,
+            temporal,
+            valid_time,
+            ..
+        } = r
+        else {
+            continue;
+        };
+        if repo_relative_path.as_deref() != Some(path) {
+            continue;
+        }
+        let vt = temporal
+            .as_ref()
+            .map(|t| t.valid_time.as_str())
+            .or(valid_time.as_deref())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let better = best
+            .get(id.as_str())
+            .is_none_or(|(prev_i, prev_vt)| match (vt, *prev_vt) {
+                (Some(a), Some(b)) => a > b || (a == b && i > *prev_i),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => i > *prev_i,
+            });
+        if better {
+            best.insert(id.as_str(), (i, vt));
+        }
+    }
+    best.into_iter().map(|(id, (i, _))| (id, i)).collect()
 }
 
 // ---------------------------------------------------------------------------

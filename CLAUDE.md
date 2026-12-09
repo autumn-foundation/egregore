@@ -2199,7 +2199,9 @@ operational triage. See `docs/cli/daemon-status.md` and
 
 The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
-Egregore links **`AletheiaDB` 0.2.0** (up from 0.1.1). The upgrade is a storage-substrate
+Egregore links **`AletheiaDB` 0.4.0** (see `Cargo.toml`; the 0.2→0.4 bump is commit `ce32801`
+and `docs/cli/store-upgrade.md`). The notes below record the 0.1.1 → 0.2.0 upgrade, whose
+effects still hold under 0.4.0. That upgrade was a storage-substrate
 change only: record IDs, schema versions, the JSONL contract, query output, and determinism
 are all unaffected, and a graph exported before the upgrade re-ingests byte-identically after
 it. Two operator-visible effects:

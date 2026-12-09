@@ -217,12 +217,19 @@ pub(crate) fn scan_history(
         return scan_history_resumed(repo_path, out, args, frontier_path);
     }
 
-    let graph = match scan_repository_history_with_window(
+    // Issue #519: stream the replay commit by commit to disk and merge sorted
+    // runs into `out`, so memory no longer grows with commits × tree size.
+    // The bytes are identical to the old in-memory replay → redact →
+    // `to_jsonl` sequence (pinned by test).
+    match crate::history::write_repository_history_jsonl(
         repo_path,
         args.repo_id_override.as_deref(),
         &window,
+        args.raw_literals,
+        out,
+        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
     ) {
-        Ok(graph) => graph,
+        Ok(_) => {}
         Err(CodegraphError::HistoryWindow { code, message }) => {
             exit_with_diagnostic(code, &message)
         }
@@ -231,21 +238,7 @@ pub(crate) fn scan_history(
                 format!("failed to scan Git history for {}", repo_path.display())
             });
         }
-    };
-
-    let repo_identity =
-        identity::compute_repository_identity(repo_path, args.repo_id_override.as_deref());
-    let (repository_id, _) = crate::repository_record_from_identity(&repo_identity);
-
-    let mut records = graph.into_records();
-    crate::redaction::redact_code_graph(&mut records, args.raw_literals, &repository_id);
-    let graph = Graph::from_records(records);
-
-    let jsonl = graph
-        .to_jsonl()
-        .context("failed to serialize history graph JSONL")?;
-    fs::write(out, jsonl)
-        .with_context(|| format!("failed to write history graph JSONL to {}", out.display()))?;
+    }
     // Producer-side sidecar build (issue #447), as in `scan` (a history
     // index records `has_temporal_history`; see `scan`'s note).
     auto_build_sidecar_index_unless(out, args.no_index);

@@ -9,8 +9,8 @@ eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT>] [--repo <SELECTOR>] 
 eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query symbols  <PATTERN> --graph <PATH>  [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 eg query symbols  <PATTERN> --data-dir <DIR> [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
-eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
-eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--format json|text]
@@ -651,7 +651,16 @@ full contract — the four `corpus_mode` values, the `--at-head`/`--all-history`
 flag pair, and the per-category defaults — is documented once in
 [Corpus scope for query lanes](corpus-modes.md).
 
-- **`eg query at`, `eg query locate`, `eg query file`, `eg query who`** are
+- **`eg query file`** (issue #519) is **HEAD-anchored** by default over a
+  `scan-history` store: it lists each symbol the file defines at HEAD **once**,
+  at its latest version, and stamps `corpus_mode` / `corpus_mode_source` /
+  `corpus_disclaimer` on each row. Before #519 it listed every commit version of
+  each live symbol, so a symbol appeared once per commit. `--all-history`
+  restores that every-version union listing (deleted symbols included);
+  `--at-head` makes the default explicit. Both are mutually exclusive with each
+  other and with `--at`/`--as-of` (exit 1 `unsupported_combination`). Over a
+  plain current-tree scan the rows are unchanged and carry no corpus fields.
+- **`eg query at`, `eg query locate`, `eg query who`** are
   **HEAD-anchored** by default (they disclose `head_anchored`, or
   `single_snapshot` over a snapshot-less store); an `--at`/`--as-of` selector
   pins a single commit (`commit_pinned`).

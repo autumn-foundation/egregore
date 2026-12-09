@@ -63,6 +63,14 @@ pub(crate) struct InitArgs {
     pub repo_id_override: Option<String>,
     /// Explicit `--raw-literals`.
     pub raw_literals: bool,
+    /// History window: replay only the N most-recent commits (issue #519).
+    pub max_commits: Option<String>,
+    /// History window: replay commits at or after this RFC 3339 instant.
+    pub since: Option<String>,
+    /// History window: `<from>..<to>` range start (excluded).
+    pub from: Option<String>,
+    /// History window: `<from>..<to>` range end (included).
+    pub to: Option<String>,
 }
 
 /// Lifecycle of one bootstrap stage.
@@ -556,6 +564,16 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
     // stale on arrival. Init produces no user-facing graph JSONL, hence
     // no sidecar.
     scan_args.no_index = true;
+    // Issue #519: the `scan-history` window flags, forwarded verbatim. With
+    // none given the replay is full history (the default stays unbounded so
+    // deleted code stays searchable). A window that cannot parse or resolve
+    // is refused before anything is written (exit 2), never discovered after
+    // the tree stages already wrote the store.
+    scan_args.max_commits.clone_from(&args.max_commits);
+    scan_args.since.clone_from(&args.since);
+    scan_args.from_rev.clone_from(&args.from);
+    scan_args.to_rev.clone_from(&args.to);
+    preflight_history_window(&args.repo_path, &scan_args);
     // The identity override may come from `egregore.toml` alone. Use the
     // RESOLVED value everywhere below (identity, idempotency probes, report) so
     // they agree with the identity the tree and history scans actually write.
@@ -660,6 +678,44 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
     Ok(())
 }
 
+/// Refuses (exit 2, nothing written) a history window that does not parse,
+/// conflicts, or resolves to no commits (issue #519), with the same
+/// single-line JSON diagnostic `eg scan-history` prints. A repository whose
+/// history stage would be skipped anyway (not a Git checkout, no commits) is
+/// not refused here: the stage records its own skip reason.
+#[cfg(feature = "embedded-aletheiadb")]
+fn preflight_history_window(repo_path: &Path, scan_args: &ResolvedScanArgs) {
+    let refuse = |code: &str, message: &str| -> ! {
+        let diag = serde_json::json!({ "code": code, "message": message });
+        eprintln!("{}", serde_json::to_string(&diag).unwrap_or_default());
+        process::exit(INIT_REFUSED_EXIT_CODE);
+    };
+    let window = match crate::history::HistoryWindow::from_flags(
+        scan_args.max_commits.as_deref(),
+        scan_args.since.as_deref(),
+        scan_args.from_rev.clone(),
+        scan_args.to_rev.clone(),
+    ) {
+        Ok(window) => window,
+        Err(crate::error::CodegraphError::HistoryWindow { code, message }) => {
+            refuse(code, &message)
+        }
+        Err(error) => refuse("invalid_window", &error.to_string()),
+    };
+    if matches!(window, crate::history::HistoryWindow::Full)
+        || git_history_preflight(repo_path).is_err()
+    {
+        return;
+    }
+    match crate::history::preflight_window(repo_path, &window) {
+        Ok(()) => {}
+        Err(crate::error::CodegraphError::HistoryWindow { code, message }) => {
+            refuse(code, &message)
+        }
+        Err(error) => refuse("invalid_window", &error.to_string()),
+    }
+}
+
 /// Machine-readable preflight outcome for the Git history stage.
 struct HistoryPreflight {
     code: &'static str,
@@ -673,8 +729,9 @@ struct HistoryPreflight {
 /// contract). `scan_history` is only called after this passes, so its own
 /// `process::exit(2)` preflights are unreachable from `init`.
 ///
-/// The history-window validation inside `scan_history` is not mirrored: `init`
-/// passes no window flags, and the default window always resolves.
+/// The history-window validation inside `scan_history` runs earlier, in
+/// [`preflight_history_window`], so a bad `--max-commits`/`--since`/`--from`
+/// refuses before the tree stages write anything.
 #[cfg(feature = "embedded-aletheiadb")]
 fn git_history_preflight(repo_path: &Path) -> std::result::Result<(), HistoryPreflight> {
     let git_available = process::Command::new("git")

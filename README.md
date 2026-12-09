@@ -68,6 +68,15 @@ Notes:
   no-op: exit code 3, `status: "already_current"`, nothing rebuilt.
 - **History is optional.** In a non-Git directory the history stages are
   skipped with recorded reasons and the tree store stays fully queryable.
+- **Full history by default; bound it when you need to.** History replay
+  re-extracts the whole tree at every commit, so its output (and ingest time)
+  grows with commits × tree size. On a long-lived repository pass
+  `--max-commits N`, `--since <RFC 3339>`, or `--from <rev>` (the
+  `eg scan-history` window flags): e.g. `egregore init . --data-dir .egregore
+  --max-commits 50`. The store records the window, so it is never mistaken for
+  full history. Code deleted before the window is not in the store, so a bounded
+  store cannot answer for it. Replay streams commit by commit to disk, so its
+  memory stays flat however many commits you replay.
 
 See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
 (0/1/2/3), the full report schema, and the partial-store guarantees.
@@ -77,20 +86,20 @@ See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
 **Structural queries** (exact name, file, or drift — work with or without embeddings):
 
 ```powershell
-# Find a symbol by fully-qualified name
-egregore query symbol daemon::handle_query --data-dir .egregore --format text
+# Find a symbol by fully-qualified name (substitute one from your own code)
+egregore query symbol <module::function> --data-dir .egregore --format text
 
 # List all symbols defined in a file
-egregore query file src/daemon.rs --data-dir .egregore --format text
+egregore query file <path/to/file.rs> --data-dir .egregore --format text
 
 # Show semantic drift records ranked by change score
 egregore query drift --data-dir .egregore --limit 10 --format text
 
 # Pin a symbol query to a specific commit
-egregore query symbol daemon::handle_query --data-dir .egregore --at <commit-sha>
+egregore query symbol <module::function> --data-dir .egregore --at <commit-sha>
 
 # Scope a query to one repository in a shared multi-repo store
-egregore query symbol handle_query --data-dir .egregore --repo owner/name
+egregore query symbol <function> --data-dir .egregore --repo owner/name
 ```
 
 **Semantic queries** (natural language — needs the embedded store):
@@ -101,6 +110,9 @@ egregore query semantic "write nodes to database storage" --data-dir .egregore
 egregore query semantic "error handling and budget limits" --data-dir .egregore --limit 5
 egregore query semantic "temporal history git commit tracking" --data-dir .egregore --format text
 ```
+
+The example results below come from running these queries against Egregore's own
+repository; your names, paths, and scores will differ.
 
 Agent-citable JSON result (stable fields: `record_id`, `score`, `name`, `repo_relative_path`, `span`):
 
@@ -309,7 +321,7 @@ egregore bundle inspect <path>                              # inspect bundle man
 egregore bundle verify <path>                               # verify bundle integrity, coverage, and safety
 egregore daemon start --data-dir .egregore                   # local shared-store daemon
 egregore mcp --data-dir .egregore                            # stdio MCP server: read-only agent tools (see docs/cli/mcp.md)
-# eg import github <owner>/<repo> --out github.jsonl          # planned — see docs/schema/import-github.md
+egregore import github <owner>/<repo> --out github.jsonl   # GitHub issues/PRs/reviews → project graph (see docs/cli/github-import.md)
 ```
 
 ---

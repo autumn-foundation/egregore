@@ -891,3 +891,178 @@ fn init_required_stage_failure_prints_json_report() {
         "the failed stage should name the cause"
     );
 }
+
+// ── Issue #519: history window flags on `eg init` ───────────────────────────
+
+/// A four-commit fixture: the default (full history) and each window form
+/// must select exactly the documented commits.
+fn four_commit_repo() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path();
+    init_git_repo(repo);
+    for n in 1..=4 {
+        commit_file(
+            repo,
+            "src/lib.rs",
+            &format!("pub fn f{n}() -> u32 {{ {n} }}\n"),
+            &format!("commit {n}"),
+        );
+    }
+    temp
+}
+
+/// Kinds of every record in an embedded store, via `eg export`.
+fn exported_kinds(data_dir: &Path) -> Vec<String> {
+    let out_dir = tempfile::tempdir().expect("export dir");
+    let out = out_dir.path().join("export.jsonl");
+    eg().arg("export")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--out")
+        .arg(&out)
+        .assert()
+        .success();
+    fs::read_to_string(&out)
+        .expect("export should be readable")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["record_type"] == "node")
+        .filter_map(|record| record["kind"].as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn count_kind(kinds: &[String], kind: &str) -> usize {
+    kinds.iter().filter(|k| *k == kind).count()
+}
+
+#[test]
+fn init_max_commits_bounds_the_history_replay() {
+    let temp = four_commit_repo();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_dir.path().join("store");
+    let (code, report, stderr) = run_init(
+        temp.path(),
+        &store,
+        &["--no-embed", "--max-commits", "2"],
+        &[],
+    );
+    assert_eq!(
+        code, 0,
+        "windowed init should build the store; stderr:\n{stderr}"
+    );
+    let stages = stage_statuses(&report);
+    assert_eq!(stages["scan_history"], "completed");
+    assert_eq!(stages["ingest_history"], "completed");
+    let kinds = exported_kinds(&store);
+    assert_eq!(
+        count_kind(&kinds, "Commit"),
+        2,
+        "exactly the 2 newest commits are replayed"
+    );
+    assert_eq!(
+        count_kind(&kinds, "HistoryReplayWindow"),
+        1,
+        "a bounded store records its window so it is never mistaken for full history"
+    );
+
+    // Idempotent: the windowed store already holds the HEAD commit.
+    let (code, report, _) = run_init(
+        temp.path(),
+        &store,
+        &["--no-embed", "--max-commits", "2"],
+        &[],
+    );
+    assert_eq!(code, 3, "second windowed init is already current");
+    assert_eq!(report["status"], "already_current");
+}
+
+#[test]
+fn init_without_window_flags_still_replays_full_history() {
+    let temp = four_commit_repo();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_dir.path().join("store");
+    let (code, _, stderr) = run_init(temp.path(), &store, &["--no-embed"], &[]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    let kinds = exported_kinds(&store);
+    assert_eq!(
+        count_kind(&kinds, "Commit"),
+        4,
+        "the default stays full history"
+    );
+    assert_eq!(count_kind(&kinds, "HistoryReplayWindow"), 0);
+}
+
+#[test]
+fn init_since_and_range_windows_select_the_documented_commits() {
+    let temp = four_commit_repo();
+    let repo = temp.path();
+    let shas: Vec<String> = run_git(repo, &["rev-list", "--reverse", "HEAD"])
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(shas.len(), 4);
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let range_store = store_dir.path().join("range");
+    let (code, _, stderr) = run_init(
+        repo,
+        &range_store,
+        &["--no-embed", "--from", &shas[1], "--to", &shas[3]],
+        &[],
+    );
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(count_kind(&exported_kinds(&range_store), "Commit"), 2);
+
+    let since_store = store_dir.path().join("since");
+    let (code, _, stderr) = run_init(
+        repo,
+        &since_store,
+        &["--no-embed", "--since", "1970-01-01T00:00:00Z"],
+        &[],
+    );
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(count_kind(&exported_kinds(&since_store), "Commit"), 4);
+}
+
+/// Runs `eg init` expecting a pre-write refusal: exit 2, the single-line JSON
+/// diagnostic on stderr, and no store written.
+fn assert_init_window_refused(extra: &[&str], expected_code: &str) {
+    let temp = four_commit_repo();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_dir.path().join("store");
+    let output = eg()
+        .arg("init")
+        .arg(temp.path())
+        .arg("--data-dir")
+        .arg(&store)
+        .arg("--no-embed")
+        .args(extra)
+        .output()
+        .expect("eg init should execute");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{extra:?} must refuse; stderr:\n{stderr}"
+    );
+    let diag: Value = serde_json::from_str(stderr.lines().last().unwrap_or_default())
+        .unwrap_or_else(|_| panic!("stderr should end with a JSON diagnostic:\n{stderr}"));
+    assert_eq!(diag["code"], expected_code, "{extra:?}");
+    assert!(
+        !store.exists(),
+        "{extra:?}: a refused window must not write the store"
+    );
+}
+
+#[test]
+fn init_refuses_bad_windows_before_writing_anything() {
+    assert_init_window_refused(&["--max-commits", "0"], "invalid_window");
+    assert_init_window_refused(&["--max-commits", "lots"], "invalid_window");
+    assert_init_window_refused(&["--since", "yesterday"], "invalid_window");
+    assert_init_window_refused(
+        &["--max-commits", "1", "--since", "2026-01-01T00:00:00Z"],
+        "conflicting_window",
+    );
+    assert_init_window_refused(&["--since", "2999-01-01T00:00:00Z"], "empty_window");
+    assert_init_window_refused(&["--from", "no-such-rev"], "unresolvable_rev");
+}
