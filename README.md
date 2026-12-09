@@ -321,7 +321,7 @@ egregore bundle inspect <path>                              # inspect bundle man
 egregore bundle verify <path>                               # verify bundle integrity, coverage, and safety
 egregore daemon start --data-dir .egregore                   # local shared-store daemon
 egregore mcp --data-dir .egregore                            # stdio MCP server: read-only agent tools (see docs/cli/mcp.md)
-egregore import github <owner>/<repo> --out github.jsonl   # GitHub issues/PRs/reviews → project graph (see docs/cli/github-import.md)
+egregore import github <owner>/<repo> --out github.jsonl   # GitHub issues/PRs → project graph (docs/cli/github-import.md, docs/schema/import-github.md)
 ```
 
 ---
