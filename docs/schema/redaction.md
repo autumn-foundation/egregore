@@ -38,7 +38,11 @@ log-signature excerpt fields that pass through this policy before persistence:
 `ErrorSignature.template_excerpt`, `LogEvent.event_excerpt`, and (reserved for
 #322/#323) resolved backtrace-frame text. `scan-logs` applies the policy to the
 normalized `template-v1` fingerprint, so a secret never enters the fingerprint
-hash preimage; excerpts are additionally bounded to 200 characters. A log record
+hash preimage; detection also runs on the RAW message, because normalization is
+lossy and can erase a detector's context while keeping the secret bytes
+(`postgres://user:pw@host` normalizes to `postgres:<PATH>:pw@host`), and a secret
+found only in the raw message collapses the normalized template to one marker of
+that class. Excerpts are additionally bounded to 200 characters. A log record
 whose excerpt carries a redaction marker sets `redaction_policy_version`.
 
 ## Secret Classes
