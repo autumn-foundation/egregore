@@ -228,3 +228,5 @@ mod query_dead_code;
 // Appended (issue #196); kept at the end to minimize cross-lane merge conflicts.
 mod query_store_coverage;
 mod text_render_control_chars;
+// Warden: credential URLs in scan-logs input must be redacted (database_url).
+mod scan_logs_credential_urls;
