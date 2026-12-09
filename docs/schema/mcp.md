@@ -408,8 +408,19 @@ the citable row for that version.
 | `commit` | string | one of | A Git commit: full SHA or unique prefix, as with `--at`. Exactly one of `commit` / `as_of` is required — both, or neither, is a `bad_request` parameter error |
 | `as_of` | string | one of | An RFC 3339 valid-time instant, as with `--as-of`. Malformed instants are rejected with `invalid_timestamp`. With `tx_as_of`, the optional valid-time axis of the bitemporal view |
 | `tx_as_of` | string | no | An RFC 3339 transaction-time instant, as with `eg query symbol --tx-as-of`: the store's view of the symbol then. Alone, or with `as_of`; with `commit` → `unsupported_combination`. Malformed → `invalid_timestamp` (field `tx_as_of`) before any daemon contact |
+| `candidate` | string | no | Picks one symbol when the name is shared by two or more distinct symbols (ADR 0007): a candidate's `record_id` or `file_span_handle` (`path:start_line-end_line`) from an `ambiguous_symbol` error. A selector that names no symbol in view is `no_match` (carrying `candidate`) |
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
+
+**One symbol, never a silent pick.** Within the repository, the selector
+first collapses each symbol identity (stable record ID) to its newest version
+at the commit / instant, then keeps the identities in view — those whose newest
+version is the newest overall (history replay re-emits every live symbol at
+every commit, so an identity whose last version is older had been removed by
+then; it stays reachable through `candidate`). Exactly one identity answers;
+two or more are `ambiguous_symbol`. The rule is the same for `commit`,
+`as_of`, and `tx_as_of`, and the same one `eg query symbol --at/--as-of`
+applies.
 
 **Success response**
 
@@ -441,8 +452,12 @@ the `tx_as_of` path), `unsupported_combination` (`commit` + `tx_as_of`),
 `ambiguous_commit_prefix` (the prefix matches more than one commit;
 carries `commit_prefix` and `matching_commits`), `ambiguous_repository`
 (same-name collision across repositories, issue #67; carries
-`repositories` and `includes_unattributed_rows`), `no_match` (the symbol has
-no version at the requested commit/instant), plus the daemon codes
+`repositories` and `includes_unattributed_rows`), `ambiguous_symbol` (two or
+more distinct symbols share the name in view; carries `symbol_name` and
+`candidates`, each `{record_id, symbol_name, repo_relative_path, span:
+{start_line, end_line}, valid_time, file_span_handle}`, ordered by path, start
+line, record ID — re-query with `candidate`), `no_match` (the symbol has
+no version at the requested commit/instant, or `candidate` names none), plus the daemon codes
 (`daemon_not_running` / `daemon_stale` when no usable daemon is discovered).
 
 ---
@@ -647,6 +662,7 @@ Every error shares one stable envelope:
 | `not_implemented` | Selector axis not exposed on this transport | `message` | Reserved; no shipped tool currently returns it (`symbol_at` gained `tx_as_of`) |
 | `ambiguous_commit_prefix` | Prefix matched >1 commit | `commit_prefix`, `matching_commits` | Caller must supply a longer prefix |
 | `ambiguous_repository` | Same-name collision across repositories | `repositories`, `includes_unattributed_rows` | Caller must query a single-repository store (issue #67) |
+| `ambiguous_symbol` | Name matched >1 distinct symbol | `symbol_name`, `candidates` (array of objects with `record_id`, `repo_relative_path`, `span`, `file_span_handle`) | `symbol_context` (ADR 0007, issue #192) and `symbol_at`: re-query with the `candidate` argument — the tool never picks one |
 
 The agent rule: `no_match` ⇒ the entity does not exist; `daemon_not_running`
 / `daemon_stale` ⇒ the store cannot be read. The two are never conflated.

@@ -186,6 +186,7 @@ pub(crate) use context::*;
 pub(crate) use cost::*;
 pub(crate) use coupling::*;
 pub(crate) use cycles::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use daemon::*;
 pub(crate) use dead_code::*;
 pub(crate) use debt_markers::*;
@@ -206,6 +207,7 @@ pub(crate) use export::*;
 pub(crate) use failure_history::*;
 pub(crate) use failure_hotspots::*;
 pub(crate) use file_at_point::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
 pub(crate) use implementors::*;
@@ -238,6 +240,7 @@ pub(crate) use query_bench::*;
 pub(crate) use recency::*;
 pub(crate) use records::*;
 pub(crate) use redaction_audit::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use repair_cmd::*;
 pub(crate) use repos::*;
 pub(crate) use resolve::*;
@@ -248,6 +251,7 @@ pub(crate) use scan::*;
 pub(crate) use scan_logs::*;
 pub(crate) use schema::*;
 pub(crate) use schema_constraints::*;
+#[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 pub(crate) use semantic::*;
 pub(crate) use subsystem::*;
 pub(crate) use symbols::*;
@@ -271,6 +275,7 @@ pub(crate) use unwrap_expect::*;
 pub(crate) use validate::*;
 pub(crate) use verification_coverage::*;
 pub(crate) use verification_freshness::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use watch::*;
 // Appended (issue #225); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use path::*;
@@ -314,10 +319,11 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use self::record_budget::BudgetedSection;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
+use crate::{adapters::ingest_records, scan_repository_history_with_override};
 use crate::{
     adapters::{
-        DanglingCitationPolicy, DryRunSink, ingest_records, ingest_records_with_policy,
-        records_from_jsonl,
+        DanglingCitationPolicy, DryRunSink, ingest_records_with_policy, records_from_jsonl,
     },
     evidence::{
         ArtifactRequest, CommandEvidenceRequest, EvidenceProvenance, FailureRequest,
@@ -333,8 +339,7 @@ use crate::{
         SnapshotHead, SourceSpan,
     },
     link_evidence::{self, LinkOptions},
-    local_project, query, scan_repository_history_with_override,
-    scan_repository_history_with_window, scan_repository_with_exclusions,
+    local_project, query, scan_repository_with_exclusions,
     schema_version::{RecordVersion, record_version},
     traj::{self, ImportOptions},
 };
@@ -1183,6 +1188,20 @@ pub(crate) enum Commands {
         /// Include raw literal values in scanned records.
         #[arg(long)]
         raw_literals: bool,
+        /// Replay only the N most-recent commits reachable from HEAD
+        /// (issue #519; same flag as `eg scan-history`). Without any window
+        /// flag `init` replays full history.
+        #[arg(long)]
+        max_commits: Option<String>,
+        /// Replay only commits committed at or after this RFC 3339 instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// Start of a `<from>..<to>` revision range (`from` excluded).
+        #[arg(long)]
+        from: Option<String>,
+        /// End of a `<from>..<to>` revision range (`to` included).
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Ingest graph JSONL through a storage adapter.
     Ingest {
@@ -2143,6 +2162,12 @@ pub(crate) enum QuerySubcommand {
         /// RFC 3339 instant (valid-time axis). Mutually exclusive with --at.
         #[arg(long, conflicts_with = "at")]
         as_of: Option<String>,
+        /// Disambiguates `--at` / `--as-of` when the name matches two or more
+        /// distinct symbols (ADR 0007): a candidate's `record_id` or
+        /// `file_span_handle` (`path:start_line-end_line`) from the
+        /// `ambiguous_symbol` error. Only valid with `--at` / `--as-of`.
+        #[arg(long)]
+        candidate: Option<String>,
         /// Transaction-time selector (reserved, not yet implemented).
         /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
         #[arg(long)]
@@ -2324,6 +2349,18 @@ pub(crate) enum QuerySubcommand {
         /// issue #238 carry no role and appear only under `all`.
         #[arg(long, default_value = "all")]
         role: RoleFilter,
+        /// Corpus selector (issues #427, #519): list each symbol's version
+        /// current at each repository's stamped HEAD, once. This is the
+        /// DEFAULT over a `scan-history` store; the flag makes it explicit.
+        /// Mutually exclusive with --all-history/--at/--as-of.
+        #[arg(long)]
+        at_head: bool,
+        /// Corpus selector (issues #427, #519): list every recorded version of
+        /// every symbol the file ever defined (the UNION of all commit
+        /// snapshots), so code deleted before HEAD still appears. Mutually
+        /// exclusive with --at-head/--at/--as-of.
+        #[arg(long)]
+        all_history: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -7320,6 +7357,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            max_commits,
+            since,
+            from,
+            to,
         } => init_cmd(&InitArgs {
             repo_path,
             data_dir,
@@ -7330,6 +7371,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            max_commits,
+            since,
+            from,
+            to,
         }),
         #[cfg(not(feature = "embedded-aletheiadb"))]
         Commands::Init { .. } => anyhow::bail!(
@@ -9024,6 +9069,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             daemon,
             at,
             as_of,
+            candidate,
             tx_as_of,
             repo,
             package,
@@ -9036,6 +9082,22 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             #[cfg(feature = "embedded-aletheiadb")]
             if daemon {
                 reject_package_with_daemon(package.as_deref());
+            }
+            // `--candidate` picks one identity for a single-answer time view;
+            // the list lanes (plain name lookup, `--tx-as-of`) already print
+            // every identity, so a selector there would answer a different
+            // question than the one asked.
+            let candidate = candidate
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty());
+            if candidate.is_some() && (tx_as_of.is_some() || (at.is_none() && as_of.is_none())) {
+                print_tx_error(
+                    "unsupported_combination",
+                    "--candidate selects one symbol for --at / --as-of; the plain lookup and \
+                     --tx-as-of already list every matching symbol",
+                )?;
+                std::process::exit(1);
             }
             if let Some(tx) = tx_as_of.as_deref() {
                 // The transaction-time lane returns `TxSymbolRow`, which carries
@@ -9144,6 +9206,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     dir,
                     at.as_deref(),
                     as_of.as_deref(),
+                    candidate,
                     repo.as_deref(),
                     format,
                     role,
@@ -9260,6 +9323,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                                 &records,
                                 &name,
                                 &prefix,
+                                candidate,
                                 format,
                                 &index,
                                 selected,
@@ -9275,6 +9339,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         &records,
                         &name,
                         &instant,
+                        candidate,
                         format,
                         &index,
                         selected,
@@ -9456,6 +9521,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             repo,
             repo_path,
             role,
+            at_head,
+            all_history,
             format,
         } => {
             // Transaction-time file views are reserved: reject with the
@@ -9468,6 +9535,18 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                      docs/schema/temporal-selectors.md)",
                 )?;
                 std::process::exit(1);
+            }
+            if (at.is_some() || as_of.is_some()) && (at_head || all_history) {
+                // A temporal pin and a corpus flag conflict (issue #427):
+                // the shared resolver prints `unsupported_combination` and
+                // exits 1 before any store is read.
+                resolve_current_state_corpus(
+                    &[],
+                    &query::RepositoryIndex::build(&[]),
+                    true,
+                    at_head,
+                    all_history,
+                )?;
             }
             if at.is_some() || as_of.is_some() {
                 #[cfg(feature = "embedded-aletheiadb")]
@@ -9553,14 +9632,19 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &[graph.as_deref(), data_dir.as_deref()],
                 selected.as_deref(),
             );
+            // Issue #519: HEAD-anchor the current-state listing over a
+            // `scan-history` store (`--all-history` / `--at-head`, #427).
+            let (corpus_mode, corpus_mode_source, head_view) =
+                resolve_current_state_corpus(&records, &index, false, at_head, all_history)?;
             query_file(
-                &records,
+                head_view.as_deref().unwrap_or(&records),
                 &path,
                 format,
                 &index,
                 selected.as_deref(),
                 freshness_code.as_ref(),
                 role,
+                (corpus_mode, corpus_mode_source),
             )
         }
         QuerySubcommand::DriftReach {
@@ -12430,6 +12514,48 @@ pub(crate) fn try_resolve_repo_scope(
 /// attributed rows and `None` for rows the store topology cannot attribute
 /// (legacy records). An unattributed group counts toward the collision — it is
 /// still a distinct answer the caller did not choose between.
+/// Prints the `ambiguous_symbol` envelope (ADR 0007) for a single-answer
+/// time view (`query symbol --at/--as-of`) whose name matches two or more
+/// distinct symbols, and exits `1` — the same code and shape `query context`
+/// uses. The candidates carry the handles `--candidate` accepts.
+pub(crate) fn exit_ambiguous_symbol(name: &str, rows: &[impl query::IdentityRow]) -> ! {
+    let candidates: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let mut entry = query::ambiguous_candidate_json(row);
+            entry["symbol_name"] = serde_json::json!(name);
+            entry
+        })
+        .collect();
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "ambiguous_symbol",
+            "symbol_name": name,
+            "message": "the name matches more than one distinct symbol; re-run with \
+                        --candidate <record_id|file:span handle>",
+            "candidates": candidates,
+        }
+    });
+    println!("{envelope}");
+    std::process::exit(1);
+}
+
+/// Prints the `no_match` envelope for a `--candidate` selector that names no
+/// symbol in the selected view, and exits `2` (never a guess).
+pub(crate) fn exit_candidate_no_match(name: &str, candidate: &str) -> ! {
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "no_match",
+            "symbol_name": name,
+            "candidate": crate::embeddings::bounded_identity_field(candidate),
+        }
+    });
+    println!("{envelope}");
+    std::process::exit(2);
+}
+
 pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Option<&str>>) -> ! {
     let repositories: Vec<&str> = groups.iter().filter_map(|g| *g).collect();
     let mut diag = serde_json::json!({
@@ -12685,7 +12811,7 @@ pub(crate) fn record_belongs_to_repo_for_commit_scan(
 /// corpus-wide and keeps them, which is what still makes a real package name a
 /// package rather than a typo. The pinned lanes can only return records stamped
 /// at the selected commit or instant (`symbols_at_commit` skips undated records
-/// outright; `symbol_as_of_valid_time_by_repo` requires a parseable
+/// outright; `symbols_as_of_valid_time_per_symbol` requires a parseable
 /// `valid_time`), so an undated record contributes a repository that could
 /// never appear in the answer — turning an answerable query into a false
 /// `ambiguous_package_selector`. That is reachable on a shared graph combining

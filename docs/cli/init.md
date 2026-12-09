@@ -99,13 +99,55 @@ When all three hold, nothing is rebuilt and `init` exits with code **3**
 (non-Git directory, unborn HEAD) honestly reports
 `store_state: "partial_history"` — history replay had nothing to index.
 
+## Bounding history: `--max-commits`, `--since`, `--from`/`--to` (issue #519)
+
+With no window flag `init` replays **full history**, so every deleted symbol
+stays searchable. History replay re-extracts the whole tree at every commit,
+though, so on a long-lived repository its output and ingest time grow with
+commits × tree size. `init` takes the `eg scan-history` window flags verbatim:
+
+```powershell
+eg init . --data-dir .egregore --max-commits 50
+eg init . --data-dir .egregore --since 2026-01-01T00:00:00Z
+eg init . --data-dir .egregore --from v1.0 --to HEAD
+```
+
+The store then carries the `HistoryReplayWindow` node, so a bounded store is
+never mistaken for full history. Code deleted before the window is absent from
+a bounded store. A window that does not parse, conflicts, names an unknown
+revision, or selects no commits is **refused before anything is written**
+(exit `2`, the same single-line JSON diagnostic as `eg scan-history`:
+`invalid_window`, `conflicting_window`, `unresolvable_rev`, `empty_window`).
+In a directory with no Git history the window is ignored and the history
+stages are skipped as before.
+
+Replay streams commit by commit to disk (see
+[`scan-history.md`](scan-history.md#memory-replay-streams-commit-by-commit-issue-519)),
+so its memory stays flat in the number of commits. The history ingest and the
+tree-to-history snapshot alignment stream the replayed graph from disk too (see
+[`ingest.md`](ingest.md#chunked-ingest-the-graph-streams-from-disk-issue-519)):
+neither loads the whole file. What still grows with history is the embedded
+store itself, which holds every commit's records.
+
+## Messages printed by the storage engine
+
+Each time `init` reopens the store (the history ingest reopens what the tree
+ingest wrote) the embedded `AletheiaDB` engine prints lines such as
+`Index restoration completed successfully: N nodes, M edges loaded`,
+`Temporal index restored: …`, and `Loaded temporal adjacency index from disk`
+on stderr. They come from the engine's own `eprintln!`, not from Egregore, and
+on a healthy store they are informational. Egregore does not silence them: the
+same channel carries the engine's real warnings (a skipped corrupt vector
+index, issue #489; `Warning: Failed to load manifest` when the manifest exists
+but cannot be read), and redirecting it would hide those too.
+
 ## Exit codes
 
 | Code | Meaning |
 | ---- | ------- |
 | `0`  | The store was built or rebuilt and is queryable. `status` is `rebuilt` when every attempted stage completed and embeddings reached their requested state; `partial` when an optional stage was skipped or failed, or embeddings were requested but unavailable — the report names every stage either way. |
 | `1`  | A required stage failed (the tree scan or a graph ingest). The bootstrap report is printed **first** so it names the completed and failed stages; the store is left exactly as the manual sequence would leave it. |
-| `2`  | Refused before writing anything: the ingest capacity preflight (issue #439) fired, or the embedding-index identity conflict fired. The store is untouched; use a fresh `--data-dir` to re-bootstrap. |
+| `2`  | Refused before writing anything: the ingest capacity preflight (issue #439) fired, the embedding-index identity conflict fired, or the history window was refused (issue #519). The store is untouched; use a fresh `--data-dir` to re-bootstrap, or fix the window flag. |
 | `3`  | Already current: no rebuild was needed (`status: "already_current"`). |
 
 ## The bootstrap report

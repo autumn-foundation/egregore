@@ -9800,6 +9800,28 @@ fn symbol_node_to_query_json(record: &GraphRecord) -> Option<serde_json::Value> 
     Some(serde_json::Value::Object(obj))
 }
 
+/// [`symbol_node_to_query_json`] plus the version's `valid_time` handle, for
+/// the temporal verbs (`symbol_at_commit`, `symbol_by_name` +
+/// `as_of.valid_time`) — the field the CLI `--at` / `--as-of` rows carry
+/// (issue #181), and the one a single-answer client needs to tell which
+/// identities are in view (ADR 0007 amendment).
+fn symbol_version_to_query_json(record: &GraphRecord) -> Option<serde_json::Value> {
+    let mut row = symbol_node_to_query_json(record)?;
+    if let GraphRecord::Node {
+        temporal,
+        valid_time,
+        ..
+    } = record
+        && let Some(vt) = temporal
+            .as_ref()
+            .map(|t| t.valid_time.as_str())
+            .or(valid_time.as_deref())
+    {
+        row["valid_time"] = json!(vt);
+    }
+    Some(row)
+}
+
 /// Converts a `SemanticDrift` node to the query JSON shape that matches CLI `eg query drift`.
 /// Resolves target path/name first from a `DriftsFrom` edge, then from
 /// `semantic_drift.target_record_id`, and finally from inline node fields.
@@ -10068,17 +10090,16 @@ fn handle_verb_symbol_by_name(
     }
 
     let mut result_records: Vec<serde_json::Value> = if let Some(as_of) = as_of_valid_time {
-        // Repository-aware resolution (issue #67): one best record per
-        // repository so a multi-repo collision keeps the boundary visible
-        // instead of picking one repository implicitly.
-        match graph_query::symbol_as_of_valid_time_by_repo(
-            &records,
-            &name,
-            as_of,
-            &repo_index,
-            selected_repo.as_deref(),
-        ) {
-            Ok(matches) => {
+        // The newest version of every same-named identity at or before the
+        // instant, each row carrying its repository identity: neither two
+        // repositories (issue #67) nor two distinct symbols in one
+        // repository (ADR 0007) are ever reduced to an implicit pick. A
+        // single-answer client applies `query::select_single_identity`.
+        match graph_query::symbols_as_of_valid_time_per_symbol(&records, &name, as_of) {
+            Ok(mut matches) => {
+                if let Some(repo) = selected_repo.as_deref() {
+                    matches.retain(|r| repo_index.owner_of(r.id()) == Some(repo));
+                }
                 // kind_filter only recognises "Symbol" in v1; anything else → empty.
                 // Apply limit: a budget cap of 0 means no results.
                 if kind_filter.as_deref().is_some_and(|kf| kf != "Symbol") {
@@ -10086,7 +10107,7 @@ fn handle_verb_symbol_by_name(
                 } else {
                     matches
                         .into_iter()
-                        .filter_map(symbol_node_to_query_json)
+                        .filter_map(symbol_version_to_query_json)
                         .take(limit)
                         .collect()
                 }
@@ -10243,24 +10264,23 @@ fn handle_verb_symbol_at_commit(
         return HttpResponse::error_with_id(request_id, e);
     }
 
-    // Apply the budget limit: limit=0 means no results are wanted. The best
-    // (lowest record ID) match is returned per repository: when two repository
-    // identities share a commit (forked clones), each repository's match is
-    // returned with repository identity attached rather than picking one
-    // implicitly (issue #67).
-    let mut seen_repos: BTreeSet<Option<&str>> = BTreeSet::new();
+    // Apply the budget limit: limit=0 means no results are wanted. Every
+    // distinct symbol identity at the commit is returned (one row per record
+    // ID, repository identity attached): neither two repositories sharing a
+    // commit (issue #67) nor two same-named symbols in one repository
+    // (ADR 0007) are reduced to an implicit pick.
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut result_records = graph_query::symbols_at_commit(&records, &name, &commit)
         .into_iter()
         .filter(|r| {
-            let owner = repo_index.owner_of(r.id());
             if let Some(repo) = selected_repo.as_deref()
-                && owner != Some(repo)
+                && repo_index.owner_of(r.id()) != Some(repo)
             {
                 return false;
             }
-            seen_repos.insert(owner)
+            seen_ids.insert(r.id())
         })
-        .filter_map(symbol_node_to_query_json)
+        .filter_map(symbol_version_to_query_json)
         .take(limit)
         .collect::<Vec<_>>();
     attach_repository_fields(&mut result_records, &repo_index);

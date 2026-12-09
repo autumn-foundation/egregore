@@ -216,6 +216,12 @@ impl Graph {
         self.records.push(record);
     }
 
+    /// Moves every record of `other` onto the end of this graph.
+    pub fn append(&mut self, other: Self) {
+        let mut records = other.records;
+        self.records.append(&mut records);
+    }
+
     /// Returns all graph records in insertion order.
     #[must_use]
     pub fn records(&self) -> &[GraphRecord] {

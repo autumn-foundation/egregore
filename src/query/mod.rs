@@ -58,6 +58,7 @@ mod repo;
 pub(crate) mod resolve;
 mod risk_markers;
 mod semantic;
+mod single_identity;
 mod subsystem;
 mod symbols;
 mod task_evidence;
@@ -156,6 +157,7 @@ pub use redaction_audit::*;
 pub use repo::*;
 pub use risk_markers::*;
 pub use semantic::*;
+pub use single_identity::*;
 pub use subsystem::*;
 pub use symbols::*;
 pub use task_evidence::*;
@@ -195,6 +197,7 @@ pub use brief::*;
 // The verification-outcome rule is shared with `crate::criteria_coverage` and
 // the daemon write path, but it is not public API: re-exported crate-internally
 // so the shared rule cannot fork, without widening `egregore::query`.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use trust::{
     CLOSURE_TARGET_KINDS, VERIFICATION_DOMAIN_KINDS, VerificationOutcome, has_evidence_handle,
     is_closure_target_kind, is_verification_domain_kind, is_verification_domain_record,

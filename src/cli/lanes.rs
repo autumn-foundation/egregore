@@ -40,6 +40,7 @@ enum StoreMode {
     /// Semantic store: an embedded store ingested with `--embed`. The lane
     /// needs a vector index and refuses to answer when the query embedder's
     /// identity does not match the recorded one.
+    #[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
     Semantic,
 }
 
@@ -1316,6 +1317,7 @@ mod tests {
             .filter(|lane| lane.store_mode == StoreMode::Semantic)
             .map(|lane| lane.id.clone())
             .collect();
+        #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
         let mut expected = BTreeSet::new();
         #[cfg(feature = "embeddings")]
         {

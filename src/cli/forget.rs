@@ -1,3 +1,4 @@
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use super::*;
 
 /// Implements `eg forget` (issue #231): logical, auditable retraction of one

@@ -1,11 +1,13 @@
 use super::*;
 
 #[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_symbol_via_daemon(
     name: &str,
     data_dir: &Path,
     at: Option<&str>,
     as_of: Option<&str>,
+    candidate: Option<&str>,
     repo: Option<&str>,
     format: OutputFormat,
     role: RoleFilter,
@@ -34,6 +36,35 @@ pub(crate) fn query_symbol_via_daemon(
     // the selector and return every matching record; the CLI narrows to the
     // requested role. A record without a `role` field (store predates
     // issue #238) matches only `RoleFilter::All`.
+    let pinned = at.is_some() || as_of.is_some();
+    let records: Vec<serde_json::Value> = if pinned {
+        // `--at` / `--as-of` answer with ONE symbol: the daemon returns every
+        // same-named identity's version in view, and the CLI applies the
+        // same single-identity rule as the local lanes (ADR 0007) — two or
+        // more distinct symbols are `ambiguous_symbol`, never the first row.
+        if records.is_empty() {
+            eprintln!("error: no match found for symbol `{name}`");
+            std::process::exit(2);
+        }
+        match query::select_single_identity(records, candidate) {
+            query::SingleIdentity::One(rec) => vec![rec],
+            query::SingleIdentity::NoCandidate => {
+                exit_candidate_no_match(name, candidate.unwrap_or_default())
+            }
+            query::SingleIdentity::Ambiguous(rows) => {
+                let in_role: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter(|rec| role.matches(daemon_record_role(rec)))
+                    .collect();
+                if in_role.len() > 1 {
+                    exit_ambiguous_symbol(name, &in_role);
+                }
+                in_role
+            }
+        }
+    } else {
+        records
+    };
     let records: Vec<&serde_json::Value> = records
         .iter()
         .filter(|rec| role.matches(daemon_record_role(rec)))
@@ -606,6 +637,7 @@ pub(crate) fn query_symbol_at(
     records: &[GraphRecord],
     name: &str,
     prefix: &str,
+    candidate: Option<&str>,
     format: OutputFormat,
     index: &query::RepositoryIndex,
     selected_repo: Option<&str>,
@@ -656,43 +688,50 @@ pub(crate) fn query_symbol_at(
         }
     }
 
-    // Issue #121: `--at` is a single-winner selection — bind the candidate
-    // count before the pick so the printed row can report what the
-    // selection narrowed.
-    let candidates = matches.len();
-    match matches.into_iter().next() {
-        None => {
+    if matches.is_empty() {
+        eprintln!("error: no match found for symbol `{name}` at commit `{prefix}`");
+        std::process::exit(2);
+    }
+    // ADR 0007: two or more distinct symbol identities at the commit are
+    // ambiguous — never the first by record ID. Package / role / repo scope
+    // narrowed the candidates above, so they can disambiguate; `--candidate`
+    // names one identity explicitly.
+    let record = match query::select_single_identity(matches.clone(), candidate) {
+        query::SingleIdentity::One(record) => record,
+        query::SingleIdentity::Ambiguous(rows) => exit_ambiguous_symbol(name, &rows),
+        query::SingleIdentity::NoCandidate => {
+            exit_candidate_no_match(name, candidate.unwrap_or_default())
+        }
+    };
+    // Issue #121: `--at` is a single-winner selection over the chosen
+    // identity's versions at the commit — bind the candidate count before the
+    // pick so the printed row can report what the selection narrowed.
+    let candidates = matches.iter().filter(|r| r.id() == record.id()).count();
+    let deleted = current_deleted_ids(records);
+    if let Some(result) = symbol_result(record, name, index, records, &deleted) {
+        // Candidates were already narrowed above; this stamps the
+        // containment caveat on the surviving row.
+        let mut scoped = vec![result];
+        retain_package_scope(&mut scoped, package);
+        let Some(mut result) = scoped.pop() else {
             eprintln!("error: no match found for symbol `{name}` at commit `{prefix}`");
             std::process::exit(2);
-        }
-        Some(record) => {
-            let deleted = current_deleted_ids(records);
-            if let Some(result) = symbol_result(record, name, index, records, &deleted) {
-                // Candidates were already narrowed above; this stamps the
-                // containment caveat on the surviving row.
-                let mut scoped = vec![result];
-                retain_package_scope(&mut scoped, package);
-                let Some(mut result) = scoped.pop() else {
-                    eprintln!("error: no match found for symbol `{name}` at commit `{prefix}`");
-                    std::process::exit(2);
-                };
-                stamp_freshness(std::slice::from_mut(&mut result), freshness_code);
-                // `--at` is a temporal lane (issue #181): stamp the valid-time
-                // axis the selector resolved.
-                stamp_valid_time(&mut result, record);
-                // `--at` pins a single commit: the corpus is commit-pinned,
-                // chosen by the selector (issue #427).
-                stamp_symbol_corpus(
-                    std::slice::from_mut(&mut result),
-                    query::CorpusMode::CommitPinned,
-                    query::CorpusModeSource::Selector,
-                );
-                // Issue #121: one row was picked from `candidates` — the
-                // stamp reports the selection, not a complete listing.
-                result.completeness = RowCompleteness::single_winner(candidates);
-                print_result(&result, format)?;
-            }
-        }
+        };
+        stamp_freshness(std::slice::from_mut(&mut result), freshness_code);
+        // `--at` is a temporal lane (issue #181): stamp the valid-time
+        // axis the selector resolved.
+        stamp_valid_time(&mut result, record);
+        // `--at` pins a single commit: the corpus is commit-pinned,
+        // chosen by the selector (issue #427).
+        stamp_symbol_corpus(
+            std::slice::from_mut(&mut result),
+            query::CorpusMode::CommitPinned,
+            query::CorpusModeSource::Selector,
+        );
+        // Issue #121: one row was picked from `candidates` — the
+        // stamp reports the selection, not a complete listing.
+        result.completeness = RowCompleteness::single_winner(candidates);
+        print_result(&result, format)?;
     }
     Ok(())
 }

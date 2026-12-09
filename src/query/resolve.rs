@@ -37,6 +37,7 @@ pub enum ResolveVerdict {
 impl ResolveVerdict {
     /// The wire string for this verdict.
     #[must_use]
+    #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Valid => "valid",
@@ -126,6 +127,7 @@ fn temporal_commit_if_prefix<'a>(record: &'a GraphRecord, prefix: &str) -> Optio
 /// are computed separately via `crate::repo_evict::active_eviction_tombstoned_ids`
 /// because they suppress temporal snapshots too, while `forget` tombstones
 /// keep the temporal exemption.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
 pub fn forget_tombstoned_ids(records: &[GraphRecord]) -> BTreeSet<&str> {
     records
         .iter()

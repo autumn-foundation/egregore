@@ -1,3 +1,4 @@
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use super::*;
 
 /// Implements `eg forget-repo <selector>` (issue #248): logically evict every

@@ -1,3 +1,4 @@
+#[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 use super::*;
 
 /// Embeds a natural-language query into a dense vector using the default local

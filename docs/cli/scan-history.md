@@ -190,6 +190,29 @@ $ echo $?
 The pre-existing `git_unavailable`, `not_a_git_repository`, and
 `git_history_unreadable` diagnostics are unchanged.
 
+## Memory: replay streams commit by commit (issue #519)
+
+Replay re-extracts the **whole tree at every commit** (each commit is a full
+snapshot, so `--at <commit>` views and HEAD-anchored lanes can read any commit
+directly). Output therefore grows with commits × tree size: on Egregore's own
+repository one commit is about 527k records / 624 MB of JSONL, three quarters
+of it ambiguous `CALLS` fan-out.
+
+Replay no longer holds that output in memory. Each commit is replayed into its
+own batch, redacted, and appended to an unstamped spill file in a temporary
+directory beside `--out`; the spill is then producer-stamped and fed through a
+bounded external sort (128 MiB runs) whose sorted runs are k-way merged into
+`--out`, replacing it atomically. Peak memory is one commit's records plus one
+sort run, flat in the number of commits (measured on this repository: 4.3 GB
+for 5 commits, where 3 commits used to be OOM-killed at 13.9 GB). The price is
+disk and time: peak disk is about twice the output size, and every line is
+serialized twice.
+
+The bytes are unchanged: a streamed replay is byte-identical to the previous
+in-memory replay → redact → sort for every window form (pinned by
+`tests/integration/history_streaming.rs`). `--resume-from` still merges the
+frontier in memory.
+
 ## Determinism
 
 A fixed repository plus a fixed window produces **byte-identical** output

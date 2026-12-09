@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result};
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
+use anyhow::Context;
+use anyhow::Result;
 
 use crate::ir::agent_memory_stable_id;
 

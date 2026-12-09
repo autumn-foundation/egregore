@@ -4,10 +4,19 @@
 //! test binary. Compiling them as modules of a single test target keeps
 //! link time and on-disk debug artifacts down without changing behavior.
 
+// Many fixtures and helpers serve only the embedded-store tests, which are
+// compiled out under `--no-default-features`; keep that configuration's
+// clippy gate clean without scattering per-item gates (issue #519).
+#![cfg_attr(
+    not(feature = "embedded-aletheiadb"),
+    allow(dead_code, unused_imports, clippy::missing_const_for_fn)
+)]
+
 // The module list below is alphabetized (one `mod` line per file); keep it
 // that way so parallel PRs adding test files merge without conflicts.
 mod accuracy;
 mod agent_sessions;
+mod ambiguous_time_views;
 mod antigravity;
 mod asof_file_symbols;
 mod author_attribution_doc;
@@ -70,12 +79,14 @@ mod history;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;
+mod history_streaming;
 mod history_window;
 mod identity;
 mod import_github;
 mod import_github_behaviour;
 mod incremental;
 mod ingest;
+mod ingest_chunked;
 mod init;
 mod inspect_store;
 mod lane_manifest;
@@ -130,6 +141,7 @@ mod query_dep_usage;
 mod query_deprecated_symbols;
 mod query_diagram;
 mod query_failure_hotspots;
+mod query_file_head_anchor;
 mod query_implementors;
 mod query_latency_budget;
 mod query_lifeline;
