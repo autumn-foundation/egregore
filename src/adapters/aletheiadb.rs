@@ -143,6 +143,13 @@ pub struct EmbeddedAletheiaSink {
     write_seq: u64,
     /// Latest `egregore_seq` stored for each edge `codegraph_id`.
     edge_seqs: BTreeMap<String, u64>,
+    /// Every physical `AletheiaDB` edge carrying each edge `codegraph_id`,
+    /// in creation order. Rebuilt from a full scan at open and appended on
+    /// every successful `create_edge`, so it always equals what a full scan
+    /// of the store's edges would find for that ID (edges are append-only).
+    /// Lets [`Self::compare_edge_record`] classify one edge without scanning
+    /// every stored edge.
+    edge_ids_by_record: BTreeMap<String, Vec<::aletheiadb::EdgeId>>,
     /// `egregore_seq` stored on each tombstone node, keyed by `AletheiaDB` `NodeId`.
     tombstone_node_seqs: BTreeMap<::aletheiadb::NodeId, u64>,
     /// Count of physical `AletheiaDB` edges per `codegraph_id` that were written before the
@@ -570,6 +577,7 @@ impl EmbeddedAletheiaSink {
             record_handles: BTreeMap::new(),
             write_seq: 0,
             edge_seqs: BTreeMap::new(),
+            edge_ids_by_record: BTreeMap::new(),
             tombstone_node_seqs: BTreeMap::new(),
             legacy_edge_counts: BTreeMap::new(),
             bulk_enabled: true,
@@ -2874,6 +2882,10 @@ impl EmbeddedAletheiaSink {
                 else {
                     continue;
                 };
+                self.edge_ids_by_record
+                    .entry(id.clone())
+                    .or_default()
+                    .push(edge_id);
                 let seq_str = optional_str_property(
                     "rebuild_lookup_indexes",
                     "egregore_seq",
@@ -3947,6 +3959,7 @@ impl EmbeddedAletheiaSink {
                 record_id: id.clone(),
                 message: error.to_string(),
             })?;
+        self.note_created_edge(id, edge_id);
         self.bookkeep_edge_write(record, edge_id, source_id, target_id, prepared.seq)?;
         Ok(WriteOutcome::Inserted)
     }
@@ -4626,13 +4639,14 @@ impl EmbeddedAletheiaSink {
             match self.commit_prepared(ops) {
                 Ok(writes) => {
                     for (slot, write) in writes {
-                        if let CreatedWrite::Edge { edge_id, .. } = write
-                            && let Some(index) = edge_index.as_mut()
-                        {
-                            index
-                                .entry(chunk[slot].id().to_owned())
-                                .or_default()
-                                .push(edge_id);
+                        if let CreatedWrite::Edge { edge_id, .. } = write {
+                            self.note_created_edge(chunk[slot].id(), edge_id);
+                            if let Some(index) = edge_index.as_mut() {
+                                index
+                                    .entry(chunk[slot].id().to_owned())
+                                    .or_default()
+                                    .push(edge_id);
+                            }
                         }
                         created.insert(slot, write);
                     }
@@ -4774,35 +4788,37 @@ impl EmbeddedAletheiaSink {
         }
     }
 
+    /// Records a committed physical edge in [`Self::edge_ids_by_record`].
+    fn note_created_edge(&mut self, record_id: &str, edge_id: ::aletheiadb::EdgeId) {
+        self.edge_ids_by_record
+            .entry(record_id.to_owned())
+            .or_default()
+            .push(edge_id);
+    }
+
+    /// Classifies an edge record against every physical edge carrying its
+    /// stable ID: `Matched` when any of them reconstructs to `expected`
+    /// (producer start time cleared), `Mismatched` when the ID is stored but
+    /// no version matches, `Missing` when it is not stored. Candidates come
+    /// from [`Self::edge_ids_by_record`], which holds exactly the edges a full
+    /// store scan would find, so the verdict is the full-scan verdict.
     fn compare_edge_record(
         &self,
         record_id: &str,
         expected: &GraphRecord,
     ) -> AdapterResult<ExpectedRecordState> {
-        let mut saw_same_id = false;
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
-                let edge = self
-                    .db
-                    .get_edge(edge_id)
-                    .map_err(|error| read_back_error(record_id, error.to_string()))?;
-                if optional_str_property(
-                    record_id,
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                .as_deref()
-                    == Some(record_id)
-                {
-                    saw_same_id = true;
-                    if self
-                        .read_edge_record(record_id, edge_id)?
-                        .with_cleared_producer_started_at()
-                        == expected.with_cleared_producer_started_at()
-                    {
-                        return Ok(ExpectedRecordState::Matched);
-                    }
-                }
+        let candidates = self
+            .edge_ids_by_record
+            .get(record_id)
+            .map_or(&[][..], Vec::as_slice);
+        let saw_same_id = !candidates.is_empty();
+        for &edge_id in candidates {
+            if self
+                .read_edge_record(record_id, edge_id)?
+                .with_cleared_producer_started_at()
+                == expected.with_cleared_producer_started_at()
+            {
+                return Ok(ExpectedRecordState::Matched);
             }
         }
         if saw_same_id {
@@ -11129,6 +11145,180 @@ mod bulk_tests {
         assert!(report_b.is_success(), "{report_b:?}");
         assert_eq!(physical_records(&per_record), physical_records(&bulk));
         assert_eq!(bulk.per_record_fallback_writes, 2);
+    }
+
+    /// Normalizes an edge-ID index to per-ID sets so a creation-order index
+    /// compares equal to a storage-order full scan of the same edges.
+    fn edge_index_sets(
+        index: &BTreeMap<String, Vec<::aletheiadb::EdgeId>>,
+    ) -> BTreeMap<String, BTreeSet<::aletheiadb::EdgeId>> {
+        index
+            .iter()
+            .map(|(id, edges)| (id.clone(), edges.iter().copied().collect()))
+            .collect()
+    }
+
+    fn with_edge_summary(record: GraphRecord, new_summary: &str) -> GraphRecord {
+        match record {
+            GraphRecord::Edge {
+                id,
+                schema_version,
+                label,
+                source,
+                target,
+                confidence,
+                resolution,
+                frame_resolution,
+                frame_index,
+                basis,
+                call_site_spans,
+                is_exhaustive,
+                temporal,
+                producer,
+                ..
+            } => GraphRecord::Edge {
+                id,
+                schema_version,
+                label,
+                source,
+                target,
+                confidence,
+                resolution,
+                frame_resolution,
+                frame_index,
+                basis,
+                call_site_spans,
+                is_exhaustive,
+                temporal,
+                summary: new_summary.to_owned(),
+                producer,
+            },
+            other => other,
+        }
+    }
+
+    /// The edge-ID index `compare_edge_record` reads must always hold exactly
+    /// the physical edges a full store scan finds per stable ID: after
+    /// per-record writes, bulk chunk writes, bulk per-record fallbacks
+    /// (duplicate IDs), a changed-content rewrite of an existing edge ID, a
+    /// tombstone and a revival, and again after the store is reopened.
+    #[test]
+    fn edge_id_index_matches_full_store_scan() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut per_record, mut bulk) = open_pair(&temp);
+        let e1 = b_edge(
+            "codegraph:v1:idx-e1",
+            "codegraph:v1:idx-a",
+            "codegraph:v1:idx-b",
+        );
+        let e2 = b_edge(
+            "codegraph:v1:idx-e2",
+            "codegraph:v1:idx-b",
+            "codegraph:v1:idx-c",
+        );
+        let phase_one = vec![
+            b_node("codegraph:v1:idx-a", "a"),
+            b_node("codegraph:v1:idx-b", "b"),
+            b_node("codegraph:v1:idx-c", "c"),
+            e1.clone(),
+            e2.clone(),
+        ];
+        let phase_two = vec![
+            // Same ID twice in one call: both take the per-record fallback.
+            with_edge_summary(e1.clone(), "e1 v2"),
+            with_edge_summary(e1.clone(), "e1 v3"),
+            b_tombstone("codegraph:v1:idx-t", "codegraph:v1:idx-e2"),
+        ];
+        let phase_three = vec![e2.clone(), with_edge_summary(e2.clone(), "e2 v2")];
+
+        for sink in [&mut per_record, &mut bulk] {
+            for phase in [&phase_one, &phase_two, &phase_three] {
+                let report =
+                    ingest_records_with_policy(phase, sink, DanglingCitationPolicy::Quarantine);
+                assert!(report.is_success(), "{report:?}");
+                assert_eq!(
+                    edge_index_sets(&sink.edge_ids_by_record),
+                    edge_index_sets(&sink.build_edge_index().expect("full scan")),
+                    "edge-ID index must equal a full store scan"
+                );
+            }
+        }
+        assert_eq!(
+            bulk.edge_ids_by_record["codegraph:v1:idx-e1"].len(),
+            3,
+            "every physical version of a rewritten edge is indexed"
+        );
+
+        let before = edge_index_sets(&bulk.edge_ids_by_record);
+        drop(bulk);
+        let reopened = EmbeddedAletheiaSink::open(temp.path().join("bulk")).expect("reopen bulk");
+        assert_eq!(edge_index_sets(&reopened.edge_ids_by_record), before);
+        assert_eq!(
+            edge_index_sets(&reopened.edge_ids_by_record),
+            edge_index_sets(&reopened.build_edge_index().expect("full scan")),
+        );
+    }
+
+    /// `compare_edge_record` keeps its three verdicts: `Matched` for any
+    /// stored version of the edge (not only the latest), `Mismatched` for a
+    /// stored ID with different content, `Missing` for an unstored ID, both
+    /// in the writing session and after reopen.
+    #[test]
+    fn compare_edge_record_verdicts_survive_reopen() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("verdicts");
+        let mut sink = EmbeddedAletheiaSink::open(&dir).expect("open");
+        let edge = b_edge(
+            "codegraph:v1:cmp-e",
+            "codegraph:v1:cmp-a",
+            "codegraph:v1:cmp-b",
+        );
+        let rewritten = with_edge_summary(edge.clone(), "rewritten");
+        let records = vec![
+            b_node("codegraph:v1:cmp-a", "a"),
+            b_node("codegraph:v1:cmp-b", "b"),
+            edge.clone(),
+        ];
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
+        assert!(report.is_success(), "{report:?}");
+        let report = ingest_records_with_policy(
+            std::slice::from_ref(&rewritten),
+            &mut sink,
+            DanglingCitationPolicy::Quarantine,
+        );
+        assert!(report.is_success(), "{report:?}");
+        let unstored = b_edge(
+            "codegraph:v1:cmp-none",
+            "codegraph:v1:cmp-a",
+            "codegraph:v1:cmp-b",
+        );
+        let other = with_edge_summary(edge.clone(), "never written");
+
+        let check = |sink: &EmbeddedAletheiaSink| {
+            assert_eq!(
+                sink.compare_edge_record(edge.id(), &edge).expect("compare"),
+                ExpectedRecordState::Matched
+            );
+            assert_eq!(
+                sink.compare_edge_record(rewritten.id(), &rewritten)
+                    .expect("compare"),
+                ExpectedRecordState::Matched
+            );
+            assert_eq!(
+                sink.compare_edge_record(other.id(), &other)
+                    .expect("compare"),
+                ExpectedRecordState::Mismatched
+            );
+            assert_eq!(
+                sink.compare_edge_record(unstored.id(), &unstored)
+                    .expect("compare"),
+                ExpectedRecordState::Missing
+            );
+        };
+        check(&sink);
+        drop(sink);
+        check(&EmbeddedAletheiaSink::open(&dir).expect("reopen"));
     }
 
     #[test]
