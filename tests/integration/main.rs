@@ -85,6 +85,7 @@ mod import_github;
 mod import_github_behaviour;
 mod incremental;
 mod ingest;
+mod ingest_chunked;
 mod init;
 mod inspect_store;
 mod lane_manifest;

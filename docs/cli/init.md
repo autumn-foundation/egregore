@@ -123,8 +123,11 @@ stages are skipped as before.
 
 Replay streams commit by commit to disk (see
 [`scan-history.md`](scan-history.md#memory-replay-streams-commit-by-commit-issue-519)),
-so its memory stays flat in the number of commits. History ingest still loads
-the replayed graph into the embedded store, whose memory grows with the store.
+so its memory stays flat in the number of commits. The history ingest and the
+tree-to-history snapshot alignment stream the replayed graph from disk too (see
+[`ingest.md`](ingest.md#chunked-ingest-the-graph-streams-from-disk-issue-519)):
+neither loads the whole file. What still grows with history is the embedded
+store itself, which holds every commit's records.
 
 ## Messages printed by the storage engine
 

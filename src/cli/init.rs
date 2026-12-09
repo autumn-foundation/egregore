@@ -926,30 +926,79 @@ fn align_history_snapshot_to_tree(tree_jsonl: &Path, history_jsonl: &Path) -> Re
             _ => None,
         })
         .context("tree graph should stamp a source snapshot on its Repository record")?;
-    let mut history_records = load_records_from_jsonl(history_jsonl)?;
+    // Streamed line by line (issue #519): the history graph holds one copy
+    // of the tree per commit, so it is never loaded whole. Every record is
+    // re-serialized in file order exactly as before; only Repository nodes
+    // change. The rewrite goes to a sibling file renamed over the original.
+    let dir = history_jsonl
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged =
+        tempfile::NamedTempFile::new_in(dir).context("failed to stage aligned history graph")?;
+    let input = std::io::BufReader::new(fs::File::open(history_jsonl).with_context(|| {
+        format!(
+            "failed to read graph JSONL from {}",
+            history_jsonl.display()
+        )
+    })?);
     let mut aligned = 0;
-    for record in &mut history_records {
-        if let GraphRecord::Node {
-            kind: NodeKind::Repository,
-            source_snapshot,
-            ..
-        } = record
-        {
-            *source_snapshot = Some(Box::new(tree_snapshot.clone()));
-            aligned += 1;
+    {
+        use std::io::{BufRead as _, Write as _};
+        let mut out = std::io::BufWriter::new(staged.as_file_mut());
+        for (index, line) in input.lines().enumerate() {
+            let line = line.with_context(|| {
+                format!(
+                    "failed to read graph JSONL from {}",
+                    history_jsonl.display()
+                )
+            })?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut record = match crate::schema_version::read_record_line(&line) {
+                Ok(crate::schema_version::RecordLineRead::Record(record)) => *record,
+                Ok(crate::schema_version::RecordLineRead::UnknownSchemaVersion(unknown)) => {
+                    return Err(anyhow::Error::new(
+                        crate::adapters::AdapterError::UnknownSchemaVersion {
+                            line: Some(index + 1),
+                            version: unknown.version,
+                        },
+                    ))
+                    .context("failed to parse graph JSONL");
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(crate::adapters::AdapterError::Parse {
+                        line: index + 1,
+                        message: error.to_string(),
+                    }))
+                    .context("failed to parse graph JSONL");
+                }
+            };
+            if let GraphRecord::Node {
+                kind: NodeKind::Repository,
+                source_snapshot,
+                ..
+            } = &mut record
+            {
+                *source_snapshot = Some(Box::new(tree_snapshot.clone()));
+                aligned += 1;
+            }
+            serde_json::to_writer(&mut out, &record)
+                .context("failed to serialize aligned history record")?;
+            out.write_all(b"\n")
+                .context("failed to write aligned history graph")?;
         }
+        out.flush()
+            .context("failed to write aligned history graph")?;
     }
     if aligned == 0 {
         anyhow::bail!("history graph contains no Repository record to align");
     }
-    let mut jsonl = String::new();
-    for record in &history_records {
-        jsonl.push_str(
-            &serde_json::to_string(record).context("failed to serialize aligned history record")?,
-        );
-        jsonl.push('\n');
-    }
-    fs::write(history_jsonl, jsonl).context("failed to write aligned history graph")?;
+    staged
+        .persist(history_jsonl)
+        .map_err(|error| error.error)
+        .context("failed to write aligned history graph")?;
     Ok(())
 }
 
@@ -1085,6 +1134,19 @@ fn ingest_graph_batch(
     batch: &'static str,
     embed_plan: &mut EmbedPlan,
 ) -> Result<BatchIngestOutcome> {
+    // Chunked path (issue #519): a batch that generates no embeddings (the
+    // history batch, and any batch under `--no-embed`) streams from disk in
+    // bounded chunks instead of loading the whole graph, with the same
+    // writes and report. Embedding generation needs every record at once,
+    // and an ineligible graph falls through to the whole-batch path below.
+    #[cfg(feature = "embeddings")]
+    let embeds = matches!(embed_plan, EmbedPlan::Attempt { .. });
+    #[cfg(not(feature = "embeddings"))]
+    let embeds = false;
+    if !embeds && let Some(outcome) = ingest_graph_batch_chunked(graph, data_dir)? {
+        return Ok(outcome);
+    }
+
     let jsonl = fs::read_to_string(graph)
         .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
     #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
@@ -1171,6 +1233,55 @@ fn ingest_graph_batch(
 
     let report =
         ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
+    finish_batch_ingest(&report, &sink, data_dir)
+}
+
+/// The chunked form of [`ingest_graph_batch`] for a batch that embeds
+/// nothing: one streaming pass validates the file and runs the capacity
+/// preflight before the store opens, then the records go to the store in
+/// [`crate::adapters::chunked::DEFAULT_INGEST_CHUNK_RECORDS`]-record chunks.
+/// Returns `None`, having written nothing, when the graph is not eligible
+/// (see [`crate::adapters::chunked`]); the caller then ingests it whole.
+#[cfg(feature = "embedded-aletheiadb")]
+fn ingest_graph_batch_chunked(graph: &Path, data_dir: &Path) -> Result<Option<BatchIngestOutcome>> {
+    use crate::adapters::chunked::{
+        ChunkedEligibility, DEFAULT_INGEST_CHUNK_RECORDS, ingest_jsonl_chunked, scan_jsonl,
+    };
+    let scan = scan_jsonl(graph).map_err(chunked_ingest_error)?;
+    if scan.eligibility != ChunkedEligibility::Eligible {
+        return Ok(None);
+    }
+    if let Err(refusal) = crate::adapters::preflight::check_intern_estimate(scan.estimate, false) {
+        refuse_init(
+            data_dir,
+            INGEST_CAPACITY_EXCEEDED_CODE,
+            &format!(
+                "ingest would overflow AletheiaDB's process-global string-interner cap of {} entries",
+                refusal.limit,
+            ),
+        );
+    }
+    let mut sink = EmbeddedAletheiaSink::open(data_dir)
+        .map_err(|error| embedded_write_open_error(data_dir, error))?;
+    let report = ingest_jsonl_chunked(
+        graph,
+        &mut sink,
+        DanglingCitationPolicy::Quarantine,
+        DEFAULT_INGEST_CHUNK_RECORDS,
+        &report_hit_interner_cap,
+    )
+    .map_err(chunked_ingest_error)?;
+    finish_batch_ingest(&report, &sink, data_dir).map(Some)
+}
+
+/// Refuses on an interner overflow, fails on any other write failure, and
+/// persists the store: the tail shared by the whole-batch and chunked paths.
+#[cfg(feature = "embedded-aletheiadb")]
+fn finish_batch_ingest(
+    report: &crate::adapters::IngestReport,
+    sink: &EmbeddedAletheiaSink,
+    data_dir: &Path,
+) -> Result<BatchIngestOutcome> {
     // A capacity overflow surfaced as a per-record write failure is fatal
     // (never a generic failure): a partial store whose interner is at the cap
     // cannot be persisted — same rule as `eg ingest`.

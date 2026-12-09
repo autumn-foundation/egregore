@@ -146,11 +146,33 @@ pub struct PreflightRefusal {
 #[must_use]
 #[allow(clippy::too_many_lines)] // Exhaustive per-field enumeration by design.
 pub fn estimate_interned_strings(records: &[GraphRecord]) -> InternEstimate {
-    let mut values: HashSet<String> = HashSet::new();
-    let mut node_count = 0usize;
-    let mut edge_count = 0usize;
-
+    let mut estimator = InternEstimator::default();
     for record in records {
+        estimator.add(record);
+    }
+    estimator.finish()
+}
+
+/// Incremental form of [`estimate_interned_strings`] (issue #519).
+///
+/// Feeds one record at a time, so a graph streamed from disk in chunks is
+/// estimated without holding every record in memory. Only the distinct-string
+/// set is kept, which the cap itself bounds. Feeding the same records in any
+/// order yields exactly the estimate the slice form returns.
+#[derive(Debug, Default)]
+pub struct InternEstimator {
+    values: HashSet<String>,
+    record_count: usize,
+    node_count: usize,
+    edge_count: usize,
+}
+
+impl InternEstimator {
+    /// Counts one record's interned strings.
+    #[allow(clippy::too_many_lines)] // Exhaustive per-field enumeration by design.
+    pub fn add(&mut self, record: &GraphRecord) {
+        let values = &mut self.values;
+        self.record_count += 1;
         match record {
             GraphRecord::Node {
                 id,
@@ -285,7 +307,7 @@ pub fn estimate_interned_strings(records: &[GraphRecord]) -> InternEstimate {
                 // as a string property, not interned.
                 complexity: _,
             } => {
-                node_count += 1;
+                self.node_count += 1;
                 values.insert(id.clone());
                 values.insert(summary.clone());
                 for field in [
@@ -376,40 +398,40 @@ pub fn estimate_interned_strings(records: &[GraphRecord]) -> InternEstimate {
                     values.insert(field.clone());
                 }
                 // Numeric fields the adapter interns via `.to_string()`.
-                insert_num(&mut values, disambiguator.as_ref());
-                insert_num(&mut values, ordinal.as_ref());
-                insert_num(&mut values, hunk_count.as_ref());
-                insert_num(&mut values, exit_code.as_ref());
-                insert_num(&mut values, turn_index.as_ref());
-                insert_num(&mut values, patch_bytes_size.as_ref());
+                insert_num(values, disambiguator.as_ref());
+                insert_num(values, ordinal.as_ref());
+                insert_num(values, hunk_count.as_ref());
+                insert_num(values, exit_code.as_ref());
+                insert_num(values, turn_index.as_ref());
+                insert_num(values, patch_bytes_size.as_ref());
                 // Boxed / collection payloads: one interned JSON string each.
-                insert_json(&mut values, temporal.as_ref());
-                insert_json(&mut values, semantic_drift.as_deref());
-                insert_json(&mut values, evidence_links.as_ref());
-                insert_json(&mut values, repository_identity.as_deref());
-                insert_json(&mut values, source_snapshot.as_deref());
-                insert_json(&mut values, dependency.as_deref());
-                insert_json(&mut values, log.as_deref());
-                insert_json(&mut values, scan_coverage.as_deref());
-                insert_json(&mut values, history_replay_window.as_deref());
-                insert_json(&mut values, history_replay_tip.as_ref());
-                insert_json(&mut values, embedding_model.as_deref());
-                insert_json(&mut values, body_handle.as_deref());
-                insert_json(&mut values, route.as_ref());
-                insert_json(&mut values, crate_attribution.as_ref());
-                insert_json(&mut values, assignees.as_ref());
-                insert_json(&mut values, labels.as_ref());
-                insert_json(&mut values, target_files.as_ref());
-                insert_json(&mut values, patch_handle.as_deref());
-                insert_json(&mut values, arguments_handle.as_deref());
-                insert_json(&mut values, result_handle.as_deref());
-                insert_json(&mut values, stdout_handle.as_deref());
-                insert_json(&mut values, stderr_handle.as_deref());
-                insert_json(&mut values, diff_hunk_handle.as_deref());
+                insert_json(values, temporal.as_ref());
+                insert_json(values, semantic_drift.as_deref());
+                insert_json(values, evidence_links.as_ref());
+                insert_json(values, repository_identity.as_deref());
+                insert_json(values, source_snapshot.as_deref());
+                insert_json(values, dependency.as_deref());
+                insert_json(values, log.as_deref());
+                insert_json(values, scan_coverage.as_deref());
+                insert_json(values, history_replay_window.as_deref());
+                insert_json(values, history_replay_tip.as_ref());
+                insert_json(values, embedding_model.as_deref());
+                insert_json(values, body_handle.as_deref());
+                insert_json(values, route.as_ref());
+                insert_json(values, crate_attribution.as_ref());
+                insert_json(values, assignees.as_ref());
+                insert_json(values, labels.as_ref());
+                insert_json(values, target_files.as_ref());
+                insert_json(values, patch_handle.as_deref());
+                insert_json(values, arguments_handle.as_deref());
+                insert_json(values, result_handle.as_deref());
+                insert_json(values, stdout_handle.as_deref());
+                insert_json(values, stderr_handle.as_deref());
+                insert_json(values, diff_hunk_handle.as_deref());
                 if !user_context.is_empty() {
-                    insert_json(&mut values, Some(user_context));
+                    insert_json(values, Some(user_context));
                 }
-                insert_json(&mut values, producer.as_ref());
+                insert_json(values, producer.as_ref());
             }
             GraphRecord::Edge {
                 id,
@@ -421,7 +443,7 @@ pub fn estimate_interned_strings(records: &[GraphRecord]) -> InternEstimate {
                 producer,
                 ..
             } => {
-                edge_count += 1;
+                self.edge_count += 1;
                 values.insert(id.clone());
                 values.insert(summary.clone());
                 values.insert(source.clone());
@@ -429,8 +451,8 @@ pub fn estimate_interned_strings(records: &[GraphRecord]) -> InternEstimate {
                 if let Some(value) = confidence {
                     values.insert(value.clone());
                 }
-                insert_json(&mut values, temporal.as_ref());
-                insert_json(&mut values, producer.as_ref());
+                insert_json(values, temporal.as_ref());
+                insert_json(values, producer.as_ref());
             }
             GraphRecord::Tombstone {
                 id,
@@ -442,21 +464,23 @@ pub fn estimate_interned_strings(records: &[GraphRecord]) -> InternEstimate {
                 values.insert(id.clone());
                 values.insert(deleted_id.clone());
                 values.insert(summary.clone());
-                insert_json(&mut values, producer.as_ref());
+                insert_json(values, producer.as_ref());
             }
         }
     }
 
-    let record_count = records.len();
-    // One guaranteed-distinct interned string per physical write for the
-    // store-side `egregore_seq` monotonic sequence value.
-    let distinct_string_count = values.len() as u64 + record_count as u64;
-
-    InternEstimate {
-        distinct_string_count,
-        record_count,
-        node_count,
-        edge_count,
+    /// The estimate over every record added so far.
+    #[must_use]
+    pub fn finish(&self) -> InternEstimate {
+        // One guaranteed-distinct interned string per physical write for the
+        // store-side `egregore_seq` monotonic sequence value.
+        let distinct_string_count = self.values.len() as u64 + self.record_count as u64;
+        InternEstimate {
+            distinct_string_count,
+            record_count: self.record_count,
+            node_count: self.node_count,
+            edge_count: self.edge_count,
+        }
     }
 }
 
@@ -504,7 +528,29 @@ fn check_ingest_capacity_against(
     force: bool,
     limit: u64,
 ) -> Result<InternEstimate, PreflightRefusal> {
-    let estimate = estimate_interned_strings(records);
+    check_estimate_against(estimate_interned_strings(records), force, limit)
+}
+
+/// [`check_ingest_capacity`] for an estimate already accumulated with an
+/// [`InternEstimator`] (the chunked ingest path, issue #519): same rule, same
+/// refusal, against [`MAX_INTERNED_STRINGS`].
+///
+/// # Errors
+///
+/// Returns [`PreflightRefusal`] when the estimate reaches the cap and `force`
+/// is not set.
+pub const fn check_intern_estimate(
+    estimate: InternEstimate,
+    force: bool,
+) -> Result<InternEstimate, PreflightRefusal> {
+    check_estimate_against(estimate, force, MAX_INTERNED_STRINGS)
+}
+
+const fn check_estimate_against(
+    estimate: InternEstimate,
+    force: bool,
+    limit: u64,
+) -> Result<InternEstimate, PreflightRefusal> {
     if force || estimate.distinct_string_count < limit {
         Ok(estimate)
     } else {
