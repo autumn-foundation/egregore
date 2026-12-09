@@ -18,6 +18,7 @@ use std::{fs, path::Path};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use serde_json::Value;
 
 fn egregore() -> Command {
     Command::cargo_bin("egregore").expect("binary should run")
@@ -47,6 +48,24 @@ fn git_init_commit(repo: &Path) {
     run(&["config", "commit.gpgsign", "false"]);
     run(&["add", "."]);
     run(&["commit", "-m", "init"]);
+}
+
+/// Commits every change in `repo` one day after [`git_init_commit`].
+#[cfg(feature = "embedded-aletheiadb")]
+fn git_commit_all(repo: &Path, message: &str) {
+    for args in [&["add", "-A"][..], &["commit", "-m", message][..]] {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "2026-01-02T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-02T00:00:00Z")
+            .output()
+            .expect("git should run")
+            .status
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
 }
 
 /// Bootstrap: full `eg scan` + `eg ingest --adapter embedded` into `data_dir`.
@@ -433,12 +452,7 @@ fn refresh_query_does_not_return_removed_symbol() {
         .assert()
         .success();
 
-    egregore()
-        .args(["query", "symbol", "remove_me", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("no match"));
+    assert_marked_deleted(&data_dir, "remove_me");
 }
 
 // ── AC3 (move): Updated span after refresh ────────────────────────────────
@@ -535,11 +549,7 @@ fn refresh_resurrects_symbol_after_remove_then_readd() {
         .success();
 
     // Verify it is gone.
-    egregore()
-        .args(["query", "symbol", "resurrect_me", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .code(2);
+    assert_marked_deleted(&data_dir, "resurrect_me");
 
     // Refresh 3: re-add it.
     fs::write(
@@ -555,13 +565,15 @@ fn refresh_resurrects_symbol_after_remove_then_readd() {
         .assert()
         .success();
 
-    // Must be findable again — not permanently suppressed by its earlier tombstone.
-    egregore()
-        .args(["query", "symbol", "resurrect_me", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("resurrect_me"));
+    // Must be live again — not permanently suppressed by its earlier
+    // tombstone, and no longer marked deleted.
+    let (code, rows) = symbol_rows(&data_dir, "resurrect_me", &[]);
+    assert_eq!(code, Some(0));
+    assert!(!rows.is_empty(), "resurrect_me is found");
+    assert!(
+        rows.iter().all(|row| row.get("status").is_none()),
+        "a re-added symbol carries no deletion marker: {rows:?}"
+    );
 }
 
 // ── AC6: Freshness reported after refresh ─────────────────────────────────
@@ -847,11 +859,7 @@ fn refresh_query_does_not_return_symbol_after_remove_readd_remove() {
         .arg(&data_dir)
         .assert()
         .success();
-    egregore()
-        .args(["query", "symbol", "cycle_me", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .code(2);
+    assert_marked_deleted(&data_dir, "cycle_me");
 
     // Refresh 3: re-add cycle_me.
     fs::write(
@@ -888,12 +896,7 @@ fn refresh_query_does_not_return_symbol_after_remove_readd_remove() {
         .success();
 
     // Must be dead again — the new tombstone must supersede the re-added node.
-    egregore()
-        .args(["query", "symbol", "cycle_me", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("no match"));
+    assert_marked_deleted(&data_dir, "cycle_me");
 }
 
 // ── AC10: Determinism ──────────────────────────────────────────────────────
@@ -952,5 +955,395 @@ fn refresh_is_deterministic_across_five_runs() {
     assert!(
         outputs.windows(2).all(|w| w[0] == w[1]),
         "refresh must produce byte-identical rebuilt/reused/tombstoned sets across 5 independent runs"
+    );
+}
+
+// ── Cold cache: the FIRST refresh after a bootstrap retires stale records ──
+
+/// The first `eg refresh` after `eg scan` + `eg ingest` has no cache to diff
+/// against. It used to re-ingest the tree but tombstone NOTHING, so a deleted
+/// file's symbols and a renamed function's old name stayed live forever (every
+/// other test in this file primes the cache with a no-op refresh first, which
+/// is why none caught it). The refresh now recovers the diff from the store —
+/// and touches neither a co-resident repository nor anything still present.
+#[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_lines)]
+#[test]
+fn first_refresh_after_bootstrap_retires_deleted_and_renamed_symbols() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn keep_me() -> usize { 1 }\npub fn old_name() -> usize { 2 }\n",
+    )
+    .expect("write lib.rs");
+    fs::write(
+        repo.join("src/gone.rs"),
+        "pub fn will_go() -> usize { 0 }\n",
+    )
+    .expect("write gone.rs");
+    git_init_commit(&repo);
+
+    // A second, unrelated repository shares the store and must be untouched.
+    let other = temp.path().join("other");
+    fs::create_dir_all(other.join("src")).expect("other src dir");
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn neighbour() -> usize { 3 }\n",
+    )
+    .expect("write other");
+    git_init_commit(&other);
+
+    let data_dir = temp.path().join("store");
+    initial_ingest(&temp, &repo, &data_dir);
+    let other_graph = temp.path().join("other.jsonl");
+    egregore()
+        .arg("scan")
+        .arg(&other)
+        .arg("--out")
+        .arg(&other_graph)
+        .assert()
+        .success();
+    egregore()
+        .arg("ingest")
+        .arg(&other_graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    // Edit BEFORE any refresh, so the first refresh runs with no cache.
+    fs::remove_file(repo.join("src/gone.rs")).expect("remove gone.rs");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn keep_me() -> usize { 1 }\npub fn new_name() -> usize { 2 }\n",
+    )
+    .expect("rename function");
+
+    let stdout = egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&stdout).expect("valid JSON");
+    assert!(
+        report["cold_cache_retired_records"].as_u64().unwrap_or(0) >= 2,
+        "the cold refresh must retire the stale records: {report}"
+    );
+
+    // The deleted file's symbol and the renamed function's old name are
+    // retired (still searchable, marked deleted); the rest stays live.
+    assert_marked_deleted(&data_dir, "gone::will_go");
+    assert_marked_deleted(&data_dir, "old_name");
+    assert_live(&data_dir, "new_name");
+    assert_live(&data_dir, "keep_me");
+    // A co-resident repository's symbol must never be retired.
+    assert_live(&data_dir, "neighbour");
+
+    // A second refresh now has a cache and has nothing left to retire.
+    let stdout = egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&stdout).expect("valid JSON");
+    assert_eq!(report["cold_cache_retired_records"], 0, "{report}");
+    assert_eq!(report["rebuilt_count"], 0, "{report}");
+}
+
+// ── Deleted code stays searchable, marked deleted ──
+
+/// A removed symbol is never answered as LIVE: `eg query symbol` returns it
+/// only as rows marked `status: deleted` (deleted code stays searchable).
+#[cfg(feature = "embedded-aletheiadb")]
+fn assert_marked_deleted(data_dir: &Path, name: &str) {
+    let (code, rows) = symbol_rows(data_dir, name, &[]);
+    assert_eq!(code, Some(0), "{name} stays searchable");
+    assert!(!rows.is_empty(), "{name} has a deleted row");
+    assert!(
+        rows.iter().all(|row| row["status"] == "deleted"),
+        "{name} must not answer as live: {rows:?}"
+    );
+}
+
+/// `name` answers with at least one LIVE row (no deletion marker).
+#[cfg(feature = "embedded-aletheiadb")]
+fn assert_live(data_dir: &Path, name: &str) {
+    let (code, rows) = symbol_rows(data_dir, name, &[]);
+    assert_eq!(code, Some(0), "{name} must be live");
+    assert!(
+        rows.iter().any(|row| row.get("status").is_none()),
+        "{name} has a live row: {rows:?}"
+    );
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn symbol_rows(
+    data_dir: &std::path::Path,
+    name: &str,
+    extra: &[&str],
+) -> (Option<i32>, Vec<Value>) {
+    let output = egregore()
+        .args(["query", "symbol", name, "--data-dir"])
+        .arg(data_dir)
+        .args(extra)
+        .output()
+        .expect("query should run");
+    let rows = String::from_utf8(output.stdout)
+        .expect("utf8 stdout")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row.get("name").and_then(Value::as_str) == Some(name))
+        .collect();
+    (output.status.code(), rows)
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn head_sha(repo: &std::path::Path) -> String {
+    String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse")
+            .stdout,
+    )
+    .expect("utf8 sha")
+    .trim()
+    .to_owned()
+}
+
+/// `eg init` replays Git history, so every symbol also has a commit-stamped
+/// version at HEAD, and tombstones never suppress history versions. Deleting
+/// a file in the working tree and refreshing therefore used to leave the
+/// deleted symbol answering as an ordinary LIVE row from the HEAD snapshot.
+/// It must instead come back marked `status: deleted` with a `refresh`
+/// basis, citing the retiring tombstone — never silently live, never hidden.
+/// A symbol deleted by a COMMIT comes back marked too, naming the commit.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn deleted_symbols_on_init_store_are_marked_not_live_and_not_hidden() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(repo.join("src/lib.rs"), "pub fn keep_me() -> usize { 1 }\n").expect("write lib.rs");
+    fs::write(
+        repo.join("src/gone.rs"),
+        "pub fn will_go() -> usize { 0 }\n",
+    )
+    .expect("write gone.rs");
+    fs::write(
+        repo.join("src/cg.rs"),
+        "pub fn committed_gone() -> u8 { 3 }\n",
+    )
+    .expect("write cg.rs");
+    git_init_commit(&repo);
+    let introducing = head_sha(&repo);
+    fs::remove_file(repo.join("src/cg.rs")).expect("remove cg.rs");
+    git_commit_all(&repo, "remove cg");
+    let removing = head_sha(&repo);
+
+    let data_dir = temp.path().join("store");
+    egregore()
+        .arg("init")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--no-embed")
+        .assert()
+        .success();
+
+    // Uncommitted working-tree edits: one deletion, one addition.
+    fs::remove_file(repo.join("src/gone.rs")).expect("remove gone.rs");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn keep_me() -> usize { 1 }\npub fn added() -> usize { 2 }\n",
+    )
+    .expect("add a function");
+    egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    let (code, rows) = symbol_rows(&data_dir, "gone::will_go", &[]);
+    assert_eq!(code, Some(0), "a deleted symbol stays searchable");
+    assert_eq!(rows.len(), 1, "one row for the deleted symbol: {rows:?}");
+    assert_eq!(
+        rows[0]["status"], "deleted",
+        "never presented as live: {:?}",
+        rows[0]
+    );
+    assert_eq!(rows[0]["deletion"]["basis"], "refresh");
+    assert_eq!(
+        rows[0]["deletion"]["scanned_head_commit"],
+        removing.as_str()
+    );
+    assert!(
+        rows[0]["deletion"]["tombstone_record_id"]
+            .as_str()
+            .is_some(),
+        "the retiring tombstone is cited: {:?}",
+        rows[0]
+    );
+    assert_eq!(rows[0]["repo_relative_path"], "src/gone.rs");
+
+    let (code, rows) = symbol_rows(&data_dir, "cg::committed_gone", &[]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a symbol deleted by a commit stays searchable"
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "deleted");
+    assert_eq!(rows[0]["deletion"]["basis"], "commit");
+    assert_eq!(rows[0]["deletion"]["deleted_in_commit"], removing.as_str());
+    assert!(rows[0]["deletion"]["deleted_at"].as_str().is_some());
+    assert_eq!(
+        rows[0]["git_commit"],
+        introducing.as_str(),
+        "last version before removal"
+    );
+
+    for live in ["added", "keep_me"] {
+        let (code, rows) = symbol_rows(&data_dir, live, &[]);
+        assert_eq!(code, Some(0), "{live} is live");
+        assert!(
+            rows.iter()
+                .all(|row| row.get("status").is_none() && row.get("deletion").is_none()),
+            "a live row carries no deletion marker: {rows:?}"
+        );
+    }
+
+    // The commit-pinned view is unchanged: at HEAD the committed file still
+    // has the symbol, so it is an ordinary row there.
+    let (code, rows) = symbol_rows(&data_dir, "gone::will_go", &["--at", &removing]);
+    assert_eq!(code, Some(0));
+    assert!(
+        rows.iter().all(|row| row.get("status").is_none()),
+        "{rows:?}"
+    );
+
+    // Lifeline still finds the refresh-deleted symbol's history.
+    let lifeline = egregore()
+        .args(["query", "lifeline", "gone::will_go", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("lifeline should run");
+    assert_eq!(
+        lifeline.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&lifeline.stdout)
+    );
+    assert!(String::from_utf8_lossy(&lifeline.stdout).contains("\"introduced\""));
+
+    // A HEAD-anchored graph lane does not treat the deleted symbol as live.
+    egregore()
+        .args(["query", "deps", "gone::will_go", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .code(2);
+
+    // An unknown name is still a plain no-match.
+    let (code, _) = symbol_rows(&data_dir, "never_existed", &[]);
+    assert_eq!(code, Some(2));
+}
+
+/// A store built with `eg scan` + `eg ingest` has no history snapshots, and
+/// its serving read drops tombstoned nodes outright — so a symbol deleted in
+/// the working tree and refreshed used to be unfindable. It must come back
+/// marked deleted, from both `--data-dir` and an exported `--graph`.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn deleted_symbol_on_scan_ingest_store_is_searchable_and_marked() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(repo.join("src/lib.rs"), "pub fn keep_me() -> usize { 1 }\n").expect("write lib.rs");
+    fs::write(
+        repo.join("src/gone.rs"),
+        "pub fn will_go() -> usize { 0 }\n",
+    )
+    .expect("write gone.rs");
+    git_init_commit(&repo);
+    let graph = temp.path().join("graph.jsonl");
+    egregore()
+        .arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    let data_dir = temp.path().join("store");
+    egregore()
+        .arg("ingest")
+        .arg(&graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+    fs::remove_file(repo.join("src/gone.rs")).expect("remove gone.rs");
+    egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    let (code, rows) = symbol_rows(&data_dir, "gone::will_go", &[]);
+    assert_eq!(code, Some(0), "deleted symbol must be findable");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "deleted");
+    assert_eq!(rows[0]["deletion"]["basis"], "refresh");
+
+    let exported = temp.path().join("export.jsonl");
+    egregore()
+        .args(["export", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--out")
+        .arg(&exported)
+        .assert()
+        .success();
+    let output = egregore()
+        .args(["query", "symbol", "gone::will_go", "--graph"])
+        .arg(&exported)
+        .output()
+        .expect("graph query should run");
+    assert_eq!(output.status.code(), Some(0));
+    let row: Value = serde_json::from_str(
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .lines()
+            .next()
+            .expect("a row"),
+    )
+    .expect("json row");
+    assert_eq!(row["status"], "deleted");
+    assert_eq!(row["deletion"]["basis"], "refresh");
+
+    let (code, rows) = symbol_rows(&data_dir, "keep_me", &[]);
+    assert_eq!(code, Some(0));
+    assert!(
+        rows.iter().all(|row| row.get("status").is_none()),
+        "{rows:?}"
     );
 }

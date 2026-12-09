@@ -38,7 +38,8 @@ repo_id_override = "my-org/my-repo"
 
 [embeddings]
 # Identifier of the embedding model --embed runs produce
-# (a Hugging Face model id). The resolved model is what the embedder loads AND
+# (a Hugging Face model id or a local model directory; any model other than
+# the built-in default must already be available locally). The resolved model is what the embedder loads AND
 # what is recorded on the store's EmbeddingModel identity node (issue #104);
 # changing it refuses to blend vector spaces. Precedence: --embed-model >
 # [embeddings].model > built-in default.
@@ -88,7 +89,12 @@ Explicit CLI flag **>** config file value **>** built-in default.
 - `--embed-model` beats `[embeddings] model`, which beats the built-in default.
   The resolved model is what the embedder loads and what the store's
   vector-index identity records, so a config pin is honored and described
-  honestly.
+  honestly. A pinned model other than the built-in default must be available
+  locally (a local model directory, or a Hugging Face id already in the cache):
+  it is never downloaded, and a missing one refuses with
+  `embedding_model_unavailable_locally` (exit 12). It records the same full
+  identity `eg query semantic --embed-model <it>` declares — see
+  [`semantic-index-identity.md`](semantic-index-identity.md#one-model-one-identity-write-and-query-agree).
 - `--raw-literals` (a boolean flag) beats `[redaction] raw_literals`, which
   beats `false`.
 - `eg query --graph graph.jsonl` beats a config-pinned `data_dir`: the config

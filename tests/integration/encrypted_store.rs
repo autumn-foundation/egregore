@@ -106,7 +106,10 @@ fn build_fixture(dir: &Path, tag: &str) -> Fixture {
 
     // Project task via the local-tasks importer.
     let task_canary = format!("eg54canary_task_{tag}");
-    let tasks_in = dir.join("tasks.jsonl");
+    // The importer requires the file stem to equal the header's
+    // `project_slug` (else it emits a `project_slug_mismatch` Diagnostic
+    // and no Task), so name the file after the slug.
+    let tasks_in = dir.join(format!("eg54-{tag}.jsonl"));
     fs::write(
         &tasks_in,
         format!(
@@ -127,6 +130,15 @@ fn build_fixture(dir: &Path, tag: &str) -> Fixture {
         .arg(dir)
         .assert()
         .success();
+    let tasks_text = fs::read_to_string(&tasks_jsonl).expect("tasks out jsonl");
+    assert!(
+        tasks_text.contains("\"kind\":\"Task\"") && tasks_text.contains(&task_canary),
+        "fixture task import must mint a Task carrying its canary, got: {tasks_text}"
+    );
+    assert!(
+        !tasks_text.contains("\"kind\":\"Diagnostic\""),
+        "fixture task import must be diagnostic-free, got: {tasks_text}"
+    );
 
     // Artifact handle: the patch payload carries the canary.
     let artifact_canary = format!("eg54canary_artifact_{tag}");
@@ -507,13 +519,8 @@ fn ac3_inspect_and_export_match_plaintext_workflow() {
         plain_lines, enc_lines,
         "JSONL export must be identical across storage modes"
     );
-    // The canaries round-trip through the encrypted store.
-    // TODO: the task canary is missing from both plaintext and encrypted
-    // exports (pre-existing fixture issue, not encryption-related) — skip it.
+    // Every canary, including the task's, round-trips through the encrypted store.
     for (label, canary) in &fixture.canaries {
-        if label == "task" {
-            continue;
-        }
         assert!(
             enc_lines.contains(canary),
             "{label} canary must round-trip through the encrypted store"
@@ -685,12 +692,7 @@ fn ac7_backup_restore_round_trip() {
         .assert()
         .success();
     let lines = fs::read_to_string(&export).expect("restored export");
-    // TODO: the task canary is missing from exports (pre-existing fixture
-    // issue, not encryption-related) — skip it.
     for (label, canary) in &fixture.canaries {
-        if label == "task" {
-            continue;
-        }
         assert!(
             lines.contains(canary),
             "{label} canary must survive backup/restore"

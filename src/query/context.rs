@@ -661,7 +661,7 @@ pub fn symbol_context<'a>(records: &'a [GraphRecord], symbol_name: &'a str) -> S
 ///
 /// `compute_drift_history` gates the `drift_history` section's O(N) scan
 /// (issue #497 Codex review): only [`symbol_context`] (`eg query context`)
-/// renders it, per CLAUDE.md's documented scope — `eg query locate` and
+/// renders it, per `docs/feature-contracts.md`'s documented scope — `eg query locate` and
 /// `eg query semantic-context` (both routed through [`record_context`], the
 /// latter once per retrieval lead) never surface it. `record_context` passes
 /// `false` so those callers skip the scan entirely rather than compute and

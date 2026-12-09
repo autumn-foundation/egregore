@@ -25,10 +25,11 @@ pub(crate) fn eval_semantic_cmd(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     // The shared vector index may also hold agent-memory nodes (issue #91). The
@@ -205,12 +206,13 @@ fn build_embedded_relevance_report(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .unwrap_or_else(|error| {
             semantic_relevance_exit("embedding_model_unavailable", &error.to_string())
         });
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .unwrap_or_else(|error| semantic_relevance_exit("store_open_error", &error.to_string()));
 
     // The shared vector index may also hold agent-memory nodes (issue #91); score
@@ -310,10 +312,11 @@ pub(crate) fn eval_memory_recall_cmd(
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
-    let sink = EmbeddedAletheiaSink::open_unleased(data_dir)
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     let records = sink
@@ -460,6 +463,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
+        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 

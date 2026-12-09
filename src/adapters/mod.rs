@@ -18,11 +18,14 @@ mod aletheiadb;
 pub mod preflight;
 
 #[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::EmbeddedAletheiaSink;
+pub(crate) mod read_copy;
+
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::SemanticMatch;
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::compare_semantic_matches;
+#[cfg(feature = "embedded-aletheiadb")]
+pub use aletheiadb::{EmbeddedAletheiaSink, StoreReadSnapshot};
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::{ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index};
 /// Result type for adapter operations.

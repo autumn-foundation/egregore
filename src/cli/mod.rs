@@ -2472,10 +2472,28 @@ pub(crate) enum QuerySubcommand {
         /// Defaults to the built-in model. The store's `#104` vector-index
         /// identity must match the resolved model; otherwise the query is
         /// refused — e.g. after `eg re-embed --model <m>`, query with
-        /// `--embed-model <m>`.
+        /// `--embed-model <m>`. With `--daemon` the model is resolved and run
+        /// locally and its identity is sent with the query vector, so the
+        /// daemon applies the same gate.
         #[cfg(feature = "embeddings")]
-        #[arg(long, conflicts_with = "daemon")]
+        #[arg(long)]
         embed_model: Option<String>,
+        /// Answer as the store knew it at this RFC 3339 instant on its own
+        /// commit clock (transaction time).
+        ///
+        /// Ranks against `AletheiaDB`'s temporal vector index, rebuilt from the
+        /// store's history on a throwaway copy (`AletheiaDB` 0.3.0), and reads
+        /// every row, tombstone, repository attribution, and the recorded
+        /// embedding-model identity as of the instant. Exit 2
+        /// `semantic_index_absent_as_of` when the store held no embedded nodes
+        /// then; exit 15 `temporal_index_coverage_exceeded` when it did but the
+        /// temporal index cannot reach back that far; exit 1
+        /// `invalid_timestamp` for a malformed instant. With `--daemon` the
+        /// daemon answers from a private copy of the store it serves, with the
+        /// same outcomes and exit codes.
+        #[cfg(feature = "embeddings")]
+        #[arg(long)]
+        tx_as_of: Option<String>,
     },
     /// Find symbols semantically similar to a given symbol (issue #154).
     ///
@@ -7793,6 +7811,14 @@ pub(crate) struct SymbolResult<'a> {
     /// exactly when a cap or selection narrowed the answer.
     #[serde(flatten)]
     completeness: RowCompleteness,
+    /// `deleted` on a row for a symbol the current code no longer has, so a
+    /// deletion stays searchable instead of vanishing. OMITTED on every live
+    /// row, whose shape is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    /// How and where a `deleted` row's symbol was removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion: Option<query::SymbolDeletion>,
 }
 
 /// Resolves the effective corpus mode for a current-state code lane and,
@@ -9210,8 +9236,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     at.map_or_else(
                         || {
                             let recs: &[GraphRecord] = filtered.as_deref().unwrap_or(&records);
+                            let retired_nodes = load_retired_code_nodes_selected(
+                                graph.as_deref(),
+                                data_dir.as_deref(),
+                            )?;
                             query_symbol_all(
                                 recs,
+                                &records,
+                                &retired_nodes,
                                 &name,
                                 format,
                                 &index,
@@ -9651,13 +9683,22 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             limit,
             format,
             embed_model,
+            tx_as_of,
         } => {
             let data_dir = require_query_data_dir("semantic", data_dir)?;
             if daemon {
                 // `--under` conflicts with `--daemon` at the CLI layer (scoped
                 // retrieval is a local-CLI surface for this slice, issue #198),
                 // so the daemon path never receives a scope prefix.
-                query_semantic_via_daemon(&query, &data_dir, limit, repo.as_deref(), format)
+                query_semantic_via_daemon(
+                    &query,
+                    &data_dir,
+                    limit,
+                    repo.as_deref(),
+                    format,
+                    embed_model.as_deref(),
+                    tx_as_of.as_deref(),
+                )
             } else {
                 query_semantic(
                     &query,
@@ -9667,6 +9708,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     under.as_deref(),
                     format,
                     embed_model.as_deref(),
+                    tx_as_of.as_deref(),
                 )
             }
         }
@@ -12090,7 +12132,7 @@ pub(crate) fn symbol_handle_selector(handle: &str) -> crate::graph_index::Select
 /// The epistemic caveat every `--package`-scoped row carries (issue #117).
 ///
 /// Stated verbatim and identically in `docs/cli/crate-attribution.md`, in
-/// `CLAUDE.md`, and on the `CrateAttribution` type. Scoping is the assertion
+/// `docs/feature-contracts.md`, and on the `CrateAttribution` type. Scoping is the assertion
 /// that needs it: an unscoped row's `manifest_repo_relative_path` already names
 /// exactly what the claim rests on.
 pub(crate) const CRATE_ATTRIBUTION_DISCLAIMER: &str = "attribution is nearest-enclosing-manifest directory containment, never proof the file is compiled into that package";
@@ -12339,9 +12381,27 @@ pub(crate) fn resolve_repo_scope(
     index: &query::RepositoryIndex,
     repo: Option<&str>,
 ) -> Option<String> {
-    let selector = repo?;
+    match try_resolve_repo_scope(index, repo) {
+        Ok(selected) => selected,
+        Err(diag) => {
+            eprintln!("{diag}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// [`resolve_repo_scope`] without the exit: a bad selector returns the same
+/// stable diagnostic (`unknown_repository_selector` /
+/// `ambiguous_repository_selector`) for the caller to print before exiting 1.
+pub(crate) fn try_resolve_repo_scope(
+    index: &query::RepositoryIndex,
+    repo: Option<&str>,
+) -> std::result::Result<Option<String>, serde_json::Value> {
+    let Some(selector) = repo else {
+        return Ok(None);
+    };
     match index.resolve_selector(selector) {
-        Ok(id) => Some(id.to_owned()),
+        Ok(id) => Ok(Some(id.to_owned())),
         Err(err) => {
             let diag = match &err {
                 query::RepositorySelectorError::Unknown { selector } => serde_json::json!({
@@ -12357,8 +12417,7 @@ pub(crate) fn resolve_repo_scope(
                     "candidates": candidates,
                 }),
             };
-            eprintln!("{diag}");
-            std::process::exit(1);
+            Err(diag)
         }
     }
 }
@@ -12396,33 +12455,45 @@ pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Opti
 /// alongside the vectors — rather than recomputed at each call site — so a write
 /// path structurally cannot create a queryable vector index without also
 /// recording which model produced it (issue #104).
+///
+/// `model_spec` is the resolved `--embed-model` > `[embeddings].model` >
+/// built-in default (issue #261). It goes through
+/// [`crate::reembed::resolve_embedding_model`] — the SAME resolution
+/// `eg query semantic --embed-model` and `eg re-embed` use — so the identity a
+/// write records is exactly the one a query naming the same model declares. A
+/// non-default model must be available locally (never downloaded); a missing
+/// one fails with [`crate::reembed::ReembedError::ModelUnavailableLocally`],
+/// which [`refuse_unavailable_embed_model`] turns into the stable exit-12
+/// envelope.
+///
+/// # Errors
+///
+/// Returns an error when the model is unavailable, fails to load, or embeds
+/// nothing usable.
 #[cfg(feature = "embeddings")]
 pub(crate) fn generate_embeddings(
     records: &[GraphRecord],
-    model_name: &str,
+    model_spec: &str,
 ) -> Result<(
     crate::embeddings::EmbeddingVectorMap,
     usize,
     crate::ir::EmbeddingModel,
 )> {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-        EmbeddingVectorKey, EmbeddingVectorMap, aletheia_embeddings, embedding_candidates,
-        embedding_model_identity,
-    };
+    use crate::embeddings::{EmbeddingVectorKey, EmbeddingVectorMap, embedding_candidates};
+
+    let choice = crate::reembed::resolve_embedding_model(model_spec)?;
 
     let candidates = embedding_candidates(records);
     if candidates.is_empty() {
         // Zero candidates still creates a queryable (empty) vector index, so it
-        // still needs an identity: the dimension is the model's declared one,
-        // since the model was never loaded to report a measured dimension. The
-        // identity records the RESOLVED model name (issue #261), not the
-        // built-in default, so a config-pinned model is described honestly even
-        // when nothing was embedded.
+        // still needs an identity: the dimension is the model's DECLARED one,
+        // since nothing was embedded to measure — read from the resolved
+        // model's own `config.json`, never assumed to be the built-in's.
+        let dimensions = choice.declared_dim()?;
         return Ok((
             EmbeddingVectorMap::new(),
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-            embedding_model_identity(model_name, DEFAULT_EMBEDDING_MODEL_DIMENSIONS),
+            dimensions,
+            choice.identity(dimensions),
         ));
     }
 
@@ -12431,25 +12502,10 @@ pub(crate) fn generate_embeddings(
         candidates.len()
     );
 
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(model_name))
-        .from_pretrained_hf()
-        .context("failed to load embedding model")?;
-
+    let embedder = choice.load().context("failed to load embedding model")?;
     let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
-
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
-    let embed_data = rt
-        .block_on(aletheia_embeddings::embed_query(&texts, &embedder, None))
-        .context("embedding generation failed")?;
-
-    let dense: Vec<Vec<f32>> = aletheia_embeddings::embed_data_to_dense_iter(embed_data, None)
-        .collect::<Result<Vec<_>, _>>()
-        .context("embedding result was not dense")?
-        .into_iter()
-        .map(|d| d.embedding)
-        .collect();
+    let dense =
+        crate::reembed::embed_texts(&embedder, &texts).context("embedding generation failed")?;
 
     let dimensions = dense.first().map_or(0, Vec::len);
     if dimensions == 0 {
@@ -12462,15 +12518,34 @@ pub(crate) fn generate_embeddings(
         .collect();
 
     // The identity records the MEASURED dimension the model actually produced,
-    // not the declared constant, so a model whose real dimension drifts from the
-    // constant is still described honestly — and the RESOLVED model name (issue
-    // #261), so a config-pinned or `--embed-model` model is never misdescribed
-    // as the built-in default.
-    Ok((
-        map,
-        dimensions,
-        embedding_model_identity(model_name, dimensions),
-    ))
+    // not the declared one, so a model whose real dimension drifts from its
+    // config is still described honestly.
+    Ok((map, dimensions, choice.identity(dimensions)))
+}
+
+/// Turns a non-default `--embed` model that is not available locally into the
+/// stable `embedding_model_unavailable_locally` envelope on stdout and exit
+/// code 12 — the same refusal `eg re-embed` and `eg query semantic
+/// --embed-model` give — and passes every other error through unchanged.
+///
+/// Use as `generate_embeddings(..).map_err(refuse_unavailable_embed_model)?`.
+#[cfg(feature = "embeddings")]
+pub(crate) fn refuse_unavailable_embed_model(error: anyhow::Error) -> anyhow::Error {
+    if let Some(crate::reembed::ReembedError::ModelUnavailableLocally {
+        spec,
+        checked,
+        missing,
+    }) = error.downcast_ref::<crate::reembed::ReembedError>()
+    {
+        let envelope = crate::reembed::model_unavailable_envelope(spec, checked, missing);
+        println!(
+            "{}",
+            serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned())
+        );
+        eprintln!("--embed refused: {error}");
+        std::process::exit(crate::reembed::REEMBED_MODEL_UNAVAILABLE_EXIT_CODE);
+    }
+    error
 }
 
 /// Renders one embedding-model identity as the allow-listed, bounded JSON object

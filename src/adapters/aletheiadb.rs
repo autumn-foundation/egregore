@@ -89,6 +89,25 @@ pub struct ReembedVectorUpdate {
     pub vector: Vec<f32>,
 }
 
+/// One semantic search plus whether the vector index answered at all.
+#[cfg(feature = "embeddings")]
+#[derive(Debug, Clone, Default)]
+pub struct SemanticSearchOutcome {
+    /// Filtered, canonically ordered, `limit`-truncated rows.
+    pub matches: Vec<SemanticMatch>,
+    /// Whether the raw vector index returned at least one hit before
+    /// Egregore's liveness/version/kind filters.
+    pub raw_hits: bool,
+}
+
+/// What enabling the temporal vector index on a transaction-time view built.
+#[cfg(feature = "embeddings")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemporalIndexReport {
+    /// Snapshots the temporal index holds after its rebuild from history.
+    pub snapshots: usize,
+}
+
 /// A single result from a semantic similarity search.
 #[cfg(feature = "embeddings")]
 #[derive(Debug, Clone)]
@@ -162,6 +181,16 @@ pub struct EmbeddedAletheiaSink {
     #[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
     data_dir: PathBuf,
     _lease: Option<StoreLease>,
+    /// Transaction-time read pin (`AletheiaDB` 0.3.0 temporal vector
+    /// index). `None` is the ordinary current-state view. `Some(t)` makes every
+    /// node/edge read in this adapter answer from the bi-temporal store AS OF
+    /// commit time `t` (`get_node_at_time`/`get_edge_at_time` with valid time
+    /// and transaction time both `t`): a node or edge committed after `t` is
+    /// invisible, and an in-place patch committed after `t` (a re-embed's
+    /// vectors, the `#104` identity record) reads as its pre-patch version.
+    /// Only ever set by [`Self::open_unleased_as_of`]; such a sink is a
+    /// read-only view and is never written through.
+    read_as_of: Option<::aletheiadb::Timestamp>,
     #[cfg(feature = "embeddings")]
     embedding_vectors: EmbeddingVectorMap,
     /// Bounds how many embedded stores run concurrently during in-crate tests
@@ -444,6 +473,62 @@ impl NodeLookupIndex {
     }
 }
 
+/// A read-only [`EmbeddedAletheiaSink`] over a private copy of a store,
+/// from [`EmbeddedAletheiaSink::open_read_snapshot`]. Dereferences to the
+/// sink; dropping it closes the sink, then removes the copy.
+pub struct StoreReadSnapshot {
+    // Field order is drop order: the sink must close (and finish any
+    // background persistence) before its directory is removed.
+    sink: EmbeddedAletheiaSink,
+    _copy: super::read_copy::ReadCopyDir,
+}
+
+impl std::ops::Deref for StoreReadSnapshot {
+    type Target = EmbeddedAletheiaSink;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sink
+    }
+}
+
+/// Copies the store at `data_dir` into a private temporary directory, holding
+/// the write lease for the duration when it is free. Returns the temporary
+/// directory guard and the copied store root.
+fn copy_store_for_read(data_dir: &Path) -> AdapterResult<(super::read_copy::ReadCopyDir, PathBuf)> {
+    let rejected = |message: String| AdapterError::Rejected {
+        record_id: "embedded-store".to_owned(),
+        message,
+    };
+    let copy = super::read_copy::ReadCopyDir::claim(data_dir)
+        .map_err(|e| rejected(format!("failed to create a temporary store copy: {e}")))?;
+    let root = copy.path().join("store");
+    if !data_dir.exists() {
+        // A store that does not exist yet reads as an empty one, as a direct
+        // open would, without creating the operator's directory as a side
+        // effect of a read.
+        return Ok((copy, root));
+    }
+    if !data_dir.is_dir() {
+        return Err(rejected(format!(
+            "embedded store {} is not a directory",
+            data_dir.display()
+        )));
+    }
+    // Best effort: a held lease (a live writer) or an I/O failure taking it
+    // (read-only media) still proceeds, because the live directory is never
+    // opened either way.
+    let _lease = crate::daemon::StoreLease::try_acquire(data_dir)
+        .ok()
+        .flatten();
+    super::read_copy::copy_store_tree(data_dir, &root).map_err(|e| {
+        rejected(format!(
+            "failed to copy store {} for a read-only open: {e}",
+            data_dir.display()
+        ))
+    })?;
+    Ok((copy, root))
+}
+
 impl EmbeddedAletheiaSink {
     /// Opens an embedded `AletheiaDB` store rooted at `data_dir` and acquires
     /// the Egregore store lease.
@@ -469,9 +554,127 @@ impl EmbeddedAletheiaSink {
         Self::open_inner(data_dir, Some(lease))
     }
 
+    /// Opens a store WITHOUT the write lease, IN PLACE.
+    ///
+    /// `AletheiaDB` has no read-only open: opening replays the WAL and its
+    /// background persistence rewrites the index files under `data_dir`. So
+    /// this is only sound over a directory nothing else can be writing — a
+    /// private copy, or a store whose lease the caller already holds. Every
+    /// read of an operator's store goes through [`Self::open_read_snapshot`]
+    /// instead: opening the live directory while a writer (an ingest, a
+    /// refresh, a running daemon) works in it let both persist the same files
+    /// at once and left the store permanently unreadable.
     pub(crate) fn open_unleased(data_dir: impl AsRef<Path>) -> AdapterResult<Self> {
         let data_dir = data_dir.as_ref();
         Self::open_inner(data_dir, None)
+    }
+
+    /// Opens a read-only view of `data_dir` over a PRIVATE COPY of the store,
+    /// so the read never writes into the operator's directory.
+    ///
+    /// The copy is taken while holding the write lease when it is free, so
+    /// no writer can start halfway through it. When another writer holds the
+    /// lease the copy is still taken (the live store is never opened, so it
+    /// cannot be damaged), but it may catch that writer mid-write; such a
+    /// read can fail or miss the in-flight records — route reads that must
+    /// run alongside a writer through the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Rejected`] when `data_dir` is not a directory,
+    /// the copy fails, or the copied store cannot be opened.
+    pub(crate) fn open_read_snapshot(
+        data_dir: impl AsRef<Path>,
+    ) -> AdapterResult<StoreReadSnapshot> {
+        let (copy, root) = copy_store_for_read(data_dir.as_ref())?;
+        let sink = Self::open_inner(&root, None)?;
+        Ok(StoreReadSnapshot { sink, _copy: copy })
+    }
+
+    /// Opens an unleased, read-only view of the store AS OF commit time
+    /// `as_of` (see the `read_as_of` field).
+    ///
+    /// Every lookup index this adapter keeps (record → node versions,
+    /// tombstones, write sequences) is rebuilt from only the nodes and edges
+    /// the store held at `as_of`, and every property read returns the value
+    /// committed at or before `as_of`. So "latest version", "tombstoned", and
+    /// "what does this row say" all mean what they meant to the store at that
+    /// instant — the read side of the transaction-time axis.
+    ///
+    /// The view is the caller's responsibility to keep read-only: open it over
+    /// a throwaway copy of the store when anything else (such as enabling the
+    /// temporal vector index, which persists a config sidecar) could touch the
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open_unleased`].
+    pub(crate) fn open_unleased_as_of(
+        data_dir: impl AsRef<Path>,
+        as_of: DateTime<Utc>,
+    ) -> AdapterResult<Self> {
+        Self::open_inner_at(data_dir.as_ref(), None, Some(commit_clock_cutoff(as_of)))
+    }
+
+    /// The node as this view sees it: current state, or as of the pinned
+    /// transaction time.
+    fn view_node(&self, node_id: ::aletheiadb::NodeId) -> ::aletheiadb::Result<::aletheiadb::Node> {
+        self.read_as_of.map_or_else(
+            || self.db.get_node(node_id),
+            |at| self.db.get_node_at_time(node_id, at, at),
+        )
+    }
+
+    /// The edge as this view sees it (see [`Self::view_node`]).
+    fn view_edge(&self, edge_id: ::aletheiadb::EdgeId) -> ::aletheiadb::Result<::aletheiadb::Edge> {
+        self.read_as_of.map_or_else(
+            || self.db.get_edge(edge_id),
+            |at| self.db.get_edge_at_time(edge_id, at, at),
+        )
+    }
+
+    /// Every node id visible to this view. Under a transaction-time pin a node
+    /// committed after the pin is not part of the store yet.
+    fn view_node_ids(&self) -> Vec<::aletheiadb::NodeId> {
+        let ids = self.db.get_all_node_ids();
+        match self.read_as_of {
+            Some(at) => ids
+                .into_iter()
+                .filter(|&id| self.db.get_node_at_time(id, at, at).is_ok())
+                .collect(),
+            None => ids,
+        }
+    }
+
+    /// Drops edges this view cannot see (committed after the pin).
+    fn visible_edges(&self, edges: Vec<::aletheiadb::EdgeId>) -> Vec<::aletheiadb::EdgeId> {
+        match self.read_as_of {
+            Some(at) => edges
+                .into_iter()
+                .filter(|&id| self.db.get_edge_at_time(id, at, at).is_ok())
+                .collect(),
+            None => edges,
+        }
+    }
+
+    fn view_outgoing_edges(&self, node_id: ::aletheiadb::NodeId) -> Vec<::aletheiadb::EdgeId> {
+        self.visible_edges(self.db.get_outgoing_edges(node_id))
+    }
+
+    fn view_outgoing_edges_with_label(
+        &self,
+        node_id: ::aletheiadb::NodeId,
+        label: &str,
+    ) -> Vec<::aletheiadb::EdgeId> {
+        self.visible_edges(self.db.get_outgoing_edges_with_label(node_id, label))
+    }
+
+    fn view_incoming_edges_with_label(
+        &self,
+        node_id: ::aletheiadb::NodeId,
+        label: &str,
+    ) -> Vec<::aletheiadb::EdgeId> {
+        self.visible_edges(self.db.get_incoming_edges_with_label(node_id, label))
     }
 
     /// Enable encrypted-at-rest mode on an already-open store (issue #54).
@@ -521,6 +724,14 @@ impl EmbeddedAletheiaSink {
     }
 
     fn open_inner(data_dir: &Path, lease: Option<StoreLease>) -> AdapterResult<Self> {
+        Self::open_inner_at(data_dir, lease, None)
+    }
+
+    fn open_inner_at(
+        data_dir: &Path,
+        lease: Option<StoreLease>,
+        read_as_of: Option<::aletheiadb::Timestamp>,
+    ) -> AdapterResult<Self> {
         // Test-only: cap concurrent embedded stores (and serialise under disk
         // pressure) before spinning up the store's background flush thread.
         #[cfg(test)]
@@ -576,6 +787,7 @@ impl EmbeddedAletheiaSink {
             bulk_batch_size: DEFAULT_BULK_BATCH_SIZE,
             data_dir: data_dir.to_path_buf(),
             _lease: lease,
+            read_as_of,
             #[cfg(feature = "embeddings")]
             embedding_vectors: BTreeMap::new(),
             #[cfg(test)]
@@ -725,6 +937,93 @@ impl EmbeddedAletheiaSink {
         probe_persisted_vector_index(&self.data_dir, EMBEDDING_INDEX_PROPERTY)
     }
 
+    /// The directory this store was opened from.
+    ///
+    /// The daemon's transaction-time semantic search copies the store it
+    /// serves from here (while holding its read lock) into a throwaway
+    /// directory, because enabling the temporal vector index persists a
+    /// sidecar that must never land in the operator's store.
+    #[cfg(feature = "embeddings")]
+    #[must_use]
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Enables `AletheiaDB`'s temporal vector index over the `embedding`
+    /// property and rebuilds it from the store's history.
+    ///
+    /// `AletheiaDB` 0.3.0 (upstream ADR-0063) made this possible: the enable
+    /// replays the property's vector timeline out of historical storage and
+    /// cuts one snapshot per commit that changed a vector, so an as-of search
+    /// covers data written long before this call. Before 0.3.0 the index was
+    /// in-memory only and started EMPTY at every open, so it could never answer
+    /// for the past of an existing store.
+    ///
+    /// Egregore enables it on demand, per query, and never on the write path:
+    /// an enabled index is recorded in a persisted sidecar and rebuilt at EVERY
+    /// later open, which would tax every unrelated command. Callers therefore
+    /// call this only on a throwaway copy of the store (the sidecar lands in the
+    /// copy and is discarded with it). The snapshots are built from commit
+    /// timestamps in history order, so the same store yields the same
+    /// snapshots on every run.
+    ///
+    /// Uses upstream's defaults (snapshot retention `KeepAll`, the newest
+    /// `DEFAULT_MAX_SNAPSHOTS` vector-changing commits) and the store's
+    /// existing HNSW configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store has no loaded `embedding` vector index
+    /// (the caller must gate that first — enabling over a skipped index would
+    /// create an empty one) or the rebuild fails.
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn enable_temporal_embedding_index(&self) -> AdapterResult<TemporalIndexReport> {
+        if !matches!(
+            self.embedding_index_state(),
+            crate::embeddings::VectorIndexState::Loaded { .. }
+        ) {
+            return Err(AdapterError::Rejected {
+                record_id: "embedded-store".to_owned(),
+                message: "the temporal vector index needs a loaded `embedding` vector index"
+                    .to_owned(),
+            });
+        }
+        self.db
+            .enable_temporal_vector_index(
+                EMBEDDING_INDEX_PROPERTY,
+                ::aletheiadb::index::vector::TemporalVectorConfig::default_temporal_only(),
+            )
+            .map_err(|error| AdapterError::Rejected {
+                record_id: "embedded-store".to_owned(),
+                message: format!("failed to rebuild the temporal vector index: {error}"),
+            })?;
+        Ok(TemporalIndexReport {
+            snapshots: self
+                .db
+                .temporal_vector_snapshot_count(EMBEDDING_INDEX_PROPERTY)
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Whether any node visible to this view carries an `embedding` vector.
+    ///
+    /// On a transaction-time view this answers "did the store hold embedded
+    /// nodes at the pin?" from the bi-temporal node versions themselves —
+    /// independent of the temporal vector index — so an empty as-of search can
+    /// be classified: no embedded nodes then (an honest empty answer) versus
+    /// embedded nodes the temporal index could not reach (a coverage gap that
+    /// must never be reported as "nothing matched").
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn view_has_embedded_nodes(&self) -> bool {
+        self.view_node_ids().into_iter().any(|node_id| {
+            self.view_node(node_id).is_ok_and(|node| {
+                node.get_property(EMBEDDING_INDEX_PROPERTY)
+                    .and_then(::aletheiadb::PropertyValue::as_vector)
+                    .is_some_and(|vector| !vector.is_empty())
+            })
+        })
+    }
+
     /// Searches for nodes whose stored embedding is most similar to `query_vector`.
     ///
     /// Returns up to `limit` results in the canonical total order
@@ -743,32 +1042,62 @@ impl EmbeddedAletheiaSink {
         query_vector: &[f32],
         limit: usize,
     ) -> AdapterResult<Vec<SemanticMatch>> {
+        self.semantic_search_inner(query_vector, limit)
+            .map(|outcome| outcome.matches)
+    }
+
+    /// [`Self::semantic_search`] that also reports whether the vector index
+    /// returned ANY raw hit before Egregore's liveness/version filters.
+    ///
+    /// On a transaction-time view (see [`Self::open_unleased_as_of`]) the
+    /// ranking comes from `AletheiaDB`'s temporal vector index as of the pin
+    /// (`SimilarityQuery::at_time`), so [`Self::enable_temporal_embedding_index`]
+    /// must have been called first. `raw_hits == false` on such a view is the
+    /// signal that the index held no vectors at the pin — which a caller must
+    /// tell apart from "the store held no embedded nodes then" via
+    /// [`Self::view_has_embedded_nodes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no (temporal) vector index exists or the search fails.
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn semantic_search_inner(
+        &self,
+        query_vector: &[f32],
+        limit: usize,
+    ) -> AdapterResult<SemanticSearchOutcome> {
+        let mut outcome = SemanticSearchOutcome::default();
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(outcome);
         }
-        let candidate_limits =
-            semantic_candidate_fetch_limits(limit, self.db.get_all_node_ids().len());
+        let candidate_limits = semantic_candidate_fetch_limits(limit, self.view_node_ids().len());
         if candidate_limits.is_empty() {
-            return Ok(Vec::new());
+            return Ok(outcome);
         }
         let active_tombstoned = self.active_deleted_ids()?;
 
         let mut results = Vec::with_capacity(limit);
         for raw_limit in candidate_limits {
-            // `similarity_search` is AletheiaDB 0.2.0's unified vector-search
-            // entry point; an embedding-sourced query with no label/time filter
+            // `similarity_search` is AletheiaDB's unified vector-search entry
+            // point; an embedding-sourced query with no label/time filter
             // dispatches to exactly the `find_similar_by_embedding` path this
-            // call used before the upgrade, so ranking and scores are unchanged.
+            // call used before the 0.2.0 upgrade, so ranking and scores are
+            // unchanged. A transaction-time view adds `at_time`, which routes
+            // the same query to the temporal vector index's snapshot at the pin.
+            let mut query =
+                ::aletheiadb::SimilarityQuery::from_embedding(query_vector).k(raw_limit);
+            if let Some(at) = self.read_as_of {
+                query = query.at_time(at);
+            }
             let raw = self
                 .db
-                .similarity_search(
-                    ::aletheiadb::SimilarityQuery::from_embedding(query_vector).k(raw_limit),
-                )
+                .similarity_search(query)
                 .map_err(|error| AdapterError::ReadBack {
                     record_id: "semantic-search".to_owned(),
                     message: error.to_string(),
                 })?;
             let raw_len = raw.len();
+            outcome.raw_hits |= raw_len > 0;
             // Collect the WHOLE filtered pool for this fetch window: truncating
             // to `limit` in raw HNSW order would bake the engine's tie-order
             // instability into the result SET at the boundary (issue #199).
@@ -777,7 +1106,7 @@ impl EmbeddedAletheiaSink {
             // whichever raw hit the index happened to surface first.
             let mut pool = Vec::new();
             for (node_id, score) in raw {
-                let Ok(node) = self.db.get_node(node_id) else {
+                let Ok(node) = self.view_node(node_id) else {
                     continue;
                 };
                 let Some(record_id) = node
@@ -848,7 +1177,8 @@ impl EmbeddedAletheiaSink {
                 break;
             }
         }
-        Ok(results)
+        outcome.matches = results;
+        Ok(outcome)
     }
 
     /// Persists embedded indexes so a subsequent process can reopen without
@@ -897,8 +1227,7 @@ impl EmbeddedAletheiaSink {
         let mut stale_tombstone_record_ids = std::collections::BTreeSet::new();
         for (tombstone_record_id, &tombstone_node_id) in &self.tombstone_ids {
             let node = self
-                .db
-                .get_node(tombstone_node_id)
+                .view_node(tombstone_node_id)
                 .map_err(|error| read_back_error("read_all_records", error.to_string()))?;
             let Some(deleted_id) = optional_str_property(
                 "read_all_records",
@@ -919,10 +1248,9 @@ impl EmbeddedAletheiaSink {
         // Project records are mutable and append-with-same-entity-id. Include every
         // physical project node so status/body mutations remain visible through
         // transaction-time queries once that selector is wired up.
-        for node_id in self.db.get_all_node_ids() {
+        for node_id in self.view_node_ids() {
             let node = self
-                .db
-                .get_node(node_id)
+                .view_node(node_id)
                 .map_err(|error| read_back_error("read_all_records", error.to_string()))?;
             let Some(record_id) = optional_str_property(
                 "read_all_records",
@@ -985,6 +1313,32 @@ impl EmbeddedAletheiaSink {
         Ok(records)
     }
 
+    /// Reads the last current-state version of every code-graph node an
+    /// active tombstone retired — the nodes [`Self::read_all_records`] drops.
+    ///
+    /// A working-tree deletion (`eg refresh` retiring a deleted file's
+    /// symbols) leaves no history snapshot on a store built without
+    /// `scan-history`, so without this read the deleted symbol is simply
+    /// absent and cannot be searched for. Only `codegraph:` IDs are returned:
+    /// agent records retracted with `eg forget` stay hidden, and so do
+    /// records evicted with `eg forget-repo` (the caller filters those, since
+    /// eviction is decided from the eviction events in the serving read).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a physical node cannot be read.
+    pub fn read_retired_code_nodes(&self) -> AdapterResult<Vec<GraphRecord>> {
+        let active_tombstoned = self.active_deleted_ids()?;
+        let mut records = Vec::new();
+        for (record_id, &node_id) in &self.node_lookup.non_temporal {
+            if record_id.starts_with("codegraph:") && active_tombstoned.contains(record_id.as_str())
+            {
+                records.push(self.read_node_record(record_id, node_id)?);
+            }
+        }
+        Ok(records)
+    }
+
     /// Collapses physical edges to one `AletheiaDB` edge per `codegraph_id`,
     /// skipping tombstoned IDs and preserving first-encounter emit order.
     ///
@@ -1010,11 +1364,10 @@ impl EmbeddedAletheiaSink {
         let mut latest_edges: BTreeMap<EdgeKey, (Option<u64>, ::aletheiadb::EdgeId)> =
             BTreeMap::new();
         let mut edge_emit_order: Vec<EdgeKey> = Vec::new();
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|error| read_back_error("latest_edge_versions", error.to_string()))?;
                 let Some(codegraph_id) = optional_str_property(
                     "latest_edge_versions",
@@ -1096,9 +1449,9 @@ impl EmbeddedAletheiaSink {
     pub fn tombstoned_record_parents(&self) -> AdapterResult<BTreeMap<String, String>> {
         let active_tombstoned = self.active_deleted_ids()?;
         let mut parents = BTreeMap::new();
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
-                let edge = self.db.get_edge(edge_id).map_err(|error| {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
+                let edge = self.view_edge(edge_id).map_err(|error| {
                     read_back_error("tombstoned_record_parents", error.to_string())
                 })?;
                 let Some(codegraph_id) = optional_str_property(
@@ -1220,11 +1573,11 @@ impl EmbeddedAletheiaSink {
         // view predating a deletion must still see the pre-delete node), and the
         // non-latest temporal observations of a commit.
         let mut versioned: Vec<(u64, GraphRecord)> = Vec::new();
-        for node_id in self.db.get_all_node_ids() {
+        for node_id in self.view_node_ids() {
             if emitted_temporal.contains(&node_id) {
                 continue;
             }
-            let node = self.db.get_node(node_id).map_err(|error| {
+            let node = self.view_node(node_id).map_err(|error| {
                 read_back_error("read_all_records_including_superseded", error.to_string())
             })?;
             let Some(record_id) = optional_str_property(
@@ -1305,8 +1658,7 @@ impl EmbeddedAletheiaSink {
         let mut boundary: BTreeMap<String, u64> = BTreeMap::new();
         for &tombstone_node_id in self.tombstone_ids.values() {
             let node = self
-                .db
-                .get_node(tombstone_node_id)
+                .view_node(tombstone_node_id)
                 .map_err(|error| read_back_error("log_tombstone_boundary", error.to_string()))?;
             let Some(deleted_id) = optional_str_property(
                 "log_tombstone_boundary",
@@ -1379,8 +1731,8 @@ impl EmbeddedAletheiaSink {
         // Defensive: a log-kind node with no coalesce-relevant payload cannot be
         // an enrichment duplicate of a payload-bearing observation, so retain it.
         let mut keyless: Vec<(u64, GraphRecord)> = Vec::new();
-        for node_id in self.db.get_all_node_ids() {
-            let node = self.db.get_node(node_id).map_err(|error| {
+        for node_id in self.view_node_ids() {
+            let node = self.view_node(node_id).map_err(|error| {
                 read_back_error("retained_log_observation_records", error.to_string())
             })?;
             // Node records only — tombstones and edges are not "node".
@@ -1957,12 +2309,12 @@ impl EmbeddedAletheiaSink {
         let value = match entity_kind {
             EntityKindToken::Node => {
                 let node_id = ::aletheiadb::NodeId::new(id).ok()?;
-                let node = self.db.get_node(node_id).ok()?;
+                let node = self.view_node(node_id).ok()?;
                 node.get_property("codegraph_id")?.as_str()?.to_owned()
             }
             EntityKindToken::Edge => {
                 let edge_id = ::aletheiadb::EdgeId::new(id).ok()?;
-                let edge = self.db.get_edge(edge_id).ok()?;
+                let edge = self.view_edge(edge_id).ok()?;
                 edge.get_property("codegraph_id")?.as_str()?.to_owned()
             }
         };
@@ -1980,10 +2332,9 @@ impl EmbeddedAletheiaSink {
         let mut report = InspectStoreReport::default();
 
         // 1. Iterate over every single physical node in AletheiaDB
-        for node_id in self.db.get_all_node_ids() {
+        for node_id in self.view_node_ids() {
             let node = self
-                .db
-                .get_node(node_id)
+                .view_node(node_id)
                 .map_err(|error| read_back_error("inspect_all_records", error.to_string()))?;
             let Some(record_id) = optional_str_property(
                 "inspect_all_records",
@@ -2040,11 +2391,10 @@ impl EmbeddedAletheiaSink {
         }
 
         // 2. Iterate over every single physical edge in AletheiaDB
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|error| read_back_error("inspect_all_records", error.to_string()))?;
                 let Some(codegraph_id) = optional_str_property(
                     "inspect_all_records",
@@ -2121,10 +2471,9 @@ impl EmbeddedAletheiaSink {
 
         let mut report = InspectStoreReport::default();
 
-        for node_id in self.db.get_all_node_ids() {
+        for node_id in self.view_node_ids() {
             let node = self
-                .db
-                .get_node(node_id)
+                .view_node(node_id)
                 .map_err(|error| read_back_error("inspect_current_records", error.to_string()))?;
             let Some(record_id) = optional_str_property(
                 "inspect_current_records",
@@ -2193,9 +2542,9 @@ impl EmbeddedAletheiaSink {
         // Edges: tally every unknown-version physical edge, then serve the
         // latest physical version of each stable edge ID (skipping actively
         // tombstoned IDs), mirroring `read_all_records`' edge collapse.
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
-                let edge = self.db.get_edge(edge_id).map_err(|error| {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
+                let edge = self.view_edge(edge_id).map_err(|error| {
                     read_back_error("inspect_current_records", error.to_string())
                 })?;
                 let Some(codegraph_id) = optional_str_property(
@@ -2216,8 +2565,7 @@ impl EmbeddedAletheiaSink {
         }
         for (codegraph_id, edge_id) in self.latest_edge_versions(&active_tombstoned)? {
             let edge = self
-                .db
-                .get_edge(edge_id)
+                .view_edge(edge_id)
                 .map_err(|error| read_back_error("inspect_current_records", error.to_string()))?;
             let version = Self::edge_record_version_from_properties(&edge, &codegraph_id)?;
             if !crate::schema_version::is_known_record_version(&version) {
@@ -2363,11 +2711,10 @@ impl EmbeddedAletheiaSink {
     #[cfg(test)]
     pub(crate) fn edge_observation_count_for_test(&self, record_id: &str) -> usize {
         let mut count = 0;
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 if self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .ok()
                     .and_then(|edge| {
                         edge.get_property("codegraph_id")
@@ -2443,20 +2790,14 @@ impl EmbeddedAletheiaSink {
             return Ok(false);
         };
 
-        for contains_edge_id in self
-            .db
-            .get_outgoing_edges_with_label(repo_node_id, "CONTAINS")
-        {
+        for contains_edge_id in self.view_outgoing_edges_with_label(repo_node_id, "CONTAINS") {
             let file_node_id = self.db.get_edge_target(contains_edge_id).map_err(|error| {
                 AdapterError::ReadBack {
                     record_id: repository_id.to_owned(),
                     message: error.to_string(),
                 }
             })?;
-            for defines_edge_id in self
-                .db
-                .get_outgoing_edges_with_label(file_node_id, "DEFINES")
-            {
+            for defines_edge_id in self.view_outgoing_edges_with_label(file_node_id, "DEFINES") {
                 let symbol_node_id = self.db.get_edge_target(defines_edge_id).map_err(|error| {
                     AdapterError::ReadBack {
                         record_id: repository_id.to_owned(),
@@ -2464,8 +2805,7 @@ impl EmbeddedAletheiaSink {
                     }
                 })?;
                 let symbol =
-                    self.db
-                        .get_node(symbol_node_id)
+                    self.view_node(symbol_node_id)
                         .map_err(|error| AdapterError::ReadBack {
                             record_id: repository_id.to_owned(),
                             message: error.to_string(),
@@ -2545,8 +2885,7 @@ impl EmbeddedAletheiaSink {
         let mut deleted = std::collections::BTreeSet::new();
         for &tombstone_node_id in self.tombstone_ids.values() {
             let node = self
-                .db
-                .get_node(tombstone_node_id)
+                .view_node(tombstone_node_id)
                 .map_err(|e| read_back_error("active_deleted_ids", e.to_string()))?;
             let Some(deleted_id) = optional_str_property(
                 "active_deleted_ids",
@@ -2577,8 +2916,7 @@ impl EmbeddedAletheiaSink {
         let mut suppressed = std::collections::BTreeSet::new();
         for &tombstone_node_id in self.tombstone_ids.values() {
             let node = self
-                .db
-                .get_node(tombstone_node_id)
+                .view_node(tombstone_node_id)
                 .map_err(|e| read_back_error("active_eviction_tombstoned_ids", e.to_string()))?;
             let Some(tombstone_id) = optional_str_property(
                 "active_eviction_tombstoned_ids",
@@ -2652,8 +2990,7 @@ impl EmbeddedAletheiaSink {
             return Ok(false);
         };
         let node = self
-            .db
-            .get_node(tombstone_node_id)
+            .view_node(tombstone_node_id)
             .map_err(|e| read_back_error(tombstone_record_id, e.to_string()))?;
         let Some(deleted_id) = optional_str_property(
             tombstone_record_id,
@@ -2693,8 +3030,7 @@ impl EmbeddedAletheiaSink {
                 continue;
             }
             let node = self
-                .db
-                .get_node(tombstone_node_id)
+                .view_node(tombstone_node_id)
                 .map_err(|e| read_back_error("has_non_codegraph_records", e.to_string()))?;
             let Some(deleted_id) = optional_str_property(
                 "has_non_codegraph_records",
@@ -2710,11 +3046,10 @@ impl EmbeddedAletheiaSink {
             }
         }
         // Also check edge records (evidence links can carry agent_memory:v1: IDs).
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|e| read_back_error("has_non_codegraph_records", e.to_string()))?;
                 let Some(edge_id_str) = optional_str_property(
                     "has_non_codegraph_records",
@@ -2744,10 +3079,7 @@ impl EmbeddedAletheiaSink {
             return Ok(false);
         };
 
-        for contains_edge_id in self
-            .db
-            .get_outgoing_edges_with_label(commit_node_id, "CONTAINS")
-        {
+        for contains_edge_id in self.view_outgoing_edges_with_label(commit_node_id, "CONTAINS") {
             let change_node_id = self.db.get_edge_target(contains_edge_id).map_err(|error| {
                 AdapterError::ReadBack {
                     record_id: commit_id.to_owned(),
@@ -2755,8 +3087,7 @@ impl EmbeddedAletheiaSink {
                 }
             })?;
             let change =
-                self.db
-                    .get_node(change_node_id)
+                self.view_node(change_node_id)
                     .map_err(|error| AdapterError::ReadBack {
                         record_id: commit_id.to_owned(),
                         message: error.to_string(),
@@ -2765,9 +3096,7 @@ impl EmbeddedAletheiaSink {
                 continue;
             }
 
-            for changed_edge_id in self
-                .db
-                .get_incoming_edges_with_label(change_node_id, "CHANGED_IN")
+            for changed_edge_id in self.view_incoming_edges_with_label(change_node_id, "CHANGED_IN")
             {
                 let symbol_node_id = self.db.get_edge_source(changed_edge_id).map_err(|error| {
                     AdapterError::ReadBack {
@@ -2776,8 +3105,7 @@ impl EmbeddedAletheiaSink {
                     }
                 })?;
                 let symbol =
-                    self.db
-                        .get_node(symbol_node_id)
+                    self.view_node(symbol_node_id)
                         .map_err(|error| AdapterError::ReadBack {
                             record_id: commit_id.to_owned(),
                             message: error.to_string(),
@@ -2857,14 +3185,13 @@ impl GraphSink for EmbeddedAletheiaSink {
 
 impl EmbeddedAletheiaSink {
     fn rebuild_lookup_indexes(&mut self) -> AdapterResult<()> {
-        for node_id in self.db.get_all_node_ids() {
+        for node_id in self.view_node_ids() {
             self.index_stored_node(node_id, "embedded-store")?;
             // Rebuild edge_seqs: track the latest egregore_seq stored on each edge.
             // A higher seq means the edge was written later than something with a lower seq.
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|e| read_back_error("rebuild_lookup_indexes", e.to_string()))?;
                 let Some(id) = optional_str_property(
                     "rebuild_lookup_indexes",
@@ -2901,8 +3228,7 @@ impl EmbeddedAletheiaSink {
             self.tombstone_ids.values().copied().collect();
         for tombstone_node_id in tombstone_node_ids {
             let node = self
-                .db
-                .get_node(tombstone_node_id)
+                .view_node(tombstone_node_id)
                 .map_err(|e| read_back_error("rebuild_lookup_indexes", e.to_string()))?;
             let Some(seq_str) = optional_str_property(
                 "rebuild_lookup_indexes",
@@ -2928,8 +3254,7 @@ impl EmbeddedAletheiaSink {
         error_record_id: &str,
     ) -> AdapterResult<()> {
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| read_back_error(error_record_id, error.to_string()))?;
         let Some(record_id) = optional_str_property(
             error_record_id,
@@ -3492,8 +3817,7 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<()> {
         let id = record.id().to_owned();
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| AdapterError::ReadBack {
                 record_id: id.clone(),
                 message: error.to_string(),
@@ -3530,8 +3854,7 @@ impl EmbeddedAletheiaSink {
             return None;
         };
         let node_id = self.node_id_for_observation(id, temporal.as_ref())?;
-        self.db
-            .get_node(node_id)
+        self.view_node(node_id)
             .ok()?
             .get_property("embedding")
             .and_then(::aletheiadb::PropertyValue::as_vector)
@@ -3569,8 +3892,7 @@ impl EmbeddedAletheiaSink {
         };
 
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| read_back_error(id, error.to_string()))?;
         if node
             .get_property("embedding")
@@ -3591,8 +3913,7 @@ impl EmbeddedAletheiaSink {
             })?;
 
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| read_back_error(id, error.to_string()))?;
         if node
             .get_property("embedding")
@@ -3636,8 +3957,7 @@ impl EmbeddedAletheiaSink {
                 continue;
             };
             let node = self
-                .db
-                .get_node(node_id)
+                .view_node(node_id)
                 .map_err(|error| read_back_error(id, error.to_string()))?;
             let Some(vector) = node
                 .get_property("embedding")
@@ -3678,8 +3998,7 @@ impl EmbeddedAletheiaSink {
         let mut vectors = Vec::new();
         for node in self.reembed_candidate_nodes()? {
             let stored = self
-                .db
-                .get_node(node.node_id)
+                .view_node(node.node_id)
                 .map_err(|error| read_back_error(&node.record_id, error.to_string()))?;
             let Some(vector) = stored
                 .get_property("embedding")
@@ -3887,8 +4206,7 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<()> {
         let id = record.id().to_owned();
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| AdapterError::ReadBack {
                 record_id: id.clone(),
                 message: error.to_string(),
@@ -4201,11 +4519,10 @@ impl EmbeddedAletheiaSink {
     /// the affected chunk to per-record writes.
     fn build_edge_index(&self) -> AdapterResult<BTreeMap<String, Vec<::aletheiadb::EdgeId>>> {
         let mut index: BTreeMap<String, Vec<::aletheiadb::EdgeId>> = BTreeMap::new();
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|error| read_back_error("bulk-edge-index", error.to_string()))?;
                 if let Some(record_id) = optional_str_property(
                     "bulk-edge-index",
@@ -4714,13 +5031,12 @@ impl EmbeddedAletheiaSink {
         deadline: Option<Instant>,
     ) -> AdapterResult<Option<::aletheiadb::EdgeId>> {
         let mut found = None;
-        for node_id in self.db.get_all_node_ids() {
+        for node_id in self.view_node_ids() {
             check_read_deadline(record_id, deadline)?;
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 check_read_deadline(record_id, deadline)?;
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|error| read_back_error(record_id, error.to_string()))?;
                 if optional_str_property(
                     record_id,
@@ -4780,11 +5096,10 @@ impl EmbeddedAletheiaSink {
         expected: &GraphRecord,
     ) -> AdapterResult<ExpectedRecordState> {
         let mut saw_same_id = false;
-        for node_id in self.db.get_all_node_ids() {
-            for edge_id in self.db.get_outgoing_edges(node_id) {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
                 let edge = self
-                    .db
-                    .get_edge(edge_id)
+                    .view_edge(edge_id)
                     .map_err(|error| read_back_error(record_id, error.to_string()))?;
                 if optional_str_property(
                     record_id,
@@ -4819,8 +5134,7 @@ impl EmbeddedAletheiaSink {
         node_id: ::aletheiadb::NodeId,
     ) -> AdapterResult<GraphRecord> {
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| read_back_error(record_id, error.to_string()))?;
         let id =
             required_str_property(record_id, "codegraph_id", node.get_property("codegraph_id"))?;
@@ -5557,8 +5871,7 @@ impl EmbeddedAletheiaSink {
         node_id: ::aletheiadb::NodeId,
     ) -> AdapterResult<GraphRecord> {
         let node = self
-            .db
-            .get_node(node_id)
+            .view_node(node_id)
             .map_err(|error| read_back_error(record_id, error.to_string()))?;
         let id =
             required_str_property(record_id, "codegraph_id", node.get_property("codegraph_id"))?;
@@ -5624,8 +5937,7 @@ impl EmbeddedAletheiaSink {
         edge_id: ::aletheiadb::EdgeId,
     ) -> AdapterResult<GraphRecord> {
         let edge = self
-            .db
-            .get_edge(edge_id)
+            .view_edge(edge_id)
             .map_err(|error| read_back_error(record_id, error.to_string()))?;
         let id =
             required_str_property(record_id, "codegraph_id", edge.get_property("codegraph_id"))?;
@@ -5771,6 +6083,28 @@ fn identity_payload_is_local(payload: &crate::ir::RepositoryIdentityPayload) -> 
         }
         IdentitySource::OperatorOverride => false,
     }
+}
+
+/// Converts a caller's transaction-time instant into the engine commit-clock
+/// cutoff a bi-temporal read compares against.
+///
+/// `AletheiaDB` commit timestamps are hybrid logical clocks: whole
+/// microseconds plus a logical counter that orders commits inside one
+/// microsecond. The cutoff keeps the instant's microsecond and takes the
+/// HIGHEST logical value, so "as of T" includes every commit whose wall clock
+/// is at or before T — never a prefix of the commits that share T's
+/// microsecond. Sub-microsecond precision in `as_of` is truncated (the engine
+/// clock cannot resolve it). An instant past the engine's maximum valid
+/// timestamp clamps to that maximum, which reads the whole store.
+#[must_use]
+pub fn commit_clock_cutoff(as_of: DateTime<Utc>) -> ::aletheiadb::Timestamp {
+    let micros = as_of
+        .timestamp_micros()
+        .min(::aletheiadb::core::temporal::MAX_VALID_TIMESTAMP);
+    ::aletheiadb::Timestamp::new(micros, u32::MAX).unwrap_or_else(|_| {
+        // Unreachable: `micros` was clamped to the validated maximum above.
+        ::aletheiadb::Timestamp::from(::aletheiadb::core::temporal::MAX_VALID_TIMESTAMP)
+    })
 }
 
 fn read_back_error(record_id: &str, message: impl Into<String>) -> AdapterError {
@@ -8608,6 +8942,241 @@ mod tests {
         assert!(
             hits.iter().all(|hit| hit.record_id != obs_id),
             "retracted records must not surface through the vector lane: {hits:?}"
+        );
+    }
+
+    /// A pin taken between two commits, separated from both by a real gap on
+    /// the engine's commit clock (HLC wall-clock microseconds).
+    fn pin_between_commits() -> DateTime<Utc> {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let pin = Utc::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        pin
+    }
+
+    fn semantic_ids(matches: &[SemanticMatch]) -> Vec<String> {
+        matches.iter().map(|m| m.record_id.clone()).collect()
+    }
+
+    #[test]
+    fn commit_clock_cutoff_includes_every_commit_in_the_pinned_microsecond() {
+        let at = DateTime::parse_from_rfc3339("2026-12-01T00:00:00.123456789Z")
+            .expect("valid instant")
+            .with_timezone(&Utc);
+        let cutoff = commit_clock_cutoff(at);
+        assert_eq!(cutoff.wallclock(), at.timestamp_micros());
+        assert_eq!(
+            cutoff.logical(),
+            u32::MAX,
+            "the cutoff must sort after every commit sharing its microsecond"
+        );
+        let same_micro_commit =
+            ::aletheiadb::Timestamp::new(at.timestamp_micros(), 7).expect("valid commit timestamp");
+        assert!(same_micro_commit <= cutoff);
+        let next_micro_commit = ::aletheiadb::Timestamp::new(at.timestamp_micros() + 1, 0)
+            .expect("valid commit timestamp");
+        assert!(next_micro_commit > cutoff);
+
+        let far_future = DateTime::<Utc>::MAX_UTC;
+        assert_eq!(
+            commit_clock_cutoff(far_future).wallclock(),
+            ::aletheiadb::core::temporal::MAX_VALID_TIMESTAMP.min(far_future.timestamp_micros()),
+            "an instant past the engine maximum clamps instead of failing"
+        );
+    }
+
+    #[test]
+    fn as_of_view_hides_records_committed_after_the_pin() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("as-of-view-store");
+        let early_id = stable_id(&["node", "symbol", "src/lib.rs", "as-of-early"]);
+        let late_id = stable_id(&["node", "symbol", "src/lib.rs", "as-of-late"]);
+        let before_anything = Utc::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let pin = {
+            let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store should open");
+            sink.write_record(&current_symbol_record(&early_id, "early symbol", 20))
+                .expect("early symbol should write");
+            let pin = pin_between_commits();
+            sink.write_record(&current_symbol_record(&late_id, "late symbol", 20))
+                .expect("late symbol should write");
+            pin
+        };
+
+        let ids_at = |at: DateTime<Utc>| -> BTreeSet<String> {
+            EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, at)
+                .expect("as-of view should open")
+                .read_all_records()
+                .expect("as-of view should read")
+                .iter()
+                .map(|record| record.id().to_owned())
+                .collect()
+        };
+        let at_pin = ids_at(pin);
+        assert!(at_pin.contains(&early_id), "{at_pin:?}");
+        assert!(
+            !at_pin.contains(&late_id),
+            "a record committed after the pin must be invisible: {at_pin:?}"
+        );
+        assert!(ids_at(before_anything).is_empty());
+
+        let now: BTreeSet<String> = EmbeddedAletheiaSink::open_unleased(&data_dir)
+            .expect("store should reopen")
+            .read_all_records()
+            .expect("store should read")
+            .iter()
+            .map(|record| record.id().to_owned())
+            .collect();
+        assert!(now.contains(&early_id) && now.contains(&late_id));
+    }
+
+    /// The temporal vector index (`AletheiaDB` 0.3.0) is rebuilt from history on
+    /// a REOPENED store, so an as-of search answers for the past of a store
+    /// that was written by an earlier process.
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn as_of_semantic_search_ranks_the_vectors_the_store_held_at_the_pin() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("as-of-semantic-store");
+        let early_id = stable_id(&["node", "symbol", "src/lib.rs", "semantic-early"]);
+        let late_id = stable_id(&["node", "symbol", "src/lib.rs", "semantic-late"]);
+        let early = current_symbol_record(&early_id, "early semantic symbol", 20);
+        let late = current_symbol_record(&late_id, "late semantic symbol", 20);
+        let mut vectors = EmbeddingVectorMap::new();
+        vectors.insert(
+            EmbeddingVectorKey::from_record(&early).expect("symbol should be embeddable"),
+            vec![1.0, 0.0],
+        );
+        vectors.insert(
+            EmbeddingVectorKey::from_record(&late).expect("symbol should be embeddable"),
+            vec![0.9, 0.1],
+        );
+        let (before_anything, pin) = {
+            let before_anything = Utc::now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let mut sink = EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, 2)
+                .expect("semantic store should open");
+            sink.write_record(&early)
+                .expect("early symbol should write");
+            let pin = pin_between_commits();
+            sink.write_record(&late).expect("late symbol should write");
+            sink.persist_indexes().expect("indexes should persist");
+            (before_anything, pin)
+        };
+
+        let current = EmbeddedAletheiaSink::open_unleased(&data_dir)
+            .expect("store should reopen")
+            .semantic_search(&[1.0, 0.0], 10)
+            .expect("current-state search should run");
+        assert_eq!(semantic_ids(&current), vec![early_id.clone(), late_id]);
+
+        let view = EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, pin)
+            .expect("as-of view should open");
+        assert!(view.view_has_embedded_nodes());
+        let report = view
+            .enable_temporal_embedding_index()
+            .expect("temporal index should rebuild from history");
+        assert!(report.snapshots >= 1, "{report:?}");
+        let outcome = view
+            .semantic_search_inner(&[1.0, 0.0], 10)
+            .expect("as-of search should run");
+        assert!(outcome.raw_hits);
+        assert_eq!(
+            semantic_ids(&outcome.matches),
+            vec![early_id],
+            "only the vector the store held at the pin may rank"
+        );
+        // Re-enabling with the same config is a no-op upstream, and the
+        // rebuild is deterministic: the same pin answers identically.
+        view.enable_temporal_embedding_index()
+            .expect("re-enable should be idempotent");
+        let again = view
+            .semantic_search_inner(&[1.0, 0.0], 10)
+            .expect("as-of search should rerun");
+        assert_eq!(semantic_ids(&again.matches), semantic_ids(&outcome.matches));
+
+        let empty = EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, before_anything)
+            .expect("as-of view should open");
+        assert!(
+            !empty.view_has_embedded_nodes(),
+            "nothing was embedded before the first commit"
+        );
+    }
+
+    /// A record retracted AFTER the pin was live at the pin: the as-of lane
+    /// must still rank it, while the current-state lane excludes it.
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn as_of_semantic_search_sees_records_tombstoned_after_the_pin() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("as-of-retraction-store");
+        let obs_id = crate::ir::agent_memory_stable_id(&["node", "observation", "sess-asof", "0"]);
+        let mut obs = GraphRecord::node(
+            obs_id.clone(),
+            NodeKind::Observation,
+            None,
+            None,
+            Some("obs".to_owned()),
+            "agent observation".to_owned(),
+        );
+        if let GraphRecord::Node {
+            ref mut schema_version,
+            ref mut text,
+            ..
+        } = obs
+        {
+            *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
+            *text = Some("the parser silently skips empty input".to_owned());
+        }
+        let mut vectors = EmbeddingVectorMap::new();
+        vectors.insert(
+            EmbeddingVectorKey::from_record(&obs).expect("observation should be embeddable"),
+            vec![1.0, 0.0],
+        );
+        let pin = {
+            let mut sink = EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, 2)
+                .expect("semantic store should open");
+            sink.write_record(&obs).expect("observation should write");
+            let pin = pin_between_commits();
+            let records = sink.read_all_records().expect("store should read");
+            let request = crate::forget::ForgetRequest {
+                handle: obs_id.clone(),
+                reason: "false claim about parser behavior".to_owned(),
+                retracted_by: "op-1".to_owned(),
+                transaction_time: Some("2026-07-01T00:00:00Z".to_owned()),
+            };
+            let crate::forget::ForgetOutcome::Retracted {
+                records: generated, ..
+            } = crate::forget::retract_from_records(&records, &request)
+                .expect("observation should retract")
+            else {
+                panic!("expected a Retracted outcome");
+            };
+            for record in &generated {
+                sink.write_record(record)
+                    .expect("retraction records should write");
+            }
+            sink.persist_indexes().expect("indexes should persist");
+            pin
+        };
+
+        let current = EmbeddedAletheiaSink::open_unleased(&data_dir)
+            .expect("store should reopen")
+            .semantic_search(&[1.0, 0.0], 5)
+            .expect("current-state search should run");
+        assert!(!semantic_ids(&current).contains(&obs_id));
+
+        let view = EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, pin)
+            .expect("as-of view should open");
+        view.enable_temporal_embedding_index()
+            .expect("temporal index should rebuild from history");
+        let outcome = view
+            .semantic_search_inner(&[1.0, 0.0], 5)
+            .expect("as-of search should run");
+        assert_eq!(
+            semantic_ids(&outcome.matches),
+            vec![obs_id],
+            "the record was live at the pin; its later retraction must not reach back"
         );
     }
 

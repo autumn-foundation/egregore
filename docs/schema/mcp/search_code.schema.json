@@ -4,7 +4,7 @@
   "description": "Semantic code search over the embedded vector index: the same ranked matches as `eg query semantic`, with the embedding-provenance envelope and the confidence verdict (issue #182).",
   "properties": {
     "compatibility_note": {
-      "description": "Discloses the daemon-path embedding compatibility caveat (issue #104).",
+      "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does.",
       "type": "string"
     },
     "confidence": {
@@ -213,6 +213,31 @@
     "query": {
       "description": "The natural-language query, echoed verbatim.",
       "type": "string"
+    },
+    "tx_as_of": {
+      "additionalProperties": true,
+      "description": "Present only when the call named `tx_as_of`: the transaction-time disclosure (instant normalized to UTC microseconds, `store_commit_clock`, temporal snapshot count, disclaimer), identical to the leading `as_of` line of `eg query semantic --tx-as-of`.",
+      "properties": {
+        "clock": {
+          "const": "store_commit_clock"
+        },
+        "disclaimer": {
+          "type": "string"
+        },
+        "temporal_snapshots": {
+          "type": "integer"
+        },
+        "tx_as_of": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tx_as_of",
+        "clock",
+        "temporal_snapshots",
+        "disclaimer"
+      ],
+      "type": "object"
     }
   },
   "required": [

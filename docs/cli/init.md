@@ -52,7 +52,12 @@ no vectors; `query semantic` ranks the current tree.
 `--embed-model` selects the model with the same precedence as
 `eg ingest --embed`: `--embed-model` > `[embeddings].model` in
 `egregore.toml` > built-in default
-(`sentence-transformers/all-MiniLM-L6-v2`, 384 dimensions).
+(`sentence-transformers/all-MiniLM-L6-v2`, 384 dimensions). A model other than
+the built-in default must be available locally and records its full identity
+(see [`semantic-index-identity.md`](semantic-index-identity.md#one-model-one-identity-write-and-query-agree));
+one that is not is never downloaded — the embedding stage is skipped with its
+reason and the store is still built structurally (`status: partial`), exactly
+like any other embedding failure.
 
 ## History safety
 

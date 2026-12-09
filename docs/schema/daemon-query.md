@@ -65,7 +65,7 @@ All three fields are optional. Behaviour per field:
 | Field              | Status      | Effect |
 |--------------------|-------------|--------|
 | `valid_time`       | implemented | Restricts symbol results to records whose valid-time is ≤ the given instant |
-| `transaction_time` | implemented for `symbol_by_name` (issue #66) | Returns, per stable record ID, the version the store knew at or before the instant. On any other verb → HTTP 501 `not_implemented` |
+| `transaction_time` | implemented for `symbol_by_name` (issue #66) and `semantic_search` (#59/#53) | `symbol_by_name`: per stable record ID, the version the store knew at or before the instant. `semantic_search`: the ranking as the store knew it at the instant on its own commit clock (see the verb). On any other verb → HTTP 501 `not_implemented` |
 | `since`            | reserved    | Always returns HTTP 501 `not_implemented` |
 
 When `transaction_time` is set on `symbol_by_name`, the result adds a `tx_as_of`
@@ -129,9 +129,14 @@ Error responses follow the standard envelope in
 | `unknown_repository_selector` | 400 | `params.repo` matches no repository identity in the store (issue #67) |
 | `ambiguous_repository_selector` | 400 | `params.repo` matches more than one repository identity; ambiguity is never resolved implicitly. The error object carries a `candidates` array with every matching repository record ID so callers can retry with an exact selector (issue #67) |
 | `missing_semantic_index` | 422 | `semantic_search` against a store with no embedding index (re-ingest with `--embed`) |
+| `embedding_identity_unrecorded` | 422 | `semantic_search`: the index records no embedding-model identity, so compatibility is unverifiable (#59/#53, the #104 gate) |
+| `embedding_identity_ambiguous` | 422 | `semantic_search`: the index records more than one producing model |
+| `embedding_model_mismatch` | 422 | `semantic_search`: same dimension, different model than the one that built the index |
+| `semantic_index_absent_as_of` | 422 | `semantic_search` with `as_of.transaction_time`: the store held no embedded nodes at the instant |
+| `temporal_index_coverage_exceeded` | 422 | `semantic_search` with `as_of.transaction_time`: embedded nodes existed at the instant but the temporal vector index rebuilt from history holds no vectors there |
 | `semantic_index_unreadable` | 422 | `semantic_search` against a store whose embedding index EXISTS on disk but was skipped at load as corrupted or unreadable (issue #489). Distinct from `missing_semantic_index`: the store WAS embedded, so reporting it as never-embedded would answer a data-loss condition with a configuration one. The message names the index files found and points at a fresh `--data-dir` — re-embedding in place would overwrite them |
 | `incompatible_embedding_dimension` | 422 | `semantic_search` query vector width disagrees with the store's index |
-| `not_implemented`       | 501  | Reserved verb; `as_of.transaction_time` set on a verb other than `symbol_by_name`; `as_of.since` set; or `semantic_search` on a daemon built without the `embeddings` feature |
+| `not_implemented`       | 501  | Reserved verb; `as_of.transaction_time` set on a verb other than `symbol_by_name`/`semantic_search`; `as_of.since` set; `as_of.valid_time` on `semantic_search`; `as_of.transaction_time` on `semantic_search` over an encrypted store; or `semantic_search` on a daemon built without the `embeddings` feature |
 | `query_timeout`         | 408  | Budget `timeout_ms` elapsed |
 | `internal_error`        | 500  | Store read failed |
 
@@ -602,13 +607,38 @@ vector model, and ranking algorithm are unchanged (issues #58, #15 own those).
 
 **Params:**
 ```json
-{ "query_vector": [0.0123, -0.0481, ...], "limit": 10 }
+{ "query_vector": [0.0123, -0.0481, ...], "limit": 10,
+  "query_identity": { "provider": "...", "name": "...", "version": "...", "dim": 384, "content_hash": "..." } }
 ```
 
 | Field          | Type    | Required | Notes |
 |----------------|---------|----------|-------|
 | `query_vector` | [number]| yes      | Dense query embedding. Non-empty; all entries finite. Width must equal the store's index dimensionality. |
 | `limit`        | u64     | no       | Result ceiling. Default 10, capped at 100; further bounded by `budget.max_results`. |
+| `query_identity` | object | no     | Identity of the embedder that produced `query_vector` (#59/#53). The daemon runs the embedded lane's #104 vector-space gate against it. `dim` must equal the vector length (else `bad_request`, field `params.query_identity`). Absent or `null`: the daemon assumes the built-in default model at the vector's width and the result says `query_identity_basis: "assumed_default"` (`"declared"` otherwise). |
+
+**Identity gate (#59/#53, issue #104):** before ranking, the daemon classifies
+the store's vector index against `query_identity` exactly as
+`eg query semantic` does — absent, unreadable, dimension mismatch, no recorded
+identity, several recorded identities, or same-dimension different model — and
+refuses every incompatible case (see Diagnostics). Every such refusal carries
+`error.details`: the embedded lane's own refusal object (`code` in the #104
+vocabulary, `message`, `remedy`, and the allow-listed identity fields), so a
+client can render exactly what the local CLI prints.
+
+**Transaction time (#59/#53):** with `as_of.transaction_time` (RFC 3339), the
+daemon answers as the store knew itself at that instant on its own commit
+clock, the same lane as `eg query semantic --tx-as-of`. Under its read lock it
+persists its indexes and copies the store to a private directory (the
+temporal vector index persists a sidecar that must never land in the served
+store), then ranks against the temporal index's snapshot at the instant and
+reads rows, tombstones, repository attribution, and the recorded identity as of
+the instant — so a store re-embedded since then answers its past for the model
+that built it. The result adds
+`"tx_as_of": {"tx_as_of","clock":"store_commit_clock","temporal_snapshots","disclaimer"}`.
+Each call pays a store copy plus an in-memory index rebuild: send a larger
+`budget.timeout_ms` (the CLI and MCP send 25 000). Writes wait while the copy
+is taken. Encrypted stores are refused with `not_implemented`.
 
 To obtain `query_vector`, embed the query text with the same default local
 model used by ingest (`sentence-transformers/all-MiniLM-L6-v2`). The
@@ -670,7 +700,15 @@ returned rows. Full semantics in [`docs/cli/query.md`](../cli/query.md)
 | `query_vector` not an array / empty / non-finite; `limit` not an integer | `bad_request` | 400 |
 | Store has no embedding index | `missing_semantic_index` | 422 |
 | Embedding index present on disk but skipped at load | `semantic_index_unreadable` | 422 |
-| `query_vector` width ≠ index dimensionality | `incompatible_embedding_dimension` | 422 |
+| `query_vector` width ≠ index dimensionality (or the recorded identity contradicts the index) | `incompatible_embedding_dimension` | 422 |
+| Index records no model identity | `embedding_identity_unrecorded` | 422 |
+| Index records several models | `embedding_identity_ambiguous` | 422 |
+| Same dimension, different model | `embedding_model_mismatch` | 422 |
+| `query_identity` malformed or its `dim` ≠ vector width | `bad_request` | 400 |
+| `as_of.transaction_time` malformed | `bad_request` (field `as_of.transaction_time`) | 400 |
+| Nothing embedded at the `transaction_time` instant | `semantic_index_absent_as_of` | 422 |
+| Temporal index cannot reach the instant | `temporal_index_coverage_exceeded` | 422 |
+| `as_of.valid_time` set; or `transaction_time` on an encrypted store | `not_implemented` | 501 |
 | Budget `timeout_ms` elapsed | `query_timeout` | 408 |
 | Missing/invalid bearer token | `unauthorized` | 401 |
 | Daemon built without the `embeddings` feature | `not_implemented` | 501 |

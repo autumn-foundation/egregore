@@ -1137,6 +1137,17 @@ fn replay_commit_sources(
                 replay_unparseable_diagnostic(repository_id, commit, path, graph);
                 continue;
             }
+            Err(CodegraphError::SyntaxTooDeep { .. }) => {
+                replay_skip_diagnostic(
+                    repository_id,
+                    commit,
+                    path,
+                    graph,
+                    "syntax_too_deep",
+                    crate::SYNTAX_TOO_DEEP_SUMMARY,
+                );
+                continue;
+            }
             Err(error) => return Err(error),
         };
         if !facts.is_empty() {
