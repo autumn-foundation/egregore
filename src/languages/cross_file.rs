@@ -3427,6 +3427,14 @@ struct DefinitionIndex<'facts> {
     /// Empty when no helper needed reassignment, in which case partitioning is
     /// exactly the path-derived [`crate_root_id`] behavior.
     aux_helper_roots: BTreeMap<String, String>,
+    /// Path-derived [`crate_root_id`] of every definition's file, computed
+    /// once per distinct path at build time. Candidate filtering compares a
+    /// definition's crate root once per (call site, candidate) pair, and
+    /// recomputing it there (a path split plus allocations per call) was
+    /// ~8.7% of an `eg scan` of ripgrep. Values are exactly
+    /// [`crate_root_id`]; the aux-helper remap is still applied on top by
+    /// [`Self::definition_crate_root`].
+    path_crate_roots: BTreeMap<&'facts str, String>,
 }
 
 impl<'facts> DefinitionIndex<'facts> {
@@ -3559,6 +3567,16 @@ impl<'facts> DefinitionIndex<'facts> {
             }
         }
 
+        let mut path_crate_roots: BTreeMap<&str, String> = BTreeMap::new();
+        for facts in facts_by_file.values() {
+            for definition in &facts.definitions {
+                let path = definition.repo_relative_path.as_str();
+                if !path_crate_roots.contains_key(path) {
+                    path_crate_roots.insert(path, crate_root_id(path));
+                }
+            }
+        }
+
         Self {
             by_simple_name,
             block_locals_by_name,
@@ -3566,7 +3584,18 @@ impl<'facts> DefinitionIndex<'facts> {
             crate_name_roots,
             impl_index,
             aux_helper_roots,
+            path_crate_roots,
         }
+    }
+
+    /// The path-derived [`crate_root_id`] of `path`, read from the build-time
+    /// table when `path` holds an indexed definition (always true for a pool
+    /// candidate) and computed otherwise.
+    fn path_crate_root(&self, path: &str) -> Cow<'_, str> {
+        self.path_crate_roots.get(path).map_or_else(
+            || Cow::Owned(crate_root_id(path)),
+            |root| Cow::Borrowed(root.as_str()),
+        )
     }
 
     /// The crate root a definition partitions under for call-target
@@ -3577,7 +3606,7 @@ impl<'facts> DefinitionIndex<'facts> {
         self.aux_helper_roots
             .get(&definition.repo_relative_path)
             .map_or_else(
-                || Cow::Owned(crate_root_id(&definition.repo_relative_path)),
+                || self.path_crate_root(&definition.repo_relative_path),
                 |root| Cow::Borrowed(root.as_str()),
             )
     }
@@ -3728,7 +3757,7 @@ impl<'facts> DefinitionIndex<'facts> {
             .copied()
             .filter(|definition| {
                 definition.symbol_kind == "method"
-                    && crate_root_id(&definition.repo_relative_path) == caller_crate_root
+                    && self.path_crate_root(&definition.repo_relative_path) == caller_crate_root
                     && definition.match_segments.len() >= 2
                     && implementors.contains(
                         definition.match_segments[definition.match_segments.len() - 2].as_str(),
@@ -5573,6 +5602,54 @@ mod tests {
         assert_eq!(index.definition_crate_root(helper_def), "test:it");
         let lib_def = &facts["src/lib.rs"].definitions[0];
         assert_eq!(index.definition_crate_root(lib_def), "lib");
+    }
+
+    #[test]
+    fn precomputed_crate_roots_match_crate_root_id_for_every_layout() {
+        // The build-time path -> crate-root table (Bolt perf) must agree with
+        // `crate_root_id` for every Cargo layout, including workspace
+        // prefixes (#440), and the aux-helper remap (#475) must still win.
+        let paths = [
+            "src/lib.rs",
+            "src/foo/bar.rs",
+            "src/bin/tool.rs",
+            "src/bin/tool/helper.rs",
+            "examples/demo.rs",
+            "tests/it.rs",
+            "tests/common/mod.rs",
+            "benches/perf.rs",
+            "build.rs",
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/tests/it.rs",
+            "crates/beta-gamma/build.rs",
+            "odd/place.rs",
+        ];
+        let facts: BTreeMap<String, FileFacts> = paths
+            .iter()
+            .map(|path| {
+                (
+                    (*path).to_owned(),
+                    FileFacts {
+                        definitions: vec![definition(path, "function", path, &["f"])],
+                        ..FileFacts::default()
+                    },
+                )
+            })
+            .collect();
+        let remap = BTreeMap::from([("tests/common/mod.rs".to_owned(), "test:it".to_owned())]);
+        let index = DefinitionIndex::build(&facts, remap);
+        for path in paths {
+            let def = &facts[path].definitions[0];
+            assert_eq!(index.path_crate_root(path), crate_root_id(path), "{path}");
+            let expected = if path == "tests/common/mod.rs" {
+                "test:it".to_owned()
+            } else {
+                crate_root_id(path)
+            };
+            assert_eq!(index.definition_crate_root(def), expected, "{path}");
+        }
+        // A path holding no indexed definition still resolves (computed).
+        assert_eq!(index.path_crate_root("src/bin/other.rs"), "bin:other");
     }
 
     #[test]

@@ -62,3 +62,40 @@ increase is the per-body hash sets. `emit_reference_edges` falls from 18.8% to
 Next candidates by inclusive share on ripgrep: `cross_file::DefinitionIndex::candidates`
 (8.7%, most of it collecting candidate `Vec`s) and `cross_file::crate_root_id`
 (7.8%). Not investigated in this change.
+
+## Baseline: per-candidate crate-root recomputation (trunk `83195d2`)
+
+Same harness, re-measured on trunk `83195d2` (after #521 and later trunk work).
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | graph_sha256 |
+|---|---|---|---|---|---|
+| ripgrep | 47,427 | 9,634,342,476 | 6,497,195 | 1,927,539,503 | `4c6beaff…00f3` |
+| serde_json | 11,864 | 3,444,763,750 | 1,630,988 | 571,772,282 | `156da411…5a42` |
+
+Where the cost goes now (ripgrep, inclusive Ir): `cross_file::DefinitionIndex::candidates`
+9.85%, of which `cross_file::crate_root_id` is 8.72% (211,418 calls from the
+candidate filter closures, each splitting the definition's path into owned
+segments and formatting a fresh `String`). The definition set is fixed once the
+index is built, so the same few hundred paths are re-derived on every
+(call site, candidate) pair.
+
+## After: crate-root table built once per `DefinitionIndex`
+
+Same harness, same machine and session. `DefinitionIndex::build` computes the
+path-derived `crate_root_id` once per distinct definition file and the candidate
+filters (`definition_crate_root`, trait-dispatch confinement) read it from that
+table. Values are exactly `crate_root_id`, and the aux-helper remap (#475) still
+wins (pinned by `precomputed_crate_roots_match_crate_root_id_for_every_layout`).
+
+| Workload | Ir before | Ir after | Δ Ir | Allocs before | Allocs after | Δ allocs | Δ bytes | graph_sha256 |
+|---|---|---|---|---|---|---|---|---|
+| ripgrep | 9,634,342,476 | 8,894,684,263 | −7.68% | 6,497,195 | 3,799,639 | −41.5% | −3.2% | unchanged (`4c6beaff…00f3`) |
+| serde_json | 3,444,763,750 | 3,441,390,888 | −0.10% | 1,630,988 | 1,589,387 | −2.6% | −0.2% | unchanged (`156da411…5a42`) |
+
+serde_json makes few qualified-path calls (the filter that re-derived roots), so
+it barely moves; the gain scales with `Path`/trait-dispatch call sites times
+same-named candidates. Peak heap is unchanged on both.
+
+`DefinitionIndex::candidates` falls from 9.85% to 2.20% inclusive of the ripgrep
+scan; `crate_root_id` calls drop from 211,418 under the candidate filters to the
+~100 table builds (one per distinct definition file).
