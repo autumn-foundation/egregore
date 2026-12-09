@@ -395,9 +395,10 @@ the `embeddings` feature or the model failed to load), plus the daemon codes
 ### 4.8 `symbol_at`
 
 Temporal symbol lookup (issue #181) — the temporal counterpart to
-`symbol_context`, mirroring `eg query symbol --at` / `--as-of`. Looks up a
-symbol's state at a Git commit or as of a valid-time instant and returns the
-citable row for that version.
+`symbol_context`, mirroring `eg query symbol --at` / `--as-of` /
+`--tx-as-of`. Looks up a symbol's state at a Git commit, as of a valid-time
+instant, or as the store knew it at a transaction-time instant, and returns
+the citable row for that version.
 
 **Inputs**
 
@@ -405,7 +406,8 @@ citable row for that version.
 |---|---|---|---|
 | `symbol_name` | string | yes | Symbol name; must be non-empty. An empty name is rejected with the stable `missing_argument` envelope before any daemon is contacted |
 | `commit` | string | one of | A Git commit: full SHA or unique prefix, as with `--at`. Exactly one of `commit` / `as_of` is required — both, or neither, is a `bad_request` parameter error |
-| `as_of` | string | one of | An RFC 3339 valid-time instant, as with `--as-of`. Malformed instants are rejected with `invalid_timestamp` |
+| `as_of` | string | one of | An RFC 3339 valid-time instant, as with `--as-of`. Malformed instants are rejected with `invalid_timestamp`. With `tx_as_of`, the optional valid-time axis of the bitemporal view |
+| `tx_as_of` | string | no | An RFC 3339 transaction-time instant, as with `eg query symbol --tx-as-of`: the store's view of the symbol then. Alone, or with `as_of`; with `commit` → `unsupported_combination`. Malformed → `invalid_timestamp` (field `tx_as_of`) before any daemon contact |
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
 
@@ -415,7 +417,7 @@ citable row for that version.
 |---|---|---|---|
 | `ok` | `true` | stable | |
 | `symbol_name` | string | stable | The looked-up symbol name, echoed verbatim |
-| `selector` | object | stable | The validated temporal selector, echoed verbatim: `kind` (`commit` \| `as_of`) + `value` |
+| `selector` | object | stable | The validated temporal selector, echoed verbatim: `kind` (`commit` \| `as_of` \| `tx_as_of`) + `value`; for `tx_as_of` also `valid_time` (the `as_of` instant, or null) |
 | `symbol` | object | stable | The citable symbol-version row — see below |
 | `symbol.record_id` | string | stable | Byte-identical to `eg query symbol --at` / `--as-of` |
 | `symbol.name` | string | stable | Byte-identical to the CLI row |
@@ -424,6 +426,9 @@ citable row for that version.
 | `symbol.span` | object \| null | stable | Source span handle, byte-identical to the CLI row |
 | `symbol.git_commit` | string \| null | stable | Byte-identical to the CLI row |
 | `symbol.valid_time` | string \| null | stable | The instant this version is valid as of (RFC 3339), from the temporal metadata — the additive temporal field the CLI `SymbolResult` row also carries as of issue #181 |
+| `symbol.transaction_time` | string \| null | stable | `tx_as_of` only: the selected version's transaction-time handle, byte-identical to `eg query symbol --tx-as-of` |
+| `symbol.repository_id` | string | stable | `tx_as_of` only, when attributed: the owning `Repository` record ID |
+| `diagnostics` | array | stable | `tx_as_of` only: the transaction-time resolver's `{code, message}` diagnostics, identical to `eg query symbol --tx-as-of` |
 | `freshness` | object | stable | §6 |
 
 Rows are redaction-safe: bounded handles only — no raw source text,
@@ -431,9 +436,9 @@ summaries, or payload bytes appear anywhere.
 
 **Errors** — see §5.8: `missing_argument` (empty `symbol_name`),
 `bad_request` (both or neither of `commit` / `as_of` supplied),
-`invalid_timestamp` (malformed `as_of`), `not_implemented` (a `tx_as_of`
-selector — the transaction-time axis currently covers `eg query symbol`
-only), `ambiguous_commit_prefix` (the prefix matches more than one commit;
+`invalid_timestamp` (malformed `as_of` / `tx_as_of`; `field` names it on
+the `tx_as_of` path), `unsupported_combination` (`commit` + `tx_as_of`),
+`ambiguous_commit_prefix` (the prefix matches more than one commit;
 carries `commit_prefix` and `matching_commits`), `ambiguous_repository`
 (same-name collision across repositories, issue #67; carries
 `repositories` and `includes_unattributed_rows`), `no_match` (the symbol has
@@ -519,7 +524,7 @@ Every error shares one stable envelope:
 
 | Code | Meaning | Detail fields | When |
 |---|---|---|---|
-| `no_match` | Symbol/task not found | `symbol_name` or `id_or_handle` | The store is readable but the entity is absent — **not** an error in the store itself |
+| `no_match` | Symbol/task not found | `symbol_name` or `id_or_handle` (+ `diagnostics` on `symbol_at` with `tx_as_of`) | The store is readable but the entity is absent — **not** an error in the store itself |
 | `ambiguous_handle` | Handle matched >1 task | `handle`, `candidates` (array of IDs) | Caller must disambiguate |
 | `unsupported_handle` | Handle format unrecognized | `handle`, `message` | Caller bug |
 | `missing_argument` | Required argument empty | `field`, `message` | Caller bug |
@@ -527,10 +532,11 @@ Every error shares one stable envelope:
 | `daemon_stale` | Daemon metadata stale | `message` | **Store missing or unreadable** — restart the daemon |
 | `stale_handle` | Handle named only tombstoned records | `handle` | The entity was deleted — never silently treat as `no_match` |
 | `bad_request` | Parameter combination invalid | `message` | Caller bug — e.g. both/neither `commit` and `as_of` on `symbol_at` |
-| `invalid_timestamp` | RFC 3339 instant malformed | `message` (`field` on `search_code`) | Caller bug — `symbol_at` rejects the `as_of`, `search_code` the `tx_as_of`, before any daemon contact |
+| `unsupported_combination` | Selectors that cannot be combined | `message` | Caller bug — `commit` + `tx_as_of` on `symbol_at` (as on the CLI) |
+| `invalid_timestamp` | RFC 3339 instant malformed | `message` (`field` on `search_code` and on `symbol_at` with `tx_as_of`) | Caller bug — `symbol_at` rejects the `as_of` / `tx_as_of`, `search_code` the `tx_as_of`, before any daemon contact |
 | `embedding_identity_unrecorded` / `embedding_identity_ambiguous` / `embedding_model_mismatch` / `embedding_dimension_mismatch` | The issue #104 vector-space gate refused the store (#59/#53) | `message`, `remedy`, identity fields | `search_code` — the same refusal object `eg query semantic` prints |
 | `semantic_index_absent_as_of` / `temporal_index_coverage_exceeded` | Nothing embedded at the `tx_as_of` instant / the temporal index cannot reach it | `message` (+ `tx_as_of`, `temporal_snapshots`) | `search_code` with `tx_as_of` |
-| `not_implemented` | Selector axis not exposed on this transport | `message` | `tx_as_of` on `symbol_at` (transaction-time covers `eg query symbol` only) |
+| `not_implemented` | Selector axis not exposed on this transport | `message` | Reserved; no shipped tool currently returns it (`symbol_at` gained `tx_as_of`) |
 | `ambiguous_commit_prefix` | Prefix matched >1 commit | `commit_prefix`, `matching_commits` | Caller must supply a longer prefix |
 | `ambiguous_repository` | Same-name collision across repositories | `repositories`, `includes_unattributed_rows` | Caller must query a single-repository store (issue #67) |
 
