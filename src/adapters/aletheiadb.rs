@@ -1340,7 +1340,8 @@ impl EmbeddedAletheiaSink {
     }
 
     /// Collapses physical edges to one `AletheiaDB` edge per `codegraph_id`,
-    /// skipping tombstoned IDs and preserving first-encounter emit order.
+    /// skipping tombstoned current-state edges and preserving first-encounter
+    /// emit order.
     ///
     /// Edges are append-only: a re-ingest with changed properties (e.g. a
     /// resolution-only upgrade of a pre-existing CALLS edge, issue #152)
@@ -1377,7 +1378,16 @@ impl EmbeddedAletheiaSink {
                 else {
                     continue;
                 };
-                if active_tombstoned.contains(codegraph_id.as_str()) {
+                let commit = optional_str_property(
+                    "latest_edge_versions",
+                    "git_commit",
+                    edge.get_property("git_commit"),
+                )?;
+                // A tombstone retires the current-state edge only. Its commit
+                // observations stay, as the per-commit node snapshots do, so
+                // the history of a symbol that `eg refresh` deleted still
+                // links to its file and repository (`eg query lifeline`).
+                if commit.is_none() && active_tombstoned.contains(codegraph_id.as_str()) {
                     continue;
                 }
                 let seq = optional_str_property(
@@ -1386,11 +1396,6 @@ impl EmbeddedAletheiaSink {
                     edge.get_property("egregore_seq"),
                 )?
                 .and_then(|s| s.parse::<u64>().ok());
-                let commit = optional_str_property(
-                    "latest_edge_versions",
-                    "git_commit",
-                    edge.get_property("git_commit"),
-                )?;
                 let key = (codegraph_id, commit);
                 match latest_edges.entry(key.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
