@@ -65,7 +65,10 @@ records then go to the store in 20,000-record chunks, read from the file in
 three filtered passes (nodes, then edges, then tombstones) so the write order
 is exactly the whole-batch order. The ingest's own working set is one chunk
 instead of the file text plus every parsed record; the embedded store itself
-still grows with what it holds.
+still grows with what it holds. Measured on a 2-commit `scan-history` graph of
+Egregore's own repository (1.08M records, 1.2 GB of JSONL, debug build, 15 GB
+container): the chunked ingest finished at an 8.8 GB peak, while the
+whole-batch ingest of the same records was OOM-killed at 13.6 GB.
 
 The result is the same store and the same summary as a whole-batch ingest
 (pinned by `tests/integration/ingest_chunked.rs` and the unit tests in
