@@ -995,13 +995,21 @@ impl EmbeddedAletheiaSink {
     /// highest `egregore_seq` wins; a seq-stamped edge beats a legacy edge
     /// without the property; ties (and legacy-vs-legacy) fall back to the
     /// higher `EdgeId`, which the store assigns in write order.
+    ///
+    /// A `scan-history` edge observed at several commits shares one
+    /// `codegraph_id` across them, so the collapse is per `(codegraph_id,
+    /// git_commit)`, mirroring the per-commit node candidates: every commit
+    /// observation survives, as it does in the JSONL graph. Collapsing them to
+    /// one write-ordered survivor made an edge that disappeared at one commit
+    /// and came back later read as absent at HEAD over `--data-dir`.
     fn latest_edge_versions(
         &self,
         active_tombstoned: &BTreeSet<String>,
     ) -> AdapterResult<Vec<(String, ::aletheiadb::EdgeId)>> {
-        let mut latest_edges: BTreeMap<String, (Option<u64>, ::aletheiadb::EdgeId)> =
+        type EdgeKey = (String, Option<String>);
+        let mut latest_edges: BTreeMap<EdgeKey, (Option<u64>, ::aletheiadb::EdgeId)> =
             BTreeMap::new();
-        let mut edge_emit_order: Vec<String> = Vec::new();
+        let mut edge_emit_order: Vec<EdgeKey> = Vec::new();
         for node_id in self.db.get_all_node_ids() {
             for edge_id in self.db.get_outgoing_edges(node_id) {
                 let edge = self
@@ -1025,10 +1033,16 @@ impl EmbeddedAletheiaSink {
                     edge.get_property("egregore_seq"),
                 )?
                 .and_then(|s| s.parse::<u64>().ok());
-                match latest_edges.entry(codegraph_id.clone()) {
+                let commit = optional_str_property(
+                    "latest_edge_versions",
+                    "git_commit",
+                    edge.get_property("git_commit"),
+                )?;
+                let key = (codegraph_id, commit);
+                match latest_edges.entry(key.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert((seq, edge_id));
-                        edge_emit_order.push(codegraph_id);
+                        edge_emit_order.push(key);
                     }
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
                         let (current_seq, current_edge_id) = *entry.get();
@@ -1049,9 +1063,9 @@ impl EmbeddedAletheiaSink {
         }
         Ok(edge_emit_order
             .into_iter()
-            .map(|codegraph_id| {
-                let (_, edge_id) = latest_edges[&codegraph_id];
-                (codegraph_id, edge_id)
+            .map(|key| {
+                let (_, edge_id) = latest_edges[&key];
+                (key.0, edge_id)
             })
             .collect())
     }

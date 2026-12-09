@@ -64,6 +64,8 @@ mod git_scope_scan;
 mod go_scan;
 mod graph_index;
 mod history;
+#[cfg(feature = "embedded-aletheiadb")]
+mod history_reappearing_edge;
 mod history_safety;
 mod history_window;
 mod identity;
