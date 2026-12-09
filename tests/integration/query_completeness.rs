@@ -6,8 +6,11 @@
 //! - AC2: `query drift --limit N` with M > N reports exactly N rows with
 //!   `result_complete: false`, `total_matches: M`, `applied_limit: N`.
 //! - AC3: M <= N reports `result_complete: true` and omits the totals.
-//! - AC5: `query symbol --at` picking a single winner from several candidates
-//!   reports `result_complete: false` with `total_matches` > 1.
+//! - AC5: `query symbol --at` never narrows two distinct same-named symbols
+//!   to one row: that is `ambiguous_symbol` (ADR 0007 amendment), and the
+//!   `--candidate` re-query is a complete answer. (Version narrowing under
+//!   `--as-of` still reports `result_complete: false`; see
+//!   `ambiguous_time_views.rs`.)
 //! - AC6: exhaustive answers (`query file`, uncapped `query symbol`) report
 //!   `result_complete: true`.
 //! - AC7: the exit-2 no-match path emits no JSON answer at all, so it cannot
@@ -325,7 +328,7 @@ fn drift_default_limit_is_complete_for_small_pool() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn symbol_at_single_winner_reports_truncation() {
+fn symbol_at_two_distinct_symbols_is_ambiguous_never_truncated() {
     let (_temp, graph) = fixture_graph_with_duplicate_symbols_at_commit();
 
     let output = egregore()
@@ -333,22 +336,52 @@ fn symbol_at_single_winner_reports_truncation() {
         .arg(&graph)
         .args(["--at", "bbbbbbbb"])
         .assert()
-        .success()
+        .code(1)
         .get_output()
         .stdout
         .clone();
 
-    let rows = parse_rows(&output);
-    assert_eq!(rows.len(), 1, "--at keeps a single winner");
-    let row = &rows[0];
-    assert_eq!(row["git_commit"], "bbbbbbbbbbbbbbbb");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output).expect("ambiguous_symbol envelope is one JSON line");
+    let one = stable_id(&["node", "Symbol", "src/lib.rs", "scan_repository", "bbb-one"]);
+    let two = stable_id(&[
+        "node",
+        "Symbol",
+        "src/other.rs",
+        "scan_repository",
+        "bbb-two",
+    ]);
     assert_eq!(
-        row["result_complete"], false,
-        "a single-winner selection from 2 candidates must report \
-         result_complete: false, got {row}"
+        envelope["error"]["code"], "ambiguous_symbol",
+        "got {envelope}"
     );
-    assert_eq!(row["total_matches"], 2, "got {row}");
-    assert_eq!(row["applied_limit"], 1, "got {row}");
+    let ids: Vec<&str> = envelope["error"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter_map(|c| c["record_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [one.as_str(), two.as_str()],
+        "src/lib.rs before src/other.rs"
+    );
+
+    // The `--candidate` re-query answers one symbol, and nothing was narrowed.
+    let output = egregore()
+        .args(["query", "symbol", "scan_repository", "--graph"])
+        .arg(&graph)
+        .args(["--at", "bbbbbbbb", "--candidate", "src/other.rs:10-20"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let rows = parse_rows(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["record_id"], two.as_str());
+    assert_eq!(rows[0]["result_complete"], true, "got {}", rows[0]);
+    assert!(rows[0].get("total_matches").is_none(), "got {}", rows[0]);
 }
 
 #[test]

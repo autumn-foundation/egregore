@@ -10,11 +10,10 @@ use super::*;
 /// Two steps, and BOTH are needed before a package filter may run:
 ///
 /// 1. Each IDENTITY collapses to its newest `valid_time` at or before the
-///    instant. This mirrors `query::symbol_as_of_valid_time_by_repo`'s own rule
-///    (strictly-greater wins, so an exact tie keeps the earlier position)
-///    restricted to one identity, so it can never disagree with the winner that
-///    function would pick. It is what makes a manifest RENAME correct: the ID is
-///    stable, so there is one identity, and its current version carries the new
+///    instant (strictly-greater wins, so an exact tie keeps the earlier
+///    position), the per-identity rule the unscoped lane's
+///    `query::symbols_as_of_valid_time_per_symbol` applies. It is what makes
+///    a manifest RENAME correct: the ID is stable, so there is one identity, and its current version carries the new
 ///    package.
 /// 2. Identities absent from the snapshot are DROPPED. A file MOVE changes the
 ///    stable ID (the path is part of the ADR-0004 preimage), so the old and new
@@ -26,7 +25,7 @@ use super::*;
 ///    `valid_time`; one whose newest version is older was not there.
 ///
 /// The snapshot instant is computed PER REPOSITORY, grouped exactly as
-/// `symbol_as_of_valid_time_by_repo` groups (including the shared unattributed
+/// `exit_ambiguous_repository` groups (including the shared unattributed
 /// group), so one repository's commit timeline never evicts another's current
 /// records.
 ///
@@ -99,19 +98,17 @@ fn current_symbol_versions_at<'records>(
         .collect()
 }
 
-/// Counts the candidate records the one-best-per-repo selection chooses from
-/// (issue #121): same-named symbols passing the repository filter whose valid
-/// time is at or before `as_of`. This mirrors the candidate filter inside
-/// [`query::symbol_as_of_valid_time_by_repo`] — the count is the
-/// `total_matches` denominator for the completeness stamp, so the two must
-/// stay in sync. The query layer signature is shared with the daemon and MCP
-/// transports, so the count is computed here rather than threaded through it.
+/// Counts the candidate versions the single-winner selection chose from
+/// (issue #121): the chosen identity's records whose valid time is at or
+/// before `as_of`. Distinct same-named identities are never counted here —
+/// two or more of them in view are `ambiguous_symbol`, not a narrowed pick —
+/// so the `total_matches` denominator only ever describes versions of the
+/// one symbol answered.
 fn count_as_of_candidates(
     records: &[GraphRecord],
     name: &str,
     as_of: &str,
-    index: &query::RepositoryIndex,
-    selected_repo: Option<&str>,
+    identity: &str,
 ) -> usize {
     let Ok(as_of_dt) = chrono::DateTime::parse_from_rfc3339(as_of) else {
         return 0;
@@ -129,12 +126,7 @@ fn count_as_of_candidates(
             else {
                 return false;
             };
-            if node_name.as_deref() != Some(name) {
-                return false;
-            }
-            if let Some(repo_id) = selected_repo
-                && index.owner_of(record.id()) != Some(repo_id)
-            {
+            if node_name.as_deref() != Some(name) || record.id() != identity {
                 return false;
             }
             let vt_str = temporal
@@ -149,11 +141,47 @@ fn count_as_of_candidates(
         .count()
 }
 
+/// Applies the single-identity rule (ADR 0007 amendment) to the `--as-of`
+/// candidates: one identity in view answers, two or more exit `1` with
+/// `ambiguous_symbol`, and a `--candidate` naming none exits `2`. The role
+/// selector narrows an ambiguous set after the instant decided which
+/// identities are in view, so it can never promote a removed symbol.
+fn select_as_of_identity<'r>(
+    results: Vec<&'r GraphRecord>,
+    name: &str,
+    as_of: &str,
+    candidate: Option<&str>,
+    role: RoleFilter,
+) -> &'r GraphRecord {
+    match query::select_single_identity(results, candidate) {
+        query::SingleIdentity::One(record) => record,
+        query::SingleIdentity::NoCandidate => {
+            exit_candidate_no_match(name, candidate.unwrap_or_default())
+        }
+        query::SingleIdentity::Ambiguous(rows) => {
+            let in_role: Vec<&GraphRecord> = rows
+                .iter()
+                .copied()
+                .filter(|r| role.matches(r.role().copied()))
+                .collect();
+            match in_role.as_slice() {
+                [] => {
+                    eprintln!("error: no match found for symbol `{name}` at or before `{as_of}`");
+                    std::process::exit(2);
+                }
+                [only] => only,
+                _ => exit_ambiguous_symbol(name, &in_role),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_symbol_as_of(
     records: &[GraphRecord],
     name: &str,
     as_of: &str,
+    candidate: Option<&str>,
     format: OutputFormat,
     index: &query::RepositoryIndex,
     selected_repo: Option<&str>,
@@ -167,9 +195,9 @@ pub(crate) fn query_symbol_as_of(
     // requested package but lost the per-repository pick to a sibling.
     //
     // But the SNAPSHOT is resolved first, per symbol identity. Removing a
-    // record from `symbol_as_of_valid_time_by_repo`'s input can PROMOTE another
-    // one — it picks a single winner per repository across every record
-    // carrying the queried name — so when a symbol keeps its stable ID while
+    // record from the selection's input can PROMOTE another one — it keeps
+    // each identity's newest surviving version and the identities whose
+    // newest version is newest overall — so when a symbol keeps its stable ID while
     // its enclosing manifest is renamed, a bare package filter deletes the
     // current version and lets the SUPERSEDED one win, asserting ownership that
     // ended before the queried instant. Collapsing each identity to the version
@@ -206,25 +234,23 @@ pub(crate) fn query_symbol_as_of(
                 .collect()
         });
     let records = scoped_records.as_deref().unwrap_or(records);
-    // Issue #121: `--as-of` is a single-winner selection — bind the
-    // candidate count before the pick so the printed rows can report what
-    // the selection narrowed. Counted over the same slice the selection
-    // reads, with the same filter.
-    let candidates = count_as_of_candidates(records, name, as_of, index, selected_repo);
-    let completeness = RowCompleteness::single_winner(candidates);
-    match query::symbol_as_of_valid_time_by_repo(records, name, as_of, index, selected_repo) {
+    match query::symbols_as_of_valid_time_per_symbol(records, name, as_of) {
         Err(msg) => {
             eprintln!("error: {msg}");
             std::process::exit(1);
         }
-        Ok(results) if results.is_empty() => {
-            eprintln!("error: no match found for symbol `{name}` at or before `{as_of}`");
-            std::process::exit(2);
-        }
-        Ok(results) => {
-            // One best record per repository (plus one for any unattributed
-            // legacy group): a single-result time view must never pick one
-            // group implicitly on a collision (issue #67).
+        Ok(mut results) => {
+            // The newest version of every same-named identity at or before
+            // the instant, narrowed to the selected repository.
+            if let Some(repo_id) = selected_repo {
+                results.retain(|r| index.owner_of(r.id()) == Some(repo_id));
+            }
+            if results.is_empty() {
+                eprintln!("error: no match found for symbol `{name}` at or before `{as_of}`");
+                std::process::exit(2);
+            }
+            // A single-result time view must never pick one repository group
+            // implicitly on a collision (issue #67).
             if selected_repo.is_none() {
                 let groups: std::collections::BTreeSet<Option<&str>> =
                     results.iter().map(|r| index.owner_of(r.id())).collect();
@@ -232,6 +258,17 @@ pub(crate) fn query_symbol_as_of(
                     exit_ambiguous_repository(&groups);
                 }
             }
+            // ADR 0007: within the repository, two or more distinct symbol
+            // identities in view are ambiguous — never the newest-by-accident.
+            // The instant decides which identities are in view; the role
+            // selector (issue #238) may then narrow them, and `--candidate`
+            // names one explicitly.
+            let record = select_as_of_identity(results, name, as_of, candidate, role);
+            let results = [record];
+            // Issue #121: `--as-of` is a single-winner selection over the
+            // chosen identity's versions — stamp what the selection narrowed.
+            let candidates = count_as_of_candidates(records, name, as_of, record.id());
+            let completeness = RowCompleteness::single_winner(candidates);
             let deleted = current_deleted_ids(records);
             let mut symbol_results: Vec<SymbolResult<'_>> = results
                 .iter()

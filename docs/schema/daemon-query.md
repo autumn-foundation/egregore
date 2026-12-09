@@ -272,10 +272,12 @@ Results are sorted by `(span.start_line, record_id)`.
 
 Optional `kind` filter (only `"Symbol"` is valid in v1).
 
-When `as_of.valid_time` is set, returns — per repository — the record whose
-valid-time is closest to and not after the instant (a single record in a
-single-repository store; one per repository on a multi-repo collision, each
-row carrying its repository identity).
+When `as_of.valid_time` is set, returns — per stable record ID (symbol
+identity) — the version whose valid-time is closest to and not after the
+instant, each row carrying its repository identity. Two distinct same-named
+symbols, in one repository or across several, are both returned; the verb never
+picks one. Single-answer clients (`eg query symbol --as-of --daemon`) apply the
+`ambiguous_symbol` rule client-side (ADR 0007).
 
 When `as_of.transaction_time` is set (issue #66), returns — per stable record ID —
 the version the store knew at or before the instant, excluding later corrections,
@@ -302,7 +304,9 @@ true at valid time V, as known by transaction time T." The row set is byte-equal
 }
 ```
 
-`git_commit` is present only for temporal (history-replay) records.
+`git_commit` is present only for temporal (history-replay) records. The
+temporal verbs (`symbol_at_commit`, and `symbol_by_name` with
+`as_of.valid_time`) also carry the version's `valid_time` (RFC 3339).
 `span` is present only when the extractor produced line numbers.
 
 **Invariant:** the `record_id` set returned by `symbol_by_name` is byte-equal
@@ -315,10 +319,13 @@ true at valid time V, as known by transaction time T." The row set is byte-equal
 
 Look up a Symbol node at a specific Git commit SHA or unique prefix.
 
-Returns at most one record per repository (forked clones can share a commit
-under distinct repository identities; each repository's best match is returned
-with its identity attached rather than picking one implicitly). If the prefix
-is ambiguous (matches > 1 commit), returns HTTP 400 `ambiguous_commit_prefix`.
+Returns one record per distinct symbol identity (stable record ID) at that
+commit, each with its repository identity attached: forked clones sharing a
+commit and two same-named symbols in one repository are all returned, never
+reduced to an implicit pick. Single-answer clients (`eg query symbol --at
+--daemon`) apply the `ambiguous_symbol` rule client-side (ADR 0007). If the
+prefix is ambiguous (matches > 1 commit), returns HTTP 400
+`ambiguous_commit_prefix`.
 
 **Params:**
 ```json

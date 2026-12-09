@@ -4210,9 +4210,9 @@ fn consistent_unattributed_value_still_renders_its_reason() {
 
 /// A package rename must not let `--as-of` resurrect the SUPERSEDED owner.
 ///
-/// `symbol_as_of_valid_time_by_repo` picks ONE winner per repository across
-/// every record carrying the queried name, so removing a record from its input
-/// can PROMOTE a different one. When a symbol keeps its stable ID while its
+/// The `--as-of` selection keeps each identity's newest version at the
+/// instant, so removing a record from its input can PROMOTE a superseded
+/// one. When a symbol keeps its stable ID while its
 /// enclosing manifest is renamed, filtering on the package BEFORE the snapshot
 /// is resolved deletes the current version and lets the superseded one win — an
 /// answer asserting ownership that ended before the queried instant.

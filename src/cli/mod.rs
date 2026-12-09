@@ -2147,6 +2147,12 @@ pub(crate) enum QuerySubcommand {
         /// RFC 3339 instant (valid-time axis). Mutually exclusive with --at.
         #[arg(long, conflicts_with = "at")]
         as_of: Option<String>,
+        /// Disambiguates `--at` / `--as-of` when the name matches two or more
+        /// distinct symbols (ADR 0007): a candidate's `record_id` or
+        /// `file_span_handle` (`path:start_line-end_line`) from the
+        /// `ambiguous_symbol` error. Only valid with `--at` / `--as-of`.
+        #[arg(long)]
+        candidate: Option<String>,
         /// Transaction-time selector (reserved, not yet implemented).
         /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
         #[arg(long)]
@@ -9040,6 +9046,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             daemon,
             at,
             as_of,
+            candidate,
             tx_as_of,
             repo,
             package,
@@ -9052,6 +9059,22 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             #[cfg(feature = "embedded-aletheiadb")]
             if daemon {
                 reject_package_with_daemon(package.as_deref());
+            }
+            // `--candidate` picks one identity for a single-answer time view;
+            // the list lanes (plain name lookup, `--tx-as-of`) already print
+            // every identity, so a selector there would answer a different
+            // question than the one asked.
+            let candidate = candidate
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty());
+            if candidate.is_some() && (tx_as_of.is_some() || (at.is_none() && as_of.is_none())) {
+                print_tx_error(
+                    "unsupported_combination",
+                    "--candidate selects one symbol for --at / --as-of; the plain lookup and \
+                     --tx-as-of already list every matching symbol",
+                )?;
+                std::process::exit(1);
             }
             if let Some(tx) = tx_as_of.as_deref() {
                 // The transaction-time lane returns `TxSymbolRow`, which carries
@@ -9160,6 +9183,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     dir,
                     at.as_deref(),
                     as_of.as_deref(),
+                    candidate,
                     repo.as_deref(),
                     format,
                     role,
@@ -9276,6 +9300,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                                 &records,
                                 &name,
                                 &prefix,
+                                candidate,
                                 format,
                                 &index,
                                 selected,
@@ -9291,6 +9316,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         &records,
                         &name,
                         &instant,
+                        candidate,
                         format,
                         &index,
                         selected,
@@ -12465,6 +12491,48 @@ pub(crate) fn try_resolve_repo_scope(
 /// attributed rows and `None` for rows the store topology cannot attribute
 /// (legacy records). An unattributed group counts toward the collision — it is
 /// still a distinct answer the caller did not choose between.
+/// Prints the `ambiguous_symbol` envelope (ADR 0007) for a single-answer
+/// time view (`query symbol --at/--as-of`) whose name matches two or more
+/// distinct symbols, and exits `1` — the same code and shape `query context`
+/// uses. The candidates carry the handles `--candidate` accepts.
+pub(crate) fn exit_ambiguous_symbol(name: &str, rows: &[impl query::IdentityRow]) -> ! {
+    let candidates: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let mut entry = query::ambiguous_candidate_json(row);
+            entry["symbol_name"] = serde_json::json!(name);
+            entry
+        })
+        .collect();
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "ambiguous_symbol",
+            "symbol_name": name,
+            "message": "the name matches more than one distinct symbol; re-run with \
+                        --candidate <record_id|file:span handle>",
+            "candidates": candidates,
+        }
+    });
+    println!("{envelope}");
+    std::process::exit(1);
+}
+
+/// Prints the `no_match` envelope for a `--candidate` selector that names no
+/// symbol in the selected view, and exits `2` (never a guess).
+pub(crate) fn exit_candidate_no_match(name: &str, candidate: &str) -> ! {
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "no_match",
+            "symbol_name": name,
+            "candidate": crate::embeddings::bounded_identity_field(candidate),
+        }
+    });
+    println!("{envelope}");
+    std::process::exit(2);
+}
+
 pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Option<&str>>) -> ! {
     let repositories: Vec<&str> = groups.iter().filter_map(|g| *g).collect();
     let mut diag = serde_json::json!({
@@ -12720,7 +12788,7 @@ pub(crate) fn record_belongs_to_repo_for_commit_scan(
 /// corpus-wide and keeps them, which is what still makes a real package name a
 /// package rather than a typo. The pinned lanes can only return records stamped
 /// at the selected commit or instant (`symbols_at_commit` skips undated records
-/// outright; `symbol_as_of_valid_time_by_repo` requires a parseable
+/// outright; `symbols_as_of_valid_time_per_symbol` requires a parseable
 /// `valid_time`), so an undated record contributes a repository that could
 /// never appear in the answer — turning an answerable query into a false
 /// `ambiguous_package_selector`. That is reachable on a shared graph combining

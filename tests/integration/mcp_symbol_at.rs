@@ -197,6 +197,7 @@ fn symbol_at_args(symbol_name: &str, commit: Option<&str>, as_of: Option<&str>) 
         as_of: as_of.map(str::to_owned),
         tx_as_of: None,
         data_dir: Some("/nonexistent-egregore-data-dir-issue-181".to_owned()),
+        candidate: None,
         repo_path: None,
     }
 }
@@ -433,6 +434,7 @@ fn commit_payload(symbol_name: &str, commit: &str) -> Value {
         &history_records(),
         symbol_name,
         SymbolAtSelector::Commit(commit),
+        None,
     )
 }
 
@@ -506,6 +508,7 @@ fn as_of_payload(symbol_name: &str, as_of: &str) -> Value {
         &history_records(),
         symbol_name,
         SymbolAtSelector::AsOf(as_of),
+        None,
     )
 }
 
@@ -537,8 +540,12 @@ fn as_of_before_history_is_no_match() {
 
 #[test]
 fn multi_repo_collision_yields_ambiguous_repository() {
-    let payload =
-        tool_symbol_at_from_records(&two_repo_records(), NAME, SymbolAtSelector::Commit(C1));
+    let payload = tool_symbol_at_from_records(
+        &two_repo_records(),
+        NAME,
+        SymbolAtSelector::Commit(C1),
+        None,
+    );
     assert_eq!(payload["ok"], Value::from(false));
     assert_eq!(error_code(&payload), "ambiguous_repository");
     let repositories = payload["error"]["repositories"]
@@ -613,6 +620,7 @@ fn tx_payload(symbol_name: &str, tx_as_of: &str, valid_time: Option<&str>) -> Va
             tx_as_of,
             valid_time,
         },
+        None,
     )
 }
 
@@ -697,6 +705,7 @@ fn tx_as_of_still_answers_a_symbol_deleted_later() {
             tx_as_of: "2026-01-01T12:00:00Z",
             valid_time: None,
         },
+        None,
     );
     assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
     assert_eq!(payload["symbol"]["git_commit"], C1);
@@ -711,6 +720,7 @@ fn tx_as_of_multi_repo_collision_yields_ambiguous_repository() {
             tx_as_of: "2100-01-01T00:00:00Z",
             valid_time: None,
         },
+        None,
     );
     assert_eq!(
         error_code(&payload),
@@ -739,8 +749,13 @@ fn tx_verb_result_shapes_like_the_records_path() {
         }],
         "diagnostics": [{ "code": "after_latest_transaction", "message": "m" }],
     });
-    let payload =
-        aletheia_egregore::mcp::tool_symbol_at_from_tx_verb_result(NAME, T2, None, &verb_result);
+    let payload = aletheia_egregore::mcp::tool_symbol_at_from_tx_verb_result(
+        NAME,
+        T2,
+        None,
+        None,
+        &verb_result,
+    );
     assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
     let keys: Vec<&str> = payload["symbol"]
         .as_object()
@@ -768,6 +783,7 @@ fn tx_verb_result_shapes_like_the_records_path() {
     let empty = aletheia_egregore::mcp::tool_symbol_at_from_tx_verb_result(
         NAME,
         T2,
+        None,
         None,
         &serde_json::json!({ "records": [], "diagnostics": [] }),
     );
@@ -946,7 +962,12 @@ fn symbol_at_errors_conform_to_published_error_schema() {
     check(&commit_payload(NAME, "ff"), "no_match");
     check(&commit_payload("no_such_symbol", C1), "no_match");
     check(
-        &tool_symbol_at_from_records(&two_repo_records(), NAME, SymbolAtSelector::Commit(C1)),
+        &tool_symbol_at_from_records(
+            &two_repo_records(),
+            NAME,
+            SymbolAtSelector::Commit(C1),
+            None,
+        ),
         "ambiguous_repository",
     );
     check(
@@ -973,6 +994,7 @@ fn symbol_at_errors_conform_to_published_error_schema() {
                 tx_as_of: "2100-01-01T00:00:00Z",
                 valid_time: None,
             },
+            None,
         ),
         "tx ambiguous_repository",
     );
@@ -1017,7 +1039,7 @@ fn read_daemon_state(data_dir: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-struct RunningDaemon {
+pub struct RunningDaemon {
     child: Child,
     data_dir: PathBuf,
 }
@@ -1039,7 +1061,7 @@ impl Drop for RunningDaemon {
     }
 }
 
-fn start_daemon(data_dir: &Path) -> RunningDaemon {
+pub fn start_daemon(data_dir: &Path) -> RunningDaemon {
     fs::create_dir_all(data_dir).expect("should create data dir");
     let mut command = ProcessCommand::new(cargo_bin("egregore"));
     command
@@ -1085,6 +1107,7 @@ fn daemon_serves_symbol_at_end_to_end() {
         as_of: None,
         tx_as_of: None,
         data_dir: Some(data_dir.to_string_lossy().into_owned()),
+        candidate: None,
         repo_path: None,
     }));
     let payload: Value = serde_json::from_str(&raw).expect("symbol_at must return JSON");
@@ -1104,6 +1127,7 @@ fn daemon_serves_symbol_at_end_to_end() {
         as_of: Some("2026-01-01T12:00:00Z".to_owned()),
         tx_as_of: None,
         data_dir: Some(data_dir.to_string_lossy().into_owned()),
+        candidate: None,
         repo_path: None,
     }));
     let payload: Value = serde_json::from_str(&raw).expect("symbol_at must return JSON");
@@ -1120,6 +1144,7 @@ fn daemon_serves_symbol_at_end_to_end() {
             as_of: as_of.map(str::to_owned),
             tx_as_of: Some(tx_as_of.to_owned()),
             data_dir: Some(data_dir.to_string_lossy().into_owned()),
+            candidate: None,
             repo_path: None,
         }));
         serde_json::from_str(&raw).expect("symbol_at must return JSON")
