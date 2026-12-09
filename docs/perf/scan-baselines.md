@@ -62,3 +62,19 @@ increase is the per-body hash sets. `emit_reference_edges` falls from 18.8% to
 Next candidates by inclusive share on ripgrep: `cross_file::DefinitionIndex::candidates`
 (8.7%, most of it collecting candidate `Vec`s) and `cross_file::crate_root_id`
 (7.8%). Not investigated in this change.
+
+## Baseline: per-candidate crate-root recomputation (trunk `83195d2`)
+
+Same harness, re-measured on trunk `83195d2` (after #521 and later trunk work).
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | graph_sha256 |
+|---|---|---|---|---|---|
+| ripgrep | 47,427 | 9,634,342,476 | 6,497,195 | 1,927,539,503 | `4c6beaff…00f3` |
+| serde_json | 11,864 | 3,444,763,750 | 1,630,988 | 571,772,282 | `156da411…5a42` |
+
+Where the cost goes now (ripgrep, inclusive Ir): `cross_file::DefinitionIndex::candidates`
+9.85%, of which `cross_file::crate_root_id` is 8.72% (211,418 calls from the
+candidate filter closures, each splitting the definition's path into owned
+segments and formatting a fresh `String`). The definition set is fixed once the
+index is built, so the same few hundred paths are re-derived on every
+(call site, candidate) pair.
