@@ -793,3 +793,42 @@ fn cli_data_dir_matches_graph_answer() {
         "--graph and --data-dir must agree byte for byte"
     );
 }
+
+/// Regression (Codex review on #530): over a HEAD-anchored walk, an ID's
+/// non-HEAD versions must not speak for it. The stale c1 version of `target`
+/// (line 40) is written AFTER the HEAD version (line 1), so a last-wins pick
+/// over the retained versions would report the stale span.
+#[test]
+fn cli_head_anchored_walk_reports_head_spans_not_stale_versions() {
+    let (graph, target, _old, _new) = seed_history();
+    let mut records = graph.records().to_vec();
+    let stale = GraphRecord::syntax_node(
+        target.clone(),
+        NodeKind::Symbol,
+        "src/h.rs".to_owned(),
+        span(40, 45),
+        "target".to_owned(),
+        "rust",
+        "fn target".to_owned(),
+    )
+    .with_temporal(temporal("aaaa1111", T1));
+    records.push(stale);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let path = temp.path().join("ordered.jsonl");
+    let mut body = String::new();
+    for record in &records {
+        body.push_str(&serde_json::to_string(record).expect("serialize"));
+        body.push('\n');
+    }
+    fs::write(&path, body).expect("write");
+
+    let (code, stdout) = cli(&path, &[]);
+    assert_eq!(code, 0, "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["corpus_mode"], "head_anchored");
+    assert_eq!(v["rows"][0]["target_record_id"], target);
+    assert_eq!(
+        v["rows"][0]["span"]["start_line"], 1,
+        "the HEAD version's span must win: {stdout}"
+    );
+}

@@ -45,7 +45,9 @@ Drift records anchor to a **past** `(before, after)` commit pair, so they are
 read from the whole store (the history-inclusive view over `--data-dir`). The
 **caller walk** follows the issue #427 contract: over a `scan-history` store it
 is HEAD-anchored by default, so `transitive_caller_count` counts callers that
-exist *now* — the ones you can actually re-test. `--all-history` walks the
+exist *now* — the ones you can actually re-test. The walk reads only each ID's
+HEAD-stamped version, so a symbol's name and span are its HEAD values, never a
+superseded commit's. `--all-history` walks the
 union of every commit snapshot instead. The envelope discloses the walk corpus
 via `corpus_mode` / `corpus_mode_source` / `corpus_disclaimer`.
 
