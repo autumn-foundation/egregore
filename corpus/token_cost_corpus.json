@@ -13,7 +13,7 @@
       "class": "exact_symbol",
       "description": "Where is the symbol parse_config defined?",
       "eg_query": "config::parse_config",
-      "expected_record_id": "codegraph:v11:4b39b94cb9d3464fca82ec85e85167e6e43cd8307df1647439981b9f921b2d59",
+      "expected_record_id": "codegraph:v12:0cdf8e13fa1c57f2701dca73b8c631f47b8310a5640d6a2d9859e96c8ec00d39",
       "baseline_pattern": "parse_config",
       "baseline_match_kind": "word_across_corpus"
     },
@@ -22,7 +22,7 @@
       "class": "file_defines",
       "description": "What does src/config.rs define?",
       "eg_query": "src/config.rs",
-      "expected_record_id": "codegraph:v11:4b39b94cb9d3464fca82ec85e85167e6e43cd8307df1647439981b9f921b2d59",
+      "expected_record_id": "codegraph:v12:0cdf8e13fa1c57f2701dca73b8c631f47b8310a5640d6a2d9859e96c8ec00d39",
       "baseline_pattern": "src/config.rs",
       "baseline_match_kind": "read_file"
     },
@@ -31,7 +31,7 @@
       "class": "semantic",
       "description": "validate raw settings text into a typed configuration",
       "eg_query": "validate raw settings text into a typed configuration",
-      "expected_record_id": "codegraph:v11:4b39b94cb9d3464fca82ec85e85167e6e43cd8307df1647439981b9f921b2d59",
+      "expected_record_id": "codegraph:v12:0cdf8e13fa1c57f2701dca73b8c631f47b8310a5640d6a2d9859e96c8ec00d39",
       "baseline_pattern": "settings",
       "baseline_patterns": [
         "settings",

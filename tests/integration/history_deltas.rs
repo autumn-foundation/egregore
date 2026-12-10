@@ -258,12 +258,14 @@ fn delta_history_answers_like_the_full_copy_replay() {
     assert_same_answers(&answers(&["--graph", path_arg(&delta)], &shas), &reference);
 
     // A store the deltas were ingested into answers like the `--graph` read.
-    let delta_store = temp.path().join("delta-store");
-    ingest(&delta, &delta_store);
-    assert_same_answers(
-        &answers(&["--data-dir", path_arg(&delta_store)], &shas),
-        &reference,
-    );
+    if cfg!(feature = "embedded-aletheiadb") {
+        let delta_store = temp.path().join("delta-store");
+        ingest(&delta, &delta_store);
+        assert_same_answers(
+            &answers(&["--data-dir", path_arg(&delta_store)], &shas),
+            &reference,
+        );
+    }
 }
 
 #[test]
@@ -340,6 +342,9 @@ fn resumed_replay_continues_the_delta_chain() {
         first_new_marker.retired.iter().any(|id| id.contains(':')),
         "the tip's commit node is retired"
     );
+    if !cfg!(feature = "embedded-aletheiadb") {
+        return;
+    }
     let increment = temp.path().join("increment.jsonl");
     fs::write(&increment, format!("{}\n", new_lines.join("\n"))).expect("write increment");
     let store = temp.path().join("store");
