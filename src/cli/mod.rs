@@ -80,6 +80,7 @@ mod keygen;
 mod lanes;
 mod lifeline;
 mod link_logs;
+mod load_bearing;
 pub(crate) mod locate;
 mod log_deltas;
 mod manifest_deps;
@@ -222,6 +223,7 @@ pub(crate) use keygen::*;
 pub(crate) use lanes::*;
 pub(crate) use lifeline::*;
 pub(crate) use link_logs::*;
+pub(crate) use load_bearing::*;
 pub(crate) use locate::*;
 pub(crate) use log_deltas::*;
 pub(crate) use manifest_deps::*;
@@ -2403,6 +2405,48 @@ pub(crate) enum QuerySubcommand {
         #[arg(long)]
         at_head: bool,
         /// Walk callers over the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Rank files by how much of the codebase rests on them:
+    /// `load = lines x fan_in_files`, where `fan_in_files` counts distinct
+    /// other files of the same repository holding the source of a code
+    /// dependency edge (`CALLS`, `REFERENCES`, `IMPLEMENTS`, `CONSTRUCTS`,
+    /// `REGISTERS_ROUTE`, `IMPORTS`, `MENTIONS`) into the file. `--by` ranks
+    /// by `lines`, `bytes`, `symbols` or `fan-in` instead. HEAD-anchored by
+    /// default over a scan-history store. Rows are leads, never proof.
+    /// Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/load-bearing.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound or conflicting corpus
+    /// flags; 2 no live `File` node in scope (`no_match`).
+    LoadBearing {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict ranked files to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Ranking key.
+        #[arg(long, value_enum, default_value_t = LoadBearingBy::Load)]
+        by: LoadBearingBy,
+        /// Maximum ranked files (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::LOAD_BEARING_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Dependent files listed per row (0..=50).
+        #[arg(long, default_value_t = query::LOAD_BEARING_DEFAULT_DEPENDENTS_PER_ROW)]
+        dependents_per_row: usize,
+        /// Force the HEAD-anchored view (the default over a scan-history
+        /// store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of every commit snapshot.
         #[arg(long)]
         all_history: bool,
         /// Output format.
@@ -9678,6 +9722,28 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 callers_per_row,
             };
             query_drift_reach_cmd(&records, &index, &options, at_head, all_history, format)
+        }
+        QuerySubcommand::LoadBearing {
+            graph,
+            data_dir,
+            repo,
+            by,
+            limit,
+            dependents_per_row,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::LoadBearingOptions {
+                repo_scope: selected.as_deref(),
+                by: by.into(),
+                limit,
+                dependents_per_row,
+            };
+            query_load_bearing_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::Drift {
             graph,

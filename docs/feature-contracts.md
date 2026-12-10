@@ -2696,3 +2696,20 @@ weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
 Rows are re-test prioritization leads, never proof of breakage. Read-only,
 byte-identical across runs and across `--graph`/`--data-dir`. See
 `docs/cli/drift-reach.md`.
+
+`eg query load-bearing` ranks files by how much of the codebase rests on them:
+`load = lines × fan_in_files`, joining the size every `File` node's span
+already carries with the cross-file code-dependency edges (`CALLS`,
+`REFERENCES`, `IMPLEMENTS`, `CONSTRUCTS`, `REGISTERS_ROUTE`, `IMPORTS`,
+`MENTIONS`; an exhaustive `EdgeLabel` match). Fan-in counts distinct other
+files of the same repository; intra-file edges never count, and an edge whose
+`resolution` is `ambiguous`/`unresolved`/`unresolved_dispatch` is tallied in
+`skipped_unresolved_edges` instead of inflating fan-in. `--by` ranks by
+`lines`, `bytes`, `symbols` or `fan-in`; ties break on path, then record ID.
+A `File` with no span is counted in `files_without_span`, never ranked as
+zero. HEAD-anchored by default over a `scan-history` store, collapsing to the
+HEAD-stamped version of each ID (`--all-history` / `--at-head`, issue #427).
+Exit 0 answer, 1 `invalid_limit` / `unsupported_combination`, 2 `no_match`.
+Answers the self-orientation probe's "which files are largest" miss (#532).
+Rows are orientation leads, never proof of breakage. Read-only, byte-identical
+across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
