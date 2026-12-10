@@ -4644,10 +4644,11 @@ pub const MAX_DEPRECATION_STRING_LEN: usize = 256;
     schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize,
 )]
 pub struct DeprecationMark {
-    /// The `since` value from `#[deprecated(since = "...")]`, bounded to
-    /// [`MAX_DEPRECATION_STRING_LEN`] chars and passed through redaction
-    /// policy v1 like issue #124 doc facts. Absent when the attribute did
-    /// not carry `since`.
+    /// The `since` value from `#[deprecated(since = "...")]`, passed through
+    /// redaction policy v1 like issue #124 doc facts and then bounded to
+    /// [`MAX_DEPRECATION_STRING_LEN`] chars (redact first, so the bound can
+    /// never cut a secret into an undetectable prefix). Absent when the
+    /// attribute did not carry `since`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     /// The `note` value from `#[deprecated(note = "...")]` or the

@@ -3965,14 +3965,19 @@ fn struct_literal_has_base(node: Node<'_>) -> bool {
 }
 
 /// Decodes one `#[deprecated]` payload string literal: verbatim decode via
-/// [`string_literal_text`], bounded to [`MAX_DEPRECATION_STRING_LEN`]
-/// characters (a verbatim prefix — no truncation marker is synthesized),
-/// then redaction policy v1 like issue #124 doc facts. Returns `None` for
-/// anything that is not a single string literal.
+/// [`string_literal_text`], redaction policy v1 like issue #124 doc facts,
+/// then bounded to [`MAX_DEPRECATION_STRING_LEN`] characters (a verbatim
+/// prefix — no truncation marker is synthesized). Returns `None` for anything
+/// that is not a single string literal.
+///
+/// Redaction runs on the FULL decoded text, before the bound: bounding first
+/// can cut a secret so that only a prefix shorter than its detector's floor
+/// survives (`ghp_` plus fewer than 20 characters), which the redactor then
+/// passes through verbatim — a partial secret persisted in the graph.
 fn deprecation_literal_text(literal: Node<'_>, source: &str) -> Option<String> {
     let decoded = string_literal_text(node_source(literal, source).trim())?;
-    let bounded: String = decoded.chars().take(MAX_DEPRECATION_STRING_LEN).collect();
-    Some(crate::redaction::redact_value(&bounded))
+    let redacted = crate::redaction::redact_value(&decoded);
+    Some(redacted.chars().take(MAX_DEPRECATION_STRING_LEN).collect())
 }
 
 /// Parses one `attribute_item` into a [`DeprecationMark`] when its attribute
@@ -5789,6 +5794,31 @@ mod tests {
             .expect("unknown keys still mark the item deprecated");
         assert_eq!(mark.since, None);
         assert_eq!(mark.note, None);
+    }
+
+    #[test]
+    fn deprecated_payload_is_redacted_before_it_is_bounded() {
+        // A token cut by the bound leaves `ghp_` + fewer than 20 characters,
+        // below the api_token detector floor: bounding first would persist
+        // that prefix raw. Redacting the full value first collapses it.
+        let filler = "x".repeat(MAX_DEPRECATION_STRING_LEN - 10);
+        let token = "ghp_PrefixSentinel0123456789abcdefAB";
+        let source = format!(
+            "#[deprecated(since = \"{filler} {token}\", note = \"{filler} {token}\")]\nfn old() {{}}"
+        );
+        let mark = dep_attr(&source).expect("attribute must parse");
+        for value in [mark.since, mark.note] {
+            let value = value.expect("payload captured");
+            assert!(
+                value.starts_with("<REDACTED:api_token:"),
+                "a secret straddling the bound must be redacted: {value}"
+            );
+            assert!(
+                !value.contains("PrefixSentinel"),
+                "no token prefix: {value}"
+            );
+            assert!(value.chars().count() <= MAX_DEPRECATION_STRING_LEN);
+        }
     }
 
     #[test]
