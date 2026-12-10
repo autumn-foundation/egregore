@@ -11226,10 +11226,10 @@ mod bulk_tests {
         let phase_two = vec![
             // Same ID twice in one call: both take the per-record fallback.
             with_edge_summary(e1.clone(), "e1 v2"),
-            with_edge_summary(e1.clone(), "e1 v3"),
+            with_edge_summary(e1, "e1 v3"),
             b_tombstone("codegraph:v1:idx-t", "codegraph:v1:idx-e2"),
         ];
-        let phase_three = vec![e2.clone(), with_edge_summary(e2.clone(), "e2 v2")];
+        let phase_three = vec![e2.clone(), with_edge_summary(e2, "e2 v2")];
 
         for sink in [&mut per_record, &mut bulk] {
             for phase in [&phase_one, &phase_two, &phase_three] {

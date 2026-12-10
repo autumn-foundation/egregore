@@ -113,3 +113,42 @@ wall-clock over five windows (5 / 18 / 38 / 70 / 166 s for 74k / 221k /
 appear. The 400-commit callgrind run reported 2 records failed with a
 group-commit timeout (valgrind's slowdown outlasts the commit window); the
 counters above are from that run.
+
+### After: exact edge-ID index on the sink
+
+Change: `EmbeddedAletheiaSink` keeps `edge_ids_by_record` (stable ID →
+every physical edge carrying it, in creation order). The open-time scan in
+`rebuild_lookup_indexes` builds it from the same edge enumeration
+`compare_edge_record` used to walk, and every successful `create_edge`
+(per-record `write_edge` and committed bulk chunks) appends to it. Edges
+are append-only, so the index is exactly the full-scan result;
+`compare_edge_record` now reads only that ID's candidates.
+
+| commits | records | write_tx | edge_reads | Ir |
+|---:|---:|---:|---:|---:|
+| 400 | 520,525 | 29,776 | 6,721,334 (−98.6%) | 550,082,350,409 (−47.4%) |
+
+The 400-commit callgrind run again hit group-commit timeouts under
+valgrind (3 records failed), and each failed chunk transaction is redone
+per record, which is why write_tx rose and `bulk_fallback_write` is still
+19% of instructions here. Both effects count against the change, not for it.
+Uninstrumented runs report `failed: 0`.
+
+Uninstrumented `eg ingest` (same container, `TIMEFORMAT='%R %U'`, one run
+each, back to back):
+
+| commits | fallback edges | before wall / user (s) | after wall / user (s) | user CPU per record before → after |
+|---:|---:|---:|---:|---:|
+| 250 | 0 | 31.5 / 26.5 | 30.5 / 27.2 | 73.5 → 75.5 µs (control: no fallbacks) |
+| 325 | 76 | 54.5 / 48.9 | 40.4 / 35.4 | 112.8 → 81.7 µs |
+| 400 | 376 | 132.8 / 125.5 | 54.7 / 45.6 | 241.2 → 87.6 µs |
+
+Per-record CPU no longer climbs with the number of fallback edges.
+
+Equivalence at 400 commits: `eg export` of the store ingested by trunk and
+by the change are byte-identical (`9382dc79…bfd3fe6`), and again after a
+re-ingest into each (`2ce50d56…928ab`; trunk and the change both report
+`inserted: 188` on that re-ingest, a pre-existing non-idempotency of 188
+node records, unchanged here). `eg query deps`, `symbol`, `who-imports`,
+`transitive-callers --all-history` and `eg inspect --data-dir` are
+byte-identical across the two stores.
