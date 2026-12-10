@@ -476,6 +476,11 @@ fn temporal(commit: &str, valid_time: &str) -> TemporalMetadata {
 /// At c1 `src/old.rs` calls `Hub`; at c2 `old.rs` is gone and `src/new.rs`
 /// calls it. HEAD-anchored: one dependent, 120 lines. Union: both dependents.
 fn seed_history() -> Graph {
+    seed_history_with("aaaa1111", "bbbb2222")
+}
+
+/// [`seed_history`] with explicit commit SHAs for c1 (T1) and c2 (T2, HEAD).
+fn seed_history_with(c1: &str, c2: &str) -> Graph {
     let mut graph = Graph::new();
     let repo_id = stable_id(&["node", "Repository", "repo-lbh"]);
     graph.push(
@@ -488,15 +493,13 @@ fn seed_history() -> Graph {
             "Repository repo-lbh".to_owned(),
         )
         .with_source_snapshot(SourceSnapshotPayload {
-            head: SnapshotHead::Commit {
-                sha: "bbbb2222".to_owned(),
-            },
+            head: SnapshotHead::Commit { sha: c2.to_owned() },
             dirty: false,
             repository_id: repo_id.clone(),
             scanned_at: T2.to_owned(),
         }),
     );
-    for (sha, vt) in [("aaaa1111", T1), ("bbbb2222", T2)] {
+    for (sha, vt) in [(c1, T1), (c2, T2)] {
         let commit_id = stable_id(&["node", "commit", "repo-lbh", sha]);
         graph.push(
             GraphRecord::node(
@@ -521,10 +524,10 @@ fn seed_history() -> Graph {
         graph.push(rec.with_temporal(temporal(sha, vt)));
     };
     for (path, lines, sha, vt) in [
-        ("src/core.rs", 40, "aaaa1111", T1),
-        ("src/old.rs", 10, "aaaa1111", T1),
-        ("src/core.rs", 120, "bbbb2222", T2),
-        ("src/new.rs", 10, "bbbb2222", T2),
+        ("src/core.rs", 40, c1, T1),
+        ("src/old.rs", 10, c1, T1),
+        ("src/core.rs", 120, c2, T2),
+        ("src/new.rs", 10, c2, T2),
     ] {
         versioned(&mut graph, file_node(path, Some(span(lines, 999))), sha, vt);
         versioned(
@@ -566,11 +569,11 @@ fn seed_history() -> Graph {
         );
         id
     };
-    let hub = sym(&mut graph, "src/core.rs", "Hub", "aaaa1111", T1);
-    let old = sym(&mut graph, "src/old.rs", "old", "aaaa1111", T1);
-    sym(&mut graph, "src/core.rs", "Hub", "bbbb2222", T2);
-    let new = sym(&mut graph, "src/new.rs", "new", "bbbb2222", T2);
-    for (from, sha, vt) in [(&old, "aaaa1111", T1), (&new, "bbbb2222", T2)] {
+    let hub = sym(&mut graph, "src/core.rs", "Hub", c1, T1);
+    let old = sym(&mut graph, "src/old.rs", "old", c1, T1);
+    sym(&mut graph, "src/core.rs", "Hub", c2, T2);
+    let new = sym(&mut graph, "src/new.rs", "new", c2, T2);
+    for (from, sha, vt) in [(&old, c1, T1), (&new, c2, T2)] {
         graph.push(edge(EdgeLabel::Calls, from, &hub).with_temporal(temporal(sha, vt)));
     }
     graph
@@ -694,4 +697,62 @@ fn cli_data_dir_matches_graph_answer() {
         from_graph,
         "--graph and --data-dir must agree byte for byte"
     );
+}
+
+/// Codex P2 on #539: the embedded store returns history versions in
+/// commit-SHA order, not write order. Over the union, the version that
+/// speaks for an ID must not depend on record order: the later valid time
+/// wins whichever way the slice arrives.
+#[test]
+fn union_version_pick_is_independent_of_record_order() {
+    let records = seed_history().records().to_vec();
+    let mut reversed = records.clone();
+    reversed.reverse();
+    for slice in [&records, &reversed] {
+        let index = RepositoryIndex::build(slice);
+        let answer = load_bearing_files(slice, &index, &opts(LoadBearingSort::Lines)).unwrap();
+        let core = answer
+            .files
+            .iter()
+            .find(|r| r.repo_relative_path == "src/core.rs")
+            .unwrap();
+        assert_eq!(core.lines, 120, "the T2 version must win in either order");
+    }
+}
+
+/// Codex P2 on #539, end to end: c2 (the later write, T2) has the smaller
+/// SHA, so the embedded store returns it first. `--all-history` must still
+/// agree byte for byte with the JSONL answer.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn cli_all_history_data_dir_matches_graph_when_sha_order_disagrees_with_time() {
+    let (temp, path) = write_graph(&seed_history_with("ffff1111", "0000aaaa"));
+    let data_dir = temp.path().join("store");
+    Command::cargo_bin("eg")
+        .expect("eg binary")
+        .arg("ingest")
+        .arg(&path)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+    let (code, from_graph) = cli(&path, &["--all-history", "--by", "lines"]);
+    assert_eq!(code, 0, "{from_graph}");
+    let v: serde_json::Value = serde_json::from_str(from_graph.trim()).unwrap();
+    assert_eq!(v["files"][0]["lines"], 120);
+    let output = Command::cargo_bin("eg")
+        .expect("eg binary")
+        .args([
+            "query",
+            "load-bearing",
+            "--all-history",
+            "--by",
+            "lines",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .output()
+        .expect("run eg");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), from_graph);
 }

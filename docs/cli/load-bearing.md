@@ -68,8 +68,11 @@ it is counted in `files_without_span` and left out of the rows.
 ## Corpus
 
 Current-state lane. Over a `scan-history` store it is HEAD-anchored by
-default and discloses `corpus_mode`; `--all-history` reads the union, where
-the last-written version of each record ID speaks for it. `--at-head` forces
+default and discloses `corpus_mode`; `--all-history` reads the union. When
+one record ID has several temporal versions, the one with the latest
+`(valid_time, git_commit)` speaks for it, so the pick never depends on record
+order (the embedded store returns history in commit-SHA order, JSONL in write
+order). Non-temporal rewrites keep last-write-wins. `--at-head` forces
 the default and conflicts with `--all-history` (`unsupported_combination`,
 exit 1). Tombstoned records are dropped by the shared latest-write-wins
 liveness gate. See [corpus-modes.md](corpus-modes.md).

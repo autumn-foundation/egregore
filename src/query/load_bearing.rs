@@ -285,6 +285,30 @@ fn counted_edge_labels() -> Vec<&'static str> {
     labels
 }
 
+/// The temporal version key of a node or edge, when it carries one.
+const fn version_key(record: &GraphRecord) -> Option<(&str, &str)> {
+    match record {
+        GraphRecord::Node {
+            temporal: Some(t), ..
+        }
+        | GraphRecord::Edge {
+            temporal: Some(t), ..
+        } => Some((t.valid_time.as_str(), t.git_commit.as_str())),
+        _ => None,
+    }
+}
+
+/// Whether `candidate` should speak for its ID instead of `current`.
+///
+/// Two temporal versions compare by `(valid_time, git_commit)`, so the pick
+/// is independent of record order; otherwise the later write wins.
+fn supersedes(candidate: &GraphRecord, current: &GraphRecord) -> bool {
+    match (version_key(candidate), version_key(current)) {
+        (Some(c), Some(k)) => c > k,
+        _ => true,
+    }
+}
+
 /// A file's identity for joins: (owning repository, path).
 type FileKey<'r> = (Option<&'r str>, &'r str);
 
@@ -314,29 +338,31 @@ pub fn load_bearing_files(
         })
         .collect();
 
-    // Last-written version per ID, for nodes and edges alike.
+    // One version per ID, for nodes and edges alike. Temporal versions are
+    // picked by (valid_time, git_commit), never by slice position: the
+    // embedded store returns history versions in commit-SHA order, so a
+    // position rule would answer differently over `--graph` and `--data-dir`.
+    // Non-temporal rewrites keep last-write-wins.
     let mut nodes: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
-    let mut edges: BTreeMap<&str, (EdgeLabel, Option<CallResolution>, &str, &str)> =
-        BTreeMap::new();
+    let mut edges: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     for record in records {
-        match record {
-            GraphRecord::Node { id, .. } if !tombstoned.contains(id.as_str()) => {
-                nodes.insert(id.as_str(), record);
+        let slot = match record {
+            GraphRecord::Node { id, .. } => nodes.entry(id.as_str()),
+            GraphRecord::Edge { id, .. } => edges.entry(id.as_str()),
+            GraphRecord::Tombstone { .. } => continue,
+        };
+        if tombstoned.contains(slot.key()) {
+            continue;
+        }
+        match slot {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(record);
             }
-            GraphRecord::Edge {
-                id,
-                label,
-                resolution,
-                source,
-                target,
-                ..
-            } if !tombstoned.contains(id.as_str()) => {
-                edges.insert(
-                    id.as_str(),
-                    (*label, *resolution, source.as_str(), target.as_str()),
-                );
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                if supersedes(record, o.get()) {
+                    o.insert(record);
+                }
             }
-            _ => {}
         }
     }
 
@@ -385,11 +411,22 @@ pub fn load_bearing_files(
 
     let mut dependents: BTreeMap<FileKey<'_>, BTreeMap<&str, usize>> = BTreeMap::new();
     let mut skipped_unresolved_edges = 0usize;
-    for &(label, resolution, source, target) in edges.values() {
+    for edge in edges.values() {
+        let GraphRecord::Edge {
+            label,
+            resolution,
+            source,
+            target,
+            ..
+        } = edge
+        else {
+            continue;
+        };
+        let (label, resolution) = (*label, *resolution);
         if !counts_toward_fan_in(label) {
             continue;
         }
-        let (Some(to), Some(from)) = (key_of(target), key_of(source)) else {
+        let (Some(to), Some(from)) = (key_of(target.as_str()), key_of(source.as_str())) else {
             continue;
         };
         if to == from || to.0 != from.0 || !files.contains_key(&to) {
