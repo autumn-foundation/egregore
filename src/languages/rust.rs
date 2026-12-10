@@ -4211,7 +4211,7 @@ fn is_leading_attribute_kind(kind: &str) -> bool {
 /// `TreeCursor::goto_previous_sibling` stops early at child index 255 (an
 /// `int8_t` underflow check in `tree_cursor.c`, fixed in 0.27), which truncated
 /// long doc blocks when tried here.
-fn leading_attribute_run<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+fn leading_attribute_run(node: Node<'_>) -> Vec<Node<'_>> {
     let mut run = Vec::new();
     let mut current = node.prev_sibling();
     while let Some(sibling) = current {
