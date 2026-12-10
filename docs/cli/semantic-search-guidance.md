@@ -19,13 +19,12 @@ Every non-empty answer — on both transports — is stamped with a top-level **
 
 Stable diagnostics make failures actionable rather than silent: a missing daemon or stale runtime metadata is reported by daemon discovery before the query runs; an un-embedded store returns `missing_semantic_index`; a store whose index exists on disk but was skipped at load as corrupted returns the distinct `semantic_index_unreadable` (issue #489 — a damaged index is never reported as a never-built one); a mismatched vector returns `incompatible_embedding_dimension`; an empty result is a clean no-match, never a fallback to a direct embedded read. The full verb contract is in [`docs/schema/daemon-query.md`](../schema/daemon-query.md).
 
-> **`--daemon` does not apply the vector-space compatibility gate (issue #104).**
-> The daemon path checks vector *dimension* only, and two different models can
-> share a dimension — so a store whose index was built by a different model
-> returns a confident ranking over `--daemon` that the embedded lane would
-> refuse. The daemon path prints a one-line stderr disclosure saying so. Daemon
-> verb wiring is owned by #59/#53; until then, prefer the embedded lane when the
-> answer's trustworthiness matters more than shared-store coordination, and see
+> **`--daemon` applies the same vector-space compatibility gate (issue #104).**
+> Since #59/#53 the CLI sends the query embedder's complete identity with the
+> vector, the daemon refuses a store built by a different model (even one of
+> the same dimension) with the same code, envelope, and exit code as the
+> embedded lane, and the MCP `search_code` tool returns the same refusal
+> object. `--embed-model` and `--tx-as-of` work over `--daemon` too. See
 > [`semantic-index-identity.md`](semantic-index-identity.md).
 
 ### Relationship to issue #58 (relevance gate)

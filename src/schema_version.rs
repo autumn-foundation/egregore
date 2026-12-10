@@ -105,6 +105,7 @@ impl UnknownSchemaVersion {
 
     /// Attaches the reconstructed canonical record line (issue #155).
     #[must_use]
+    #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
     pub(crate) fn with_raw_line(mut self, raw_line: Option<String>) -> Self {
         self.raw_line = raw_line;
         self

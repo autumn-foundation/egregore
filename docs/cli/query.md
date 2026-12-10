@@ -5,18 +5,18 @@ Query an existing graph JSONL for symbols, files, who last changed a symbol, sem
 ## Synopsis
 
 ```text
-eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
-eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <INSTANT>] [--candidate <HANDLE>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <INSTANT>] [--candidate <HANDLE>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query symbols  <PATTERN> --graph <PATH>  [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 eg query symbols  <PATTERN> --data-dir <DIR> [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
-eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
-eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
+eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
-eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--format json|text]
+eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--tx-as-of <RFC3339>] [--format json|text]
 eg query semantic-context <QUERY> --data-dir <DIR> [--limit N] [--min-score F] [--repo <SELECTOR>]
 eg query semantic-memory <QUERY> --data-dir <DIR> [--limit N] [--repo <SELECTOR>] [--verified-only] [--format json|text]
 eg query semantic-memory <QUERY> --data-dir <DIR> [--collapse] [--collapse-mode auto|embedding-cosine|normalized-text] [--similarity-threshold F] [--limit N] [--repo <SELECTOR>] [--verified-only] [--format json|text]
@@ -520,7 +520,9 @@ Lane semantics:
   --limit N`: top-N cuts. `total_matches` counts the candidates before the
   cut (after repository scoping), `applied_limit` echoes the effective limit.
 - `query symbol --at`, `query symbol --as-of`: single-winner selections. One
-  row is kept from `total_matches` candidates; `applied_limit` is `1`.
+  version of the answered symbol is kept from `total_matches` versions;
+  `applied_limit` is `1`. Two or more distinct same-named symbols are never
+  narrowed — they exit `1` with `ambiguous_symbol` (ADR 0007).
 - `query file`, uncapped `query symbol`, `query symbols`: exhaustive
   listings — `result_complete: true`, totals omitted.
 
@@ -651,7 +653,16 @@ full contract — the four `corpus_mode` values, the `--at-head`/`--all-history`
 flag pair, and the per-category defaults — is documented once in
 [Corpus scope for query lanes](corpus-modes.md).
 
-- **`eg query at`, `eg query locate`, `eg query file`, `eg query who`** are
+- **`eg query file`** (issue #519) is **HEAD-anchored** by default over a
+  `scan-history` store: it lists each symbol the file defines at HEAD **once**,
+  at its latest version, and stamps `corpus_mode` / `corpus_mode_source` /
+  `corpus_disclaimer` on each row. Before #519 it listed every commit version of
+  each live symbol, so a symbol appeared once per commit. `--all-history`
+  restores that every-version union listing (deleted symbols included);
+  `--at-head` makes the default explicit. Both are mutually exclusive with each
+  other and with `--at`/`--as-of` (exit 1 `unsupported_combination`). Over a
+  plain current-tree scan the rows are unchanged and carry no corpus fields.
+- **`eg query at`, `eg query locate`, `eg query who`** are
   **HEAD-anchored** by default (they disclose `head_anchored`, or
   `single_snapshot` over a snapshot-less store); an `--at`/`--as-of` selector
   pins a single commit (`commit_pinned`).
@@ -666,6 +677,36 @@ flag pair, and the per-category defaults — is documented once in
   its `--at`/`--as-of` selector (a conflict exits `1` with
   `unsupported_combination`). `eg query symbol` discloses the corpus per row
   (it emits bare NDJSON rows); `subsystem`/`context` disclose it on the envelope.
+
+## Deleted symbols stay searchable (`eg query symbol`)
+
+Finding code that used to exist is one of the hardest questions to answer from
+Git alone, so a current-state `eg query symbol <name>` never makes a deletion
+unsearchable. A symbol the current code no longer has is returned as its OWN
+row, after any live rows, marked `"status": "deleted"` and carrying a
+`deletion` object that says how it left:
+
+| `deletion.basis` | Meaning | Fields |
+|---|---|---|
+| `commit` | A recorded commit at or before the stamped HEAD removed it (the same change detection as `eg query lifeline`'s `removed` event). | `deleted_in_commit`, `deleted_at` (the commit's valid time) |
+| `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed). Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
+| `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
+
+The rest of the row is the symbol's LAST recorded version (path, span,
+signature, `git_commit` of that version), so the old code can be located.
+A live row carries neither `status` nor `deletion`, so its shape is unchanged.
+`--format text` prints `status: DELETED (<basis>)` and the deletion fields
+under the row. Deleted rows go through the same `--repo`/`--package`/`--role`
+scoping as live rows; a deleted symbol whose containment edges were retired
+with it may resolve no owning repository, so an unscoped query is the reliable
+way to find it.
+
+The marker appears in the HEAD-anchored (default) and `single_snapshot`
+corpora. `--all-history` already returns every historical version as an
+ordinary row and adds none; `--at`/`--as-of` answer what existed at that point
+and are unchanged. A name that never existed still exits `2`. Records evicted
+with `eg forget-repo` are never surfaced. Other current-state lanes (`deps`,
+`path`, `context`, …) treat a deleted symbol as absent.
 
 ---
 
@@ -1103,7 +1144,9 @@ Failures are stable, machine-readable JSON on stderr with exit code `1`:
 - **Unscoped single-answer time views** (`eg query symbol --as-of`, `--at`)
   fail closed on a collision with
   `{"code":"ambiguous_repository","repositories":[…]}` and exit `1`, because a
-  single row cannot represent two repositories. Re-run with `--repo`. Rows the
+  single row cannot represent two repositories. Re-run with `--repo`. (Two
+  distinct same-named symbols inside one repository are `ambiguous_symbol`,
+  resolved with `--candidate`; see the `eg query symbol` section.) Rows the
   store topology cannot attribute (legacy records) count as their own
   candidate group; when one contributes to the collision the diagnostic adds
   `"includes_unattributed_rows":true`.
@@ -1452,6 +1495,8 @@ eg query symbol <NAME> --graph <PATH> [--at <COMMIT>] [--format json|text]
 | `<NAME>` | yes | Exact symbol name to look up. |
 | `--graph <PATH>` | yes | Graph JSONL produced by `eg scan` or `eg scan-history`. |
 | `--at <COMMIT>` | no | Restrict to the single best record whose `git_commit` starts with this SHA prefix. Exit `1` with `error: ambiguous commit prefix` when the prefix matches more than one distinct commit SHA. Requires a history graph. |
+| `--as-of <INSTANT>` | no | The symbol's version at the most recent commit at or before this RFC 3339 instant. Mutually exclusive with `--at`. |
+| `--candidate <HANDLE>` | no | With `--at` / `--as-of` only: pick one symbol when the name is shared by several (see [Same-name symbols in time views](#same-name-symbols-in-time-views-adr-0007)). A candidate's `record_id` or `file_span_handle` (`path:start_line-end_line`). With neither selector, or with `--tx-as-of`, exits `1` with `unsupported_combination` (those lanes already list every symbol). |
 | `--repo <SELECTOR>` | no | Restrict results to one repository (see [Repository scope](#repository-scope---repo-issue-67)). |
 | `--role <ROLE>` | no | `all` (default), `production`, or `test`: keep only rows whose test-vs-production role matches (see [Test-vs-production role](#test-vs-production-role---role-issue-238)). |
 | `--format` | no | `json` (default) or `text`. |
@@ -1473,9 +1518,36 @@ eg query symbol <NAME> --graph <PATH> [--at <COMMIT>] [--format json|text]
 | `git_commit` | string | only in history graphs | Full commit SHA for history-backed records. |
 | `repository_id` | string | when attributable | Stable `Repository` record ID owning the row. Absent only for legacy graphs without repository topology. |
 | `repository` | string | when attributable | Human-usable repository identity handle, e.g. `acme/widget`. |
-| `result_complete` | boolean | yes | Completeness signal (issue #121): `true` for the full name lookup; `false` when `--at` / `--as-of` picked a single winner from several candidates. |
-| `total_matches` | number | only when narrowed | Candidate count before the `--at` / `--as-of` single-winner selection. |
+| `result_complete` | boolean | yes | Completeness signal (issue #121): `true` for the full name lookup; `false` when `--at` / `--as-of` picked one version of the answered symbol from several. Distinct same-named symbols are never narrowed this way — they are `ambiguous_symbol`. |
+| `total_matches` | number | only when narrowed | The answered symbol's version count before the `--at` / `--as-of` single-winner selection. |
 | `applied_limit` | number | only when narrowed | `1` for the single-winner selection. |
+
+### Same-name symbols in time views (ADR 0007)
+
+`--at` and `--as-of` answer with **one** symbol, so a name shared by two or
+more distinct symbols in one repository (`Foo::new` and `Bar::new`, both
+named `new`) is never resolved by picking the first: the lane exits `1` with
+an `ambiguous_symbol` envelope on stdout listing every candidate.
+
+```json
+{"ok":false,"error":{"code":"ambiguous_symbol","symbol_name":"new","message":"…","candidates":[{"record_id":"codegraph:v4:…","symbol_name":"new","repo_relative_path":"src/bar.rs","span":{"start_line":3,"end_line":9},"valid_time":"2026-02-01T00:00:00Z","file_span_handle":"src/bar.rs:3-9"},{"record_id":"codegraph:v4:…","symbol_name":"new","repo_relative_path":"src/foo.rs","span":{"start_line":12,"end_line":20},"valid_time":"2026-02-01T00:00:00Z","file_span_handle":"src/foo.rs:12-20"}]}}
+```
+
+Candidates are ordered by path, start line, record ID. Re-run with
+`--candidate <record_id|file_span_handle>` to pick one; a handle that names no
+symbol in view exits `2` with a `no_match` envelope carrying `candidate`.
+`--package`, `--role`, and `--repo` narrow the candidates first, so they can
+resolve the ambiguity too.
+
+Which symbols are "in view": each identity (stable record ID) collapses to its
+newest version at or before the commit / instant, and the identities whose
+newest version is the newest overall are kept. History replay re-emits every
+live symbol at every commit, so a symbol removed (or moved to a new file)
+before the instant is not in view and does not make the answer ambiguous — but
+it is never hidden: `--candidate <its record_id>` still returns its last
+version. `--tx-as-of` and the plain lookup are list lanes and print every
+symbol, so they are unaffected. The same rule backs the MCP `symbol_at` tool
+and the `--daemon` route.
 
 ### Example
 
@@ -1950,8 +2022,11 @@ on stdout and a distinct nonzero exit code — never a ranked result list:
 | `10` | `embedding_model_mismatch` | Same dimension, different model. |
 
 `eg query semantic-memory` and `eg query semantic-context` read the same shared
-vector index and apply the same gate. The daemon path (`--daemon`) does not —
-daemon/MCP exposure is owned by #59/#53.
+vector index and apply the same gate. So does the daemon path (#59/#53):
+`--daemon` sends the query embedder's identity with the vector, the daemon's
+`semantic_search` verb runs the same verdict, and the CLI prints the same
+refusal envelope with the same exit code. The MCP `search_code` tool returns
+the same refusal object.
 
 Read the indexed identity with `eg inspect --data-dir <DIR>`. The full contract,
 envelope shape, and the re-ingest workflow are documented in
@@ -1965,7 +2040,8 @@ envelope shape, and the re-ingest workflow are documented in
 | `--data-dir <DIR>` | yes | Embedded `AletheiaDB` store created by `eg ingest --adapter embedded --embed`. `--graph` is not accepted by this subcommand. |
 | `--limit N` | no | Maximum number of results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict retrieval leads to one repository. |
-| `--embed-model <MODEL>` | no | Model used to vectorize the query text: a local model directory, or a Hugging Face id from the local cache only (never downloaded; issue #167). Defaults to the built-in model. The store's #104 identity must match the resolved model — e.g. after `eg re-embed --model <m>`, query with `--embed-model <m>`. Conflicts with `--daemon`. |
+| `--embed-model <MODEL>` | no | Model used to vectorize the query text: a local model directory, or a Hugging Face id from the local cache only (never downloaded; issue #167). Defaults to the built-in model. The store's #104 identity must match the resolved model — e.g. after `eg re-embed --model <m>`, query with `--embed-model <m>`. With `--daemon` the model runs locally and its identity travels with the vector, so the daemon gates on it. |
+| `--tx-as-of <INSTANT>` | no | Answer as the store knew it at an RFC 3339 instant on its own commit clock (see `docs/feature-contracts.md`, "`eg query semantic --tx-as-of`"). Works with `--daemon`: the daemon answers from a private copy of the store it serves, with the same outcomes and exit codes. |
 | `--format` | no | `json` (default) or `text`. |
 
 ### JSON output fields

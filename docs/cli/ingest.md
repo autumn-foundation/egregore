@@ -56,6 +56,36 @@ prepared node write carries the record's embedding vector exactly as the
 per-record write does, and matched-node embedding backfill runs in both
 paths.
 
+## Chunked ingest: the graph streams from disk (issue #519)
+
+An embedded ingest without `--embed` no longer reads the whole graph into
+memory before writing. A first streaming pass validates every line (the same
+parse errors and line numbers as before) and runs the capacity preflight; the
+records then go to the store in 20,000-record chunks, read from the file in
+three filtered passes (nodes, then edges, then tombstones) so the write order
+is exactly the whole-batch order. The ingest's own working set is one chunk
+instead of the file text plus every parsed record; the embedded store itself
+still grows with what it holds. Measured on a 2-commit `scan-history` graph of
+Egregore's own repository (1.08M records, 1.2 GB of JSONL, debug build, 15 GB
+container): the chunked ingest finished at an 8.8 GB peak, while the
+whole-batch ingest of the same records was OOM-killed at 13.6 GB.
+
+The result is the same store and the same summary as a whole-batch ingest
+(pinned by `tests/integration/ingest_chunked.rs` and the unit tests in
+`src/adapters/chunked.rs`). Two kinds of graph keep the whole-batch path,
+which stays correct for them:
+
+- a graph whose records are not in ID order within each record type (every
+  `eg` writer emits canonical order, so this means a hand-edited or
+  concatenated file);
+- a graph that carries checked cross-domain evidence citations, because the
+  dangling-citation check below resolves them against the entire batch.
+
+`--embed`, the dry-run adapter, and the daemon adapter also keep the
+whole-batch path: embedding generation and the daemon request need every
+record at once. The price of streaming is time: the file is parsed once per
+pass.
+
 ## Sidecar index auto-build (issue #447)
 
 After a successful ingest — every adapter, `dry-run` included — `eg ingest`

@@ -15,14 +15,19 @@ use crate::{
 #[cfg(feature = "embedded-aletheiadb")]
 mod aletheiadb;
 
+/// Chunked JSONL ingest that streams a graph file instead of loading it (issue #519).
+pub mod chunked;
 pub mod preflight;
 
 #[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::EmbeddedAletheiaSink;
+pub(crate) mod read_copy;
+
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::SemanticMatch;
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::compare_semantic_matches;
+#[cfg(feature = "embedded-aletheiadb")]
+pub use aletheiadb::{EmbeddedAletheiaSink, StoreReadSnapshot};
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::{ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index};
 /// Result type for adapter operations.

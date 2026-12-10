@@ -139,6 +139,31 @@ pub(crate) fn embedded_write_open_error(data_dir: &Path, error: AdapterError) ->
     anyhow::anyhow!("{error}")
 }
 
+/// Maps a chunked-ingest error onto the whole-batch path's error text
+/// (issue #519), so a streamed ingest fails exactly as a loaded one does.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
+pub(crate) fn chunked_ingest_error(
+    error: crate::adapters::chunked::ChunkedIngestError,
+) -> anyhow::Error {
+    use crate::adapters::chunked::ChunkedIngestError;
+    match error {
+        read @ ChunkedIngestError::Read { .. } => anyhow::anyhow!(read.to_string()),
+        ChunkedIngestError::Adapter(error) => {
+            anyhow::Error::new(error).context("failed to parse graph JSONL")
+        }
+    }
+}
+
+/// True when a chunk's report carries an interner-overflow failure: every
+/// later write would fail the same way, and the caller refuses the ingest.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
+pub(crate) fn report_hit_interner_cap(report: &crate::adapters::IngestReport) -> bool {
+    report
+        .failures
+        .iter()
+        .any(|failure| crate::adapters::is_string_interner_capacity_error(&failure.message))
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -203,6 +228,32 @@ pub(crate) fn ingest(
         anyhow::bail!("--embed requires --adapter embedded");
     }
 
+    // Chunked path (issue #519): an embedded ingest that generates no
+    // embeddings streams the graph from disk in bounded chunks instead of
+    // loading it whole, with the same writes and the same summary. An
+    // ineligible graph (see `adapters::chunked`) falls through to the
+    // whole-batch path below.
+    #[cfg(feature = "embedded-aletheiadb")]
+    if adapter == IngestAdapter::Embedded {
+        #[cfg(feature = "embeddings")]
+        let embeds = embed;
+        #[cfg(not(feature = "embeddings"))]
+        let embeds = false;
+        if !embeds
+            && let Some(report) = ingest_embedded_chunked(
+                graph,
+                &data_dir,
+                force,
+                no_bulk,
+                bulk_batch_size,
+                enable_encryption_key_source.as_ref(),
+                dangling_citation_policy,
+            )?
+        {
+            return finish_ingest(&report, graph, no_index);
+        }
+    }
+
     let jsonl = fs::read_to_string(graph)
         .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
     #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
@@ -240,7 +291,8 @@ pub(crate) fn ingest(
                 // records, so a config-pinned model is honored and described
                 // honestly instead of refused.
                 let (embed_model, _) = resolve_embed_model(embed_model);
-                let (vectors, dimensions, model) = generate_embeddings(&records, &embed_model)?;
+                let (vectors, dimensions, model) = generate_embeddings(&records, &embed_model)
+                    .map_err(refuse_unavailable_embed_model)?;
                 let sink =
                     EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, dimensions)
                         .map_err(|error| embedded_write_open_error(&data_dir, error))?;
@@ -345,6 +397,99 @@ pub(crate) fn ingest(
         }
     };
 
+    finish_ingest(&report, graph, no_index)
+}
+
+/// The chunked form of the embedded, non-embedding `eg ingest` (issue #519).
+///
+/// One streaming pass validates every line (same parse errors as the
+/// whole-batch path) and runs the capacity preflight before the store opens;
+/// then the records go to the store in
+/// [`crate::adapters::chunked::DEFAULT_INGEST_CHUNK_RECORDS`]-record chunks
+/// with the same bulk, encryption, and citation-policy settings. Returns
+/// `None`, having opened nothing, when the graph is not eligible (see
+/// [`crate::adapters::chunked`]); the caller then ingests it whole.
+#[cfg(feature = "embedded-aletheiadb")]
+fn ingest_embedded_chunked(
+    graph: &Path,
+    data_dir: &Path,
+    force: bool,
+    no_bulk: bool,
+    bulk_batch_size: usize,
+    enable_encryption_key_source: Option<&::aletheiadb::encryption::KeyProviderConfig>,
+    dangling_citation_policy: DanglingCitationPolicy,
+) -> Result<Option<crate::adapters::IngestReport>> {
+    use crate::adapters::chunked::{
+        ChunkedEligibility, DEFAULT_INGEST_CHUNK_RECORDS, ingest_jsonl_chunked, scan_jsonl,
+    };
+    let scan = scan_jsonl(graph).map_err(chunked_ingest_error)?;
+    if scan.eligibility != ChunkedEligibility::Eligible {
+        return Ok(None);
+    }
+    let record_count = scan.estimate.record_count;
+    // Capacity preflight (issue #439), as on the whole-batch path.
+    if let Err(refusal) = crate::adapters::preflight::check_intern_estimate(scan.estimate, force) {
+        refuse_ingest_capacity(data_dir, record_count, Some(refusal.estimate), None, None);
+    }
+    let mut sink = EmbeddedAletheiaSink::open(data_dir)
+        .map_err(|error| embedded_write_open_error(data_dir, error))?;
+    sink.set_bulk_writes(!no_bulk, bulk_batch_size);
+    if let Some(key_source) = enable_encryption_key_source {
+        sink.enable_store_encryption(key_source)
+            .map_err(|error| embedded_write_open_error(data_dir, error))?;
+    }
+    let report = ingest_jsonl_chunked(
+        graph,
+        &mut sink,
+        dangling_citation_policy,
+        DEFAULT_INGEST_CHUNK_RECORDS,
+        &report_hit_interner_cap,
+    )
+    .map_err(chunked_ingest_error)?;
+    if let Some(failure) = report
+        .failures
+        .iter()
+        .find(|failure| crate::adapters::is_string_interner_capacity_error(&failure.message))
+    {
+        refuse_ingest_capacity(
+            data_dir,
+            record_count,
+            None,
+            Some(report.succeeded),
+            Some(&failure.message),
+        );
+    }
+    if report.is_success() {
+        match sink.persist_indexes() {
+            Ok(()) => {}
+            Err(AdapterError::CapacityExceeded { detail, .. }) => {
+                refuse_ingest_capacity(
+                    data_dir,
+                    record_count,
+                    None,
+                    Some(report.succeeded),
+                    Some(&detail),
+                );
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "failed to persist embedded store {}",
+                    data_dir.display()
+                )));
+            }
+        }
+    }
+    Ok(Some(report))
+}
+
+/// Prints the upsert summary, builds the input graph's sidecar index on
+/// success, and fails on any per-record failure: the tail shared by the
+/// whole-batch and chunked paths.
+fn finish_ingest(
+    report: &crate::adapters::IngestReport,
+    graph: &Path,
+    no_index: bool,
+) -> Result<()> {
     // Upsert summary (issue #130): `inserted` counts records newly written by
     // this ingest, `unchanged` counts records skipped because the sink already
     // held byte-identical state. A no-op re-ingest of an unchanged source

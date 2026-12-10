@@ -75,14 +75,20 @@ Mutual exclusion (all violations exit `1` with a machine-readable
 
 | Category | Lanes | Corpus behavior |
 | --- | --- | --- |
-| **Flipped + flagged** | `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `change-impact`, `cycles`, `evidence-path`, `context`, `subsystem`, `symbol`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers` | New default `head_anchored`; `--all-history` opts into `union`; `--at-head` forces head. |
-| **Head-anchored (already)** | `public-api`, `unreferenced`, `at`, `locate`, `file`, `who` (who-changed), `undocumented`, `verification-coverage` | HEAD-anchor by default; disclose `head_anchored` (or `single_snapshot`); `--at`/`--as-of` pin a commit. |
+| **Flipped + flagged** | `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `change-impact`, `cycles`, `evidence-path`, `context`, `subsystem`, `symbol`, `file`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers` | New default `head_anchored`; `--all-history` opts into `union`; `--at-head` forces head. |
+| **Head-anchored (already)** | `public-api`, `unreferenced`, `at`, `locate`, `who` (who-changed), `undocumented`, `verification-coverage` | HEAD-anchor by default; disclose `head_anchored` (or `single_snapshot`); `--at`/`--as-of` pin a commit. |
 | **History-analysis (union by design)** | `churn`, `coupling`, `lifeline`, `deltas`, `public-api-deltas`, `ownership`, `recency`, `changes` | Union by design; disclose `union`. No corpus flags. |
 
 With issue #456 the last latent Category-A lanes (`change-impact`, `cycles`,
 `evidence-path`, `context`, `subsystem`, `symbol`, `failures`, `unsafe-sites`,
 `unwrap-expect`, `debt-markers`) are flipped to the `head_anchored` default and
 gain the `--at-head`/`--all-history` flag pair under this published contract.
-`symbol` discloses the corpus per NDJSON row rather than on an envelope; the
+Issue #519 moved `file` from the "already" row into this one: its current-state
+listing used to keep every commit version of a symbol whose ID was still live at
+HEAD, so over a `scan-history` store each function was listed once per commit.
+It now lists each symbol once, at its latest version, and gains the flag pair
+(`--all-history` restores the every-version listing, deleted code included).
+`symbol` and `file` disclose the corpus per NDJSON row rather than on an envelope
+(`file` stamps rows only over a store that carries commit history); the
 inventory lanes that already offered `--at` keep it as `commit_pinned` and reject
 `--at` combined with either corpus flag.

@@ -1,3 +1,4 @@
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use super::*;
 
 #[cfg(feature = "embedded-aletheiadb")]

@@ -59,6 +59,12 @@ lifeline ends with `removed`. A symbol present in only one commit returns a
 single `introduced` event, not an error. Commits in which the symbol exists
 but did not change produce no event.
 
+A symbol that `eg refresh` retired from the working tree (tombstoned with no
+removing commit yet) is still found: its timeline up to that point is exactly
+what a search for deleted code needs. `eg query symbol` marks such a symbol
+`status: deleted` with `deletion.basis: refresh`. Only a repository eviction
+(`eg forget-repo`) hides a symbol's lifeline.
+
 ## Output
 
 Newline-delimited JSON by default: one standalone event object per line, in

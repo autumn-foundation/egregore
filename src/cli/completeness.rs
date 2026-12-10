@@ -97,6 +97,7 @@ impl RowCompleteness {
     /// Returns `None` when the daemon predates the signal — without the
     /// server-side pre-truncate pool the client cannot stamp anything
     /// truthful, so it stamps nothing rather than guessing.
+    #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
     pub(crate) fn from_daemon_page(page: &serde_json::Value) -> Option<Self> {
         let total_matches = usize::try_from(page.get("total_matches")?.as_u64()?).ok()?;
         let applied_limit = usize::try_from(page.get("applied_limit")?.as_u64()?).ok()?;
@@ -107,6 +108,7 @@ impl RowCompleteness {
 /// Merges a [`RowCompleteness`] stamp into a raw JSON row object — the daemon
 /// `--daemon` transport prints untyped rows, so the stamp is merged
 /// key-by-key instead of via `#[serde(flatten)]`. A no-op for non-objects.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
 pub(crate) fn stamp_json_row(row: &mut serde_json::Value, completeness: RowCompleteness) {
     let Some(obj) = row.as_object_mut() else {
         return;

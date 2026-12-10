@@ -75,10 +75,12 @@ pub fn extract_file_source(
             path: file.path.clone(),
         })?;
 
-    let mut extractor = PythonExtractor::new(file, file_id, repository_id, graph, source);
-    extractor.walk(tree.root_node());
-    extractor.emit_reference_edges();
-    Ok(())
+    super::common::walk_within_stack_budget(tree.root_node(), &file.path, || {
+        let mut extractor = PythonExtractor::new(file, file_id, repository_id, graph, source);
+        extractor.walk(tree.root_node());
+        extractor.emit_reference_edges();
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
