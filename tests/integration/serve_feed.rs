@@ -66,6 +66,11 @@ fn commit(repo: &Path, file: &str, body: &str, message: &str) {
 }
 
 fn start() -> Index {
+    start_with(&[])
+}
+
+/// Starts a daemon and `eg serve` with `serve_args` added.
+fn start_with(serve_args: &[&str]) -> Index {
     let dir = tempfile::tempdir().expect("temp dir");
     let repo = dir.path().join("widget");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -98,6 +103,7 @@ fn start() -> Index {
 
     let mut serve = Command::new(cargo_bin("eg"))
         .args(["serve", "--listen", "127.0.0.1:0", "--allow-local-remotes"])
+        .args(serve_args)
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("--repo-path")
@@ -158,7 +164,12 @@ fn feed_and_wait(index: &Index) -> Value {
 
 /// Starts a feed of `acme/widget` from `remote` and waits for its run.
 fn feed_from_and_wait(index: &Index, remote: &str) -> Value {
-    let (status, reply) = feed(index, &json!({ "repo": "acme/widget", "remote": remote }));
+    feed_body_and_wait(index, &json!({ "repo": "acme/widget", "remote": remote }))
+}
+
+/// Starts a feed of `acme/widget` with `body` and waits for its run.
+fn feed_body_and_wait(index: &Index, body: &Value) -> Value {
+    let (status, reply) = feed(index, body);
     assert_eq!(status, 202, "{reply}");
     let started = Instant::now();
     loop {
@@ -202,6 +213,8 @@ fn a_fed_repository_answers_over_mcp_and_refeeds_send_only_new_records() {
     let sent_first = first["records_sent"].as_u64().expect("count");
     assert!(sent_first > 0, "{first}");
     assert_eq!(first["head"].as_str().map(str::len), Some(40), "{first}");
+    // A history inside the window replays in full and says nothing of one.
+    assert!(first.get("history_window").is_none(), "{first}");
 
     let found = symbol_context(&index, "feed_probe");
     assert_eq!(found["ok"], true, "{found}");
@@ -280,6 +293,133 @@ fn a_history_that_returns_to_a_fed_head_is_written_again() {
     assert_eq!(again["state"], "done", "{again}");
     let found = symbol_context(&index, "back::back_probe");
     assert_eq!(found["ok"], true, "{found}");
+}
+
+// ── Bounded runs (issue #533) ────────────────────────────────────────────────
+
+#[test]
+fn a_long_history_replays_only_its_newest_commits() {
+    let index = start_with(&["--feed-max-commits", "2"]);
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    commit(&index.repo, "src/c.rs", "pub fn c_probe() {}\n", "c");
+
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+    assert_eq!(
+        first["history_window"],
+        json!({ "max_commits": 2, "total_commits": 3 }),
+        "{first}"
+    );
+    assert!(
+        first["records_sent"].as_u64().expect("count") > 0,
+        "{first}"
+    );
+    let found = symbol_context(&index, "c::c_probe");
+    assert_eq!(found["ok"], true, "{found}");
+
+    // A bounded output is no frontier, yet a refeed still sends only what
+    // is new.
+    let again = feed_and_wait(&index);
+    assert_eq!(again["state"], "done", "{again}");
+    assert_eq!(again["records_sent"], 0, "{again}");
+
+    commit(&index.repo, "src/d.rs", "pub fn d_probe() {}\n", "d");
+    let next = feed_and_wait(&index);
+    assert_eq!(next["state"], "done", "{next}");
+    assert_eq!(
+        next["history_window"],
+        json!({ "max_commits": 2, "total_commits": 4 }),
+        "{next}"
+    );
+    assert!(next["records_sent"].as_u64().expect("count") > 0, "{next}");
+    let found = symbol_context(&index, "d::d_probe");
+    assert_eq!(found["ok"], true, "{found}");
+
+    // A caller narrows the window, never widens it.
+    let narrow = feed_body_and_wait(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": 1 }),
+    );
+    assert_eq!(narrow["state"], "done", "{narrow}");
+    assert_eq!(
+        narrow["history_window"],
+        json!({ "max_commits": 1, "total_commits": 4 }),
+        "{narrow}"
+    );
+    for bad in [0, 3] {
+        let (status, reply) = feed(
+            &index,
+            &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": bad }),
+        );
+        assert_eq!(
+            (status, reply["error"]["code"].as_str()),
+            (400, Some("invalid_max_commits")),
+            "{bad}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn the_default_window_is_the_full_history_and_a_request_may_narrow_it() {
+    let index = start();
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    commit(&index.repo, "src/c.rs", "pub fn c_probe() {}\n", "c");
+    // No --feed-max-commits: every commit replays, as `eg init` does.
+    let full = feed_and_wait(&index);
+    assert_eq!(full["state"], "done", "{full}");
+    assert!(full.get("history_window").is_none(), "{full}");
+    // With no server bound, a request still narrows its own run.
+    let narrow = feed_body_and_wait(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": 1 }),
+    );
+    assert_eq!(narrow["state"], "done", "{narrow}");
+    assert_eq!(
+        narrow["history_window"],
+        json!({ "max_commits": 1, "total_commits": 3 }),
+        "{narrow}"
+    );
+    let (status, reply) = feed(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": 0 }),
+    );
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_max_commits")),
+        "{reply}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replay_over_the_memory_cap_fails_cleanly_and_reports_why() {
+    let index = start_with(&["--feed-max-rss-mib", "1"]);
+    // Enough source that the replay outlives the first checks of the watch,
+    // which come every 100 ms.
+    let mut many = String::new();
+    for n in 0..3_000 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            many,
+            "pub fn probe_{n}(x: u32) -> u32 {{ probe_{}(x) }}",
+            n + 1
+        );
+    }
+    for file in 0..20 {
+        commit(&index.repo, &format!("src/m{file}.rs"), &many, "bulk");
+    }
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["error_code"], "feed_memory_exceeded", "{run}");
+    let error = run["error"].as_str().expect("error");
+    assert!(error.starts_with("eg scan-history was stopped"), "{run}");
+    assert!(run["finished_at"].is_string(), "{run}");
+    // The failed run left nothing behind that a later run would take for
+    // its own output, and the server takes the next run.
+    let feeds = PathBuf::from(format!("{}.feeds", index.data_dir.display()));
+    assert!(!feeds.join("acme+widget.history.jsonl").exists());
+    let again = feed_and_wait(&index);
+    assert_eq!(again["error_code"], "feed_memory_exceeded", "{again}");
 }
 
 #[test]

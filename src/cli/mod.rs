@@ -1784,6 +1784,21 @@ pub(crate) enum Commands {
         /// Accept `file://` feed remotes. For tests only.
         #[arg(long, hide = true)]
         allow_local_remotes: bool,
+        /// The most commits a code feed replays: a longer history replays
+        /// its newest N only. Default: the full history, as `eg init`. A
+        /// `/feed/code` request may ask for fewer, never more.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        feed_max_commits: Option<u32>,
+        /// The resident memory, in MiB, at which a feed's `eg` child is
+        /// killed and its run fails with `feed_memory_exceeded`.
+        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_MAX_RSS_MIB,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        feed_max_rss_mib: u64,
+        /// The seconds after which a feed's `eg` child is killed and its
+        /// run fails with `feed_timed_out`.
+        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_TIMEOUT_SECS,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        feed_timeout_secs: u64,
     },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
@@ -7644,6 +7659,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             allowed_hosts,
             feeds_dir,
             allow_local_remotes,
+            feed_max_commits,
+            feed_max_rss_mib,
+            feed_timeout_secs,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
@@ -7651,6 +7669,11 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             listen,
             allowed_hosts,
             allow_local_remotes,
+            feed_limits: crate::serve_feed::FeedLimits {
+                max_commits: feed_max_commits,
+                max_rss_bytes: feed_max_rss_mib.saturating_mul(1024 * 1024),
+                timeout: std::time::Duration::from_secs(feed_timeout_secs),
+            },
         }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),

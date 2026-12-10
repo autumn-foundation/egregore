@@ -2530,3 +2530,191 @@ it. Two operator-visible effects:
 replication, multi-tenancy) are INERT — none is enabled. SCHEMA CONSTRAINTS are the one
 exception: still OFF by default and never declared by any write path, but an operator can now
 evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
+
+## Served index and its lanes (ADR 0008)
+
+`eg query blast-radius <handle>` / `--range BASE..HEAD` composes the existing
+lanes into one blast-radius answer (ADR 0008): `change-impact` code leads to
+`--depth` (default 2, max 5), the tests that reach an anchor plus the anchor
+symbols no test reaches, in-flight tasks whose `task-overlap` footprint meets
+the radius (`no_project_data` without tasks), prior failures, and
+`ErrorSignature` rows whose `resolved`/`path_only` frames land in the radius.
+Range mode anchors on the symbols the range changed (else its added/modified
+files). The CLI and the MCP `blast_radius` tool share one renderer, so their
+answers agree byte for byte. Rows are leads, never proof of breakage. See
+`docs/cli/blast-radius.md`.
+
+`eg serve` serves the `eg mcp` tools over streamable HTTP for a fleet of
+agents (ADR 0008): `/mcp` needs `Authorization: Bearer $EGREGORE_SERVE_TOKEN`
+(32+ chars, env only, refused at start otherwise; 401 before any tool),
+`/health` answers without a token, and the store, freshness working tree and
+allowed `Host` values are pinned by flags, never by tool arguments. A write
+needs `Egregore-Author: agent=<name>; session=<id>`, which replaces the call's
+own agent/session arguments (`author_required` / `author_malformed` otherwise).
+Stateless, JSON responses. `POST /feed/code` (serve token) clones or
+fetches a named repository into `--feeds-dir`, replays it with
+`scan-history --resume-from`, and sends only the new JSONL lines to the
+daemon; `GET /feed/status` reports the last run per repository. A code
+feed run is bounded (#533): the full history replays by default, as `eg init`;
+with `--feed-max-commits` or a request's `max_commits` (which narrows, never
+widens: `invalid_max_commits`) a longer history replays its newest N commits
+and reports `history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
+(default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
+`error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
+resume never falls back to a full replay). The git
+credential travels in `GIT_CONFIG_*` env only. `POST /feed/github` runs `eg
+import github` against the API base zerg names (token in `GH_TOKEN` only).
+The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`
+(`board-post/1`), `/feed/project` (local project JSONL) and
+`/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
+one batch each, all or nothing, one daemon call per record domain (the
+daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
+import board` read the two new formats offline. See `docs/cli/serve.md`,
+`docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
+
+`eg write decision` (and the MCP `record_decision` tool) records a
+live-authored `Decision` (decision, rationale, scope, confidence, evidence
+targets) into the agent-memory domain, with the provenance contract of
+`eg write observation`; scope is part of the record ID. The MCP
+`record_failure` tool wraps `eg write failure`. Both write tools stamp the
+MCP producer and, under `eg serve`, take the author from the
+`Egregore-Author` header (ADR 0008). See `docs/cli/write-decision.md`.
+
+`eg query transitive-callers <handle>` walks the transitive inbound `CALLS`/`REFERENCES`
+closure of a symbol (record ID or exact name) up to `--max-depth` (default 5) and returns
+every reachable symbol with its hop distance and one concrete shortest connecting call path
+of record-ID/edge-label handles. Cycles terminate deterministically (each symbol reported
+once, shortest path); reaching the bound emits a truncation diagnostic counting dropped
+frontier nodes per depth. Call-resolution labels (issues #152/#134) propagate along paths:
+each row carries the weakest resolution on its chain. Ambiguous names exit 1 listing all
+candidate record IDs; `--at`/`--as-of` walk a single-commit history view. Over a
+`scan-history` store the default corpus is now HEAD-anchored (records current at each
+repository's stamped HEAD); `--all-history` opts into the union of all commit snapshots (the
+pre-#427 default) and `--at-head` forces head — mutually exclusive with each other and with
+`--at`/`--as-of` (exit 1 `unsupported_combination`), and the envelope discloses
+`corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (issue #427; see
+`docs/cli/corpus-modes.md`). Output is
+newline-delimited JSON (summary envelope line, then one row per line), byte-identical across
+runs. Rows are reachability leads, never proof of breakage. See
+`docs/cli/transitive-callers.md`.
+
+`eg query transitive-callees <handle>` is the outbound mirror of transitive-callers: it walks
+the transitive outbound `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` closure of a symbol
+(record ID or exact name) up to `--max-depth` (default 5) and returns every reachable node
+with its hop distance and one concrete shortest connecting dependency path of
+record-ID/edge-label handles running from the anchor out to the node. The `--max-depth=1`
+reachable-plus-unresolved result is exactly the `eg query deps` (#123) direct dependency set,
+so it carries #123's explicit `unresolved` category: an outbound edge whose target is a
+Diagnostic marker, an `unresolved` call, or a missing record is reported there — never
+silently dropped and never counted as reachable. Cycles terminate deterministically (each
+node reported once, shortest path); reaching the bound emits a truncation diagnostic counting
+dropped frontier nodes per depth. Call-resolution labels (issues #152/#134) propagate along
+paths: each row carries the weakest resolution on its chain. Ambiguous names exit 1 listing
+all candidate record IDs; `--at`/`--as-of` walk a single-commit history view. Over a
+`scan-history` store the default corpus is now HEAD-anchored (records current at each
+repository's stamped HEAD); `--all-history` opts into the union of all commit snapshots (the
+pre-#427 default) and `--at-head` forces head — mutually exclusive with each other and with
+`--at`/`--as-of` (exit 1 `unsupported_combination`), and the envelope discloses
+`corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (issue #427; see
+`docs/cli/corpus-modes.md`). Output is
+newline-delimited JSON (summary envelope line, then reachable rows, then unresolved rows),
+byte-identical across runs. Rows are reachability leads, never proof of breakage or runtime
+behavior. See `docs/cli/transitive-callees.md`.
+
+`eg query path <from> <to>` traces the directed shortest call path between two symbols
+(record ID or exact name) and returns one concrete, citable witness: a summary envelope
+line followed by one line per hop, each hop citing the from/to `record_id`, `name`, `kind`,
+`repo_relative_path`, and `span` plus the `CALLS` edge handle, `resolution`, and
+`confidence`. The walk is a directed BFS over `resolved` CALLS edges ONLY — the outbound
+call direction — so ambiguous/unresolved CALLS edges (issues #152/#134) and every other
+label (`REFERENCES`/`MENTIONS`/`IMPORTS`/`IMPLEMENTS`/containment) are excluded; the
+always-present disclaimer states this and that the witness is a reachability LEAD, never
+proof of runtime control flow, and a `no_path` verdict is not proof of non-reachability.
+Direction is honored (`path A B` and `path B A` are distinct queries); `A == B` is a
+trivial `path_found` zero-hop path. Selection is deterministic and byte-stable: among
+minimum-hop paths, each node keeps the discovery edge with the lexicographically smallest
+`(source_record_id, edge_record_id)` pair as its parent pointer, and the witness is
+reconstructed by following those pointers. Both endpoints resolve independently; an
+ambiguous name exits 1 listing all candidate record IDs (the `endpoint` field names which
+side failed), an unknown/stale endpoint exits 2 (`no_match`/`stale_handle`), and both
+endpoints resolving with no directed path is an explicit `no_path` verdict at exit 2.
+`--at`/`--as-of` trace a single-commit history view (mutually exclusive). BREAKING CHANGE
+(issue #427): with neither selector nor a corpus flag, a scan-history graph/store now defaults
+to the HEAD-anchored corpus (records current at each repository's stamped HEAD), so an edge
+removed before HEAD yields `no_path` instead of `path_found`. This flips the pre-#427 default,
+which read the UNION of all commit snapshots; `--all-history` restores that union and
+`--at-head` forces head — mutually exclusive with each other and with `--at`/`--as-of` (exit 1
+`unsupported_combination`), matching `deps`/`transitive-callers`/`transitive-callees`. The
+envelope discloses `corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (see
+`docs/cli/corpus-modes.md`). Read-only over
+`--graph`/`--data-dir`, redaction-safe (record IDs, names, paths, spans only), with a
+`--format text` mode. See `docs/cli/path.md`.
+
+`eg query deps <handle>` returns the direct outbound dependencies of a symbol (record ID or
+exact name) — its `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` neighbors — each labeled with
+the edge type that produced it and carrying a stable record ID, repo-relative file/span
+handle, and any `CALLS` resolution status (issues #152/#134). Unresolved targets (a call
+with no in-repo definition, or a missing target record) are an explicit `unresolved`
+category with a stable reason, never silently dropped. Ambiguous names exit 1 listing all
+candidate record IDs; `--at`/`--as-of` return the dependency set at a single-commit history
+view. Over a `scan-history` store the default corpus is now HEAD-anchored (records current at
+each repository's stamped HEAD, so a dependency removed before HEAD is excluded); `--all-history`
+opts into the union of all commit snapshots (the pre-#427 default) and `--at-head` forces head
+— mutually exclusive with each other and with `--at`/`--as-of` (exit 1
+`unsupported_combination`), and the envelope discloses
+`corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (issue #427; see
+`docs/cli/corpus-modes.md`). Output is newline-delimited JSON (summary envelope line, then one row per line),
+byte-identical across runs, with a `--format text` mode. Rows are dependency leads, never
+proof of runtime behavior. See `docs/cli/deps.md`.
+
+`eg query who-imports <module-path>` lists the files that import a `::`-separated module
+path (`serde`, `foo::bar`, `crate::query::liveness`) — a read-only lookup over the
+extractor-minted `Import` nodes, adding no inbound `IMPORTS` edge and bumping no schema.
+Matching is SEGMENT-AWARE PREFIX: an import matches iff the query segments equal the
+import's first N segments, so `foo::bar` matches `foo::bar::Baz` and `foo::bar` but never
+`foo::barbell`. Each import's path text is first reduced to its module prefix — a trailing
+` as <alias>` is stripped, a group `a::b::{C, D}` and a glob `a::b::*` reduce to `a::b`.
+Because only real `Import` nodes are consulted, a doc-comment or string mention of the path
+produces NO match (the precision win over grep). By default a `crate::`-relative import and an
+absolute `<crate>::` import are DISTINCT (and a leading `self`/`super` is matched literally);
+pass `--crate <name>` to
+rewrite a leading `crate::` in BOTH the query and imports to `<name>::` so the two forms
+unify — caller-supplied ground truth, never guessed. Issue #117 gave the graph an owning-package
+attribution, but this lane deliberately does NOT consume it: containment-derived ownership is not
+the crate-path prefix a `use` resolves against, so `--crate` stays caller-supplied. A leading
+`pub`/visibility + `use` (or
+bare `use`) keyword prefix the extractor leaves on a re-export node's `name`
+(`pub use crate::internal::Widget`) is stripped before matching, so `crate::…` re-export sites
+are found (issue #449). Liveness follows the shared
+latest-write-wins `Liveness` gate so `--graph` and `--data-dir` agree on tombstoned/revived
+imports. This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
+`scan-history` graph the lane now defaults to the HEAD-anchored corpus (imports current at each
+repository's stamped HEAD), flipping the pre-#427 default that read the UNION of all commit
+snapshots (history replay never tombstones a later-removed import, so under the old default an
+import present only in an early commit was still returned); `--all-history` restores that union
+and `--at-head` forces head — mutually exclusive (exit 1 `unsupported_combination`), and the
+envelope discloses `corpus_mode`/`corpus_mode_source`/`corpus_disclaimer` (see
+`docs/cli/corpus-modes.md`), mirroring `deps`/`path`. Over a `scan` (current-tree) graph the
+answer is current state directly. Output is a deterministic NDJSON envelope (`query_path`, optional `crate_name`,
+`total_importers`, disclaimer) then one `source_fact` row per importer carrying a stable
+`record_id` + repo-relative `repo_relative_path`/`span` + the raw `import_path`; sorted by
+path, start line, then record ID and byte-identical across runs and across `--graph` vs
+`--data-dir`. Exit 0 on a match, exit 2 (`no_match`) for a well-formed query with zero
+importers, exit 1 (`malformed_module_path`) for an empty/leading-or-trailing-`::`/empty-
+interior-segment/whitespace-bearing path. Rows are import-site leads, never proof the
+imported item is used. See `docs/cli/who-imports.md`.
+
+`eg query drift-reach` ranks semantically drifted symbols by how many callers
+their drift can reach: `reach_weight = max_drift_score × transitive_caller_count`,
+joining the `SemanticDrift` records `eg query drift` ranks with the inbound
+`CALLS`/`REFERENCES` walk `eg query transitive-callers` performs (reused, not
+re-derived), and lists the nearest callers to re-test first. Drift records are
+read from the whole store (they anchor to past commit pairs); the caller walk
+is HEAD-anchored by default over a `scan-history` store (`--all-history` /
+`--at-head`, issue #427). A drift whose target is not live in the walk corpus is
+listed under `absent_targets`, never ranked with a fabricated zero; non-finite
+or negative scores are skipped and listed; every caller is tallied under the
+weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
+Rows are re-test prioritization leads, never proof of breakage. Read-only,
+byte-identical across runs and across `--graph`/`--data-dir`. See
+`docs/cli/drift-reach.md`.
