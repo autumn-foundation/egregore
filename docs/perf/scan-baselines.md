@@ -99,3 +99,22 @@ same-named candidates. Peak heap is unchanged on both.
 `DefinitionIndex::candidates` falls from 9.85% to 2.20% inclusive of the ripgrep
 scan; `crate_root_id` calls drop from 211,418 under the candidate filters to the
 ~100 table builds (one per distinct definition file).
+
+## Baseline: repeated `prev_sibling` attribute walks (trunk `f6c16e8`)
+
+Same harness, re-measured on trunk `f6c16e8` (after #527 and later trunk work).
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | graph_sha256 |
+|---|---|---|---|---|---|
+| ripgrep | 47,427 | 9,198,712,508 | 3,800,152 | 1,865,842,308 | `4c6beaff…00f3` |
+| serde_json | 11,864 | 3,553,685,579 | | | `156da411…5a42` |
+
+Where the cost goes now (ripgrep, inclusive Ir): `tree_sitter::Node::prev_sibling`
+is 6.49% (95,382 calls, ~6,200 Ir each). 60% of that is `ts_node_parent`, which
+re-finds the parent by descending from the tree root on every call; the rest
+rescans the parent's children. The callers are the Rust extractor's
+attribute/doc readers, each walking the same run of attributes and comments
+above an item: `add_symbol` (inlined readers) 2.75%, `own_cfg_gates` 1.34%
+(re-run on every ancestor of every symbol), `symbol_doc` 0.91%, `symbol_role`
+0.89%, `has_test_attribute` 0.58%. A symbol with k doc/attribute lines pays
+k+1 `prev_sibling` calls per reader, about five readers per symbol.
