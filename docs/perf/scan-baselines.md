@@ -118,3 +118,30 @@ above an item: `add_symbol` (inlined readers) 2.75%, `own_cfg_gates` 1.34%
 (re-run on every ancestor of every symbol), `symbol_doc` 0.91%, `symbol_role`
 0.89%, `has_test_attribute` 0.58%. A symbol with k doc/attribute lines pays
 k+1 `prev_sibling` calls per reader, about five readers per symbol.
+
+## After: one attribute run per item, ancestor cfg gates cached per file
+
+Same harness, same machine and session. `leading_attribute_run` walks the
+attribute/comment run above an item once (still a `prev_sibling` chain, so the
+sequence is unchanged), and every reader takes that run as a slice:
+`add_symbol` computes it once for doc, visibility, route, deprecation, entry
+point, role and cfg; `extract_function` shares it with `has_test_attribute`;
+`extract_module` with its role, `#[cfg(test)]`, `#[path]` and gate readers. The
+per-ancestor `own_cfg_gates` that every symbol's gate chain re-read is cached
+by Tree-sitter node id for the file (a pure function of the AST).
+
+| Workload | Ir before | Ir after | Δ Ir | Allocs before | Allocs after | Δ allocs | graph_sha256 |
+|---|---|---|---|---|---|---|---|
+| ripgrep | 9,198,712,508 | 8,639,024,483 | −6.08% | 3,800,152 | 3,800,221 | +0.002% | unchanged (`4c6beaff…00f3`) |
+| serde_json | 3,553,685,579 | 3,242,251,752 | −8.76% | | | | unchanged (`156da411…5a42`) |
+
+`prev_sibling` falls from 95,382 calls (6.49% inclusive) to 14,855 calls
+(1.10%) on ripgrep; DHAT bytes 1,865,842,308 → 1,866,021,941 (+0.01%), peak
+heap unchanged (447.65 MB).
+
+Tried and dropped: a `TreeCursor` seeking to the item and stepping
+`goto_previous_sibling` changed the output (tree-sitter 0.26's
+`ts_tree_cursor_child_iterator_previous` stops when the child index is 255
+mod 256, truncating a long ripgrep doc block; fixed upstream in 0.27). A forward
+cursor pass over the parent's children to find the run was +18% Ir: it is
+O(index) at ~300 Ir per child.
