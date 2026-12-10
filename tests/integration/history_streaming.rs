@@ -6,10 +6,11 @@
 //! and serialize the whole sorted output at the end, so RAM grew with
 //! commits × tree size (a few commits of this repository OOM-killed a 15 GB
 //! container). The streamed writer replays one commit at a time, spills to
-//! disk, and k-way merges sorted runs. These tests pin that the streamed
-//! bytes are IDENTICAL to the old in-memory replay → redact → `to_jsonl`
-//! sequence, for every window form, under a run budget small enough to force
-//! many spilled runs.
+//! disk, and k-way merges sorted runs. It writes per-commit deltas, so these
+//! tests pin that the streamed output, rebuilt to every commit's full state,
+//! is IDENTICAL to the old in-memory replay → redact → `to_jsonl` sequence,
+//! for every window form, under a run budget small enough to force many
+//! spilled runs.
 
 use std::{
     fs,
@@ -20,7 +21,7 @@ use std::{
 use aletheia_egregore::history::{
     HistoryWindow, scan_repository_history_with_window, write_repository_history_jsonl,
 };
-use aletheia_egregore::{Graph, redaction::redact_code_graph};
+use aletheia_egregore::{Graph, GraphRecord, redaction::redact_code_graph};
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -129,6 +130,23 @@ fn in_memory_jsonl(repo: &Path, window: &HistoryWindow, raw_literals: bool) -> S
     Graph::from_records(records).to_jsonl().expect("jsonl")
 }
 
+/// The streamed (delta-encoded) output rebuilt to every commit's full
+/// state, in canonical file order, with the delta markers removed: the
+/// bytes a full-copy replay writes.
+fn materialized_jsonl(streamed: &str) -> String {
+    let records = aletheia_egregore::adapters::records_from_jsonl(streamed).expect("parse");
+    let records = aletheia_egregore::history_delta::materialize(records)
+        .into_iter()
+        .map(|mut record| {
+            if let GraphRecord::Node { history_delta, .. } = &mut record {
+                *history_delta = None;
+            }
+            record
+        })
+        .collect();
+    Graph::from_records(records).to_jsonl().expect("jsonl")
+}
+
 fn streamed_jsonl(
     repo: &Path,
     window: &HistoryWindow,
@@ -151,7 +169,7 @@ fn streamed_jsonl(
 }
 
 #[test]
-fn streamed_history_is_byte_identical_to_in_memory_replay_for_every_window() {
+fn streamed_history_materializes_to_the_in_memory_replay_for_every_window() {
     let temp = tempfile::tempdir().expect("temp");
     let repo = temp.path().join("repo");
     let shas = seed_repo(&repo);
@@ -170,13 +188,21 @@ fn streamed_history_is_byte_identical_to_in_memory_replay_for_every_window() {
         for raw_literals in [false, true] {
             let expected = in_memory_jsonl(&repo, window, raw_literals);
             // One run (everything fits) and a budget that spills every few
-            // lines must both reproduce the in-memory bytes exactly.
+            // lines must both rebuild the in-memory bytes exactly, and write
+            // fewer records than the full copy.
             for budget in [usize::MAX, 512] {
+                let streamed = streamed_jsonl(&repo, window, raw_literals, budget);
                 assert_eq!(
-                    streamed_jsonl(&repo, window, raw_literals, budget),
+                    materialized_jsonl(&streamed),
                     expected,
                     "window {window:?}, raw_literals {raw_literals}, budget {budget}"
                 );
+                if !matches!(window, HistoryWindow::Count { .. }) {
+                    assert!(
+                        streamed.lines().count() < expected.lines().count(),
+                        "window {window:?}: deltas must be smaller than the full copy"
+                    );
+                }
             }
         }
     }
@@ -187,7 +213,7 @@ fn streamed_history_keeps_the_per_commit_redaction_diagnostic() {
     let temp = tempfile::tempdir().expect("temp");
     let repo = temp.path().join("repo");
     seed_repo(&repo);
-    let text = streamed_jsonl(&repo, &HistoryWindow::Full, false, 256);
+    let text = materialized_jsonl(&streamed_jsonl(&repo, &HistoryWindow::Full, false, 256));
     assert!(
         !text.contains("hunterSECRETtokenValueLong123"),
         "a committed secret must never reach the streamed output"
@@ -220,7 +246,10 @@ fn eg_scan_history_streams_and_validates_clean() {
         .assert()
         .success();
     let expected = in_memory_jsonl(&repo, &HistoryWindow::Full, false);
-    assert_eq!(fs::read_to_string(&out).expect("read"), expected);
+    assert_eq!(
+        materialized_jsonl(&fs::read_to_string(&out).expect("read")),
+        expected
+    );
     assert_cmd::Command::cargo_bin("egregore")
         .expect("binary")
         .arg("validate")

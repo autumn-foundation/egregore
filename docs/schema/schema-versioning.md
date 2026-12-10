@@ -131,6 +131,20 @@ records whose endpoints no longer match freshly-minted v11 ones.
 Re-extraction from source regenerates every codegraph record under the current
 version deterministically.
 
+It was then bumped 11 → 12 by per-commit history deltas (the #519
+follow-up, [ADR 0009](../adr/0009-per-commit-history-deltas.md)): `eg
+scan-history` writes a record at a commit only when it changed since the commit
+replayed before, and stamps every `Commit` node with the optional
+`history_delta` field (`base_commit`, `retired`). The field itself is additive
+(`#[serde(default, skip_serializing_if = "Option::is_none")]`, never an
+identity input), but the encoding is not something an old reader can ignore: a
+v11 reader would read the deltas as sparse per-commit snapshots and answer
+`--at` and HEAD-anchored queries without every unchanged record. The bump makes
+it refuse with `unknown_schema_version` instead. Readers of this version rebuild
+each commit's state (`history_delta::materialize`), and a v11 full-copy graph
+still reads unchanged. The paired incremental `CACHE_SCHEMA_VERSION` bumped 30 →
+31: the `SCHEMA_VERSION` bump changes every `codegraph:v<N>:` record-ID prefix.
+
 Issue #238 added the optional `role` field (`"test"` | `"production"`) on
 `Symbol` and `File` node records WITHOUT a version bump: the addition is
 `additive` — `#[serde(default, skip_serializing_if = "Option::is_none")]`, so

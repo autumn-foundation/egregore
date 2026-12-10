@@ -415,17 +415,39 @@ the store, so `eg inspect --data-dir` never reports stale
 
 ### Bounded-memory history: streamed replay and chunked ingest (#519)
 
-`scan-history` re-emits the whole tree at every commit, so its output grows with
-commits × tree size. Neither producing nor ingesting it loads it whole any more:
-replay streams commit by commit through a disk-backed external sort (byte-identical
-output; `docs/cli/scan-history.md`), and an embedded ingest without `--embed`
+`scan-history` re-extracts the whole tree at every commit. Neither producing nor
+ingesting its output loads it whole any more: replay streams commit by commit through
+a disk-backed external sort (`docs/cli/scan-history.md`), and an embedded ingest without `--embed`
 (including `eg init`'s history batch) streams the file in 20,000-record chunks with the
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
 `eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
 `--from`/`--to`), refused before anything is written when invalid; with none given it
-still replays full history (`docs/cli/init.md`). The embedded store itself still holds
-every commit's records; per-commit delta emission is the follow-up that would shrink it.
+still replays full history (`docs/cli/init.md`).
+
+### Per-commit history deltas (ADR 0009)
+
+`scan-history` writes only what changed at each commit: a record equal (temporal
+provenance and producer aside) to the same ID's record at the previously replayed
+commit is left out, and the commit's `Commit` node carries a `history_delta` marker
+(`base_commit`, sorted `retired` IDs). The JSONL file and the embedded store hold only
+the deltas, so they grow with what changes rather than commits × tree size.
+
+Contract for readers: every `--graph` read (`load_records_from_jsonl`) and every
+embedded read (`read_all_records` and the reads built on it) rebuilds each commit's
+full state (`history_delta::materialize`), with each carried record stamped with the
+commit it is carried to. Every lane therefore answers exactly as over a full-copy
+replay: `--at`/`--as-of`, HEAD-anchored corpora, `lifeline`, deleted-symbol rows,
+`deltas`. Pinned by `tests/integration/history_streaming.rs` (rebuilt streamed output
+is byte-identical to the in-memory full-copy replay for every window form) and
+`tests/integration/history_deltas.rs` (`--graph` and `--data-dir` answers agree at
+every commit; resume continues the chain). The rebuild is idempotent, so legacy
+full-copy graphs read unchanged. `eg export` dumps the stored deltas. Ingest resolves
+an edge whose endpoint did not change at the edge's commit to the endpoint's version
+live at that commit. `SCHEMA_VERSION` is 12 so older readers refuse delta graphs.
+Honest limits: the rebuilt view is held in memory by readers (interval-based lanes
+are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
+routing limit.
 
 ### `eg export` JSONL dump
 
