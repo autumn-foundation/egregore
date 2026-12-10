@@ -66,6 +66,7 @@ pub mod github;
 pub mod graph_index;
 /// Git history replay.
 pub mod history;
+pub mod history_delta;
 /// Repository identity computation.
 pub mod identity;
 /// Incremental scan cache.

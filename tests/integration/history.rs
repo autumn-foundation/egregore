@@ -750,7 +750,7 @@ fn resume_point_extraction_is_keyed_per_repository_identity() {
     assert_eq!(point_b.tip_sha, head_b);
 
     assert!(
-        history_resume_point(&records, "codegraph:v11:no-such-repo").is_none(),
+        history_resume_point(&records, "codegraph:v12:no-such-repo").is_none(),
         "an unknown repository identity has no resume point"
     );
 }

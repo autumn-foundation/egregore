@@ -224,6 +224,7 @@ fn make_agent_memory_node(
         scan_coverage: None,
         history_replay_window: None,
         history_replay_tip: None,
+        history_delta: None,
         embedding_model: None,
         user_context: aletheia_egregore::UserContextFields::empty(),
         producer: None,

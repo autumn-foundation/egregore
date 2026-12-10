@@ -10,7 +10,8 @@ window, not always full history_
 `eg scan-history <repo> --out <history.jsonl>` replays a repository's Git
 history into deterministic temporal graph records (`Repository`, `Commit`,
 `Change`, …). With no window flags it replays **full history** — every commit
-reachable from `HEAD` — exactly as before #256, byte-for-byte.
+reachable from `HEAD`. It writes per-commit deltas (see
+[Per-commit deltas](#per-commit-deltas)).
 
 ```sh
 eg scan-history . --out history.jsonl
@@ -190,13 +191,63 @@ $ echo $?
 The pre-existing `git_unavailable`, `not_a_git_repository`, and
 `git_history_unreadable` diagnostics are unchanged.
 
+## Per-commit deltas
+
+Replay re-extracts the **whole tree at every commit**, but it writes only what
+changed. A commit's records are compared, by stable ID, with the records of the
+commit replayed just before it (temporal provenance and producer aside): an
+unchanged record is left out, a changed or new one is written stamped with the
+commit, and the IDs that disappeared are listed on the commit's `Commit` node
+in a `history_delta` marker:
+
+```json
+"history_delta":{"base_commit":"<previous replayed commit>","retired":["<id>", "..."]}
+```
+
+The first replayed commit has no `base_commit` and writes its whole tree. A
+commit's full state is the base commit's state, minus `retired`, with the
+commit's own records put in place of the records of the same ID.
+
+Every reader rebuilds that state before it answers: a `--graph` read of a
+delta graph and a `--data-dir` read of a store it was ingested into both
+return every commit's full state, each carried record stamped with the commit
+it is carried to, which is exactly what a full-copy replay wrote. So `--at`,
+`--as-of`, HEAD-anchored lanes, `lifeline`, and deleted-symbol rows answer as
+before. The rebuild is idempotent, so a full-copy graph from an older replay
+still reads unchanged, and `eg export` writes the stored deltas back out.
+
+Ingest writes only the deltas. An edge stamped with a commit at which one of
+its endpoints did not change resolves to that endpoint's version live at the
+commit (the nearest earlier version on the chain, unless the endpoint was
+retired in between).
+
+A resumed replay (`--resume-from`) encodes its first new commit against the
+frontier's tip; a frontier written before deltas starts a new chain with a
+full first commit. A rewritten history replayed into the same store branches
+from the shared prefix, and each branch rebuilds on its own.
+
+A windowed replay (`--max-commits`, the `eg serve` code feed's bound) roots
+its chain at the window's first commit. When the window moves, that commit is
+written again as a full copy with an empty marker, so its `Commit` node is
+stored twice at one commit; an edge that names it resolves to the newest
+write at that commit.
+
+The format change bumped the code-graph `SCHEMA_VERSION` to 12: a v11 reader
+would take the deltas for sparse snapshots, so it refuses them instead. See
+[ADR 0009](../adr/0009-per-commit-history-deltas.md).
+
+Honest limit: two repositories ingested into one store that share a commit
+SHA (a fork and its upstream) route each record stamped with a shared commit
+by its owning repository, found by walking edges from each `Repository` node.
+A record no edge reaches from exactly one repository is applied to both
+chains.
+
 ## Memory: replay streams commit by commit (issue #519)
 
-Replay re-extracts the **whole tree at every commit** (each commit is a full
-snapshot, so `--at <commit>` views and HEAD-anchored lanes can read any commit
-directly). Output therefore grows with commits × tree size: on Egregore's own
-repository one commit is about 527k records / 624 MB of JSONL, three quarters
-of it ambiguous `CALLS` fan-out.
+Output used to grow with commits × tree size: on Egregore's own repository one
+commit is about 527k records / 624 MB of JSONL, three quarters of it ambiguous
+`CALLS` fan-out. Per-commit deltas (above) cut that to the records a commit
+changes.
 
 Replay no longer holds that output in memory. Each commit is replayed into its
 own batch, redacted, and appended to an unstamped spill file in a temporary
@@ -208,8 +259,8 @@ for 5 commits, where 3 commits used to be OOM-killed at 13.9 GB). The price is
 disk and time: peak disk is about twice the output size, and every line is
 serialized twice.
 
-The bytes are unchanged: a streamed replay is byte-identical to the previous
-in-memory replay → redact → sort for every window form (pinned by
+The streamed deltas, rebuilt to every commit's full state, are byte-identical
+to the in-memory replay → redact → sort for every window form (pinned by
 `tests/integration/history_streaming.rs`). `--resume-from` still merges the
 frontier in memory.
 
