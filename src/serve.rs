@@ -39,7 +39,9 @@ use rmcp::transport::streamable_http_server::{
 
 use crate::mcp::{EgregoreMcpServer, ServedPins};
 use crate::serve_data::{DataError, DataFeed, DataFeeds};
-use crate::serve_feed::{CodeFeedRequest, FeedConfig, Feeds, GithubFeedRequest, Started};
+use crate::serve_feed::{
+    CodeFeedRequest, FeedConfig, FeedLimits, Feeds, GithubFeedRequest, Started,
+};
 
 /// The environment variable that holds the serve token.
 pub const SERVE_TOKEN_ENV: &str = "EGREGORE_SERVE_TOKEN";
@@ -71,6 +73,8 @@ pub struct ServeConfig {
     pub feeds_dir: PathBuf,
     /// Allow `file://` feed remotes. For tests only.
     pub allow_local_remotes: bool,
+    /// What one feed run may spend (issue #533).
+    pub feed_limits: FeedLimits,
 }
 
 /// Why a serve token is refused at start.
@@ -370,6 +374,7 @@ async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
         feeds_dir: config.feeds_dir.clone(),
         allow_local_remotes: config.allow_local_remotes,
         eg: std::env::current_exe().context("failed to find the eg binary")?,
+        limits: config.feed_limits,
     };
     let data = Arc::new(DataFeeds::new(feed_config.clone()));
     let feeds = Arc::new(Feeds::new(feed_config));
