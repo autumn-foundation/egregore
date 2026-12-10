@@ -1170,8 +1170,9 @@ fn drop_records_a_before_image_so_a_mistake_is_recoverable() {
 /// payloads included - in the system temp dir on a lane whose entire promise is
 /// that it touches nothing, and repeated runs would accumulate them.
 ///
-/// Asserts the property directly - the temp dir is empty afterwards - rather
-/// than the mechanism, and ignores the exit code so it stays valid whichever
+/// Asserts the property directly - no copy is left in the temp dir afterwards
+/// (only the read-copy directory's zero-byte slot lock files) - rather than
+/// the mechanism, and ignores the exit code so it stays valid whichever
 /// way each case resolves.
 ///
 /// COVERAGE LIMIT, stated rather than implied: both cases below exit 0, so this
@@ -1191,11 +1192,30 @@ fn the_report_leaves_no_store_copy_in_the_temp_dir() {
     let (_temp, data_dir) = seeded_store();
     let scratch = tempfile::tempdir().expect("temp dir");
 
+    // Store copies live in slots under the per-user `egregore-read-copies*`
+    // directory, which keeps one zero-byte lock file per slot by design
+    // (`docs/cli/embedded-concurrency.md`). Those are not a stranded copy;
+    // anything else — a slot directory, any other entry — is.
     let residue = |label: &str| {
-        let left: Vec<String> = fs::read_dir(scratch.path())
-            .expect("scratch readable")
-            .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
-            .collect();
+        let mut left: Vec<String> = Vec::new();
+        for entry in fs::read_dir(scratch.path()).expect("scratch readable") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("egregore-read-copies") {
+                left.push(name);
+                continue;
+            }
+            for slot in fs::read_dir(entry.path()).expect("copies readable") {
+                let slot = slot.expect("slot");
+                let is_lock_file = slot.path().extension().is_some_and(|ext| ext == "lock")
+                    && slot
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+                if !is_lock_file {
+                    left.push(format!("{name}/{}", slot.file_name().to_string_lossy()));
+                }
+            }
+        }
         assert!(
             left.is_empty(),
             "{label} left {} entrie(s) in the temp dir: {left:?} - a skipped \

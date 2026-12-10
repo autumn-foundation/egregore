@@ -11,9 +11,9 @@
 //! 1. The tool registers as `symbol_at` and the server instructions mention
 //!    temporal lookup (so `tools/list` advertises it).
 //! 2. Argument validation happens before any daemon contact: exactly one of
-//!    `commit` / `as_of` is required (both is a parameter error), `tx_as_of`
-//!    is rejected with `not_implemented`, and a malformed `as_of` is
-//!    `invalid_timestamp`.
+//!    `commit` / `as_of` is required (both is a parameter error) unless
+//!    `tx_as_of` is given; `commit` + `tx_as_of` is `unsupported_combination`;
+//!    a malformed `as_of` / `tx_as_of` is `invalid_timestamp`.
 //! 3. Commit selection returns the version's row; a unique prefix resolves;
 //!    an ambiguous prefix yields `ambiguous_commit_prefix`; unknown
 //!    commits/symbols yield `no_match`.
@@ -197,6 +197,7 @@ fn symbol_at_args(symbol_name: &str, commit: Option<&str>, as_of: Option<&str>) 
         as_of: as_of.map(str::to_owned),
         tx_as_of: None,
         data_dir: Some("/nonexistent-egregore-data-dir-issue-181".to_owned()),
+        candidate: None,
         repo_path: None,
     }
 }
@@ -285,14 +286,66 @@ fn blank_selectors_are_treated_as_absent() {
 }
 
 #[test]
-fn tx_as_of_is_rejected_as_not_implemented() {
-    let err =
-        resolve_symbol_at_selector(None, None, Some(T1)).expect_err("tx_as_of must be rejected");
-    assert_eq!(err["error"]["code"], Value::from("not_implemented"));
-    // `tx_as_of` wins over the both/neither check: the axis itself is absent.
-    let err_both = resolve_symbol_at_selector(Some(C1), None, Some(T1))
-        .expect_err("tx_as_of + commit must still be not_implemented");
-    assert_eq!(err_both["error"]["code"], Value::from("not_implemented"));
+fn tx_as_of_alone_resolves_to_the_transaction_time_selector() {
+    assert!(
+        matches!(
+            resolve_symbol_at_selector(None, None, Some(T1)),
+            Ok(SymbolAtSelector::TxAsOf {
+                tx_as_of: T1,
+                valid_time: None
+            })
+        ),
+        "a lone tx_as_of must resolve (no commit/as_of needed)"
+    );
+}
+
+#[test]
+fn tx_as_of_with_as_of_resolves_to_the_bitemporal_selector() {
+    assert!(
+        matches!(
+            resolve_symbol_at_selector(Some("  "), Some(T1), Some(T2)),
+            Ok(SymbolAtSelector::TxAsOf {
+                tx_as_of: T2,
+                valid_time: Some(T1)
+            })
+        ),
+        "tx_as_of + as_of must resolve to the bitemporal view"
+    );
+}
+
+#[test]
+fn tx_as_of_with_commit_is_an_unsupported_combination() {
+    let err = resolve_symbol_at_selector(Some(C1), None, Some(T1))
+        .expect_err("commit + tx_as_of must be rejected");
+    assert_eq!(err["error"]["code"], Value::from("unsupported_combination"));
+}
+
+#[test]
+fn malformed_tx_as_of_is_invalid_timestamp_naming_the_field() {
+    let err = resolve_symbol_at_selector(None, None, Some("yesterday"))
+        .expect_err("malformed tx_as_of must be rejected");
+    assert_eq!(err["error"]["code"], Value::from("invalid_timestamp"));
+    assert_eq!(err["error"]["field"], Value::from("tx_as_of"));
+    let err = resolve_symbol_at_selector(None, Some("yesterday"), Some(T1))
+        .expect_err("malformed as_of alongside tx_as_of must be rejected");
+    assert_eq!(err["error"]["code"], Value::from("invalid_timestamp"));
+    assert_eq!(err["error"]["field"], Value::from("as_of"));
+}
+
+#[test]
+fn malformed_tx_as_of_echo_is_control_sanitized_and_bounded() {
+    let hostile = format!("\u{1b}[31m{}", "x".repeat(4096));
+    let err = resolve_symbol_at_selector(None, None, Some(&hostile)).expect_err("malformed");
+    let message = err["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains('\u{1b}'),
+        "control chars must not echo: {message:?}"
+    );
+    assert!(
+        message.len() < 1024,
+        "echo must be length-capped: {}",
+        message.len()
+    );
 }
 
 #[test]
@@ -320,11 +373,29 @@ fn method_empty_symbol_name_is_missing_argument() {
 }
 
 #[test]
-fn method_tx_as_of_is_not_implemented_without_touching_the_daemon() {
+fn method_tx_as_of_reaches_the_daemon_lane() {
+    // A valid tx_as_of passes validation and needs the daemon: with none
+    // running, the stable daemon envelope comes back (not a parameter error).
     let mut args = symbol_at_args(NAME, None, None);
     args.tx_as_of = Some(T1.to_owned());
     let payload = call_symbol_at(args);
-    assert_eq!(error_code(&payload), "not_implemented");
+    assert_eq!(error_code(&payload), "daemon_not_running", "got: {payload}");
+}
+
+#[test]
+fn method_tx_as_of_with_commit_is_rejected_without_touching_the_daemon() {
+    let mut args = symbol_at_args(NAME, Some(C1), None);
+    args.tx_as_of = Some(T1.to_owned());
+    let payload = call_symbol_at(args);
+    assert_eq!(error_code(&payload), "unsupported_combination");
+}
+
+#[test]
+fn method_malformed_tx_as_of_is_invalid_timestamp_without_touching_the_daemon() {
+    let mut args = symbol_at_args(NAME, None, None);
+    args.tx_as_of = Some("not-a-time".to_owned());
+    let payload = call_symbol_at(args);
+    assert_eq!(error_code(&payload), "invalid_timestamp");
 }
 
 #[test]
@@ -363,6 +434,7 @@ fn commit_payload(symbol_name: &str, commit: &str) -> Value {
         &history_records(),
         symbol_name,
         SymbolAtSelector::Commit(commit),
+        None,
     )
 }
 
@@ -436,6 +508,7 @@ fn as_of_payload(symbol_name: &str, as_of: &str) -> Value {
         &history_records(),
         symbol_name,
         SymbolAtSelector::AsOf(as_of),
+        None,
     )
 }
 
@@ -467,8 +540,12 @@ fn as_of_before_history_is_no_match() {
 
 #[test]
 fn multi_repo_collision_yields_ambiguous_repository() {
-    let payload =
-        tool_symbol_at_from_records(&two_repo_records(), NAME, SymbolAtSelector::Commit(C1));
+    let payload = tool_symbol_at_from_records(
+        &two_repo_records(),
+        NAME,
+        SymbolAtSelector::Commit(C1),
+        None,
+    );
     assert_eq!(payload["ok"], Value::from(false));
     assert_eq!(error_code(&payload), "ambiguous_repository");
     let repositories = payload["error"]["repositories"]
@@ -531,6 +608,186 @@ fn output_is_deterministic_across_runs() {
     let as_of_first = serde_json::to_string(&as_of_payload(NAME, T2)).expect("serialize");
     let as_of_second = serde_json::to_string(&as_of_payload(NAME, T2)).expect("serialize");
     assert_eq!(as_of_first, as_of_second);
+}
+
+// ── §4b Pure query: transaction-time selection (tx_as_of) ───────────────────
+
+fn tx_payload(symbol_name: &str, tx_as_of: &str, valid_time: Option<&str>) -> Value {
+    tool_symbol_at_from_records(
+        &history_records(),
+        symbol_name,
+        SymbolAtSelector::TxAsOf {
+            tx_as_of,
+            valid_time,
+        },
+        None,
+    )
+}
+
+#[test]
+fn tx_as_of_between_transactions_returns_the_version_known_then() {
+    let payload = tx_payload(NAME, "2026-01-01T12:00:00Z", None);
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_eq!(payload["selector"]["kind"], "tx_as_of");
+    assert_eq!(payload["selector"]["value"], "2026-01-01T12:00:00Z");
+    assert_eq!(payload["selector"]["valid_time"], Value::Null);
+    assert_eq!(payload["symbol"]["git_commit"], C1);
+    assert_eq!(payload["symbol"]["span"]["start_line"], 1);
+    assert_eq!(payload["symbol"]["transaction_time"], T1);
+}
+
+#[test]
+fn tx_as_of_after_history_returns_the_latest_known_version_with_diagnostic() {
+    let payload = tx_payload(NAME, "2100-01-01T00:00:00Z", None);
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_eq!(payload["symbol"]["git_commit"], C2);
+    let codes: Vec<&str> = payload["diagnostics"]
+        .as_array()
+        .expect("diagnostics array")
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(codes, ["after_latest_transaction"]);
+}
+
+#[test]
+fn tx_as_of_before_history_is_no_match_carrying_the_diagnostic() {
+    let payload = tx_payload(NAME, "2000-01-01T00:00:00Z", None);
+    assert_eq!(error_code(&payload), "no_match", "got: {payload}");
+    let codes: Vec<&str> = payload["error"]["diagnostics"]
+        .as_array()
+        .expect("no_match carries diagnostics")
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert_eq!(codes, ["before_first_transaction"]);
+}
+
+#[test]
+fn tx_as_of_unknown_symbol_is_no_match_with_no_named_symbol() {
+    let payload = tx_payload("no_such_symbol", "2100-01-01T00:00:00Z", None);
+    assert_eq!(error_code(&payload), "no_match");
+    assert!(
+        payload["error"]["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|d| d["code"] == "no_named_symbol")),
+        "got: {payload}"
+    );
+}
+
+#[test]
+fn tx_as_of_with_as_of_applies_both_axes() {
+    // Known by the far future, but valid at T1 + 12h: the older version.
+    let payload = tx_payload(NAME, "2100-01-01T00:00:00Z", Some("2026-01-01T12:00:00Z"));
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_eq!(payload["selector"]["valid_time"], "2026-01-01T12:00:00Z");
+    assert_eq!(payload["symbol"]["git_commit"], C1);
+}
+
+#[test]
+fn tx_as_of_still_answers_a_symbol_deleted_later() {
+    // A current-state tombstone marks a LATER deletion: the transaction-time
+    // view must not hide what the store knew before it (deleted code stays
+    // searchable).
+    let mut records = history_records();
+    let id = records[0].id().to_owned();
+    records.push(GraphRecord::Tombstone {
+        id: stable_id(&["tombstone", &id]),
+        schema_version: 1,
+        deleted_id: id,
+        summary: "deleted after the fact".to_owned(),
+        producer: None,
+    });
+    let payload = tool_symbol_at_from_records(
+        &records,
+        NAME,
+        SymbolAtSelector::TxAsOf {
+            tx_as_of: "2026-01-01T12:00:00Z",
+            valid_time: None,
+        },
+        None,
+    );
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_eq!(payload["symbol"]["git_commit"], C1);
+}
+
+#[test]
+fn tx_as_of_multi_repo_collision_yields_ambiguous_repository() {
+    let payload = tool_symbol_at_from_records(
+        &two_repo_records(),
+        NAME,
+        SymbolAtSelector::TxAsOf {
+            tx_as_of: "2100-01-01T00:00:00Z",
+            valid_time: None,
+        },
+        None,
+    );
+    assert_eq!(
+        error_code(&payload),
+        "ambiguous_repository",
+        "got: {payload}"
+    );
+}
+
+#[test]
+fn tx_as_of_output_is_deterministic() {
+    let first = serde_json::to_string(&tx_payload(NAME, T2, Some(T1))).expect("serialize");
+    let second = serde_json::to_string(&tx_payload(NAME, T2, Some(T1))).expect("serialize");
+    assert_eq!(first, second);
+}
+
+#[test]
+fn tx_verb_result_shapes_like_the_records_path() {
+    // The daemon lane projects its verb rows to the records-path row shape.
+    let verb_result = serde_json::json!({
+        "verb": "symbol_by_name",
+        "records": [{
+            "record_id": "r1", "schema_version": 1, "name": NAME, "kind": "Symbol",
+            "repo_relative_path": PATH, "span": line_span(1, 5), "git_commit": C1,
+            "valid_time": T1, "transaction_time": T1, "domain": "codegraph",
+            "trust_class": "source_fact", "summary": "must not leak",
+        }],
+        "diagnostics": [{ "code": "after_latest_transaction", "message": "m" }],
+    });
+    let payload = aletheia_egregore::mcp::tool_symbol_at_from_tx_verb_result(
+        NAME,
+        T2,
+        None,
+        None,
+        &verb_result,
+    );
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    let keys: Vec<&str> = payload["symbol"]
+        .as_object()
+        .expect("row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "git_commit",
+            "kind",
+            "name",
+            "record_id",
+            "repo_relative_path",
+            "span",
+            "transaction_time",
+            "valid_time"
+        ]
+    );
+    assert_eq!(
+        payload["diagnostics"][0]["code"],
+        "after_latest_transaction"
+    );
+    let empty = aletheia_egregore::mcp::tool_symbol_at_from_tx_verb_result(
+        NAME,
+        T2,
+        None,
+        None,
+        &serde_json::json!({ "records": [], "diagnostics": [] }),
+    );
+    assert_eq!(error_code(&empty), "no_match");
 }
 
 // ── §5 CLI parity: byte-equal fields for the same store and inputs ──────────
@@ -606,6 +863,62 @@ fn ambiguous_prefix_matches_cli_exit_code() {
     assert_eq!(error_code(&payload), "ambiguous_commit_prefix");
 }
 
+#[test]
+fn tx_as_of_row_is_byte_equal_to_cli() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let graph = write_history_graph(temp.path());
+    let output = ProcessCommand::new(cargo_bin("egregore"))
+        .args([
+            "query",
+            "symbol",
+            NAME,
+            "--tx-as-of",
+            "2026-01-01T12:00:00Z",
+            "--format",
+            "json",
+            "--graph",
+        ])
+        .arg(&graph)
+        .output()
+        .expect("eg query symbol should execute");
+    assert!(
+        output.status.success(),
+        "CLI should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: Value =
+        serde_json::from_slice(&output.stdout).expect("CLI should print one JSON envelope");
+    let cli_row = &envelope["records"][0];
+    let payload = tx_payload(NAME, "2026-01-01T12:00:00Z", None);
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_row_matches_cli(&payload["symbol"], cli_row);
+    assert_eq!(
+        payload["symbol"]["transaction_time"],
+        cli_row["transaction_time"]
+    );
+    assert_eq!(payload["diagnostics"], envelope["diagnostics"]);
+}
+
+#[test]
+fn symbol_at_tx_success_conforms_to_published_schema() {
+    use aletheia_egregore::mcp::stamp_freshness_on_payload;
+    use aletheia_egregore::mcp_contract::response_schema;
+    let mut payload = tx_payload(NAME, T2, Some(T1));
+    assert_eq!(payload["ok"], Value::from(true));
+    stamp_freshness_on_payload(&mut payload, &history_records(), Path::new("."), None);
+    let schema = response_schema("symbol_at").expect("symbol_at must have a schema");
+    let validator = jsonschema::validator_for(&schema).expect("schema must be valid");
+    let errors: Vec<String> = validator
+        .iter_errors(&payload)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "symbol_at tx success failed schema validation:\n  - {}\n{payload}",
+        errors.join("\n  - ")
+    );
+}
+
 // ── §6 Contract conformance for the new tool ────────────────────────────────
 
 #[test]
@@ -649,7 +962,12 @@ fn symbol_at_errors_conform_to_published_error_schema() {
     check(&commit_payload(NAME, "ff"), "no_match");
     check(&commit_payload("no_such_symbol", C1), "no_match");
     check(
-        &tool_symbol_at_from_records(&two_repo_records(), NAME, SymbolAtSelector::Commit(C1)),
+        &tool_symbol_at_from_records(
+            &two_repo_records(),
+            NAME,
+            SymbolAtSelector::Commit(C1),
+            None,
+        ),
         "ambiguous_repository",
     );
     check(
@@ -657,8 +975,28 @@ fn symbol_at_errors_conform_to_published_error_schema() {
         "bad_request",
     );
     check(
-        &resolve_symbol_at_selector(None, None, Some(T1)).expect_err("tx_as_of"),
-        "not_implemented",
+        &resolve_symbol_at_selector(Some(C1), None, Some(T1)).expect_err("commit + tx_as_of"),
+        "unsupported_combination",
+    );
+    check(
+        &resolve_symbol_at_selector(None, None, Some("bogus")).expect_err("bad tx_as_of"),
+        "invalid_timestamp",
+    );
+    check(
+        &tx_payload(NAME, "2000-01-01T00:00:00Z", None),
+        "tx no_match",
+    );
+    check(
+        &tool_symbol_at_from_records(
+            &two_repo_records(),
+            NAME,
+            SymbolAtSelector::TxAsOf {
+                tx_as_of: "2100-01-01T00:00:00Z",
+                valid_time: None,
+            },
+            None,
+        ),
+        "tx ambiguous_repository",
     );
     check(
         &resolve_symbol_at_selector(None, Some("bogus"), None).expect_err("bad as_of"),
@@ -701,7 +1039,7 @@ fn read_daemon_state(data_dir: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-struct RunningDaemon {
+pub struct RunningDaemon {
     child: Child,
     data_dir: PathBuf,
 }
@@ -723,7 +1061,7 @@ impl Drop for RunningDaemon {
     }
 }
 
-fn start_daemon(data_dir: &Path) -> RunningDaemon {
+pub fn start_daemon(data_dir: &Path) -> RunningDaemon {
     fs::create_dir_all(data_dir).expect("should create data dir");
     let mut command = ProcessCommand::new(cargo_bin("egregore"));
     command
@@ -769,6 +1107,7 @@ fn daemon_serves_symbol_at_end_to_end() {
         as_of: None,
         tx_as_of: None,
         data_dir: Some(data_dir.to_string_lossy().into_owned()),
+        candidate: None,
         repo_path: None,
     }));
     let payload: Value = serde_json::from_str(&raw).expect("symbol_at must return JSON");
@@ -788,11 +1127,49 @@ fn daemon_serves_symbol_at_end_to_end() {
         as_of: Some("2026-01-01T12:00:00Z".to_owned()),
         tx_as_of: None,
         data_dir: Some(data_dir.to_string_lossy().into_owned()),
+        candidate: None,
         repo_path: None,
     }));
     let payload: Value = serde_json::from_str(&raw).expect("symbol_at must return JSON");
     assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
     assert_eq!(payload["symbol"]["git_commit"], C1);
+
+    // The transaction-time axis runs on the daemon's history-inclusive
+    // `symbol_by_name` lane: the far future knows every version, so the
+    // latest one answers; the bitemporal view narrows to the older one.
+    let tx_call = |tx_as_of: &str, as_of: Option<&str>| -> Value {
+        let raw = server.symbol_at(Parameters(SymbolAtArgs {
+            symbol_name: NAME.to_owned(),
+            commit: None,
+            as_of: as_of.map(str::to_owned),
+            tx_as_of: Some(tx_as_of.to_owned()),
+            data_dir: Some(data_dir.to_string_lossy().into_owned()),
+            candidate: None,
+            repo_path: None,
+        }));
+        serde_json::from_str(&raw).expect("symbol_at must return JSON")
+    };
+    let payload = tx_call("2100-01-01T00:00:00Z", None);
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_eq!(payload["selector"]["kind"], "tx_as_of");
+    assert_eq!(payload["symbol"]["git_commit"], C2);
+    assert!(
+        payload["symbol"]["transaction_time"].is_string(),
+        "got: {payload}"
+    );
+    assert!(payload.get("freshness").is_some(), "got: {payload}");
+    let payload = tx_call("2100-01-01T00:00:00Z", Some("2026-01-01T12:00:00Z"));
+    assert_eq!(payload["ok"], Value::from(true), "got: {payload}");
+    assert_eq!(payload["symbol"]["git_commit"], C1);
+    // Before any store transaction: a typed miss that says why.
+    let payload = tx_call("2000-01-01T00:00:00Z", None);
+    assert_eq!(error_code(&payload), "no_match", "got: {payload}");
+    assert!(
+        payload["error"]["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|d| d["code"] == "before_first_transaction")),
+        "got: {payload}"
+    );
 }
 
 /// The example schema generator covers the new tool, so the checked-in

@@ -230,6 +230,10 @@ pub struct SearchCodeArgs {
     /// (default: the MCP server's current directory, mirroring
     /// `eg freshness`'s default `.`).
     pub repo_path: Option<String>,
+    /// Answer as the store knew it at this RFC 3339 instant on its own commit
+    /// clock (transaction time), mirroring `eg query semantic --tx-as-of`.
+    /// Optional; blank counts as absent.
+    pub tx_as_of: Option<String>,
 }
 
 /// Arguments for the `symbol_at` tool: temporal symbol lookup (issue #181).
@@ -244,9 +248,18 @@ pub struct SymbolAtArgs {
     /// RFC 3339 valid-time instant, mirroring `eg query symbol --as-of`.
     /// Exactly one of `commit` / `as_of` is required.
     pub as_of: Option<String>,
-    /// Transaction-time selector. NOT IMPLEMENTED for `symbol_at`: the
-    /// transaction-time axis currently covers `eg query symbol` only.
+    /// RFC 3339 transaction-time instant, mirroring
+    /// `eg query symbol --tx-as-of`: answer as the store knew the symbol at
+    /// that instant. Usable alone, or with `as_of` for the bitemporal view
+    /// (valid at `as_of`, as known at `tx_as_of`); combining it with
+    /// `commit` is an `unsupported_combination` error, as on the CLI.
     pub tx_as_of: Option<String>,
+    /// Disambiguates a name shared by several distinct symbols (ADR 0007):
+    /// a candidate's `record_id` or `file_span_handle`
+    /// (`path:start_line-end_line`) from a previous `ambiguous_symbol`
+    /// error. Without it, two or more distinct symbols in view yield
+    /// `ambiguous_symbol` — the tool never picks one implicitly.
+    pub candidate: Option<String>,
     /// `AletheiaDB` data directory (default: the server's configured store).
     pub data_dir: Option<String>,
     /// Working-tree path the store freshness verdict is computed against
@@ -980,10 +993,15 @@ impl EgregoreMcpServer {
             embedded vector index, returning the same ranked matches as \
             `eg query semantic` (record_id, score, name, repo_relative_path, \
             span, plus the embedding-provenance envelope and the confidence \
-            verdict). Arguments: query (required, non-empty), data_dir \
-            (optional store path), limit (optional, default 10, max 100). \
-            Requires a running daemon (`eg daemon`) and a store ingested \
-            with --embed. Read-only and deterministic.")]
+            verdict). The daemon applies the same embedding-model \
+            compatibility gate as the CLI: a store indexed by a different \
+            model is refused with the CLI's refusal code, never ranked. \
+            Arguments: query (required, non-empty), data_dir (optional store \
+            path), limit (optional, default 10, max 100), tx_as_of (optional \
+            RFC 3339 instant: answer as the store knew it then, mirroring \
+            `eg query semantic --tx-as-of`). Requires a running daemon \
+            (`eg daemon`) and a store ingested with --embed. Read-only and \
+            deterministic.")]
     #[must_use]
     pub fn search_code(&self, Parameters(args): Parameters<SearchCodeArgs>) -> String {
         let trimmed = args.query.as_deref().map(str::trim).unwrap_or_default();
@@ -991,6 +1009,11 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("query");
             return serde_json::to_string(&err).unwrap_or_default();
         }
+        // A malformed instant fails before any daemon or model I/O.
+        let tx_as_of = match search_code_tx_as_of(args.tx_as_of.as_deref()) {
+            Ok(tx_as_of) => tx_as_of,
+            Err(err) => return serde_json::to_string(&err).unwrap_or_default(),
+        };
         #[cfg(feature = "embeddings")]
         {
             let data_dir = self.data_dir_for(args.data_dir.as_deref());
@@ -1018,12 +1041,26 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
                 }
             };
-            let payload =
-                tool_search_code_with_vector(&data_dir, &repo_path, trimmed, limit, &query_vector);
+            // The identity of the embedder that produced the vector (the
+            // built-in model, at the measured width): the daemon gates on it.
+            let query_identity =
+                crate::embeddings::default_embedding_model_identity(query_vector.len());
+            let payload = tool_search_code_with_vector_at(
+                &SearchCodeTarget {
+                    data_dir: &data_dir,
+                    repo_path: &repo_path,
+                    tx_as_of: tx_as_of.as_deref(),
+                },
+                trimmed,
+                limit,
+                &query_vector,
+                &query_identity,
+            );
             serde_json::to_string(&payload).unwrap_or_default()
         }
         #[cfg(not(feature = "embeddings"))]
         {
+            let _ = tx_as_of;
             serde_json::to_string(&json!({
                 "ok": false,
                 "error": {
@@ -1043,21 +1080,33 @@ impl EgregoreMcpServer {
     /// instant, mirroring `eg query symbol --as-of`) — and returns the
     /// citable row for that version: `record_id`, `name`, `kind`,
     /// `repo_relative_path`, `span`, `git_commit`, `valid_time`. Supplying
-    /// both selectors is a parameter error; `tx_as_of` is rejected with
-    /// `not_implemented` (the transaction-time axis currently covers
-    /// `eg query symbol` only). An ambiguous commit prefix yields
-    /// `ambiguous_commit_prefix`; a miss yields `no_match`. Like every read
-    /// tool, a successful response carries the `freshness` stamp.
+    /// both selectors is a parameter error. `tx_as_of` (an RFC 3339 instant,
+    /// mirroring `eg query symbol --tx-as-of`) answers as the store knew the
+    /// symbol at that transaction time, alone or together with `as_of`;
+    /// `commit` + `tx_as_of` is `unsupported_combination`. An ambiguous
+    /// commit prefix yields `ambiguous_commit_prefix`; a name shared by two or
+    /// more distinct symbols in view yields `ambiguous_symbol` with the
+    /// candidates (re-query with `candidate`); a miss yields `no_match`. Like every read tool, a successful response carries the
+    /// `freshness` stamp.
     #[tool(
         description = "Looks up a symbol's state at a Git commit (full SHA or \
             unique prefix) or as of an RFC 3339 valid-time instant — the temporal \
             counterpart to `symbol_context`, mirroring `eg query symbol --at` / \
             `--as-of`. Exactly one of `commit` or `as_of` is required (both is a \
-            parameter error); `tx_as_of` is not implemented. Returns the citable \
+            parameter error), unless `tx_as_of` is given. `tx_as_of` (RFC 3339 \
+            instant) answers as the store knew the symbol at that transaction \
+            time, mirroring `eg query symbol --tx-as-of`; it works alone or with \
+            `as_of` (valid at `as_of`, as known at `tx_as_of`), and is an \
+            `unsupported_combination` error with `commit`. Returns the citable \
             row for that version: `record_id`, `name`, `kind`, \
-            `repo_relative_path`, `span`, `git_commit`, `valid_time`. An \
-            ambiguous commit prefix yields `ambiguous_commit_prefix`; a miss \
-            yields `no_match`. Successful responses carry a `freshness` object."
+            `repo_relative_path`, `span`, `git_commit`, `valid_time` (plus \
+            `transaction_time` and resolver `diagnostics` for `tx_as_of`). An \
+            ambiguous commit prefix yields `ambiguous_commit_prefix`. A name \
+            shared by two or more distinct symbols yields `ambiguous_symbol` \
+            listing `candidates` (`record_id`, `repo_relative_path`, `span`, \
+            `valid_time`, `file_span_handle`); re-run with `candidate` set to \
+            one candidate's `record_id` or `file_span_handle`. A miss yields \
+            `no_match`. Successful responses carry a `freshness` object."
     )]
     #[must_use]
     pub fn symbol_at(&self, Parameters(args): Parameters<SymbolAtArgs>) -> String {
@@ -1081,13 +1130,42 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
+        // The transaction-time view needs superseded versions the daemon's
+        // `get_records` collapses away, so it runs on the daemon's own
+        // `symbol_by_name` + `as_of.transaction_time` verb (the lane behind
+        // `eg query symbol --tx-as-of --daemon`).
+        let tx_payload = match selector {
+            SymbolAtSelector::TxAsOf {
+                tx_as_of,
+                valid_time,
+            } => Some(symbol_at_tx_via_daemon(
+                &client,
+                &args.symbol_name,
+                tx_as_of,
+                valid_time,
+                args.candidate.as_deref(),
+            )),
+            SymbolAtSelector::Commit(_) | SymbolAtSelector::AsOf(_) => None,
+        };
+        if let Some(payload) = tx_payload.as_ref()
+            && payload.get("ok") != Some(&Value::Bool(true))
+        {
+            return serde_json::to_string(payload).unwrap_or_default();
+        }
         let (records, _unknown, _ts) = match client.get_all_records() {
             Ok(records) => records,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let mut payload = tool_symbol_at_from_records(&records, &args.symbol_name, selector);
+        let mut payload = tx_payload.unwrap_or_else(|| {
+            tool_symbol_at_from_records(
+                &records,
+                &args.symbol_name,
+                selector,
+                args.candidate.as_deref(),
+            )
+        });
         stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
         serde_json::to_string(&payload).unwrap_or_default()
     }
@@ -1242,9 +1320,9 @@ impl ServerHandler for EgregoreMcpServer {
                 matches as `eg query semantic`, including the \
                 embedding-provenance envelope and the confidence verdict. \
                 `symbol_at` resolves a symbol's state at a Git commit \
-                (`eg query symbol --at`) or as of a valid-time instant \
-                (`eg query symbol --as-of`); the transaction-time axis is not \
-                exposed on this transport. \
+                (`eg query symbol --at`), as of a valid-time instant \
+                (`eg query symbol --as-of`), or as the store knew it at a \
+                transaction-time instant (`eg query symbol --tx-as-of`). \
                 All tools return structured JSON with `ok`, `error`, and \
                 trust-separated data sections. \
                 mcp_contract_version={MCP_CONTRACT_VERSION} (frozen tool I/O \
@@ -2002,42 +2080,79 @@ pub enum SymbolAtSelector<'a> {
     Commit(&'a str),
     /// An RFC 3339 valid-time instant, as supplied by the caller.
     AsOf(&'a str),
+    /// An RFC 3339 transaction-time instant (`tx_as_of`), optionally paired
+    /// with an RFC 3339 valid-time instant (`as_of`) for the bitemporal view,
+    /// both as supplied by the caller (trimmed).
+    TxAsOf {
+        /// The transaction-time instant: what the store knew then.
+        tx_as_of: &'a str,
+        /// The optional valid-time instant: what was true then.
+        valid_time: Option<&'a str>,
+    },
 }
 
 /// Validates the temporal selector triple for `symbol_at`.
 ///
-/// Exactly one of `commit` / `as_of` must be present (blank strings count as
-/// absent); supplying both — or neither — is a `bad_request` parameter
-/// error. `tx_as_of` is rejected with `not_implemented`: the
-/// transaction-time axis currently covers `eg query symbol` only. A
-/// malformed `as_of` is rejected with `invalid_timestamp`, using the same
-/// message text as the CLI diagnostic.
+/// Without `tx_as_of`, exactly one of `commit` / `as_of` must be present
+/// (blank strings count as absent); supplying both — or neither — is a
+/// `bad_request` parameter error.
+///
+/// With `tx_as_of`, the rules mirror `eg query symbol --tx-as-of`: `commit`
+/// is refused as `unsupported_combination` (a commit keys the valid-time axis
+/// to Git, which the transaction-time view does not take), `as_of` is the
+/// optional valid-time axis of the bitemporal view, and neither selector is
+/// needed. A malformed instant is rejected with `invalid_timestamp`, naming
+/// the offending `field`, using the same message text as the CLI diagnostic.
 ///
 /// Pure: performs no I/O, so the tool method validates arguments before
 /// discovering the daemon.
 ///
 /// # Errors
 ///
-/// Returns the `not_implemented` envelope when `tx_as_of` is supplied, the
-/// `bad_request` envelope when both or neither of `commit` / `as_of` is
-/// supplied, and the `invalid_timestamp` envelope when `as_of` is not valid
-/// RFC 3339.
+/// Returns the `unsupported_combination` envelope for `commit` +
+/// `tx_as_of`, the `bad_request` envelope when both or neither of `commit` /
+/// `as_of` is supplied without `tx_as_of`, and the `invalid_timestamp`
+/// envelope when `tx_as_of` or `as_of` is not valid RFC 3339.
 pub fn resolve_symbol_at_selector<'a>(
     commit: Option<&'a str>,
     as_of: Option<&'a str>,
-    tx_as_of: Option<&str>,
+    tx_as_of: Option<&'a str>,
 ) -> Result<SymbolAtSelector<'a>, Value> {
-    if let Some(tx) = tx_as_of.map(str::trim).filter(|s| !s.is_empty()) {
-        return Err(symbol_at_error(
-            "not_implemented",
-            &format!(
-                "--tx-as-of is not implemented for symbol_at; the transaction-time axis \
-                 currently covers `eg query symbol` only (got `{tx}`)"
-            ),
-        ));
-    }
     let commit = commit.map(str::trim).filter(|s| !s.is_empty());
     let as_of = as_of.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tx) = tx_as_of.map(str::trim).filter(|s| !s.is_empty()) {
+        if commit.is_some() {
+            return Err(symbol_at_error(
+                "unsupported_combination",
+                "`commit` cannot be combined with `tx_as_of`; use `as_of` for the valid-time \
+                 axis alongside `tx_as_of`",
+            ));
+        }
+        if let Err(e) = chrono::DateTime::parse_from_rfc3339(tx) {
+            return Err(symbol_at_timestamp_error(
+                "tx_as_of",
+                &format!(
+                    "invalid --tx-as-of timestamp '{}': {e}",
+                    crate::embeddings::bounded_identity_field(tx)
+                ),
+            ));
+        }
+        if let Some(vt) = as_of
+            && let Err(e) = chrono::DateTime::parse_from_rfc3339(vt)
+        {
+            return Err(symbol_at_timestamp_error(
+                "as_of",
+                &format!(
+                    "invalid --as-of timestamp '{}': {e}",
+                    crate::embeddings::bounded_identity_field(vt)
+                ),
+            ));
+        }
+        return Ok(SymbolAtSelector::TxAsOf {
+            tx_as_of: tx,
+            valid_time: as_of,
+        });
+    }
     match (commit, as_of) {
         (Some(prefix), None) => Ok(SymbolAtSelector::Commit(prefix)),
         (None, Some(instant)) => match chrono::DateTime::parse_from_rfc3339(instant) {
@@ -2054,9 +2169,19 @@ pub fn resolve_symbol_at_selector<'a>(
         (None, None) => Err(symbol_at_error(
             "bad_request",
             "exactly one temporal selector is required: pass `commit` (full SHA or unique \
-             prefix) or `as_of` (RFC 3339 instant)",
+             prefix), `as_of` (RFC 3339 instant), or `tx_as_of` (RFC 3339 instant)",
         )),
     }
+}
+
+/// The `invalid_timestamp` envelope for a transaction-time call, naming the
+/// offending argument in `field`.
+#[must_use]
+fn symbol_at_timestamp_error(field: &str, message: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": { "code": "invalid_timestamp", "field": field, "message": message }
+    })
 }
 
 /// Builds a `symbol_at` error envelope sharing the frozen error shape.
@@ -2074,10 +2199,19 @@ fn symbol_at_error(code: &str, message: &str) -> Value {
 /// the CLI's distinct-prefix ambiguity scan
 /// ([`crate::cli::temporal_commit_if_prefix`]) plus
 /// [`query::symbols_at_commit`]; the as-of path reuses
-/// [`query::symbol_as_of_valid_time_by_repo`]. A same-name collision across
+/// [`query::symbols_as_of_valid_time_per_symbol`]; the transaction-time path
+/// reuses [`query::symbol_as_of_transaction_time`] (pass the
+/// history-inclusive record set, superseded versions kept, as
+/// `eg query symbol --tx-as-of` reads it). A same-name collision across
 /// repositories yields `ambiguous_repository` instead of an implicit pick
 /// (issue #67); an ambiguous commit prefix yields `ambiguous_commit_prefix`;
 /// a miss yields `no_match`.
+///
+/// Within one repository, a name shared by two or more distinct symbol
+/// identities in view is `ambiguous_symbol` listing the candidates (ADR 0007,
+/// via [`query::select_single_identity`]) — never the first one. `candidate`
+/// (a record ID or `path:start_line-end_line` handle) selects one identity;
+/// a selector naming none is `no_match`.
 ///
 /// The success payload carries the citable row — `record_id`, `name`,
 /// `kind`, `repo_relative_path`, `span`, `git_commit`, `valid_time` — whose
@@ -2091,20 +2225,44 @@ pub fn tool_symbol_at_from_records(
     records: &[GraphRecord],
     symbol_name: &str,
     selector: SymbolAtSelector<'_>,
+    candidate: Option<&str>,
 ) -> Value {
     let index = query::RepositoryIndex::build(records);
-    let record = match selector {
+    let candidate = candidate.map(str::trim).filter(|s| !s.is_empty());
+    let versions = match selector {
         SymbolAtSelector::Commit(prefix) => {
-            match commit_version_at(records, &index, symbol_name, prefix) {
-                Ok(record) => record,
+            match commit_versions_at(records, &index, symbol_name, prefix) {
+                Ok(versions) => versions,
                 Err(payload) => return payload,
             }
         }
         SymbolAtSelector::AsOf(instant) => {
-            match as_of_version_at(records, &index, symbol_name, instant) {
-                Ok(record) => record,
+            match as_of_versions_at(records, &index, symbol_name, instant) {
+                Ok(versions) => versions,
                 Err(payload) => return payload,
             }
+        }
+        SymbolAtSelector::TxAsOf {
+            tx_as_of,
+            valid_time,
+        } => {
+            return symbol_at_tx_from_records(
+                records,
+                &index,
+                symbol_name,
+                tx_as_of,
+                valid_time,
+                candidate,
+            );
+        }
+    };
+    let record = match query::select_single_identity(versions, candidate) {
+        query::SingleIdentity::One(record) => record,
+        query::SingleIdentity::Ambiguous(rows) => {
+            return ambiguous_symbol_error(symbol_name, &rows);
+        }
+        query::SingleIdentity::NoCandidate => {
+            return candidate_no_match(symbol_name, candidate);
         }
     };
     let Some(row) = symbol_at_row(record) else {
@@ -2116,6 +2274,7 @@ pub fn tool_symbol_at_from_records(
     let (kind, value) = match selector {
         SymbolAtSelector::Commit(prefix) => ("commit", prefix),
         SymbolAtSelector::AsOf(instant) => ("as_of", instant),
+        SymbolAtSelector::TxAsOf { tx_as_of, .. } => ("tx_as_of", tx_as_of),
     };
     json!({
         "ok": true,
@@ -2125,19 +2284,251 @@ pub fn tool_symbol_at_from_records(
     })
 }
 
-/// Resolves the symbol version the CLI `--at` lane would print.
+/// The `symbol_at` transaction-time view over a record slice: the store as
+/// it knew `symbol_name` at `tx_as_of`, optionally narrowed to the version
+/// valid at `valid_time` (the bitemporal view).
+///
+/// `records` must be the history-inclusive set (superseded versions kept),
+/// as `eg query symbol --tx-as-of` reads it. Reuses
+/// [`query::symbol_as_of_transaction_time`], so the selected versions and
+/// diagnostics are the CLI's. Tombstones are ignored on this axis: a symbol
+/// deleted after `tx_as_of` is still answered, because the store knew it
+/// then.
+///
+/// Pure: performs no I/O.
+fn symbol_at_tx_from_records(
+    records: &[GraphRecord],
+    index: &query::RepositoryIndex,
+    symbol_name: &str,
+    tx_as_of: &str,
+    valid_time: Option<&str>,
+    candidate: Option<&str>,
+) -> Value {
+    let result = match query::symbol_as_of_transaction_time(
+        records,
+        symbol_name,
+        tx_as_of,
+        valid_time,
+        None,
+    ) {
+        Ok(result) => result,
+        Err(err) => {
+            return symbol_at_timestamp_error("tx_as_of", &err.message);
+        }
+    };
+    let rows: Vec<Value> = result
+        .records
+        .iter()
+        .filter_map(|record| {
+            let mut row = symbol_at_row(record)?;
+            row["transaction_time"] = json!(query::record_transaction_time(record));
+            if let Some(repo) = index.owner_of(record.id()) {
+                row["repository_id"] = json!(repo);
+            }
+            Some(row)
+        })
+        .collect();
+    let diagnostics: Vec<Value> = result
+        .diagnostics
+        .iter()
+        .map(|d| json!({ "code": d.code, "message": d.message }))
+        .collect();
+    shape_symbol_at_tx(
+        symbol_name,
+        tx_as_of,
+        valid_time,
+        candidate,
+        rows,
+        diagnostics,
+    )
+}
+
+/// Runs the `symbol_at` transaction-time view through the daemon's
+/// `symbol_by_name` verb with `as_of.transaction_time` (and
+/// `as_of.valid_time` for the bitemporal view): the same lane as
+/// `eg query symbol --tx-as-of --daemon`, which reads the history-inclusive
+/// store under the daemon's read lock.
+///
+/// A daemon rejection keeps its stable code; any other failure is the
+/// `daemon_not_running` / `daemon_stale` envelope. Performs daemon I/O.
+fn symbol_at_tx_via_daemon(
+    client: &DaemonClient,
+    symbol_name: &str,
+    tx_as_of: &str,
+    valid_time: Option<&str>,
+    candidate: Option<&str>,
+) -> Value {
+    let mut as_of = json!({ "transaction_time": tx_as_of });
+    if let Some(vt) = valid_time {
+        as_of["valid_time"] = json!(vt);
+    }
+    let result = match client.query_verb_raw_with_as_of(
+        "symbol_by_name",
+        &json!({ "name": symbol_name }),
+        Some(&as_of),
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            if let Some(rejection) = e.downcast_ref::<DaemonQueryRejection>() {
+                return symbol_at_error(&rejection.code, &rejection.message);
+            }
+            return daemon_error(&e.to_string());
+        }
+    };
+    tool_symbol_at_from_tx_verb_result(symbol_name, tx_as_of, valid_time, candidate, &result)
+}
+
+/// Shapes a daemon `symbol_by_name` transaction-time verb result into the
+/// `symbol_at` payload.
+///
+/// Each daemon row is projected to the same citable fields
+/// [`tool_symbol_at_from_records`] emits for the transaction-time selector,
+/// and the resolver diagnostics are forwarded.
+///
+/// Pure: performs no I/O.
+#[must_use]
+pub fn tool_symbol_at_from_tx_verb_result(
+    symbol_name: &str,
+    tx_as_of: &str,
+    valid_time: Option<&str>,
+    candidate: Option<&str>,
+    result: &Value,
+) -> Value {
+    const ROW_FIELDS: [&str; 8] = [
+        "record_id",
+        "name",
+        "kind",
+        "repo_relative_path",
+        "span",
+        "git_commit",
+        "valid_time",
+        "transaction_time",
+    ];
+    let rows: Vec<Value> = result
+        .get("records")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|daemon_row| {
+                    let mut row = serde_json::Map::new();
+                    for field in ROW_FIELDS {
+                        row.insert(
+                            field.to_owned(),
+                            daemon_row.get(field).cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                    if let Some(repo) = daemon_row.get("repository_id").filter(|v| v.is_string()) {
+                        row.insert("repository_id".to_owned(), repo.clone());
+                    }
+                    Value::Object(row)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let diagnostics: Vec<Value> = result
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .map(|diags| {
+            diags
+                .iter()
+                .map(|d| {
+                    json!({
+                        "code": d.get("code").and_then(Value::as_str).unwrap_or(""),
+                        "message": d.get("message").and_then(Value::as_str).unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    shape_symbol_at_tx(
+        symbol_name,
+        tx_as_of,
+        valid_time,
+        candidate,
+        rows,
+        diagnostics,
+    )
+}
+
+/// The shared tail of both transaction-time paths: fails closed on a
+/// cross-repository collision (issue #67), answers `no_match` (carrying the
+/// resolver diagnostics, so "before the first transaction" stays distinct
+/// from "not yet known") on an empty view, and otherwise applies the same
+/// single-identity rule the `commit` / `as_of` selectors apply
+/// ([`query::select_single_identity`]): one identity answers, two or more
+/// are `ambiguous_symbol`, and `candidate` selects one.
+fn shape_symbol_at_tx(
+    symbol_name: &str,
+    tx_as_of: &str,
+    valid_time: Option<&str>,
+    candidate: Option<&str>,
+    rows: Vec<Value>,
+    diagnostics: Vec<Value>,
+) -> Value {
+    let candidate = candidate.map(str::trim).filter(|s| !s.is_empty());
+    let groups: std::collections::BTreeSet<Option<&str>> = rows
+        .iter()
+        .map(|row| row.get("repository_id").and_then(Value::as_str))
+        .collect();
+    if groups.len() > 1 {
+        let repositories: Vec<&str> = groups.iter().filter_map(|group| *group).collect();
+        let mut error = json!({
+            "ok": false,
+            "error": {
+                "code": "ambiguous_repository",
+                "message": "multiple repositories match; the tool cannot pick one implicitly — \
+                            query a single-repository store",
+                "repositories": repositories,
+            }
+        });
+        if groups.contains(&None) {
+            error["error"]["includes_unattributed_rows"] = Value::Bool(true);
+        }
+        return error;
+    }
+    if rows.is_empty() {
+        let mut error = symbol_at_no_match(
+            symbol_name,
+            &format!(
+                "no version of symbol `{symbol_name}` was known at or before transaction time \
+                 `{tx_as_of}`"
+            ),
+        );
+        error["error"]["diagnostics"] = Value::Array(diagnostics);
+        return error;
+    }
+    let row = match query::select_single_identity(rows, candidate) {
+        query::SingleIdentity::One(row) => row,
+        query::SingleIdentity::Ambiguous(rows) => {
+            return ambiguous_symbol_error(symbol_name, &rows);
+        }
+        query::SingleIdentity::NoCandidate => {
+            return candidate_no_match(symbol_name, candidate);
+        }
+    };
+    json!({
+        "ok": true,
+        "symbol_name": symbol_name,
+        "selector": { "kind": "tx_as_of", "value": tx_as_of, "valid_time": valid_time },
+        "symbol": row,
+        "diagnostics": diagnostics,
+    })
+}
+
+/// Resolves the candidate symbol versions the CLI `--at` lane chooses from.
 ///
 /// Scans the distinct commits matching the prefix exactly like
 /// `query_symbol_at` does: zero → `no_match`, two or more →
-/// `ambiguous_commit_prefix`, exactly one → the version at that commit, with
-/// a cross-repository collision reported as `ambiguous_repository` (never an
-/// implicit pick).
-fn commit_version_at<'records>(
+/// `ambiguous_commit_prefix`, exactly one → every same-named version at that
+/// commit, with a cross-repository collision reported as
+/// `ambiguous_repository` (never an implicit pick). The caller applies the
+/// single-identity rule.
+fn commit_versions_at<'records>(
     records: &'records [GraphRecord],
     index: &query::RepositoryIndex,
     symbol_name: &str,
     prefix: &str,
-) -> Result<&'records GraphRecord, Value> {
+) -> Result<Vec<&'records GraphRecord>, Value> {
     let matching_commits: std::collections::BTreeSet<&str> = records
         .iter()
         .filter_map(|record| crate::cli::temporal_commit_if_prefix(record, prefix))
@@ -2157,46 +2548,49 @@ fn commit_version_at<'records>(
         }));
     }
     let matches = query::symbols_at_commit(records, symbol_name, prefix);
-    check_repository_collision(index, &matches)?.ok_or_else(|| {
-        symbol_at_no_match(
+    check_repository_collision(index, &matches)?;
+    if matches.is_empty() {
+        return Err(symbol_at_no_match(
             symbol_name,
             &format!("no match found for symbol `{symbol_name}` at commit `{prefix}`"),
-        )
-    })
+        ));
+    }
+    Ok(matches)
 }
 
-/// Resolves the symbol version the CLI `--as-of` lane would print: the best
-/// record per repository at or before the instant, failing closed on a
-/// cross-repository collision (issue #67).
-fn as_of_version_at<'records>(
+/// Resolves the candidate symbol versions the CLI `--as-of` lane chooses
+/// from: the newest version of every same-named identity at or before the
+/// instant, failing closed on a cross-repository collision (issue #67). The
+/// caller applies the single-identity rule.
+fn as_of_versions_at<'records>(
     records: &'records [GraphRecord],
     index: &query::RepositoryIndex,
     symbol_name: &str,
     instant: &str,
-) -> Result<&'records GraphRecord, Value> {
-    let results =
-        match query::symbol_as_of_valid_time_by_repo(records, symbol_name, instant, index, None) {
-            Ok(results) => results,
-            Err(message) => return Err(symbol_at_error("invalid_timestamp", &message)),
-        };
-    check_repository_collision(index, &results)?.ok_or_else(|| {
-        symbol_at_no_match(
+) -> Result<Vec<&'records GraphRecord>, Value> {
+    let results = match query::symbols_as_of_valid_time_per_symbol(records, symbol_name, instant) {
+        Ok(results) => results,
+        Err(message) => return Err(symbol_at_error("invalid_timestamp", &message)),
+    };
+    check_repository_collision(index, &results)?;
+    if results.is_empty() {
+        return Err(symbol_at_no_match(
             symbol_name,
             &format!("no match found for symbol `{symbol_name}` at or before `{instant}`"),
-        )
-    })
+        ));
+    }
+    Ok(results)
 }
 
 /// Fails closed when candidate records span more than one repository group
-/// (issue #67): returns the single record when every candidate is owned by
-/// one group, `None` when there are no candidates, and the
-/// `ambiguous_repository` envelope on a collision. Mirrors the CLI's
-/// `exit_ambiguous_repository` diagnostic, including the unattributed
-/// legacy-rows flag.
-fn check_repository_collision<'records>(
+/// (issue #67): `Ok` when every candidate is owned by one group (or there
+/// are none), and the `ambiguous_repository` envelope on a collision.
+/// Mirrors the CLI's `exit_ambiguous_repository` diagnostic, including the
+/// unattributed legacy-rows flag.
+fn check_repository_collision(
     index: &query::RepositoryIndex,
-    matches: &[&'records GraphRecord],
-) -> Result<Option<&'records GraphRecord>, Value> {
+    matches: &[&GraphRecord],
+) -> Result<(), Value> {
     let groups: std::collections::BTreeSet<Option<&str>> = matches
         .iter()
         .map(|record| index.owner_of(record.id()))
@@ -2217,7 +2611,47 @@ fn check_repository_collision<'records>(
         }
         return Err(error);
     }
-    Ok(matches.first().copied())
+    Ok(())
+}
+
+/// The `ambiguous_symbol` envelope (ADR 0007): the name matches two or more
+/// distinct symbol identities in view, so the tool refuses to pick one and
+/// lists every candidate with the handles a `candidate` re-query takes.
+#[must_use]
+fn ambiguous_symbol_error(symbol_name: &str, rows: &[impl query::IdentityRow]) -> Value {
+    let candidates: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let mut entry = query::ambiguous_candidate_json(row);
+            entry["symbol_name"] = json!(symbol_name);
+            entry
+        })
+        .collect();
+    json!({
+        "ok": false,
+        "error": {
+            "code": "ambiguous_symbol",
+            "symbol_name": symbol_name,
+            "message": "the name matches more than one distinct symbol; re-run with \
+                        `candidate` set to a candidate's `record_id` or `file_span_handle`",
+            "candidates": candidates,
+        }
+    })
+}
+
+/// The `no_match` envelope for a `candidate` selector that names no symbol
+/// identity in view (never a guess).
+#[must_use]
+fn candidate_no_match(symbol_name: &str, candidate: Option<&str>) -> Value {
+    let mut error = symbol_at_no_match(
+        symbol_name,
+        &format!(
+            "no symbol `{symbol_name}` in view matches candidate `{}`",
+            crate::embeddings::bounded_identity_field(candidate.unwrap_or(""))
+        ),
+    );
+    error["error"]["candidate"] = json!(candidate.map(crate::embeddings::bounded_identity_field));
+    error
 }
 
 /// The `no_match` envelope for `symbol_at`, sharing the frozen error shape.
@@ -2382,12 +2816,72 @@ pub fn tool_search_code_with_vector(
     limit: usize,
     query_vector: &[f32],
 ) -> Value {
-    let client = match DaemonClient::from_data_dir(data_dir) {
+    tool_search_code_with_vector_at(
+        &SearchCodeTarget {
+            data_dir,
+            repo_path,
+            tx_as_of: None,
+        },
+        query,
+        limit,
+        query_vector,
+        &crate::embeddings::default_embedding_model_identity(query_vector.len()),
+    )
+}
+
+/// Where a `search_code` query runs.
+///
+/// The store, the working tree the freshness verdict is computed against, and
+/// an optional transaction-time pin (already validated and normalized by
+/// [`search_code_tx_as_of`]).
+#[derive(Debug, Clone, Copy)]
+pub struct SearchCodeTarget<'a> {
+    /// The store the daemon serves.
+    pub data_dir: &'a Path,
+    /// Working tree for the freshness verdict.
+    pub repo_path: &'a Path,
+    /// RFC 3339 transaction-time pin, or `None` for the current store.
+    pub tx_as_of: Option<&'a str>,
+}
+
+/// [`tool_search_code_with_vector`] with an explicit query-embedder identity
+/// and an optional transaction-time pin (#59/#53).
+///
+/// The identity is sent as `params.query_identity`, so the daemon applies the
+/// full #104 vector-space gate (not just a dimension check); a refusal comes
+/// back as the CLI's own refusal object (see [`search_code_rejection_error`]).
+/// With a pin, the daemon answers as the store knew it at that instant and
+/// the payload carries the `tx_as_of` disclosure.
+///
+/// Performs daemon I/O.
+#[must_use]
+pub fn tool_search_code_with_vector_at(
+    target: &SearchCodeTarget<'_>,
+    query: &str,
+    limit: usize,
+    query_vector: &[f32],
+    query_identity: &crate::ir::EmbeddingModel,
+) -> Value {
+    let client = match DaemonClient::from_data_dir(target.data_dir) {
         Ok(c) => c,
         Err(e) => return daemon_error(&e.to_string()),
     };
-    let params = json!({ "query_vector": query_vector, "limit": limit });
-    let result = match client.query_verb_raw("semantic_search", &params, None) {
+    let params = json!({
+        "query_vector": query_vector,
+        "limit": limit,
+        "query_identity": query_identity,
+    });
+    let as_of = target
+        .tx_as_of
+        .map(|instant| json!({ "transaction_time": instant }));
+    let result = match client.query_verb_raw_with_budget(
+        "semantic_search",
+        &params,
+        as_of.as_ref(),
+        target
+            .tx_as_of
+            .map(|_| crate::daemon::SEMANTIC_AS_OF_BUDGET_MS),
+    ) {
         Ok(result) => result,
         Err(e) => {
             if let Some(rejection) = e.downcast_ref::<DaemonQueryRejection>() {
@@ -2401,8 +2895,48 @@ pub fn tool_search_code_with_vector(
         Ok(r) => r,
         Err(e) => return daemon_error(&e.to_string()),
     };
-    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
+    stamp_freshness_on_payload(
+        &mut payload,
+        &records,
+        target.repo_path,
+        Some(target.data_dir),
+    );
     payload
+}
+
+/// Validates `search_code`'s optional `tx_as_of` (#59/#53).
+///
+/// Blank or absent → `Ok(None)` (the current store). A valid RFC 3339 instant
+/// → `Ok(Some(..))`, normalized to UTC with microsecond precision exactly as
+/// `eg query semantic --tx-as-of` echoes it. Anything else → the stable
+/// `invalid_timestamp` envelope, with the offending value control-sanitized
+/// and length-capped.
+///
+/// Pure: performs no I/O, so the tool validates before any daemon contact or
+/// model load.
+///
+/// # Errors
+///
+/// Returns the `invalid_timestamp` envelope for a malformed instant.
+pub fn search_code_tx_as_of(tx_as_of: Option<&str>) -> Result<Option<String>, Value> {
+    let Some(raw) = tx_as_of.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    crate::embeddings::parse_tx_as_of_instant(raw)
+        .map(|instant| Some(crate::embeddings::format_tx_as_of(instant)))
+        .ok_or_else(|| {
+            json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_timestamp",
+                    "field": "tx_as_of",
+                    "message": format!(
+                        "tx_as_of must be an RFC 3339 instant, e.g. 2026-12-01T00:00:00Z (got `{}`)",
+                        crate::embeddings::bounded_identity_field(raw)
+                    ),
+                }
+            })
+        })
 }
 
 // ── Record → JSON helpers ─────────────────────────────────────────────────────
@@ -2740,6 +3274,12 @@ pub fn search_code_effective_limit(limit: Option<u64>) -> usize {
 /// Maps a daemon `semantic_search` rejection to the tool's stable error
 /// envelope (issue #182).
 ///
+/// - A rejection whose `details` carry a recognized semantic refusal code
+///   (#59/#53: the daemon's #104 gate — `embedding_identity_unrecorded`,
+///   `embedding_identity_ambiguous`, `embedding_dimension_mismatch`,
+///   `embedding_model_mismatch`, `semantic_index_unreadable` — or
+///   `temporal_index_coverage_exceeded`) forwards that object verbatim: it is
+///   the exact refusal `eg query semantic` prints for the same store.
 /// - `missing_semantic_index` (structural-only store, never `--embed`ed) and
 ///   `semantic_index_unreadable` (damaged index, issue #489) keep the
 ///   daemon's stable codes; the former carries the re-ingest remedy.
@@ -2753,6 +3293,19 @@ pub fn search_code_effective_limit(limit: Option<u64>) -> usize {
 /// Pure: performs no I/O.
 #[must_use]
 pub fn search_code_rejection_error(rejection: &DaemonQueryRejection) -> Value {
+    // The daemon's #104 gate (and the transaction-time coverage refusal)
+    // carries the CLI's own refusal object in `error.details`: forward it
+    // verbatim so the tool and `eg query semantic` speak one vocabulary with
+    // one set of fields. Only a recognized refusal code is forwarded.
+    if let Some(details) = rejection.details.as_ref()
+        && details
+            .get("code")
+            .and_then(Value::as_str)
+            .and_then(crate::embeddings::semantic_refusal_exit_code)
+            .is_some()
+    {
+        return json!({ "ok": false, "error": details });
+    }
     match rejection.code.as_str() {
         "missing_semantic_index" => json!({
             "ok": false,
@@ -2849,8 +3402,13 @@ pub fn tool_search_code_from_verb_result(query: &str, limit: usize, result: &Val
         "matches": matches,
         "embedding_provenance": result.get("embedding_provenance").unwrap_or(&Value::Null),
         "confidence": result.get("confidence").unwrap_or(&Value::Null),
-        "compatibility_note": "daemon-path embeddings are embedded with the daemon build's model; for the local-CLI compatibility gate (identity + dimension checks, issue #104), use `eg query semantic` against the same store",
+        "compatibility_note": "the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, exactly as `eg query semantic` does; an incompatible store is refused, never ranked",
     });
+    // A transaction-time answer leads with its disclosure (#59/#53) so it can
+    // never be mistaken for a current-state one.
+    if let Some(disclosure) = result.get("tx_as_of") {
+        payload["tx_as_of"] = disclosure.clone();
+    }
     if empty {
         payload["message"] = Value::from(
             "no_semantic_matches: no records in the semantic index cleared the relevance floor",

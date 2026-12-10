@@ -1,11 +1,13 @@
 use super::*;
 
 #[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_symbol_via_daemon(
     name: &str,
     data_dir: &Path,
     at: Option<&str>,
     as_of: Option<&str>,
+    candidate: Option<&str>,
     repo: Option<&str>,
     format: OutputFormat,
     role: RoleFilter,
@@ -34,6 +36,35 @@ pub(crate) fn query_symbol_via_daemon(
     // the selector and return every matching record; the CLI narrows to the
     // requested role. A record without a `role` field (store predates
     // issue #238) matches only `RoleFilter::All`.
+    let pinned = at.is_some() || as_of.is_some();
+    let records: Vec<serde_json::Value> = if pinned {
+        // `--at` / `--as-of` answer with ONE symbol: the daemon returns every
+        // same-named identity's version in view, and the CLI applies the
+        // same single-identity rule as the local lanes (ADR 0007) — two or
+        // more distinct symbols are `ambiguous_symbol`, never the first row.
+        if records.is_empty() {
+            eprintln!("error: no match found for symbol `{name}`");
+            std::process::exit(2);
+        }
+        match query::select_single_identity(records, candidate) {
+            query::SingleIdentity::One(rec) => vec![rec],
+            query::SingleIdentity::NoCandidate => {
+                exit_candidate_no_match(name, candidate.unwrap_or_default())
+            }
+            query::SingleIdentity::Ambiguous(rows) => {
+                let in_role: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter(|rec| role.matches(daemon_record_role(rec)))
+                    .collect();
+                if in_role.len() > 1 {
+                    exit_ambiguous_symbol(name, &in_role);
+                }
+                in_role
+            }
+        }
+    } else {
+        records
+    };
     let records: Vec<&serde_json::Value> = records
         .iter()
         .filter(|rec| role.matches(daemon_record_role(rec)))
@@ -113,11 +144,13 @@ pub(crate) fn print_daemon_symbol_record(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn query_symbol_all(
-    records: &[GraphRecord],
+pub(crate) fn query_symbol_all<'a>(
+    records: &'a [GraphRecord],
+    all_records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
     name: &str,
     format: OutputFormat,
-    index: &query::RepositoryIndex,
+    index: &'a query::RepositoryIndex,
     selected_repo: Option<&str>,
     package: Option<&str>,
     freshness_code: Option<&(String, &'static str)>,
@@ -140,43 +173,7 @@ pub(crate) fn query_symbol_all(
     // one row per commit; the `union` corpus keeps every version.
     let latest_by_id: std::collections::HashMap<&str, usize> =
         if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let mut best: std::collections::HashMap<
-                &str,
-                (usize, Option<chrono::DateTime<chrono::FixedOffset>>),
-            > = std::collections::HashMap::new();
-            for (i, r) in records.iter().enumerate() {
-                let GraphRecord::Node {
-                    kind: NodeKind::Symbol,
-                    id,
-                    name: node_name,
-                    temporal,
-                    valid_time,
-                    ..
-                } = r
-                else {
-                    continue;
-                };
-                if node_name.as_deref() != Some(name) {
-                    continue;
-                }
-                let vt = temporal
-                    .as_ref()
-                    .map(|t| t.valid_time.as_str())
-                    .or(valid_time.as_deref())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                let better =
-                    best.get(id.as_str())
-                        .is_none_or(|(prev_i, prev_vt)| match (vt, *prev_vt) {
-                            (Some(a), Some(b)) => a > b || (a == b && i > *prev_i),
-                            (Some(_), None) => true,
-                            (None, Some(_)) => false,
-                            (None, None) => i > *prev_i,
-                        });
-                if better {
-                    best.insert(id.as_str(), (i, vt));
-                }
-            }
-            best.into_iter().map(|(k, (i, _))| (k, i)).collect()
+            latest_symbol_version_by_id(records, name)
         } else {
             std::collections::HashMap::new()
         };
@@ -210,6 +207,14 @@ pub(crate) fn query_symbol_all(
         })
         .filter_map(|(_, r)| symbol_result(r, name, index, records, &deleted))
         .collect();
+    push_deleted_symbol_rows(
+        &mut results,
+        all_records,
+        retired_nodes,
+        name,
+        index,
+        corpus_mode,
+    );
     if let Some(repo) = selected_repo {
         results.retain(|r| r.repository_id == Some(repo));
     }
@@ -224,7 +229,14 @@ pub(crate) fn query_symbol_all(
         std::process::exit(2);
     }
 
-    results.sort_by_key(|r| (r.span.map(|s| s.start_line), r.record_id));
+    // Live rows first, in their established order; deleted rows after them.
+    results.sort_by_key(|r| {
+        (
+            r.status.is_some(),
+            r.span.map(|s| s.start_line),
+            r.record_id,
+        )
+    });
     stamp_freshness(&mut results, freshness_code);
     // Corpus disclosure (issue #456): the caller resolved the effective corpus
     // (HEAD-anchored by default over a scan-history store, `union` under
@@ -236,6 +248,88 @@ pub(crate) fn query_symbol_all(
     }
     print_linked_design_docs(records, &results, format)?;
     Ok(())
+}
+
+/// The append index of the latest version (by valid time, then write order)
+/// of each `Symbol` record named `name` — the head-anchored keep-last.
+fn latest_symbol_version_by_id<'a>(
+    records: &'a [GraphRecord],
+    name: &str,
+) -> std::collections::HashMap<&'a str, usize> {
+    let mut best: std::collections::HashMap<
+        &str,
+        (usize, Option<chrono::DateTime<chrono::FixedOffset>>),
+    > = std::collections::HashMap::new();
+    for (i, r) in records.iter().enumerate() {
+        let GraphRecord::Node {
+            kind: NodeKind::Symbol,
+            id,
+            name: node_name,
+            temporal,
+            valid_time,
+            ..
+        } = r
+        else {
+            continue;
+        };
+        if node_name.as_deref() != Some(name) {
+            continue;
+        }
+        let vt = temporal
+            .as_ref()
+            .map(|t| t.valid_time.as_str())
+            .or(valid_time.as_deref())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let better = best
+            .get(id.as_str())
+            .is_none_or(|(prev_i, prev_vt)| match (vt, *prev_vt) {
+                (Some(a), Some(b)) => a > b || (a == b && i > *prev_i),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => i > *prev_i,
+            });
+        if better {
+            best.insert(id.as_str(), (i, vt));
+        }
+    }
+    best.into_iter().map(|(k, (i, _))| (k, i)).collect()
+}
+
+/// Appends one `status: "deleted"` row per symbol named `name` that the
+/// current code no longer has, so deleted code stays searchable from the
+/// current-state lane instead of vanishing (see [`query::deleted_symbols_named`]).
+///
+/// A union corpus already returns every historical version, so it gets no
+/// marker rows; a HEAD-anchored corpus reports committed and working-tree
+/// deletions; a snapshot store (no commits) reports working-tree deletions.
+/// `all_records` is the whole store: the corpus slice is exactly what drops
+/// a deleted symbol. Rows go through the same `--repo`/`--package`/`--role`
+/// scoping as live rows afterwards.
+fn push_deleted_symbol_rows<'a>(
+    results: &mut Vec<SymbolResult<'a>>,
+    all_records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
+    name: &str,
+    index: &'a query::RepositoryIndex,
+    corpus_mode: query::CorpusMode,
+) {
+    if matches!(corpus_mode, query::CorpusMode::Union) {
+        return;
+    }
+    let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);
+    let live: std::collections::HashSet<&str> = results.iter().map(|r| r.record_id).collect();
+    let deleted_ids = current_deleted_ids(all_records);
+    for deleted in query::deleted_symbols_named(all_records, retired_nodes, name, index, committed)
+    {
+        if live.contains(deleted.record.id()) {
+            continue;
+        }
+        if let Some(mut row) = symbol_row(deleted.record, index, all_records, &deleted_ids) {
+            row.status = Some("deleted");
+            row.deletion = Some(deleted.deletion);
+            results.push(row);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +540,8 @@ pub(crate) fn symbol_row<'a>(
         // exhaustive default — lanes that list every match keep it.
         // Selecting lanes (`--at`, `--as-of`) overwrite it after the pick.
         completeness: RowCompleteness::exhaustive(),
+        status: None,
+        deletion: None,
     })
 }
 
@@ -541,6 +637,7 @@ pub(crate) fn query_symbol_at(
     records: &[GraphRecord],
     name: &str,
     prefix: &str,
+    candidate: Option<&str>,
     format: OutputFormat,
     index: &query::RepositoryIndex,
     selected_repo: Option<&str>,
@@ -591,43 +688,50 @@ pub(crate) fn query_symbol_at(
         }
     }
 
-    // Issue #121: `--at` is a single-winner selection — bind the candidate
-    // count before the pick so the printed row can report what the
-    // selection narrowed.
-    let candidates = matches.len();
-    match matches.into_iter().next() {
-        None => {
+    if matches.is_empty() {
+        eprintln!("error: no match found for symbol `{name}` at commit `{prefix}`");
+        std::process::exit(2);
+    }
+    // ADR 0007: two or more distinct symbol identities at the commit are
+    // ambiguous — never the first by record ID. Package / role / repo scope
+    // narrowed the candidates above, so they can disambiguate; `--candidate`
+    // names one identity explicitly.
+    let record = match query::select_single_identity(matches.clone(), candidate) {
+        query::SingleIdentity::One(record) => record,
+        query::SingleIdentity::Ambiguous(rows) => exit_ambiguous_symbol(name, &rows),
+        query::SingleIdentity::NoCandidate => {
+            exit_candidate_no_match(name, candidate.unwrap_or_default())
+        }
+    };
+    // Issue #121: `--at` is a single-winner selection over the chosen
+    // identity's versions at the commit — bind the candidate count before the
+    // pick so the printed row can report what the selection narrowed.
+    let candidates = matches.iter().filter(|r| r.id() == record.id()).count();
+    let deleted = current_deleted_ids(records);
+    if let Some(result) = symbol_result(record, name, index, records, &deleted) {
+        // Candidates were already narrowed above; this stamps the
+        // containment caveat on the surviving row.
+        let mut scoped = vec![result];
+        retain_package_scope(&mut scoped, package);
+        let Some(mut result) = scoped.pop() else {
             eprintln!("error: no match found for symbol `{name}` at commit `{prefix}`");
             std::process::exit(2);
-        }
-        Some(record) => {
-            let deleted = current_deleted_ids(records);
-            if let Some(result) = symbol_result(record, name, index, records, &deleted) {
-                // Candidates were already narrowed above; this stamps the
-                // containment caveat on the surviving row.
-                let mut scoped = vec![result];
-                retain_package_scope(&mut scoped, package);
-                let Some(mut result) = scoped.pop() else {
-                    eprintln!("error: no match found for symbol `{name}` at commit `{prefix}`");
-                    std::process::exit(2);
-                };
-                stamp_freshness(std::slice::from_mut(&mut result), freshness_code);
-                // `--at` is a temporal lane (issue #181): stamp the valid-time
-                // axis the selector resolved.
-                stamp_valid_time(&mut result, record);
-                // `--at` pins a single commit: the corpus is commit-pinned,
-                // chosen by the selector (issue #427).
-                stamp_symbol_corpus(
-                    std::slice::from_mut(&mut result),
-                    query::CorpusMode::CommitPinned,
-                    query::CorpusModeSource::Selector,
-                );
-                // Issue #121: one row was picked from `candidates` — the
-                // stamp reports the selection, not a complete listing.
-                result.completeness = RowCompleteness::single_winner(candidates);
-                print_result(&result, format)?;
-            }
-        }
+        };
+        stamp_freshness(std::slice::from_mut(&mut result), freshness_code);
+        // `--at` is a temporal lane (issue #181): stamp the valid-time
+        // axis the selector resolved.
+        stamp_valid_time(&mut result, record);
+        // `--at` pins a single commit: the corpus is commit-pinned,
+        // chosen by the selector (issue #427).
+        stamp_symbol_corpus(
+            std::slice::from_mut(&mut result),
+            query::CorpusMode::CommitPinned,
+            query::CorpusModeSource::Selector,
+        );
+        // Issue #121: one row was picked from `candidates` — the
+        // stamp reports the selection, not a complete listing.
+        result.completeness = RowCompleteness::single_winner(candidates);
+        print_result(&result, format)?;
     }
     Ok(())
 }
@@ -655,6 +759,22 @@ impl PrintText for SymbolResult<'_> {
             "{} ({}) @ {path}:{line}{commit}{freshness}{completeness}",
             self.name, self.kind
         );
+        if let Some(deletion) = &self.deletion {
+            let _ = write!(text, "\n  status: DELETED ({})", deletion.basis.as_str());
+            if let Some(sha) = &deletion.deleted_in_commit {
+                let at = deletion
+                    .deleted_at
+                    .as_deref()
+                    .map_or(String::new(), |t| format!(" at {t}"));
+                let _ = write!(text, "\n  deleted in commit: {sha}{at}");
+            }
+            if let Some(sha) = &deletion.scanned_head_commit {
+                let _ = write!(text, "\n  retired by refresh of the tree on: {sha}");
+            }
+            if let Some(tombstone) = &deletion.tombstone_record_id {
+                let _ = write!(text, "\n  tombstone: {tombstone}");
+            }
+        }
         if let Some(visibility) = self.visibility {
             let _ = write!(text, "\n  visibility: {visibility}");
         }

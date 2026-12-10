@@ -61,10 +61,39 @@ semantic-drift schema already defines:
 | `name` | Model name from the provider registry. |
 | `version` | Producing binary's version pin. |
 | `dim` | Dense vector dimensionality actually produced. |
-| `content_hash` | BLAKE3 hash of model weights, or `unknown` when the provider does not expose them. **Always `unknown` today** — see "What this gate does and does not detect" above. |
+| `content_hash` | BLAKE3 hash of model weights, or `unknown` when the provider does not expose them. `unknown` for the built-in default model — see "What this gate does and does not detect" above; the real weights hash for any other model (below). |
 
 No new node kind, edge label, or trust class is introduced: `EmbeddingModel` is
 an existing kind in the existing `semantic` domain.
+
+### One model, one identity: write and query agree
+
+Which identity a model records is decided in ONE place
+(`reembed::resolve_embedding_model`), shared by every `--embed` write path
+(`eg ingest`, `eg refresh`, `eg watch`, `eg init`, `eg scan --embed`),
+`eg re-embed`, and `eg query semantic --embed-model`. The split is by MODEL,
+never by command:
+
+| Model | Recorded / declared identity | Availability |
+|-------|------------------------------|--------------|
+| The built-in default (`sentence-transformers/all-MiniLM-L6-v2`), by default or named explicitly | provider `aletheiadb_re_export`, `content_hash: unknown` | Loaded as before. |
+| Any other model — a Hugging Face id or a local model directory, from `--embed-model` or an `[embeddings].model` pin | provider `huggingface` (hub id) or `local` (directory, recorded as `local/<slug>`), `content_hash` = BLAKE3 of the weights the vectors came from | Must be available locally; **never downloaded**. A missing model refuses with `embedding_model_unavailable_locally` (exit 12) before any store is created. |
+
+So a store built with `--embed-model X` answers `eg query semantic
+--embed-model X`, and an explicit `--embed-model <built-in name>` query answers a
+store built with no override.
+
+**Fixed bug.** Before this, every write path recorded the built-in scheme
+(`aletheiadb_re_export`, `unknown`) under whatever model name it was given, while
+`--embed-model` queries declared the full identity — so querying a store with
+the exact non-default model that built it was refused with
+`embedding_model_mismatch` (exit 10), and `--embed-model <directory>` could not
+be ingested at all. A store written that way still records the old identity:
+`eg re-embed --data-dir <DIR> --model <MODEL>` rewrites it in place to the full
+identity (no re-scan), after which `--embed-model <MODEL>` queries answer. Until
+then, `--embed` writes into it with the same model refuse with
+`embedding_index_identity_conflict`, since the recorded and producing identities
+differ.
 
 The record ID is **fixed**: a store has exactly one physical vector index, so it
 has exactly one identity, and a later `--embed` write supersedes the earlier one
@@ -325,13 +354,126 @@ built or which cached weights it resolves. The practical consequence: **upgradin
 That is deliberate. Refusing costs a re-ingest; a silent cross-space ranking costs
 an agent acting on a fabricated answer.
 
+## Answering for the store's past (`--tx-as-of`)
+
+`eg query semantic <query> --tx-as-of <RFC 3339 instant>` answers the semantic
+lane **as the store knew it at that instant**. It exists because `AletheiaDB`
+0.3.0 (upstream issue #3888, ADR-0063) made the temporal vector index rebuild
+itself from the store's history: before 0.3.0 the index was in-memory only,
+started empty at every open, and could never answer for an existing store's
+past.
+Since 0.4.0 (upstream ADR-0072) each snapshot is a change record rather than
+an HNSW, so opening the throwaway copy no longer builds one HNSW per
+vector-changing commit; an as-of search scans a small snapshot exactly or
+builds an HNSW on first use.
+The exact scan and the live HNSW compute cosine in `f32` in a different
+order, so an as-of score can differ from the present answer's score for the
+same vectors in its last bits (about 1e-7), so only rows whose scores are that
+close could swap places. Repeated as-of runs stay byte-identical, and
+the rows themselves are unchanged.
+
+```powershell
+eg query semantic "request timeout handling" --data-dir .egregore --tx-as-of 2026-11-30T18:00:00Z
+eg query semantic "request timeout handling" --data-dir .egregore --tx-as-of 2026-11-30T18:00:00Z --embed-model <model that built the store then>
+```
+
+**Which clock.** The instant is compared against the store's own **commit
+clock** — the moment each record version was physically written into this data
+dir. That is NOT the record-body `transaction_time`/`ingested_at` fields that
+`eg query transaction-time` and other `--tx-as-of` lanes read, and it is NOT
+valid time / Git commit time (use `scan-history` lanes for "the code at commit
+X"). The engine clock resolves microseconds; finer precision in the instant is
+truncated, and every commit inside the instant's microsecond is included.
+
+**What is "as of".** Everything:
+
+- **Ranking** comes from the temporal vector index's snapshot at the instant —
+  the vectors each node carried then, including vectors a later `eg re-embed`
+  has since overwritten in place.
+- **Rows** (name, path, span, kind), **tombstones** (a record retracted *after*
+  the instant still ranks; one retracted before it does not), **record
+  versions** (a version written after the instant does not exist yet), and
+  **repository attribution** (`--repo`, the `repository` field) are all read
+  from the bi-temporal store at the instant.
+- **The `#104` identity gate** compares the query embedder against the identity
+  recorded **at the instant**. After `eg re-embed --model B`, the store's present
+  answers only model B, but its past still answers only the model that built it
+  — query the past with `--embed-model <that model>`. A model that never built
+  the store at that instant is refused with the ordinary codes (`10` for same
+  dim, different model).
+
+**Output.** One additional leading JSONL line, then the unchanged contract
+(`embedding_provenance`, `confidence`, `SemanticResult` rows):
+
+```json
+{"as_of":{"tx_as_of":"2026-11-30T18:00:00.000000Z","clock":"store_commit_clock","temporal_snapshots":3,"disclaimer":"..."}}
+```
+
+`temporal_snapshots` is how many vector-changing commits the rebuilt index
+holds. Output is byte-identical across runs on an unchanged store: the
+snapshots are rebuilt from commit timestamps in history order, never from the
+wall clock.
+
+**Additional outcomes** (added cases; no existing code changes meaning):
+
+| Exit | `code` | Condition |
+|------|--------|-----------|
+| `1` | `invalid_timestamp` (stdout envelope) | `--tx-as-of` is not an RFC 3339 instant. Refused before any store I/O. |
+| `2` | `semantic_index_absent_as_of:` (stderr) | The store held **no embedded nodes** at the instant (it was embedded later). An honest empty answer, worded distinctly from `semantic_index_absent:` ("never embedded"). |
+| `15` | `temporal_index_coverage_exceeded` (stdout envelope) | The store DID hold embedded nodes at the instant, but the rebuilt temporal index holds no vectors there. Never reported as "nothing matched". |
+
+The exit-`15` case is real, not theoretical: upstream snapshots only the newest
+`DEFAULT_MAX_SNAPSHOTS` (10 000) vector-changing commits, replays only **hot**
+history (versions moved to a cold tier are skipped with a warning), and skips
+vectors whose dimension no longer fits the current index (a dimension-changing
+`eg re-embed`). Choose a later instant.
+
+The store as it is NOW must carry a loadable vector index, because the temporal
+index is rebuilt on top of it: a never-embedded store keeps exit `2`
+`semantic_index_absent`, and an unreadable index keeps exit `11`.
+
+**Never writes your store.** Enabling the temporal index records a sidecar
+(`indexes/temporal_vector_indexes.dat`) that `AletheiaDB` rebuilds at EVERY
+later open — a cost every unrelated `eg` command would then pay. So the lane
+copies the store to a temporary directory, enables the index there, answers,
+and deletes the copy; your data dir is byte-identical afterwards. Nothing on
+the write path enables the temporal index either.
+
+**Honest limits.**
+
+- Cost scales with the store: each query copies the data dir and rebuilds the
+  temporal index (one HNSW snapshot per vector-changing commit; about one in
+  ten is a full copy of the index) in memory. It is an investigation tool, not
+  a hot path.
+- `--tx-as-of` works locally and over `--daemon` / MCP `search_code`
+  (#59/#53); `semantic-memory` / `semantic-context` do not offer it yet.
+- Over the daemon the store is copied while the daemon holds its read lock
+  (after persisting its indexes), so writes wait for the copy to finish; an
+  encrypted store is refused with `not_implemented` (the copy is opened
+  without key material).
+- A past answer is a historical lead about what the store held, never a claim
+  about the current code.
+
 ## Scope
 
 - Applies to the local embedded lanes: `eg query semantic`,
   `eg query semantic-memory`, and `eg query semantic-context` — all three read the
   same shared vector index and carry the same hazard.
-- **Not** wired into the daemon `semantic_search` verb or the MCP surface; those
-  are owned by #59/#53.
+- Applies to the daemon `semantic_search` verb and the MCP `search_code` tool
+  (#59/#53). The daemon loads no model, so the client declares the identity of
+  the embedder that produced the vector in `params.query_identity`
+  (`eg query semantic --daemon` and `search_code` always do); a client that
+  sends none is gated as the built-in default model at the vector's width, and
+  the answer says so (`query_identity_basis: "assumed_default"`). Refusals keep
+  the daemon's wire codes (`missing_semantic_index`,
+  `semantic_index_unreadable`, `incompatible_embedding_dimension`, and the new
+  `embedding_identity_unrecorded` / `embedding_identity_ambiguous` /
+  `embedding_model_mismatch`), and every refusal carries the local lane's exact
+  refusal object in `error.details`, which the CLI prints with the local exit
+  code and MCP forwards verbatim. HONEST LIMIT: a declared identity is the
+  client's claim; the daemon checks it against the vector's width and the
+  store's recorded identity, but cannot verify which weights produced the
+  vector.
 - No relevance/threshold calibration (#58), drift-signal quality (#55), or latency
   gating (#57).
 - No cross-model vector translation. Mismatched spaces are not made comparable —

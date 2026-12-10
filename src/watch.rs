@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result};
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
+use anyhow::Context;
+use anyhow::Result;
 
 use crate::ir::agent_memory_stable_id;
 
@@ -99,7 +101,8 @@ fn ingest_batch(data_dir: &Path, records: &[crate::ir::GraphRecord], embed: bool
         // The resolved name is what the embedder loads AND what the identity
         // records.
         let (embed_model, _) = crate::cli::resolve_embed_model(None);
-        let (vectors, dimensions, model) = crate::cli::generate_embeddings(&records, &embed_model)?;
+        let (vectors, dimensions, model) = crate::cli::generate_embeddings(&records, &embed_model)
+            .map_err(crate::cli::refuse_unavailable_embed_model)?;
         let sink = EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, dimensions)
             .context("failed to open embedded store with embeddings")?;
         // Refuse before writing when the index was built by a different model

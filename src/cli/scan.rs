@@ -217,12 +217,19 @@ pub(crate) fn scan_history(
         return scan_history_resumed(repo_path, out, args, frontier_path);
     }
 
-    let graph = match scan_repository_history_with_window(
+    // Issue #519: stream the replay commit by commit to disk and merge sorted
+    // runs into `out`, so memory no longer grows with commits × tree size.
+    // The bytes are identical to the old in-memory replay → redact →
+    // `to_jsonl` sequence (pinned by test).
+    match crate::history::write_repository_history_jsonl(
         repo_path,
         args.repo_id_override.as_deref(),
         &window,
+        args.raw_literals,
+        out,
+        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
     ) {
-        Ok(graph) => graph,
+        Ok(_) => {}
         Err(CodegraphError::HistoryWindow { code, message }) => {
             exit_with_diagnostic(code, &message)
         }
@@ -231,21 +238,7 @@ pub(crate) fn scan_history(
                 format!("failed to scan Git history for {}", repo_path.display())
             });
         }
-    };
-
-    let repo_identity =
-        identity::compute_repository_identity(repo_path, args.repo_id_override.as_deref());
-    let (repository_id, _) = crate::repository_record_from_identity(&repo_identity);
-
-    let mut records = graph.into_records();
-    crate::redaction::redact_code_graph(&mut records, args.raw_literals, &repository_id);
-    let graph = Graph::from_records(records);
-
-    let jsonl = graph
-        .to_jsonl()
-        .context("failed to serialize history graph JSONL")?;
-    fs::write(out, jsonl)
-        .with_context(|| format!("failed to write history graph JSONL to {}", out.display()))?;
+    }
     // Producer-side sidecar build (issue #447), as in `scan` (a history
     // index records `has_temporal_history`; see `scan`'s note).
     auto_build_sidecar_index_unless(out, args.no_index);
@@ -401,6 +394,11 @@ pub(crate) struct RefreshReport {
     tombstoned_files: Vec<String>,
     /// Number of tombstoned files.
     tombstoned_count: usize,
+    /// Stale working-tree records retired from the store itself because the
+    /// refresh ran with no cache to diff against (a store bootstrapped by
+    /// `eg init` or `eg scan` + `eg ingest`, or a deleted cache). Always 0
+    /// when a cache was present: the per-file diff covers those.
+    cold_cache_retired_records: usize,
     /// Total records submitted to the ingest adapter.
     ingest_attempted: usize,
     /// Records successfully written.
@@ -495,6 +493,11 @@ pub(crate) fn scan_refresh_cmd(
         }
     }
 
+    // A refresh with no cache has no previous per-file record sets to diff
+    // against, so it cannot retire what the working tree no longer produces;
+    // the store itself supplies that diff below (`cold_refresh_stale_tombstones`).
+    let cold_cache = !cache_path.exists();
+
     // Perform the incremental scan (reads cache, hashes files, rebuilds changed ones).
     // Exclude the data-dir, the cache file, and any in-tree `.egregore*` companion
     // store from the dirty probe (PR #186 A/MM1): all are refresh/store artifacts;
@@ -510,7 +513,6 @@ pub(crate) fn scan_refresh_cmd(
     )
     .with_context(|| format!("failed to scan repository {}", repo_path.display()))?;
 
-    #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
     let mut records = scan.graph.records().to_vec();
 
     // Open the embedded store and ingest the incremental graph.
@@ -522,7 +524,8 @@ pub(crate) fn scan_refresh_cmd(
         // write-time conflict refusal below still prevents blending two
         // vector spaces when the resolved model differs from the index's.
         let (embed_model, _) = resolve_embed_model(embed_model);
-        let (vectors, dimensions, model) = generate_embeddings(&records, &embed_model)?;
+        let (vectors, dimensions, model) =
+            generate_embeddings(&records, &embed_model).map_err(refuse_unavailable_embed_model)?;
         let sink = EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, dimensions)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
         // Refuse before writing anything when the index was built by a different
@@ -541,6 +544,31 @@ pub(crate) fn scan_refresh_cmd(
     #[cfg(not(feature = "embeddings"))]
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+
+    let mut cold_cache_retired_records = 0;
+    if cold_cache {
+        let repository_id = records.iter().find_map(|record| match record {
+            GraphRecord::Node {
+                id,
+                kind: NodeKind::Repository,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        });
+        if let Some(repository_id) = repository_id {
+            let store_records = sink
+                .read_all_records()
+                .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
+            let retired = crate::incremental::cold_refresh_stale_tombstones(
+                &store_records,
+                &records,
+                &repository_id,
+                &chrono::Utc::now().to_rfc3339(),
+            );
+            cold_cache_retired_records = retired.len();
+            records.extend(retired);
+        }
+    }
 
     let ingest_report = ingest_records(&records, &mut sink);
     if !ingest_report.is_success() {
@@ -594,6 +622,7 @@ pub(crate) fn scan_refresh_cmd(
         reused_count,
         tombstoned_files,
         tombstoned_count,
+        cold_cache_retired_records,
         ingest_attempted: ingest_report.attempted,
         ingest_succeeded: ingest_report.succeeded,
         ingest_failed: ingest_report.failed,
@@ -613,6 +642,10 @@ pub(crate) fn scan_refresh_cmd(
             println!("rebuilt: {}", refresh_report.rebuilt_count);
             println!("reused: {}", refresh_report.reused_count);
             println!("tombstoned: {}", refresh_report.tombstoned_count);
+            println!(
+                "cold_cache_retired_records: {}",
+                refresh_report.cold_cache_retired_records
+            );
             println!("attempted: {}", refresh_report.ingest_attempted);
             println!("succeeded: {}", refresh_report.ingest_succeeded);
             println!("failed: {}", refresh_report.ingest_failed);

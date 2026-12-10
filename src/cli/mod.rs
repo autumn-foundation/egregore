@@ -186,6 +186,7 @@ pub(crate) use context::*;
 pub(crate) use cost::*;
 pub(crate) use coupling::*;
 pub(crate) use cycles::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use daemon::*;
 pub(crate) use dead_code::*;
 pub(crate) use debt_markers::*;
@@ -206,6 +207,7 @@ pub(crate) use export::*;
 pub(crate) use failure_history::*;
 pub(crate) use failure_hotspots::*;
 pub(crate) use file_at_point::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
 pub(crate) use implementors::*;
@@ -238,6 +240,7 @@ pub(crate) use query_bench::*;
 pub(crate) use recency::*;
 pub(crate) use records::*;
 pub(crate) use redaction_audit::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use repair_cmd::*;
 pub(crate) use repos::*;
 pub(crate) use resolve::*;
@@ -248,6 +251,7 @@ pub(crate) use scan::*;
 pub(crate) use scan_logs::*;
 pub(crate) use schema::*;
 pub(crate) use schema_constraints::*;
+#[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 pub(crate) use semantic::*;
 pub(crate) use subsystem::*;
 pub(crate) use symbols::*;
@@ -271,6 +275,7 @@ pub(crate) use unwrap_expect::*;
 pub(crate) use validate::*;
 pub(crate) use verification_coverage::*;
 pub(crate) use verification_freshness::*;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use watch::*;
 // Appended (issue #225); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use path::*;
@@ -314,10 +319,11 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use self::record_budget::BudgetedSection;
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
+use crate::{adapters::ingest_records, scan_repository_history_with_override};
 use crate::{
     adapters::{
-        DanglingCitationPolicy, DryRunSink, ingest_records, ingest_records_with_policy,
-        records_from_jsonl,
+        DanglingCitationPolicy, DryRunSink, ingest_records_with_policy, records_from_jsonl,
     },
     evidence::{
         ArtifactRequest, CommandEvidenceRequest, EvidenceProvenance, FailureRequest,
@@ -333,8 +339,7 @@ use crate::{
         SnapshotHead, SourceSpan,
     },
     link_evidence::{self, LinkOptions},
-    local_project, query, scan_repository_history_with_override,
-    scan_repository_history_with_window, scan_repository_with_exclusions,
+    local_project, query, scan_repository_with_exclusions,
     schema_version::{RecordVersion, record_version},
     traj::{self, ImportOptions},
 };
@@ -1183,6 +1188,20 @@ pub(crate) enum Commands {
         /// Include raw literal values in scanned records.
         #[arg(long)]
         raw_literals: bool,
+        /// Replay only the N most-recent commits reachable from HEAD
+        /// (issue #519; same flag as `eg scan-history`). Without any window
+        /// flag `init` replays full history.
+        #[arg(long)]
+        max_commits: Option<String>,
+        /// Replay only commits committed at or after this RFC 3339 instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// Start of a `<from>..<to>` revision range (`from` excluded).
+        #[arg(long)]
+        from: Option<String>,
+        /// End of a `<from>..<to>` revision range (`to` included).
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Ingest graph JSONL through a storage adapter.
     Ingest {
@@ -1765,6 +1784,21 @@ pub(crate) enum Commands {
         /// Accept `file://` feed remotes. For tests only.
         #[arg(long, hide = true)]
         allow_local_remotes: bool,
+        /// The most commits a code feed replays: a longer history replays
+        /// its newest N only. Default: the full history, as `eg init`. A
+        /// `/feed/code` request may ask for fewer, never more.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        feed_max_commits: Option<u32>,
+        /// The resident memory, in MiB, at which a feed's `eg` child is
+        /// killed and its run fails with `feed_memory_exceeded`.
+        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_MAX_RSS_MIB,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        feed_max_rss_mib: u64,
+        /// The seconds after which a feed's `eg` child is killed and its
+        /// run fails with `feed_timed_out`.
+        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_TIMEOUT_SECS,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        feed_timeout_secs: u64,
     },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
@@ -2128,6 +2162,12 @@ pub(crate) enum QuerySubcommand {
         /// RFC 3339 instant (valid-time axis). Mutually exclusive with --at.
         #[arg(long, conflicts_with = "at")]
         as_of: Option<String>,
+        /// Disambiguates `--at` / `--as-of` when the name matches two or more
+        /// distinct symbols (ADR 0007): a candidate's `record_id` or
+        /// `file_span_handle` (`path:start_line-end_line`) from the
+        /// `ambiguous_symbol` error. Only valid with `--at` / `--as-of`.
+        #[arg(long)]
+        candidate: Option<String>,
         /// Transaction-time selector (reserved, not yet implemented).
         /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
         #[arg(long)]
@@ -2309,6 +2349,18 @@ pub(crate) enum QuerySubcommand {
         /// issue #238 carry no role and appear only under `all`.
         #[arg(long, default_value = "all")]
         role: RoleFilter,
+        /// Corpus selector (issues #427, #519): list each symbol's version
+        /// current at each repository's stamped HEAD, once. This is the
+        /// DEFAULT over a `scan-history` store; the flag makes it explicit.
+        /// Mutually exclusive with --all-history/--at/--as-of.
+        #[arg(long)]
+        at_head: bool,
+        /// Corpus selector (issues #427, #519): list every recorded version of
+        /// every symbol the file ever defined (the UNION of all commit
+        /// snapshots), so code deleted before HEAD still appears. Mutually
+        /// exclusive with --at-head/--at/--as-of.
+        #[arg(long)]
+        all_history: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -2457,10 +2509,28 @@ pub(crate) enum QuerySubcommand {
         /// Defaults to the built-in model. The store's `#104` vector-index
         /// identity must match the resolved model; otherwise the query is
         /// refused — e.g. after `eg re-embed --model <m>`, query with
-        /// `--embed-model <m>`.
+        /// `--embed-model <m>`. With `--daemon` the model is resolved and run
+        /// locally and its identity is sent with the query vector, so the
+        /// daemon applies the same gate.
         #[cfg(feature = "embeddings")]
-        #[arg(long, conflicts_with = "daemon")]
+        #[arg(long)]
         embed_model: Option<String>,
+        /// Answer as the store knew it at this RFC 3339 instant on its own
+        /// commit clock (transaction time).
+        ///
+        /// Ranks against `AletheiaDB`'s temporal vector index, rebuilt from the
+        /// store's history on a throwaway copy (`AletheiaDB` 0.3.0), and reads
+        /// every row, tombstone, repository attribution, and the recorded
+        /// embedding-model identity as of the instant. Exit 2
+        /// `semantic_index_absent_as_of` when the store held no embedded nodes
+        /// then; exit 15 `temporal_index_coverage_exceeded` when it did but the
+        /// temporal index cannot reach back that far; exit 1
+        /// `invalid_timestamp` for a malformed instant. With `--daemon` the
+        /// daemon answers from a private copy of the store it serves, with the
+        /// same outcomes and exit codes.
+        #[cfg(feature = "embeddings")]
+        #[arg(long)]
+        tx_as_of: Option<String>,
     },
     /// Find symbols semantically similar to a given symbol (issue #154).
     ///
@@ -7287,6 +7357,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            max_commits,
+            since,
+            from,
+            to,
         } => init_cmd(&InitArgs {
             repo_path,
             data_dir,
@@ -7297,6 +7371,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            max_commits,
+            since,
+            from,
+            to,
         }),
         #[cfg(not(feature = "embedded-aletheiadb"))]
         Commands::Init { .. } => anyhow::bail!(
@@ -7581,6 +7659,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             allowed_hosts,
             feeds_dir,
             allow_local_remotes,
+            feed_max_commits,
+            feed_max_rss_mib,
+            feed_timeout_secs,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
@@ -7588,6 +7669,11 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             listen,
             allowed_hosts,
             allow_local_remotes,
+            feed_limits: crate::serve_feed::FeedLimits {
+                max_commits: feed_max_commits,
+                max_rss_bytes: feed_max_rss_mib.saturating_mul(1024 * 1024),
+                timeout: std::time::Duration::from_secs(feed_timeout_secs),
+            },
         }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),
@@ -7770,6 +7856,14 @@ pub(crate) struct SymbolResult<'a> {
     /// exactly when a cap or selection narrowed the answer.
     #[serde(flatten)]
     completeness: RowCompleteness,
+    /// `deleted` on a row for a symbol the current code no longer has, so a
+    /// deletion stays searchable instead of vanishing. OMITTED on every live
+    /// row, whose shape is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    /// How and where a `deleted` row's symbol was removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion: Option<query::SymbolDeletion>,
 }
 
 /// Resolves the effective corpus mode for a current-state code lane and,
@@ -8975,6 +9069,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             daemon,
             at,
             as_of,
+            candidate,
             tx_as_of,
             repo,
             package,
@@ -8987,6 +9082,22 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             #[cfg(feature = "embedded-aletheiadb")]
             if daemon {
                 reject_package_with_daemon(package.as_deref());
+            }
+            // `--candidate` picks one identity for a single-answer time view;
+            // the list lanes (plain name lookup, `--tx-as-of`) already print
+            // every identity, so a selector there would answer a different
+            // question than the one asked.
+            let candidate = candidate
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty());
+            if candidate.is_some() && (tx_as_of.is_some() || (at.is_none() && as_of.is_none())) {
+                print_tx_error(
+                    "unsupported_combination",
+                    "--candidate selects one symbol for --at / --as-of; the plain lookup and \
+                     --tx-as-of already list every matching symbol",
+                )?;
+                std::process::exit(1);
             }
             if let Some(tx) = tx_as_of.as_deref() {
                 // The transaction-time lane returns `TxSymbolRow`, which carries
@@ -9095,6 +9206,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     dir,
                     at.as_deref(),
                     as_of.as_deref(),
+                    candidate,
                     repo.as_deref(),
                     format,
                     role,
@@ -9187,8 +9299,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     at.map_or_else(
                         || {
                             let recs: &[GraphRecord] = filtered.as_deref().unwrap_or(&records);
+                            let retired_nodes = load_retired_code_nodes_selected(
+                                graph.as_deref(),
+                                data_dir.as_deref(),
+                            )?;
                             query_symbol_all(
                                 recs,
+                                &records,
+                                &retired_nodes,
                                 &name,
                                 format,
                                 &index,
@@ -9205,6 +9323,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                                 &records,
                                 &name,
                                 &prefix,
+                                candidate,
                                 format,
                                 &index,
                                 selected,
@@ -9220,6 +9339,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         &records,
                         &name,
                         &instant,
+                        candidate,
                         format,
                         &index,
                         selected,
@@ -9401,6 +9521,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             repo,
             repo_path,
             role,
+            at_head,
+            all_history,
             format,
         } => {
             // Transaction-time file views are reserved: reject with the
@@ -9413,6 +9535,18 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                      docs/schema/temporal-selectors.md)",
                 )?;
                 std::process::exit(1);
+            }
+            if (at.is_some() || as_of.is_some()) && (at_head || all_history) {
+                // A temporal pin and a corpus flag conflict (issue #427):
+                // the shared resolver prints `unsupported_combination` and
+                // exits 1 before any store is read.
+                resolve_current_state_corpus(
+                    &[],
+                    &query::RepositoryIndex::build(&[]),
+                    true,
+                    at_head,
+                    all_history,
+                )?;
             }
             if at.is_some() || as_of.is_some() {
                 #[cfg(feature = "embedded-aletheiadb")]
@@ -9498,14 +9632,19 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &[graph.as_deref(), data_dir.as_deref()],
                 selected.as_deref(),
             );
+            // Issue #519: HEAD-anchor the current-state listing over a
+            // `scan-history` store (`--all-history` / `--at-head`, #427).
+            let (corpus_mode, corpus_mode_source, head_view) =
+                resolve_current_state_corpus(&records, &index, false, at_head, all_history)?;
             query_file(
-                &records,
+                head_view.as_deref().unwrap_or(&records),
                 &path,
                 format,
                 &index,
                 selected.as_deref(),
                 freshness_code.as_ref(),
                 role,
+                (corpus_mode, corpus_mode_source),
             )
         }
         QuerySubcommand::DriftReach {
@@ -9628,13 +9767,22 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             limit,
             format,
             embed_model,
+            tx_as_of,
         } => {
             let data_dir = require_query_data_dir("semantic", data_dir)?;
             if daemon {
                 // `--under` conflicts with `--daemon` at the CLI layer (scoped
                 // retrieval is a local-CLI surface for this slice, issue #198),
                 // so the daemon path never receives a scope prefix.
-                query_semantic_via_daemon(&query, &data_dir, limit, repo.as_deref(), format)
+                query_semantic_via_daemon(
+                    &query,
+                    &data_dir,
+                    limit,
+                    repo.as_deref(),
+                    format,
+                    embed_model.as_deref(),
+                    tx_as_of.as_deref(),
+                )
             } else {
                 query_semantic(
                     &query,
@@ -9644,6 +9792,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     under.as_deref(),
                     format,
                     embed_model.as_deref(),
+                    tx_as_of.as_deref(),
                 )
             }
         }
@@ -12067,7 +12216,7 @@ pub(crate) fn symbol_handle_selector(handle: &str) -> crate::graph_index::Select
 /// The epistemic caveat every `--package`-scoped row carries (issue #117).
 ///
 /// Stated verbatim and identically in `docs/cli/crate-attribution.md`, in
-/// `CLAUDE.md`, and on the `CrateAttribution` type. Scoping is the assertion
+/// `docs/feature-contracts.md`, and on the `CrateAttribution` type. Scoping is the assertion
 /// that needs it: an unscoped row's `manifest_repo_relative_path` already names
 /// exactly what the claim rests on.
 pub(crate) const CRATE_ATTRIBUTION_DISCLAIMER: &str = "attribution is nearest-enclosing-manifest directory containment, never proof the file is compiled into that package";
@@ -12316,9 +12465,27 @@ pub(crate) fn resolve_repo_scope(
     index: &query::RepositoryIndex,
     repo: Option<&str>,
 ) -> Option<String> {
-    let selector = repo?;
+    match try_resolve_repo_scope(index, repo) {
+        Ok(selected) => selected,
+        Err(diag) => {
+            eprintln!("{diag}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// [`resolve_repo_scope`] without the exit: a bad selector returns the same
+/// stable diagnostic (`unknown_repository_selector` /
+/// `ambiguous_repository_selector`) for the caller to print before exiting 1.
+pub(crate) fn try_resolve_repo_scope(
+    index: &query::RepositoryIndex,
+    repo: Option<&str>,
+) -> std::result::Result<Option<String>, serde_json::Value> {
+    let Some(selector) = repo else {
+        return Ok(None);
+    };
     match index.resolve_selector(selector) {
-        Ok(id) => Some(id.to_owned()),
+        Ok(id) => Ok(Some(id.to_owned())),
         Err(err) => {
             let diag = match &err {
                 query::RepositorySelectorError::Unknown { selector } => serde_json::json!({
@@ -12334,8 +12501,7 @@ pub(crate) fn resolve_repo_scope(
                     "candidates": candidates,
                 }),
             };
-            eprintln!("{diag}");
-            std::process::exit(1);
+            Err(diag)
         }
     }
 }
@@ -12348,6 +12514,48 @@ pub(crate) fn resolve_repo_scope(
 /// attributed rows and `None` for rows the store topology cannot attribute
 /// (legacy records). An unattributed group counts toward the collision — it is
 /// still a distinct answer the caller did not choose between.
+/// Prints the `ambiguous_symbol` envelope (ADR 0007) for a single-answer
+/// time view (`query symbol --at/--as-of`) whose name matches two or more
+/// distinct symbols, and exits `1` — the same code and shape `query context`
+/// uses. The candidates carry the handles `--candidate` accepts.
+pub(crate) fn exit_ambiguous_symbol(name: &str, rows: &[impl query::IdentityRow]) -> ! {
+    let candidates: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let mut entry = query::ambiguous_candidate_json(row);
+            entry["symbol_name"] = serde_json::json!(name);
+            entry
+        })
+        .collect();
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "ambiguous_symbol",
+            "symbol_name": name,
+            "message": "the name matches more than one distinct symbol; re-run with \
+                        --candidate <record_id|file:span handle>",
+            "candidates": candidates,
+        }
+    });
+    println!("{envelope}");
+    std::process::exit(1);
+}
+
+/// Prints the `no_match` envelope for a `--candidate` selector that names no
+/// symbol in the selected view, and exits `2` (never a guess).
+pub(crate) fn exit_candidate_no_match(name: &str, candidate: &str) -> ! {
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "no_match",
+            "symbol_name": name,
+            "candidate": crate::embeddings::bounded_identity_field(candidate),
+        }
+    });
+    println!("{envelope}");
+    std::process::exit(2);
+}
+
 pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Option<&str>>) -> ! {
     let repositories: Vec<&str> = groups.iter().filter_map(|g| *g).collect();
     let mut diag = serde_json::json!({
@@ -12373,33 +12581,45 @@ pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Opti
 /// alongside the vectors — rather than recomputed at each call site — so a write
 /// path structurally cannot create a queryable vector index without also
 /// recording which model produced it (issue #104).
+///
+/// `model_spec` is the resolved `--embed-model` > `[embeddings].model` >
+/// built-in default (issue #261). It goes through
+/// [`crate::reembed::resolve_embedding_model`] — the SAME resolution
+/// `eg query semantic --embed-model` and `eg re-embed` use — so the identity a
+/// write records is exactly the one a query naming the same model declares. A
+/// non-default model must be available locally (never downloaded); a missing
+/// one fails with [`crate::reembed::ReembedError::ModelUnavailableLocally`],
+/// which [`refuse_unavailable_embed_model`] turns into the stable exit-12
+/// envelope.
+///
+/// # Errors
+///
+/// Returns an error when the model is unavailable, fails to load, or embeds
+/// nothing usable.
 #[cfg(feature = "embeddings")]
 pub(crate) fn generate_embeddings(
     records: &[GraphRecord],
-    model_name: &str,
+    model_spec: &str,
 ) -> Result<(
     crate::embeddings::EmbeddingVectorMap,
     usize,
     crate::ir::EmbeddingModel,
 )> {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-        EmbeddingVectorKey, EmbeddingVectorMap, aletheia_embeddings, embedding_candidates,
-        embedding_model_identity,
-    };
+    use crate::embeddings::{EmbeddingVectorKey, EmbeddingVectorMap, embedding_candidates};
+
+    let choice = crate::reembed::resolve_embedding_model(model_spec)?;
 
     let candidates = embedding_candidates(records);
     if candidates.is_empty() {
         // Zero candidates still creates a queryable (empty) vector index, so it
-        // still needs an identity: the dimension is the model's declared one,
-        // since the model was never loaded to report a measured dimension. The
-        // identity records the RESOLVED model name (issue #261), not the
-        // built-in default, so a config-pinned model is described honestly even
-        // when nothing was embedded.
+        // still needs an identity: the dimension is the model's DECLARED one,
+        // since nothing was embedded to measure — read from the resolved
+        // model's own `config.json`, never assumed to be the built-in's.
+        let dimensions = choice.declared_dim()?;
         return Ok((
             EmbeddingVectorMap::new(),
-            DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-            embedding_model_identity(model_name, DEFAULT_EMBEDDING_MODEL_DIMENSIONS),
+            dimensions,
+            choice.identity(dimensions),
         ));
     }
 
@@ -12408,25 +12628,10 @@ pub(crate) fn generate_embeddings(
         candidates.len()
     );
 
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(model_name))
-        .from_pretrained_hf()
-        .context("failed to load embedding model")?;
-
+    let embedder = choice.load().context("failed to load embedding model")?;
     let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
-
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
-    let embed_data = rt
-        .block_on(aletheia_embeddings::embed_query(&texts, &embedder, None))
-        .context("embedding generation failed")?;
-
-    let dense: Vec<Vec<f32>> = aletheia_embeddings::embed_data_to_dense_iter(embed_data, None)
-        .collect::<Result<Vec<_>, _>>()
-        .context("embedding result was not dense")?
-        .into_iter()
-        .map(|d| d.embedding)
-        .collect();
+    let dense =
+        crate::reembed::embed_texts(&embedder, &texts).context("embedding generation failed")?;
 
     let dimensions = dense.first().map_or(0, Vec::len);
     if dimensions == 0 {
@@ -12439,15 +12644,34 @@ pub(crate) fn generate_embeddings(
         .collect();
 
     // The identity records the MEASURED dimension the model actually produced,
-    // not the declared constant, so a model whose real dimension drifts from the
-    // constant is still described honestly — and the RESOLVED model name (issue
-    // #261), so a config-pinned or `--embed-model` model is never misdescribed
-    // as the built-in default.
-    Ok((
-        map,
-        dimensions,
-        embedding_model_identity(model_name, dimensions),
-    ))
+    // not the declared one, so a model whose real dimension drifts from its
+    // config is still described honestly.
+    Ok((map, dimensions, choice.identity(dimensions)))
+}
+
+/// Turns a non-default `--embed` model that is not available locally into the
+/// stable `embedding_model_unavailable_locally` envelope on stdout and exit
+/// code 12 — the same refusal `eg re-embed` and `eg query semantic
+/// --embed-model` give — and passes every other error through unchanged.
+///
+/// Use as `generate_embeddings(..).map_err(refuse_unavailable_embed_model)?`.
+#[cfg(feature = "embeddings")]
+pub(crate) fn refuse_unavailable_embed_model(error: anyhow::Error) -> anyhow::Error {
+    if let Some(crate::reembed::ReembedError::ModelUnavailableLocally {
+        spec,
+        checked,
+        missing,
+    }) = error.downcast_ref::<crate::reembed::ReembedError>()
+    {
+        let envelope = crate::reembed::model_unavailable_envelope(spec, checked, missing);
+        println!(
+            "{}",
+            serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned())
+        );
+        eprintln!("--embed refused: {error}");
+        std::process::exit(crate::reembed::REEMBED_MODEL_UNAVAILABLE_EXIT_CODE);
+    }
+    error
 }
 
 /// Renders one embedding-model identity as the allow-listed, bounded JSON object
@@ -12587,7 +12811,7 @@ pub(crate) fn record_belongs_to_repo_for_commit_scan(
 /// corpus-wide and keeps them, which is what still makes a real package name a
 /// package rather than a typo. The pinned lanes can only return records stamped
 /// at the selected commit or instant (`symbols_at_commit` skips undated records
-/// outright; `symbol_as_of_valid_time_by_repo` requires a parseable
+/// outright; `symbols_as_of_valid_time_per_symbol` requires a parseable
 /// `valid_time`), so an undated record contributes a repository that could
 /// never appear in the answer — turning an answerable query into a false
 /// `ambiguous_package_selector`. That is reachable on a shared graph combining

@@ -1,4 +1,6 @@
 #![allow(missing_docs)]
+// The embedded-store tests here compile out under `--no-default-features`.
+#![cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code, unused_imports))]
 
 use aletheia_egregore::GraphRecord;
 use assert_cmd::Command as CargoCommand;

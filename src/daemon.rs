@@ -1155,6 +1155,26 @@ enum ErrorCode {
     /// Added by #59 (daemon semantic search): the query vector dimensionality
     /// disagrees with the store's embedding index dimensionality.
     IncompatibleEmbeddingDimension,
+    /// Added by #59/#53 (daemon identity gate, issue #104): the store's vector
+    /// index exists but records no embedding-model identity, so the query
+    /// embedder's compatibility is unverifiable. Same code as the embedded
+    /// lane's exit-7 refusal.
+    EmbeddingIdentityUnrecorded,
+    /// Added by #59/#53: the index records more than one producing model.
+    /// Same code as the embedded lane's exit-8 refusal.
+    EmbeddingIdentityAmbiguous,
+    /// Added by #59/#53: same dimension, different model — the silent-failure
+    /// case the #104 gate exists for. Same code as the embedded lane's exit-10
+    /// refusal.
+    EmbeddingModelMismatch,
+    /// Added by #59/#53 (`semantic_search` + `as_of.transaction_time`): the
+    /// store held no embedded nodes at the instant. Distinct from
+    /// [`Self::MissingSemanticIndex`], which describes the store as it is now.
+    SemanticIndexAbsentAsOf,
+    /// Added by #59/#53: the store held embedded nodes at the instant, but the
+    /// temporal vector index rebuilt from history cannot reach it. Never
+    /// reported as "nothing matched".
+    TemporalIndexCoverageExceeded,
     /// Added by #67 (repository-scoped queries): `params.repo` matches no
     /// repository identity in the store.
     UnknownRepositorySelector,
@@ -1215,6 +1235,11 @@ impl ErrorCode {
             Self::MissingSemanticIndex => "missing_semantic_index",
             Self::UnreadableSemanticIndex => "semantic_index_unreadable",
             Self::IncompatibleEmbeddingDimension => "incompatible_embedding_dimension",
+            Self::EmbeddingIdentityUnrecorded => "embedding_identity_unrecorded",
+            Self::EmbeddingIdentityAmbiguous => "embedding_identity_ambiguous",
+            Self::EmbeddingModelMismatch => "embedding_model_mismatch",
+            Self::SemanticIndexAbsentAsOf => "semantic_index_absent_as_of",
+            Self::TemporalIndexCoverageExceeded => "temporal_index_coverage_exceeded",
             Self::UnknownRepositorySelector => "unknown_repository_selector",
             Self::AmbiguousRepositorySelector => "ambiguous_repository_selector",
             Self::InvalidLimit => "invalid_limit",
@@ -1258,7 +1283,12 @@ impl ErrorCode {
             | Self::UnapprovedDurableUserContext
             | Self::MissingSemanticIndex
             | Self::UnreadableSemanticIndex
-            | Self::IncompatibleEmbeddingDimension => 422,
+            | Self::IncompatibleEmbeddingDimension
+            | Self::EmbeddingIdentityUnrecorded
+            | Self::EmbeddingIdentityAmbiguous
+            | Self::EmbeddingModelMismatch
+            | Self::SemanticIndexAbsentAsOf
+            | Self::TemporalIndexCoverageExceeded => 422,
         }
     }
 }
@@ -1274,6 +1304,13 @@ struct ApiError {
     /// Candidate handles for ambiguous-selector rejections (issue #67):
     /// the repository record IDs a script can retry with.
     candidates: Option<Vec<String>>,
+    /// Allow-listed, structured refusal details (issue #104 gate over the
+    /// daemon, #59/#53): the embedding-identity fields a client needs to
+    /// render the exact refusal envelope the embedded lane prints. Never
+    /// vectors, model bytes, indexed text, or the query string.
+    /// Boxed: the map would push every `Result<_, ApiError>` past clippy's
+    /// large-error threshold, and refusals are the rare path.
+    details: Option<Box<serde_json::Map<String, serde_json::Value>>>,
 }
 
 impl ApiError {
@@ -1286,6 +1323,7 @@ impl ApiError {
             retry_after_ms: None,
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1299,6 +1337,7 @@ impl ApiError {
             retry_after_ms: None,
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1329,6 +1368,7 @@ impl ApiError {
             retry_after_ms: None,
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1352,6 +1392,7 @@ impl ApiError {
             retry_after_ms: None,
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1379,6 +1420,7 @@ impl ApiError {
             retry_after_ms: Some(QUEUE_FULL_RETRY_AFTER_MS),
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1391,6 +1433,7 @@ impl ApiError {
             retry_after_ms: Some(2_000),
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1403,6 +1446,7 @@ impl ApiError {
             retry_after_ms: None,
             partial_result: Some(false),
             candidates: None,
+            details: None,
         }
     }
 
@@ -1459,6 +1503,7 @@ impl ApiError {
             retry_after_ms: None,
             partial_result: None,
             candidates: None,
+            details: None,
         }
     }
 
@@ -1533,6 +1578,7 @@ fn build_error_envelope(request_id: Option<&str>, error: ApiError) -> serde_json
         retry_after_ms,
         partial_result,
         candidates,
+        details,
         ..
     } = error;
     let mut error_obj = json!({
@@ -1550,6 +1596,9 @@ fn build_error_envelope(request_id: Option<&str>, error: ApiError) -> serde_json
     }
     if let Some(candidates) = candidates {
         error_obj["candidates"] = json!(candidates);
+    }
+    if let Some(details) = details {
+        error_obj["details"] = serde_json::Value::Object(*details);
     }
     json!({
         "ok": false,
@@ -1629,7 +1678,8 @@ struct QueryAsOf {
     /// Valid-time axis — honored by `symbol_by_name`, `file_defines`, `drift_top_n`.
     #[serde(default)]
     valid_time: Option<String>,
-    /// Transaction-time axis — reserved; always returns `not_implemented`.
+    /// Transaction-time axis — honored by `symbol_by_name` and `semantic_search`;
+    /// any other verb returns `not_implemented`.
     #[serde(default)]
     transaction_time: Option<String>,
     /// Range query — reserved; always returns `not_implemented`.
@@ -2049,6 +2099,11 @@ pub struct DaemonQueryRejection {
     /// `ambiguous_repository_selector` so callers can retry with an exact
     /// repository record ID).
     pub candidates: Option<Vec<String>>,
+    /// Structured, allow-listed refusal details from the envelope (set for
+    /// the `semantic_search` embedding-identity refusals, issue #104 over the
+    /// daemon) so the CLI and MCP can render the exact refusal envelope the
+    /// embedded lane prints.
+    pub details: Option<serde_json::Value>,
 }
 
 impl std::fmt::Display for DaemonQueryRejection {
@@ -2474,6 +2529,7 @@ impl DaemonClient {
                 code: code.to_owned(),
                 message: message.to_owned(),
                 candidates,
+                details: envelope["error"].get("details").cloned(),
             }));
         }
         let envelope: serde_json::Value =
@@ -2527,6 +2583,7 @@ impl DaemonClient {
                 code: code.to_owned(),
                 message: message.to_owned(),
                 candidates,
+                details: envelope["error"].get("details").cloned(),
             }));
         }
         let envelope: serde_json::Value =
@@ -2550,13 +2607,38 @@ impl DaemonClient {
         params: &serde_json::Value,
         as_of: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let body = json!({
+        self.query_verb_raw_with_budget(verb, params, as_of, None)
+    }
+
+    /// [`Self::query_verb_raw_with_as_of`] with an explicit read budget
+    /// `timeout_ms` (`None` keeps the daemon's server-side default).
+    ///
+    /// Transaction-time semantic search copies the store and rebuilds the
+    /// temporal vector index per query, which can outlast the default 5 s
+    /// budget on a large store; its callers raise the budget here, still below
+    /// the client's own operation timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon rejects the request (a
+    /// [`DaemonQueryRejection`]) or cannot be reached.
+    pub fn query_verb_raw_with_budget(
+        &self,
+        verb: &str,
+        params: &serde_json::Value,
+        as_of: Option<&serde_json::Value>,
+        timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value> {
+        let mut body = json!({
             "request_id": request_id("query", verb),
             "agent_id": "egregore-cli",
             "verb": verb,
             "params": params,
             "as_of": as_of,
         });
+        if let Some(timeout_ms) = timeout_ms {
+            body["budget"] = json!({ "timeout_ms": timeout_ms });
+        }
         let (status, body_str) = self.request_with_rotation_retry(
             "POST",
             "/v1/query",
@@ -2581,6 +2663,7 @@ impl DaemonClient {
                 code: code.to_owned(),
                 message: message.to_owned(),
                 candidates,
+                details: envelope["error"].get("details").cloned(),
             }));
         }
         let envelope: serde_json::Value =
@@ -8660,23 +8743,6 @@ fn file_has_pending(file: &IdempotencyFile) -> bool {
         .any(|entry| matches!(entry, IdempotencyEntry::Pending { .. }))
 }
 
-/// Copies a directory tree (store snapshot for read-only inspection).
-fn copy_store_tree(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_store_tree(&from, &to)?;
-        } else if file_type.is_file() {
-            fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
-}
-
 /// Builds a [`WriteReceiptScan`] from an already-read file plus a store view.
 ///
 /// `open_sink` is invoked only when the file has at least one pending entry.
@@ -8742,10 +8808,10 @@ pub fn scan_write_receipts(
                 // Inspect the store through a throwaway read-only copy so the
                 // original store bytes are never touched. The tempdir guard is
                 // held across classification, then dropped (no leak).
-                let temp = tempfile::tempdir()
+                let temp = crate::adapters::read_copy::ReadCopyDir::claim(data_dir)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
                 let copy_root = temp.path().join("store");
-                copy_store_tree(data_dir, &copy_root)
+                crate::adapters::read_copy::copy_store_tree(data_dir, &copy_root)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
                 let sink = EmbeddedAletheiaSink::open_unleased(&copy_root)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
@@ -9734,6 +9800,28 @@ fn symbol_node_to_query_json(record: &GraphRecord) -> Option<serde_json::Value> 
     Some(serde_json::Value::Object(obj))
 }
 
+/// [`symbol_node_to_query_json`] plus the version's `valid_time` handle, for
+/// the temporal verbs (`symbol_at_commit`, `symbol_by_name` +
+/// `as_of.valid_time`) — the field the CLI `--at` / `--as-of` rows carry
+/// (issue #181), and the one a single-answer client needs to tell which
+/// identities are in view (ADR 0007 amendment).
+fn symbol_version_to_query_json(record: &GraphRecord) -> Option<serde_json::Value> {
+    let mut row = symbol_node_to_query_json(record)?;
+    if let GraphRecord::Node {
+        temporal,
+        valid_time,
+        ..
+    } = record
+        && let Some(vt) = temporal
+            .as_ref()
+            .map(|t| t.valid_time.as_str())
+            .or(valid_time.as_deref())
+    {
+        row["valid_time"] = json!(vt);
+    }
+    Some(row)
+}
+
 /// Converts a `SemanticDrift` node to the query JSON shape that matches CLI `eg query drift`.
 /// Resolves target path/name first from a `DriftsFrom` edge, then from
 /// `semantic_drift.target_record_id`, and finally from inline node fields.
@@ -10002,17 +10090,16 @@ fn handle_verb_symbol_by_name(
     }
 
     let mut result_records: Vec<serde_json::Value> = if let Some(as_of) = as_of_valid_time {
-        // Repository-aware resolution (issue #67): one best record per
-        // repository so a multi-repo collision keeps the boundary visible
-        // instead of picking one repository implicitly.
-        match graph_query::symbol_as_of_valid_time_by_repo(
-            &records,
-            &name,
-            as_of,
-            &repo_index,
-            selected_repo.as_deref(),
-        ) {
-            Ok(matches) => {
+        // The newest version of every same-named identity at or before the
+        // instant, each row carrying its repository identity: neither two
+        // repositories (issue #67) nor two distinct symbols in one
+        // repository (ADR 0007) are ever reduced to an implicit pick. A
+        // single-answer client applies `query::select_single_identity`.
+        match graph_query::symbols_as_of_valid_time_per_symbol(&records, &name, as_of) {
+            Ok(mut matches) => {
+                if let Some(repo) = selected_repo.as_deref() {
+                    matches.retain(|r| repo_index.owner_of(r.id()) == Some(repo));
+                }
                 // kind_filter only recognises "Symbol" in v1; anything else → empty.
                 // Apply limit: a budget cap of 0 means no results.
                 if kind_filter.as_deref().is_some_and(|kf| kf != "Symbol") {
@@ -10020,7 +10107,7 @@ fn handle_verb_symbol_by_name(
                 } else {
                     matches
                         .into_iter()
-                        .filter_map(symbol_node_to_query_json)
+                        .filter_map(symbol_version_to_query_json)
                         .take(limit)
                         .collect()
                 }
@@ -10177,24 +10264,23 @@ fn handle_verb_symbol_at_commit(
         return HttpResponse::error_with_id(request_id, e);
     }
 
-    // Apply the budget limit: limit=0 means no results are wanted. The best
-    // (lowest record ID) match is returned per repository: when two repository
-    // identities share a commit (forked clones), each repository's match is
-    // returned with repository identity attached rather than picking one
-    // implicitly (issue #67).
-    let mut seen_repos: BTreeSet<Option<&str>> = BTreeSet::new();
+    // Apply the budget limit: limit=0 means no results are wanted. Every
+    // distinct symbol identity at the commit is returned (one row per record
+    // ID, repository identity attached): neither two repositories sharing a
+    // commit (issue #67) nor two same-named symbols in one repository
+    // (ADR 0007) are reduced to an implicit pick.
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut result_records = graph_query::symbols_at_commit(&records, &name, &commit)
         .into_iter()
         .filter(|r| {
-            let owner = repo_index.owner_of(r.id());
             if let Some(repo) = selected_repo.as_deref()
-                && owner != Some(repo)
+                && repo_index.owner_of(r.id()) != Some(repo)
             {
                 return false;
             }
-            seen_repos.insert(owner)
+            seen_ids.insert(r.id())
         })
-        .filter_map(symbol_node_to_query_json)
+        .filter_map(symbol_version_to_query_json)
         .take(limit)
         .collect::<Vec<_>>();
     attach_repository_fields(&mut result_records, &repo_index);
@@ -11313,19 +11399,6 @@ fn semantic_match_to_query_json(m: &crate::adapters::SemanticMatch) -> serde_jso
     serde_json::Value::Object(obj)
 }
 
-/// Runs a daemon-backed semantic code search over the shared embedded store.
-///
-/// The caller supplies a query embedding vector (`params.query_vector`); the
-/// daemon performs the same vector similarity search the embedded
-/// `eg query semantic` path uses. No model is loaded daemon-side, no remote
-/// embedding service is contacted, and there is no background indexing — the
-/// slice reuses the existing semantic ingest/query behavior (issue #59).
-///
-/// Stable diagnostics: `missing_semantic_index` when the store has no embedding
-/// index, `incompatible_embedding_dimension` when the vector width disagrees,
-/// `missing_field`/`bad_request` for malformed params, and `query_timeout` when
-/// the budget elapses. A no-match is a successful empty result, never a fallback
-/// to direct embedded reads.
 /// Parses and validates `params.query_vector` for `semantic_search`.
 #[cfg(feature = "embeddings")]
 fn parse_semantic_query_vector(
@@ -11364,39 +11437,245 @@ fn parse_semantic_query_vector(
     Ok(query_vector)
 }
 
+/// Where a `semantic_search` request's query-side embedding identity came from.
 #[cfg(feature = "embeddings")]
-fn handle_verb_semantic_search(
-    request_id: &str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryIdentityBasis {
+    /// The client declared it in `params.query_identity`.
+    Declared,
+    /// The client sent none; the daemon assumed the built-in default model at
+    /// the query vector's width (the pre-gate behavior, now disclosed).
+    AssumedDefault,
+}
+
+#[cfg(feature = "embeddings")]
+impl QueryIdentityBasis {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::AssumedDefault => "assumed_default",
+        }
+    }
+}
+
+/// Parses the optional `params.query_identity` for `semantic_search`.
+///
+/// The #104 vector-space gate compares the query embedder's COMPLETE identity
+/// (provider, name, version, dim, content hash) with the identity the store
+/// recorded at `--embed` time; a dimension check alone lets two different
+/// models that share a width produce a confident ranking across incompatible
+/// spaces. The daemon loads no model, so the client declares the identity of
+/// the embedder that produced `query_vector`. Absent (or `null`), the daemon
+/// assumes the built-in default model at the vector's width — what every
+/// pre-gate client meant — and discloses that via `query_identity_basis`.
+///
+/// A declared `dim` that disagrees with the vector's width is a malformed
+/// request, never silently trusted either way.
+#[cfg(feature = "embeddings")]
+fn parse_semantic_query_identity(
+    params: &serde_json::Value,
+    vector_len: usize,
+) -> std::result::Result<(crate::ir::EmbeddingModel, QueryIdentityBasis), ApiError> {
+    const FIELD: &str = "params.query_identity";
+    let raw = match params.get("query_identity") {
+        None | Some(serde_json::Value::Null) => {
+            return Ok((
+                crate::embeddings::default_embedding_model_identity(vector_len),
+                QueryIdentityBasis::AssumedDefault,
+            ));
+        }
+        Some(raw) => raw,
+    };
+    let identity: crate::ir::EmbeddingModel =
+        serde_json::from_value(raw.clone()).map_err(|_| {
+            ApiError::bad_request_field(
+                "params.query_identity must be an object with string `provider`, `name`, \
+                 `version`, `content_hash` and integer `dim`",
+                FIELD,
+            )
+        })?;
+    if usize::try_from(identity.dim).ok() != Some(vector_len) {
+        return Err(ApiError::bad_request_field(
+            format!(
+                "params.query_identity.dim ({}) must equal the query_vector length ({vector_len})",
+                identity.dim
+            ),
+            FIELD,
+        ));
+    }
+    Ok((identity, QueryIdentityBasis::Declared))
+}
+
+/// Maps a #104 compatibility verdict to the daemon refusal, or `None` when the
+/// query may proceed.
+///
+/// Every refusal carries the embedded lane's own refusal object verbatim in
+/// `error.details` (code, message, remedy, and the allow-listed identity
+/// fields), so the CLI `--daemon` path and the MCP tool render exactly what
+/// `eg query semantic` prints for the same store. The daemon's wire codes keep
+/// their meaning: an absent index stays `missing_semantic_index`, and every
+/// dimension disagreement stays `incompatible_embedding_dimension` (its
+/// details carry the #104 code `embedding_dimension_mismatch`).
+#[cfg(feature = "embeddings")]
+fn semantic_gate_refusal(verdict: &crate::embeddings::IndexCompatibility) -> Option<ApiError> {
+    use crate::embeddings::IndexCompatibility;
+
+    let details = verdict
+        .to_error_envelope()
+        .and_then(|envelope| envelope.get("error").and_then(|e| e.as_object()).cloned());
+    let mut error = match verdict {
+        IndexCompatibility::Compatible => return None,
+        IndexCompatibility::IndexAbsent => return Some(ApiError::missing_semantic_index()),
+        IndexCompatibility::IndexUnreadable { artifacts, .. } => {
+            ApiError::unreadable_semantic_index(artifacts)
+        }
+        IndexCompatibility::DimensionMismatch {
+            index_dimensions,
+            query_dimensions,
+            ..
+        } => {
+            let mut error =
+                ApiError::incompatible_embedding_dimension(*index_dimensions, *query_dimensions);
+            // Equal widths reach a dimension refusal only when the recorded
+            // identity contradicts the physical index; say so rather than
+            // print "N dimensions but expects N".
+            if index_dimensions == query_dimensions {
+                error.message = verdict.message();
+            }
+            error
+        }
+        IndexCompatibility::IdentityUnrecorded { .. } => {
+            ApiError::new(ErrorCode::EmbeddingIdentityUnrecorded, verdict.message())
+        }
+        IndexCompatibility::IdentityAmbiguous { .. } => {
+            ApiError::new(ErrorCode::EmbeddingIdentityAmbiguous, verdict.message())
+        }
+        IndexCompatibility::ModelMismatch { .. } => {
+            ApiError::new(ErrorCode::EmbeddingModelMismatch, verdict.message())
+        }
+    };
+    error.details = details.map(Box::new);
+    Some(error)
+}
+
+/// Parses `params.limit` for `semantic_search` and bounds it by the verb
+/// ceiling and the request budget.
+#[cfg(feature = "embeddings")]
+fn semantic_search_limit(
     params: &serde_json::Value,
     budget_limit: usize,
-    started: Instant,
-    budget: Option<Duration>,
-    state: &ServerState,
-) -> HttpResponse {
-    let query_vector = match parse_semantic_query_vector(params) {
-        Ok(v) => v,
-        Err(e) => return HttpResponse::error_with_id(request_id, e),
-    };
-
+) -> std::result::Result<usize, ApiError> {
     let params_limit = match params.get("limit") {
         None => SEMANTIC_SEARCH_DEFAULT,
         Some(v) => match v.as_u64() {
             Some(n) => usize::try_from(n).unwrap_or(SEMANTIC_SEARCH_MAX),
             None => {
-                return HttpResponse::error_with_id(
-                    request_id,
-                    ApiError::bad_request("params.limit must be a non-negative integer"),
-                );
+                return Err(ApiError::bad_request(
+                    "params.limit must be a non-negative integer",
+                ));
             }
         },
     }
     .min(SEMANTIC_SEARCH_MAX);
-    let effective_limit = params_limit.min(budget_limit);
+    Ok(params_limit.min(budget_limit))
+}
 
-    let sink = match query_sink_read(state, started, budget) {
-        Ok(sink) => sink,
+/// The validated, store-independent half of a `semantic_search` request.
+#[cfg(feature = "embeddings")]
+struct SemanticSearchRequest<'a> {
+    params: &'a serde_json::Value,
+    query_vector: Vec<f32>,
+    query_identity: crate::ir::EmbeddingModel,
+    identity_basis: QueryIdentityBasis,
+    effective_limit: usize,
+    started: Instant,
+    budget: Option<Duration>,
+}
+
+/// Runs a daemon-backed semantic code search over the shared embedded store.
+///
+/// The caller supplies a query embedding vector (`params.query_vector`) and,
+/// optionally, the identity of the embedder that produced it
+/// (`params.query_identity`); the daemon performs the same vector similarity
+/// search the embedded `eg query semantic` path uses, behind the same #104
+/// vector-space gate. No model is loaded daemon-side, no remote embedding
+/// service is contacted, and there is no background indexing (issue #59).
+/// `as_of.transaction_time` answers as the store knew it at a past instant
+/// (see [`semantic_search_as_of`]).
+///
+/// Stable diagnostics: `missing_semantic_index` (no embedding index),
+/// `semantic_index_unreadable` (#489), `incompatible_embedding_dimension`,
+/// `embedding_identity_unrecorded`, `embedding_identity_ambiguous`,
+/// `embedding_model_mismatch` (#104, each with the embedded lane's refusal
+/// object in `error.details`), `semantic_index_absent_as_of` and
+/// `temporal_index_coverage_exceeded` (transaction time),
+/// `missing_field`/`bad_request` for malformed params, `not_implemented` for
+/// `as_of.valid_time`, and `query_timeout` when the budget elapses. A no-match
+/// is a successful empty result, never a fallback to direct embedded reads.
+#[cfg(feature = "embeddings")]
+#[allow(clippy::too_many_arguments)]
+fn handle_verb_semantic_search(
+    request_id: &str,
+    params: &serde_json::Value,
+    budget_limit: usize,
+    as_of_valid_time: Option<&str>,
+    as_of_transaction_time: Option<&str>,
+    started: Instant,
+    budget: Option<Duration>,
+    state: &ServerState,
+) -> HttpResponse {
+    // Semantic search has no valid-time axis: answering a current-state
+    // ranking for a request that named a valid-time instant would be a silent
+    // wrong answer, so refuse it outright.
+    if as_of_valid_time.is_some() {
+        return HttpResponse::error_with_id(
+            request_id,
+            ApiError::new(
+                ErrorCode::NotImplemented,
+                "as_of.valid_time is not supported for the 'semantic_search' verb; use \
+                 as_of.transaction_time to answer as the store knew it at an instant",
+            ),
+        );
+    }
+    let query_vector = match parse_semantic_query_vector(params) {
+        Ok(v) => v,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
+    let (query_identity, identity_basis) =
+        match parse_semantic_query_identity(params, query_vector.len()) {
+            Ok(parsed) => parsed,
+            Err(e) => return HttpResponse::error_with_id(request_id, e),
+        };
+    let effective_limit = match semantic_search_limit(params, budget_limit) {
+        Ok(limit) => limit,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    let request = SemanticSearchRequest {
+        params,
+        query_vector,
+        query_identity,
+        identity_basis,
+        effective_limit,
+        started,
+        budget,
+    };
+    let outcome = as_of_transaction_time.map_or_else(
+        || semantic_search_current(&request, state),
+        |raw| semantic_search_as_of(&request, raw, state),
+    );
+    match outcome {
+        Ok(result) => HttpResponse::success(Some(request_id), 200, result),
+        Err(e) => HttpResponse::error_with_id(request_id, e),
+    }
+}
+
+/// `semantic_search` over the store as it is now.
+#[cfg(feature = "embeddings")]
+fn semantic_search_current(
+    request: &SemanticSearchRequest<'_>,
+    state: &ServerState,
+) -> std::result::Result<serde_json::Value, ApiError> {
+    let sink = query_sink_read(state, request.started, request.budget)?;
     let snapshot = rfc3339_now();
 
     // Repository attribution requires the store topology, not just the vector
@@ -11405,40 +11684,20 @@ fn handle_verb_semantic_search(
     // can scope the result set. Selector validation precedes the
     // semantic-index checks so an unknown/ambiguous selector returns its
     // stable diagnostic even on a store ingested without `--embed`.
-    let all_records = match sink.read_all_records() {
-        Ok(records) => records,
-        Err(e) => return HttpResponse::error_with_id(request_id, adapter_read_error_to_api(e)),
-    };
+    let all_records = sink.read_all_records().map_err(adapter_read_error_to_api)?;
     let repo_index = graph_query::RepositoryIndex::build(&all_records);
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
-        Ok(s) => s,
-        Err(e) => return HttpResponse::error_with_id(request_id, e),
-    };
+    let selected_repo = resolve_verb_repo_selector(request.params, &repo_index)?;
 
-    // Three-way, not two-way (issue #489): AletheiaDB 0.2.0 SKIPS a corrupted
-    // vector index at load instead of failing the open, so a damaged index and
-    // a never-embedded store both present as "no index" through the engine
-    // handle. Answering the first with `missing_semantic_index` would report a
-    // data-loss condition as a benign configuration one.
-    match sink.embedding_index_state() {
-        crate::embeddings::VectorIndexState::Absent => {
-            return HttpResponse::error_with_id(request_id, ApiError::missing_semantic_index());
-        }
-        crate::embeddings::VectorIndexState::Unreadable { artifacts } => {
-            return HttpResponse::error_with_id(
-                request_id,
-                ApiError::unreadable_semantic_index(&artifacts),
-            );
-        }
-        crate::embeddings::VectorIndexState::Loaded { dimensions }
-            if dimensions != query_vector.len() =>
-        {
-            return HttpResponse::error_with_id(
-                request_id,
-                ApiError::incompatible_embedding_dimension(dimensions, query_vector.len()),
-            );
-        }
-        crate::embeddings::VectorIndexState::Loaded { .. } => {}
+    // The #104 vector-space gate, the same verdict the embedded lane computes
+    // (absent / unreadable — issue #489 — / dimension / unrecorded /
+    // ambiguous / model mismatch), BEFORE any ranking.
+    let verdict = crate::embeddings::classify_index_compatibility(
+        &sink.embedding_index_state(),
+        &crate::embeddings::indexed_identities(&all_records),
+        &request.query_identity,
+    );
+    if let Some(refusal) = semantic_gate_refusal(&verdict) {
+        return Err(refusal);
     }
 
     // Over-fetch the whole index, not just `effective_limit` raw hits: the
@@ -11447,12 +11706,187 @@ fn handle_verb_semantic_search(
     // never see the code hits ranked just behind them. Fetching the full pool
     // lets the code-kind filter below recover those code hits; the response
     // limit then bounds the filtered rows. Scoping needs the full pool too.
-    let fetch = all_records.len().max(effective_limit);
-    let mut matches = match sink.semantic_search(&query_vector, fetch) {
-        Ok(matches) => matches,
-        Err(e) => return HttpResponse::error_with_id(request_id, adapter_read_error_to_api(e)),
-    };
+    let fetch = all_records.len().max(request.effective_limit);
+    let matches = sink
+        .semantic_search(&request.query_vector, fetch)
+        .map_err(adapter_read_error_to_api)?;
     drop(sink);
+    semantic_search_answer(
+        request,
+        &snapshot,
+        matches,
+        &all_records,
+        &repo_index,
+        selected_repo.as_deref(),
+    )
+}
+
+/// Read budget (ms) a transaction-time `semantic_search` client asks for.
+///
+/// The lane copies the store and rebuilds the temporal vector index per
+/// query, which can outlast the 5 s default on a large store. Kept below the
+/// client's own 30 s operation timeout.
+pub const SEMANTIC_AS_OF_BUDGET_MS: u64 = 25_000;
+
+/// `semantic_search` with `as_of.transaction_time`: the store as it knew
+/// itself at a past instant on its own commit clock.
+///
+/// Mirrors `eg query semantic --tx-as-of` step for step. Enabling the
+/// temporal vector index persists a sidecar that every later open would
+/// rebuild, so it never happens on the served store: under the daemon's read
+/// lock (no write in flight) the indexes are persisted and the store is copied
+/// into a private, self-reclaiming directory, the lock is released, and the
+/// as-of view is opened over the copy. Ranking comes from the temporal
+/// index's snapshot at the instant; rows, tombstones, repository attribution,
+/// and the recorded #104 identity are all read as of the instant too.
+#[cfg(feature = "embeddings")]
+#[allow(clippy::too_many_lines)] // One linear refusal ladder, mirroring the CLI's.
+fn semantic_search_as_of(
+    request: &SemanticSearchRequest<'_>,
+    raw_tx_as_of: &str,
+    state: &ServerState,
+) -> std::result::Result<serde_json::Value, ApiError> {
+    use crate::embeddings::IndexCompatibility;
+
+    let Some(as_of) = crate::embeddings::parse_tx_as_of_instant(raw_tx_as_of) else {
+        return Err(ApiError::bad_request_field(
+            format!(
+                "invalid as_of.transaction_time '{}': must be an RFC 3339 instant, e.g. \
+                 2026-12-01T00:00:00Z",
+                crate::embeddings::bounded_identity_field(raw_tx_as_of)
+            ),
+            "as_of.transaction_time",
+        ));
+    };
+    // The copy is opened without the store's key material; an encrypted store
+    // cannot be read that way, so refuse honestly instead of failing opaquely.
+    if state.storage_mode != "plaintext" {
+        return Err(ApiError::new(
+            ErrorCode::NotImplemented,
+            "as_of.transaction_time on 'semantic_search' is not supported for an encrypted \
+             store: the transaction-time view is opened over a private copy without key material",
+        ));
+    }
+    let tx_as_of = crate::embeddings::format_tx_as_of(as_of);
+
+    let copy = {
+        let sink = query_sink_read(state, request.started, request.budget)?;
+        // Persist under the read lock so the copy carries every committed
+        // write's index state; no write can start until the lock is released.
+        sink.persist_indexes()
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let copy =
+            crate::adapters::read_copy::ReadCopyDir::claim(sink.data_dir()).map_err(|error| {
+                ApiError::internal(format!("failed to create a temporary store copy: {error}"))
+            })?;
+        crate::adapters::read_copy::copy_store_tree(sink.data_dir(), &copy.path().join("store"))
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to copy the store for a transaction-time read: {error}"
+                ))
+            })?;
+        copy
+    };
+    check_query_budget(request.started, request.budget)?;
+    // Declared after `copy` so it is dropped BEFORE the copy is removed.
+    let sink = EmbeddedAletheiaSink::open_unleased_as_of(copy.path().join("store"), as_of)
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "failed to open the transaction-time view of the store: {error}"
+            ))
+        })?;
+
+    // The whole record set AS OF the instant: repository attribution and the
+    // recorded embedding-model identity are what the store held then.
+    let all_records = sink.read_all_records().map_err(adapter_read_error_to_api)?;
+    let repo_index = graph_query::RepositoryIndex::build(&all_records);
+    let selected_repo = resolve_verb_repo_selector(request.params, &repo_index)?;
+
+    // The store as it is NOW must carry a loadable vector index: the temporal
+    // index is rebuilt on top of it. Absent/unreadable keep their
+    // current-state outcomes, since that is what is true of the store.
+    let verdict = crate::embeddings::classify_index_compatibility(
+        &sink.embedding_index_state(),
+        &crate::embeddings::indexed_identities(&all_records),
+        &request.query_identity,
+    );
+    if matches!(
+        verdict,
+        IndexCompatibility::IndexAbsent | IndexCompatibility::IndexUnreadable { .. }
+    ) && let Some(refusal) = semantic_gate_refusal(&verdict)
+    {
+        return Err(refusal);
+    }
+    // Nothing was embedded yet at the instant: an honest empty answer, coded
+    // distinctly from "this store was never embedded".
+    if !sink.view_has_embedded_nodes() {
+        return Err(ApiError::new(
+            ErrorCode::SemanticIndexAbsentAsOf,
+            format!("no results — the store held no embedded nodes as of {tx_as_of}"),
+        ));
+    }
+    // Vector-space gate (#104) against the identity recorded AS OF the
+    // instant: a store re-embedded since then answers its past only for the
+    // model that built that past.
+    if let Some(refusal) = semantic_gate_refusal(&verdict) {
+        return Err(refusal);
+    }
+
+    let report = sink
+        .enable_temporal_embedding_index()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    check_query_budget(request.started, request.budget)?;
+
+    let fetch = all_records.len().max(request.effective_limit);
+    let outcome = sink
+        .semantic_search_inner(&request.query_vector, fetch)
+        .map_err(adapter_read_error_to_api)?;
+    // The store held embedded nodes at the instant (checked above), so a
+    // temporal index with no vectors there could not reach that far back —
+    // never report that as "nothing matched".
+    if !outcome.raw_hits {
+        let details =
+            crate::embeddings::temporal_coverage_exceeded_error(&tx_as_of, report.snapshots);
+        let mut error = ApiError::new(
+            ErrorCode::TemporalIndexCoverageExceeded,
+            format!("the temporal vector index does not reach {tx_as_of}"),
+        );
+        error.details = details.as_object().cloned().map(Box::new);
+        return Err(error);
+    }
+    drop(sink);
+    drop(copy);
+
+    let mut result = semantic_search_answer(
+        request,
+        &tx_as_of,
+        outcome.matches,
+        &all_records,
+        &repo_index,
+        selected_repo.as_deref(),
+    )?;
+    let disclosure = crate::embeddings::TxAsOfDisclosure::new(as_of, report.snapshots);
+    let disclosure = serde_json::to_value(&disclosure).map_err(|error| {
+        ApiError::internal(format!("failed to serialize the as-of disclosure: {error}"))
+    })?;
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("tx_as_of".to_owned(), disclosure);
+    }
+    Ok(result)
+}
+
+/// Shapes a ranked match pool into the `semantic_search` verb result: the
+/// code-kind and repository filters, the response limit, the rows, and the
+/// provenance (#243), confidence (#221), and completeness (#121) envelopes.
+#[cfg(feature = "embeddings")]
+fn semantic_search_answer(
+    request: &SemanticSearchRequest<'_>,
+    snapshot: &str,
+    mut matches: Vec<crate::adapters::SemanticMatch>,
+    all_records: &[GraphRecord],
+    repo_index: &graph_query::RepositoryIndex,
+    selected_repo: Option<&str>,
+) -> std::result::Result<serde_json::Value, ApiError> {
     // Code search must never blend agent-authored memory hits into deterministic
     // code results (issue #91): the shared vector index now also embeds
     // observation-class memory nodes, retrievable only via `semantic_memory`.
@@ -11461,61 +11895,55 @@ fn handle_verb_semantic_search(
             .as_deref()
             .is_some_and(|k| k == "File" || k == "Symbol")
     });
-    if let Some(repo) = selected_repo.as_deref() {
+    if let Some(repo) = selected_repo {
         matches.retain(|m| repo_index.owner_of(&m.record_id) == Some(repo));
     }
     // The verdict below covers the pre-truncation pool: bind the count before
     // the response limit narrows the rows.
     let total_candidates = matches.len();
-    matches.truncate(effective_limit);
+    matches.truncate(request.effective_limit);
 
     // Enforce timeout after the search CPU phase.
-    if let Err(e) = check_query_budget(started, budget) {
-        return HttpResponse::error_with_id(request_id, e);
-    }
+    check_query_budget(request.started, request.budget)?;
 
     let mut result_records = matches
         .iter()
         .map(semantic_match_to_query_json)
         .collect::<Vec<_>>();
-    attach_repository_fields(&mut result_records, &repo_index);
+    attach_repository_fields(&mut result_records, repo_index);
 
-    let mut result = verb_success_result("semantic_search", &snapshot, &result_records);
+    let mut result = verb_success_result("semantic_search", snapshot, &result_records);
     // Issue #121: report the pre-truncate pool and the effective cap in the
     // page envelope so the CLI can stamp each row's completeness signal.
-    result = verb_result_with_completeness(result, total_candidates, effective_limit);
+    result = verb_result_with_completeness(result, total_candidates, request.effective_limit);
     // Issue #243: stamp the embedding-provenance envelope on the verb result
-    // so CLI (`--daemon`) and future MCP consumers get the same answer
-    // contract as the embedded lane. The query identity assumes the query
-    // vector came from the default local embedder — the CLI is currently the
-    // only producer of these vectors — and the index identity is read from
-    // the same store that produced the ranking above.
+    // so CLI (`--daemon`) and MCP consumers get the same answer contract as
+    // the embedded lane. The query identity is the one the gate checked —
+    // declared by the client, or the disclosed default assumption — and the
+    // index identity is read from the same store view that produced the
+    // ranking above.
     let provenance = crate::embeddings::embedding_provenance(
-        &crate::embeddings::default_embedding_model_identity(query_vector.len()),
-        &crate::embeddings::indexed_identities(&all_records),
+        &request.query_identity,
+        &crate::embeddings::indexed_identities(all_records),
     );
     // `EmbeddingProvenance` is a plain struct of strings/bools/vecs, so this
     // serialization is infallible in practice; the error arm stays honest
     // rather than silently degrading the answer contract.
-    let provenance_value = match serde_json::to_value(&provenance) {
-        Ok(value) => value,
-        Err(error) => {
-            return HttpResponse::error(ApiError::internal(format!(
-                "failed to serialize embedding provenance: {error}"
-            )));
-        }
-    };
+    let provenance_value = serde_json::to_value(&provenance).map_err(|error| {
+        ApiError::internal(format!("failed to serialize embedding provenance: {error}"))
+    })?;
     if let Some(obj) = result.as_object_mut() {
         obj.insert("embedding_provenance".to_owned(), provenance_value);
+        obj.insert(
+            "query_identity_basis".to_owned(),
+            json!(request.identity_basis.as_str()),
+        );
     }
 
     // Issue #221: stamp the answer-level confidence verdict on the verb result
     // so non-CLI consumers inherit the same contract as the CLI.
-    if let Err(e) = stamp_semantic_confidence_verdict(&mut result, &matches, total_candidates) {
-        return HttpResponse::error(e);
-    }
-
-    HttpResponse::success(Some(request_id), 200, result)
+    stamp_semantic_confidence_verdict(&mut result, &matches, total_candidates)?;
+    Ok(result)
 }
 
 // Issue #221: stamp the answer-level confidence verdict on a semantic_search
@@ -12695,6 +13123,8 @@ fn verb_semantic_search(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpRe
         args.request_id,
         args.params,
         args.limit,
+        args.as_of_valid_time,
+        args.as_of_transaction_time,
         args.started,
         args.budget,
         state,
@@ -12914,17 +13344,22 @@ fn handle_query(request: &HttpRequest, state: &ServerState) -> HttpResponse {
     };
 
     // Check temporal reservations before any verb dispatch. The transaction-time
-    // axis (issue #66) is implemented for `symbol_by_name`; `since` (range
-    // queries) is still reserved.
+    // axis is implemented for `symbol_by_name` (issue #66) and `semantic_search`
+    // (#59/#53, the store commit clock); `since` (range queries) is still
+    // reserved.
     if let Some(as_of) = &query.as_of {
         if as_of.transaction_time.is_some()
-            && non_empty(query.verb.as_deref()) != Some("symbol_by_name")
+            && !matches!(
+                non_empty(query.verb.as_deref()),
+                Some("symbol_by_name" | "semantic_search")
+            )
         {
             return HttpResponse::error_with_id(
                 &request_id,
                 ApiError::new(
                     ErrorCode::NotImplemented,
-                    "as_of.transaction_time is supported only for the 'symbol_by_name' verb",
+                    "as_of.transaction_time is supported only for the 'symbol_by_name' and \
+                     'semantic_search' verbs",
                 ),
             );
         }
@@ -18301,5 +18736,150 @@ mod tests {
             "refusal must name the flag, got: {error:?}"
         );
         Ok(())
+    }
+
+    // ── #59/#53: identity gate + transaction time on `semantic_search` ──────
+
+    #[cfg(feature = "embeddings")]
+    fn identity(name: &str, dim: u32) -> crate::ir::EmbeddingModel {
+        crate::ir::EmbeddingModel {
+            provider: "huggingface".to_owned(),
+            name: name.to_owned(),
+            version: "1".to_owned(),
+            dim,
+            content_hash: "abc".to_owned(),
+        }
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn absent_query_identity_assumes_the_default_model_at_the_vector_width() {
+        let (identity, basis) = parse_semantic_query_identity(&json!({ "query_vector": [1.0] }), 4)
+            .expect("absent identity is allowed");
+        assert_eq!(basis, QueryIdentityBasis::AssumedDefault);
+        assert_eq!(
+            identity,
+            crate::embeddings::default_embedding_model_identity(4)
+        );
+        let (_, basis) = parse_semantic_query_identity(&json!({ "query_identity": null }), 4)
+            .expect("null identity is absent");
+        assert_eq!(basis.as_str(), "assumed_default");
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn declared_query_identity_is_used_verbatim() {
+        let declared = identity("m", 4);
+        let (parsed, basis) =
+            parse_semantic_query_identity(&json!({ "query_identity": declared }), 4)
+                .expect("well-formed identity");
+        assert_eq!(parsed, declared);
+        assert_eq!(basis.as_str(), "declared");
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn malformed_or_width_disagreeing_identity_is_bad_request() {
+        for bad in [
+            json!({ "query_identity": "m" }),
+            json!({ "query_identity": { "name": "m" } }),
+            json!({ "query_identity": identity("m", 8) }),
+        ] {
+            let error = parse_semantic_query_identity(&bad, 4).expect_err("must refuse");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{bad}");
+            assert_eq!(error.field.as_deref(), Some("params.query_identity"));
+        }
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn gate_refusals_keep_wire_codes_and_carry_the_cli_refusal_object() {
+        use crate::embeddings::{
+            IndexCompatibility, VectorIndexState, classify_index_compatibility,
+        };
+
+        let loaded = VectorIndexState::Loaded { dimensions: 4 };
+        let query = identity("q", 4);
+        let cases: [(IndexCompatibility, Option<ErrorCode>, Option<&str>); 6] = [
+            (
+                classify_index_compatibility(&loaded, std::slice::from_ref(&query), &query),
+                None,
+                None,
+            ),
+            (
+                classify_index_compatibility(&VectorIndexState::Absent, &[], &query),
+                Some(ErrorCode::MissingSemanticIndex),
+                None,
+            ),
+            (
+                classify_index_compatibility(&loaded, &[], &query),
+                Some(ErrorCode::EmbeddingIdentityUnrecorded),
+                Some("embedding_identity_unrecorded"),
+            ),
+            (
+                classify_index_compatibility(
+                    &loaded,
+                    &[identity("a", 4), identity("b", 4)],
+                    &query,
+                ),
+                Some(ErrorCode::EmbeddingIdentityAmbiguous),
+                Some("embedding_identity_ambiguous"),
+            ),
+            (
+                classify_index_compatibility(&loaded, &[identity("other", 4)], &query),
+                Some(ErrorCode::EmbeddingModelMismatch),
+                Some("embedding_model_mismatch"),
+            ),
+            (
+                classify_index_compatibility(
+                    &VectorIndexState::Loaded { dimensions: 8 },
+                    &[identity("q", 8)],
+                    &query,
+                ),
+                Some(ErrorCode::IncompatibleEmbeddingDimension),
+                Some("embedding_dimension_mismatch"),
+            ),
+        ];
+        for (verdict, wire, refusal) in cases {
+            let error = semantic_gate_refusal(&verdict);
+            assert_eq!(error.as_ref().map(|e| e.code), wire, "{verdict:?}");
+            let details_code = error
+                .as_ref()
+                .and_then(|e| e.details.as_ref())
+                .and_then(|d| d.get("code"))
+                .and_then(serde_json::Value::as_str);
+            assert_eq!(details_code, refusal, "{verdict:?}");
+            if let Some(error) = error
+                && let Some(details) = error.details
+            {
+                // The details ARE the embedded lane's refusal object.
+                let expected = verdict.to_error_envelope().expect("refusal envelope");
+                assert_eq!(serde_json::Value::Object(*details), expected["error"]);
+                assert_eq!(error.status, 422);
+            }
+        }
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn gate_refusal_details_reach_the_error_envelope() {
+        use crate::embeddings::{VectorIndexState, classify_index_compatibility};
+
+        let verdict = classify_index_compatibility(
+            &VectorIndexState::Loaded { dimensions: 4 },
+            &[identity("other", 4)],
+            &identity("q", 4),
+        );
+        let error = semantic_gate_refusal(&verdict).expect("refuses");
+        let envelope = build_error_envelope(Some("r1"), error);
+        assert_eq!(envelope["error"]["code"], "embedding_model_mismatch");
+        assert_eq!(
+            envelope["error"]["details"]["code"],
+            "embedding_model_mismatch"
+        );
+        assert_eq!(
+            envelope["error"]["details"]["differing_fields"],
+            json!(["name"])
+        );
     }
 }

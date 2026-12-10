@@ -1,8 +1,28 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": true,
-  "description": "Temporal symbol lookup: the symbol's state at a Git commit (full SHA or unique prefix) or as of an RFC 3339 valid-time instant — the temporal counterpart to `symbol_context`, mirroring `eg query symbol --at` / `--as-of` (issue #181).",
+  "description": "Temporal symbol lookup: the symbol's state at a Git commit (full SHA or unique prefix), as of an RFC 3339 valid-time instant, or as the store knew it at an RFC 3339 transaction-time instant — the temporal counterpart to `symbol_context`, mirroring `eg query symbol --at` / `--as-of` / `--tx-as-of` (issues #181, #66).",
   "properties": {
+    "diagnostics": {
+      "description": "Present only for `tx_as_of`: the transaction-time resolver's diagnostics (e.g. `after_latest_transaction`), identical to `eg query symbol --tx-as-of`.",
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
     "freshness": {
       "additionalProperties": true,
       "properties": {
@@ -131,12 +151,20 @@
           "description": "Which temporal axis answered.",
           "enum": [
             "commit",
-            "as_of"
+            "as_of",
+            "tx_as_of"
           ],
           "type": "string"
         },
+        "valid_time": {
+          "description": "Present only for `tx_as_of`: the caller's `as_of` valid-time instant of the bitemporal view, or null when only the transaction-time axis was requested.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "value": {
-          "description": "The caller's commit SHA/prefix or RFC 3339 instant.",
+          "description": "The caller's commit SHA/prefix or RFC 3339 instant (the transaction-time instant for `tx_as_of`).",
           "type": "string"
         }
       },
@@ -171,6 +199,10 @@
             "string",
             "null"
           ]
+        },
+        "repository_id": {
+          "description": "Present only for `tx_as_of`, when the store attributes the row to a repository: the owning `Repository` record ID.",
+          "type": "string"
         },
         "span": {
           "additionalProperties": true,
@@ -208,6 +240,13 @@
           ],
           "type": [
             "object",
+            "null"
+          ]
+        },
+        "transaction_time": {
+          "description": "Present only for `tx_as_of`: the selected version's transaction-time handle.",
+          "type": [
+            "string",
             "null"
           ]
         },

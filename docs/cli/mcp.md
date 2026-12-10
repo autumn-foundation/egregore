@@ -254,9 +254,20 @@ with the default local model and ranks it through the daemon's
 (`confidence_band`, `selection_threshold`, `selection_basis`), the issue #243
 `embedding_provenance` envelope (query/index model identity, metric, index
 fingerprint, model-match verdict), and the issue #221 `confidence` verdict.
-Requires a running daemon and a store ingested with `--embed`.
+Requires a running daemon and a store ingested with `--embed`. The daemon
+applies the same issue #104 vector-space gate as `eg query semantic` against the
+built-in model's identity (#59/#53): a store indexed by a different model is
+refused, never ranked.
 
-Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string }`
+Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string, "tx_as_of"?: string }`
+
+`tx_as_of` (#59/#53) is an RFC 3339 instant: the answer is the ranking as the
+store knew it then on its own commit clock, exactly like
+`eg query semantic --tx-as-of`, and the payload gains a `tx_as_of` disclosure
+object (`tx_as_of` normalized to UTC microseconds, `clock:
+"store_commit_clock"`, `temporal_snapshots`, `disclaimer`). A malformed instant
+is rejected with `invalid_timestamp` (field `tx_as_of`) before any daemon
+contact or model load.
 
 `limit` defaults to 10 (the `eg query semantic` default) and is clamped to
 100, the daemon verb's ceiling. An empty query is rejected with the stable
@@ -264,7 +275,8 @@ Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit
 
 Stable `ok: true` fields: `query` (echoed), `limit` (effective),
 `matches` (ranked rows, daemon order), `embedding_provenance`,
-`confidence`, `compatibility_note`, `freshness`. An index with no vectors
+`confidence`, `compatibility_note`, `freshness`, and `tx_as_of` when
+requested. An index with no vectors
 clearing the relevance floor is a successful, explicitly-empty answer
 (`matches: []` with a `no_semantic_matches` message) — never a fabricated
 record.
@@ -273,7 +285,12 @@ Stable error codes: `missing_semantic_index` (structural-only store, never
 `--embed`ed — re-ingest to enable search), `semantic_index_unreadable`
 (present but damaged index, refused as data loss, never misreported as
 "never embedded"), `embedding_dimension_mismatch` (the issue #104 refusal:
-query embedding width disagrees with the index), `embeddings_unavailable`
+query embedding width disagrees with the index), `embedding_identity_unrecorded`,
+`embedding_identity_ambiguous`, `embedding_model_mismatch` (the rest of the #104
+gate — each envelope is the CLI's refusal object verbatim, with `remedy` and
+the allow-listed identity fields), `semantic_index_absent_as_of` and
+`temporal_index_coverage_exceeded` (with `tx_as_of`), `invalid_timestamp`,
+`embeddings_unavailable`
 (the build lacks the `embeddings` feature or the model failed to load), plus
 the daemon codes below.
 
@@ -289,22 +306,45 @@ citable row for that version: `record_id`, `name`, `kind`,
 `repo_relative_path`, `span`, `git_commit`, `valid_time`.
 
 Arguments: `{ "symbol_name": string (required, non-empty), "commit"?: string,
-"as_of"?: string, "data_dir"?: string, "repo_path"?: string }`
+"as_of"?: string, "tx_as_of"?: string, "candidate"?: string, "data_dir"?: string,
+"repo_path"?: string }`
 
-Exactly one of `commit` / `as_of` is required (both, or neither, is a
-`bad_request` parameter error, raised before any daemon is contacted).
+Without `tx_as_of`, exactly one of `commit` / `as_of` is required (both, or
+neither, is a `bad_request` parameter error, raised before any daemon is
+contacted).
 `commit` is a full SHA or unique prefix, as with `--at`; an ambiguous prefix
 yields the stable `ambiguous_commit_prefix` code (with `commit_prefix` and
 `matching_commits`). `as_of` is an RFC 3339 instant, as with `--as-of`; a
 malformed instant is rejected with `invalid_timestamp`. A same-name collision
-across repositories fails closed with `ambiguous_repository` (issue #67);
-a miss yields `no_match`. The transaction-time selector (`tx_as_of`) is
-rejected with `not_implemented` — the transaction-time axis currently covers
-`eg query symbol` only.
+across repositories fails closed with `ambiguous_repository` (issue #67).
+Within one repository, two or more distinct symbols sharing the name in view
+(e.g. `Foo::new` and `Bar::new` both named `new`) fail closed with
+`ambiguous_symbol` listing `candidates` (`record_id`, `repo_relative_path`,
+`span`, `valid_time`, `file_span_handle`) — under every selector, never the
+first row (ADR 0007). Re-run with `candidate` set to one candidate's
+`record_id` or `file_span_handle`; a symbol removed before the instant is not
+in view but stays reachable through its `record_id`. A miss yields
+`no_match`.
+
+`tx_as_of` (an RFC 3339 instant) answers as the *store* knew the symbol at
+that transaction time, mirroring `eg query symbol --tx-as-of`. It works alone,
+or with `as_of` for the bitemporal view (the version valid at `as_of`, as
+known at `tx_as_of`); `commit` + `tx_as_of` is `unsupported_combination`, as
+on the CLI. A malformed `tx_as_of` / `as_of` is `invalid_timestamp` with
+`field` naming the argument, raised before any daemon contact. The view runs
+on the daemon's history-inclusive `symbol_by_name` + `as_of.transaction_time`
+verb (the `--tx-as-of --daemon` lane), so superseded versions count.
+Tombstones are ignored on this axis: a symbol deleted after the instant is
+still answered, because the store knew it then. The row additionally carries
+`transaction_time` (and `repository_id` when attributed), the payload carries
+the resolver's `diagnostics` (e.g. `after_latest_transaction`), and an empty
+view is `no_match` with those diagnostics under `error.diagnostics`
+(`before_first_transaction`, `symbol_not_yet_known`, `no_named_symbol`).
 
 Stable `ok: true` fields: `symbol_name` (echoed), `selector` (`kind` +
-`value`, echoing the validated temporal selector), `symbol` (the citable
-row), `freshness`.
+`value`, echoing the validated temporal selector; `valid_time` too for
+`tx_as_of`), `symbol` (the citable row), `diagnostics` (for `tx_as_of`),
+`freshness`.
 
 ### `blast_radius`
 
