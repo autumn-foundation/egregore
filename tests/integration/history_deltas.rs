@@ -355,3 +355,59 @@ fn resumed_replay_continues_the_delta_chain() {
         &answers(&["--graph", path_arg(&fresh)], &shas),
     );
 }
+
+#[test]
+fn a_shifted_history_window_ingests_over_the_earlier_window() {
+    // The serve feed's bounded replay: each run replays the newest commits
+    // only, so the window's first commit is re-rooted (a full copy with an
+    // empty marker) when the window moves. Its commit node is then stored
+    // twice at one commit, and an edge of a later commit that names it
+    // must still resolve.
+    if !cfg!(feature = "embedded-aletheiadb") {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temp");
+    let repo = temp.path().join("repo");
+    let mut shas = seed_first_commits(&repo);
+    let store = temp.path().join("store");
+    let first = temp.path().join("first.jsonl");
+    let (_, code) = eg(&[
+        "scan-history",
+        path_arg(&repo),
+        "--max-commits",
+        "3",
+        "--out",
+        path_arg(&first),
+        "--no-index",
+    ]);
+    assert_eq!(code, 0, "first window");
+    // Commits 1..=3; the shifted window is 3..=5, so commit 3 overlaps.
+    ingest(&first, &store);
+
+    shas.extend(seed_later_commits(&repo));
+    let shifted = temp.path().join("shifted.jsonl");
+    let (_, code) = eg(&[
+        "scan-history",
+        path_arg(&repo),
+        "--max-commits",
+        "3",
+        "--out",
+        path_arg(&shifted),
+        "--no-index",
+    ]);
+    assert_eq!(code, 0, "shifted window");
+    ingest(&shifted, &store);
+
+    let head = shas.last().expect("head");
+    let (stdout, code) = eg(&[
+        "query",
+        "symbol",
+        "util::other",
+        "--at",
+        head,
+        "--data-dir",
+        path_arg(&store),
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains(head.as_str()), "{stdout}");
+}

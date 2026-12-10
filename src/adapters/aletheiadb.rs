@@ -477,7 +477,17 @@ impl NodeLookupIndex {
         {
             0 => Ok(None),
             1 => Ok(self.single_candidate.get(record_id).copied()),
-            _ => Err("has multiple temporal observations and no matching edge commit"),
+            // Every stored version observes the same commit: a replay that
+            // wrote the record again (a shifted history window re-roots
+            // its delta chain, so the commit's marker differs). The newest
+            // write at that commit is the endpoint.
+            _ => match self.by_commit.get(record_id) {
+                Some(commits) if commits.len() == 1 => Ok(commits
+                    .values()
+                    .next()
+                    .map(|candidate| candidate.storage_id)),
+                _ => Err("has multiple temporal observations and no matching edge commit"),
+            },
         }
     }
 

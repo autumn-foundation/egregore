@@ -226,6 +226,12 @@ frontier's tip; a frontier written before deltas starts a new chain with a
 full first commit. A rewritten history replayed into the same store branches
 from the shared prefix, and each branch rebuilds on its own.
 
+A windowed replay (`--max-commits`, the `eg serve` code feed's bound) roots
+its chain at the window's first commit. When the window moves, that commit is
+written again as a full copy with an empty marker, so its `Commit` node is
+stored twice at one commit; an edge that names it resolves to the newest
+write at that commit.
+
 The format change bumped the code-graph `SCHEMA_VERSION` to 12: a v11 reader
 would take the deltas for sparse snapshots, so it refuses them instead. See
 [ADR 0009](../adr/0009-per-commit-history-deltas.md).
