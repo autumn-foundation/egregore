@@ -2533,10 +2533,10 @@ Stateless, JSON responses. `POST /feed/code` (serve token) clones or
 fetches a named repository into `--feeds-dir`, replays it with
 `scan-history --resume-from`, and sends only the new JSONL lines to the
 daemon; `GET /feed/status` reports the last run per repository. A code
-feed run is bounded (#533): a history longer than `--feed-max-commits`
-(default 200; a request's `max_commits` may narrow it, `invalid_max_commits`
-otherwise) replays its newest N commits with `--max-commits` and reports
-`history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
+feed run is bounded (#533): the full history replays by default, as `eg init`;
+with `--feed-max-commits` or a request's `max_commits` (which narrows, never
+widens: `invalid_max_commits`) a longer history replays its newest N commits
+and reports `history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
 (default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
 `error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
 resume never falls back to a full replay). The git

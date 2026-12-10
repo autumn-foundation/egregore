@@ -359,6 +359,37 @@ fn a_long_history_replays_only_its_newest_commits() {
     }
 }
 
+#[test]
+fn the_default_window_is_the_full_history_and_a_request_may_narrow_it() {
+    let index = start();
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    commit(&index.repo, "src/c.rs", "pub fn c_probe() {}\n", "c");
+    // No --feed-max-commits: every commit replays, as `eg init` does.
+    let full = feed_and_wait(&index);
+    assert_eq!(full["state"], "done", "{full}");
+    assert!(full.get("history_window").is_none(), "{full}");
+    // With no server bound, a request still narrows its own run.
+    let narrow = feed_body_and_wait(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": 1 }),
+    );
+    assert_eq!(narrow["state"], "done", "{narrow}");
+    assert_eq!(
+        narrow["history_window"],
+        json!({ "max_commits": 1, "total_commits": 3 }),
+        "{narrow}"
+    );
+    let (status, reply) = feed(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": 0 }),
+    );
+    assert_eq!(
+        (status, reply["error"]["code"].as_str()),
+        (400, Some("invalid_max_commits")),
+        "{reply}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_replay_over_the_memory_cap_fails_cleanly_and_reports_why() {

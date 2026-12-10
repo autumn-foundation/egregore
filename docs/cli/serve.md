@@ -91,15 +91,16 @@ Authorization: Bearer $EGREGORE_SERVE_TOKEN
  "max_commits": 100}
 ```
 
-`max_commits` is optional. It narrows the history window of this run, from
-1 up to `--feed-max-commits`; it never widens it.
+`max_commits` is optional. It narrows the history window of this run: at
+least 1, and at most `--feed-max-commits` when the operator set one. It
+never widens the operator's window.
 
 - `202 {"ok":true,"state":"running"}`: the run started.
 - `409 feed_busy`: another run is busy. Try again later.
 - `400 invalid_repo` (not `owner/name` of letters, digits, `-`, `_`, `.`),
   `invalid_remote` (not `https`, or carries a user), `invalid_git_authorization`
-  (holds a line break), `invalid_max_commits` (zero, or wider than
-  `--feed-max-commits`), `invalid_feed` (the body does not parse).
+  (holds a line break), `invalid_max_commits` (zero, or wider than a
+  `--feed-max-commits` the operator set), `invalid_feed` (the body does not parse).
 
 A run:
 
@@ -108,10 +109,11 @@ A run:
    commit of its default branch. Each run points `origin` at the remote it
    names and fetches the remote `HEAD`, so a moved repository or a renamed
    default branch feeds from where it is now.
-2. Runs `eg scan-history --repo-id-override <repo>`. A history of at most
-   `max_commits` commits resumes from the last output; one that cannot
-   resume (a force push) replays in full. A longer history replays only its
-   newest `max_commits` commits (`--max-commits`). Such an output is not a
+2. Runs `eg scan-history --repo-id-override <repo>`. By default the whole
+   history replays, as `eg init` does: it resumes from the last output, and
+   one that cannot resume (a force push) replays in full. With a window
+   (`--feed-max-commits` or the request's `max_commits`), a longer history
+   replays only its newest commits (`--max-commits`). Such an output is not a
    frontier, so each run replays the window again, and step 3 still sends
    only the lines that are new.
 3. Sends only the lines that are new since the last output to the daemon,
@@ -126,11 +128,12 @@ answer.
 
 A served host has a fixed amount of memory and often no swap. A replay of a
 long history, or of commits whose call fan-out is large (#519), can grow
-until the host stops answering. So every code feed run is bounded:
+until the host stops answering. So each `eg` child of a code feed run is
+capped in memory and time, and the operator can also bound the history:
 
 | Flag | Default | Bounds |
 |---|---|---|
-| `--feed-max-commits N` | 200 | The newest commits a run replays. |
+| `--feed-max-commits N` | none: the full history, as `eg init` | The newest commits a run replays. |
 | `--feed-max-rss-mib N` | 4096 | The resident memory of each `eg` child (`scan-history`, `ingest`). |
 | `--feed-timeout-secs N` | 1800 | The run time of each `eg` child. |
 
@@ -158,7 +161,7 @@ is not caught.
 ```
 
 A run that replayed only the newest commits of a longer history carries
-`"history_window": {"max_commits": 200, "total_commits": 418}`. A failed
+`"history_window": {"max_commits": 100, "total_commits": 418}`. A failed
 run carries `error_code` (above) and `error`, one line of at most 400
 characters, which names the step that failed. The
 status lives in memory, so a restart forgets it, and the next run rebuilds

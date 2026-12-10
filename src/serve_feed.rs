@@ -56,11 +56,6 @@ pub const FEED_AGENT: &str = "zerg-feed";
 /// The longest error text a status answer carries.
 const ERROR_MAX_CHARS: usize = 400;
 
-/// The newest commits a code feed replays when the operator names no
-/// window (issue #533). A served host has a fixed amount of memory, and a
-/// replay's cost grows with the commits it walks.
-pub const DEFAULT_FEED_MAX_COMMITS: u32 = 200;
-
 /// The resident memory an `eg` child of a feed may reach, in MiB, when the
 /// operator names no cap (issue #533).
 pub const DEFAULT_FEED_MAX_RSS_MIB: u64 = 4096;
@@ -75,9 +70,10 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// What one feed run may spend (issue #533).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedLimits {
-    /// The most commits a code feed replays. A request may ask for fewer,
+    /// The most commits a code feed replays. `None` (the default, as for
+    /// `eg init`) replays the full history. A request may ask for fewer,
     /// never more.
-    pub max_commits: u32,
+    pub max_commits: Option<u32>,
     /// The resident memory, in bytes, at which an `eg` child is killed.
     pub max_rss_bytes: u64,
     /// The time after which an `eg` child is killed.
@@ -87,7 +83,7 @@ pub struct FeedLimits {
 impl Default for FeedLimits {
     fn default() -> Self {
         Self {
-            max_commits: DEFAULT_FEED_MAX_COMMITS,
+            max_commits: None,
             max_rss_bytes: DEFAULT_FEED_MAX_RSS_MIB * 1024 * 1024,
             timeout: Duration::from_secs(DEFAULT_FEED_TIMEOUT_SECS),
         }
@@ -256,14 +252,19 @@ fn comparable(line: &str) -> String {
 ///
 /// Returns [`FeedRequestError::BadMaxCommits`] for zero or a window wider
 /// than `ceiling`. A caller narrows the server's bound, never widens it.
+/// With no ceiling and no request the run replays the full history (`None`).
 pub const fn effective_max_commits(
     requested: Option<u32>,
-    ceiling: u32,
-) -> Result<u32, FeedRequestError> {
+    ceiling: Option<u32>,
+) -> Result<Option<u32>, FeedRequestError> {
+    let limit = match ceiling {
+        Some(limit) => limit,
+        None => u32::MAX,
+    };
     match requested {
         None => Ok(ceiling),
-        Some(value) if value >= 1 && value <= ceiling => Ok(value),
-        Some(_) => Err(FeedRequestError::BadMaxCommits(ceiling)),
+        Some(value) if value >= 1 && value <= limit => Ok(Some(value)),
+        Some(_) => Err(FeedRequestError::BadMaxCommits(limit)),
     }
 }
 
@@ -796,7 +797,7 @@ fn run_code_feed(
     config: &FeedConfig,
     request: &CodeFeedRequest,
     slug: &str,
-    max_commits: u32,
+    max_commits: Option<u32>,
 ) -> Result<FeedOutcome, FeedFailure> {
     let dir = &config.feeds_dir;
     // One feed runs at a time, so the start time in nanoseconds names it.
@@ -811,16 +812,24 @@ fn run_code_feed(
     let total_commits = commit_count(request, &clone)?;
     // A stale output from a run that died must never pass for a new one.
     let _ = std::fs::remove_file(&next);
-    let window = (total_commits > u64::from(max_commits)).then_some(HistoryWindowStatus {
-        max_commits,
-        total_commits,
-    });
+    let window = max_commits
+        .filter(|&max_commits| total_commits > u64::from(max_commits))
+        .map(|max_commits| HistoryWindowStatus {
+            max_commits,
+            total_commits,
+        });
     let mut resumed = false;
-    if window.is_some() {
+    if let Some(bounded) = window {
         // A history longer than the window replays its newest commits only
         // (issue #533). A windowed output is no frontier, so it never
         // resumes; the set difference below still sends only new lines.
-        scan_history(config, request, &clone, &next, Replay::Newest(max_commits))?;
+        scan_history(
+            config,
+            request,
+            &clone,
+            &next,
+            Replay::Newest(bounded.max_commits),
+        )?;
     } else {
         if frontier.is_file() {
             match scan_history(config, request, &clone, &next, Replay::Resume(&frontier)) {
@@ -1017,15 +1026,22 @@ mod tests {
 
     #[test]
     fn a_request_narrows_the_window_and_never_widens_it() {
-        assert_eq!(effective_max_commits(None, 200), Ok(200));
-        assert_eq!(effective_max_commits(Some(1), 200), Ok(1));
-        assert_eq!(effective_max_commits(Some(200), 200), Ok(200));
+        // No server window and no request: the full history, as `eg init`.
+        assert_eq!(effective_max_commits(None, None), Ok(None));
+        assert_eq!(effective_max_commits(Some(5), None), Ok(Some(5)));
         assert_eq!(
-            effective_max_commits(Some(0), 200),
+            effective_max_commits(Some(0), None),
+            Err(FeedRequestError::BadMaxCommits(u32::MAX))
+        );
+        assert_eq!(effective_max_commits(None, Some(200)), Ok(Some(200)));
+        assert_eq!(effective_max_commits(Some(1), Some(200)), Ok(Some(1)));
+        assert_eq!(effective_max_commits(Some(200), Some(200)), Ok(Some(200)));
+        assert_eq!(
+            effective_max_commits(Some(0), Some(200)),
             Err(FeedRequestError::BadMaxCommits(200))
         );
         assert_eq!(
-            effective_max_commits(Some(201), 200),
+            effective_max_commits(Some(201), Some(200)),
             Err(FeedRequestError::BadMaxCommits(200))
         );
         assert_eq!(
@@ -1037,7 +1053,7 @@ mod tests {
     #[test]
     fn the_default_limits_bound_a_run() {
         let limits = FeedLimits::default();
-        assert_eq!(limits.max_commits, DEFAULT_FEED_MAX_COMMITS);
+        assert_eq!(limits.max_commits, None, "full history by default");
         assert_eq!(limits.max_rss_bytes, 4096 * 1024 * 1024);
         assert_eq!(limits.timeout, Duration::from_mins(30));
     }

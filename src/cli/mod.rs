@@ -1785,10 +1785,10 @@ pub(crate) enum Commands {
         #[arg(long, hide = true)]
         allow_local_remotes: bool,
         /// The most commits a code feed replays: a longer history replays
-        /// its newest N only. A `/feed/code` request may ask for fewer.
-        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_MAX_COMMITS,
-              value_parser = clap::value_parser!(u32).range(1..))]
-        feed_max_commits: u32,
+        /// its newest N only. Default: the full history, as `eg init`. A
+        /// `/feed/code` request may ask for fewer, never more.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        feed_max_commits: Option<u32>,
         /// The resident memory, in MiB, at which a feed's `eg` child is
         /// killed and its run fails with `feed_memory_exceeded`.
         #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_MAX_RSS_MIB,
