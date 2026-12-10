@@ -52,3 +52,25 @@ Retired-node fixture (`--retired`, `eg init --max-commits 30` then refresh):
 Profile at 200 commits (inclusive Ir): engine open (`with_unified_config`,
 both opens) 55.25%, records snapshot (`load_records_from_db`) 44.37%,
 retired snapshot 29.53%, `read_all_records` 12.68%.
+
+## After: one snapshot per answer (2026-12-10)
+
+`load_records_with_retired_selected` reads the records and (for the plain
+current-state lookup, not `--at`/`--as-of`) the retired code nodes from ONE
+`open_read_snapshot`. `--graph` reads are unchanged (no retired read, no
+store).
+
+| commits | records | opens | node_reads | Ir | Ir delta | equivalence sha256 |
+|---:|---:|---:|---:|---:|---:|---|
+| 50 | 73,599 | 1 | 83,292 | 14,379,447,373 | −38.4% | `51f82206…885efc6` (same) |
+| 100 | 148,510 | 1 | 169,560 | 29,346,382,921 | −38.5% | `2d0efc7b…8919c63` (same) |
+| 200 | 293,071 | 1 | 336,528 | 58,783,543,440 | −38.7% | `852301db…d404d507` (same) |
+
+Retired-node fixture: 3 `deleted` rows, equivalence sha256
+`a1c1951d…cae235b9` (same). Also byte-identical before/after: `--graph`,
+`--at <commit>`, `--as-of`, `--tx-as-of`, and `--repo` invocations.
+
+The saving (~38%) is larger than the second snapshot's inclusive share on the
+main thread (~30%) because each engine also runs background threads (flush,
+persistence) outside that call tree. At 200 commits, background-thread Ir
+(`start_thread`) went 14.61G → 7.32G and main-thread Ir 81.20G → 51.46G.

@@ -26,6 +26,8 @@ pub(crate) mod read_copy;
 pub use aletheiadb::SemanticMatch;
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::compare_semantic_matches;
+#[cfg(all(test, feature = "embedded-aletheiadb"))]
+pub(crate) use aletheiadb::read_snapshot_opens_for_test;
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{EmbeddedAletheiaSink, StoreReadSnapshot};
 #[cfg(feature = "embeddings")]

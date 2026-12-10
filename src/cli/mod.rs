@@ -9226,7 +9226,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             } else {
                 crate::graph_index::Selector::Whole
             };
-            let records = load_records_selected(graph.as_deref(), data_dir.as_deref(), &selector)?;
+            // The plain current-state lookup also reads the retired code
+            // nodes; they come from the same store snapshot as the records.
+            let (records, retired_nodes) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &selector,
+                at.is_none() && as_of.is_none(),
+            )?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let selected = selected.as_deref();
@@ -9299,10 +9306,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     at.map_or_else(
                         || {
                             let recs: &[GraphRecord] = filtered.as_deref().unwrap_or(&records);
-                            let retired_nodes = load_retired_code_nodes_selected(
-                                graph.as_deref(),
-                                data_dir.as_deref(),
-                            )?;
                             query_symbol_all(
                                 recs,
                                 &records,
