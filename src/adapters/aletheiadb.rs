@@ -369,6 +369,9 @@ struct NodeLookupIndex {
     non_temporal: BTreeMap<String, ::aletheiadb::NodeId>,
     single_candidate: BTreeMap<String, ::aletheiadb::NodeId>,
     candidate_counts: BTreeMap<String, usize>,
+    /// Delta-chain markers of the stored `Commit` nodes, for resolving an
+    /// edge endpoint that did not change at the edge's commit.
+    delta_chains: crate::history_delta::DeltaChainIndex,
 }
 
 impl NodeLookupIndex {
@@ -448,6 +451,20 @@ impl NodeLookupIndex {
         {
             return Ok(Some(node_id));
         }
+        // A delta-encoded history stores an unchanged endpoint only at the
+        // commit where it last changed: resolve to the version live at the
+        // edge's commit.
+        if let Some(git_commit) = git_commit
+            && !self.delta_chains.is_empty()
+            && let Some(commits) = self.by_commit.get(record_id)
+            && let Some(live) = self.delta_chains.live_version_at(
+                record_id,
+                git_commit,
+                commits.keys().map(String::as_str),
+            )
+        {
+            return Ok(commits.get(live).map(|candidate| candidate.storage_id));
+        }
         if let Some(node_id) = self.non_temporal.get(record_id).copied() {
             return Ok(Some(node_id));
         }
@@ -460,7 +477,17 @@ impl NodeLookupIndex {
         {
             0 => Ok(None),
             1 => Ok(self.single_candidate.get(record_id).copied()),
-            _ => Err("has multiple temporal observations and no matching edge commit"),
+            // Every stored version observes the same commit: a replay that
+            // wrote the record again (a shifted history window re-roots
+            // its delta chain, so the commit's marker differs). The newest
+            // write at that commit is the endpoint.
+            _ => match self.by_commit.get(record_id) {
+                Some(commits) if commits.len() == 1 => Ok(commits
+                    .values()
+                    .next()
+                    .map(|candidate| candidate.storage_id)),
+                _ => Err("has multiple temporal observations and no matching edge commit"),
+            },
         }
     }
 
@@ -1211,12 +1238,27 @@ impl EmbeddedAletheiaSink {
     /// Returns the latest observation of each node (by `codegraph_id`), all
     /// tombstones, and all edges (deduplicated by `codegraph_id`). The result
     /// mirrors a JSONL graph slice and can be passed directly to the CLI query
-    /// helpers.
+    /// helpers. A delta-encoded `scan-history` ingest is read back as every
+    /// commit's full state
+    /// ([`crate::history_delta::materialize_in_store_order`]), with the
+    /// rebuilt copies in the order a `--graph` read of the same deltas gives.
     ///
     /// # Errors
     ///
     /// Returns an error when the embedded store cannot read a node or edge.
     pub fn read_all_records(&self) -> AdapterResult<Vec<GraphRecord>> {
+        Ok(crate::history_delta::materialize_in_store_order(
+            self.read_all_records_physical()?,
+        ))
+    }
+
+    /// [`Self::read_all_records`] without rebuilding delta-encoded history:
+    /// one record per stored commit observation, as ingested.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedded store cannot read a node or edge.
+    pub fn read_all_records_physical(&self) -> AdapterResult<Vec<GraphRecord>> {
         // active_deleted_ids uses egregore_seq to correctly detect whether a tombstone has
         // been superseded by a later node or edge write (seq comparison beats a simple count).
         let active_tombstoned = self.active_deleted_ids()?;
@@ -3278,6 +3320,21 @@ impl EmbeddedAletheiaSink {
             Some("node") => {
                 let temporal_key =
                     temporal_read_key_from_properties(&record_id, |key| node.get_property(key))?;
+                if let Some(key) = &temporal_key
+                    && let Some(json) = optional_str_property(
+                        error_record_id,
+                        "history_delta_json",
+                        node.get_property("history_delta_json"),
+                    )?
+                {
+                    let payload: crate::ir::HistoryDeltaPayload = serde_json::from_str(&json)
+                        .map_err(|e| {
+                            read_back_error(&record_id, format!("history_delta_json invalid: {e}"))
+                        })?;
+                    self.node_lookup
+                        .delta_chains
+                        .register(&key.git_commit, &payload);
+                }
                 self.node_lookup.insert(record_id, node_id, temporal_key);
                 // Restore the write-sequence high-water mark so a re-opened store
                 // keeps assigning strictly increasing `egregore_seq` to new node
@@ -3378,6 +3435,7 @@ impl EmbeddedAletheiaSink {
             scan_coverage,
             history_replay_window,
             history_replay_tip,
+            history_delta,
             embedding_model,
             text,
             // Issue #191: decision-only fields, bound for exhaustiveness.
@@ -3656,6 +3714,13 @@ impl EmbeddedAletheiaSink {
         {
             builder = builder.insert("history_replay_tip_json", json.as_str());
         }
+        // Per-commit delta marker: persisted beside the tip so a
+        // delta-encoded history store can rebuild each commit's state.
+        if let Some(payload) = history_delta
+            && let Ok(json) = serde_json::to_string(payload.as_ref())
+        {
+            builder = builder.insert("history_delta_json", json.as_str());
+        }
         // Vector-index embedding-model identity (issue #104): the queryable
         // index's producing model, persisted so `eg query semantic` can prove
         // the query embedder shares the index's vector space.
@@ -3839,6 +3904,11 @@ impl EmbeddedAletheiaSink {
         }
 
         let temporal_key = temporal_read_key_from_properties(&id, |key| node.get_property(key))?;
+        if let (Some(key), Some(payload)) = (&temporal_key, record.history_delta()) {
+            self.node_lookup
+                .delta_chains
+                .register(&key.git_commit, payload);
+        }
         self.node_lookup.insert(id.clone(), node_id, temporal_key);
         self.record_handles.insert(id, StoredRecord::Node(node_id));
         Ok(())
@@ -3949,7 +4019,9 @@ impl EmbeddedAletheiaSink {
     #[cfg(feature = "embeddings")]
     pub fn reembed_candidate_nodes(&self) -> AdapterResult<Vec<ReembedNode>> {
         let identity_id = crate::embeddings::embedding_index_identity_id();
-        let records = self.read_all_records()?;
+        // Physical observations: a rebuilt per-commit copy has no node of its
+        // own to carry a vector.
+        let records = self.read_all_records_physical()?;
         let mut nodes = Vec::new();
         for record in &records {
             let GraphRecord::Node { id, temporal, .. } = record else {
@@ -5441,6 +5513,16 @@ impl EmbeddedAletheiaSink {
             .map_err(|e| {
                 read_back_error(record_id, format!("history_replay_tip_json invalid: {e}"))
             })?
+            .map(Box::new),
+            history_delta: optional_str_property(
+                record_id,
+                "history_delta_json",
+                node.get_property("history_delta_json"),
+            )?
+            .as_deref()
+            .map(serde_json::from_str::<crate::ir::HistoryDeltaPayload>)
+            .transpose()
+            .map_err(|e| read_back_error(record_id, format!("history_delta_json invalid: {e}")))?
             .map(Box::new),
             embedding_model: optional_str_property(
                 record_id,

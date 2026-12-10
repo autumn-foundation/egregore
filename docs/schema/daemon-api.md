@@ -370,7 +370,7 @@ JSON, no `ok`/`result` envelope (same shape as the observability endpoints):
     { "name": "drift", "status": "reserved" }
   ],
   "accepted_record_tuples": [
-    { "domain": "codegraph", "kind": "*", "schema_version": 11 }
+    { "domain": "codegraph", "kind": "*", "schema_version": 12 }
   ]
 }
 ```

@@ -154,7 +154,11 @@ use crate::{
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 30;
+/// 30 -> 31: per-commit history deltas. The paired codegraph `SCHEMA_VERSION`
+/// bump 11 -> 12 changes every `codegraph:v<N>:` record ID prefix, so a cache
+/// holding v11 IDs would replay records whose endpoints no longer match
+/// freshly-minted v12 ones.
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 31;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
