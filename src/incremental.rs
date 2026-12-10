@@ -151,10 +151,15 @@ use crate::{
 /// repo-wide pass re-derives resolved `CALLS` edges and diagnostics from
 /// those facts. Older caches would replay the pre-#148 diagnostic record set
 /// and miss the macro symbols and their edges, so they must rebuild.
+/// 30 -> 31: Warden redaction fix for `#[deprecated]` payloads. The note /
+/// `since` text is now redacted before the 256-character bound, so a token the
+/// bound used to cut into an undetectable prefix is now a redaction marker.
+/// A cache written before the fix would replay that raw prefix for a source
+/// file whose bytes did not change, so caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 30;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 31;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
