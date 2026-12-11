@@ -1,3 +1,10 @@
+# `xtask` holds the CI and release tasks (`cargo xtask --help`, ADR 0010).
+# The root package stays the only default member, so a bare `cargo build` or
+# `cargo test` at the root still builds Egregore alone.
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+
 [package]
 name = "aletheia-egregore"
 version = "0.1.0"

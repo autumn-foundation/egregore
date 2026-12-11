@@ -1,0 +1,31 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Egregore's CI and release tasks: `cargo xtask --help` lists them"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Only the smop modules the tasks use. `cli` gives the clap derives through
+# `smop::cli::clap`, `script` the exit codes and the Ctrl-C guard, `hash` the
+# release SHA-256.
+smop = { version = "0.4", default-features = false, features = [
+    "sh",
+    "fs",
+    "path",
+    "cli",
+    "script",
+    "script-signals",
+    "hash",
+] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"
