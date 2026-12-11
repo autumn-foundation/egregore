@@ -47,25 +47,17 @@ jobs:
           echo "NK_TARGET_GRANITEAMX=0" >> "$GITHUB_ENV"
           echo "NK_TARGET_SIERRA=0" >> "$GITHUB_ENV"
           echo "NK_TARGET_DIAMOND=0" >> "$GITHUB_ENV"
+      # Builds `eg --release --locked`, copies it to dist/$ASSET, writes
+      # dist/$ASSET.sha256 in `sha256sum` format and runs `--version` on it.
       - name: Build the release binary and its SHA-256
-        run: |
-          cargo build --release --locked --bin eg
-          mkdir -p dist
-          cp target/release/eg "dist/$ASSET"
-          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
-          ./dist/$ASSET --version
+        run: cargo xtask dist --asset "$ASSET"
       - name: Replace the edge prerelease
         if: github.ref == 'refs/heads/trunk'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete edge --cleanup-tag --yes || true
-          gh release create edge dist/* --prerelease --target "$GITHUB_SHA" \
-            --title "edge" --notes "The newest build of trunk, $GITHUB_SHA. Pin a version release for a fleet that must not change."
+        run: cargo xtask publish edge --sha "$GITHUB_SHA"
       - name: Publish the version release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes "eg $GITHUB_REF_NAME for Linux x86_64."
+        run: cargo xtask publish version --tag "$GITHUB_REF_NAME"

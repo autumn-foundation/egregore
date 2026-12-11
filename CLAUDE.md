@@ -96,15 +96,15 @@ These hold across every surface; the per-command docs say how each lane honors t
 Run these before claiming implementation work is done:
 
 ```powershell
-cargo fmt --all
-cargo test --all-targets
-cargo test --all-targets --no-default-features
-cargo test --all-targets --features nova
-cargo test --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
+cargo xtask fmt --fix        # cargo fmt --all
+cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
+cargo xtask test             # cargo test --all-targets for all four feature configs
+cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
 ```
 
-CI (`.github/workflows/ci.yml`) runs this same matrix on every pull request and every push to trunk: a fast fmt + clippy job, and a test-config matrix (default, `--no-default-features`, `--features nova`, `--all-features`) on `ubuntu-latest`. Running the matrix locally remains the pre-push practice — CI is the backstop, not a substitute.
+Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
+
+CI (`.github/workflows/ci.yml`) runs these same tasks on every pull request and every push to trunk: `cargo xtask lint`, `cargo xtask test --config <name>` for each of the four configs, `cargo xtask query-latency` and `cargo xtask query-budget`, on `ubuntu-latest`. `release.yml` runs `cargo xtask dist` and `cargo xtask publish`. A new CI step is a task in `xtask/src`, not inline shell in a workflow. Running the matrix locally remains the pre-push practice — CI is the backstop, not a substitute.
 
 For ingestion work, also test against a temporary AletheiaDB data dir before touching the shared memory store.
 

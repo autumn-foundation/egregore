@@ -72,8 +72,8 @@ The gate is enforced two ways:
    others use cheap `--source graph --samples 1` profiles or the
    pre-measurement validation path.
 2. The dedicated `query-latency` CI job (`.github/workflows/ci.yml`), which
-   builds once and runs the complete two-source gate —
-   `./target/debug/egregore audit query-latency` — on the reference machine
+   runs `cargo xtask query-latency`: one release build, then the complete
+   two-source gate (`./target/release/egregore audit query-latency`) on the reference machine
    class (`ubuntu-latest`). This is the authoritative budget enforcement:
    the full 11-samples-per-source measurement on every push/PR.
 

@@ -112,8 +112,9 @@ The gate is enforced two ways:
    the JSON error envelope, and the end-state test
    (`scaling_gate_passes_on_reference_corpus`) holds the 2x ceiling.
 2. The dedicated `query-budget` CI job (`.github/workflows/ci.yml`), which
-   installs ripgrep, builds once, and runs the complete manifest-default
-   gate — `./target/debug/egregore audit query-budget` — on the reference
+   installs ripgrep and runs `cargo xtask query-budget`: one debug build,
+   then the complete manifest-default gate
+   (`./target/debug/egregore audit query-budget`) on the reference
    machine class (`ubuntu-latest`). This is the authoritative scaling
    enforcement on every push/PR.
 

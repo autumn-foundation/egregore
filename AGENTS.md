@@ -43,12 +43,12 @@ Egregore links `AletheiaDB` 0.2.0. Storage-substrate change only — record IDs,
 Run these before claiming implementation work is done:
 
 ```powershell
-cargo fmt --all
-cargo test --all-targets
-cargo test --all-targets --no-default-features
-cargo test --all-targets --features nova
-cargo test --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
+cargo xtask fmt --fix        # cargo fmt --all
+cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
+cargo xtask test             # cargo test --all-targets for all four feature configs
+cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
 ```
+
+Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
 
 For ingestion work, also test against a temporary AletheiaDB data dir before touching the shared memory store.
