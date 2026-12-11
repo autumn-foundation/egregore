@@ -86,6 +86,7 @@ mod log_deltas;
 mod manifest_deps;
 mod memory;
 mod memory_audit;
+mod near_clones;
 mod orientation;
 mod origin;
 mod output;
@@ -229,6 +230,7 @@ pub(crate) use log_deltas::*;
 pub(crate) use manifest_deps::*;
 pub(crate) use memory::*;
 pub(crate) use memory_audit::*;
+pub(crate) use near_clones::*;
 pub(crate) use orientation::*;
 pub(crate) use origin::*;
 pub(crate) use output::*;
@@ -2442,6 +2444,54 @@ pub(crate) enum QuerySubcommand {
         /// Dependent files listed per row (0..=50).
         #[arg(long, default_value_t = query::LOAD_BEARING_DEFAULT_DEPENDENTS_PER_ROW)]
         dependents_per_row: usize,
+        /// Force the HEAD-anchored view (the default over a scan-history
+        /// store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Pair Rust functions whose bodies are almost the same: the renamed or
+    /// lightly edited copies that `eg query clones` (exact bodies only) cannot
+    /// see. Similarity is the exact Jaccard index of 5-token shingle sets over
+    /// Tree-sitter leaf tokens of the comment-stripped body;
+    /// `--rename-insensitive` abstracts identifiers and literals first.
+    /// Byte-identical pairs are counted, not listed. HEAD-anchored by default
+    /// over a scan-history store. Rows are leads, never proof. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/near-clones.md`.
+    ///
+    /// Exit codes: 0 answer (an empty pair list included); 1 out-of-range
+    /// bound or conflicting corpus flags; 2 no live Rust function or method
+    /// in scope (`no_match`).
+    NearClones {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict compared symbols to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Restrict compared symbols to paths at or under this repo-relative prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Report pairs at or above this similarity, in percent (50..=100).
+        #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_MIN_SIMILARITY)]
+        min_similarity: u32,
+        /// Skip bodies with fewer tokens than this (10..=100000).
+        #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_MIN_TOKENS)]
+        min_tokens: usize,
+        /// Abstract identifiers to `$id` and literals to `$lit` before comparing.
+        #[arg(long)]
+        rename_insensitive: bool,
+        /// Maximum pairs (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_LIMIT)]
+        limit: usize,
         /// Force the HEAD-anchored view (the default over a scan-history
         /// store; mutually exclusive with --all-history).
         #[arg(long)]
@@ -9747,6 +9797,32 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 dependents_per_row,
             };
             query_load_bearing_cmd(&records, &index, &options, at_head, all_history, format)
+        }
+        QuerySubcommand::NearClones {
+            graph,
+            data_dir,
+            repo,
+            under,
+            min_similarity,
+            min_tokens,
+            rename_insensitive,
+            limit,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::NearClonesOptions {
+                repo_scope: selected.as_deref(),
+                under: under.as_deref(),
+                min_similarity_percent: min_similarity,
+                min_tokens,
+                limit,
+                rename_insensitive,
+            };
+            query_near_clones_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::Drift {
             graph,

@@ -30,7 +30,7 @@ impl From<LoadBearingBy> for query::LoadBearingSort {
 
 /// Prints the `invalid_limit` diagnostic on stdout and exits 1 when a bound
 /// is out of range.
-fn check_bound(flag: &str, value: usize, min: usize, max: usize) {
+pub(super) fn check_bound(flag: &str, value: usize, min: usize, max: usize) {
     if (min..=max).contains(&value) {
         return;
     }

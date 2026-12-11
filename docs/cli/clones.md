@@ -11,7 +11,8 @@ the same normalization the scan pipeline stamps into symbol summaries, issue
 the deterministic counterpart to the fuzzy embedding-similarity lane
 (`eg query semantic`, #154): no threshold, no similarity score — a body is
 either byte-identical after normalization or it is not, so no guess is ever
-presented as a clone.
+presented as a clone. For renamed or lightly edited copies, see
+[`eg query near-clones`](near-clones.md).
 
 Each member is reported with its existing citable handle (record ID,
 repo-relative file path, span, qualified name). **No raw source body is
