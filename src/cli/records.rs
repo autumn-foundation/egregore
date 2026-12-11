@@ -183,37 +183,64 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
     }
 }
 
-/// [`load_retired_code_nodes_from_db`] for the store [`load_records_selected`]
-/// reads (same `egregore.toml` fallback); empty for a `--graph` file, whose
-/// lines already carry every retired node.
-pub(crate) fn load_retired_code_nodes_selected(
+/// [`load_records_selected`] plus, when `want_retired`, the retired code-graph
+/// nodes of the same store (see `EmbeddedAletheiaSink::read_retired_code_nodes`):
+/// the last version of each code record a working-tree refresh deleted, which
+/// the serving read drops.
+///
+/// Over `--data-dir` both reads come from ONE private store snapshot, so the
+/// answer costs one store copy and one engine open, and the two halves can
+/// never disagree about which store state they describe. A `--graph` file's
+/// lines already carry every retired node, so it returns none.
+pub(crate) fn load_records_with_retired_selected(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
-) -> Result<Vec<GraphRecord>> {
-    if graph.is_some() {
-        return Ok(Vec::new());
-    }
+    selector: &crate::graph_index::Selector,
+    want_retired: bool,
+) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
+    // Same `egregore.toml` fallback as [`load_records_selected`].
     let config_dir = config_data_dir();
-    data_dir
-        .or(config_dir.as_deref())
-        .map_or_else(|| Ok(Vec::new()), load_retired_code_nodes_from_db)
+    let data_dir = match (graph, data_dir) {
+        (None, None) => config_dir.as_deref(),
+        (_, data_dir) => data_dir,
+    };
+    match (graph, data_dir) {
+        (Some(path), None) => Ok((
+            load_records_from_jsonl_selected(path, selector)?,
+            Vec::new(),
+        )),
+        (None, Some(dir)) => load_records_with_retired_from_db(dir, want_retired),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("provide only one of --graph or --data-dir, not both")
+        }
+        (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+    }
 }
 
-/// Reads the retired code-graph nodes of an embedded store (see
-/// `EmbeddedAletheiaSink::read_retired_code_nodes`): the last version of each
-/// code record a working-tree refresh deleted, which the serving read drops.
-pub(crate) fn load_retired_code_nodes_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> {
+/// `--data-dir` half of [`load_records_with_retired_selected`].
+fn load_records_with_retired_from_db(
+    data_dir: &Path,
+    want_retired: bool,
+) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_retired_code_nodes()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        let retired = if want_retired {
+            sink.read_retired_code_nodes()
+                .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?
+        } else {
+            Vec::new()
+        };
+        Ok((records, retired))
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, want_retired);
         anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
     }
 }
@@ -494,5 +521,123 @@ pub(crate) fn load_evidence_freshness_records(
             anyhow::bail!("provide only one of --graph or --data-dir, not both")
         }
         (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+    }
+}
+
+#[cfg(all(test, feature = "embedded-aletheiadb"))]
+mod tests {
+    use super::*;
+    use crate::adapters::GraphSink;
+    use crate::adapters::read_snapshot_opens_for_test;
+    use crate::graph_index::Selector;
+    use crate::ir::{SourceSpan, stable_id};
+
+    fn symbol(id: &str, name: &str) -> GraphRecord {
+        GraphRecord::symbol(
+            id.to_owned(),
+            "function",
+            "src/lib.rs".to_owned(),
+            SourceSpan {
+                start_byte: 0,
+                end_byte: 10,
+                start_line: 1,
+                end_line: 1,
+                start_column: None,
+                end_column: None,
+            },
+            name.to_owned(),
+            format!("fn {name}"),
+        )
+    }
+
+    /// A store holding one live symbol and one symbol a tombstone retired.
+    fn store_with_retired_symbol(data_dir: &Path) -> (String, String) {
+        let live = stable_id(&["node", "symbol", "src/lib.rs", "stays"]);
+        let retired = stable_id(&["node", "symbol", "src/lib.rs", "goes"]);
+        let mut sink = EmbeddedAletheiaSink::open(data_dir).expect("store opens");
+        sink.write_record(&symbol(&live, "stays"))
+            .expect("live symbol writes");
+        sink.write_record(&symbol(&retired, "goes"))
+            .expect("retired symbol writes");
+        sink.write_record(&GraphRecord::Tombstone {
+            id: stable_id(&["tombstone", &retired, "refresh"]),
+            schema_version: crate::ir::SCHEMA_VERSION,
+            deleted_id: retired.clone(),
+            summary: "retired by refresh".to_owned(),
+            producer: None,
+        })
+        .expect("tombstone writes");
+        (live, retired)
+    }
+
+    /// `query symbol --data-dir` reads its records AND the retired code
+    /// nodes from ONE private store snapshot: one copy, one engine open, per
+    /// answer — and both reads return exactly what two separate snapshots
+    /// of the same store returned.
+    #[test]
+    fn records_and_retired_nodes_come_from_one_snapshot() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let data_dir = temp.path().join("store");
+        let (live, retired) = store_with_retired_symbol(&data_dir);
+
+        let expected_records = load_records_from_db(&data_dir).expect("records load");
+        let expected_retired = EmbeddedAletheiaSink::open_read_snapshot(&data_dir)
+            .expect("snapshot opens")
+            .read_retired_code_nodes()
+            .expect("retired nodes read");
+        assert!(expected_records.iter().any(|r| r.id() == live));
+        assert!(expected_retired.iter().any(|r| r.id() == retired));
+
+        let before = read_snapshot_opens_for_test();
+        let (records, retired_nodes) =
+            load_records_with_retired_selected(None, Some(&data_dir), &Selector::Whole, true)
+                .expect("combined load");
+        assert_eq!(
+            read_snapshot_opens_for_test() - before,
+            1,
+            "one snapshot per answer"
+        );
+        assert_eq!(records, expected_records);
+        assert_eq!(retired_nodes, expected_retired);
+    }
+
+    /// Lanes that never read retired nodes (`--at`, `--as-of`) skip that
+    /// read, and still open the store once.
+    #[test]
+    fn retired_read_is_skipped_when_not_wanted() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let data_dir = temp.path().join("store");
+        store_with_retired_symbol(&data_dir);
+
+        let expected_records = load_records_from_db(&data_dir).expect("records load");
+        let before = read_snapshot_opens_for_test();
+        let (records, retired_nodes) =
+            load_records_with_retired_selected(None, Some(&data_dir), &Selector::Whole, false)
+                .expect("combined load");
+        assert_eq!(read_snapshot_opens_for_test() - before, 1);
+        assert_eq!(records, expected_records);
+        assert!(retired_nodes.is_empty());
+    }
+
+    /// A `--graph` file already carries every retired node on its own
+    /// lines, so the combined load returns none and opens no store.
+    #[test]
+    fn graph_file_load_has_no_retired_nodes_and_opens_no_store() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let graph = temp.path().join("graph.jsonl");
+        let record = symbol(&stable_id(&["node", "symbol", "src/lib.rs", "f"]), "f");
+        fs::write(
+            &graph,
+            format!("{}\n", serde_json::to_string(&record).expect("serialize")),
+        )
+        .expect("graph writes");
+
+        let before = read_snapshot_opens_for_test();
+        let (records, retired_nodes) =
+            load_records_with_retired_selected(Some(&graph), None, &Selector::Whole, true)
+                .expect("combined load");
+        assert_eq!(read_snapshot_opens_for_test(), before);
+        assert_eq!(records, vec![record]);
+        assert!(retired_nodes.is_empty());
     }
 }

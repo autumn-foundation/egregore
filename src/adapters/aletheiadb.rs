@@ -480,6 +480,20 @@ impl NodeLookupIndex {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Read snapshots this thread opened ([`EmbeddedAletheiaSink::open_read_snapshot`]).
+    /// Each one is a full store copy plus an engine open, so tests use it as
+    /// the per-answer store round-trip counter.
+    static READ_SNAPSHOT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of read snapshots the current thread has opened (test-only).
+#[cfg(test)]
+pub fn read_snapshot_opens_for_test() -> usize {
+    READ_SNAPSHOT_OPENS.with(std::cell::Cell::get)
+}
+
 /// A read-only [`EmbeddedAletheiaSink`] over a private copy of a store,
 /// from [`EmbeddedAletheiaSink::open_read_snapshot`]. Dereferences to the
 /// sink; dropping it closes the sink, then removes the copy.
@@ -593,6 +607,8 @@ impl EmbeddedAletheiaSink {
     pub(crate) fn open_read_snapshot(
         data_dir: impl AsRef<Path>,
     ) -> AdapterResult<StoreReadSnapshot> {
+        #[cfg(test)]
+        READ_SNAPSHOT_OPENS.with(|opens| opens.set(opens.get() + 1));
         let (copy, root) = copy_store_for_read(data_dir.as_ref())?;
         let sink = Self::open_inner(&root, None)?;
         Ok(StoreReadSnapshot { sink, _copy: copy })

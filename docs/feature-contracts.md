@@ -1501,7 +1501,9 @@ anchor now treats a code tombstone written after a symbol's last version as
 retiring it, so `deps`/`path`/`context` see it as absent while `--at`/`--as-of`
 are unchanged. Embedded stores drop tombstoned nodes from the serving read, so
 the lane reads them back via `EmbeddedAletheiaSink::read_retired_code_nodes`
-(`codegraph:` only; evicted records never surface). `eg query lifeline` now
+(`codegraph:` only; evicted records never surface), from the same private
+store snapshot as the records: one store copy and one engine open per answer
+(Ledger, `docs/perf/query-symbol-baselines.md`). `eg query lifeline` now
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
