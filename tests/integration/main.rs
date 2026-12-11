@@ -80,6 +80,7 @@ mod history;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;
+mod history_source_memo;
 mod history_streaming;
 mod history_window;
 mod identity;
