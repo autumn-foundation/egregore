@@ -95,8 +95,12 @@ mark from the attribute items immediately preceding the item declaration
 
 When the attribute carries `since` and/or `note`, those values are surfaced
 **verbatim** as bounded strings: at most 256 characters (`ir::MAX_DEPRECATION_STRING_LEN`),
-a verbatim prefix with no truncation marker synthesized, passed through
-redaction policy v1 exactly like issue #124 doc facts. Absent fields use the
+a verbatim prefix with no truncation marker synthesized. The full decoded
+value is passed through redaction policy v1 exactly like issue #124 doc facts
+**before** the bound is applied, so the 256-character cut can never leave a
+partial secret (a token prefix too short for its detector) in the graph.
+The incremental cache was bumped (`CACHE_SCHEMA_VERSION` 30 → 31) with this
+ordering fix so `eg refresh` cannot replay a pre-fix cached prefix. Absent fields use the
 documented absent-value rule — `null` in JSON, `-` in text — **never**
 fabricated text.
 
