@@ -84,7 +84,7 @@ pub(crate) fn query_task_ready_cmd(records: &[GraphRecord], format: OutputFormat
 }
 
 fn print_task_ready_text(report: &crate::query::TaskReadyReport) {
-    println!(
+    text_line!(
         "task-ready: {} ready, {} blocked, {} author-blocked ({} tasks, {} dependency edges)",
         report.counts.ready,
         report.counts.blocked,
@@ -92,30 +92,32 @@ fn print_task_ready_text(report: &crate::query::TaskReadyReport) {
         report.counts.tasks,
         report.counts.dependency_edges
     );
-    println!("{TASK_READY_DISCLAIMER}");
+    text_line!("{TASK_READY_DISCLAIMER}");
     if !report.ready.is_empty() {
-        println!("\nREADY");
+        println!();
+        text_line!("READY");
         for row in &report.ready {
-            println!(
+            text_line!(
                 "  {}  [{}] {}",
                 row.record_id,
                 row.status,
                 row.title.as_deref().unwrap_or("(untitled)")
             );
             if let Some(handle) = row.source_handle.as_deref() {
-                println!("    {handle}");
+                text_line!("    {handle}");
             }
         }
     }
     if !report.blocked.is_empty() {
-        println!("\nBLOCKED");
+        println!();
+        text_line!("BLOCKED");
         for row in &report.blocked {
             let cycle_mark = if row.in_cycle {
                 " [in dependency cycle]"
             } else {
                 ""
             };
-            println!(
+            text_line!(
                 "  {}  [{}]{cycle_mark} {}",
                 row.task.record_id,
                 row.task.status,
@@ -124,7 +126,7 @@ fn print_task_ready_text(report: &crate::query::TaskReadyReport) {
             for unmet in &row.unmet_dependencies {
                 match unmet.resolution {
                     crate::query::UnmetResolution::Resolved => {
-                        println!(
+                        text_line!(
                             "    blocked by {} [{}] {}",
                             unmet.record_id.as_deref().unwrap_or("?"),
                             unmet.status.as_deref().unwrap_or("unknown"),
@@ -132,14 +134,14 @@ fn print_task_ready_text(report: &crate::query::TaskReadyReport) {
                         );
                     }
                     crate::query::UnmetResolution::Unresolved => {
-                        println!(
+                        text_line!(
                             "    blocked by unknown task '{}' (declared in {})",
                             unmet.declared_local_id.as_deref().unwrap_or("?"),
                             unmet.source_handle.as_deref().unwrap_or("?")
                         );
                     }
                     crate::query::UnmetResolution::TargetAbsent => {
-                        println!(
+                        text_line!(
                             "    blocked by absent record {}",
                             unmet.record_id.as_deref().unwrap_or("?")
                         );
@@ -149,12 +151,14 @@ fn print_task_ready_text(report: &crate::query::TaskReadyReport) {
         }
     }
     if !report.diagnostics.is_empty() {
-        println!("\nDIAGNOSTICS");
+        println!();
+        text_line!("DIAGNOSTICS");
         for diag in &report.diagnostics {
-            println!("  [{}] {}", diag.code.code_as_str(), diag.message);
+            text_line!("  [{}] {}", diag.code.code_as_str(), diag.message);
         }
     }
     if report.ready.is_empty() && report.blocked.is_empty() && report.author_blocked.is_empty() {
-        println!("\nno dispatch candidates");
+        println!();
+        text_line!("no dispatch candidates");
     }
 }

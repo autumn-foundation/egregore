@@ -122,7 +122,7 @@ const fn reason_description(reason: NotReadyReason) -> &'static str {
 
 fn print_task_evidence_gate_text(report: &crate::query::TaskEvidenceGateReport) {
     let verdict = if report.ready { "READY" } else { "NOT READY" };
-    println!(
+    text_line!(
         "task-evidence-gate: {} [{}] {} — {verdict} ({}/{} criteria satisfied)",
         report.task.record_id,
         report.task.status.as_deref().unwrap_or("unknown"),
@@ -130,24 +130,26 @@ fn print_task_evidence_gate_text(report: &crate::query::TaskEvidenceGateReport) 
         report.counts.satisfied,
         report.counts.criteria,
     );
-    println!("{TASK_EVIDENCE_GATE_DISCLAIMER}");
+    text_line!("{TASK_EVIDENCE_GATE_DISCLAIMER}");
     if report.criteria.is_empty() {
-        println!("\nno acceptance criteria: nothing to gate on");
+        println!();
+        text_line!("no acceptance criteria: nothing to gate on");
         return;
     }
-    println!("\nCRITERIA");
+    println!();
+    text_line!("CRITERIA");
     for row in &report.criteria {
         let mark = if row.satisfied { "ok  " } else { "FAIL" };
         let ordinal = row
             .ordinal
             .map_or_else(|| "?".to_owned(), |n| n.to_string());
-        println!(
+        text_line!(
             "  [{mark}] {} (criterion {ordinal}): {}",
             row.record_id,
             row.text.as_deref().unwrap_or("(no text)")
         );
         if let Some(reason) = row.not_ready_reason {
-            println!(
+            text_line!(
                 "         reason: {} — {}",
                 reason.as_str(),
                 reason_description(reason)
@@ -155,7 +157,7 @@ fn print_task_evidence_gate_text(report: &crate::query::TaskEvidenceGateReport) 
         }
         for item in &row.evidence {
             let pass = if item.pass { "pass" } else { "FAIL" };
-            println!(
+            text_line!(
                 "         [{pass}] {} [{}] status={} freshness={}",
                 item.record_id,
                 item.verification_kind,
@@ -166,7 +168,7 @@ fn print_task_evidence_gate_text(report: &crate::query::TaskEvidenceGateReport) 
                 let span = citation
                     .span
                     .map_or_else(String::new, |s| format!(":{}-{}", s.start_line, s.end_line));
-                println!(
+                text_line!(
                     "           cites {}{} ({}) — {}",
                     citation.repo_relative_path.as_deref().unwrap_or("?"),
                     span,

@@ -183,7 +183,7 @@ fn print_brief_text(
 /// Header plus the working-set rows: changed files, changed symbols,
 /// unindexed paths, and source facts.
 fn print_working_set_rows(brief: &query::WorkingSetBrief<'_>, staged_only: bool) {
-    println!(
+    text_line!(
         "working set{}: {} changed files, {} changed symbols, {} unindexed paths",
         if staged_only { " (staged only)" } else { "" },
         brief.changed_files.len(),
@@ -191,7 +191,7 @@ fn print_working_set_rows(brief: &query::WorkingSetBrief<'_>, staged_only: bool)
         brief.unindexed.len(),
     );
     for file in &brief.changed_files {
-        println!(
+        text_line!(
             "  {} {} ({}, {} hunks, {} lines)",
             file.status,
             file.path,
@@ -205,18 +205,21 @@ fn print_working_set_rows(brief: &query::WorkingSetBrief<'_>, staged_only: bool)
             || "no span".to_owned(),
             |s| format!("{}-{}", s.start_line, s.end_line),
         );
-        println!(
+        text_line!(
             "  symbol {} {} @ {}:{}",
-            symbol.record_id, symbol.name, symbol.path, span,
+            symbol.record_id,
+            symbol.name,
+            symbol.path,
+            span,
         );
     }
     for unindexed in &brief.unindexed {
-        println!("  unindexed {} {}", unindexed.status, unindexed.path);
+        text_line!("  unindexed {} {}", unindexed.status, unindexed.path);
     }
 
-    println!("source facts ({}):", brief.source_facts.len());
+    text_line!("source facts ({}):", brief.source_facts.len());
     for fact in &brief.source_facts {
-        println!(
+        text_line!(
             "  {} {} {}",
             fact.record_id,
             fact.kind,
@@ -229,7 +232,7 @@ fn print_working_set_rows(brief: &query::WorkingSetBrief<'_>, staged_only: bool)
 /// domain-absent/entity-absent marks.
 fn print_evidence_sections(brief: &query::WorkingSetBrief<'_>) {
     let failures = &brief.failure_context;
-    println!(
+    text_line!(
         "prior failures: {} runtime, {} agent {}",
         failures.runtime_failures.len(),
         failures.agent_failures.len(),
@@ -239,7 +242,7 @@ fn print_evidence_sections(brief: &query::WorkingSetBrief<'_>) {
         ),
     );
 
-    println!(
+    text_line!(
         "observations ({}): {}",
         brief.observations.len(),
         empty_mark(
@@ -248,13 +251,13 @@ fn print_evidence_sections(brief: &query::WorkingSetBrief<'_>) {
         ),
     );
     for obs in &brief.observations {
-        println!(
+        text_line!(
             "  {} {}",
             obs.record_id,
             obs.provenance_handle.as_deref().unwrap_or(""),
         );
     }
-    println!(
+    text_line!(
         "decisions ({}): {}",
         brief.decisions.len(),
         empty_mark(
@@ -263,7 +266,7 @@ fn print_evidence_sections(brief: &query::WorkingSetBrief<'_>) {
         ),
     );
     for decision in &brief.decisions {
-        println!(
+        text_line!(
             "  {} {}",
             decision.record_id,
             decision.provenance_handle.as_deref().unwrap_or(""),
@@ -274,7 +277,7 @@ fn print_evidence_sections(brief: &query::WorkingSetBrief<'_>) {
 /// In-flight tasks, verification evidence, drift warnings, store coverage,
 /// and the staleness marker.
 fn print_state_sections(brief: &query::WorkingSetBrief<'_>, staleness: &FreshnessReport) {
-    println!(
+    text_line!(
         "in-flight tasks ({}): {}",
         brief.in_flight_tasks.len(),
         empty_mark(
@@ -283,14 +286,14 @@ fn print_state_sections(brief: &query::WorkingSetBrief<'_>, staleness: &Freshnes
         ),
     );
     for task in &brief.in_flight_tasks {
-        println!(
+        text_line!(
             "  {} {} {}",
             task.record_id,
             task.kind,
             task.status.unwrap_or(""),
         );
     }
-    println!(
+    text_line!(
         "verification evidence ({}): {}",
         brief.verification_evidence.len(),
         empty_mark(
@@ -298,7 +301,7 @@ fn print_state_sections(brief: &query::WorkingSetBrief<'_>, staleness: &Freshnes
             brief.store_coverage.verification,
         ),
     );
-    println!(
+    text_line!(
         "drift warnings ({}): {}",
         brief.drift_warnings.len(),
         empty_mark(
@@ -307,13 +310,15 @@ fn print_state_sections(brief: &query::WorkingSetBrief<'_>, staleness: &Freshnes
         ),
     );
     for warning in &brief.drift_warnings {
-        println!(
+        text_line!(
             "  {} -> {} score {:.4}",
-            warning.record_id, warning.target_record_id, warning.score,
+            warning.record_id,
+            warning.target_record_id,
+            warning.score,
         );
     }
     let coverage = &brief.store_coverage;
-    println!(
+    text_line!(
         "store coverage: code_graph={} agent_memory={} project={} artifact={} verification={}",
         coverage.code_graph,
         coverage.agent_memory,
@@ -321,5 +326,5 @@ fn print_state_sections(brief: &query::WorkingSetBrief<'_>, staleness: &Freshnes
         coverage.artifact,
         coverage.verification,
     );
-    println!("staleness: {} — {}", staleness.freshness, staleness.message);
+    text_line!("staleness: {} — {}", staleness.freshness, staleness.message);
 }

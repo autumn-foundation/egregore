@@ -101,14 +101,14 @@ pub(crate) fn query_task_overlap_cmd(
 
 fn print_task_overlap_text(report: &crate::query::TaskOverlapReport, status_filter: &[String]) {
     if report.zero_overlaps {
-        println!(
+        text_line!(
             "task-overlap: zero overlapping in-flight task pairs ({} in-flight of {} tasks; statuses: {})",
             report.counts.in_flight_tasks,
             report.counts.tasks,
             status_filter.join(",")
         );
     } else {
-        println!(
+        text_line!(
             "task-overlap: {} overlapping pair(s) across {} in-flight tasks ({} tasks total; statuses: {})",
             report.counts.pairs,
             report.counts.in_flight_tasks,
@@ -116,19 +116,20 @@ fn print_task_overlap_text(report: &crate::query::TaskOverlapReport, status_filt
             status_filter.join(",")
         );
     }
-    println!("{TASK_OVERLAP_DISCLAIMER}");
+    text_line!("{TASK_OVERLAP_DISCLAIMER}");
     if !report.pairs.is_empty() {
-        println!("\nOVERLAPPING PAIRS (inspection leads)");
+        println!();
+        text_line!("OVERLAPPING PAIRS (inspection leads)");
         for pair in &report.pairs {
             let a = &pair.task_a;
             let b = &pair.task_b;
-            println!(
+            text_line!(
                 "  {} [{}] {}",
                 a.record_id,
                 a.status,
                 a.source_handle.as_deref().unwrap_or("-")
             );
-            println!(
+            text_line!(
                 "  {} [{}] {}",
                 b.record_id,
                 b.status,
@@ -145,7 +146,7 @@ fn print_task_overlap_text(report: &crate::query::TaskOverlapReport, status_filt
                     .as_deref()
                     .map(|p| format!(" {p}"))
                     .unwrap_or_default();
-                println!(
+                text_line!(
                     "    shared: {} ({}{}){} [{}]",
                     handle.record_id,
                     handle.kind,
@@ -157,9 +158,10 @@ fn print_task_overlap_text(report: &crate::query::TaskOverlapReport, status_filt
         }
     }
     if !report.diagnostics.is_empty() {
-        println!("\nDIAGNOSTICS");
+        println!();
+        text_line!("DIAGNOSTICS");
         for diag in &report.diagnostics {
-            println!(
+            text_line!(
                 "  [{}] {}: {}",
                 diag.code.code_as_str(),
                 diag.task_record_id.as_deref().unwrap_or("-"),

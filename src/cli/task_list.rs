@@ -94,13 +94,13 @@ pub(crate) fn query_task_list_cmd(
 
 fn print_task_list_text(report: &crate::query::TaskListReport, status_filter: &[String]) {
     if report.zero_matches {
-        println!(
+        text_line!(
             "task-list: zero matching tasks ({} tasks total; statuses: {})",
             report.counts.tasks,
             status_filter.join(",")
         );
     } else {
-        println!(
+        text_line!(
             "task-list: {} matching task(s) in {} status group(s) ({} tasks total; statuses: {})",
             report.counts.matched,
             report.groups.len(),
@@ -108,11 +108,11 @@ fn print_task_list_text(report: &crate::query::TaskListReport, status_filter: &[
             status_filter.join(",")
         );
     }
-    println!("{TASK_LIST_DISCLAIMER}");
+    text_line!("{TASK_LIST_DISCLAIMER}");
     for group in &report.groups {
-        println!("[{}]", group.status);
+        text_line!("[{}]", group.status);
         for row in &group.tasks {
-            println!(
+            text_line!(
                 "  {}  {}  {}  {}",
                 row.record_id,
                 row.source_kind.as_deref().unwrap_or("-"),
