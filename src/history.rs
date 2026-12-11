@@ -925,14 +925,14 @@ pub fn scan_repository_history_resumed(
     }
     graph.push(stamp.node);
 
-    let mut manifest_outcome_memo: BTreeMap<String, ManifestParseOutcome> = BTreeMap::new();
+    let mut memo = ReplayMemo::default();
     for commit in &new_commits {
         replay_commit(
             repo_root,
             &repository_id,
             commit,
             None,
-            &mut manifest_outcome_memo,
+            &mut memo,
             &mut graph,
         )?;
     }
@@ -1113,7 +1113,7 @@ fn replay_commit(
     repository_id: &str,
     commit: &GitCommit,
     replayed_shas: Option<&BTreeSet<String>>,
-    manifest_outcome_memo: &mut BTreeMap<String, ManifestParseOutcome>,
+    memo: &mut ReplayMemo,
     graph: &mut Graph,
 ) -> Result<()> {
     let commit_id = replay_commit_node(repository_id, commit, replayed_shas, graph);
@@ -1130,7 +1130,7 @@ fn replay_commit(
         commit,
         &change_ids_by_path,
         &commit_id,
-        manifest_outcome_memo,
+        memo,
         graph,
     )?;
     replay_commit_cross_file_passes(
@@ -1148,7 +1148,7 @@ fn replay_commit(
         &deleted_paths,
         commit_attribution_start,
         commit_records_start,
-        manifest_outcome_memo,
+        &mut memo.manifests,
         graph,
     )?;
     Ok(())
@@ -1273,7 +1273,7 @@ fn replay_commit_sources(
     commit: &GitCommit,
     change_ids_by_path: &BTreeMap<String, String>,
     commit_id: &str,
-    manifest_outcome_memo: &mut BTreeMap<String, ManifestParseOutcome>,
+    memo: &mut ReplayMemo,
     graph: &mut Graph,
 ) -> Result<(
     BTreeMap<String, crate::languages::cross_file::FileFacts>,
@@ -1286,31 +1286,33 @@ fn replay_commit_sources(
         repo_root,
         &commit.sha,
         &commit_tree.manifests,
-        &mut *manifest_outcome_memo,
+        &mut memo.manifests,
     );
     // Records pushed from here on belong to this commit's replayed tree.
     let commit_records_start = graph.records().len();
-    for path in &commit_tree.sources {
-        let bytes = git_blob_bytes(repo_root, &commit.sha, path)?;
-        let Ok(source) = std::str::from_utf8(&bytes) else {
-            replay_non_utf8_diagnostic(repository_id, commit, path, graph);
-            continue;
+    // Entries for paths this tree no longer has are dropped as the memo
+    // advances, so it holds at most one tree's extractions.
+    let mut previous = std::mem::take(&mut memo.sources);
+    for (path, oid) in &commit_tree.sources {
+        let extraction = match previous.remove(path) {
+            Some((memo_oid, extraction)) if memo_oid == *oid => extraction,
+            _ => extract_committed_blob(repo_root, repository_id, commit, path)?,
         };
-        let source_file = SourceFile {
-            path: repo_root.join(path),
-            repo_relative_path: path.clone(),
-        };
-        // A wholly unparseable blob (the extractor's parse root is not the
-        // language's file root — e.g. a committed starter template) is
-        // skipped with the same deterministic diagnostic class as a
-        // non-UTF-8 blob, never an abort of the whole replay.
-        let (records, facts) = match scan_source_text_records(&source_file, source, repository_id) {
-            Ok(outcome) => outcome,
-            Err(CodegraphError::Parse { .. }) => {
+        let entry = memo
+            .sources
+            .entry(path.clone())
+            .or_insert_with(|| (oid.clone(), extraction));
+        let (records, facts) = match &entry.1 {
+            BlobExtraction::Extracted(extracted) => (&extracted.0, &extracted.1),
+            BlobExtraction::NonUtf8 => {
+                replay_non_utf8_diagnostic(repository_id, commit, path, graph);
+                continue;
+            }
+            BlobExtraction::Unparseable => {
                 replay_unparseable_diagnostic(repository_id, commit, path, graph);
                 continue;
             }
-            Err(CodegraphError::SyntaxTooDeep { .. }) => {
+            BlobExtraction::SyntaxTooDeep => {
                 replay_skip_diagnostic(
                     repository_id,
                     commit,
@@ -1321,14 +1323,13 @@ fn replay_commit_sources(
                 );
                 continue;
             }
-            Err(error) => return Err(error),
         };
         if !facts.is_empty() {
-            facts_by_file.insert(path.clone(), facts);
+            facts_by_file.insert(path.clone(), facts.clone());
         }
         let change_id = change_ids_by_path.get(path);
         for record in records {
-            let record = record.with_temporal(commit.temporal());
+            let record = record.clone().with_temporal(commit.temporal());
             if is_temporal_change_target(&record) {
                 let source_id = record.id().to_owned();
                 graph.push(record);
@@ -1360,6 +1361,73 @@ fn replay_commit_sources(
         }
     }
     Ok((facts_by_file, attribution, commit_records_start))
+}
+
+/// The commit-independent outcome of extracting one committed source blob.
+///
+/// Everything here is a pure function of the blob's repo-relative path, its
+/// bytes and the replay's repository ID; the commit's temporal provenance and
+/// skip diagnostics are applied per commit by the caller.
+#[derive(Debug)]
+enum BlobExtraction {
+    /// Syntax records (not yet temporally stamped) and cross-file facts.
+    Extracted(Box<(Vec<GraphRecord>, crate::languages::cross_file::FileFacts)>),
+    /// The blob is not valid UTF-8 (issue #438).
+    NonUtf8,
+    /// The extractor could not parse the blob at all.
+    Unparseable,
+    /// The blob's syntax tree exceeds the depth budget.
+    SyntaxTooDeep,
+}
+
+/// Per-replay memos: manifest outcomes by blob OID, and source extractions
+/// keyed by `(path, blob OID)`.
+///
+/// Most commits change a handful of files, yet each replays its whole tree.
+/// Extraction is a pure function of path, blob bytes and repository ID
+/// (all three are fixed by the key within one replay), so an unchanged blob
+/// at an unchanged path reuses the previous commit's extraction instead of
+/// spawning `git show` and re-parsing. The memo advances with each tree and
+/// keeps only that tree's paths, so it never holds more than one tree.
+#[derive(Debug, Default)]
+struct ReplayMemo {
+    /// Manifest-parse outcomes keyed by blob OID (issue #117).
+    manifests: BTreeMap<String, ManifestParseOutcome>,
+    /// The previous tree's source extractions: path -> (blob OID, outcome).
+    sources: BTreeMap<String, (String, BlobExtraction)>,
+}
+
+/// Reads one committed source blob and extracts it, mapping the skip classes
+/// to [`BlobExtraction`] variants.
+///
+/// # Errors
+///
+/// Returns an error when the blob cannot be read or extraction fails with
+/// anything other than a parse or syntax-depth error.
+fn extract_committed_blob(
+    repo_root: &Path,
+    repository_id: &str,
+    commit: &GitCommit,
+    path: &str,
+) -> Result<BlobExtraction> {
+    let bytes = git_blob_bytes(repo_root, &commit.sha, path)?;
+    let Ok(source) = std::str::from_utf8(&bytes) else {
+        return Ok(BlobExtraction::NonUtf8);
+    };
+    let source_file = SourceFile {
+        path: repo_root.join(path),
+        repo_relative_path: path.to_owned(),
+    };
+    // A wholly unparseable blob (the extractor's parse root is not the
+    // language's file root — e.g. a committed starter template) is skipped
+    // with the same deterministic diagnostic class as a non-UTF-8 blob,
+    // never an abort of the whole replay.
+    match scan_source_text_records(&source_file, source, repository_id) {
+        Ok(extracted) => Ok(BlobExtraction::Extracted(Box::new(extracted))),
+        Err(CodegraphError::Parse { .. }) => Ok(BlobExtraction::Unparseable),
+        Err(CodegraphError::SyntaxTooDeep { .. }) => Ok(BlobExtraction::SyntaxTooDeep),
+        Err(error) => Err(error),
+    }
 }
 
 /// Pushes the deterministic `Diagnostic` for a non-UTF-8 committed blob:
@@ -1742,15 +1810,16 @@ fn replay_history_batches(
         ));
     }
 
-    // Manifest-parse memo keyed by blob OID (issue #117): a `Cargo.toml` is
-    // typically unchanged across hundreds of commits, so each distinct manifest
-    // blob is read and parsed exactly once for the whole replay.
+    // Replay memos (see `ReplayMemo`): a `Cargo.toml` is typically unchanged
+    // across hundreds of commits, so each distinct manifest blob is parsed once
+    // for the whole replay (issue #117); a source blob unchanged at its path
+    // since the previous commit reuses that commit's extraction.
     // A windowed replay cuts history at its oldest commit; only parent links
     // between two replayed commits can be represented (see
     // `replay_commit_node`). A full replay keeps every parent link.
     let replayed_shas: Option<BTreeSet<String>> = (!matches!(window, HistoryWindow::Full))
         .then(|| resolved.commits.iter().map(|c| c.sha.clone()).collect());
-    let mut manifest_outcome_memo: BTreeMap<String, ManifestParseOutcome> = BTreeMap::new();
+    let mut memo = ReplayMemo::default();
     sink(ReplayBatch::Repository(std::mem::take(&mut graph)))?;
     // Issue #519: each commit replays into its own graph and is handed off
     // before the next one starts, so peak memory tracks one commit's tree,
@@ -1764,7 +1833,7 @@ fn replay_history_batches(
             &repository_id,
             commit,
             replayed_shas.as_ref(),
-            &mut manifest_outcome_memo,
+            &mut memo,
             &mut commit_graph,
         )?;
         sink(ReplayBatch::Commit {
@@ -1975,9 +2044,11 @@ fn parse_name_status_z(output: &[u8]) -> Vec<GitChange> {
 /// `git ls-tree` invocation (issue #117).
 #[derive(Debug, Default)]
 struct CommitTree {
-    /// Indexed source paths, sorted — the same set the pre-#117
-    /// `list_indexed_source_files` produced.
-    sources: Vec<String>,
+    /// `(repo-relative source path, blob OID)` for every indexed source,
+    /// sorted by path — the same path set the pre-#117
+    /// `list_indexed_source_files` produced. The OID keys the
+    /// [`ReplayMemo`] source extractions.
+    sources: Vec<(String, String)>,
     /// `(repo-relative manifest path, blob OID)` for every `Cargo.toml`,
     /// sorted by path. The OID lets the replay parse each distinct manifest
     /// blob once instead of once per commit.
@@ -2043,7 +2114,7 @@ fn list_commit_tree(repo_root: &Path, sha: &str) -> Result<CommitTree> {
         let path = normalize_git_path(path);
         let as_path = Path::new(path.as_str());
         if is_indexed_source(as_path) {
-            tree.sources.push(path);
+            tree.sources.push((path, oid.to_owned()));
             continue;
         }
         if is_cargo_manifest_path(as_path) {

@@ -145,3 +145,50 @@ Tried and dropped: a `TreeCursor` seeking to the item and stepping
 mod 256, truncating a long ripgrep doc block; fixed upstream in 0.27). A forward
 cursor pass over the parent's children to find the run was +18% Ir: it is
 O(index) at ~300 Ir per child.
+
+## `eg scan-history`: baseline (trunk `0312b0a`)
+
+`scripts/perf/scan-callgrind.sh <repo> --history 10 [--dhat] [--strace]`
+profiles `eg scan-history <repo> --max-commits 10` over the same pinned
+workloads (the 10 commits ending at the pinned HEAD). `--strace` runs it once
+under `strace -f -c` and reports the syscall total and the number of child
+processes (every one a read-only `git` plumbing command). The graph hash uses
+the same four masked stamps.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | Syscalls | Child processes | graph_sha256 |
+|---|---|---|---|---|---|---|---|---|
+| ripgrep ×10 | 475,221 | 108,478,933,681 | 53,316,101 | 25,633,721,438 | 495,599,783 | 594,784 | 1,114 | `9f34f77e…179d` |
+| serde_json ×10 | 122,914 | 38,708,906,689 | | | | 289,917 | 778 | `5ae6843b…fc8` |
+
+Where the cost goes (ripgrep ×10, inclusive Ir): `replay_commit` 66.8%, of
+which `scan_source_text_records` (per-file Tree-sitter extraction) is 57.3%;
+JSONL spill serialization ~13%, `redact_code_graph` 5.5%,
+`cross_file_call_records` 5.0%. Every commit re-reads (`git show`) and
+re-extracts every indexed source in its tree, though only a few files change
+per commit: ripgrep's tree has 105 `.rs` files, so ten commits run ~1,050
+extractions and ~1,050 `git show` processes for a few dozen changed blobs.
+
+## `eg scan-history`: after: reuse an unchanged blob's extraction
+
+Same harness, same machine and session. `list_commit_tree` keeps each source's
+blob OID, and the replay keeps a `ReplayMemo` of the previous tree's
+extractions keyed by path. A source whose path and blob OID match the previous
+commit's reuses that extraction (records and cross-file facts, cloned and then
+stamped with this commit's temporal provenance), so it is neither read with
+`git show` nor re-parsed. Extraction is a pure function of path, blob bytes and
+repository ID, all fixed by the key within one replay. The memo advances with
+each tree and keeps only that tree's paths.
+
+| Workload | Ir before | Ir after | Δ Ir | Allocs before | Allocs after | Δ allocs | Child processes | Syscalls | graph_sha256 |
+|---|---|---|---|---|---|---|---|---|---|
+| ripgrep ×10 | 108,478,933,681 | 54,903,144,577 | −49.39% | 53,316,101 | 32,530,841 | −38.99% | 1,114 → 176 | 594,784 → 342,522 (−42.4%) | unchanged (`9f34f77e…179d`) |
+| serde_json ×10 | 38,708,906,689 | 19,892,166,063 | −48.61% | | | | 778 → 132 | 289,917 → 117,618 (−59.4%) | unchanged (`5ae6843b…fc8`) |
+
+DHAT bytes on ripgrep fall 25,633,721,438 → 18,935,874,269 (−26.1%). Peak heap
+rises 495,599,783 → 585,842,741 bytes (+18.2%): the memo holds one tree's
+extractions alongside the commit being replayed, so peak memory still tracks
+one tree (issue #519), not history depth.
+`scan_source_text_records` falls from 57.3% to 15.1% of inclusive Ir; the
+largest remaining costs are JSONL serialization (13.6%), `redact_code_graph`
+(10.9%) and `cross_file_call_records` (9.2%), all still paid per record or per
+commit.

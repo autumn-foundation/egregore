@@ -10,7 +10,14 @@
 # otherwise byte-identical.
 #
 # Usage:
-#   scripts/perf/scan-callgrind.sh <repo-dir> [--dhat] [--eg <path-to-eg>] [--out-dir <dir>]
+#   scripts/perf/scan-callgrind.sh <repo-dir> [--history <N>] [--dhat] [--strace]
+#                                  [--eg <path-to-eg>] [--out-dir <dir>]
+#
+# --history <N> profiles `eg scan-history <repo> --max-commits <N>` instead of
+# `eg scan` (the history replay workload). --strace adds one run under
+# `strace -f -c` and prints the syscall total plus the number of child
+# processes spawned (`execve` calls minus the eg exec itself; every one is a
+# read-only `git` plumbing command during a history replay).
 #
 # Reference workloads (clone once, check out the pinned commit):
 #   ripgrep     https://github.com/BurntSushi/ripgrep  3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
@@ -24,11 +31,15 @@ set -euo pipefail
 
 repo=""
 dhat=0
+strace_run=0
+history=""
 eg_bin="target/release/eg"
 out_dir="${TMPDIR:-/tmp}/eg-scan-perf"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dhat) dhat=1; shift ;;
+    --strace) strace_run=1; shift ;;
+    --history) history="$2"; shift 2 ;;
     --eg) eg_bin="$2"; shift 2 ;;
     --out-dir) out_dir="$2"; shift 2 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -36,12 +47,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ -z "$repo" ]]; then
-  echo "usage: $0 <repo-dir> [--dhat] [--eg <path>] [--out-dir <dir>]" >&2
+  echo "usage: $0 <repo-dir> [--history <N>] [--dhat] [--strace] [--eg <path>] [--out-dir <dir>]" >&2
   exit 2
 fi
 command -v valgrind >/dev/null || { echo "valgrind is required" >&2; exit 2; }
 mkdir -p "$out_dir"
 name="$(basename "$repo")"
+if [[ -n "$history" ]]; then
+  name="$name.history$history"
+  eg_cmd=(scan-history "$repo" --max-commits "$history")
+else
+  eg_cmd=(scan "$repo")
+fi
 head_sha="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
 
 graph_digest() {
@@ -51,7 +68,7 @@ graph_digest() {
 
 cg_out="$out_dir/callgrind.$name.out"
 valgrind --tool=callgrind --callgrind-out-file="$cg_out" \
-  "$eg_bin" scan "$repo" --out "$out_dir/$name.callgrind.jsonl" --no-index \
+  "$eg_bin" "${eg_cmd[@]}" --out "$out_dir/$name.callgrind.jsonl" --no-index \
   >"$out_dir/callgrind.$name.log" 2>&1
 ir="$(grep -E '^summary:' "$cg_out" | awk '{print $2}')"
 records="$(wc -l <"$out_dir/$name.callgrind.jsonl" | tr -d ' ')"
@@ -60,8 +77,22 @@ echo "callgrind repo=$name head=$head_sha Ir=$ir records=$records graph_sha256=$
 if [[ "$dhat" -eq 1 ]]; then
   dh_log="$out_dir/dhat.$name.log"
   valgrind --tool=dhat --dhat-out-file="$out_dir/dhat.$name.json" \
-    "$eg_bin" scan "$repo" --out "$out_dir/$name.dhat.jsonl" --no-index >"$dh_log" 2>&1
+    "$eg_bin" "${eg_cmd[@]}" --out "$out_dir/$name.dhat.jsonl" --no-index >"$dh_log" 2>&1
   total="$(grep -E 'Total:' "$dh_log" | head -1 | sed -E 's/.*Total: *//')"
   peak="$(grep -E 'At t-gmax:' "$dh_log" | head -1 | sed -E 's/.*At t-gmax: *//')"
   echo "dhat repo=$name total=[$total] t-gmax=[$peak]"
+fi
+
+if [[ "$strace_run" -eq 1 ]]; then
+  command -v strace >/dev/null || { echo "strace is required for --strace" >&2; exit 2; }
+  st_out="$out_dir/strace.$name.txt"
+  strace -f -c -o "$st_out" \
+    "$eg_bin" "${eg_cmd[@]}" --out "$out_dir/$name.strace.jsonl" --no-index >/dev/null 2>&1
+  syscalls="$(awk '$NF == "total" {print $4}' "$st_out")"
+  execs="$(awk '$NF == "execve" {print $4}' "$st_out")"
+  # `strace -c` counts each PATH probe of one exec as a failed execve; count
+  # successful execs (calls minus errors) and drop the eg process itself.
+  exec_errors="$(awk '$NF == "execve" {print ($5 ~ /^[0-9]+$/) ? $5 : 0}' "$st_out")"
+  spawned=$(( ${execs:-0} - ${exec_errors:-0} - 1 ))
+  echo "strace repo=$name syscalls=$syscalls child_processes=$spawned"
 fi
