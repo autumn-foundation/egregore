@@ -198,3 +198,41 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         leaks.join("\n")
     );
 }
+
+/// `eg brief --format text` prints the working-tree diff's changed paths and
+/// the stored File/Symbol paths they resolve to. A hostile tracked filename
+/// with an uncommitted edit reaches both rows.
+#[test]
+fn brief_text_render_neutralizes_control_characters_from_repository_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    hostile_repo(dir.path());
+    let repo = dir.path().join("repo");
+    let graph = dir.path().join("g.jsonl");
+    let repo_s = repo.to_str().expect("utf-8 path");
+    let graph_s = graph.to_str().expect("utf-8 path");
+    let output = eg(&["scan", repo_s, "--out", graph_s, "--no-index"]);
+    assert!(
+        output.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(
+        repo.join(format!("src/evil{ESC}[31mRED.rs")),
+        "// FIXME note\npub fn evil() -> u32 { 3 }\n",
+    )
+    .expect("dirty the hostile file");
+
+    let output = eg(&["brief", repo_s, "--graph", graph_s, "--format", "text"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("[31mRED"),
+        "brief rendered no hostile row (exit {:?}): {stdout}\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let controls = raw_controls(&stdout);
+    assert!(
+        controls.is_empty(),
+        "raw control characters reached brief --format text output: {controls:?}"
+    );
+}
