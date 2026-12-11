@@ -1,6 +1,7 @@
 //! Rust Tree-sitter extraction.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
@@ -270,6 +271,12 @@ struct RustExtractor<'graph, 'source> {
     /// whole file, so they lead every symbol's gate chain and are exported
     /// on [`FileFacts`](cross_file::FileFacts) for the `File` node.
     file_cfg_gates: Vec<String>,
+    /// Each enclosing item's own cfg predicates ([`own_cfg_gates`]), keyed by
+    /// Tree-sitter node id within this file's tree. Every symbol's gate chain
+    /// re-reads the same ancestors (an `impl` block, a `mod`), so each
+    /// ancestor's attribute run is walked once per file. A pure function of
+    /// the AST, so caching cannot change any answer.
+    ancestor_cfg_gates: RefCell<BTreeMap<usize, Vec<String>>>,
     /// `true` when the whole file lives under a top-level `tests/` or
     /// `benches/` directory (Cargo's integration-test and bench roots).
     file_in_test_root: bool,
@@ -356,6 +363,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             inline_path_override_depth: 0,
             test_scope_depth: 0,
             file_cfg_gates,
+            ancestor_cfg_gates: RefCell::new(BTreeMap::new()),
             file_in_test_root: path_segments(&file.repo_relative_path)
                 .first()
                 .is_some_and(|segment| segment == "tests" || segment == "benches"),
@@ -402,6 +410,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             return;
         };
         let qualified_name = self.qualify(&local_name);
+        // One prev-sibling walk serves every attribute/doc reader below.
+        let run = leading_attribute_run(node);
         let id = stable_id(&[
             "node",
             "module",
@@ -427,14 +437,14 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // declaration is itself the lexical gate, so the Module record
         // carries the same role its member symbols get. Stamped before
         // the scope counter is entered for the module's children.
-        .with_role(self.symbol_role(node));
+        .with_role(self.symbol_role(node, &run));
         // Conditional-compilation gates (issue #190): the module's own
         // `#[cfg(...)]` / `#[cfg_attr(...)]` predicates plus every enclosing
         // gated item/module, outermost first. Member symbols inherit this
         // chain through the parent-chain walk. Stamped only when non-empty —
         // ungated modules carry no `cfg` field. Additive, never an identity
         // input.
-        let module_cfg_gates = self.cfg_gate_chain(node);
+        let module_cfg_gates = self.cfg_gate_chain(node, &run);
         if !module_cfg_gates.is_empty() {
             module_record = module_record.with_cfg(module_cfg_gates);
         }
@@ -455,7 +465,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             format!("{} contains module {qualified_name}", self.owner_name()),
         );
 
-        let is_test_module = self.has_cfg_test_attribute(node);
+        let is_test_module = self.has_cfg_test_attribute(&run);
         let is_inline = node.child_by_field_name("body").is_some();
         if !is_inline {
             // Out-of-line declaration (`mod name;`): the module body lives in
@@ -466,7 +476,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 name: local_name.clone(),
                 inline_module_path: self.inline_module_stack.clone(),
                 test_gated: is_test_module || self.in_test_context(),
-                path_override: self.mod_path_override(node),
+                path_override: self.mod_path_override(&run),
                 under_inline_path_override: self.inline_path_override_depth > 0,
                 // The declaration's full gate chain (issue #190): the target
                 // file's records inherit this via the repo-wide
@@ -474,11 +484,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 // module-name stack is pushed — the chain is a pure function
                 // of the AST parent chain plus the file's inner attributes,
                 // so stack state is irrelevant.
-                cfg_gates: self.cfg_gate_chain(node),
+                cfg_gates: self.cfg_gate_chain(node, &run),
             });
         }
 
-        let inline_has_path_override = is_inline && self.has_path_attribute(node);
+        let inline_has_path_override = is_inline && self.has_path_attribute(&run);
         self.module_names.push(local_name.clone());
         self.owner_ids.push(id);
         if is_inline {
@@ -506,9 +516,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
 
     /// `true` when the item carries any `#[path ...]` attribute in the
     /// attribute items immediately preceding it (comments are skipped).
-    fn has_path_attribute(&self, node: Node<'_>) -> bool {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn has_path_attribute(&self, run: &[Node<'_>]) -> bool {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     let text: String = self
@@ -523,7 +532,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         false
     }
@@ -531,9 +539,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// Extracts a trivial `#[path = "literal"]` override from the attribute
     /// items immediately preceding an out-of-line module declaration.
     /// Non-literal path attributes yield `None` (documented resolution gap).
-    fn mod_path_override(&self, node: Node<'_>) -> Option<String> {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn mod_path_override(&self, run: &[Node<'_>]) -> Option<String> {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     let text: String = self
@@ -553,7 +560,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         None
     }
@@ -623,7 +629,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // Doc comments above a `use` declaration attach to the item rustdoc
         // exposes at the re-export site (issue #257); capture them as the
         // import's doc fact. Additive, never an identity input.
-        if let Some(doc) = self.symbol_doc(node) {
+        let run = leading_attribute_run(node);
+        if let Some(doc) = self.symbol_doc(&run) {
             record = record
                 .with_declaration_surface(None, None, Some(doc))
                 .with_redaction_policy_version(REDACTION_POLICY_VERSION);
@@ -785,7 +792,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             _ => ("function", self.qualify(&local_name)),
         };
 
-        let id = self.add_symbol(node, symbol_kind, &qualified_name);
+        let run = leading_attribute_run(node);
+        let id = self.add_symbol_with_run(node, &run, symbol_kind, &qualified_name);
         let is_trait_method = self.is_direct_trait_method(node);
         // The lexically-enclosing function/method/test symbol, if any — the
         // scope identity a block-local `fn` declared here records for
@@ -866,7 +874,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             name: qualified_name,
             text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS),
         });
-        let is_test_fn = self.has_test_attribute(node);
+        let is_test_fn = self.has_test_attribute(&run);
         if is_test_fn {
             self.test_scope_depth += 1;
         }
@@ -1610,9 +1618,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// `true` when an `#[macro_export]` attribute item immediately precedes
     /// the node (comments are skipped), mirroring
     /// [`Self::deprecation_attribute`].
-    fn has_macro_export_attribute(&self, node: Node<'_>) -> bool {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn has_macro_export_attribute(&self, run: &[Node<'_>]) -> bool {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     let text: String = self
@@ -1627,7 +1634,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         false
     }
@@ -1637,8 +1643,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// (effectively `public`); a plain `macro_rules!` is textually scoped to
     /// its module (`private`). `macro_rules!` accepts no `pub` modifier, so
     /// [`Self::symbol_visibility`] does not apply.
-    fn macro_visibility(&self, node: Node<'_>) -> &'static str {
-        if self.has_macro_export_attribute(node) {
+    fn macro_visibility(&self, run: &[Node<'_>]) -> &'static str {
+        if self.has_macro_export_attribute(run) {
             "public"
         } else {
             "private"
@@ -1766,10 +1772,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// children. A bare `#[cfg(test)] fn` is NOT test — the gate applies to
     /// modules, not items. The full decision procedure is documented in
     /// `docs/cli/test-production-roles.md`.
-    fn symbol_role(&self, node: Node<'_>) -> SymbolRole {
-        if self.has_test_family_attribute(node)
+    fn symbol_role(&self, node: Node<'_>, run: &[Node<'_>]) -> SymbolRole {
+        if self.has_test_family_attribute(run)
             || self.in_test_context()
-            || (node.kind() == "mod_item" && self.has_cfg_test_attribute(node))
+            || (node.kind() == "mod_item" && self.has_cfg_test_attribute(run))
         {
             SymbolRole::Test
         } else {
@@ -1783,11 +1789,35 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// `#[cfg_attr(...)]` predicates. Empty when the item is ungated — the
     /// caller stamps nothing, so ungated records carry no `cfg` field. Pure
     /// function of the AST: deterministic and walk-order independent.
-    fn cfg_gate_chain(&self, node: Node<'_>) -> Vec<String> {
+    fn cfg_gate_chain(&self, node: Node<'_>, run: &[Node<'_>]) -> Vec<String> {
         let mut gates = self.file_cfg_gates.clone();
-        gates.extend(enclosing_cfg_gates(node, self.source));
-        gates.extend(own_cfg_gates(node, self.source));
+        gates.extend(self.enclosing_cfg_gates(node));
+        gates.extend(own_cfg_gates(node, run, self.source));
         gates
+    }
+
+    /// Collects the cfg predicates of every lexically enclosing item, outermost
+    /// first (issue #190). Walks the Tree-sitter parent chain: each ancestor's own
+    /// `#[cfg(...)]` / `#[cfg_attr(...)]` attributes contribute their predicates,
+    /// so a symbol under `#[cfg(feature = "a")] mod m` inherits
+    /// `feature = "a"` before its own gates. Ancestor order is reversed, but each
+    /// ancestor's own attributes stay in source order — reversing the flat vector
+    /// would scramble per-ancestor attribute order. Pure function of the AST —
+    /// deterministic and independent of walk order.
+    /// Each ancestor's own gates are cached in `ancestor_cfg_gates`.
+    fn enclosing_cfg_gates(&self, node: Node<'_>) -> Vec<String> {
+        let mut per_ancestor: Vec<Vec<String>> = Vec::new();
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            let mut cache = self.ancestor_cfg_gates.borrow_mut();
+            let gates = cache.entry(parent.id()).or_insert_with(|| {
+                own_cfg_gates(parent, &leading_attribute_run(parent), self.source)
+            });
+            per_ancestor.push(gates.clone());
+            drop(cache);
+            current = parent.parent();
+        }
+        per_ancestor.into_iter().rev().flatten().collect()
     }
 
     /// `true` when the item carries a test-family attribute in the attribute
@@ -1797,9 +1827,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// closed [`entry_point_kind_from_attribute`] vocabulary rather than
     /// defining a second one; configuration attributes that merely mention
     /// these tokens (`#[cfg(test)]`, `#[cfg_attr(test, ...)]`) never match.
-    fn has_test_family_attribute(&self, node: Node<'_>) -> bool {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn has_test_family_attribute(&self, run: &[Node<'_>]) -> bool {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     if entry_point_kind_from_attribute(self.node_text(sibling))
@@ -1811,7 +1840,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         false
     }
@@ -1821,9 +1849,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// attribute ending in `::test` (e.g. `#[tokio::test]`), including
     /// parameterized forms. `#[cfg(not(test))]` and `#[cfg_attr(test, ...)]`
     /// never match — the issue #223 panic-risk context contract is closed.
-    fn has_test_attribute(&self, node: Node<'_>) -> bool {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn has_test_attribute(&self, run: &[Node<'_>]) -> bool {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     if attribute_is_test(self.node_text(sibling)) {
@@ -1833,7 +1860,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         false
     }
@@ -1846,10 +1872,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// never regex. Results are in source order (the prev-sibling walk visits
     /// nearest-first, then reverses), so a handler with several method
     /// attributes records them deterministically.
-    fn route_annotations(&self, node: Node<'_>) -> Vec<RouteAnnotation> {
+    fn route_annotations(&self, run: &[Node<'_>]) -> Vec<RouteAnnotation> {
         let mut collected: Vec<RouteAnnotation> = Vec::new();
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     if let Some(annotation) = self.route_annotation_from_attribute(sibling) {
@@ -1859,7 +1884,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         collected.reverse();
         collected
@@ -1893,9 +1917,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// *presence* is the fact, so a bare `#[deprecated]` records a mark with
     /// both payloads absent. Returns `None` when no `deprecated` attribute
     /// precedes the item.
-    fn deprecation_attribute(&self, node: Node<'_>) -> Option<DeprecationMark> {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn deprecation_attribute(&self, run: &[Node<'_>]) -> Option<DeprecationMark> {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     if let Some(mark) = deprecation_from_attribute(sibling, self.source) {
@@ -1905,7 +1928,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         None
     }
@@ -1920,6 +1942,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     fn entry_point_mark(
         &self,
         node: Node<'_>,
+        run: &[Node<'_>],
         symbol_kind: &str,
         qualified_name: &str,
     ) -> Option<EntryPointMark> {
@@ -1940,8 +1963,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 kind: EntryPointKind::BinaryEntry,
             });
         }
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     if let Some(kind) = entry_point_kind_from_attribute(self.node_text(sibling)) {
@@ -1951,7 +1973,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         None
     }
@@ -2006,9 +2027,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
 
     /// `true` when the item is annotated with exactly `#[cfg(test)]` in the
     /// attribute items immediately preceding it (comments are skipped).
-    fn has_cfg_test_attribute(&self, node: Node<'_>) -> bool {
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+    fn has_cfg_test_attribute(&self, run: &[Node<'_>]) -> bool {
+        for &sibling in run {
             match sibling.kind() {
                 "attribute_item" => {
                     let text: String = self
@@ -2023,7 +2043,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 "line_comment" | "block_comment" => {}
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         false
     }
@@ -2215,6 +2234,20 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     }
 
     fn add_symbol(&mut self, node: Node<'_>, symbol_kind: &str, qualified_name: &str) -> String {
+        let run = leading_attribute_run(node);
+        self.add_symbol_with_run(node, &run, symbol_kind, qualified_name)
+    }
+
+    /// [`Self::add_symbol`] for a caller that already holds the item's
+    /// [`leading_attribute_run`]: every attribute/doc reader below shares the
+    /// one prev-sibling walk instead of repeating it.
+    fn add_symbol_with_run(
+        &mut self,
+        node: Node<'_>,
+        run: &[Node<'_>],
+        symbol_kind: &str,
+        qualified_name: &str,
+    ) -> String {
         let disambiguator = self.next_symbol_disambiguator(symbol_kind, qualified_name);
         let id = stable_id(&[
             "node",
@@ -2238,12 +2271,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             format!("Rust {symbol_kind} {qualified_name}\nSource:\n{normalized}"),
         );
         if carries_declaration_surface(symbol_kind) {
-            let doc = self.symbol_doc(node);
+            let doc = self.symbol_doc(run);
             let doc_present = doc.is_some();
             // `macro_rules!` accepts no `pub` modifier: its visibility is the
             // `#[macro_export]` signal (issue #148), not `symbol_visibility`.
             let visibility = if symbol_kind == "macro" {
-                self.macro_visibility(node)
+                self.macro_visibility(run)
             } else {
                 self.symbol_visibility(node)
             };
@@ -2256,14 +2289,14 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 record = record.with_redaction_policy_version(REDACTION_POLICY_VERSION);
             }
         }
-        let route = self.route_annotations(node);
+        let route = self.route_annotations(run);
         if !route.is_empty() {
             record = record.with_route(route);
         }
         // Deprecation facts (issue #249): the mark's presence is the fact.
         // The `since` / `note` payloads passed through redaction policy v1
         // (like doc facts), so the policy version is stamped too.
-        if let Some(deprecation) = self.deprecation_attribute(node) {
+        if let Some(deprecation) = self.deprecation_attribute(run) {
             record = record.with_deprecated(deprecation);
             record = record.with_redaction_policy_version(REDACTION_POLICY_VERSION);
         }
@@ -2271,19 +2304,19 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // a recognized non-call entry point is excluded from dead-code
         // triage candidacy downstream. Pure attribute/path signal, never
         // an identity input.
-        if let Some(entry_point) = self.entry_point_mark(node, symbol_kind, qualified_name) {
+        if let Some(entry_point) = self.entry_point_mark(node, run, symbol_kind, qualified_name) {
             record = record.with_entry_point(entry_point);
         }
         // Test-vs-production role (issue #238): stamped on EVERY symbol
         // record — the classification is total, so there is no unknown case
         // at extraction time. Additive, never an identity input.
-        record = record.with_role(self.symbol_role(node));
+        record = record.with_role(self.symbol_role(node, run));
         // Conditional-compilation gates (issue #190): the item's own
         // predicates plus every enclosing gated item/module, outermost first.
         // Stamped only when the chain is non-empty — ungated symbols carry no
         // `cfg` field, never a fabricated gate. Additive, never an identity
         // input.
-        let cfg_gates = self.cfg_gate_chain(node);
+        let cfg_gates = self.cfg_gate_chain(node, run);
         if !cfg_gates.is_empty() {
             record = record.with_cfg(cfg_gates);
         }
@@ -2366,10 +2399,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// doc block. Returns `None` when the item has no doc comment or the
     /// collected text is empty — the `doc` field is omitted, never an empty
     /// string.
-    fn symbol_doc(&self, node: Node<'_>) -> Option<String> {
+    fn symbol_doc(&self, run: &[Node<'_>]) -> Option<String> {
         let mut doc_parts: Vec<String> = Vec::new();
-        let mut current = node.prev_sibling();
-        while let Some(sibling) = current {
+        for &sibling in run {
             match sibling.kind() {
                 "line_comment" | "block_comment" => {
                     let Some(text) = doc_comment_text(self.node_text(sibling)) else {
@@ -2384,7 +2416,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 }
                 _ => break,
             }
-            current = sibling.prev_sibling();
         }
         if doc_parts.is_empty() {
             return None;
@@ -4164,6 +4195,40 @@ fn cfg_predicate_from_attribute(attribute_item: Node<'_>, source: &str) -> Optio
     cfg_predicate_from_attribute_node(attribute, source)
 }
 
+/// `true` for the sibling kinds a leading-attribute walk steps over: outer
+/// attribute items and comments (doc comments included).
+fn is_leading_attribute_kind(kind: &str) -> bool {
+    matches!(kind, "attribute_item" | "line_comment" | "block_comment")
+}
+
+/// The contiguous run of `attribute_item` / `line_comment` / `block_comment`
+/// siblings immediately preceding `node`, nearest first: exactly what every
+/// attribute/doc reader (doc, cfg, test role, deprecation, entry point, route,
+/// `#[path]`, `#[macro_export]`) visits before the first sibling of any other
+/// kind.
+///
+/// Each `Node::prev_sibling` call re-finds the parent by descending from the
+/// tree root and rescans its children, so a walk is costly on big files.
+/// Callers that run several readers over one item compute the run once and
+/// pass it to each reader rather than re-walking per reader.
+///
+/// This stays a `prev_sibling` chain on purpose: tree-sitter 0.26's
+/// `TreeCursor::goto_previous_sibling` stops early at child index 255 (an
+/// `int8_t` underflow check in `tree_cursor.c`, fixed in 0.27), which truncated
+/// long doc blocks when tried here.
+fn leading_attribute_run(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut run = Vec::new();
+    let mut current = node.prev_sibling();
+    while let Some(sibling) = current {
+        if !is_leading_attribute_kind(sibling.kind()) {
+            break;
+        }
+        run.push(sibling);
+        current = sibling.prev_sibling();
+    }
+    run
+}
+
 /// Collects the normalized cfg predicates from the `attribute_item` siblings
 /// immediately preceding `node`, in source order (issue #190). Comments are
 /// skipped; any other sibling terminates the scan — the same lexical rule the
@@ -4172,10 +4237,9 @@ fn cfg_predicate_from_attribute(attribute_item: Node<'_>, source: &str) -> Optio
 /// here: they apply to the enclosing item, not the following one — except for
 /// an inline module's own body, whose inner attributes gate the module itself
 /// ([`module_inner_cfg_gates`]) and are appended after the outer attributes.
-fn own_cfg_gates(node: Node<'_>, source: &str) -> Vec<String> {
+fn own_cfg_gates(node: Node<'_>, run: &[Node<'_>], source: &str) -> Vec<String> {
     let mut gates = Vec::new();
-    let mut current = node.prev_sibling();
-    while let Some(sibling) = current {
+    for &sibling in run {
         match sibling.kind() {
             "attribute_item" => {
                 if let Some(predicate) = cfg_predicate_from_attribute(sibling, source) {
@@ -4185,29 +4249,10 @@ fn own_cfg_gates(node: Node<'_>, source: &str) -> Vec<String> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        current = sibling.prev_sibling();
     }
     gates.reverse();
     gates.extend(module_inner_cfg_gates(node, source));
     gates
-}
-
-/// Collects the cfg predicates of every lexically enclosing item, outermost
-/// first (issue #190). Walks the Tree-sitter parent chain: each ancestor's own
-/// `#[cfg(...)]` / `#[cfg_attr(...)]` attributes contribute their predicates,
-/// so a symbol under `#[cfg(feature = "a")] mod m` inherits
-/// `feature = "a"` before its own gates. Ancestor order is reversed, but each
-/// ancestor's own attributes stay in source order — reversing the flat vector
-/// would scramble per-ancestor attribute order. Pure function of the AST —
-/// deterministic and independent of walk order.
-fn enclosing_cfg_gates(node: Node<'_>, source: &str) -> Vec<String> {
-    let mut per_ancestor: Vec<Vec<String>> = Vec::new();
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        per_ancestor.push(own_cfg_gates(parent, source));
-        current = parent.parent();
-    }
-    per_ancestor.into_iter().rev().flatten().collect()
 }
 
 /// Collects the normalized cfg predicates from `#![cfg(...)]` /
@@ -7915,5 +7960,77 @@ fn file_scoped_fn() {}
             facts.macro_invocations[0].invocation_display,
             "crate::helpers::greet!"
         );
+    }
+
+    /// Parses `source` and returns the [`leading_attribute_run`] texts of
+    /// the last top-level named item, nearest first.
+    fn last_item_leading_run(source: &str) -> Vec<String> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("load rust grammar");
+        let tree = parser.parse(source, None).expect("parse source");
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let item = root.named_children(&mut cursor).last().expect("an item");
+        leading_attribute_run(item)
+            .into_iter()
+            .map(|n| node_source(n, source).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn leading_attribute_run_is_empty_for_a_first_or_unadorned_item() {
+        assert!(last_item_leading_run("fn only() {}\n").is_empty());
+        assert!(last_item_leading_run("fn a() {}\nfn b() {}\n").is_empty());
+    }
+
+    #[test]
+    fn leading_attribute_run_spans_blank_doc_lines_to_the_first_sibling() {
+        let run = last_item_leading_run("/// one\n///\n/// two\n#[derive(Debug)]\npub struct S;\n");
+        assert_eq!(run, ["#[derive(Debug)]", "/// two\n", "///\n", "/// one\n"]);
+    }
+
+    #[test]
+    fn cfg_gates_of_shared_ancestors_reach_every_member() {
+        // Several symbols under the same gated `mod` and `impl`: each
+        // ancestor's gates are read once per file (cached by node id) and
+        // must still lead every member's chain, outermost first.
+        let source = "#[cfg(unix)]\nmod m {\n    pub struct T;\n    #[cfg(feature = \"a\")]\n    impl T {\n        pub fn one() {}\n        #[cfg(test)]\n        pub fn two() {}\n        pub fn three() {}\n    }\n    pub fn free() {}\n}\n";
+        let records = cfg_json_records(source, "src/lib.rs");
+        let unix = "unix".to_owned();
+        let feature = r#"feature = "a""#.to_owned();
+        assert_eq!(
+            cfg_chain_for(&records, "one"),
+            Some(vec![unix.clone(), feature.clone()])
+        );
+        assert_eq!(
+            cfg_chain_for(&records, "two"),
+            Some(vec![unix.clone(), feature.clone(), "test".to_owned()])
+        );
+        assert_eq!(
+            cfg_chain_for(&records, "three"),
+            Some(vec![unix.clone(), feature])
+        );
+        assert_eq!(cfg_chain_for(&records, "free"), Some(vec![unix]));
+    }
+
+    #[test]
+    fn leading_attribute_run_is_nearest_first_and_stops_at_other_items() {
+        let source = "fn a() {}\n/// doc\n#[cfg(test)]\n// plain\n#[test]\nfn b() {}\n";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("load rust grammar");
+        let tree = parser.parse(source, None).expect("parse source");
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let b = root.named_children(&mut cursor).last().expect("fn b");
+        assert_eq!(b.kind(), "function_item");
+        let texts: Vec<&str> = leading_attribute_run(b)
+            .into_iter()
+            .map(|n| node_source(n, source))
+            .collect();
+        assert_eq!(texts, ["#[test]", "// plain", "#[cfg(test)]", "/// doc\n"]);
     }
 }
