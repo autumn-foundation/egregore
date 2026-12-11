@@ -302,7 +302,7 @@ const fn version_key(record: &GraphRecord) -> Option<(&str, &str)> {
 ///
 /// Two temporal versions compare by `(valid_time, git_commit)`, so the pick
 /// is independent of record order; otherwise the later write wins.
-fn supersedes(candidate: &GraphRecord, current: &GraphRecord) -> bool {
+pub(super) fn supersedes(candidate: &GraphRecord, current: &GraphRecord) -> bool {
     match (version_key(candidate), version_key(current)) {
         (Some(c), Some(k)) => c > k,
         _ => true,

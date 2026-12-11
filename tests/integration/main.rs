@@ -117,6 +117,7 @@ mod memory_health;
 mod memory_recall;
 mod memory_recall_corpus;
 mod mentions_contract;
+mod near_clones;
 mod onramp_bounded_history;
 mod phantom_call_edges;
 mod policy_context;
