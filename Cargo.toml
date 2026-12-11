@@ -2,8 +2,11 @@
 # The root package stays the only default member, so a bare `cargo build` or
 # `cargo test` at the root still builds Egregore alone.
 [workspace]
-members = [".", "xtask"]
+members = ["xtask"]
 default-members = ["."]
+# Fixture and corpus crates are standalone packages that tests and audits run
+# `cargo` on in place; they must not inherit this workspace.
+exclude = ["tests/fixtures", "corpus"]
 
 [package]
 name = "aletheia-egregore"
