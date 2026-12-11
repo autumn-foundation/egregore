@@ -292,6 +292,11 @@ pub fn scan_log_records(
     })?;
 
     let source_artifact_hash = blake3::hash(&normalized_bytes).to_hex().to_string();
+    // A leading UTF-8 BOM (Windows PowerShell 5.1 `Out-File`/`Set-Content`) is an
+    // encoding artifact like CRLF, not log content: parse without it so the first
+    // line keeps its timestamp, fingerprint, and JSONL detection. The artifact
+    // hash above still covers the exact bytes.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let source_relative_path = repo_relative_path(repo_root, log_path);
     let line_count = text.lines().count() as u64;
 

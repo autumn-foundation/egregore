@@ -936,3 +936,84 @@ fn legacy_v2_log_records_are_accepted_by_records_from_jsonl() {
         "both v2 log payloads must round-trip"
     );
 }
+
+// ── UTF-8 byte-order mark (Snag) ──────────────────────────────────────────────
+
+/// Returns every `ErrorSignature` payload's `(template, count, first_seen)`.
+fn signature_summaries(records: &[GraphRecord]) -> Vec<(String, u64, String)> {
+    records
+        .iter()
+        .filter_map(|r| match r {
+            GraphRecord::Node {
+                log: Some(payload), ..
+            } => match payload.as_ref() {
+                LogPayload::ErrorSignature(sig) => Some((
+                    sig.template_excerpt.clone(),
+                    sig.occurrence_count,
+                    sig.first_seen.clone(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns the `LogSource` payload's `source_format_version`.
+fn source_format_of(records: &[GraphRecord]) -> String {
+    records
+        .iter()
+        .find_map(|r| match r {
+            GraphRecord::Node {
+                log: Some(payload), ..
+            } => match payload.as_ref() {
+                LogPayload::LogSource(src) => Some(src.source_format_version.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("scan produced one LogSource")
+}
+
+#[test]
+fn utf8_bom_does_not_split_a_repeated_plain_error() {
+    // Windows PowerShell 5.1 `Out-File -Encoding utf8` / `Set-Content` write a
+    // UTF-8 BOM. The BOM is an encoding artifact, like CRLF: the first line's
+    // error must still parse its timestamp and fingerprint like the second.
+    let body = "2026-01-01T10:00:00Z ERROR db timeout after 30ms\n\
+                2026-01-01T10:05:00Z ERROR db timeout after 45ms\n";
+    let plain_dir = tempfile::tempdir().expect("temp dir");
+    let bom_dir = tempfile::tempdir().expect("temp dir");
+    let plain = scan_records(plain_dir.path(), "app.log", body);
+    let bommed = scan_records(bom_dir.path(), "app.log", &format!("\u{feff}{body}"));
+    let expected = vec![(
+        "<TS> ERROR db timeout after <DUR>".to_owned(),
+        2,
+        "2026-01-01T10:00:00Z".to_owned(),
+    )];
+    assert_eq!(signature_summaries(&plain), expected);
+    assert_eq!(
+        signature_summaries(&bommed),
+        expected,
+        "a BOM-prefixed log must yield the same single signature, count, and first_seen"
+    );
+    assert_eq!(signature_id_of(&plain), signature_id_of(&bommed));
+}
+
+#[test]
+fn utf8_bom_jsonl_log_is_still_detected_as_jsonl() {
+    let body = "{\"ts\":\"2026-01-01T10:00:00Z\",\"level\":\"error\",\"msg\":\"db timeout\"}\n\
+                {\"ts\":\"2026-01-01T10:05:00Z\",\"level\":\"error\",\"msg\":\"db timeout\"}\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bommed = scan_records(dir.path(), "app.log", &format!("\u{feff}{body}"));
+    assert_eq!(source_format_of(&bommed), FORMAT_JSONL_V1);
+    assert_eq!(
+        signature_summaries(&bommed),
+        vec![(
+            "db timeout".to_owned(),
+            2,
+            "2026-01-01T10:00:00Z".to_owned()
+        )],
+        "a BOM-prefixed JSONL log must not silently lose every error"
+    );
+}

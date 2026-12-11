@@ -136,7 +136,11 @@ repetition count.
 
 Byte-identical across runs for a fixed capture instant; `\r\n`/`\r` line endings
 are normalized before hashing, so CRLF and LF checkouts of the same log produce
-identical record IDs. Re-ingesting the same file adds zero duplicate records.
+identical record IDs. A leading UTF-8 byte-order mark (written by Windows
+PowerShell 5.1 `Out-File` / `Set-Content`) is likewise an encoding artifact: it
+is ignored when parsing, so the first line keeps its timestamp, signature, and
+`jsonl-v1` detection (`LogSource.source_artifact_hash` still covers the exact
+bytes). Re-ingesting the same file adds zero duplicate records.
 
 ## When to use this
 
