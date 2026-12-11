@@ -310,10 +310,32 @@ fn cli_write_decision_is_byte_identical_on_rerun() {
     let second = temp.path().join("b.jsonl");
     write_decision(&first, "Keep the parser single pass").success();
     write_decision(&second, "Keep the parser single pass").success();
+    // `producer_started_at` is the process start, to the second. Two runs
+    // can straddle a second boundary, so the check masks that one field
+    // (same convention as `supersede_write::mask_started_at`).
     assert_eq!(
-        fs::read(&first).expect("first"),
-        fs::read(&second).expect("second")
+        mask_started_at(&fs::read_to_string(&first).expect("first")),
+        mask_started_at(&fs::read_to_string(&second).expect("second")),
+        "identical re-runs must be byte-identical apart from the process start"
     );
+}
+
+/// Replaces each `producer_started_at` value with a fixed marker.
+fn mask_started_at(batch: &str) -> String {
+    const KEY: &str = "\"producer_started_at\":\"";
+    let mut out = String::with_capacity(batch.len());
+    let mut rest = batch;
+    while let Some(start) = rest.find(KEY) {
+        let value_start = start + KEY.len();
+        out.push_str(&rest[..value_start]);
+        out.push_str("<start>");
+        let value_end = rest[value_start..]
+            .find('"')
+            .map_or(rest.len(), |end| value_start + end);
+        rest = &rest[value_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[test]
