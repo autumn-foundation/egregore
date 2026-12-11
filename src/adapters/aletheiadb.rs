@@ -166,7 +166,8 @@ pub struct EmbeddedAletheiaSink {
     /// in creation order. Rebuilt from a full scan at open and appended on
     /// every successful `create_edge`, so it always equals what a full scan
     /// of the store's edges would find for that ID (edges are append-only).
-    /// Lets [`Self::compare_edge_record`] classify one edge without scanning
+    /// Lets [`Self::compare_edge_record`] classify one edge, and
+    /// [`Self::read_back_until`] resolve one stable ID, without scanning
     /// every stored edge.
     edge_ids_by_record: BTreeMap<String, Vec<::aletheiadb::EdgeId>>,
     /// `egregore_seq` stored on each tombstone node, keyed by `AletheiaDB` `NodeId`.
@@ -209,6 +210,10 @@ pub struct EmbeddedAletheiaSink {
     /// transaction each) instead of a chunk transaction. Test-only probe.
     #[cfg(test)]
     per_record_fallback_writes: usize,
+    /// Physical edges `read_back` read while resolving a stable ID to an
+    /// edge. Test-only probe.
+    #[cfg(test)]
+    read_back_edge_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// Default number of records committed per bulk transaction, matching
@@ -818,6 +823,8 @@ impl EmbeddedAletheiaSink {
             _store_gate_permit: store_gate_permit,
             #[cfg(test)]
             per_record_fallback_writes: 0,
+            #[cfg(test)]
+            read_back_edge_reads: std::sync::atomic::AtomicUsize::new(0),
         };
         sink.rebuild_lookup_indexes()?;
         Ok(sink)
@@ -5060,37 +5067,42 @@ impl EmbeddedAletheiaSink {
         self.node_lookup.latest_node(record_id)
     }
 
+    /// The physical edge [`Self::read_back_until`] resolves `record_id` to:
+    /// the preferred candidate (see [`should_replace_read_back_candidate`])
+    /// among every edge carrying that stable ID that this view can see.
+    ///
+    /// Candidates come from [`Self::edge_ids_by_record`], which holds
+    /// exactly the edges a full store scan would find for the ID, and the
+    /// preference is a total order, so the answer is the full-scan answer
+    /// without reading every stored edge. The write path classifies every
+    /// new non-temporal node and every new tombstone through `read_back`,
+    /// so a scan here made ingest into a populated store cost one read of
+    /// every stored edge per new record.
     fn find_edge_id_by_codegraph_id_until(
         &self,
         record_id: &str,
         deadline: Option<Instant>,
     ) -> AdapterResult<Option<::aletheiadb::EdgeId>> {
+        let Some(stored) = self.edge_ids_by_record.get(record_id) else {
+            return Ok(None);
+        };
         let mut found = None;
-        for node_id in self.view_node_ids() {
+        for edge_id in self.visible_edges(stored.clone()) {
             check_read_deadline(record_id, deadline)?;
-            for edge_id in self.view_outgoing_edges(node_id) {
-                check_read_deadline(record_id, deadline)?;
-                let edge = self
-                    .view_edge(edge_id)
-                    .map_err(|error| read_back_error(record_id, error.to_string()))?;
-                if optional_str_property(
-                    record_id,
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                .as_deref()
-                    == Some(record_id)
-                {
-                    let candidate = ReadBackCandidate {
-                        storage_id: edge_id,
-                        temporal_key: temporal_read_key_from_properties(record_id, |key| {
-                            edge.get_property(key)
-                        })?,
-                    };
-                    if should_replace_read_back_candidate(found.as_ref(), &candidate) {
-                        found = Some(candidate);
-                    }
-                }
+            #[cfg(test)]
+            self.read_back_edge_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let edge = self
+                .view_edge(edge_id)
+                .map_err(|error| read_back_error(record_id, error.to_string()))?;
+            let candidate = ReadBackCandidate {
+                storage_id: edge_id,
+                temporal_key: temporal_read_key_from_properties(record_id, |key| {
+                    edge.get_property(key)
+                })?,
+            };
+            if should_replace_read_back_candidate(found.as_ref(), &candidate) {
+                found = Some(candidate);
             }
         }
         Ok(found.map(|candidate| candidate.storage_id))
@@ -9640,6 +9652,73 @@ mod tests {
             .read_back_until("codegraph:v3:missing-edge", Some(Instant::now()))
             .expect_err("expired deadline should stop the edge scan");
         assert!(matches!(error, AdapterError::TimedOut { .. }));
+    }
+
+    /// `read_back` resolves an edge from the stable-ID edge index, not a
+    /// scan of every stored edge: the new non-temporal nodes and new
+    /// tombstones the write path classifies through `read_back` each paid
+    /// one read of every edge in the store, so ingesting a scan into a
+    /// multi-repository store grew with the size of the store. The answer
+    /// must stay the full-scan answer: the temporal version wins over the
+    /// tree version of the same ID, also after a reopen rebuilds the index.
+    #[test]
+    fn read_back_reads_only_the_edges_carrying_the_requested_id() {
+        use crate::adapters::ingest_records;
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("read-back-edge-index-store");
+        let file_id = stable_id(&["node", "file", "src/lib.rs"]);
+        let mut batch = vec![file_record(&file_id, "file")];
+        for index in 0..20 {
+            let symbol_id = stable_id(&["node", "symbol", "src/lib.rs", &format!("s{index}")]);
+            batch.push(current_symbol_record(&symbol_id, "symbol", 10 + index));
+            batch.push(GraphRecord::edge(
+                EdgeLabel::Defines,
+                file_id.clone(),
+                symbol_id,
+                Some("1.0".to_owned()),
+                format!("defines s{index}"),
+            ));
+        }
+        let GraphRecord::Edge { id: edge_id, .. } = batch[2].clone() else {
+            unreachable!("batch[2] is an edge");
+        };
+        let history_edge = batch[2].clone().with_temporal(temporal_observed(
+            "deadbeef",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:01Z",
+        ));
+
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        let report = ingest_records(&batch, &mut sink);
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        let report = ingest_records(std::slice::from_ref(&history_edge), &mut sink);
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        drop(sink);
+
+        let sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should reopen");
+        sink.read_back_edge_reads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let missing = stable_id(&["node", "symbol", "src/lib.rs", "not-stored"]);
+        assert_eq!(sink.read_back(&missing).expect("read back"), None);
+        assert_eq!(
+            sink.read_back_edge_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "an ID no edge carries must not read any stored edge"
+        );
+
+        assert_eq!(
+            sink.read_back(&edge_id).expect("read back"),
+            Some(history_edge),
+            "the temporal version of the edge wins, as in a full scan"
+        );
+        assert_eq!(
+            sink.read_back_edge_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "only the two physical versions of the requested edge are read"
+        );
     }
 
     fn file_record(id: &str, summary: &str) -> GraphRecord {

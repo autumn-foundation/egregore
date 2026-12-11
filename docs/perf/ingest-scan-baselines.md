@@ -38,3 +38,25 @@ Every one of the probe's 104 non-temporal nodes is classified through
 `read_back`, and `read_back` of an ID that is not a node or a tombstone
 scanned every stored edge: `edge_reads` ≈ 104 × the base store's edge count.
 Re-ingest of the probe reports every record `unchanged` in every row.
+
+## After: read-back resolves edges through the stable-ID edge index
+
+`EmbeddedAletheiaSink::find_edge_id_by_codegraph_id_until` now reads only the
+edges listed under the ID in `edge_ids_by_record` (the index #534 added for
+edge classification) instead of every stored edge.
+
+| Base store | Ir | Δ Ir | write_tx | edge_reads | Δ edge_reads | read_backs | masked export sha256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| none | 66,010,586 | −0.8% | 8 | 126 | 0 | 104 | `de7b7d65…` (same) |
+| semver | 263,772,886 | −25.1% | 8 | 1,814 | −98.0% | 104 | `2deb9bab…` (same) |
+| serde_json | 1,716,770,278 | −31.9% | 8 | 16,430 | −98.1% | 104 | `faeca95a…` (same) |
+| ripgrep | 6,179,097,464 | −35.8% | 8 | 75,916 | −98.1% | 104 | `14725d12…` (same) |
+
+The remaining `edge_reads` are two passes per call, independent of the
+probe: the open-time `rebuild_lookup_indexes` scan and the bulk driver's
+`build_edge_index`. Most of the remaining `Ir` (≈54% at the ripgrep row) is
+AletheiaDB opening the store and re-persisting its indexes, once per call.
+
+Wall-clock corroboration only (one uninstrumented run): ingesting the full
+serde_json scan (11,862 records) into a store holding ripgrep took 80.7 s of
+user CPU before and 2.1 s after.
