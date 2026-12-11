@@ -902,6 +902,20 @@ cargo run -- query verification-coverage --graph graph.jsonl --limit 50   # per-
 cargo run -- query verification-coverage src/nope --graph graph.jsonl     # exit 2 (scope_not_found)
 ```
 
+### Text renders neutralize control characters (PR #524 and its follow-up)
+
+Every `--format text` line a query lane prints goes through the `text_line!`
+funnel in `src/cli/mod.rs`, which replaces each control character with `.`
+(`embeddings::sanitized_handle`). Repository content (filenames, comments, Git
+metadata) and imported text (GitHub issue titles, transcripts) are stored
+faithfully, so the render is where an ANSI/OSC escape or a carriage return must
+stop. Covered with tests that drive the real binary: the code lanes in
+`tests/integration/text_render_control_chars.rs`, `eg brief`, and the task lanes
+(`task-list`, `task-ready`, `task-evidence-gate`; `task-overlap` uses the same
+funnel) over a mock `import github` in
+`tests/integration/task_render_control_chars.rs`. JSON output needs no change:
+`serde_json` escapes control characters.
+
 ### Derived `trust` field on cross-domain answers (#114)
 
 Every record returned by a CROSS-DOMAIN CONTEXT ANSWER carries a single derived

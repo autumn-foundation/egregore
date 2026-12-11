@@ -225,6 +225,7 @@ mod task_query;
 mod task_ready;
 mod task_ready_cli;
 mod task_ready_import;
+mod task_render_control_chars;
 mod temporal;
 mod temporal_status;
 mod token_cost;
