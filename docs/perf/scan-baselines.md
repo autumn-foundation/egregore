@@ -145,3 +145,25 @@ Tried and dropped: a `TreeCursor` seeking to the item and stepping
 mod 256, truncating a long ripgrep doc block; fixed upstream in 0.27). A forward
 cursor pass over the parent's children to find the run was +18% Ir: it is
 O(index) at ~300 Ir per child.
+
+## `eg scan-history`: baseline (trunk `0312b0a`)
+
+`scripts/perf/scan-callgrind.sh <repo> --history 10 [--dhat] [--strace]`
+profiles `eg scan-history <repo> --max-commits 10` over the same pinned
+workloads (the 10 commits ending at the pinned HEAD). `--strace` runs it once
+under `strace -f -c` and reports the syscall total and the number of child
+processes (every one a read-only `git` plumbing command). The graph hash uses
+the same four masked stamps.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | Syscalls | Child processes | graph_sha256 |
+|---|---|---|---|---|---|---|---|---|
+| ripgrep ×10 | 475,221 | 108,478,933,681 | 53,316,101 | 25,633,721,438 | 495,599,783 | 594,784 | 1,114 | `9f34f77e…179d` |
+| serde_json ×10 | 122,914 | 38,708,906,689 | | | | 289,917 | 778 | `5ae6843b…fc8` |
+
+Where the cost goes (ripgrep ×10, inclusive Ir): `replay_commit` 66.8%, of
+which `scan_source_text_records` (per-file Tree-sitter extraction) is 57.3%;
+JSONL spill serialization ~13%, `redact_code_graph` 5.5%,
+`cross_file_call_records` 5.0%. Every commit re-reads (`git show`) and
+re-extracts every indexed source in its tree, though only a few files change
+per commit: ripgrep's tree has 105 `.rs` files, so ten commits run ~1,050
+extractions and ~1,050 `git show` processes for a few dozen changed blobs.
