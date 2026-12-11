@@ -2414,7 +2414,12 @@ fn daemon_query_honors_positive_timeout_budget() {
     let data_dir = temp.path().join("store");
     let mut daemon = start_daemon(&data_dir);
     let metadata = read_metadata(&data_dir);
-    let record_ids = (0..1000)
+    // The budget clock starts before the body is parsed, and parsing and
+    // domain-filtering every requested ID count against it. A ~4 MiB body
+    // keeps the request well over 1 ms however fast each lookup is: missing
+    // IDs resolve through in-memory indexes, so a short ID list can finish
+    // inside the budget and is not a test of enforcement.
+    let record_ids = (0..100_000)
         .map(|index| format!("codegraph:v3:missing-query-record-{index}"))
         .collect::<Vec<_>>();
     let response = http_json(
