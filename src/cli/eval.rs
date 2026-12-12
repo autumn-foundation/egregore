@@ -397,7 +397,6 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
     };
     use std::collections::HashSet;
     use std::io::Write as _;
-    use std::process::Command;
 
     #[derive(Debug, Clone, serde::Deserialize)]
     struct DriftCalibrationCorpus {
@@ -476,7 +475,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
         let temp_path = temp_dir.path().to_path_buf();
 
         let run_git = |args: &[&str]| -> Result<()> {
-            let output = Command::new("git")
+            let output = crate::git_command::git()
                 .args(args)
                 .current_dir(&temp_path)
                 .output()?;
@@ -536,7 +535,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
         run_git(&["add", "."])?;
 
         let run_git_with_env = |args: &[&str], envs: &[(&str, &str)]| -> Result<()> {
-            let mut cmd = Command::new("git");
+            let mut cmd = crate::git_command::git();
             cmd.args(args).current_dir(&temp_path);
             for (k, v) in envs {
                 cmd.env(k, v);
@@ -597,7 +596,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
                 .to_owned()
         });
 
-        let has_git_diff = !Command::new("git")
+        let has_git_diff = !crate::git_command::git()
             .args(["diff", "--quiet", "HEAD~1", "HEAD"])
             .current_dir(&temp_path)
             .status()?
@@ -607,7 +606,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
             if token.is_empty() {
                 false
             } else {
-                let out = Command::new("git")
+                let out = crate::git_command::git()
                     .args(["log", &format!("-S{token}")])
                     .current_dir(&temp_path)
                     .output()?;
@@ -621,7 +620,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
             if token.is_empty() {
                 false
             } else {
-                Command::new("git")
+                crate::git_command::git()
                     .args(["grep", "-q", token])
                     .current_dir(&temp_path)
                     .status()?

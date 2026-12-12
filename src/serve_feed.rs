@@ -529,7 +529,7 @@ fn bounded(text: &str) -> String {
 
 /// A git command with the credential in its environment only.
 fn git(request: &CodeFeedRequest) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::git_command::git();
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");

@@ -483,6 +483,28 @@ See `docs/cli/export-scip.md`.
 
 ## Extraction facts
 
+### A repository's Git config never runs a program (Warden)
+
+`eg scan`, `scan-history`, `refresh`, `init`, `brief`, `freshness` and every
+other command that runs Git inside an operator's repository spawn it through
+`crate::git_command::git()`, which pins `-c core.fsmonitor=false` ahead of the
+subcommand. Command-line configuration outranks every config file, so a
+checkout whose `.git/config` (attacker-chosen when the repository arrives as an
+archive with its `.git` directory) names a `core.fsmonitor` hook cannot make an
+index-reading command (`ls-files`, `check-ignore`, `diff`, `status`) execute it.
+Patch-rendering `git diff` calls also pass `--no-ext-diff` and `--no-textconv`,
+so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
+brief` hunk ranges count the file's real lines. A unit test in
+`src/git_command.rs` fails if production code spawns `Command::new("git")`
+directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
+`scan-history` and `brief` over a hostile fixture.
+
+Honest limit: a `filter.<driver>.clean` program that a tracked
+`.gitattributes` assigns and `.git/config` defines can still run when `eg brief`
+or `eg freshness` makes Git hash a modified working-tree file, because Git
+offers no switch that disables clean filters by key. Do not run those two
+commands on a working tree whose `.git/config` you have not read.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue

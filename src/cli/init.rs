@@ -753,7 +753,7 @@ struct HistoryPreflight {
 /// refuses before the tree stages write anything.
 #[cfg(feature = "embedded-aletheiadb")]
 fn git_history_preflight(repo_path: &Path) -> std::result::Result<(), HistoryPreflight> {
-    let git_available = process::Command::new("git")
+    let git_available = crate::git_command::git()
         .arg("--version")
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
@@ -766,7 +766,7 @@ fn git_history_preflight(repo_path: &Path) -> std::result::Result<(), HistoryPre
         });
     }
 
-    let is_git_repo = process::Command::new("git")
+    let is_git_repo = crate::git_command::git()
         .args(["-c", "core.excludesFile="])
         .arg("-C")
         .arg(repo_path)
@@ -783,7 +783,7 @@ fn git_history_preflight(repo_path: &Path) -> std::result::Result<(), HistoryPre
         });
     }
 
-    let git_history_readable = process::Command::new("git")
+    let git_history_readable = crate::git_command::git()
         .args(["-c", "core.excludesFile="])
         .arg("-C")
         .arg(repo_path)
@@ -1008,7 +1008,7 @@ fn align_history_snapshot_to_tree(tree_jsonl: &Path, history_jsonl: &Path) -> Re
 /// unavailable — all cases where history replay has nothing to index.
 #[cfg(feature = "embedded-aletheiadb")]
 fn read_only_head_sha(repo_path: &Path) -> Option<String> {
-    let output = process::Command::new("git")
+    let output = crate::git_command::git()
         .arg("-C")
         .arg(repo_path)
         .env("GIT_OPTIONAL_LOCKS", "0")

@@ -1011,8 +1011,6 @@ pub fn render_doctor_text(report: &PreflightReport) -> String {
 /// boolean outcomes.
 #[must_use]
 pub fn gather_observations(config: &DoctorConfig) -> Observations {
-    use std::process::Command;
-
     let repo_path = config
         .repo_path
         .canonicalize()
@@ -1024,7 +1022,7 @@ pub fn gather_observations(config: &DoctorConfig) -> Observations {
     let repo_path_is_dir =
         config.repo_path.is_dir() && crate::fs::discover_source_files(&config.repo_path).is_ok();
 
-    let git_available = Command::new("git")
+    let git_available = crate::git_command::git()
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1032,7 +1030,7 @@ pub fn gather_observations(config: &DoctorConfig) -> Observations {
         .is_ok_and(|s| s.success());
 
     let is_git_repo = git_available
-        && Command::new("git")
+        && crate::git_command::git()
             .args(["-C", &repo_path.to_string_lossy(), "rev-parse", "--git-dir"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1040,7 +1038,7 @@ pub fn gather_observations(config: &DoctorConfig) -> Observations {
             .is_ok_and(|s| s.success());
 
     let git_history_readable = is_git_repo
-        && Command::new("git")
+        && crate::git_command::git()
             .args(["-C", &repo_path.to_string_lossy(), "log", "-1"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

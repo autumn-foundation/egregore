@@ -84,6 +84,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 - Keep core graph extraction deterministic and filesystem-local.
 - Keep deterministic code facts separate from agent-authored observations through typed nodes, provenance, and evidence links.
 - History replay must read Git objects without mutating the user's active checkout.
+- Spawn every `git` process through `crate::git_command::git()`, never `Command::new("git")`: it pins repository-configured programs (`core.fsmonitor`) off, and a unit test enforces it.
 - Prefer Tree-sitter for syntax parsing rather than ad hoc regex parsing.
 - Keep AletheiaDB writes behind an adapter so embedded, daemon, SDK, or CLI transports can swap without changing the extractor.
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
