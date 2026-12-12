@@ -4580,7 +4580,7 @@ impl EmbeddedAletheiaSink {
     /// Classifies an edge record against the bulk edge index. Semantics
     /// mirror [`Self::compare_edge_record`] exactly: `Matched` when any
     /// physical edge with the record's stable ID reconstructs to the same
-    /// record (producer start time cleared), `Mismatched` when the ID
+    /// record in convergence form (`GraphRecord::convergence_form`), `Mismatched` when the ID
     /// exists but no version matches, `Missing` when it does not.
     fn classify_edge_with_index(
         &self,
@@ -4593,8 +4593,8 @@ impl EmbeddedAletheiaSink {
                 saw_same_id = true;
                 if self
                     .read_edge_record(record.id(), edge_id)?
-                    .with_cleared_producer_started_at()
-                    == record.with_cleared_producer_started_at()
+                    .convergence_form()
+                    == record.convergence_form()
                 {
                     return Ok(ExpectedRecordState::Matched);
                 }
@@ -5110,10 +5110,7 @@ impl EmbeddedAletheiaSink {
 
     fn compare_latest_record(&self, record: &GraphRecord) -> AdapterResult<ExpectedRecordState> {
         match self.read_back(record.id())? {
-            Some(read_back)
-                if read_back.with_cleared_producer_started_at()
-                    == record.with_cleared_producer_started_at() =>
-            {
+            Some(read_back) if read_back.convergence_form() == record.convergence_form() => {
                 Ok(ExpectedRecordState::Matched)
             }
             Some(_) => Ok(ExpectedRecordState::Mismatched),
@@ -5128,9 +5125,7 @@ impl EmbeddedAletheiaSink {
         expected: &GraphRecord,
     ) -> AdapterResult<ExpectedRecordState> {
         let read_back = self.read_node_record(record_id, node_id)?;
-        if read_back.with_cleared_producer_started_at()
-            == expected.with_cleared_producer_started_at()
-        {
+        if read_back.convergence_form() == expected.convergence_form() {
             Ok(ExpectedRecordState::Matched)
         } else {
             Ok(ExpectedRecordState::Mismatched)
@@ -5147,7 +5142,7 @@ impl EmbeddedAletheiaSink {
 
     /// Classifies an edge record against every physical edge carrying its
     /// stable ID: `Matched` when any of them reconstructs to `expected`
-    /// (producer start time cleared), `Mismatched` when the ID is stored but
+    /// (in convergence form, `GraphRecord::convergence_form`), `Mismatched` when the ID is stored but
     /// no version matches, `Missing` when it is not stored. Candidates come
     /// from [`Self::edge_ids_by_record`], which holds exactly the edges a full
     /// store scan would find, so the verdict is the full-scan verdict.
@@ -5168,8 +5163,8 @@ impl EmbeddedAletheiaSink {
         for edge_id in candidates {
             if self
                 .read_edge_record(record_id, edge_id)?
-                .with_cleared_producer_started_at()
-                == expected.with_cleared_producer_started_at()
+                .convergence_form()
+                == expected.convergence_form()
             {
                 return Ok(ExpectedRecordState::Matched);
             }

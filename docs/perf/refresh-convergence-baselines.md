@@ -57,3 +57,37 @@ extra historical versions. Edges carry no inferred `valid_time` and converge.
 Refresh 1 re-versions every record once, edges included, because
 `producer_kind` changes from `code_graph_extractor` to `incremental_cache`.
 That is a real provenance change and stays.
+
+## After (issue #553 fix: `GraphRecord::convergence_form`)
+
+The unchanged check clears a node's inferred `valid_time` along with the
+producer start time. Same harness, same fixture:
+
+| After refresh | stored records | store bytes | query_Ir | query_sha |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 23,724 | 43,260,887 | 3,142,852,662 | `3aff2c6397648585` |
+| 6 | 23,770 | 43,324,308 | 3,149,255,064 | `3aff2c6397648585` |
+| 11 | 23,815 | 43,386,724 | 3,153,605,580 | `3aff2c6397648585` |
+
+| Refresh | rebuilt files | records added | bytes written |
+| ---: | ---: | ---: | ---: |
+| 1 (cold) | 73 | 11,862 | 58,179,812 |
+| 2 | 0 | 10 | 45,615,354 |
+| 3 to 11 | 0 | 9 each | 45,623,968 to 45,698,422 |
+
+| Counter, after 11 refreshes | trunk | fix | delta |
+| --- | ---: | ---: | ---: |
+| records added per no-change refresh | 3,710 | 9 | −99.8% |
+| stored records | 60,824 | 23,815 | −60.8% |
+| store bytes | 108,596,169 | 43,386,724 | −60.0% |
+| `query symbol Value` Ir | 7,660,378,899 | 3,153,605,580 | −58.8% |
+| bytes written by refresh 11 | 73,995,092 | 45,698,422 | −38.2% |
+
+The 9 records a no-change refresh still writes on serde_json: the `Repository`
+and `ScanCoverage` nodes, whose content really changes every scan, plus 7
+versions of three nodes (two `Import`, one `Module`) whose stable ID one scan
+emits two or three times with different content (issue #553, side
+observation). Those copies replace each other on every ingest, on trunk too.
+Refresh 1 is unchanged: the producer-kind change re-versions every record once.
+The rest of what a no-change refresh writes (~45.6 MB) is the full index
+snapshot, persisted twice (issue #553, second finding).

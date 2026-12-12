@@ -172,6 +172,21 @@ stores alike, and for `eg import-traj` artifacts: the importer derives stable
 IDs from the trajectory bytes, so ingesting the same trajectory twice does
 not duplicate `AgentSession` / `AgentRun` / `Observation` / `Failure` records.
 
+**A rescan converges too (issue #553).** Two `eg scan` runs over the same
+tree never produce the same bytes. Each run stamps `producer.producer_started_at`,
+and stamps every current-tree node's `valid_time` with the scan's wall-clock
+instant (`valid_time_source: "inferred_from_transaction_time"`). The sink
+compares records in their *convergence form* (`GraphRecord::convergence_form`),
+which clears both stamps. An inferred `valid_time` is cleared only when it is
+inferred, so it only ever matches another inferred stamp; a committer-date
+(`scan-history`) or agent-set `valid_time` is compared exactly. Ingesting a
+fresh scan of an unchanged tree therefore inserts only the records whose
+content really moves with each scan: the `Repository` node (source snapshot
+`scanned_at`) and the `ScanCoverage` node (coverage generation). An unchanged
+node keeps its stored version, and its `valid_time` stays the time it was
+first recorded. `eg refresh` takes the same path (see
+[`refresh.md`](refresh.md)).
+
 Out of scope: incremental refresh from working-tree *edits* (issue #98) and
 daemon request-level idempotency keys (already in `src/daemon.rs`) are
 separate mechanisms with their own contracts.

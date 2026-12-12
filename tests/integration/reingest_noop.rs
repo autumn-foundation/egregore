@@ -444,3 +444,178 @@ fn import_traj_ingest_twice_has_no_duplicate_agent_records() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #553: a RESCAN or REFRESH of an unchanged tree converges too.
+//
+// A current-tree scan stamps every node with the scan's wall-clock instant as
+// `valid_time` (`valid_time_source: "inferred_from_transaction_time"`), so two
+// scans of the same tree never produce the same bytes. The unchanged check
+// must treat that inferred stamp like `producer.producer_started_at`: a node
+// whose content is unchanged keeps its stored version instead of minting a
+// new one on every rescan. Only the records whose content really moves with
+// the scan (the `Repository` source snapshot's `scanned_at`, the
+// `ScanCoverage` generation) may be re-versioned.
+// ---------------------------------------------------------------------------
+
+/// Node kinds whose content legitimately changes on every scan of an
+/// unchanged tree: the `Repository` node carries the source snapshot's
+/// `scanned_at`, and `ScanCoverage` carries the coverage generation.
+const PER_SCAN_NODE_KINDS: &[&str] = &["Repository", "ScanCoverage"];
+
+/// Copies the `rust_basic` fixture into `dest` so a refresh's cache and
+/// snapshot probe never touch the checked-in fixture.
+fn copy_fixture_repo(dest: &Path) {
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("create fixture copy dir");
+        for entry in fs::read_dir(from).expect("read fixture dir") {
+            let entry = entry.expect("fixture dir entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("fixture entry type").is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).expect("copy fixture file");
+            }
+        }
+    }
+    copy_dir(&fixture_repo(), dest);
+}
+
+/// Physical versions per stable ID: `id -> (versions, record_type, kind)`.
+type VersionCounts = std::collections::BTreeMap<String, (usize, String, String)>;
+
+/// Exports the store and counts the physical versions stored per stable ID.
+fn version_counts(data_dir: &Path, export_path: &Path) -> VersionCounts {
+    run_eg(&[
+        "export",
+        "--data-dir",
+        data_dir.to_str().expect("data dir is UTF-8"),
+        "--out",
+        export_path.to_str().expect("export path is UTF-8"),
+    ]);
+    let jsonl = fs::read_to_string(export_path).expect("export JSONL readable");
+    let mut versions = VersionCounts::new();
+    for line in jsonl.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("export line is JSON");
+        let field = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        versions
+            .entry(field("id"))
+            .or_insert_with(|| (0, field("record_type"), field("kind")))
+            .0 += 1;
+    }
+    versions
+}
+
+/// Asserts that between `before` and `after` only per-scan snapshot nodes
+/// gained a physical version. (A scan can emit one stable ID twice, so the
+/// absolute version count is not the measure; growth is.)
+fn assert_only_snapshot_nodes_reversioned(
+    before: &VersionCounts,
+    after: &VersionCounts,
+    context: &str,
+) {
+    let offenders: Vec<_> = after
+        .iter()
+        .filter(|(id, (count, _, _))| *count > before.get(*id).map_or(0, |entry| entry.0))
+        .filter(|(_, (_, record_type, kind))| {
+            !(record_type == "node" && PER_SCAN_NODE_KINDS.contains(&kind.as_str()))
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "{context}: unchanged records were re-versioned ({} ids), e.g. {:?}",
+        offenders.len(),
+        offenders.iter().take(3).collect::<Vec<_>>()
+    );
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn rescan_of_unchanged_tree_converges() {
+    let _guard = lock_store_guard();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let first_graph = temp.path().join("first.jsonl");
+    let second_graph = temp.path().join("second.jsonl");
+    let data_dir = temp.path().join("store");
+    scan_graph(&first_graph);
+    // The scan stamps `valid_time` to the second: wait past it so the two
+    // scans of the same tree really differ in their inferred stamps.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    scan_graph(&second_graph);
+    let node_count = fs::read_to_string(&second_graph)
+        .expect("second graph readable")
+        .lines()
+        .filter(|line| line.contains("\"record_type\":\"node\""))
+        .count();
+
+    let first = ingest_embedded(&first_graph, &data_dir, &[]);
+    let (attempted, _, _) = upsert_summary(&first);
+    let export_path = temp.path().join("export.jsonl");
+    let before = version_counts(&data_dir, &export_path);
+    let second = ingest_embedded(&second_graph, &data_dir, &[]);
+    let (attempted2, inserted2, unchanged2) = upsert_summary(&second);
+
+    assert_eq!(attempted2, attempted, "both scans emit the same records");
+    assert!(
+        inserted2 <= PER_SCAN_NODE_KINDS.len(),
+        "rescan of an unchanged tree may only re-version per-scan snapshot \
+         nodes, but inserted {inserted2} of {node_count} nodes:\n{second}"
+    );
+    assert_eq!(unchanged2 + inserted2, attempted2);
+    let after = version_counts(&data_dir, &export_path);
+    assert_only_snapshot_nodes_reversioned(&before, &after, "rescan + ingest");
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn noop_refresh_converges() {
+    let _guard = lock_store_guard();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    copy_fixture_repo(&repo);
+    let graph_path = temp.path().join("graph.jsonl");
+    let data_dir = temp.path().join("store");
+    let repo_arg = repo.to_str().expect("repo path is UTF-8");
+    let data_arg = data_dir.to_str().expect("data dir is UTF-8");
+    run_eg(&[
+        "scan",
+        repo_arg,
+        "--out",
+        graph_path.to_str().expect("graph path is UTF-8"),
+    ]);
+    ingest_embedded(&graph_path, &data_dir, &[]);
+
+    // Refresh 1 builds the cache and re-stamps every record's producer kind
+    // (`code_graph_extractor` -> `incremental_cache`): a real provenance
+    // change, so it is allowed to write. The census after it is the baseline.
+    run_eg(&["refresh", repo_arg, "--data-dir", data_arg]);
+    let census1 = census_totals(&inspect_census_json(&data_dir));
+    let symbol1 = query_stdout(&["symbol", "answer"], &data_dir);
+
+    // Refreshes 2 and 3 see no source change and must not re-version any
+    // record whose content is unchanged.
+    for _ in 0..2 {
+        run_eg(&["refresh", repo_arg, "--data-dir", data_arg]);
+    }
+    let census3 = census_totals(&inspect_census_json(&data_dir));
+    let snapshot_versions = u64::try_from(PER_SCAN_NODE_KINDS.len() * 2).expect("small");
+    assert!(
+        census3.1 <= census1.1 + snapshot_versions,
+        "no-change refreshes grew the node census from {} to {}: every node \
+         was re-versioned",
+        census1.1,
+        census3.1
+    );
+    assert_eq!(census3.2, census1.2, "no-change refreshes add no edges");
+    assert_eq!(
+        query_stdout(&["symbol", "answer"], &data_dir),
+        symbol1,
+        "the answer is unchanged by no-change refreshes"
+    );
+}
