@@ -255,3 +255,37 @@ fn every_detached_start_on_the_index_sprite_holds_it() {
         }
     }
 }
+
+#[test]
+fn each_process_holds_its_own_task() {
+    assert_eq!(task_name(DAEMON_TASK, 41), "egd-41");
+    assert_ne!(task_name(DAEMON_TASK, 41), task_name(DAEMON_TASK, 42));
+    assert_ne!(task_name(SERVE_TASK, 41), task_name(DAEMON_TASK, 41));
+}
+
+#[test]
+fn a_delete_by_one_process_never_ends_the_hold_of_another() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("api.sock");
+    let seen = fake_api(&socket, 0);
+    let first = Keeper::start_at(&socket, &task_name(DAEMON_TASK, 1), slow());
+    let second = Keeper::start_at(&socket, &task_name(DAEMON_TASK, 2), slow());
+    let job = first.busy();
+    let other = second.busy();
+    settle(&seen, 2);
+    drop(other);
+    let lines = settle(&seen, 3);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("DELETE /v1/tasks/egd-2 HTTP/1.1")
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("DELETE /v1/tasks/egd-1")),
+        "{lines:?}"
+    );
+    drop(job);
+    first.stop();
+    second.stop();
+}

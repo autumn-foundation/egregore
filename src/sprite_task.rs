@@ -10,8 +10,9 @@
 //! A [`Keeper`] counts busy guards. While a due guard lives, it puts the
 //! task, refreshes it each minute with an expiry of five minutes, and
 //! deletes it when the last guard drops. A crash then costs at most five
-//! minutes of compute. Each process keeps its own task name, so a delete
-//! by `eg serve` never ends the hold of the daemon.
+//! minutes of compute. Each process keeps its own task, named by its base
+//! name and process id, so a delete by one process never ends the hold of
+//! another.
 //!
 //! [`Keeper::soon`] makes a guard that is due only after a grace. A quick
 //! request then never calls the Sprite API. [`Keeper::busy`] makes a guard
@@ -239,9 +240,18 @@ static PROCESS: OnceLock<Keeper> = OnceLock::new();
 /// Call it once, at the start of a long-lived server. A second call keeps
 /// the first keeper. Returns whether this process can hold the Sprite.
 pub fn install(name: &str) -> bool {
+    let task = task_name(name, std::process::id());
     PROCESS
-        .get_or_init(|| Keeper::start_at(Path::new(SOCKET), name, Pace::default()))
+        .get_or_init(|| Keeper::start_at(Path::new(SOCKET), &task, Pace::default()))
         .holds()
+}
+
+/// The task of one process: its base name and its process id. Two daemons
+/// on one Sprite serve two stores, and a delete by one must never end the
+/// hold of the other.
+#[must_use]
+pub fn task_name(base: &str, pid: u32) -> String {
+    format!("{base}-{pid}")
 }
 
 /// The keeper of the process, or one that holds nothing.

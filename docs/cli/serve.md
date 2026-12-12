@@ -78,8 +78,9 @@ process on it. A code feed answers `POST /feed/code` at once and then runs
 for minutes, so the Sprite would pause in the middle of the replay.
 
 So both processes hold a Sprite task while they work (`src/sprite_task.rs`).
-When `/.sprite/api.sock` exists, each one keeps its own task: `eg-serve`
-for `eg serve` and `egd` for the daemon. The task is put while work runs,
+When `/.sprite/api.sock` exists, each process keeps its own task:
+`eg-serve-<pid>` for `eg serve` and `egd-<pid>` for the daemon, so one
+process never ends the hold of another. The task is put while work runs,
 refreshed each minute with an expiry of five minutes, and deleted when the
 work ends. A crash costs at most five minutes of compute.
 
