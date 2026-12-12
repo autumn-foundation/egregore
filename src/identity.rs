@@ -127,7 +127,7 @@ pub fn compute_repository_identity(
 /// Returns the canonicalized absolute path of `repo_root`'s git top-level,
 /// or `None` if git cannot discover a repository at `repo_root`.
 fn git_top_level(repo_root: &Path) -> Option<std::path::PathBuf> {
-    let output = Command::new("git")
+    let output = crate::git_command::git()
         .arg("-C")
         .arg(repo_root)
         .args(["rev-parse", "--show-toplevel"])
@@ -194,7 +194,7 @@ fn git_canonical_remote_url(repo_root: &Path) -> RemoteStatus {
         return RemoteStatus::None;
     }
 
-    let output = Command::new("git")
+    let output = crate::git_command::git()
         .arg("-C")
         .arg(repo_root)
         .args(["remote"])
@@ -231,7 +231,7 @@ fn git_canonical_remote_url(repo_root: &Path) -> RemoteStatus {
     for remote in &remotes {
         // Use `git config --get remote.<name>.url` to read the raw stored URL,
         // avoiding `insteadOf`/`pushInsteadOf` rewrites that `get-url` applies.
-        let url_output = Command::new("git")
+        let url_output = crate::git_command::git()
             .arg("-C")
             .arg(repo_root)
             .args(["config", "--get", &format!("remote.{remote}.url")])
@@ -331,7 +331,7 @@ fn git_root_commit_sha(repo_root: &Path) -> Option<String> {
         return None;
     }
 
-    let output = Command::new("git")
+    let output = crate::git_command::git()
         .arg("-C")
         .arg(repo_root)
         .args(["rev-list", "--first-parent", "--max-parents=0", "HEAD"])
@@ -424,7 +424,7 @@ pub fn working_tree_head(repo_root: &Path) -> SnapshotHead {
 /// probes see the same file set as the scanner (which runs with the same override),
 /// keeping freshness results reproducible across developer environments.
 fn read_only_git(repo_root: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::git_command::git();
     command
         .args(["-c", "core.excludesFile="])
         .args(["-c", "core.quotePath=false"])

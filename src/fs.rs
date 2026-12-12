@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use crate::languages;
@@ -231,7 +231,7 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 }
 
 fn git_tracked_files(repo_root: &Path) -> Option<Vec<PathBuf>> {
-    let output = Command::new("git")
+    let output = crate::git_command::git()
         .args(["-c", "core.excludesFile="])
         .args(["-c", "core.quotePath=false"])
         .arg("-C")
@@ -359,7 +359,7 @@ fn should_descend(path: &Path) -> bool {
 /// Returns an empty set when Git is unavailable or `repo_root` is not a Git
 /// work tree, preserving the filesystem-local behavior for non-Git trees.
 fn git_ignored_dir_prefixes(repo_root: &Path) -> HashSet<PathBuf> {
-    let Ok(output) = Command::new("git")
+    let Ok(output) = crate::git_command::git()
         // Override core.excludesFile to suppress user/system-level global gitignore
         // patterns (PR #186 follow-up AA1): scans must be reproducible across
         // different developer environments and must only honour repository-controlled
@@ -457,7 +457,7 @@ fn filter_git_ignored(repo_root: &Path, files: &mut Vec<PathBuf>) {
 /// (exit code 128), in which case no filtering is applied. Exit code 1 ("nothing
 /// ignored") is a normal, non-error result. The probe is strictly read-only.
 fn git_check_ignored(repo_root: &Path, rels: &[PathBuf]) -> Option<HashSet<PathBuf>> {
-    let mut child = Command::new("git")
+    let mut child = crate::git_command::git()
         // Suppress user/system-level global gitignore (core.excludesFile) so the
         // scan is reproducible across developer environments; only honour
         // repository-controlled rules (.gitignore, .git/info/exclude) (AA1).

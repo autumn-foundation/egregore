@@ -60,6 +60,8 @@ pub mod forget;
 pub mod freshness;
 /// Filesystem discovery.
 pub mod fs;
+/// The one constructor for every `git` process Egregore spawns.
+pub mod git_command;
 /// GitHub Issues/PRs importer (issue #46).
 pub mod github;
 /// Persistent sidecar index for `eg query … --graph` lanes (issue #447).

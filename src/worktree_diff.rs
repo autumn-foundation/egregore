@@ -257,7 +257,16 @@ fn tracked_changes(repo_root: &Path, staged_only: bool) -> Result<Vec<ChangedPat
         "--find-renames",
         "--no-ext-diff",
     ];
-    let mut hunk_args = vec!["diff", "--unified=0", "--no-ext-diff", "--find-renames"];
+    // `--no-textconv`: a `diff.<driver>.textconv` program named by the
+    // repository's own config must never run, and hunk ranges must count the
+    // file's real lines, not a converted rendering (see `crate::git_command`).
+    let mut hunk_args = vec![
+        "diff",
+        "--unified=0",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+    ];
     if staged_only {
         status_args.push("--cached");
         hunk_args.push("--cached");
@@ -562,7 +571,7 @@ fn parse_range_part(part: &str) -> Option<LineRange> {
 /// disables the optional index-refresh write, keeping the probe strictly
 /// read-only.
 fn read_only_git(repo_root: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::git_command::git();
     command
         .args(["-c", "core.excludesFile="])
         .args(["-c", "core.quotePath=false"])
