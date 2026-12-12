@@ -158,6 +158,8 @@ pub mod serve;
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_feed;
+/// A Sprite task that keeps the index Sprite running while it works.
+pub mod sprite_task;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).
 pub mod supersede_write;
 /// Time-to-first-citable-answer product gate (issue #57).

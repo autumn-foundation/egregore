@@ -70,6 +70,30 @@ rmcp 1.7 serves the MCP protocol versions up to `2025-11-25`. A client
 that speaks only the 2026-07-28 era must fall back to one of those. The
 zerg gateway probes each upstream and does so.
 
+## Keeping the Sprite awake
+
+zerg runs `eg serve` and `eg daemon run` on a Sprite per owner. A Sprite
+pauses soon after its last inbound request, and a pause freezes every
+process on it. A code feed answers `POST /feed/code` at once and then runs
+for minutes, so the Sprite would pause in the middle of the replay.
+
+So both processes hold a Sprite task while they work (`src/sprite_task.rs`).
+When `/.sprite/api.sock` exists, each one keeps its own task: `eg-serve`
+for `eg serve` and `egd` for the daemon. The task is put while work runs,
+refreshed each minute with an expiry of five minutes, and deleted when the
+work ends. A crash costs at most five minutes of compute.
+
+- A feed run (code or GitHub) holds from its start until it ends.
+- A served call (`/mcp`, a feed start, a data feed) holds once it runs
+  past a second. `/health` and a refused token hold nothing.
+- In the daemon, a call or a write holds once it runs past a second, and
+  an ingest job holds until it ends.
+- A host with no socket, such as a laptop or CI, holds nothing.
+
+The test `every_detached_start_on_the_index_sprite_holds_it` lists each
+detached start in the serving code. A new spawn fails it until the spawn
+holds the Sprite and is listed there.
+
 ## Exit codes
 
 `eg serve` runs until it is stopped. It exits 1 when the token is missing

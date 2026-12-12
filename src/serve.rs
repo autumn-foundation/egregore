@@ -42,6 +42,7 @@ use crate::serve_data::{DataError, DataFeed, DataFeeds};
 use crate::serve_feed::{
     CodeFeedRequest, FeedConfig, FeedLimits, Feeds, GithubFeedRequest, Started,
 };
+use crate::sprite_task;
 
 /// The environment variable that holds the serve token.
 pub const SERVE_TOKEN_ENV: &str = "EGREGORE_SERVE_TOKEN";
@@ -331,7 +332,11 @@ async fn route(
     data: Arc<DataFeeds>,
 ) -> Result<Response<ServeBody>, Infallible> {
     let presented = presented_token(request.headers());
-    match gate(request.uri().path(), presented, &token) {
+    let gate = gate(request.uri().path(), presented, &token);
+    // A served call that runs past a second holds the Sprite until it
+    // answers. The token check comes first, so a probe holds nothing.
+    let _busy = matches!(gate, Gate::Mcp | Gate::Feed | Gate::Data(_)).then(sprite_task::soon);
+    match gate {
         Gate::Health => Ok(json_response(
             StatusCode::OK,
             &serde_json::json!({ "ok": true }),
@@ -356,6 +361,8 @@ async fn route(
 pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
     let token = validate_serve_token(std::env::var(SERVE_TOKEN_ENV).ok().as_deref())?;
     let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    // On a Sprite, served calls and feed runs hold the Sprite running.
+    sprite_task::install(sprite_task::SERVE_TASK);
     runtime.block_on(serve(config, token))
 }
 

@@ -32,6 +32,8 @@ pub(crate) fn daemon(action: DaemonAction) -> Result<()> {
             config.port = port;
             config.write_queue_capacity = write_queue_capacity;
             config.token_ttl_ms = token_ttl_ms;
+            // On a Sprite, calls and ingest jobs hold the Sprite running.
+            crate::sprite_task::install(crate::sprite_task::DAEMON_TASK);
             crate::daemon::run_foreground(&config)
         }
         DaemonAction::Status { data_dir } => {

@@ -41,6 +41,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::sprite_task::{self, Keeper};
+
 /// The path that starts a code feed run.
 pub const FEED_CODE_PATH: &str = "/feed/code";
 
@@ -367,6 +369,9 @@ pub struct Feeds {
     config: FeedConfig,
     busy: AtomicBool,
     runs: Mutex<BTreeMap<String, FeedRun>>,
+    /// Holds the Sprite while a run lives. A run answers its start request
+    /// at once, so no inbound request keeps the Sprite up after that.
+    keeper: Keeper,
 }
 
 /// The answer to a start request.
@@ -381,13 +386,20 @@ pub enum Started {
 }
 
 impl Feeds {
-    /// Feeds with `config`.
+    /// Feeds with `config`, held by the Sprite keeper of the process.
     #[must_use]
-    pub const fn new(config: FeedConfig) -> Self {
+    pub fn new(config: FeedConfig) -> Self {
+        Self::with_keeper(config, sprite_task::process())
+    }
+
+    /// Feeds with `config`, held by `keeper`.
+    #[must_use]
+    pub const fn with_keeper(config: FeedConfig, keeper: Keeper) -> Self {
         Self {
             config,
             busy: AtomicBool::new(false),
             runs: Mutex::new(BTreeMap::new()),
+            keeper,
         }
     }
 
@@ -485,7 +497,11 @@ impl Feeds {
             },
         );
         let feeds = Arc::clone(self);
+        // The guard is taken before the thread starts, so no gap lets the
+        // Sprite pause between the answer and the run.
+        let hold = self.keeper.busy();
         std::thread::spawn(move || {
+            let _hold = hold;
             let run = match job(&feeds.config) {
                 Ok(outcome) => FeedRun {
                     state: "done",
@@ -968,6 +984,56 @@ fn import_and_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_feed_run_holds_the_sprite_until_it_ends() {
+        use crate::sprite_task::{
+            Pace,
+            tests::{fake_api, settle},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("api.sock");
+        let seen = fake_api(&socket, 0);
+        let pace = Pace {
+            every: Duration::from_hours(1),
+            retry: Duration::from_millis(20),
+        };
+        let keeper = Keeper::start_at(&socket, "eg-serve", pace);
+        let config = FeedConfig {
+            data_dir: dir.path().join("store"),
+            feeds_dir: dir.path().join("feeds"),
+            allow_local_remotes: true,
+            eg: PathBuf::from("eg"),
+            limits: FeedLimits::default(),
+        };
+        let feeds = Arc::new(Feeds::with_keeper(config, keeper.clone()));
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let started = feeds.spawn("acme/widget".to_owned(), move |_| {
+            let _ = wait.recv();
+            Ok(FeedOutcome {
+                head: String::new(),
+                sent: 0,
+                window: None,
+            })
+        });
+        assert_eq!(started, Started::Running);
+        assert_eq!(
+            settle(&seen, 1),
+            vec!["PUT /v1/tasks/eg-serve HTTP/1.1 {\"expire\":300}"],
+            "a run holds the Sprite after its start request answers"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(seen.lock().expect("log").len(), 1, "the run still holds");
+        finish.send(()).expect("finish the run");
+        assert_eq!(
+            settle(&seen, 2).last().map(String::as_str),
+            Some("DELETE /v1/tasks/eg-serve HTTP/1.1"),
+            "the end of the run lets the Sprite pause"
+        );
+        keeper.stop();
+    }
 
     #[test]
     fn repo_names_are_owner_slash_name() {
