@@ -2460,7 +2460,8 @@ pub(crate) enum QuerySubcommand {
     /// see. Similarity is the exact Jaccard index of 5-token shingle sets over
     /// Tree-sitter leaf tokens of the comment-stripped body;
     /// `--rename-insensitive` abstracts identifiers and literals first.
-    /// Byte-identical pairs are counted, not listed. HEAD-anchored by default
+    /// Byte-identical pairs are counted, not listed. `--families` groups the
+    /// pairs into clone families instead. HEAD-anchored by default
     /// over a scan-history store. Rows are leads, never proof. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/near-clones.md`.
     ///
@@ -2489,7 +2490,13 @@ pub(crate) enum QuerySubcommand {
         /// Abstract identifiers to `$id` and literals to `$lit` before comparing.
         #[arg(long)]
         rename_insensitive: bool,
-        /// Maximum pairs (1..=500; the answer states whether it was truncated).
+        /// Group the pairs into families (connected components, exact copies
+        /// included), ranked by the tokens one shared copy would remove, with
+        /// the most divergent member named. `--limit` then caps families.
+        #[arg(long)]
+        families: bool,
+        /// Maximum pairs, or families with --families (1..=500; the answer
+        /// states whether it was truncated).
         #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_LIMIT)]
         limit: usize,
         /// Force the HEAD-anchored view (the default over a scan-history
@@ -9806,6 +9813,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             min_similarity,
             min_tokens,
             rename_insensitive,
+            families,
             limit,
             at_head,
             all_history,
@@ -9822,7 +9830,17 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
                 rename_insensitive,
             };
-            query_near_clones_cmd(&records, &index, &options, at_head, all_history, format)
+            query_near_clones_cmd(
+                &records,
+                &index,
+                &options,
+                NearClonesCorpusFlags {
+                    at_head,
+                    all_history,
+                    families,
+                },
+                format,
+            )
         }
         QuerySubcommand::Drift {
             graph,
