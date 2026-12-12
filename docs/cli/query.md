@@ -17,7 +17,7 @@ eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--f
 eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query load-bearing     --graph <PATH>    [--repo <SELECTOR>] [--by load|lines|bytes|symbols|fan-in] [--limit N] [--dependents-per-row N] [--at-head | --all-history] [--format json|text]
-eg query near-clones      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--limit N] [--at-head | --all-history] [--format json|text]
+eg query near-clones      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--families] [--limit N] [--at-head | --all-history] [--format json|text]
 eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--tx-as-of <RFC3339>] [--format json|text]
 eg query semantic-context <QUERY> --data-dir <DIR> [--limit N] [--min-score F] [--repo <SELECTOR>]
 eg query semantic-memory <QUERY> --data-dir <DIR> [--limit N] [--repo <SELECTOR>] [--verified-only] [--format json|text]
@@ -245,8 +245,9 @@ Evidence-backed audit subcommands have their own pages:
 - `eg query near-clones` — pair **Rust functions whose bodies are almost the
   same** (renamed or lightly edited copies that `clones` cannot see): exact
   Jaccard over 5-token Tree-sitter shingles, `--rename-insensitive` for
-  Type-2 copies; byte-identical pairs are counted, not listed
-  ([near-clones.md](near-clones.md)).
+  Type-2 copies; byte-identical pairs are counted, not listed. `--families`
+  groups the pairs into clone families ranked by removable tokens and names
+  each family's most divergent copy ([near-clones.md](near-clones.md)).
 - `eg query complexity` — rank Rust callable symbols by **deterministic
   structural complexity** (`1 + decision points` in the item's own body),
   highest first, for hotspot triage. A source-derived code fact, never agent
