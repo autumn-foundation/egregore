@@ -152,7 +152,12 @@ pub fn write_repository_history_jsonl(
     // diagnostic the whole-graph pass would. These are a handful of records.
     let mut residual = Graph::new();
     let spill_records = |records: Vec<GraphRecord>, spill: &mut BufWriter<std::fs::File>| {
-        for record in records {
+        for mut record in records {
+            // Pass 2 stamps the replay-wide producer onto every line, which
+            // replaces any producer a record carries here; drop it now so
+            // each spilled line is the unstamped form
+            // `append_producer_json` expects.
+            clear_producer(&mut record);
             let line = serde_json::to_string(&record)?;
             spill
                 .write_all(line.as_bytes())
@@ -203,15 +208,14 @@ pub fn write_repository_history_jsonl(
             source,
         }
     })?);
+    // Stamping splices the serialized producer in; no parse per line.
+    let producer_json = serde_json::to_string(&producer)?;
     for line in reader.lines() {
         let line = line.map_err(|source| CodegraphError::ReadFile {
             path: spill_path.clone(),
             source,
         })?;
-        let record: GraphRecord = serde_json::from_str(&line)?;
-        sorter.push(serde_json::to_string(
-            &record.with_producer(producer.clone()),
-        )?)?;
+        sorter.push(stamp_spilled_line(&line, &producer_json, &producer)?)?;
     }
     let records = sorter.len();
     let spilled_runs = sorter.spilled_runs();
@@ -221,6 +225,52 @@ pub fn write_repository_history_jsonl(
         commits,
         spilled_runs,
     })
+}
+
+/// Removes the producer envelope from a record.
+fn clear_producer(record: &mut GraphRecord) {
+    match record {
+        GraphRecord::Node { producer, .. }
+        | GraphRecord::Edge { producer, .. }
+        | GraphRecord::Tombstone { producer, .. } => *producer = None,
+    }
+}
+
+/// Stamps the replay producer onto one unstamped spill line.
+///
+/// Uses the [`append_producer_json`] splice, falling back to a parse and
+/// re-serialize only for a line that is not a JSON object (never produced by
+/// the spill, kept so a malformed line still surfaces as a parse error).
+fn stamp_spilled_line(line: &str, producer_json: &str, producer: &Producer) -> Result<String> {
+    if let Some(stamped) = append_producer_json(line, producer_json) {
+        return Ok(stamped);
+    }
+    let record: GraphRecord = serde_json::from_str(line)?;
+    Ok(serde_json::to_string(
+        &record.with_producer(producer.clone()),
+    )?)
+}
+
+/// Stamps a serialized producer onto the JSON of a record that has none.
+///
+/// `producer` is the last field of every [`GraphRecord`] variant and is
+/// skipped when `None`, so serializing `record.with_producer(p)` yields the
+/// unstamped object with `,"producer":<p>` inserted before its closing brace.
+/// `line` must be `serde_json::to_string` of a producer-less record and
+/// `producer_json` that of the producer; the result is then byte-identical to
+/// serializing the stamped record. Returns `None` when `line` is not a
+/// non-empty JSON object, so the caller can fall back to a full round trip.
+fn append_producer_json(line: &str, producer_json: &str) -> Option<String> {
+    let body = line.strip_suffix('}')?;
+    if !body.starts_with('{') || body.len() < 2 {
+        return None;
+    }
+    let mut stamped = String::with_capacity(line.len() + producer_json.len() + 13);
+    stamped.push_str(body);
+    stamped.push_str(",\"producer\":");
+    stamped.push_str(producer_json);
+    stamped.push('}');
+    Some(stamped)
 }
 
 /// The temporal metadata a record carries, if any.
@@ -2347,6 +2397,60 @@ fn short_sha(sha: &str) -> &str {
 mod history_window_tests {
     use super::*;
     use crate::error::CodegraphError;
+
+    /// Records spanning every `GraphRecord` variant, with the flattened
+    /// user-context fields, temporal metadata, escapes and a stale producer.
+    fn producer_splice_records() -> Vec<GraphRecord> {
+        let temporal = r#""temporal":{"git_commit":"0856f39","git_parent_commits":["9c49a25"],"valid_time":"2026-11-22T12:14:05-05:00","author_time":"2026-11-22T12:13:58-05:00","observed_at":"2026-11-22T12:14:05-05:00","valid_time_source":"git_commit_committer_date"}"#;
+        let stale = r#""producer":{"egregore_version":"0.0.1","producer_kind":"scan","producer_components":{},"producer_started_at":"2020-01-01T00:00:00Z"}"#;
+        [
+            format!(
+                r#"{{"record_type":"node","id":"codegraph:v11:n","kind":"Symbol","schema_version":11,"repo_relative_path":"src/a.rs","span":{{"start_byte":1,"end_byte":9,"start_line":1,"end_line":2,"start_column":0,"end_column":1}},"name":"a::B","language":"rust","signature":"struct B","doc":"quote \" brace }} tab \t unicode é","proposed_rule_text":"rule","scope":{{"repo":"r","language":"rust"}},{temporal},"summary":"Rust struct a::B"}}"#
+            ),
+            format!(
+                r#"{{"record_type":"node","id":"codegraph:v11:m","kind":"File","schema_version":11,"summary":"file }}",{stale}}}"#
+            ),
+            format!(
+                r#"{{"record_type":"edge","id":"codegraph:v11:e","schema_version":11,"label":"CALLS","source":"codegraph:v11:n","target":"codegraph:v11:m","resolution":"ambiguous",{temporal},"summary":"a calls b"}}"#
+            ),
+            format!(
+                r#"{{"record_type":"tombstone","id":"codegraph:v11:t","schema_version":11,"deleted_id":"codegraph:v11:n","summary":"gone",{stale}}}"#
+            ),
+        ]
+        .iter()
+        .map(|json| serde_json::from_str(json).expect("fixture record parses"))
+        .collect()
+    }
+
+    #[test]
+    fn append_producer_json_matches_serializing_the_stamped_record() {
+        let producer = history_producer(
+            &[crate::languages::Language::Rust],
+            "2026-11-24T09:57:01-05:00",
+        );
+        let producer_json = serde_json::to_string(&producer).expect("producer json");
+        for record in producer_splice_records() {
+            let expected = serde_json::to_string(&record.clone().with_producer(producer.clone()))
+                .expect("stamped json");
+            let mut unstamped = record;
+            clear_producer(&mut unstamped);
+            let line = serde_json::to_string(&unstamped).expect("unstamped json");
+            assert_eq!(
+                append_producer_json(&line, &producer_json).as_deref(),
+                Some(expected.as_str()),
+                "splice must equal serde for {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_producer_json_rejects_non_objects() {
+        assert_eq!(append_producer_json("", "{}"), None);
+        assert_eq!(append_producer_json("}", "{}"), None);
+        assert_eq!(append_producer_json("{}", "{}"), None);
+        assert_eq!(append_producer_json("[1]", "{}"), None);
+        assert_eq!(append_producer_json("x}", "{}"), None);
+    }
 
     fn window_code(error: CodegraphError) -> &'static str {
         match error {
