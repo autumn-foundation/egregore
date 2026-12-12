@@ -21,8 +21,8 @@ use aletheia_egregore::{
     GraphRecord, TemporalMetadata,
     ir::Graph,
     query::{
-        NEAR_CLONES_DISCLAIMER, NearClones, NearClonesError, NearClonesOptions, RepositoryIndex,
-        near_clone_pairs,
+        NEAR_CLONE_FAMILIES_DISCLAIMER, NEAR_CLONES_DISCLAIMER, NearCloneFamilies, NearClones,
+        NearClonesError, NearClonesOptions, RepositoryIndex, near_clone_families, near_clone_pairs,
     },
 };
 use assert_cmd::Command;
@@ -552,4 +552,257 @@ fn cli_data_dir_matches_graph_answer() {
         from_graph,
         "--graph and --data-dir must agree byte for byte"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `--families`: connected components of the near-clone pairs.
+// ---------------------------------------------------------------------------
+
+fn families(records: &[GraphRecord], options: &NearClonesOptions<'_>) -> NearCloneFamilies {
+    let index = RepositoryIndex::build(records);
+    near_clone_families(records, &index, options).expect("answer")
+}
+
+fn family_paths(answer: &NearCloneFamilies, rank: usize) -> Vec<String> {
+    answer.families[rank - 1]
+        .members
+        .iter()
+        .map(|m| m.member.repo_relative_path.clone())
+        .collect()
+}
+
+fn path_of(answer: &NearCloneFamilies, record_id: &str) -> String {
+    answer
+        .families
+        .iter()
+        .flat_map(|f| &f.members)
+        .find(|m| m.member.record_id == record_id)
+        .map(|m| m.member.repo_relative_path.clone())
+        .expect("member")
+}
+
+#[test]
+fn families_group_exact_and_edited_copies_and_flag_the_divergent_one() {
+    let dir = fixture_repo();
+    let records = scan(dir.path());
+    let answer = families(&records, &src_only());
+
+    assert_eq!(answer.disclaimer, NEAR_CLONE_FAMILIES_DISCLAIMER);
+    assert_eq!(answer.grouping, "families");
+    assert_eq!(answer.total_family_count, 1, "{answer:#?}");
+    assert_eq!(answer.empty_reason, None);
+    let mut paths = family_paths(&answer, 1);
+    paths.sort();
+    assert_eq!(paths, ["src/edited.rs", "src/exact.rs", "src/orig.rs"]);
+
+    let family = &answer.families[0];
+    assert_eq!(family.rank, 1);
+    assert_eq!(family.member_count, 3);
+    assert_eq!(family.file_count, 3);
+    // orig.rs and exact.rs are byte-identical: two distinct bodies.
+    assert_eq!(family.distinct_body_count, 2);
+    assert_eq!(family.linked_pair_count, 3);
+    assert_eq!(answer.linked_pair_count, 3);
+    assert_eq!(answer.exact_pair_count, 1);
+    assert_eq!(answer.family_member_count, 3);
+    assert_eq!(family.max_similarity_basis_points, 10_000);
+    assert!(family.min_similarity_basis_points >= 8_000);
+    assert!(family.min_similarity_basis_points < 10_000);
+
+    // Members in record-ID order, with mean similarity in [min, max].
+    for w in family.members.windows(2) {
+        assert!(w[0].member.record_id < w[1].member.record_id);
+    }
+    for m in &family.members {
+        assert!(m.mean_similarity_basis_points >= family.min_similarity_basis_points);
+        assert!(m.mean_similarity_basis_points <= family.max_similarity_basis_points);
+    }
+
+    // The edited copy is the one least like its siblings.
+    let divergent = family
+        .most_divergent_record_id
+        .as_deref()
+        .expect("three members name a divergent one");
+    assert_eq!(path_of(&answer, divergent), "src/edited.rs");
+
+    // duplicate_tokens = total - largest member.
+    let largest = family
+        .members
+        .iter()
+        .map(|m| m.member.token_count)
+        .max()
+        .unwrap();
+    assert_eq!(
+        family.total_tokens,
+        family
+            .members
+            .iter()
+            .map(|m| m.member.token_count)
+            .sum::<usize>()
+    );
+    assert_eq!(family.duplicate_tokens, family.total_tokens - largest);
+}
+
+#[test]
+fn families_with_rename_insensitive_absorb_the_renamed_copy() {
+    let dir = fixture_repo();
+    let records = scan(dir.path());
+    let answer = families(
+        &records,
+        &NearClonesOptions {
+            rename_insensitive: true,
+            ..src_only()
+        },
+    );
+    assert_eq!(answer.token_mode, "rename_insensitive");
+    assert_eq!(answer.total_family_count, 1, "{answer:#?}");
+    let mut paths = family_paths(&answer, 1);
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "src/edited.rs",
+            "src/exact.rs",
+            "src/orig.rs",
+            "src/renamed.rs"
+        ]
+    );
+    // The unrelated function joins no family.
+    assert!(
+        answer
+            .families
+            .iter()
+            .flat_map(|f| &f.members)
+            .all(|m| !m.member.qualified_name.contains("unrelated"))
+    );
+}
+
+#[test]
+fn two_member_family_names_no_divergent_member() {
+    let dir = fixture_repo();
+    let mut records = scan(dir.path());
+    let exact = symbol_id(&records, "src/exact.rs");
+    records.push(GraphRecord::Tombstone {
+        id: format!("tomb_{exact}"),
+        schema_version: aletheia_egregore::SCHEMA_VERSION,
+        deleted_id: exact,
+        summary: "removed".to_owned(),
+        producer: None,
+    });
+    let answer = families(&records, &src_only());
+    assert_eq!(answer.total_family_count, 1, "{answer:#?}");
+    let family = &answer.families[0];
+    assert_eq!(family.member_count, 2);
+    assert_eq!(family.most_divergent_record_id, None);
+    assert_eq!(
+        family.min_similarity_basis_points,
+        family.max_similarity_basis_points
+    );
+    assert_eq!(answer.exact_pair_count, 0);
+}
+
+#[test]
+fn families_empty_answer_and_limit_are_explicit() {
+    let dir = fixture_repo();
+    let records = scan(dir.path());
+    // At 100% only the byte-identical orig/exact pair (and edited/tests copy
+    // when unscoped) qualify: exact copies are family members here.
+    let strict = families(
+        &records,
+        &NearClonesOptions {
+            min_similarity_percent: 100,
+            ..NearClonesOptions::default()
+        },
+    );
+    assert_eq!(strict.total_family_count, 2, "{strict:#?}");
+    assert!(strict.families.iter().all(|f| f.distinct_body_count == 1));
+    assert_eq!(strict.exact_pair_count, strict.linked_pair_count);
+
+    let one = families(
+        &records,
+        &NearClonesOptions {
+            min_similarity_percent: 100,
+            limit: 1,
+            ..NearClonesOptions::default()
+        },
+    );
+    assert!(one.truncated);
+    assert_eq!(one.returned_family_count, 1);
+    assert_eq!(one.total_family_count, 2);
+    assert_eq!(one.families[0], strict.families[0]);
+
+    // Only `unrelated` in scope: nothing to link, a well-formed empty answer.
+    let lonely = families(
+        &records,
+        &NearClonesOptions {
+            under: Some("src/other.rs"),
+            ..NearClonesOptions::default()
+        },
+    );
+    assert_eq!(lonely.total_family_count, 0);
+    assert_eq!(lonely.empty_reason, Some("no_near_clone_families"));
+    assert!(lonely.families.is_empty());
+}
+
+#[test]
+fn families_are_independent_of_record_order() {
+    let dir = fixture_repo();
+    let records = scan(dir.path());
+    let mut reversed = records.clone();
+    reversed.reverse();
+    let options = NearClonesOptions {
+        rename_insensitive: true,
+        ..NearClonesOptions::default()
+    };
+    let a = serde_json::to_string(&families(&records, &options)).unwrap();
+    let b = serde_json::to_string(&families(&reversed, &options)).unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn cli_families_json_and_text() {
+    let dir = fixture_repo();
+    let (_t, path) = write_graph(&scan(dir.path()));
+    let (code, first) = cli(&path, &["--families", "--rename-insensitive"]);
+    assert_eq!(code, 0, "{first}");
+    assert_eq!(first.trim_end().lines().count(), 1);
+    let v: serde_json::Value = serde_json::from_str(first.trim()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["grouping"], "families");
+    assert_eq!(v["corpus_mode"], "single_snapshot");
+    assert!(
+        v.get("pairs").is_none(),
+        "families mode lists families only"
+    );
+    assert_eq!(v["families"][0]["rank"], 1);
+    // orig, edited, renamed, exact and tests/copy.rs.
+    assert_eq!(v["families"][0]["member_count"], 5);
+    assert!(v["families"][0]["members"][0]["span"]["start_line"].is_number());
+    // No body or token text leaks (`10000` basis points would match a bare
+    // `1000`, so probe body-only identifiers instead).
+    assert!(
+        !first.contains("saturating_sub") && !first.contains("dropped"),
+        "no source text in the answer"
+    );
+    let (_, second) = cli(&path, &["--families", "--rename-insensitive"]);
+    assert_eq!(first, second, "output must be byte-identical across runs");
+
+    let (code, text) = cli(&path, &["--families", "--format", "text"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.starts_with("near-clone families: "), "{text}");
+    assert!(text.contains("note: "), "disclaimer must be printed");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("#1 ") && l.contains("duplicate tokens")),
+        "{text}"
+    );
+    assert!(text.contains("(most divergent)"), "{text}");
+
+    let (code, empty) = cli(&path, &["--families", "--under", "src/other.rs"]);
+    assert_eq!(code, 0, "{empty}");
+    assert!(empty.contains("no_near_clone_families"), "{empty}");
+    let (code, _) = cli(&path, &["--families", "--under", "docs"]);
+    assert_eq!(code, 2);
+    let (code, _) = cli(&path, &["--families", "--limit", "0"]);
+    assert_eq!(code, 1);
 }

@@ -415,22 +415,20 @@ struct Candidate {
     shingles: Vec<u128>,
 }
 
-/// Finds near-clone pairs among live Rust function and method symbols.
-///
-/// `records` is the corpus to read (the CLI passes the HEAD-anchored view by
-/// default). One version speaks for each record ID: temporal versions are
-/// picked by `(valid_time, git_commit)`, otherwise the last write wins;
-/// tombstoned IDs drop out.
-///
-/// # Errors
-///
-/// [`NearClonesError::NoMatch`] when no live Rust function or method symbol
-/// is in scope.
-pub fn near_clone_pairs(
+/// The compared corpus: candidates in record-ID order plus the skip counts.
+struct Corpus {
+    candidates: Vec<Candidate>,
+    skipped_small: usize,
+    skipped_without_body: usize,
+}
+
+/// Collects the compared candidates: one version per live Rust function or
+/// method symbol in scope, tokenized and shingled.
+fn collect_corpus(
     records: &[GraphRecord],
     index: &RepositoryIndex,
     options: &NearClonesOptions<'_>,
-) -> Result<NearClones, NearClonesError> {
+) -> Result<Corpus, NearClonesError> {
     let liveness = Liveness::new(records);
     let mut symbols: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     for record in records {
@@ -530,7 +528,34 @@ pub fn near_clone_pairs(
     if in_scope == 0 {
         return Err(NearClonesError::NoMatch);
     }
+    Ok(Corpus {
+        candidates,
+        skipped_small,
+        skipped_without_body,
+    })
+}
 
+/// Finds near-clone pairs among live Rust function and method symbols.
+///
+/// `records` is the corpus to read (the CLI passes the HEAD-anchored view by
+/// default). One version speaks for each record ID: temporal versions are
+/// picked by `(valid_time, git_commit)`, otherwise the last write wins;
+/// tombstoned IDs drop out.
+///
+/// # Errors
+///
+/// [`NearClonesError::NoMatch`] when no live Rust function or method symbol
+/// is in scope.
+pub fn near_clone_pairs(
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &NearClonesOptions<'_>,
+) -> Result<NearClones, NearClonesError> {
+    let Corpus {
+        candidates,
+        skipped_small,
+        skipped_without_body,
+    } = collect_corpus(records, index, options)?;
     let sets: Vec<Vec<u128>> = candidates.iter().map(|c| c.shingles.clone()).collect();
     let mut exact_pairs_excluded = 0usize;
     let mut pairs: Vec<NearClonePair> = Vec::new();
@@ -587,6 +612,320 @@ pub fn near_clone_pairs(
         empty_reason: (total_pair_count == 0).then_some(NEAR_CLONES_EMPTY_REASON),
         pairs,
     })
+}
+
+/// Marker for the well-formed empty `--families` answer.
+pub const NEAR_CLONE_FAMILIES_EMPTY_REASON: &str = "no_near_clone_families";
+
+/// The `--families` disclaimer, carried on every families answer.
+pub const NEAR_CLONE_FAMILIES_DISCLAIMER: &str = "Leads, not proof: a family is a connected \
+     component of the near-clone pairs (single linkage), so two members can be linked only \
+     through a third; `min_similarity_basis_points` is over every member pair, not only the \
+     links. Byte-identical copies are family members here. `duplicate_tokens` estimates the \
+     tokens one shared copy would remove, not the cost or safety of merging. The most \
+     divergent member is the copy least like its siblings: check whether a fix landed in it \
+     alone, or skipped it.";
+
+/// One member of a near-clone family.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct NearCloneFamilyMember {
+    /// The member's citable handle.
+    #[serde(flatten)]
+    pub member: NearCloneMember,
+    /// Mean similarity to every other member, in basis points (each pair's
+    /// `shared * 10000 / union` rounded down, the mean rounded down).
+    pub mean_similarity_basis_points: u32,
+}
+
+/// One near-clone family: a connected component of qualifying pairs.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct NearCloneFamily {
+    /// 1-based rank in the ordered answer.
+    pub rank: usize,
+    /// Members in the family (at least 2).
+    pub member_count: usize,
+    /// Distinct normalized bodies among the members (1: all byte-identical).
+    pub distinct_body_count: usize,
+    /// Distinct files the members live in.
+    pub file_count: usize,
+    /// Qualifying pairs inside the family, byte-identical pairs included.
+    pub linked_pair_count: usize,
+    /// Lowest similarity over EVERY member pair, linked or not.
+    pub min_similarity_basis_points: u32,
+    /// Highest similarity over every member pair.
+    pub max_similarity_basis_points: u32,
+    /// Sum of the members' token counts.
+    pub total_tokens: usize,
+    /// `total_tokens` minus the largest member's: the tokens one shared copy
+    /// would remove. The ranking key.
+    pub duplicate_tokens: usize,
+    /// Record ID of the member with the lowest mean similarity to the rest
+    /// (ties: lower record ID). Absent for a two-member family, where the
+    /// relation is symmetric.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub most_divergent_record_id: Option<String>,
+    /// Members in record-ID order.
+    pub members: Vec<NearCloneFamilyMember>,
+}
+
+/// The answer of `eg query near-clones --families`.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct NearCloneFamilies {
+    /// Standing disclaimer: rows are leads, never proof.
+    pub disclaimer: &'static str,
+    /// Always `"families"`.
+    pub grouping: &'static str,
+    /// `verbatim` or `rename_insensitive`.
+    pub token_mode: &'static str,
+    /// Tokens per shingle.
+    pub shingle_width: usize,
+    /// Similarity floor applied to links, in percent.
+    pub min_similarity_percent: u32,
+    /// Token floor applied.
+    pub min_tokens: usize,
+    /// Live Rust function/method symbols in scope that were compared.
+    pub compared_symbol_count: usize,
+    /// In-scope symbols skipped for having fewer than `min_tokens` tokens.
+    pub skipped_small_symbol_count: usize,
+    /// In-scope symbols skipped because the summary carries no body.
+    pub skipped_without_body_count: usize,
+    /// Qualifying pairs across all families, byte-identical ones included.
+    pub linked_pair_count: usize,
+    /// How many of `linked_pair_count` are byte-identical.
+    pub exact_pair_count: usize,
+    /// Symbols that belong to some family.
+    pub family_member_count: usize,
+    /// Families before truncation.
+    pub total_family_count: usize,
+    /// Families returned.
+    pub returned_family_count: usize,
+    /// Whether `limit` cut the family list. Never silent.
+    pub truncated: bool,
+    /// `"no_near_clone_families"` when nothing qualified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_reason: Option<&'static str>,
+    /// Families ordered by `duplicate_tokens` desc, `member_count` desc,
+    /// `min_similarity_basis_points` desc, then first member record ID asc.
+    pub families: Vec<NearCloneFamily>,
+}
+
+/// Connected components of `node_count` nodes under `pairs` (indexes into
+/// the nodes). Isolated nodes are left out. Each component is ascending, and
+/// components are ordered by their smallest node.
+#[must_use]
+pub fn connected_components(node_count: usize, pairs: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    fn root(parent: &mut [usize], mut node: usize) -> usize {
+        while parent[node] != node {
+            parent[node] = parent[parent[node]];
+            node = parent[node];
+        }
+        node
+    }
+    let mut parent: Vec<usize> = (0..node_count).collect();
+    let mut linked = vec![false; node_count];
+    for &(x, y) in pairs {
+        linked[x] = true;
+        linked[y] = true;
+        let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+        // Union toward the smaller root, so a root is its component's minimum.
+        if rx != ry {
+            parent[rx.max(ry)] = rx.min(ry);
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (node, &is_linked) in linked.iter().enumerate() {
+        if is_linked {
+            let r = root(&mut parent, node);
+            groups.entry(r).or_default().push(node);
+        }
+    }
+    groups.into_values().collect()
+}
+
+/// `shared * 10000 / union` of two ascending shingle sets, rounded down.
+fn similarity_basis_points(x: &[u128], y: &[u128]) -> u32 {
+    let (mut i, mut j, mut shared) = (0, 0, 0usize);
+    while i < x.len() && j < y.len() {
+        match x[i].cmp(&y[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = x.len() + y.len() - shared;
+    if union == 0 {
+        return 10_000;
+    }
+    u32::try_from(shared * 10_000 / union).unwrap_or(10_000)
+}
+
+/// Groups near-clone pairs into families: connected components of every
+/// qualifying pair, byte-identical pairs included.
+///
+/// Uses the same corpus, tokens, shingles and join as [`near_clone_pairs`];
+/// `options.limit` caps families instead of pairs.
+///
+/// # Errors
+///
+/// [`NearClonesError::NoMatch`] when no live Rust function or method symbol
+/// is in scope.
+pub fn near_clone_families(
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &NearClonesOptions<'_>,
+) -> Result<NearCloneFamilies, NearClonesError> {
+    let Corpus {
+        candidates,
+        skipped_small,
+        skipped_without_body,
+    } = collect_corpus(records, index, options)?;
+    let sets: Vec<Vec<u128>> = candidates.iter().map(|c| c.shingles.clone()).collect();
+    let joined = similarity_join(&sets, options.min_similarity_percent);
+    let exact_pair_count = joined
+        .iter()
+        .filter(|p| candidates[p.left].body_hash == candidates[p.right].body_hash)
+        .count();
+    let links: Vec<(usize, usize)> = joined.iter().map(|p| (p.left, p.right)).collect();
+    let components = connected_components(candidates.len(), &links);
+    let mut component_of = vec![usize::MAX; candidates.len()];
+    for (c, members) in components.iter().enumerate() {
+        for &m in members {
+            component_of[m] = c;
+        }
+    }
+    let mut links_per_component = vec![0usize; components.len()];
+    for &(left, _) in &links {
+        links_per_component[component_of[left]] += 1;
+    }
+
+    let mut families: Vec<NearCloneFamily> = components
+        .iter()
+        .zip(&links_per_component)
+        .map(|(members, &linked_pair_count)| family_of(&candidates, members, linked_pair_count))
+        .collect();
+    families.sort_by(|p, q| {
+        q.duplicate_tokens
+            .cmp(&p.duplicate_tokens)
+            .then_with(|| q.member_count.cmp(&p.member_count))
+            .then_with(|| {
+                q.min_similarity_basis_points
+                    .cmp(&p.min_similarity_basis_points)
+            })
+            .then_with(|| {
+                p.members[0]
+                    .member
+                    .record_id
+                    .cmp(&q.members[0].member.record_id)
+            })
+    });
+    let family_member_count = families.iter().map(|f| f.member_count).sum();
+    let total_family_count = families.len();
+    let truncated = total_family_count > options.limit;
+    families.truncate(options.limit);
+    for (i, family) in families.iter_mut().enumerate() {
+        family.rank = i + 1;
+    }
+
+    Ok(NearCloneFamilies {
+        disclaimer: NEAR_CLONE_FAMILIES_DISCLAIMER,
+        grouping: "families",
+        token_mode: if options.rename_insensitive {
+            "rename_insensitive"
+        } else {
+            "verbatim"
+        },
+        shingle_width: NEAR_CLONES_SHINGLE_WIDTH,
+        min_similarity_percent: options.min_similarity_percent,
+        min_tokens: options.min_tokens,
+        compared_symbol_count: candidates.len(),
+        skipped_small_symbol_count: skipped_small,
+        skipped_without_body_count: skipped_without_body,
+        linked_pair_count: links.len(),
+        exact_pair_count,
+        family_member_count,
+        total_family_count,
+        returned_family_count: families.len(),
+        truncated,
+        empty_reason: (total_family_count == 0).then_some(NEAR_CLONE_FAMILIES_EMPTY_REASON),
+        families,
+    })
+}
+
+/// Builds one family from its member indexes (ascending, so record-ID order).
+fn family_of(
+    candidates: &[Candidate],
+    members: &[usize],
+    linked_pair_count: usize,
+) -> NearCloneFamily {
+    let k = members.len();
+    let mut sums = vec![0u64; k];
+    let (mut min_bp, mut max_bp) = (u32::MAX, 0u32);
+    for i in 0..k {
+        for j in i + 1..k {
+            let bp = similarity_basis_points(
+                &candidates[members[i]].shingles,
+                &candidates[members[j]].shingles,
+            );
+            sums[i] += u64::from(bp);
+            sums[j] += u64::from(bp);
+            min_bp = min_bp.min(bp);
+            max_bp = max_bp.max(bp);
+        }
+    }
+    let others = (k as u64).saturating_sub(1).max(1);
+    let family_members: Vec<NearCloneFamilyMember> = members
+        .iter()
+        .zip(&sums)
+        .map(|(&m, &sum)| NearCloneFamilyMember {
+            member: candidates[m].member.clone(),
+            mean_similarity_basis_points: u32::try_from(sum / others).unwrap_or(10_000),
+        })
+        .collect();
+    let most_divergent_record_id = (k >= 3)
+        .then(|| {
+            family_members
+                .iter()
+                .min_by(|a, b| {
+                    a.mean_similarity_basis_points
+                        .cmp(&b.mean_similarity_basis_points)
+                        .then_with(|| a.member.record_id.cmp(&b.member.record_id))
+                })
+                .map(|m| m.member.record_id.clone())
+        })
+        .flatten();
+    let distinct_body_count = members
+        .iter()
+        .map(|&m| *candidates[m].body_hash.as_bytes())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let file_count = family_members
+        .iter()
+        .map(|m| m.member.repo_relative_path.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let total_tokens: usize = family_members.iter().map(|m| m.member.token_count).sum();
+    let largest = family_members
+        .iter()
+        .map(|m| m.member.token_count)
+        .max()
+        .unwrap_or(0);
+    NearCloneFamily {
+        rank: 0,
+        member_count: k,
+        distinct_body_count,
+        file_count,
+        linked_pair_count,
+        min_similarity_basis_points: min_bp,
+        max_similarity_basis_points: max_bp,
+        total_tokens,
+        duplicate_tokens: total_tokens - largest,
+        most_divergent_record_id,
+        members: family_members,
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +1074,83 @@ mod tests {
             "short input is one shingle"
         );
         assert!(shingle_set(&[], 5).is_empty());
+    }
+
+    /// BFS oracle for [`connected_components`].
+    fn bfs_components(n: usize, pairs: &[(usize, usize)]) -> Vec<Vec<usize>> {
+        let mut adjacency = vec![Vec::new(); n];
+        for &(x, y) in pairs {
+            adjacency[x].push(y);
+            adjacency[y].push(x);
+        }
+        let mut seen = vec![false; n];
+        let mut out = Vec::new();
+        for start in 0..n {
+            if seen[start] || adjacency[start].is_empty() {
+                continue;
+            }
+            let mut component = vec![start];
+            seen[start] = true;
+            let mut frontier = vec![start];
+            while let Some(node) = frontier.pop() {
+                for &next in &adjacency[node] {
+                    if !seen[next] {
+                        seen[next] = true;
+                        component.push(next);
+                        frontier.push(next);
+                    }
+                }
+            }
+            component.sort_unstable();
+            out.push(component);
+        }
+        out
+    }
+
+    /// Property: union-find components equal BFS components on random
+    /// graphs, independent of pair order, and partition the linked nodes.
+    #[test]
+    fn components_equal_bfs_and_partition_linked_nodes() {
+        let mut rng = SplitMix(0xfa31);
+        for _round in 0..300 {
+            let n = 1 + usize::try_from(rng.below(30)).unwrap();
+            let edges = usize::try_from(rng.below(40)).unwrap();
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..edges {
+                let x = usize::try_from(rng.below(n as u64)).unwrap();
+                let y = usize::try_from(rng.below(n as u64)).unwrap();
+                if x != y {
+                    pairs.push((x.min(y), x.max(y)));
+                }
+            }
+            let got = connected_components(n, &pairs);
+            assert_eq!(got, bfs_components(n, &pairs), "pairs {pairs:?}");
+            let mut reversed = pairs.clone();
+            reversed.reverse();
+            assert_eq!(got, connected_components(n, &reversed));
+            // Partition: every linked node in exactly one component, every
+            // pair inside one component.
+            let mut owner = vec![None; n];
+            for (c, members) in got.iter().enumerate() {
+                assert!(members.len() >= 2);
+                for &m in members {
+                    assert!(owner[m].is_none(), "node {m} in two components");
+                    owner[m] = Some(c);
+                }
+            }
+            for &(x, y) in &pairs {
+                assert!(owner[x].is_some() && owner[x] == owner[y]);
+            }
+        }
+    }
+
+    #[test]
+    fn similarity_basis_points_rounds_down() {
+        assert_eq!(similarity_basis_points(&[1, 2, 3], &[1, 2, 3]), 10_000);
+        // 2 shared of 3 in the union: 6666.67 rounds to 6666.
+        assert_eq!(similarity_basis_points(&[1, 2], &[1, 2, 3]), 6_666);
+        assert_eq!(similarity_basis_points(&[1], &[2]), 0);
+        assert_eq!(similarity_basis_points(&[], &[]), 10_000);
     }
 
     #[test]
