@@ -192,3 +192,21 @@ one tree (issue #519), not history depth.
 largest remaining costs are JSONL serialization (13.6%), `redact_code_graph`
 (10.9%) and `cross_file_call_records` (9.2%), all still paid per record or per
 commit.
+
+## `eg scan-history`: baseline before stamping the producer by byte splice
+
+Trunk `2beb32c`, same harness and pinned corpora, release build with line
+tables. `write_repository_history_jsonl` writes each commit's redacted records
+to an unstamped spill file, then re-reads every line, parses it back into a
+`GraphRecord`, sets the replay-wide producer and serializes it again before
+the external sort. Per record that is two serializations and one parse.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep ×10 | 475,221 | 54,991,864,566 | 32,530,372 | 18,935,875,434 | 585,842,728 | `9f34f77e…179d` |
+| serde_json ×10 | 122,914 | 19,906,761,431 | | | | `5ae6843b…fc8` |
+
+Where the cost goes (ripgrep ×10, inclusive Ir): `GraphRecord::serialize`
+25.1% (both passes), the pass-2 `serde_json::from_str` parse 16.9%,
+`replay_commit` 34.4% (of which Tree-sitter extraction 15.4%). Top self cost
+is `serde_json::ser::format_escaped_str_contents` at 14.6%.
