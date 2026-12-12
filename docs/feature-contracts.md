@@ -2587,6 +2587,10 @@ one batch each, all or nothing, one daemon call per record domain (the
 daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
+On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
+`egd`) while a feed run, an ingest job, or a call past one second runs, so
+the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds
+nothing. See "Keeping the Sprite awake" in `docs/cli/serve.md`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

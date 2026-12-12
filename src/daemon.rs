@@ -1990,7 +1990,11 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         match listener.accept() {
             Ok((stream, _)) => {
                 let state = Arc::clone(&state);
-                thread::spawn(move || handle_connection(stream, state));
+                thread::spawn(move || {
+                    // A call that runs past a second holds the Sprite.
+                    let _busy = crate::sprite_task::soon();
+                    handle_connection(stream, state);
+                });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -2764,7 +2768,10 @@ fn spawn_write_worker(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(command) = write_rx.recv() {
+            // A write that runs past a second holds the Sprite.
+            let busy = crate::sprite_task::soon();
             let result = apply_write(&command, &sink, &idempotency);
+            drop(busy);
             // Drain one queue slot before replying so pressure recovery is
             // observable as soon as the worker finishes the write.
             pressure.on_complete();
@@ -13835,7 +13842,10 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
                 let job_id_thread = job_id.clone();
                 let scoped_key_thread = scoped_key;
                 let request_id_thread = request_id.clone();
+                // The job outlives its request, so it holds the Sprite.
+                let hold = crate::sprite_task::busy();
                 thread::spawn(move || {
+                    let _hold = hold;
                     update_job(&state_clone, &job_id_thread, "running", "started", None);
                     let response = enqueue_write(
                         &state_clone,
@@ -13914,7 +13924,10 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
     let state = state.clone();
     let job_id_for_thread = job_id.clone();
     let request_id_for_thread = request_id.clone();
+    // The job outlives its request, so it holds the Sprite.
+    let hold = crate::sprite_task::busy();
     thread::spawn(move || {
+        let _hold = hold;
         update_job(&state, &job_id_for_thread, "running", "started", None);
         let response = enqueue_write(
             &state,
