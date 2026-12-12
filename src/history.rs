@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use crate::{
@@ -784,7 +784,7 @@ pub fn history_resume_point(
 /// checkout is never mutated.
 fn tip_is_ancestor_of_head(repo_root: &Path, tip_sha: &str) -> Result<bool> {
     let args = ["merge-base", "--is-ancestor", tip_sha, "HEAD"];
-    let status = Command::new("git")
+    let status = crate::git_command::git()
         .arg("-C")
         .arg(repo_root)
         .args(args)
@@ -2258,7 +2258,7 @@ const fn is_temporal_change_target(record: &GraphRecord) -> bool {
 }
 
 fn git_output(repo_root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = crate::git_command::git()
         .arg("-C")
         .arg(repo_root)
         .args(args)
@@ -2290,7 +2290,7 @@ fn git_output(repo_root: &Path, args: &[&str]) -> Result<String> {
 /// a non-UTF-8 blob reaches the caller intact instead of aborting. Used only by
 /// `git_blob_bytes`; the shared `git_output` is deliberately left unchanged.
 fn git_output_bytes(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = crate::git_command::git()
         .arg("-C")
         .arg(repo_root)
         .args(args)

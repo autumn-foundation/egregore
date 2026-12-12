@@ -147,7 +147,7 @@ pub(crate) fn scan_history(
     }
 
     // AC5: Verify git is available in PATH.
-    let git_available = std::process::Command::new("git")
+    let git_available = crate::git_command::git()
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -163,7 +163,7 @@ pub(crate) fn scan_history(
     }
 
     // AC5: Verify the path is a git repository.
-    let is_git_repo = std::process::Command::new("git")
+    let is_git_repo = crate::git_command::git()
         .args(["-c", "core.excludesFile="])
         .arg("-C")
         .arg(repo_path)
@@ -183,7 +183,7 @@ pub(crate) fn scan_history(
     }
 
     // AC5: Verify the git history is readable (has at least one commit).
-    let git_history_readable = std::process::Command::new("git")
+    let git_history_readable = crate::git_command::git()
         .args(["-c", "core.excludesFile="])
         .arg("-C")
         .arg(repo_path)

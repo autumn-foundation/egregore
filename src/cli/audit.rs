@@ -2240,7 +2240,7 @@ fn copy_dir_tree(source: &Path, dest: &Path, context: &str) {
 /// commit SHAs oldest-first. Exits 2 when git is unavailable.
 fn init_fixture_history(work: &Path, source_dir: &Path, commits: usize) -> (PathBuf, Vec<String>) {
     let context = source_dir.display().to_string();
-    let available = std::process::Command::new("git")
+    let available = crate::git_command::git()
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success());
@@ -2257,7 +2257,7 @@ fn init_fixture_history(work: &Path, source_dir: &Path, commits: usize) -> (Path
     copy_dir_tree(source_dir, &repo, &context);
 
     let git = |args: &[&str], env: &[(&str, &str)]| {
-        let mut command = std::process::Command::new("git");
+        let mut command = crate::git_command::git();
         command.args(args).current_dir(&repo);
         for (key, value) in env {
             command.env(key, value);

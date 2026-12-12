@@ -358,7 +358,7 @@ pub(crate) fn egregore_store_dirs(repo_path: &Path) -> Vec<std::path::PathBuf> {
         // name directly so `git ls-files` receives a repo-relative path regardless
         // of whether `repo_path` is absolute or relative.
         let name = entry.file_name();
-        let has_tracked = std::process::Command::new("git")
+        let has_tracked = crate::git_command::git()
             .env("GIT_OPTIONAL_LOCKS", "0")
             .current_dir(repo_path)
             .args(["ls-files", "--", name.to_str().unwrap_or("")])
