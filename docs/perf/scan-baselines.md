@@ -210,3 +210,30 @@ Where the cost goes (ripgrep ×10, inclusive Ir): `GraphRecord::serialize`
 25.1% (both passes), the pass-2 `serde_json::from_str` parse 16.9%,
 `replay_commit` 34.4% (of which Tree-sitter extraction 15.4%). Top self cost
 is `serde_json::ser::format_escaped_str_contents` at 14.6%.
+
+## `eg scan-history`: after: splice the producer into each spilled line
+
+Same harness, machine and session. Pass 1 now clears any producer before
+spilling (pass 2 replaced it anyway), so every spilled line is the unstamped
+form. `producer` is the last field of every `GraphRecord` variant and is
+skipped when `None`, so the stamped serialization is the unstamped object with
+`,"producer":<producer JSON>` inserted before the closing brace.
+`append_producer_json` does exactly that with the producer serialized once per
+replay; no line is parsed. A unit test pins the splice equal to serde for every
+variant (including the flattened user-context fields and a stale producer),
+and `history_streaming` still pins streamed bytes equal to the in-memory
+replay.
+
+| Workload | Ir before | Ir after | Δ Ir | Allocs before | Allocs after | Δ allocs | graph |
+|---|---|---|---|---|---|---|---|
+| ripgrep ×10 | 54,991,864,566 | 36,721,474,085 | −33.22% | 32,530,372 | 18,705,463 | −42.50% | byte-identical (`cmp`, unmasked) |
+| serde_json ×10 | 19,906,761,431 | 14,769,663,855 | −25.81% | | | | byte-identical (`cmp`, unmasked) |
+
+DHAT bytes on ripgrep fall 18,935,875,434 → 16,482,705,573 (−12.96%); peak
+heap is unchanged (585,842,728 → 585,842,692 bytes): pass 2 holds one line at
+a time either way.
+
+After this change (ripgrep ×10, inclusive Ir): `replay_commit` 51.5%
+(Tree-sitter extraction 23.1%), the one remaining serialization 17.4%, and
+`redact_code_graph` 16.5%, which re-redacts every unchanged memoized record on
+every commit.
