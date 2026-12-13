@@ -237,3 +237,20 @@ After this change (ripgrep ×10, inclusive Ir): `replay_commit` 51.5%
 (Tree-sitter extraction 23.1%), the one remaining serialization 17.4%, and
 `redact_code_graph` 16.5%, which re-redacts every unchanged memoized record on
 every commit.
+
+## `eg scan-history`: baseline before memoizing redaction across commits
+
+Trunk `f45b914`, same harness (`--history 10`), fresh container. After #548
+the replay re-runs every secret detector on every node text of every commit,
+although `ReplayMemo` re-emits an unchanged file's nodes, texts included,
+verbatim from the previous commit.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep ×10 | 475,221 | 36,727,346,846 | 18,705,853 | 16,482,717,278 | 585,842,763 | `9f34f77e…179d` |
+| serde_json ×10 | 122,914 | 14,790,758,465 | | | | `5ae6843b…6fc8` |
+
+Where the cost goes (ripgrep ×10, inclusive Ir): `replay_commit` 51.5%
+(Tree-sitter extraction 21.4%), `GraphRecord::serialize` 17.4%,
+`redact_code_graph` 16.5% (almost all `detect_secret_span`),
+`cross_file_call_records` 14.6%.
