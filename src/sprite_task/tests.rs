@@ -1,4 +1,4 @@
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,9 +18,7 @@ pub fn fake_api(socket: &Path, fail_first: usize) -> Seen {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut buf = vec![0_u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let text = read_request(&mut stream);
             let line = text.lines().next().unwrap_or_default().to_owned();
             let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
             let count = {
@@ -37,6 +35,37 @@ pub fn fake_api(socket: &Path, fail_first: usize) -> Seen {
         }
     });
     seen
+}
+
+/// Reads one whole request: the head, then `Content-Length` bytes of body.
+///
+/// A client can write the head and the body in two writes. One read then
+/// sees the head only, and an answer over an unread body resets the
+/// connection, so the fake reads on until the request is whole.
+fn read_request(stream: &mut impl std::io::Read) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if body.len() >= length {
+                return text;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+        }
+    }
 }
 
 /// Waits until `seen` holds `n` requests, or two seconds pass.

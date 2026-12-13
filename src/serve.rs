@@ -67,9 +67,11 @@ pub struct ServeConfig {
     pub repo_path: PathBuf,
     /// The address to listen on.
     pub listen: SocketAddr,
-    /// Extra `Host` values to accept, beyond loopback. A Sprite URL goes
-    /// here.
+    /// Extra `Host` values to accept, beyond loopback.
     pub allowed_hosts: Vec<String>,
+    /// Accept any `Host`. The serve token still gates every route but
+    /// `/health`, so a rebound name reaches nothing without it.
+    pub any_host: bool,
     /// Where feed clones and replay outputs live, outside the store.
     pub feeds_dir: PathBuf,
     /// Allow `file://` feed remotes. For tests only.
@@ -222,8 +224,12 @@ fn mcp_service(
     );
     let rmcp_config = StreamableHttpServerConfig::default()
         .with_stateful_mode(false)
-        .with_json_response(true)
-        .with_allowed_hosts(allowed_hosts(&config.allowed_hosts));
+        .with_json_response(true);
+    let rmcp_config = if config.any_host {
+        rmcp_config.disable_allowed_hosts()
+    } else {
+        rmcp_config.with_allowed_hosts(allowed_hosts(&config.allowed_hosts))
+    };
     StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
