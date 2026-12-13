@@ -176,6 +176,21 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["recency", "--graph", history_s],
         vec!["ownership", "--graph", history_s],
         vec!["orient", "--graph", graph_s],
+        vec![
+            "since",
+            "--tx-after",
+            "1970-01-01T00:00:00Z",
+            "--graph",
+            graph_s,
+        ],
+        vec![
+            "symbol",
+            &evil_symbol,
+            "--tx-as-of",
+            "2099-01-01T00:00:00Z",
+            "--graph",
+            graph_s,
+        ],
         vec!["belief-timeline", &evil_symbol, "--graph", graph_s],
         vec!["diagram", &evil_symbol, "--graph", graph_s],
         // The diagram lane's default renderers print to the terminal too.
