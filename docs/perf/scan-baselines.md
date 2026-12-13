@@ -254,3 +254,28 @@ Where the cost goes (ripgrep ×10, inclusive Ir): `replay_commit` 51.5%
 (Tree-sitter extraction 21.4%), `GraphRecord::serialize` 17.4%,
 `redact_code_graph` 16.5% (almost all `detect_secret_span`),
 `cross_file_call_records` 14.6%.
+
+## `eg scan-history`: after: memoize redaction across consecutive commits
+
+Same harness, machine and session. `redact_code_text` is a pure function of
+its input, so `RedactionMemo` keeps each node text's outcome (clean, or the
+redacted text plus per-class counts) keyed by the full raw text, never a
+hash. `write_repository_history_jsonl` redacts each commit batch through
+`redact_code_graph_memoized`, which after each batch keeps only the texts
+that batch used, so the memo holds about two commits'
+texts and memory stays bounded as #519 requires. The per-commit redaction
+diagnostics are still built from per-node counts, so they are unchanged. A
+test (`memoized_code_graph_redaction_matches_plain_redaction`) pins memoized
+batches byte-equal to plain `redact_code_graph`, including a secret that left
+the memo and came back.
+
+| Workload | Ir before | Ir after | Δ Ir | Allocs before | Allocs after | Δ allocs | graph |
+|---|---|---|---|---|---|---|---|
+| ripgrep ×10 | 36,727,346,846 | 31,672,152,199 | −13.76% | 18,705,853 | 18,453,038 | −1.35% | masked sha identical |
+| serde_json ×10 | 14,790,758,465 | 12,619,156,377 | −14.68% | | | | masked sha identical |
+
+DHAT bytes on ripgrep 16,482,717,278 → 16,462,945,232 (−0.12%); peak heap
+585,842,763 → 590,476,426 (+0.79%, the memo's two generations of texts).
+`redact_code_graph` falls from 16.5% to 3.7% of ripgrep Ir; what remains is
+mostly SipHash over the memo keys plus the detectors on the commit's changed
+texts.
