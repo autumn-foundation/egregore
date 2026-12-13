@@ -51,6 +51,17 @@ fn hostile_repo(root: &Path) -> (String, String) {
     git(&repo, &["config", "user.email", "warden@example.invalid"]);
     git(&repo, &["config", "user.name", "Warden"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
+    // A remote URL in the shipped `.git/config` becomes the repository's
+    // identity summary and human selector (`o/r<ESC>[31mURL`).
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://example.invalid/o/r{ESC}[31mURL.git"),
+        ],
+    );
     std::fs::write(
         repo.join("Cargo.toml"),
         "[package]\nname = \"hostile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -73,6 +84,9 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub unsafe fn raw() {}\n",
     )
     .expect("write evil");
+    // An unindexed file whose extension carries a clear-screen: scan
+    // coverage counts it under that extension.
+    std::fs::write(repo.join(format!("notes.x{ESC}[2J")), "skipped\n").expect("write notes");
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "one"]);
     let base = git(&repo, &["rev-parse", "HEAD"]);
@@ -161,6 +175,26 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["churn", "--graph", history_s],
         vec!["recency", "--graph", history_s],
         vec!["ownership", "--graph", history_s],
+        vec!["orient", "--graph", graph_s],
+        vec!["belief-timeline", &evil_symbol, "--graph", graph_s],
+        vec!["diagram", &evil_symbol, "--graph", graph_s],
+        // The diagram lane's default renderers print to the terminal too.
+        vec![
+            "diagram",
+            &evil_symbol,
+            "--format",
+            "mermaid",
+            "--graph",
+            graph_s,
+        ],
+        vec![
+            "diagram",
+            &evil_symbol,
+            "--format",
+            "dot",
+            "--graph",
+            graph_s,
+        ],
         vec![
             "public-api-deltas",
             &base,
@@ -175,7 +209,9 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
     for lane in &lanes {
         let mut args = vec!["query"];
         args.extend(lane.iter().copied());
-        args.extend(["--format", "text"]);
+        if !lane.contains(&"--format") {
+            args.extend(["--format", "text"]);
+        }
         let output = eg(&args);
         let stdout = String::from_utf8_lossy(&output.stdout);
         // The lane must actually render the hostile row, or the check below
@@ -234,5 +270,51 @@ fn brief_text_render_neutralizes_control_characters_from_repository_content() {
     assert!(
         controls.is_empty(),
         "raw control characters reached brief --format text output: {controls:?}"
+    );
+}
+
+/// `eg repos` and `eg inspect` print the repository identity (the remote URL
+/// from the repository's own `.git/config`), its human selector, and the
+/// scan coverage's skipped-extension labels (from tracked filenames).
+#[test]
+fn store_summary_text_renders_neutralize_control_characters_from_repository_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    hostile_repo(dir.path());
+    let repo = dir.path().join("repo");
+    let graph = dir.path().join("g.jsonl");
+    let repo_s = repo.to_str().expect("utf-8 path");
+    let graph_s = graph.to_str().expect("utf-8 path");
+    let output = eg(&["scan", repo_s, "--out", graph_s, "--no-index"]);
+    assert!(
+        output.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut leaks = Vec::new();
+    for (command, marker) in [("repos", "[31mURL"), ("inspect", "[31mURL")] {
+        let output = eg(&[command, graph_s, "--format", "text"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(marker),
+            "{command} rendered no hostile row (exit {:?}): {stdout}\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if command == "inspect" {
+            assert!(
+                stdout.contains("[2j"),
+                "inspect rendered no hostile skipped extension: {stdout}"
+            );
+        }
+        let controls = raw_controls(&stdout);
+        if !controls.is_empty() {
+            leaks.push(format!("{command}: {controls:?}"));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "raw control characters reached --format text output:\n{}",
+        leaks.join("\n")
     );
 }
