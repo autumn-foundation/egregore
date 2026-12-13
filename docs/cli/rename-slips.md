@@ -158,14 +158,14 @@ repository, the same memory as any `--graph` lane):
 
 | Corpus | Functions compared | Clone groups | Slips | Reading |
 | --- | ---: | ---: | ---: | --- |
-| Egregore (trunk `f45b914`) | 6,769 | 265 | 24 | All 24 are reciprocal: test fixtures that pass `(caller, anchor)` in one copy and `(anchor, dep)` in the other. No missed rename. |
+| Egregore (trunk `f45b914`) | 6,769 | 265 | 12 | All 12 are reciprocal: test fixtures that pass `(caller, anchor)` in one copy and `(anchor, dep)` in the other. No missed rename. |
 | ripgrep, serde, regex, crossbeam, aho-corasick | 4,792 | 331 | 0 | |
 | tokio | 3,063 | 160 | 1 | `OnceCell::from` calls `Semaphore::new_closed()` where its sibling calls `new` (deliberate). |
 | clap | 1,147 | 62 | 2 | `ArgAction::max_num_args` returns `OPTIONAL` for two arms (deliberate). |
 | hyper | 639 | 30 | 2 | Deliberate. |
 | rayon | 1,080 | 112 | 19 | Two `should_panic` tests that differ in exactly one name (by design), the rest reciprocal swaps in `min`/`max` pairs. |
 
-Before role and binding tracking, the same Egregore graph gave 119 slips and
+Before role and binding tracking and the strict-majority rule, the same Egregore graph gave 119 slips and
 tokio 7, nearly all from a local named like a method (`let output =
 cmd.output()`), from macro token trees, and from shadowing
 (`let listener = from_std(listener)`). Mature, reviewed code has few missed
