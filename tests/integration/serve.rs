@@ -279,6 +279,42 @@ fn an_unknown_host_is_refused_and_an_allowed_one_passes() {
     assert_eq!(send("eg-test.sprites.app"), 200);
 }
 
+/// A Sprite proxy does not send the host of the Sprite URL, so zerg starts
+/// `eg serve` with `--any-host`. The token still decides.
+#[test]
+fn any_host_takes_a_proxy_host_and_still_needs_the_token() {
+    let served = start(&["--any-host"]);
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let send = |host: &str, auth: Option<String>| {
+        let mut request = ureq::post(&format!("{}/mcp", served.base))
+            .set("Host", host)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream");
+        if let Some(auth) = auth {
+            request = request.set("Authorization", &auth);
+        }
+        match request.send_string(&list.to_string()) {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response.status(),
+            Err(error) => panic!("transport error: {error}"),
+        }
+    };
+    assert_eq!(send("eg-mark-ab12.sprites.app", Some(bearer())), 200);
+    assert_eq!(send("10.0.0.7:8080", Some(bearer())), 200);
+    assert_eq!(send("evil.example", None), 401);
+    assert_eq!(send("evil.example", Some("Bearer wrong".to_owned())), 401);
+}
+
+#[test]
+fn any_host_and_allowed_host_conflict() {
+    let output = Command::new(eg_path())
+        .args(["serve", "--any-host", "--allowed-host", "eg.example"])
+        .env("EGREGORE_SERVE_TOKEN", TOKEN)
+        .output()
+        .expect("eg runs");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
+
 #[test]
 fn author_header_parses_strictly() {
     use aletheia_egregore::mcp::{Author, parse_author};

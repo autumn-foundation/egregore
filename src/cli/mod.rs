@@ -1777,10 +1777,15 @@ pub(crate) enum Commands {
         /// directory).
         #[arg(long)]
         repo_path: Option<PathBuf>,
-        /// Extra `Host` header value to accept beyond loopback, such as the
-        /// Sprite URL host. Repeat for several.
-        #[arg(long = "allowed-host")]
+        /// Extra `Host` header value to accept beyond loopback. Repeat for
+        /// several.
+        #[arg(long = "allowed-host", conflicts_with = "any_host")]
         allowed_hosts: Vec<String>,
+        /// Accept any `Host` header. Use it behind a proxy that rewrites
+        /// `Host`, such as a Sprite URL. The serve token still gates every
+        /// route but `/health`.
+        #[arg(long)]
+        any_host: bool,
         /// Folder for feed clones and replay outputs (default:
         /// `<data-dir>.feeds`, beside the store).
         #[arg(long)]
@@ -1803,6 +1808,14 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_TIMEOUT_SECS,
               value_parser = clap::value_parser!(u64).range(1..))]
         feed_timeout_secs: u64,
+        /// The commits one clone step fetches and one replay step adds. A
+        /// slow link or a long history then makes progress across runs.
+        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_STEP_COMMITS,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        feed_step_commits: u32,
+        /// The most replay steps one feed run takes. For tests.
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
+        feed_max_steps: Option<u32>,
     },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
@@ -7758,22 +7771,28 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             listen,
             repo_path,
             allowed_hosts,
+            any_host,
             feeds_dir,
             allow_local_remotes,
             feed_max_commits,
             feed_max_rss_mib,
             feed_timeout_secs,
+            feed_step_commits,
+            feed_max_steps,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
             listen,
             allowed_hosts,
+            any_host,
             allow_local_remotes,
             feed_limits: crate::serve_feed::FeedLimits {
                 max_commits: feed_max_commits,
                 max_rss_bytes: feed_max_rss_mib.saturating_mul(1024 * 1024),
                 timeout: std::time::Duration::from_secs(feed_timeout_secs),
+                step_commits: feed_step_commits,
+                max_steps: feed_max_steps,
             },
         }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
