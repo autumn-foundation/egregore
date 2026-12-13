@@ -123,6 +123,40 @@ fn raw_controls(text: &str) -> Vec<char> {
         .collect()
 }
 
+/// Runs each `eg query` lane with `--format text` (unless the lane names its
+/// own `--format`), requires it to render a hostile row, and fails listing
+/// every lane whose stdout carries a raw control character.
+fn assert_query_lanes_neutralize(lanes: &[Vec<&str>]) {
+    let mut leaks = Vec::new();
+    for lane in lanes {
+        let mut args = vec!["query"];
+        args.extend(lane.iter().copied());
+        if !lane.contains(&"--format") {
+            args.extend(["--format", "text"]);
+        }
+        let output = eg(&args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // The lane must actually render the hostile row, or the check below
+        // would pass vacuously.
+        assert!(
+            stdout.contains("[31mRED") || stdout.contains("PWNED"),
+            "{} rendered no hostile row (exit {:?}): {stdout}\n{}",
+            lane[0],
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let controls = raw_controls(&stdout);
+        if !controls.is_empty() {
+            leaks.push(format!("{}: {controls:?}", lane[0]));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "raw control characters reached --format text output:\n{}",
+        leaks.join("\n")
+    );
+}
+
 #[test]
 fn text_renders_neutralize_control_characters_from_repository_content() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -220,34 +254,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         ],
     ];
 
-    let mut leaks = Vec::new();
-    for lane in &lanes {
-        let mut args = vec!["query"];
-        args.extend(lane.iter().copied());
-        if !lane.contains(&"--format") {
-            args.extend(["--format", "text"]);
-        }
-        let output = eg(&args);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // The lane must actually render the hostile row, or the check below
-        // would pass vacuously.
-        assert!(
-            stdout.contains("[31mRED") || stdout.contains("PWNED"),
-            "{} rendered no hostile row (exit {:?}): {stdout}\n{}",
-            lane[0],
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let controls = raw_controls(&stdout);
-        if !controls.is_empty() {
-            leaks.push(format!("{}: {controls:?}", lane[0]));
-        }
-    }
-    assert!(
-        leaks.is_empty(),
-        "raw control characters reached --format text output:\n{}",
-        leaks.join("\n")
-    );
+    assert_query_lanes_neutralize(&lanes);
 }
 
 /// `eg brief --format text` prints the working-tree diff's changed paths and
