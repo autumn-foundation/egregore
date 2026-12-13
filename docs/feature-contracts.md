@@ -938,6 +938,16 @@ funnel) over a mock `import github` in
 `tests/integration/task_render_control_chars.rs`. JSON output needs no change:
 `serde_json` escapes control characters.
 
+The follow-up for `query orient`, `query belief-timeline`, `query diagram` (all
+three renderers: `text`, the default `mermaid`, and `dot`, which also print to
+the terminal), `eg repos` and `eg inspect` adds a remote URL in the fixture's
+own `.git/config` (it becomes the repository's identity summary and selector)
+and an unindexed file extension (it becomes a scan-coverage label). The diagram
+and belief-timeline renderers build a string, so they sanitize each stored value
+before interpolating it, which also keeps a newline in a filename from forging a
+Mermaid or DOT line. The `text_line!` lanes sanitize per printed line, so a
+newline inside a value still starts a new line there (honest limit).
+
 ### Derived `trust` field on cross-domain answers (#114)
 
 Every record returned by a CROSS-DOMAIN CONTEXT ANSWER carries a single derived

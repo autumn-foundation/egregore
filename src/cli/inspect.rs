@@ -1,11 +1,11 @@
 use super::*;
 
 pub(crate) fn print_counts_text(counts: &InspectCounts) {
-    println!("records: {}", counts.records);
-    println!("nodes: {}", counts.nodes);
-    println!("edges: {}", counts.edges);
-    println!("tombstones: {}", counts.tombstones);
-    println!("diagnostics: {}", counts.diagnostics);
+    text_line!("records: {}", counts.records);
+    text_line!("nodes: {}", counts.nodes);
+    text_line!("edges: {}", counts.edges);
+    text_line!("tombstones: {}", counts.tombstones);
+    text_line!("diagnostics: {}", counts.diagnostics);
 
     // Group counts by domain category
     let mut domain_groups: BTreeMap<&str, Vec<(&RecordVersion, usize)>> = BTreeMap::new();
@@ -29,19 +29,19 @@ pub(crate) fn print_counts_text(counts: &InspectCounts) {
 
     for (dom_name, category) in ordered_domains {
         if let Some(mut items) = domain_groups.remove(dom_name) {
-            println!("{category}:");
+            text_line!("{category}:");
             items.sort_by_key(|(v, _)| (&v.kind, v.version));
             for (version, count) in items {
-                println!("  {} v{}: {}", version.kind, version.version, count);
+                text_line!("  {} v{}: {}", version.kind, version.version, count);
             }
         }
     }
 
     for (dom_name, mut items) in domain_groups {
-        println!("{dom_name} (unknown domain):");
+        text_line!("{dom_name} (unknown domain):");
         items.sort_by_key(|(v, _)| (&v.kind, v.version));
         for (version, count) in items {
-            println!("  {} v{}: {}", version.kind, version.version, count);
+            text_line!("  {} v{}: {}", version.kind, version.version, count);
         }
     }
 
@@ -50,27 +50,33 @@ pub(crate) fn print_counts_text(counts: &InspectCounts) {
         let mut unknown_items: Vec<_> = counts.unknown_schema_versions.iter().collect();
         unknown_items.sort_by_key(|(v, _)| (&v.domain, &v.kind, v.version));
         for (version, count) in unknown_items {
-            println!(
+            text_line!(
                 "  {} {} v{}: {}",
-                version.domain, version.kind, version.version, count
+                version.domain,
+                version.kind,
+                version.version,
+                count
             );
         }
     }
 
     for repo in &counts.repositories {
-        println!("repository: {} ({})", repo.id, repo.identity_summary);
+        text_line!("repository: {} ({})", repo.id, repo.identity_summary);
     }
     for cov in &counts.coverage {
         let skipped_total: usize = cov.skipped_by_extension.values().sum();
-        println!(
+        text_line!(
             "coverage: {} files walked, {} indexed, {} skipped (complete: {})",
-            cov.files_walked, cov.files_indexed, skipped_total, cov.coverage_complete
+            cov.files_walked,
+            cov.files_indexed,
+            skipped_total,
+            cov.coverage_complete
         );
         for (ext, count) in &cov.skipped_by_extension {
             let label = if ext.is_empty() { "(no-ext)" } else { ext };
-            println!("  skipped {label}: {count}");
+            text_line!("  skipped {label}: {count}");
         }
-        println!("  indexed languages: {}", cov.indexed_languages.join(", "));
+        text_line!("  indexed languages: {}", cov.indexed_languages.join(", "));
     }
     // Semantic vector-index identity (issue #104): the human-readable form of
     // the `semantic_index` JSON block.
@@ -79,10 +85,10 @@ pub(crate) fn print_counts_text(counts: &InspectCounts) {
         print_semantic_index_text(index);
     }
     for (kind, count) in &counts.producer_kinds {
-        println!("producer_kind {kind}: {count}");
+        text_line!("producer_kind {kind}: {count}");
     }
     for (version, count) in &counts.egregore_versions {
-        println!("egregore_version {version}: {count}");
+        text_line!("egregore_version {version}: {count}");
     }
 }
 
@@ -314,9 +320,13 @@ fn print_semantic_index_text(index: &SemanticIndexSummary) {
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 fn print_indexed_models(models: &[crate::ir::EmbeddingModel]) {
     for model in models {
-        println!(
+        text_line!(
             "  embedding model: {}/{}@{} dim={} hash={}",
-            model.provider, model.name, model.version, model.dim, model.content_hash
+            model.provider,
+            model.name,
+            model.version,
+            model.dim,
+            model.content_hash
         );
     }
 }
