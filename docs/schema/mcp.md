@@ -92,7 +92,7 @@ The tier of every response field is recorded in the per-tool tables below.
 
 ## 4 — Tools
 
-Eight tools are read-only. Three are write tools: `record_observation`
+Ten tools are read-only. Three are write tools: `record_observation`
 (§4.6), `record_failure` (§4.10) and `record_decision` (§4.11). All tool *inputs* are JSON objects; every tool accepts `data_dir`
 (default `.egregore`) to locate the store. The read tools additionally accept
 `repo_path` (default: the server's current directory) for the working tree the
@@ -567,6 +567,84 @@ is never evidence for itself. The write rules of §4.6 hold.
 
 **Errors**: as §4.6, plus `author_required` and `author_malformed` under
 `eg serve`.
+
+### 4.12 `browse_nodes`
+
+Browse the live nodes of the store, for the index explorer of zerg
+(`src/explore.rs`). The latest write of each id wins, and an id whose latest
+write is a tombstone is gone. A history store keeps several versions of one
+id; the row counts them in `versions`.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `text` | string | no | Case-insensitive substring of the record ID, name, path or title |
+| `kind` | string | no | Node kind as the store spells it (`Symbol`, `File`, ...) |
+| `domain` | string | no | `codegraph`, `agent_memory`, `project`, `log`, ... |
+| `repo` | string | no | Repository selector, as `blast_radius` takes it |
+| `after` | string | no | Start the page after this record ID |
+| `limit` | integer | no | Page size; default 50, clamped to 1..=200 |
+| `data_dir` | string | no | Ignored under `eg serve` |
+| `repo_path` | string | no | Working tree for the freshness verdict |
+
+**Success response**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `outcome` | `"matched"` \| `"no_match"` | stable | |
+| `query` | object | stable | The echoed filters, the resolved repository ID and the clamped `limit` |
+| `total` | integer | stable | Every match, not only the page |
+| `nodes` | array | stable | Node rows (below), sorted by record ID |
+| `next_after` | string \| null | stable | Pass as `after` for the next page; `null` on the last page |
+| `kinds`, `domains` | object | stable | Counts among the nodes that match `text` and `repo`, before the `kind` and `domain` filters |
+| `repositories` | array | stable | `{id, display}` of each repository of the store |
+| `disclaimer` | string | stable | |
+| `freshness` | object | stable | §6 |
+
+A node row is `{id, kind, domain, name, symbol_kind, path, span: {start_line,
+end_line}, repo, repo_display, summary, versions, blast_radius}`. `name`
+falls back to a task title. `summary` and `name` are capped at 240
+characters with a `…` marker. `blast_radius` is `true` for a `File` or a
+`Symbol`, which `blast_radius` takes as a handle. Every string is
+control-sanitized; a record ID is never cut.
+
+**Errors**: `unknown_repository_selector`, `ambiguous_repository_selector`,
+plus the daemon codes.
+
+---
+
+### 4.13 `node_neighbors`
+
+One node of the store and the edges in and out of it, for the index explorer
+of zerg (`src/explore.rs`).
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `id` | string | yes | Record ID of the node |
+| `limit` | integer | no | Edges per direction; default 100, clamped to 1..=500 |
+| `data_dir` | string | no | Ignored under `eg serve` |
+| `repo_path` | string | no | Working tree for the freshness verdict |
+
+**Success response**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `node` | object | stable | The node row of §4.12 |
+| `fields` | object | provisional | The stored record; strings control-sanitized, each capped at 4000 characters with a `…` marker |
+| `outgoing`, `incoming` | array | stable | `{edge_id, label, node}`, sorted by label then the other ID; `node` is a node row, or `{id, missing: true}` when the other end is gone |
+| `counts` | object | stable | `outgoing` and `incoming`: every edge, before `limit` |
+| `labels` | object | stable | `outgoing` and `incoming`: the count of each label |
+| `limit` | integer | stable | The clamped limit |
+| `disclaimer` | string | stable | |
+| `freshness` | object | stable | §6 |
+
+**Errors**: `missing_argument` (no `id`), `no_match` (no live node has the
+ID), plus the daemon codes.
 
 ---
 
