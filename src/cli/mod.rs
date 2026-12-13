@@ -1777,10 +1777,15 @@ pub(crate) enum Commands {
         /// directory).
         #[arg(long)]
         repo_path: Option<PathBuf>,
-        /// Extra `Host` header value to accept beyond loopback, such as the
-        /// Sprite URL host. Repeat for several.
-        #[arg(long = "allowed-host")]
+        /// Extra `Host` header value to accept beyond loopback. Repeat for
+        /// several.
+        #[arg(long = "allowed-host", conflicts_with = "any_host")]
         allowed_hosts: Vec<String>,
+        /// Accept any `Host` header. Use it behind a proxy that rewrites
+        /// `Host`, such as a Sprite URL. The serve token still gates every
+        /// route but `/health`.
+        #[arg(long)]
+        any_host: bool,
         /// Folder for feed clones and replay outputs (default:
         /// `<data-dir>.feeds`, beside the store).
         #[arg(long)]
@@ -7758,6 +7763,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             listen,
             repo_path,
             allowed_hosts,
+            any_host,
             feeds_dir,
             allow_local_remotes,
             feed_max_commits,
@@ -7769,6 +7775,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
             listen,
             allowed_hosts,
+            any_host,
             allow_local_remotes,
             feed_limits: crate::serve_feed::FeedLimits {
                 max_commits: feed_max_commits,

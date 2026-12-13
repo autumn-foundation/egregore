@@ -9,7 +9,7 @@ store first.
 export EGREGORE_SERVE_TOKEN="$(openssl rand -hex 32)"
 eg daemon start --data-dir /data/.egregore
 eg serve --data-dir /data/.egregore --listen 127.0.0.1:8080 \
-  --repo-path /data/checkout --allowed-host eg-mark.sprites.app
+  --repo-path /data/checkout --allowed-host eg.example.com
 ```
 
 On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
@@ -46,6 +46,12 @@ On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
   (default: the working directory). A `repo_path` argument is ignored.
 - The `Host`: rmcp refuses a request whose `Host` is not loopback or an
   `--allowed-host` value (403), which blocks DNS rebinding.
+- `--any-host` turns that check off, for a proxy that rewrites `Host`. A
+  Sprite URL does: its proxy does not send the URL host, so every
+  `/mcp` call answered 403 `Forbidden: Host header is not allowed`. zerg
+  starts the index with `--any-host`. The serve token still gates every
+  route but `/health`, and a rebound name cannot present it. The two
+  flags conflict.
 
 ## Who wrote it: `Egregore-Author`
 
