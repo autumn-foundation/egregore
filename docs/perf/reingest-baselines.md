@@ -79,7 +79,9 @@ before rebuilding it (`edge_version_commit_matches`). The reconstructed
 `temporal.git_commit` is exactly that property and the equality both
 classifiers use keeps it, so a version from another commit can never be
 equal: skipping it cannot change a verdict. The incoming record's cleared
-form is also computed once per record instead of once per candidate.
+form (`convergence_form` since #554, which for an edge only clears
+the producer start time) is also computed once per record instead of once
+per candidate.
 `build_edge_index`, the write path and every verdict are unchanged
 (`edge_classification_over_commit_versions_matches_full_reconstruction`
 checks both classifiers against rebuilding every version).

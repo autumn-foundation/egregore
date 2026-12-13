@@ -2460,6 +2460,23 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
 
+### Rescan and refresh convergence (#553)
+
+The embedded sink's unchanged check (issue #130) compares records in their
+convergence form (`GraphRecord::convergence_form`): `producer.producer_started_at`
+cleared, and a node's `valid_time` cleared when its `valid_time_source` is
+`inferred_from_transaction_time`. So a rescan + ingest, or an `eg refresh`, of an
+unchanged tree re-versions only the per-scan snapshot nodes (`Repository`,
+`ScanCoverage`), plus any node whose stable ID one scan emits more than once with
+different content. Before this it re-versioned every node: the store grew by one
+version per node per refresh. An unchanged node's current version keeps the
+`valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
+current-tree rows read "recorded since first seen". A committer-date or agent-set
+`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
+`docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
+`docs/cli/refresh.md`.
+
 ### Embedded store write locking (#200)
 
 Embedded store write locking (issue #200):
