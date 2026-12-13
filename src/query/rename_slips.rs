@@ -473,7 +473,9 @@ pub fn pair_slips(source: &[AlignedToken<'_>], suspect: &[AlignedToken<'_>]) -> 
             .collect();
         counts.sort_unstable_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
         let (top, expected) = counts[0];
-        if top < 2 || counts[1].0 == top {
+        // A strict majority of the aligned positions (which also rules out
+        // ties) of at least two: a plurality over scattered names says nothing.
+        if top < 2 || top * 2 <= aligned {
             continue;
         }
         for (target, positions) in targets {
@@ -872,6 +874,18 @@ mod tests {
             group_size: 2,
             reciprocal_token_index: None,
         }
+    }
+
+    #[test]
+    fn a_plurality_without_a_majority_says_nothing() {
+        // `a` maps to `x` at 2 of 4 positions, `y` and `z` once each.
+        let source = tokens("fn f(a: u32) { consume(a, a, a); }");
+        let suspect = tokens("fn g(x: u32) { consume(x, y, z); }");
+        assert!(pair_slips(&source, &suspect).is_empty());
+        // 3 of 5 is a majority: the two strays are slips.
+        let source = tokens("fn f(a: u32) { consume(a, a, a, a); }");
+        let suspect = tokens("fn g(x: u32) { consume(x, x, y, z); }");
+        assert_eq!(pair_slips(&source, &suspect).len(), 2);
     }
 
     #[test]
