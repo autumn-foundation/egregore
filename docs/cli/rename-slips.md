@@ -70,7 +70,9 @@ model.
    names (`found` and `expected` swapped) are linked by
    `reciprocal_token_index`: that pattern is usually a deliberate argument
    swap (`call(a, b)` in one copy, `call(b, a)` in the other), so it ranks
-   after the others at equal corroboration.
+   after the others at equal corroboration. Swaps are matched against every
+   unique-plurality candidate too, so a swap whose other half falls short of a
+   strict majority (2 of 4) is still labelled; that other half is not listed.
 
 Order: `corroborating_member_count` desc, slips without a reciprocal first,
 `expected_occurrences` desc, `group_size` desc, then suspect record ID and

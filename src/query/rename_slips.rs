@@ -121,10 +121,11 @@ pub struct RenameSlip {
     pub corroborating_record_ids: Vec<String>,
     /// Members in the suspect's clone group, the suspect included.
     pub group_size: usize,
-    /// Token index of another slip in the same suspect that exchanges the
-    /// two names (`found` and `expected` swapped): the pair reads as a
-    /// deliberate argument swap more often than a missed rename. Absent
-    /// when there is none.
+    /// Token index of another position in the same suspect that exchanges
+    /// the two names (`found` and `expected` swapped): the pair reads as a
+    /// deliberate argument swap more often than a missed rename. The other
+    /// position may itself fall short of a strict majority and so not be
+    /// listed. Absent when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reciprocal_token_index: Option<usize>,
 }
@@ -429,6 +430,10 @@ pub struct PairSlip {
     pub expected_occurrences: usize,
     /// All aligned positions of the source identifier.
     pub aligned_occurrences: usize,
+    /// Whether the renaming holds a strict majority of the aligned
+    /// positions. Only majority slips are reported; plurality ones are kept
+    /// internally so a swap can still be recognized from either side.
+    pub majority: bool,
 }
 
 /// Slips in `suspect` measured against `source`. Both must have equal
@@ -440,6 +445,17 @@ pub struct PairSlip {
 /// occurrences say nothing.
 #[must_use]
 pub fn pair_slips(source: &[AlignedToken<'_>], suspect: &[AlignedToken<'_>]) -> Vec<PairSlip> {
+    let mut slips = pair_slip_candidates(source, suspect);
+    slips.retain(|slip| slip.majority);
+    slips
+}
+
+/// [`pair_slips`] plus the plurality candidates (a unique top target of at
+/// least two positions without a strict majority), flagged `majority: false`.
+fn pair_slip_candidates(
+    source: &[AlignedToken<'_>],
+    suspect: &[AlignedToken<'_>],
+) -> Vec<PairSlip> {
     // source entity -> (suspect (name, binding) -> positions)
     type Entity<'t> = (IdentifierRole, &'t str, u32);
     debug_assert_eq!(source.len(), suspect.len());
@@ -473,11 +489,13 @@ pub fn pair_slips(source: &[AlignedToken<'_>], suspect: &[AlignedToken<'_>]) -> 
             .collect();
         counts.sort_unstable_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
         let (top, expected) = counts[0];
-        // A strict majority of the aligned positions (which also rules out
-        // ties) of at least two: a plurality over scattered names says nothing.
-        if top < 2 || top * 2 <= aligned {
+        // A unique top target of at least two positions is a candidate; only
+        // a strict majority of the aligned positions predicts a rename (a
+        // plurality over scattered names says nothing on its own).
+        if top < 2 || counts[1].0 == top {
             continue;
         }
+        let majority = top * 2 > aligned;
         for (target, positions) in targets {
             // Same text, another binding: a shadowing difference, not a
             // rename anyone could have missed.
@@ -490,6 +508,7 @@ pub fn pair_slips(source: &[AlignedToken<'_>], suspect: &[AlignedToken<'_>]) -> 
                     expected: expected.0.to_owned(),
                     expected_occurrences: top,
                     aligned_occurrences: aligned,
+                    majority,
                 });
             }
         }
@@ -506,10 +525,14 @@ struct Member<'r> {
 
 /// Evidence for one `(suspect, token)` merged across sources.
 struct Merged {
-    /// Source member indexes (into the group) that flag the position.
+    /// Source member indexes (into the group) whose strict-majority renaming
+    /// flags the position.
     sources: BTreeSet<usize>,
-    /// Best evidence: (expected occurrences, aligned, expected name).
+    /// Best evidence: (expected occurrences, aligned, expected name), from
+    /// majority sources when there are any, else from plurality candidates.
     best: (usize, usize, String),
+    /// Whether `best` comes from a majority source.
+    best_is_majority: bool,
 }
 
 /// Finds missed renames among live Rust functions with the same token shape.
@@ -570,6 +593,8 @@ pub fn rename_slips(
     groups.sort_unstable();
 
     let mut slips: Vec<RenameSlip> = Vec::new();
+    // Parallel to `slips`: whether the row is reported.
+    let mut keep: Vec<bool> = Vec::new();
     for group in &groups {
         for (suspect_at, &suspect) in group.iter().enumerate() {
             let mut merged: BTreeMap<usize, Merged> = BTreeMap::new();
@@ -577,7 +602,8 @@ pub fn rename_slips(
                 if source_at == suspect_at {
                     continue;
                 }
-                for slip in pair_slips(&members[source].tokens, &members[suspect].tokens) {
+                for slip in pair_slip_candidates(&members[source].tokens, &members[suspect].tokens)
+                {
                     let evidence = (
                         slip.expected_occurrences,
                         slip.aligned_occurrences,
@@ -586,21 +612,27 @@ pub fn rename_slips(
                     let entry = merged.entry(slip.token_index).or_insert_with(|| Merged {
                         sources: BTreeSet::new(),
                         best: evidence.clone(),
+                        best_is_majority: slip.majority,
                     });
-                    entry.sources.insert(source);
-                    // Strongest majority wins; ties go to the smaller name.
-                    if (evidence.0, std::cmp::Reverse(&evidence.2))
-                        > (entry.best.0, std::cmp::Reverse(&entry.best.2))
+                    if slip.majority {
+                        entry.sources.insert(source);
+                    }
+                    // Majority evidence beats plurality evidence; then the
+                    // strongest majority wins; ties go to the smaller name.
+                    if (slip.majority, evidence.0, std::cmp::Reverse(&evidence.2))
+                        > (
+                            entry.best_is_majority,
+                            entry.best.0,
+                            std::cmp::Reverse(&entry.best.2),
+                        )
                     {
                         entry.best = evidence;
+                        entry.best_is_majority = slip.majority;
                     }
                 }
             }
             let tokens = &members[suspect].tokens;
             for (token_index, evidence) in merged {
-                if evidence.sources.len() < options.min_corroboration {
-                    continue;
-                }
                 let Some(found) = tokens[token_index].identifier() else {
                     continue;
                 };
@@ -637,10 +669,18 @@ pub fn rename_slips(
                     group_size: group.len(),
                     reciprocal_token_index: None,
                 });
+                keep.push(
+                    !evidence.sources.is_empty()
+                        && evidence.sources.len() >= options.min_corroboration,
+                );
             }
         }
     }
+    // Swaps are recognized against every candidate, including plurality
+    // ones, before the reported set is cut to majority slips.
     mark_reciprocal_slips(&mut slips);
+    let mut kept = keep.into_iter();
+    slips.retain(|_| kept.next().unwrap_or(false));
     slips.sort_by(|p, q| {
         q.corroborating_member_count
             .cmp(&p.corroborating_member_count)
