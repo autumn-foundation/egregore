@@ -291,10 +291,11 @@ pub fn aligned_tokens<'b>(parser: &mut Parser, body: &'b str) -> Option<Vec<Alig
 /// When a new local binding starts to shadow the name.
 #[derive(Debug, Clone, Copy)]
 enum Activation {
-    /// At once (parameters, closure, `for`, `match` and `if let` patterns).
+    /// At once (parameters, closure and `match` patterns).
     Now,
-    /// After the `let` statement ending at this byte: `let x = f(x);` reads
-    /// the OLD `x` on its right-hand side.
+    /// After this byte: the end of a `let` statement (`let x = f(x);` reads
+    /// the OLD `x` on its right-hand side), of a `for` iterator, or of an
+    /// `if let` / `while let` scrutinee.
     After(usize),
 }
 
@@ -313,8 +314,18 @@ fn binding_site(node: Node<'_>) -> Option<Activation> {
             "let_declaration" => {
                 return in_field("pattern").then(|| Activation::After(parent.end_byte()));
             }
-            "parameter" | "for_expression" | "let_condition" => {
-                return in_field("pattern").then_some(Activation::Now);
+            "parameter" => return in_field("pattern").then_some(Activation::Now),
+            // `for x in x` and `if let Some(x) = x` read the OLD `x` in the
+            // iterator / scrutinee, which comes after the pattern in token order.
+            "for_expression" | "let_condition" => {
+                if !in_field("pattern") {
+                    return None;
+                }
+                return Some(
+                    parent
+                        .child_by_field_name("value")
+                        .map_or(Activation::Now, |value| Activation::After(value.end_byte())),
+                );
             }
             "closure_parameters" | "match_pattern" => return Some(Activation::Now),
             "tuple_struct_pattern" | "struct_pattern" if in_field("type") => return None,
@@ -926,6 +937,18 @@ mod tests {
         let source = tokens("fn f(a: u32) { consume(a, a, a, a); }");
         let suspect = tokens("fn g(x: u32) { consume(x, x, y, z); }");
         assert_eq!(pair_slips(&source, &suspect).len(), 2);
+    }
+
+    #[test]
+    fn loop_and_if_let_bindings_take_effect_after_their_value() {
+        let source = tokens("fn f(xs: Vec<u32>) { for xs in xs { consume(xs, xs); } }");
+        let suspect = tokens("fn g(ys: Vec<u32>) { for item in ys { consume(item, item); } }");
+        assert!(pair_slips(&source, &suspect).is_empty());
+        assert!(pair_slips(&suspect, &source).is_empty());
+        let source = tokens("fn f(v: Option<u32>) { if let Some(v) = v { use_it(v, v); } }");
+        let suspect = tokens("fn g(o: Option<u32>) { if let Some(n) = o { use_it(n, n); } }");
+        assert!(pair_slips(&source, &suspect).is_empty());
+        assert!(pair_slips(&suspect, &source).is_empty());
     }
 
     #[test]

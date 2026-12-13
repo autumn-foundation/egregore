@@ -56,8 +56,10 @@ model.
    identifiers, the neighbouring `.`, `::` and `!` tokens decide the role.
    A local is further split by binding: each `let`, parameter, closure, `for`,
    `match` or `if let` pattern that (re)binds a name starts a new entity, and a
-   `let` binding takes effect after its statement, so
-   `let io = PollEvented::new(io)?;` reads the old `io` on the right.
+   `let` binding takes effect after its statement (a `for` or `if let` /
+   `while let` binding after its iterator or scrutinee), so
+   `let io = PollEvented::new(io)?;` and `for xs in xs` read the old name on
+   the right.
 5. **Slips.** For each ordered pair `(source, suspect)` in a group, each
    source entity is mapped to the suspect names at its aligned positions. When
    one target holds a strict majority of at least two positions, every
