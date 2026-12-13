@@ -433,6 +433,18 @@ fn a_long_history_replays_in_steps_that_keep_their_progress() {
 }
 
 #[test]
+fn a_history_of_exactly_one_step_clones_whole() {
+    // The first step reaches the root commit, so a deepen brings nothing
+    // and must not ask to unshallow a whole clone.
+    let index = start_with(&["--feed-step-commits", "2"]);
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(!is_shallow(&feed_clone(&index)));
+    assert_eq!(symbol_context(&index, "b::b_probe")["ok"], true);
+}
+
+#[test]
 fn a_shallow_clone_that_a_run_left_behind_deepens_on() {
     let index = start();
     commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");

@@ -826,7 +826,9 @@ fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), Stri
             "origin",
             "HEAD",
         ])?;
-        if commit_count(request, clone)? == before {
+        // A deepen that reaches the root can end the shallow state with no
+        // new commit, and `--unshallow` refuses a whole clone.
+        if is_shallow(request, clone)? && commit_count(request, clone)? == before {
             // A deepen that brings nothing has reached the root commits.
             fetch(&[
                 "fetch",
