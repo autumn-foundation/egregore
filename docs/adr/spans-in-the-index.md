@@ -71,7 +71,7 @@ write two node kinds in a new runtime domain, `span:v1:`:
 | Kind | Identity | Payload |
 |---|---|---|
 | `SpanSignature` | repository, service, revision, name, code location | first and last seen, total count, total errors |
-| `SpanBucket` | signature, hour | count, errors, error kinds, p50/p95/max in microseconds, exemplar trace ids |
+| `SpanBucket` | signature, hour | count, errors, error kinds, p50/p95/max in microseconds, the histogram, exemplar trace ids |
 
 Both have trust class `runtime_observation`, like a log signature. A
 slow span is the program's claim about its own run. It is never
@@ -100,7 +100,9 @@ records:
 
 - `blast_radius` gains rows in its `runtime` section: for each symbol
   in the set, the span signatures that resolve to it, with the count,
-  the error rate and p95 of the last 7 days. A change to a hot or
+  the error rate and p95 of the last 7 days. A percentile over many
+  hours comes from the merged histograms, never from hourly
+  percentiles. A change to a hot or
   failing path says so in the one call an agent makes.
 - `query error-context` lists the span signatures of a symbol beside
   its log signatures.

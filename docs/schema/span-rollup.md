@@ -14,7 +14,7 @@ keys are refused, so a writer cannot add text by accident.
 One JSON object per line. A blank line is skipped.
 
 ```json
-{"format":"span-rollup/1","service":"littleguy","revision":"0c039b0e5a1f4b8f0d6a2c9e7b1d3f5a8c0e2d4b","name":"execute_tool {name}","code":{"path":"crates/littleguy/src/tools/run.rs","line":88},"hour":"2026-12-13T22:00:00Z","count":41,"errors":3,"error_kinds":["timeout"],"p50_us":1200,"p95_us":48000,"max_us":91000,"exemplars":["4bf92f3577b34da6a3ce929d0e0e4736"],"agents":["vesper","scout"]}
+{"format":"span-rollup/1","service":"littleguy","revision":"0c039b0e5a1f4b8f0d6a2c9e7b1d3f5a8c0e2d4b","name":"execute_tool {name}","code":{"path":"crates/littleguy/src/tools/run.rs","line":88},"hour":"2026-12-13T22:00:00Z","count":41,"errors":3,"error_kinds":["timeout"],"p50_us":1200,"p95_us":48000,"max_us":91000,"histogram":{"base_us":1,"counts":[[10,30],[16,8],[17,3]]},"exemplars":["4bf92f3577b34da6a3ce929d0e0e4736"],"agents":["vesper","scout"]}
 ```
 
 | Field | Type | Required | Rule |
@@ -32,6 +32,9 @@ One JSON object per line. A blank line is skipped.
 | `errors` | integer | no | 0 to `count`. Absent means 0. |
 | `error_kinds` | array | no | At most 16 codes, each 1 to 64 of `a-z`, `0-9`, `_`, `.`, `-`. |
 | `p50_us`, `p95_us`, `max_us` | integer | yes | Microseconds. `p50_us` <= `p95_us` <= `max_us`. |
+| `histogram` | object | yes | The latency histogram of the hour, so buckets merge across hours. |
+| `histogram.base_us` | integer | yes | Always `1` in version 1. |
+| `histogram.counts` | array | yes | Pairs `[index, count]`, sorted by index, indexes unique, each count 1 or more, at most 64 pairs. Index `i` holds latencies in `[2^i, 2^(i+1))` microseconds, `i` from 0 to 40. The counts add up to `count`. |
 | `exemplars` | array | no | At most 3 trace ids of 32 lowercase hex. |
 | `agents` | array | no | At most 16 agent names, sorted, unique, same rule as `littleguy-run/1`. |
 
@@ -49,8 +52,18 @@ Each line becomes records of the `span:v1:` domain. `observed_at` is
 | Record | Key | Notes |
 |---|---|---|
 | `SpanSignature` | repository, `service`, `revision`, `name`, `code` | `first_seen` and `last_seen` move with each bucket. The totals add up. The repository is the one that `/feed/spans?repo=<pick>` names for the batch, else empty (`repository_absent`). zerg names it from the service map of the owner. |
-| `SpanBucket` | signature, `hour` | Every numeric field of the line, the error kinds, the exemplars and the agents. A later line for the same key replaces the bucket as a new version. |
+| `SpanBucket` | signature, `hour` | Every numeric field of the line, the histogram, the error kinds, the exemplars and the agents. A later line for the same key replaces the bucket as a new version. |
 
 `resolve-frames` reads each `SpanSignature` with a `code` as a frame at
 index 0 and writes `SPAN_RESOLVES_TO` edges. Both kinds have trust class
 `runtime_observation`.
+
+## Percentiles over many hours
+
+Hourly percentiles do not merge. A lane that reports a percentile over
+more than one hour (the 7-day p95 of `blast_radius`, a revision range of
+`hot-paths`) adds the histogram counts of the buckets index by index and
+reads the percentile from the sum. It reports the upper edge of the
+histogram bucket that holds the percentile, so the answer is within a
+factor of two, and it says so. `p50_us`, `p95_us` and `max_us` stay exact
+for one hour, and `max_us` merges as a maximum.
