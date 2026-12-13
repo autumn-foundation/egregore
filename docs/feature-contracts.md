@@ -938,7 +938,8 @@ funnel) over a mock `import github` in
 `tests/integration/task_render_control_chars.rs`. JSON output needs no change:
 `serde_json` escapes control characters.
 
-The follow-up for `query orient`, `query belief-timeline`, `query diagram` (all
+The follow-up for `query orient`, `query since`, `query symbol --tx-as-of`,
+`query belief-timeline`, `query diagram` (all
 three renderers: `text`, the default `mermaid`, and `dot`, which also print to
 the terminal), `eg repos` and `eg inspect` adds a remote URL in the fixture's
 own `.git/config` (it becomes the repository's identity summary and selector)
