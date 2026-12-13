@@ -18,9 +18,7 @@ pub fn fake_api(socket: &Path, fail_first: usize) -> Seen {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut buf = vec![0_u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let text = read_request(&mut stream);
             let line = text.lines().next().unwrap_or_default().to_owned();
             let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
             let count = {
@@ -37,6 +35,33 @@ pub fn fake_api(socket: &Path, fail_first: usize) -> Seen {
         }
     });
     seen
+}
+
+/// Reads one whole request: the head, then as many body bytes as its
+/// `Content-Length` names. The client writes the head and the body in two
+/// writes, so one `read` can return the head alone; answering then would
+/// record a request with no body and break the client's pipe.
+fn read_request(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut data = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let want = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if body.len() >= want {
+                return text;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return text,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+        }
+    }
 }
 
 /// Waits until `seen` holds `n` requests, or two seconds pass.
