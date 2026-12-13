@@ -445,6 +445,33 @@ fn a_history_of_exactly_one_step_clones_whole() {
 }
 
 #[test]
+fn a_shallow_clone_of_an_unrelated_remote_gives_way_to_a_new_clone() {
+    let index = start();
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    // An earlier run left a shallow clone of another repository, and the
+    // pick now names this one. Its boundary can never become whole here.
+    let other = tempfile::tempdir().expect("temp dir");
+    git(other.path(), &["init", "-q", "-b", "main"]);
+    commit(other.path(), "src/x.rs", "pub fn x_probe() {}\n", "x");
+    commit(other.path(), "src/y.rs", "pub fn y_probe() {}\n", "y");
+    let clone = feed_clone(&index);
+    std::fs::create_dir_all(clone.parent().expect("feeds dir")).expect("feeds dir");
+    let status = Command::new("git")
+        .args(["clone", "-q", "--depth=1", "--single-branch"])
+        .arg(format!("file://{}", other.path().display()))
+        .arg(&clone)
+        .status()
+        .expect("git runs");
+    assert!(status.success());
+    assert!(is_shallow(&clone));
+
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(!is_shallow(&clone));
+    assert_eq!(symbol_context(&index, "b::b_probe")["ok"], true);
+}
+
+#[test]
 fn a_shallow_clone_that_a_run_left_behind_deepens_on() {
     let index = start();
     commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");

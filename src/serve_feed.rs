@@ -798,13 +798,24 @@ fn is_shallow(request: &CodeFeedRequest, clone: &Path) -> Result<bool, String> {
     Ok(answer.trim() == "true")
 }
 
+/// How a deepen ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deepened {
+    /// The clone holds its whole history.
+    Whole,
+    /// The fetches passed, yet the clone stays shallow with no new commit.
+    /// Its shallow boundary does not belong to this remote, such as after a
+    /// move to an unrelated repository.
+    Stuck,
+}
+
 /// Fetches the older history of a shallow `clone`, `step` commits at a
 /// time, until the history is whole.
 ///
 /// Each fetch is small, so a link that drops a long transfer still makes
 /// progress. A step that fails after its tries ends the run, and the next
 /// run deepens on from the commits that the clone holds.
-fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), String> {
+fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<Deepened, String> {
     let deepen_arg = format!("--deepen={}", step.max(1));
     while is_shallow(request, clone)? {
         let before = commit_count(request, clone)?;
@@ -818,6 +829,9 @@ fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), Stri
                 )
             })
         };
+        let stalled = || -> Result<bool, String> {
+            Ok(is_shallow(request, clone)? && commit_count(request, clone)? == before)
+        };
         fetch(&[
             "fetch",
             "--quiet",
@@ -827,9 +841,9 @@ fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), Stri
             "HEAD",
         ])?;
         // A deepen that reaches the root can end the shallow state with no
-        // new commit, and `--unshallow` refuses a whole clone.
-        if is_shallow(request, clone)? && commit_count(request, clone)? == before {
-            // A deepen that brings nothing has reached the root commits.
+        // new commit, and `--unshallow` refuses a whole clone. So the
+        // fallback runs only while the clone stays shallow with nothing new.
+        if stalled()? {
             fetch(&[
                 "fetch",
                 "--quiet",
@@ -838,66 +852,26 @@ fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), Stri
                 "origin",
                 "HEAD",
             ])?;
+            if stalled()? {
+                return Ok(Deepened::Stuck);
+            }
         }
     }
-    Ok(())
+    Ok(Deepened::Whole)
 }
 
 /// Brings the clone of `slug` to the newest commit of the default branch,
 /// and answers that commit.
 ///
-/// A new clone starts shallow and deepens in steps of `step` commits.
+/// A new clone starts shallow and deepens in steps of `step` commits. An
+/// old clone that cannot become whole from the remote gives way to a new
+/// one.
 fn sync_clone(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<String, String> {
-    if clone.join(".git").is_dir() {
-        // The caller names the remote on each run. A repository that moved
-        // must fetch from its new home, and its credential must never go to
-        // the old one, so the clone follows the request first.
-        run(
-            git(request)
-                .arg("-C")
-                .arg(clone)
-                .args(["remote", "set-url", "origin"])
-                .arg(&request.remote),
-            "git remote set-url",
-        )?;
-        // A clone that an earlier run left shallow deepens first.
-        deepen(request, clone, step)?;
-        retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
-            run(
-                // `HEAD` names the default branch of the remote now. The
-                // refspec that the clone kept names the branch it had then,
-                // which a rename or a move leaves behind.
-                git(request).arg("-C").arg(clone).args([
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "origin",
-                    "HEAD",
-                ]),
-                "git fetch",
-            )
-        })?;
-        run(
-            git(request)
-                .arg("-C")
-                .arg(clone)
-                .args(["reset", "--quiet", "--hard", "FETCH_HEAD"]),
-            "git reset",
-        )?;
-    } else {
-        let depth = format!("--depth={}", step.max(1));
-        retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
-            // A failed clone can leave a partial folder behind.
-            let _ = std::fs::remove_dir_all(clone);
-            run(
-                git(request)
-                    .args(["clone", "--quiet", "--no-tags", "--single-branch", &depth])
-                    .arg(&request.remote)
-                    .arg(clone),
-                "git clone",
-            )
-        })?;
-        deepen(request, clone, step)?;
+    if clone.join(".git").is_dir() && !resync_clone(request, clone, step)? {
+        let _ = std::fs::remove_dir_all(clone);
+    }
+    if !clone.join(".git").is_dir() {
+        fresh_clone(request, clone, step)?;
     }
     let head = run(
         git(request)
@@ -907,6 +881,69 @@ fn sync_clone(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<Stri
         "git rev-parse",
     )?;
     Ok(head.trim().to_owned())
+}
+
+/// Brings an existing clone to the newest commit of the remote. Answers
+/// `false` when the clone is shallow and cannot become whole from it.
+fn resync_clone(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<bool, String> {
+    // The caller names the remote on each run. A repository that moved
+    // must fetch from its new home, and its credential must never go to the
+    // old one, so the clone follows the request first.
+    run(
+        git(request)
+            .arg("-C")
+            .arg(clone)
+            .args(["remote", "set-url", "origin"])
+            .arg(&request.remote),
+        "git remote set-url",
+    )?;
+    // A clone that an earlier run left shallow deepens first.
+    if deepen(request, clone, step)? == Deepened::Stuck {
+        return Ok(false);
+    }
+    retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
+        run(
+            // `HEAD` names the default branch of the remote now. The
+            // refspec that the clone kept names the branch it had then,
+            // which a rename or a move leaves behind.
+            git(request).arg("-C").arg(clone).args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                "HEAD",
+            ]),
+            "git fetch",
+        )
+    })?;
+    run(
+        git(request)
+            .arg("-C")
+            .arg(clone)
+            .args(["reset", "--quiet", "--hard", "FETCH_HEAD"]),
+        "git reset",
+    )?;
+    Ok(true)
+}
+
+/// Clones the remote into `clone`, shallow first, then deepens it.
+fn fresh_clone(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), String> {
+    let depth = format!("--depth={}", step.max(1));
+    retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
+        // A failed clone can leave a partial folder behind.
+        let _ = std::fs::remove_dir_all(clone);
+        run(
+            git(request)
+                .args(["clone", "--quiet", "--no-tags", "--single-branch", &depth])
+                .arg(&request.remote)
+                .arg(clone),
+            "git clone",
+        )
+    })?;
+    match deepen(request, clone, step)? {
+        Deepened::Whole => Ok(()),
+        Deepened::Stuck => Err("git fetch: a new clone stays shallow with no older commit".into()),
+    }
 }
 
 /// Where a replay starts.
