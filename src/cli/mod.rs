@@ -103,6 +103,7 @@ mod records;
 mod redaction_audit;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod reembed_cmd;
+mod rename_slips;
 mod repair_cmd;
 mod repos;
 mod resolve;
@@ -244,6 +245,7 @@ pub(crate) use query_bench::*;
 pub(crate) use recency::*;
 pub(crate) use records::*;
 pub(crate) use redaction_audit::*;
+pub(crate) use rename_slips::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use repair_cmd::*;
 pub(crate) use repos::*;
@@ -2498,6 +2500,52 @@ pub(crate) enum QuerySubcommand {
         /// Maximum pairs, or families with --families (1..=500; the answer
         /// states whether it was truncated).
         #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Force the HEAD-anchored view (the default over a scan-history
+        /// store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Find the identifier a copy-paste forgot to rename: in Rust functions
+    /// with the same token shape (identifiers and literals abstracted), a
+    /// position where one copy breaks the renaming it follows everywhere
+    /// else (CP-Miner style). Slips seen from more group members rank first.
+    /// Only plain identifiers are emitted, never other body text.
+    /// HEAD-anchored by default over a scan-history store. Rows are leads,
+    /// never proof. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/rename-slips.md`.
+    ///
+    /// Exit codes: 0 answer (an empty slip list included); 1 out-of-range
+    /// bound or conflicting corpus flags; 2 no live Rust function or method
+    /// in scope (`no_match`).
+    RenameSlips {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict compared symbols to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Restrict compared symbols to paths at or under this repo-relative prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Skip bodies with fewer tokens than this (10..=100000).
+        #[arg(long, default_value_t = query::RENAME_SLIPS_DEFAULT_MIN_TOKENS)]
+        min_tokens: usize,
+        /// Keep only slips seen from at least this many other group members
+        /// (1..=500).
+        #[arg(long, default_value_t = 1)]
+        min_corroboration: usize,
+        /// Maximum slips (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::RENAME_SLIPS_DEFAULT_LIMIT)]
         limit: usize,
         /// Force the HEAD-anchored view (the default over a scan-history
         /// store; mutually exclusive with --all-history).
@@ -9841,6 +9889,30 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 },
                 format,
             )
+        }
+        QuerySubcommand::RenameSlips {
+            graph,
+            data_dir,
+            repo,
+            under,
+            min_tokens,
+            min_corroboration,
+            limit,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::RenameSlipsOptions {
+                repo_scope: selected.as_deref(),
+                under: under.as_deref(),
+                min_tokens,
+                min_corroboration,
+                limit,
+            };
+            query_rename_slips_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::Drift {
             graph,

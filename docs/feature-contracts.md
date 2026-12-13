@@ -2755,3 +2755,20 @@ Exit 0 answer, 1 `invalid_limit` / `unsupported_combination`, 2 `no_match`.
 Answers the self-orientation probe's "which files are largest" miss (#532).
 Rows are orientation leads, never proof of breakage. Read-only, byte-identical
 across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
+
+`eg query rename-slips` points at the identifier a copy-paste forgot to
+rename (CP-Miner style). Over the `near-clones` corpus (live Rust
+functions/methods, one version per ID, HEAD-anchored by default), bodies with
+EQUAL abstract Tree-sitter token sequences (identifiers `$id`, literals
+`$lit`) form clone groups, so tokens align by index with no heuristic. Each
+source entity (role: local / field / type / declared / macro / path segment;
+locals split per binding, a `let` binding active after its statement) maps to
+the suspect names at its positions; a strict-majority target of at least two
+positions makes every other-NAME position a slip. Slips merge per
+`(suspect, token)` with `corroborating_member_count`; reciprocal name swaps
+carry `reciprocal_token_index` and rank after the rest at equal
+corroboration. Only allow-listed ASCII identifiers are ever emitted, never
+other body text. Exit 0 answer (`no_rename_slips` when empty), 1
+`invalid_limit` / `unsupported_combination`, 2 `no_match`. Rows are leads,
+never proof. Read-only, byte-identical across runs and across
+`--graph`/`--data-dir`. See `docs/cli/rename-slips.md`.
