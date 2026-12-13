@@ -2577,7 +2577,11 @@ widens: `invalid_max_commits`) a longer history replays its newest N commits
 and reports `history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
 (default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
 `error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
-resume never falls back to a full replay). The git
+resume never falls back to a full replay). A run moves in steps of
+`--feed-step-commits` (default 100): a new clone deepens in steps, with three
+tries each, and the replay builds its frontier in steps that each send and
+keep their progress; a run that reaches `--feed-timeout-secs` stops between
+steps and reports `history_progress`, and the next run goes on. The git
 credential travels in `GIT_CONFIG_*` env only. `POST /feed/github` runs `eg
 import github` against the API base zerg names (token in `GH_TOKEN` only).
 The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`

@@ -14,6 +14,15 @@
 //! `eg ingest --adapter daemon`. Lines are sorted and deterministic, so the
 //! set difference of two outputs is exactly the new records.
 //!
+//! A run moves in steps, so a slow link or a long history makes progress
+//! across runs. The first clone takes the newest `step_commits` commits,
+//! then deepens by the same count until the history is whole. A failed
+//! step is tried again, and a shallow clone that a run leaves behind
+//! deepens on in the next run. The replay builds its frontier in steps of
+//! about `step_commits` commits along the first-parent chain. Each step
+//! sends its new lines and keeps its frontier, so a run that stops at its
+//! time budget loses nothing. The status names how far it got.
+//!
 //! A run is bounded (issue #533). A repository whose history holds more
 //! commits than the window replays only its newest commits, and every `eg`
 //! child of a run is watched: one that outgrows the memory cap or runs past
@@ -66,6 +75,17 @@ pub const DEFAULT_FEED_MAX_RSS_MIB: u64 = 4096;
 /// names no limit (issue #533).
 pub const DEFAULT_FEED_TIMEOUT_SECS: u64 = 1800;
 
+/// The commits one clone step fetches and one replay step adds, when the
+/// operator names no size.
+pub const DEFAULT_FEED_STEP_COMMITS: u32 = 100;
+
+/// The tries of one clone or fetch step. A long transfer through a proxy
+/// can drop mid-way, and a second try of a small step usually passes.
+const GIT_TRIES: u32 = 3;
+
+/// The pause before the next try of a failed git step.
+const GIT_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
 /// How often a watched child is checked.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -78,8 +98,14 @@ pub struct FeedLimits {
     pub max_commits: Option<u32>,
     /// The resident memory, in bytes, at which an `eg` child is killed.
     pub max_rss_bytes: u64,
-    /// The time after which an `eg` child is killed.
+    /// The time after which an `eg` child is killed. A run also takes no
+    /// new replay step after it has run this long.
     pub timeout: Duration,
+    /// The commits one clone step fetches and one replay step adds.
+    pub step_commits: u32,
+    /// The most replay steps one run takes. `None`: no count, only the
+    /// time budget. For tests.
+    pub max_steps: Option<u32>,
 }
 
 impl Default for FeedLimits {
@@ -88,6 +114,8 @@ impl Default for FeedLimits {
             max_commits: None,
             max_rss_bytes: DEFAULT_FEED_MAX_RSS_MIB * 1024 * 1024,
             timeout: Duration::from_secs(DEFAULT_FEED_TIMEOUT_SECS),
+            step_commits: DEFAULT_FEED_STEP_COMMITS,
+            max_steps: None,
         }
     }
 }
@@ -279,6 +307,16 @@ pub struct HistoryWindowStatus {
     pub total_commits: u64,
 }
 
+/// How far a run that stopped at its budget replayed the history. The next
+/// run goes on from there.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct HistoryProgress {
+    /// The commits that the store holds now.
+    pub replayed_commits: u64,
+    /// The commits the default branch holds.
+    pub total_commits: u64,
+}
+
 /// Why a feed run failed: a stable code and a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedFailure {
@@ -318,6 +356,7 @@ struct FeedOutcome {
     head: String,
     sent: usize,
     window: Option<HistoryWindowStatus>,
+    progress: Option<HistoryProgress>,
 }
 
 /// The last run of one repository.
@@ -340,6 +379,10 @@ pub struct FeedRun {
     /// history.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_window: Option<HistoryWindowStatus>,
+    /// Present when the run stopped at its budget before the head. The
+    /// next run goes on from here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_progress: Option<HistoryProgress>,
     /// The stable code of a failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
@@ -464,6 +507,7 @@ impl Feeds {
                     head,
                     sent,
                     window: None,
+                    progress: None,
                 })
                 .map_err(FeedFailure::from)
         })
@@ -492,6 +536,7 @@ impl Feeds {
                 head: None,
                 records_sent: None,
                 history_window: None,
+                history_progress: None,
                 error_code: None,
                 error: None,
             },
@@ -510,6 +555,7 @@ impl Feeds {
                     head: Some(outcome.head).filter(|head| !head.is_empty()),
                     records_sent: Some(outcome.sent),
                     history_window: outcome.window,
+                    history_progress: outcome.progress,
                     error_code: None,
                     error: None,
                 },
@@ -520,6 +566,7 @@ impl Feeds {
                     head: None,
                     records_sent: None,
                     history_window: None,
+                    history_progress: None,
                     error_code: Some(failure.code),
                     error: Some(bounded(&failure.message)),
                 },
@@ -699,13 +746,13 @@ fn parse_vm_rss(status: &str) -> Option<u64> {
     }
 }
 
-/// The commits reachable from `HEAD` in `clone`.
-fn commit_count(request: &CodeFeedRequest, clone: &Path) -> Result<u64, String> {
+/// The commits reachable from `rev` in `clone`.
+fn commit_count_at(request: &CodeFeedRequest, clone: &Path, rev: &str) -> Result<u64, String> {
     let count = run(
         git(request)
             .arg("-C")
             .arg(clone)
-            .args(["rev-list", "--count", "HEAD"]),
+            .args(["rev-list", "--count", rev]),
         "git rev-list",
     )?;
     count
@@ -714,9 +761,91 @@ fn commit_count(request: &CodeFeedRequest, clone: &Path) -> Result<u64, String> 
         .map_err(|error| format!("git rev-list: {error}"))
 }
 
+/// The commits reachable from `HEAD` in `clone`.
+fn commit_count(request: &CodeFeedRequest, clone: &Path) -> Result<u64, String> {
+    commit_count_at(request, clone, "HEAD")
+}
+
+/// Runs `step` up to `tries` times, with `pause` between tries, and
+/// answers its first success or its last error.
+fn retried<T>(
+    tries: u32,
+    pause: Duration,
+    mut step: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last = String::new();
+    for attempt in 0..tries.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(pause);
+        }
+        match step() {
+            Ok(value) => return Ok(value),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// Whether `clone` holds only part of its history.
+fn is_shallow(request: &CodeFeedRequest, clone: &Path) -> Result<bool, String> {
+    let answer = run(
+        git(request)
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-parse", "--is-shallow-repository"]),
+        "git rev-parse",
+    )?;
+    Ok(answer.trim() == "true")
+}
+
+/// Fetches the older history of a shallow `clone`, `step` commits at a
+/// time, until the history is whole.
+///
+/// Each fetch is small, so a link that drops a long transfer still makes
+/// progress. A step that fails after its tries ends the run, and the next
+/// run deepens on from the commits that the clone holds.
+fn deepen(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<(), String> {
+    let deepen_arg = format!("--deepen={}", step.max(1));
+    while is_shallow(request, clone)? {
+        let before = commit_count(request, clone)?;
+        let fetch = |args: &[&str]| {
+            retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
+                run(git(request).arg("-C").arg(clone).args(args), "git fetch")
+            })
+            .map_err(|error| {
+                format!(
+                    "{error} (the clone holds {before} commits; the next run fetches on from there)"
+                )
+            })
+        };
+        fetch(&[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            &deepen_arg,
+            "origin",
+            "HEAD",
+        ])?;
+        if commit_count(request, clone)? == before {
+            // A deepen that brings nothing has reached the root commits.
+            fetch(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--unshallow",
+                "origin",
+                "HEAD",
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 /// Brings the clone of `slug` to the newest commit of the default branch,
 /// and answers that commit.
-fn sync_clone(request: &CodeFeedRequest, clone: &Path) -> Result<String, String> {
+///
+/// A new clone starts shallow and deepens in steps of `step` commits.
+fn sync_clone(request: &CodeFeedRequest, clone: &Path, step: u32) -> Result<String, String> {
     if clone.join(".git").is_dir() {
         // The caller names the remote on each run. A repository that moved
         // must fetch from its new home, and its credential must never go to
@@ -729,19 +858,23 @@ fn sync_clone(request: &CodeFeedRequest, clone: &Path) -> Result<String, String>
                 .arg(&request.remote),
             "git remote set-url",
         )?;
-        run(
-            // `HEAD` names the default branch of the remote now. The
-            // refspec that the clone kept names the branch it had then,
-            // which a rename or a move leaves behind.
-            git(request).arg("-C").arg(clone).args([
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "origin",
-                "HEAD",
-            ]),
-            "git fetch",
-        )?;
+        // A clone that an earlier run left shallow deepens first.
+        deepen(request, clone, step)?;
+        retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
+            run(
+                // `HEAD` names the default branch of the remote now. The
+                // refspec that the clone kept names the branch it had then,
+                // which a rename or a move leaves behind.
+                git(request).arg("-C").arg(clone).args([
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                    "HEAD",
+                ]),
+                "git fetch",
+            )
+        })?;
         run(
             git(request)
                 .arg("-C")
@@ -750,13 +883,19 @@ fn sync_clone(request: &CodeFeedRequest, clone: &Path) -> Result<String, String>
             "git reset",
         )?;
     } else {
-        run(
-            git(request)
-                .args(["clone", "--quiet", "--no-tags", "--single-branch"])
-                .arg(&request.remote)
-                .arg(clone),
-            "git clone",
-        )?;
+        let depth = format!("--depth={}", step.max(1));
+        retried(GIT_TRIES, GIT_RETRY_PAUSE, || {
+            // A failed clone can leave a partial folder behind.
+            let _ = std::fs::remove_dir_all(clone);
+            run(
+                git(request)
+                    .args(["clone", "--quiet", "--no-tags", "--single-branch", &depth])
+                    .arg(&request.remote)
+                    .arg(clone),
+                "git clone",
+            )
+        })?;
+        deepen(request, clone, step)?;
     }
     let head = run(
         git(request)
@@ -808,76 +947,322 @@ fn scan_history(
 }
 
 /// One code feed run. Answers the head commit, the records sent and the
-/// window it replayed.
+/// window it replayed, or how far it got before its budget ran out.
 fn run_code_feed(
     config: &FeedConfig,
     request: &CodeFeedRequest,
     slug: &str,
     max_commits: Option<u32>,
 ) -> Result<FeedOutcome, FeedFailure> {
+    let started = Instant::now();
     let dir = &config.feeds_dir;
-    // One feed runs at a time, so the start time in nanoseconds names it.
-    let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     std::fs::create_dir_all(dir).map_err(|error| format!("feeds dir: {error}"))?;
-    let clone = dir.join(slug);
-    let frontier = dir.join(format!("{slug}.history.jsonl"));
-    let next = dir.join(format!("{slug}.history.next.jsonl"));
-    let delta = dir.join(format!("{slug}.delta.jsonl"));
+    let paths = FeedPaths::new(dir, slug);
 
-    let head = sync_clone(request, &clone)?;
-    let total_commits = commit_count(request, &clone)?;
+    let head = sync_clone(request, &paths.clone, config.limits.step_commits)?;
+    let total_commits = commit_count(request, &paths.clone)?;
     // A stale output from a run that died must never pass for a new one.
-    let _ = std::fs::remove_file(&next);
+    let _ = std::fs::remove_file(&paths.next);
     let window = max_commits
         .filter(|&max_commits| total_commits > u64::from(max_commits))
         .map(|max_commits| HistoryWindowStatus {
             max_commits,
             total_commits,
         });
-    let mut resumed = false;
     if let Some(bounded) = window {
         // A history longer than the window replays its newest commits only
         // (issue #533). A windowed output is no frontier, so it never
-        // resumes; the set difference below still sends only new lines.
+        // resumes, and it keeps no tip; the set difference below still
+        // sends only new lines.
+        let _ = std::fs::remove_file(&paths.tip);
         scan_history(
             config,
             request,
-            &clone,
-            &next,
+            &paths.clone,
+            &paths.next,
             Replay::Newest(bounded.max_commits),
         )?;
-    } else {
-        if frontier.is_file() {
-            match scan_history(config, request, &clone, &next, Replay::Resume(&frontier)) {
-                Ok(()) => resumed = true,
-                // A resume that hit a limit must not try the full replay,
-                // which costs more.
-                Err(failure) if failure.is_limit() => return Err(failure),
-                Err(_) => {}
-            }
-        }
-        if !resumed {
-            // A rewritten history cannot resume. A full replay is always
-            // right, and the history fits the window.
-            scan_history(config, request, &clone, &next, Replay::Full)?;
-        }
-    }
-    if resumed && !next.is_file() {
-        // A resume with no new commit writes nothing: the store is current.
+        let previous = std::fs::read_to_string(&paths.frontier).unwrap_or_default();
+        let sent = send_step(config, slug, &paths, &previous)?;
         return Ok(FeedOutcome {
             head,
-            sent: 0,
+            sent,
             window,
+            progress: None,
         });
     }
-    let previous = std::fs::read_to_string(&frontier).unwrap_or_default();
-    let fresh = std::fs::read_to_string(&next).map_err(|error| format!("read: {error}"))?;
-    let lines = new_lines(&previous, &fresh);
+    let result = replay_in_steps(
+        config,
+        request,
+        slug,
+        &paths,
+        (&head, total_commits),
+        started,
+    );
+    // A step moves the clone to an older commit. The clone ends at the head
+    // whatever the steps did, so the next fetch starts from there.
+    let _ = run(
+        git(request)
+            .arg("-C")
+            .arg(&paths.clone)
+            .args(["reset", "--quiet", "--hard", &head]),
+        "git reset",
+    );
+    let (sent, progress) = result?;
+    // A run that stopped part way names the commit that it replayed up to.
+    let head = match progress {
+        Some(_) => std::fs::read_to_string(&paths.tip)
+            .map(|tip| tip.trim().to_owned())
+            .unwrap_or(head),
+        None => head,
+    };
+    Ok(FeedOutcome {
+        head,
+        sent,
+        window: None,
+        progress,
+    })
+}
+
+/// The files of the code feed of one repository.
+struct FeedPaths {
+    /// The clone.
+    clone: PathBuf,
+    /// The last full replay: the frontier that a resume starts from.
+    frontier: PathBuf,
+    /// The commit that the frontier ends at.
+    tip: PathBuf,
+    /// The output of the replay in progress.
+    next: PathBuf,
+    /// The lines that a step sends.
+    delta: PathBuf,
+}
+
+impl FeedPaths {
+    fn new(dir: &Path, slug: &str) -> Self {
+        Self {
+            clone: dir.join(slug),
+            frontier: dir.join(format!("{slug}.history.jsonl")),
+            tip: dir.join(format!("{slug}.history.tip")),
+            next: dir.join(format!("{slug}.history.next.jsonl")),
+            delta: dir.join(format!("{slug}.delta.jsonl")),
+        }
+    }
+}
+
+/// Whether `ancestor` is an ancestor of `HEAD` in `clone`.
+fn is_ancestor_of_head(
+    request: &CodeFeedRequest,
+    clone: &Path,
+    ancestor: &str,
+) -> Result<bool, String> {
+    let status = git(request)
+        .arg("-C")
+        .arg(clone)
+        .args(["merge-base", "--is-ancestor", ancestor, "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("git merge-base: {error}"))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        // 1: not an ancestor. 128: an unknown commit, such as one that a
+        // force push dropped.
+        Some(1 | 128) => Ok(false),
+        _ => Err(format!("git merge-base exited with {status}")),
+    }
+}
+
+/// The index of the first commit of `chain` from `from` on whose history
+/// holds at least `goal` commits, or the last index when none does.
+///
+/// The counts grow along a first-parent chain, so a binary search finds it
+/// with few calls of git.
+fn next_target(
+    request: &CodeFeedRequest,
+    clone: &Path,
+    chain: &[String],
+    from: usize,
+    goal: u64,
+) -> Result<usize, String> {
+    let (mut low, mut high) = (from, chain.len() - 1);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if commit_count_at(request, clone, &chain[middle])? >= goal {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Ok(low)
+}
+
+/// Replays the history up to `head` in steps, from the tip of the last
+/// frontier. Answers the records sent, and how far the replay got when it
+/// stopped at its budget before `head`.
+///
+/// Each step replays the history at one commit of the first-parent chain,
+/// about `step_commits` commits past the step before. A full replay at a
+/// commit is a valid frontier, so each step resumes from the one before
+/// it. Each step sends its new lines and keeps its frontier and tip at
+/// once, so a later failure or a stop loses nothing.
+fn replay_in_steps(
+    config: &FeedConfig,
+    request: &CodeFeedRequest,
+    slug: &str,
+    paths: &FeedPaths,
+    (head, total_commits): (&str, u64),
+    started: Instant,
+) -> Result<(usize, Option<HistoryProgress>), FeedFailure> {
+    let clone = &paths.clone;
+    // The lines that the store holds, as the last frontier wrote them.
+    let mut previous = std::fs::read_to_string(&paths.frontier).unwrap_or_default();
+    let mut tip = std::fs::read_to_string(&paths.tip)
+        .ok()
+        .map(|tip| tip.trim().to_owned())
+        .filter(|tip| !tip.is_empty() && paths.frontier.is_file());
+    if paths.frontier.is_file() && tip.is_none() {
+        // A frontier from before the steps names no tip. It resumes to the
+        // head in one replay, as it did then.
+        let sent = resume_or_replay(config, request, slug, paths, &previous)?;
+        write_tip(paths, head)?;
+        return Ok((sent, None));
+    }
+    if let Some(known) = &tip
+        && !is_ancestor_of_head(request, clone, known)?
+    {
+        // A rewritten history cannot resume. The steps start again from
+        // the root, and the first one still sends only lines that the old
+        // frontier lacks.
+        let _ = std::fs::remove_file(&paths.frontier);
+        let _ = std::fs::remove_file(&paths.tip);
+        tip = None;
+    }
+    let range = tip
+        .as_ref()
+        .map_or_else(|| head.to_owned(), |tip| format!("{tip}..{head}"));
+    let chain: Vec<String> = run(
+        git(request)
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-list", "--first-parent", "--reverse", &range]),
+        "git rev-list",
+    )?
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .map(str::to_owned)
+    .collect();
+    if chain.is_empty() {
+        // The frontier ends at the head: the store is current.
+        return Ok((0, None));
+    }
+    let step = u64::from(config.limits.step_commits.max(1));
+    let mut covered = match &tip {
+        Some(tip) => commit_count_at(request, clone, tip)?,
+        None => 0,
+    };
+    let mut sent = 0;
+    let mut steps = 0_u32;
+    let mut from = 0;
+    loop {
+        let index = next_target(request, clone, &chain, from, covered + step)?;
+        let target = &chain[index];
+        run(
+            git(request)
+                .arg("-C")
+                .arg(clone)
+                .args(["reset", "--quiet", "--hard", target]),
+            "git reset",
+        )?;
+        sent += resume_or_replay(config, request, slug, paths, &previous)?;
+        write_tip(paths, target)?;
+        covered = commit_count_at(request, clone, target)?;
+        steps += 1;
+        if index + 1 == chain.len() {
+            return Ok((sent, None));
+        }
+        let out_of_time = started.elapsed() >= config.limits.timeout;
+        let out_of_steps = config.limits.max_steps.is_some_and(|max| steps >= max);
+        if out_of_time || out_of_steps {
+            return Ok((
+                sent,
+                Some(HistoryProgress {
+                    replayed_commits: covered,
+                    total_commits,
+                }),
+            ));
+        }
+        previous = std::fs::read_to_string(&paths.frontier).unwrap_or_default();
+        from = index + 1;
+    }
+}
+
+/// Keeps `commit` as the tip of the frontier.
+fn write_tip(paths: &FeedPaths, commit: &str) -> Result<(), FeedFailure> {
+    std::fs::write(&paths.tip, format!("{commit}\n"))
+        .map_err(|error| FeedFailure::from(format!("write tip: {error}")))
+}
+
+/// Replays the history at the `HEAD` of the clone: a resume from the
+/// frontier when it has one, else a full replay. Sends the lines that
+/// `previous` lacks, and keeps the output as the frontier. Answers the
+/// records sent.
+fn resume_or_replay(
+    config: &FeedConfig,
+    request: &CodeFeedRequest,
+    slug: &str,
+    paths: &FeedPaths,
+    previous: &str,
+) -> Result<usize, FeedFailure> {
+    let clone = &paths.clone;
+    let _ = std::fs::remove_file(&paths.next);
+    let mut resumed = false;
+    if paths.frontier.is_file() {
+        match scan_history(
+            config,
+            request,
+            clone,
+            &paths.next,
+            Replay::Resume(&paths.frontier),
+        ) {
+            Ok(()) => resumed = true,
+            // A resume that hit a limit must not try the full replay,
+            // which costs more.
+            Err(failure) if failure.is_limit() => return Err(failure),
+            Err(_) => {}
+        }
+    }
+    if !resumed {
+        // A rewritten history cannot resume. A full replay is always
+        // right.
+        scan_history(config, request, clone, &paths.next, Replay::Full)?;
+    }
+    if resumed && !paths.next.is_file() {
+        // A resume with no new commit writes nothing: the store is current.
+        return Ok(0);
+    }
+    send_step(config, slug, paths, previous)
+}
+
+/// Sends the lines of the new output that `previous` lacks to the daemon,
+/// then keeps the output as the frontier. Answers the records sent.
+fn send_step(
+    config: &FeedConfig,
+    slug: &str,
+    paths: &FeedPaths,
+    previous: &str,
+) -> Result<usize, FeedFailure> {
+    // One feed runs at a time, so the time in nanoseconds names the step.
+    let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let fresh = std::fs::read_to_string(&paths.next).map_err(|error| format!("read: {error}"))?;
+    let lines = new_lines(previous, &fresh);
     if !lines.is_empty() {
         let mut body = lines.join("\n");
         body.push('\n');
-        std::fs::write(&delta, &body).map_err(|error| format!("write: {error}"))?;
-        // A key names this run, not only its delta. A history that goes
+        std::fs::write(&paths.delta, &body).map_err(|error| format!("write: {error}"))?;
+        // A key names this step, not only its delta. A history that goes
         // back and returns makes the same delta again, and a key the
         // daemon has seen answers from its cache without a write.
         let key = format!(
@@ -887,7 +1272,7 @@ fn run_code_feed(
         run_bounded(
             Command::new(&config.eg)
                 .arg("ingest")
-                .arg(&delta)
+                .arg(&paths.delta)
                 .args(["--adapter", "daemon", "--no-index"])
                 .arg("--data-dir")
                 .arg(&config.data_dir)
@@ -897,14 +1282,10 @@ fn run_code_feed(
             "eg ingest",
             &config.limits,
         )?;
-        let _ = std::fs::remove_file(&delta);
+        let _ = std::fs::remove_file(&paths.delta);
     }
-    std::fs::rename(&next, &frontier).map_err(|error| format!("rename: {error}"))?;
-    Ok(FeedOutcome {
-        head,
-        sent: lines.len(),
-        window,
-    })
+    std::fs::rename(&paths.next, &paths.frontier).map_err(|error| format!("rename: {error}"))?;
+    Ok(lines.len())
 }
 
 /// One GitHub feed run. Answers an empty head and the records sent.
@@ -1016,6 +1397,7 @@ mod tests {
                 head: String::new(),
                 sent: 0,
                 window: None,
+                progress: None,
             })
         });
         assert_eq!(started, Started::Running);
@@ -1117,11 +1499,40 @@ mod tests {
     }
 
     #[test]
+    fn a_git_step_is_tried_again_and_answers_its_last_error() {
+        let mut calls = 0;
+        let answer = retried(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(format!("reset {calls}"))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(answer, Ok(3));
+        let mut calls = 0;
+        let answer: Result<(), String> = retried(3, Duration::ZERO, || {
+            calls += 1;
+            Err(format!("reset {calls}"))
+        });
+        assert_eq!(answer, Err("reset 3".to_owned()));
+        assert_eq!(calls, 3);
+        let mut calls = 0;
+        let _ = retried(0, Duration::ZERO, || -> Result<(), String> {
+            calls += 1;
+            Err(String::new())
+        });
+        assert_eq!(calls, 1, "a zero count still tries once");
+    }
+
+    #[test]
     fn the_default_limits_bound_a_run() {
         let limits = FeedLimits::default();
         assert_eq!(limits.max_commits, None, "full history by default");
         assert_eq!(limits.max_rss_bytes, 4096 * 1024 * 1024);
         assert_eq!(limits.timeout, Duration::from_mins(30));
+        assert_eq!(limits.step_commits, 100);
+        assert_eq!(limits.max_steps, None);
     }
 
     #[test]

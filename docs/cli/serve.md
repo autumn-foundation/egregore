@@ -138,10 +138,21 @@ A run:
    beside the store, never in it), or fetches it and resets to the newest
    commit of its default branch. Each run points `origin` at the remote it
    names and fetches the remote `HEAD`, so a moved repository or a renamed
-   default branch feeds from where it is now.
+   default branch feeds from where it is now. A new clone takes the newest
+   `--feed-step-commits` commits, then deepens by the same count until the
+   history is whole. Each clone and fetch step is tried three times. A
+   step that still fails ends the run, and the next run deepens on from
+   the commits that the clone holds. So a link that drops a long transfer
+   (`curl 56 Connection reset by peer`) still makes progress.
 2. Runs `eg scan-history --repo-id-override <repo>`. By default the whole
-   history replays, as `eg init` does: it resumes from the last output, and
-   one that cannot resume (a force push) replays in full. With a window
+   history replays, as `eg init` does, in steps of about
+   `--feed-step-commits` commits along the first-parent chain. Each step
+   replays the history at one commit, resumes from the step before, sends
+   its new lines (step 3), and keeps its output as the frontier with its
+   tip in `<repo>.history.tip`. A run takes no new step once it has run for
+   `--feed-timeout-secs`, and the next run goes on from the last step. One
+   that cannot resume (a force push) starts the steps again from the root.
+   With a window
    (`--feed-max-commits` or the request's `max_commits`), a longer history
    replays only its newest commits (`--max-commits`). Such an output is not a
    frontier, so each run replays the window again, and step 3 still sends
@@ -165,7 +176,8 @@ capped in memory and time, and the operator can also bound the history:
 |---|---|---|
 | `--feed-max-commits N` | none: the full history, as `eg init` | The newest commits a run replays. |
 | `--feed-max-rss-mib N` | 4096 | The resident memory of each `eg` child (`scan-history`, `ingest`). |
-| `--feed-timeout-secs N` | 1800 | The run time of each `eg` child. |
+| `--feed-timeout-secs N` | 1800 | The run time of each `eg` child. A run takes no new replay step after this long. |
+| `--feed-step-commits N` | 100 | The commits of one clone step and one replay step. |
 
 A watch checks each `eg` child every 100 ms. A child over a limit is killed,
 the last output stays the frontier, so the next run sends the same new
@@ -191,7 +203,11 @@ is not caught.
 ```
 
 A run that replayed only the newest commits of a longer history carries
-`"history_window": {"max_commits": 100, "total_commits": 418}`. A failed
+`"history_window": {"max_commits": 100, "total_commits": 418}`. A run that
+stopped at its time budget before the head is `done` and carries
+`"history_progress": {"replayed_commits": 300, "total_commits": 2100}`.
+Its `head` is the commit that it replayed up to, and the next run goes on
+from there. A failed
 run carries `error_code` (above) and `error`, one line of at most 400
 characters, which names the step that failed. The
 status lives in memory, so a restart forgets it, and the next run rebuilds
