@@ -71,3 +71,44 @@ Profile, 50-commit re-ingest (inclusive Ir): bulk chunk classification
 (`write_chunk_bulk_pass`) 66.5%, `read_edge_record_internal` 29.9%,
 `GraphRecord::clone` 11.9%, engine open 11.0%, JSONL read + deserialize
 (`read_record_line`) 9.0%.
+
+## After: skip versions whose commit cannot match (2026-12-13)
+
+Both classifiers now check one property, the stored version's `git_commit`,
+before rebuilding it (`edge_version_commit_matches`). The reconstructed
+`temporal.git_commit` is exactly that property and the equality both
+classifiers use keeps it, so a version from another commit can never be
+equal: skipping it cannot change a verdict. The incoming record's cleared
+form is also computed once per record instead of once per candidate.
+`build_edge_index`, the write path and every verdict are unchanged
+(`edge_classification_over_commit_versions_matches_full_reconstruction`
+checks both classifiers against rebuilding every version).
+
+| commits | run | Ir | edge_reads | clones | write_tx | equivalence |
+|---:|---|---:|---:|---:|---:|---|
+| 25 | fresh | 10,158,857,377 → 10,129,813,996 (−0.3%) | 24,108 → 21,960 (−8.9%) | 4,296 → 250 | 36 → 36 | identical |
+| 25 | reingest | 19,616,211,637 → 11,535,957,069 (−41.2%) | 273,289 → 21,960 (−92.0%) | 573,940 → 71,282 | 0 → 0 | identical |
+| 25 | widen | 38,673,731,254 → 18,300,454,577 (−52.7%) | 695,198 → 59,499 (−91.4%) | 1,386,940 → 124,024 | 52 → 52 | identical |
+| 50 | fresh | 21,695,522,878 → 20,979,316,545 (−3.3%) | 62,639 → 45,835 (−26.8%) | 33,608 → 1,036 | 74 → 74 | identical |
+| 50 | reingest | 57,632,837,371 → 24,219,381,218 (−58.0%) | 1,078,188 → 45,835 (−95.7%) | 2,211,904 → 147,198 | 0 → 0 | identical |
+| 50 | widen | 109,487,581,344 → 33,767,982,490 (−69.2%) | 2,450,534 → 126,523 (−94.8%) | 4,898,484 → 259,222 | 89 → 89 | identical |
+| 100 | fresh | 47,390,657,640 → 42,996,028,716 (−9.3%) | 222,132 → 91,990 (−58.6%) | 260,284 → 3,964 | 149 → 149 | identical |
+| 100 | reingest | 192,274,448,293 → 50,653,822,663 (−73.7%) | 4,308,710 → 91,990 (−97.9%) | 8,730,460 → 297,020 | 0 → 0 | identical |
+| 100 | widen | 372,053,997,517 → 69,515,364,634 (−81.3%) | 9,239,499 → 261,389 (−97.2%) | 18,497,028 → 549,360 | 164 → 164 | identical |
+
+Scaling after: from 25 to 100 commits the re-ingest grows 4.4x (records
+4.2x) and edge_reads equal the number of edge records (one rebuild per
+incoming edge) at every size. "identical" means the masked equivalence
+sha256 equals the baseline row above for the same commits and run.
+
+Refresh fixture (checked by hand, not in the harness): `eg init --no-embed
+--max-commits 30` on semver, delete `src/display.rs`, `eg refresh`, then
+re-ingest the 25-commit history graph, built and queried once with each
+binary. `query symbol display::pad` (two `deleted` rows), `--all-history`,
+`context`, `deps`, `inspect` and the re-ingest summary are identical after
+masking the refresh's wall-clock fields (inferred `valid_time`, and the
+tombstone IDs that hash the transaction time).
+
+Profile after, 50-commit re-ingest (inclusive Ir): JSONL read + deserialize
+(`for_each_record` 50.0%, of which `read_record_line` 21.6%), engine open
+28.0%, bulk chunk classification 20.4%.
