@@ -111,46 +111,7 @@ pub(crate) fn query_unwrap_expect_cmd(
 
     let inventory = match query::unwrap_expect_sites(records, path_prefix, at, index, repo_scope) {
         Ok(inventory) => inventory,
-        Err(err) => {
-            let (selector_key, selector_value, message): (&str, &str, String) = match &err {
-                query::UnwrapExpectScopeError::MalformedPrefix { prefix } => (
-                    "prefix",
-                    prefix,
-                    "prefix must be non-empty after stripping trailing slashes".to_owned(),
-                ),
-                query::UnwrapExpectScopeError::ScopeNotFound { prefix } => (
-                    "prefix",
-                    prefix,
-                    format!("no file in the selected store slice lies under `{prefix}`"),
-                ),
-                query::UnwrapExpectScopeError::UnknownCommit { commit } => (
-                    "commit",
-                    commit,
-                    format!("no record in the selected store slice carries commit `{commit}`"),
-                ),
-                query::UnwrapExpectScopeError::AmbiguousCommit { commit, count } => (
-                    "commit",
-                    commit,
-                    format!("commit prefix `{commit}` matches {count} commits"),
-                ),
-            };
-            let envelope = serde_json::json!({
-                "ok": false,
-                "error": {
-                    "code": err.code(),
-                    selector_key: selector_value,
-                    "message": message,
-                }
-            });
-            println!("{}", serde_json::to_string(&envelope)?);
-            let exit_code = match &err {
-                query::UnwrapExpectScopeError::MalformedPrefix { .. }
-                | query::UnwrapExpectScopeError::AmbiguousCommit { .. } => 1,
-                query::UnwrapExpectScopeError::ScopeNotFound { .. }
-                | query::UnwrapExpectScopeError::UnknownCommit { .. } => 2,
-            };
-            std::process::exit(exit_code);
-        }
+        Err(err) => return exit_with_inventory_scope_error(&err),
     };
 
     let rows: Vec<UnwrapExpectSiteJson<'_>> = inventory

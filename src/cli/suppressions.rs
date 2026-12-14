@@ -114,46 +114,7 @@ pub(crate) fn query_lint_suppressions_cmd(
 
     let inventory = match query::lint_suppressions(records, path_prefix, at, index, repo_scope) {
         Ok(inventory) => inventory,
-        Err(err) => {
-            let (selector_key, selector_value, message): (&str, &str, String) = match &err {
-                query::LintSuppressionScopeError::MalformedPrefix { prefix } => (
-                    "prefix",
-                    prefix,
-                    "prefix must be non-empty after stripping trailing slashes".to_owned(),
-                ),
-                query::LintSuppressionScopeError::ScopeNotFound { prefix } => (
-                    "prefix",
-                    prefix,
-                    format!("no file in the selected store slice lies under `{prefix}`"),
-                ),
-                query::LintSuppressionScopeError::UnknownCommit { commit } => (
-                    "commit",
-                    commit,
-                    format!("no record in the selected store slice carries commit `{commit}`"),
-                ),
-                query::LintSuppressionScopeError::AmbiguousCommit { commit, count } => (
-                    "commit",
-                    commit,
-                    format!("commit prefix `{commit}` matches {count} commits"),
-                ),
-            };
-            let envelope = serde_json::json!({
-                "ok": false,
-                "error": {
-                    "code": err.code(),
-                    selector_key: selector_value,
-                    "message": message,
-                }
-            });
-            println!("{}", serde_json::to_string(&envelope)?);
-            let exit_code = match &err {
-                query::LintSuppressionScopeError::MalformedPrefix { .. }
-                | query::LintSuppressionScopeError::AmbiguousCommit { .. } => 1,
-                query::LintSuppressionScopeError::ScopeNotFound { .. }
-                | query::LintSuppressionScopeError::UnknownCommit { .. } => 2,
-            };
-            std::process::exit(exit_code);
-        }
+        Err(err) => return exit_with_inventory_scope_error(&err),
     };
 
     let rows: Vec<LintSuppressionSiteJson<'_>> = inventory

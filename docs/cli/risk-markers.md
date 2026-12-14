@@ -155,6 +155,12 @@ be cited as the owner.
 | Unknown `--at` commit | `2` | `{"ok":false,"error":{"code":"unknown_commit",…}}` |
 | Ambiguous `--at` prefix / malformed prefix / unknown `--repo` | `1` | standard machine-readable diagnostic |
 
+The four rejection envelopes above are one implementation shared by the five
+marker-inventory lanes (`debt-markers`, `unwrap-expect`, `unsafe-sites`,
+`suppressions`, `risk-markers`): `query::InventoryScopeError` and
+`cli::exit_with_inventory_scope_error`, pinned byte-for-byte for every lane by
+`tests/integration/inventory_scope_errors.rs`.
+
 "Scope contains zero risk markers" and "scope not found" are distinct
 machine-readable answers — the lane never conflates them. A zero-marker scope
 is a citable positive fact: the extractor recorded no stub or panic macro in

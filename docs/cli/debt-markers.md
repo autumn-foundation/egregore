@@ -158,6 +158,12 @@ Markers are ordered deterministically by
 | Ambiguous `--at` commit prefix | `1` | `{"ok":false,"error":{"code":"ambiguous_commit",...}}` |
 | Unknown / ambiguous `--repo` selector | `1` | standard selector diagnostic on stderr |
 
+The four rejection envelopes above are one implementation shared by the five
+marker-inventory lanes (`debt-markers`, `unwrap-expect`, `unsafe-sites`,
+`suppressions`, `risk-markers`): `query::InventoryScopeError` and
+`cli::exit_with_inventory_scope_error`, pinned byte-for-byte for every lane by
+`tests/integration/inventory_scope_errors.rs`.
+
 "Scope contains zero debt markers" and "scope not found" are distinct
 machine-readable answers — the lane never conflates them.
 

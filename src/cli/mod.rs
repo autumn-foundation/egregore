@@ -8171,6 +8171,56 @@ pub(crate) struct SymbolResult<'a> {
     deletion: Option<query::SymbolDeletion>,
 }
 
+/// Prints the issue #196 scope-rejection envelope shared by the five
+/// marker-inventory lanes (`debt-markers`, `unwrap-expect`, `unsafe-sites`,
+/// `suppressions`, `risk-markers`) on stdout and exits — never returns.
+///
+/// Exit 1 for a malformed prefix or an ambiguous commit prefix (the caller
+/// must change the selector); exit 2 for a prefix that matches nothing or an
+/// unknown commit (the selector names something absent from the store). The
+/// envelope is JSON under every `--format`, so a scripted caller can always
+/// parse the failure.
+pub(crate) fn exit_with_inventory_scope_error(err: &query::InventoryScopeError) -> Result<()> {
+    let (selector_key, selector_value, message): (&str, &str, String) = match err {
+        query::InventoryScopeError::MalformedPrefix { prefix } => (
+            "prefix",
+            prefix,
+            "prefix must be non-empty after stripping trailing slashes".to_owned(),
+        ),
+        query::InventoryScopeError::ScopeNotFound { prefix } => (
+            "prefix",
+            prefix,
+            format!("no file in the selected store slice lies under `{prefix}`"),
+        ),
+        query::InventoryScopeError::UnknownCommit { commit } => (
+            "commit",
+            commit,
+            format!("no record in the selected store slice carries commit `{commit}`"),
+        ),
+        query::InventoryScopeError::AmbiguousCommit { commit, count } => (
+            "commit",
+            commit,
+            format!("commit prefix `{commit}` matches {count} commits"),
+        ),
+    };
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": err.code(),
+            selector_key: selector_value,
+            "message": message,
+        }
+    });
+    println!("{}", serde_json::to_string(&envelope)?);
+    let exit_code = match err {
+        query::InventoryScopeError::MalformedPrefix { .. }
+        | query::InventoryScopeError::AmbiguousCommit { .. } => 1,
+        query::InventoryScopeError::ScopeNotFound { .. }
+        | query::InventoryScopeError::UnknownCommit { .. } => 2,
+    };
+    std::process::exit(exit_code);
+}
+
 /// Resolves the effective corpus mode for a current-state code lane and,
 /// when the mode is [`query::CorpusMode::HeadAnchored`], returns the
 /// head-anchored record slice to traverse (issue #456).
