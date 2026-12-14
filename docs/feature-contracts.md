@@ -2608,6 +2608,14 @@ one batch each, all or nothing, one daemon call per record domain (the
 daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
+`POST /feed/spans?repo=<owner>/<name>` and `eg import span-rollups
+--repo` read `span-rollup/1` hourly span rollups (ADR
+spans-in-the-index): one `SpanSignature` per signature and one
+`SpanBucket` per signature and hour, in the `log` domain, with a
+log-scale latency histogram so percentiles merge across hours. The
+repository id is the one the code feed writes for the same pick. A bad
+line fails the whole batch. Trust class `runtime_observation`. See
+`docs/schema/span-rollup.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds

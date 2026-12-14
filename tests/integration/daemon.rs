@@ -4671,6 +4671,9 @@ fn all_node_kinds_have_documented_schema() {
         | NodeKind::ErrorSignature
         | NodeKind::LogEvent
         | NodeKind::LogOccurrenceBucket => "log-domain-documented",
+        // Span node kinds (ADR spans-in-the-index), documented in
+        // docs/schema/span-rollup.md.
+        NodeKind::SpanSignature | NodeKind::SpanBucket => "span-domain-documented",
     };
 }
 

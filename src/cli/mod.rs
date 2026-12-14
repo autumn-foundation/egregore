@@ -1981,6 +1981,23 @@ pub(crate) enum ImportSource {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Import a `span-rollup/1` batch into span JSONL (ADR
+    /// `spans-in-the-index`).
+    ///
+    /// One line per span signature and hour, as zerg writes it. The format
+    /// carries counts, latency and a code location, never span text. See
+    /// `docs/schema/span-rollup.md`.
+    SpanRollups {
+        /// The batch file.
+        path: PathBuf,
+        /// The pick (`owner/name`) whose code the spans ran. Omit it for a
+        /// service whose code is not in the index.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Import a `board-post/1` batch into agent-memory JSONL (ADR 0008).
     ///
     /// Each post becomes an `Observation` of its author, with the post as
@@ -7618,6 +7635,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 import_feed_cmd(FeedFormat::Runs, &path, &out)
             }
             ImportSource::Board { path, out } => import_feed_cmd(FeedFormat::Board, &path, &out),
+            ImportSource::SpanRollups { path, repo, out } => {
+                import_feed_cmd(FeedFormat::Spans(repo), &path, &out)
+            }
             ImportSource::Docs {
                 repo_root,
                 root,
@@ -13228,9 +13248,12 @@ pub(crate) fn trust_class_for(record: &GraphRecord) -> &'static str {
         // Runtime log-signature observations (issues #319 / #320): a program's
         // own claim about its execution, deterministically parsed but never
         // verified — never source truth or verification evidence.
-        "LogSource" | "ErrorSignature" | "LogEvent" | "LogOccurrenceBucket" => {
-            "runtime_observation"
-        }
+        "LogSource"
+        | "ErrorSignature"
+        | "LogEvent"
+        | "LogOccurrenceBucket"
+        | "SpanSignature"
+        | "SpanBucket" => "runtime_observation",
         _ => "other",
     }
 }

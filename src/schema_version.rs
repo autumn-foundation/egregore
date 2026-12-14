@@ -424,7 +424,12 @@ pub(crate) fn domain_for_node_kind(kind: &str) -> &'static str {
         | "FileEdit" | "Failure" | "Decision" | "CostUsage" | "Retraction" => {
             Domain::AgentMemory.as_str()
         }
-        "LogSource" | "ErrorSignature" | "LogEvent" | "LogOccurrenceBucket" => Domain::Log.as_str(),
+        "LogSource"
+        | "ErrorSignature"
+        | "LogEvent"
+        | "LogOccurrenceBucket"
+        | "SpanSignature"
+        | "SpanBucket" => Domain::Log.as_str(),
         _ => Domain::CodeGraph.as_str(),
     }
 }

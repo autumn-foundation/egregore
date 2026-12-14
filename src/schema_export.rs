@@ -319,6 +319,8 @@ fn is_code_fact_kind(kind: &str) -> bool {
         | "SemanticDrift" | "EmbeddingModel" | "EmbeddingVector"
         // log: deterministic log-signature observations.
         | "LogSource" | "ErrorSignature" | "LogEvent" | "LogOccurrenceBucket"
+        // log: span rollups a collector measured, never agent prose.
+        | "SpanSignature" | "SpanBucket"
     )
 }
 
@@ -425,6 +427,8 @@ fn log_payload_kind(node_kind: &str) -> Option<&'static str> {
         "ErrorSignature" => Some("error_signature"),
         "LogEvent" => Some("log_event"),
         "LogOccurrenceBucket" => Some("log_occurrence_bucket"),
+        "SpanSignature" => Some("span_signature"),
+        "SpanBucket" => Some("span_bucket"),
         _ => None,
     }
 }

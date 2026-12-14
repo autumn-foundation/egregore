@@ -210,7 +210,10 @@ const fn allowed_target_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         // fingerprinted as one signature) and `LogOccurrenceBucket —AGGREGATES→
         // ErrorSignature` (an hourly bucket aggregates one signature) both
         // target `ErrorSignature` only (docs/schema/log-graph.md).
-        EdgeLabel::FingerprintedAs | EdgeLabel::Aggregates => Some(&[NodeKind::ErrorSignature]),
+        EdgeLabel::FingerprintedAs => Some(&[NodeKind::ErrorSignature]),
+        // `SpanBucket —AGGREGATES→ SpanSignature` (ADR spans-in-the-index): an
+        // hour of a span signature aggregates that signature.
+        EdgeLabel::Aggregates => Some(&[NodeKind::ErrorSignature, NodeKind::SpanSignature]),
         // `ErrorSignature`/`LogEvent`/`LogOccurrenceBucket —CAPTURED_FROM→
         // LogSource`: log-domain records are captured from one source.
         EdgeLabel::CapturedFrom => Some(&[NodeKind::LogSource]),
@@ -263,7 +266,7 @@ const fn allowed_source_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         EdgeLabel::CapturedFrom => Some(&[NodeKind::ErrorSignature, NodeKind::LogEvent]),
         // `LogOccurrenceBucket —AGGREGATES→ ErrorSignature`: only an hourly
         // bucket aggregates a signature (docs/schema/log-graph.md).
-        EdgeLabel::Aggregates => Some(&[NodeKind::LogOccurrenceBucket]),
+        EdgeLabel::Aggregates => Some(&[NodeKind::LogOccurrenceBucket, NodeKind::SpanBucket]),
         // `ErrorSignature —FRAME_RESOLVES_TO→ …` (#322) and
         // `ErrorSignature —EMITTED_DURING→ …` (reserved #323) both originate at a
         // signature only (docs/schema/log-graph.md). Combined because the source
@@ -1160,7 +1163,9 @@ fn check_log_completeness(
                 (EdgeLabel::CapturedFrom, AtLeastOne),
             ],
             NodeKind::ErrorSignature => &[(EdgeLabel::CapturedFrom, AtLeastOne)],
-            NodeKind::LogOccurrenceBucket => &[(EdgeLabel::Aggregates, ExactlyOne)],
+            NodeKind::LogOccurrenceBucket | NodeKind::SpanBucket => {
+                &[(EdgeLabel::Aggregates, ExactlyOne)]
+            }
             _ => &[],
         }
     }
@@ -1871,7 +1876,7 @@ mod tests {
         assert_eq!(diagnostic.kind, Some("LogEvent"));
         assert_eq!(
             diagnostic.allowed_kinds.as_deref(),
-            Some(&["LogOccurrenceBucket"][..])
+            Some(&["LogOccurrenceBucket", "SpanBucket"][..])
         );
     }
 
