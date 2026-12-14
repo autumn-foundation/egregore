@@ -9,8 +9,10 @@
 
 mod plan;
 mod release;
+mod rerun;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use smop::cli::{Parser, Subcommand, clap};
 use smop::{Context, Result, fs, path, script, sh};
@@ -53,6 +55,28 @@ enum Task {
         #[arg(long, default_value_t = plan::DEFAULT_TEST_THREADS)]
         test_threads: u32,
         /// Extra arguments for the test binaries.
+        #[arg(last = true)]
+        extra: Vec<String>,
+    },
+    /// Same-commit rerun protocol: run one config's tests N times, each in a
+    /// different shuffled order, and report every test whose verdict ever
+    /// failed, with its fail rate and the seeds that replay it.
+    ///
+    /// Fails if any run failed. See `docs/ci/test-health.md`.
+    Rerun {
+        /// The feature config to rerun.
+        #[arg(long = "config", value_enum, default_value_t = TestConfig::Default)]
+        config: TestConfig,
+        /// Number of runs.
+        #[arg(long, default_value_t = rerun::DEFAULT_RUNS)]
+        runs: u32,
+        /// Test threads per binary. CI uses 2; see `plan::DEFAULT_TEST_THREADS`.
+        #[arg(long, default_value_t = plan::DEFAULT_TEST_THREADS)]
+        test_threads: u32,
+        /// The shuffle seed of the first run; run i uses `first_seed + i`.
+        #[arg(long, default_value_t = 1)]
+        first_seed: u64,
+        /// Extra arguments for the test binaries (a filter, say).
         #[arg(last = true)]
         extra: Vec<String>,
     },
@@ -110,6 +134,13 @@ fn run(task: Task, root: &Path) -> Result<()> {
             test_threads,
             extra,
         } => test(root, &configs, test_threads, &extra),
+        Task::Rerun {
+            config,
+            runs,
+            test_threads,
+            first_seed,
+            extra,
+        } => rerun_protocol(root, config, runs, test_threads, first_seed, &extra),
         Task::QueryLatency => query_latency(root),
         Task::QueryBudget => query_budget(root),
         Task::Ci => {
@@ -146,6 +177,55 @@ fn test(root: &Path, configs: &[TestConfig], threads: u32, extra: &[String]) -> 
         script::timed(&format!("test ({})", config.name()), || {
             cargo(root, &plan::test_args(config, threads, extra))
         })?;
+    }
+    Ok(())
+}
+
+fn rerun_protocol(
+    root: &Path,
+    config: TestConfig,
+    runs: u32,
+    threads: u32,
+    first_seed: u64,
+    extra: &[String],
+) -> Result<()> {
+    let built = sh::cargo()
+        .args(rerun::build_args(config))
+        .dir(root)
+        .echo()
+        .capture()?;
+    let binaries = rerun::executables(built.stderr());
+    if binaries.is_empty() {
+        smop::anyhow::bail!("`cargo test --no-run` reported no test binary");
+    }
+    let mut tally = rerun::Tally::default();
+    for run in 0..runs {
+        let seed = first_seed + u64::from(run);
+        let start = Instant::now();
+        let mut succeeded = true;
+        let mut stdout = String::new();
+        for binary in &binaries {
+            let output = sh::cmd(root.join(binary))
+                .args(rerun::libtest_args(threads, seed, extra))
+                .env(rerun::UNSTABLE_LIBTEST_ENV, "1")
+                .env("CARGO_MANIFEST_DIR", root)
+                .dir(root)
+                .output_raw()?;
+            succeeded &= output.status.success();
+            stdout.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
+        tally.record(seed, &stdout, succeeded);
+        eprintln!(
+            "rerun {}/{runs} ({}) seed={seed}: {} in {:.0}s",
+            run + 1,
+            config.name(),
+            if succeeded { "ok" } else { "FAILED" },
+            start.elapsed().as_secs_f64()
+        );
+    }
+    print!("{}", tally.report());
+    if tally.any_failure() {
+        smop::anyhow::bail!("the rerun protocol saw failures; see the report above");
     }
     Ok(())
 }
