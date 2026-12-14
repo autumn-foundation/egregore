@@ -171,6 +171,7 @@ mod query_risk_markers;
 mod query_subsystem;
 mod query_symbol_roles;
 mod query_symbols;
+mod query_symbols_history_585;
 mod query_track_record;
 mod query_trust_audit;
 mod query_tx_delta;

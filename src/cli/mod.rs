@@ -2289,6 +2289,20 @@ pub(crate) enum QuerySubcommand {
         /// Match case-insensitively (default is case-sensitive).
         #[arg(long)]
         case_insensitive: bool,
+        /// Corpus selector (issue #585): list each matching symbol's version
+        /// current at each repository's stamped HEAD, once; a matching symbol
+        /// removed before HEAD comes back as a `status: "deleted"` row. This
+        /// is the DEFAULT over a `scan-history` store; the flag makes it
+        /// explicit. Mutually exclusive with --all-history (enforced at
+        /// runtime with an `unsupported_combination` envelope).
+        #[arg(long)]
+        at_head: bool,
+        /// Corpus selector (issue #585): list the UNION of every commit
+        /// snapshot, one row per historical version. Mutually exclusive with
+        /// --at-head (enforced at runtime with an `unsupported_combination`
+        /// envelope).
+        #[arg(long)]
+        all_history: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -9413,10 +9427,10 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // The plain current-state lookup also reads the retired code
             // nodes; they come from the same store snapshot as the records.
             // A `--graph` file's lines already carry every retired node.
-            let (records, retired_nodes) = match (graph.as_deref(), data_dir.as_deref()) {
+            let (records, retired) = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) if fast_path => (
                     load_symbol_records_from_jsonl(graph_path, &name)?,
-                    Vec::new(),
+                    RetiredCode::default(),
                 ),
                 _ => load_records_with_retired_selected(
                     graph.as_deref(),
@@ -9500,7 +9514,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                             query_symbol_all(
                                 recs,
                                 &records,
-                                &retired_nodes,
+                                &retired,
                                 &name,
                                 format,
                                 &index,
@@ -9551,6 +9565,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             repo,
             package,
             case_insensitive,
+            at_head,
+            all_history,
             format,
         } => {
             // An empty pattern would substring-match every symbol in the
@@ -9560,29 +9576,49 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 eprintln!("error: empty pattern; provide a substring or `*` glob");
                 std::process::exit(1);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // The retired code nodes come from the same store snapshot as the
+            // records, so deleted matches stay searchable over `--data-dir`
+            // too (a `--graph` file's lines already carry them).
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[crate::graph_index::Selector::Whole],
+                true,
+            )?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
-            // This lane always loads the whole corpus and offers no corpus
-            // selector, so the whole record set IS its corpus and the catalog is
-            // authoritative with no cold-reload fallback (issue #117). A package
-            // two repositories held at different times is genuinely ambiguous
-            // for a union answer, so the narrowing `query symbol` applies would
-            // be wrong here.
+            // Corpus-mode selection (issue #585, parity with `query symbol`,
+            // issue #456): HEAD-anchored by default over a scan-history store,
+            // so each live symbol is ONE row at its HEAD version and a symbol
+            // removed before HEAD never reads as live; `--all-history` opts
+            // into the union of every commit snapshot.
+            let (corpus_mode, corpus_mode_source, filtered) =
+                resolve_current_state_corpus(&records, &index, false, at_head, all_history)?;
+            // Package validation runs over the corpus the answer is computed
+            // from (same reasoning as `query symbol`): a package whose only
+            // cross-repository collision is historical is answerable at HEAD.
+            // Liveness is judged over the WHOLE record set for both catalogs.
             if let Some(selector_name) = package.as_deref() {
+                let corpus =
+                    package_catalog_corpus(&records, &index, None, None, filtered.as_deref());
                 let catalog = PackageCatalog::build(&records, &index);
-                // No corpus selector on this lane, so the whole record set IS
-                // the answerable corpus: one catalog serves both verdicts.
-                resolve_package_scope(&catalog, &catalog, selector_name, repo.is_some());
+                let deleted = current_deleted_ids(&records);
+                let answerable = PackageCatalog::build_with_liveness(&corpus, &index, &deleted);
+                resolve_package_scope(&catalog, &answerable, selector_name, repo.is_some());
             }
+            let recs: &[GraphRecord] = filtered.as_deref().unwrap_or(&records);
             query_symbols_matching(
+                recs,
                 &records,
+                &retired,
                 &pattern,
                 case_insensitive,
                 format,
                 &index,
                 selected.as_deref(),
                 package.as_deref(),
+                corpus_mode,
+                corpus_mode_source,
             )
         }
         QuerySubcommand::Who {
