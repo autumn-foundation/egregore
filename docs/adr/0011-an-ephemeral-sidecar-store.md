@@ -153,8 +153,25 @@ limits hold, publishes a generation without them, and moves the tenant's
 `retained_since` watermark to the start of the oldest remaining day. The
 directories are removed later by deferred deletion (above). The newest day
 is never pruned. A prune is one directory removal per day: no per-row
-work, no vacuum, no graph write. Retired days still on disk count toward
-`--max-bytes` until they are removed.
+work, no vacuum, no graph write.
+
+Two byte counts are kept apart:
+
+- **Live bytes** are the files the newest generation lists. The prune
+  stop condition uses only this count: a prune retires the oldest sealed
+  day, subtracts its bytes, and stops as soon as live bytes and the time
+  window both hold. So it never retires more days than the overage needs,
+  even though the retired files are still on disk.
+- **Pending bytes** are retired files not yet unlinked (inside the grace
+  period, or still listed by a pinned generation). `eg sidecar status`
+  reports them beside live bytes.
+
+While reclamation is blocked, writes go on: the disk briefly holds up to
+live plus pending bytes. A hard ceiling bounds that. If live plus pending
+bytes would pass twice `--max-bytes`, a new batch is refused with
+`sidecar_over_capacity` (a typed, retryable outcome that the feed returns
+to zerg), until deferred deletion frees space. Nothing already accepted
+is dropped to make room.
 
 Size: about 100,000 spans a day at roughly 60–100 bytes a row in
 zstd-compressed Parquet is about 6–10 MB a day, so the 14-day default is
@@ -174,7 +191,7 @@ tombstone. The watermark keeps answers honest:
 - A data dir with no sidecar, or a binary built without the `sidecar`
   feature, returns `sidecar_unavailable`.
 
-These, and `sidecar_snapshot_lost` above, are new typed-absence codes
+These, `sidecar_snapshot_lost` and `sidecar_over_capacity` above, are new typed-absence codes
 with new exit codes. None renumbers an
 existing one. Graph records that point into the sidecar (bucket exemplars)
 are kept on their own, longer retention, so a lane can still say a path
@@ -375,7 +392,8 @@ Still rejected, for the rollup ADR's reasons.
    atomic batch write, re-send dedup, seal and compaction, late-row
    refusal, prune by time and by bytes, the watermark, manifest
    generations with shared-lock pins and deferred deletion. Property tests for
-   "prune never removes the newest day", "`retained_since` only moves
+   "prune never removes the newest day", "prune retires the fewest days
+   that bring live bytes under the cap", "`retained_since` only moves
    forward", "a file listed by a pinned generation is never unlinked"
    (a reader pinned across seal and prune still completes) and "a re-sent
    batch changes no query answer".
