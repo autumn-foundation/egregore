@@ -68,6 +68,7 @@ mod failure_hotspots;
 mod file_at_point;
 mod forget;
 mod freshness_cmd;
+mod hot_paths;
 mod implementors;
 mod import;
 mod index;
@@ -213,6 +214,7 @@ pub(crate) use file_at_point::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
+pub(crate) use hot_paths::*;
 pub(crate) use implementors::*;
 pub(crate) use import::*;
 pub(crate) use index::*;
@@ -1984,6 +1986,23 @@ pub(crate) enum ImportSource {
     LittleguyRuns {
         /// The batch file.
         path: PathBuf,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import a `span-rollup/1` batch into span JSONL (ADR
+    /// `spans-in-the-index`).
+    ///
+    /// One line per span signature and hour, as zerg writes it. The format
+    /// carries counts, latency and a code location, never span text. See
+    /// `docs/schema/span-rollup.md`.
+    SpanRollups {
+        /// The batch file.
+        path: PathBuf,
+        /// The pick (`owner/name`) whose code the spans ran. Omit it for a
+        /// service whose code is not in the index.
+        #[arg(long)]
+        repo: Option<String>,
         /// Output JSONL path.
         #[arg(long)]
         out: PathBuf,
@@ -4370,6 +4389,47 @@ pub(crate) enum QuerySubcommand {
         /// never read.
         #[arg(long)]
         protected_store: Option<PathBuf>,
+    },
+    /// List span signatures by p95, error rate or count (ADR
+    /// `spans-in-the-index`).
+    ///
+    /// Reads the hourly span rollups that `/feed/spans` and `eg import
+    /// span-rollups` write. A window merges the buckets of the last `--hours`
+    /// hours, ending at the newest bucket hour in the store. `--range
+    /// BASE..HEAD` compares each signature of HEAD with the one of BASE that
+    /// has the same service, name and code location, so the paths that got
+    /// slower or started failing come first. Each row names where the span
+    /// resolves. Percentiles come from merged histograms, within a factor of
+    /// two. Rows are runtime observations, never verification. Documented in
+    /// `docs/cli/hot-paths.md`.
+    HotPaths {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Only spans of one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only spans whose code path starts with this prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// The window, in hours (1..=2160). Ignored with --range.
+        #[arg(long, default_value_t = query::SPAN_WINDOW_HOURS)]
+        hours: u32,
+        /// The order of the rows.
+        #[arg(long, value_enum, default_value_t = query::HotPathsSort::P95)]
+        sort: query::HotPathsSort,
+        /// Compare two releases: `BASE..HEAD`, two 40-hex revisions.
+        #[arg(long)]
+        range: Option<String>,
+        /// Maximum rows (1..=200; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::HOT_PATHS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
     },
     /// Route a runtime error signature to its likely code owners.
     ///
@@ -7689,6 +7749,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 import_feed_cmd(FeedFormat::Runs, &path, &out)
             }
             ImportSource::Board { path, out } => import_feed_cmd(FeedFormat::Board, &path, &out),
+            ImportSource::SpanRollups { path, repo, out } => {
+                import_feed_cmd(FeedFormat::Spans(repo), &path, &out)
+            }
             ImportSource::Docs {
                 repo_root,
                 root,
@@ -11214,6 +11277,41 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             };
             query_log_deltas_cmd(&records, &base, &head, repo.as_deref(), embedded_source)
         }
+        QuerySubcommand::HotPaths {
+            graph,
+            data_dir,
+            repo,
+            under,
+            hours,
+            sort,
+            range,
+            limit,
+            format,
+        } => {
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                // A pinned span resolves at its revision, so read every
+                // version of the code beside the span records.
+                (None, Some(dir)) => load_records_from_db_history_log_retained_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_hot_paths_cmd(
+                &records,
+                selected.as_deref(),
+                under.as_deref(),
+                hours,
+                sort,
+                range.as_deref(),
+                limit,
+                format,
+            )
+        }
         QuerySubcommand::ErrorOwners {
             handle,
             graph,
@@ -13365,9 +13463,12 @@ pub(crate) fn trust_class_for(record: &GraphRecord) -> &'static str {
         // Runtime log-signature observations (issues #319 / #320): a program's
         // own claim about its execution, deterministically parsed but never
         // verified — never source truth or verification evidence.
-        "LogSource" | "ErrorSignature" | "LogEvent" | "LogOccurrenceBucket" => {
-            "runtime_observation"
-        }
+        "LogSource"
+        | "ErrorSignature"
+        | "LogEvent"
+        | "LogOccurrenceBucket"
+        | "SpanSignature"
+        | "SpanBucket" => "runtime_observation",
         _ => "other",
     }
 }

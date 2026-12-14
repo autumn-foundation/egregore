@@ -2741,6 +2741,29 @@ revisions in order and named records first (issue #515; "The data feeds"
 in `docs/cli/serve.md`); the GitHub feed shares that split. `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
+`POST /feed/spans?repo=<owner>/<name>` and `eg import span-rollups
+--repo` read `span-rollup/1` hourly span rollups (ADR
+spans-in-the-index): one `SpanSignature` per signature and one
+`SpanBucket` per signature and hour, in the `log` domain, with a
+log-scale latency histogram so percentiles merge across hours. The
+repository id is the one the code feed writes for the same pick. A bad
+line fails the whole batch. Trust class `runtime_observation`. See
+`docs/schema/span-rollup.md`.
+`resolve-frames` runs the frame ladder for each `SpanSignature` code location
+as frame 0, inside the repository of the span, at its revision when the store
+holds it (`pinned`), else HEAD-anchored (`revision_unpinned`); a span of an
+absent repository is `unresolved` (`repository_absent`). `blast_radius` runs
+the same ladder when it answers and adds span rows to `runtime`, each with a
+168-hour window that ends at the newest bucket hour in the store: count,
+errors, a fixed-point `error_rate` and `p95_us_at_most` from merged
+histograms (within a factor of two). See `docs/cli/resolve-frames.md` and
+`docs/cli/blast-radius.md`.
+`eg query hot-paths` lists span signatures by merged-histogram p95, error
+rate (compared as fractions) or count over a window that ends at the newest
+bucket hour, or compares two releases (`--range BASE..HEAD`), matching a
+HEAD signature to the BASE one that ran the same symbol. Typed absence:
+`no_spans` and `unknown_revision` exit 2; `no_resolved_spans` and
+`no_rows_in_window` are diagnostics. See `docs/cli/hot-paths.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds

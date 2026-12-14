@@ -11,6 +11,11 @@
 //! | `/feed/board` | `board-post/1` JSONL | [`crate::feed_formats::import_board_posts`] |
 //! | `/feed/project` | One local project JSONL file | `eg import-local-tasks` |
 //! | `/feed/logs?agent=<name>` | Log text of one agent | `eg scan-logs` |
+//! | `/feed/spans[?repo=<owner/name>]` | `span-rollup/1` JSONL | [`crate::feed_formats::import_span_rollups`] |
+//!
+//! A span batch names the pick of its service with `repo`, so its spans
+//! share the repository of the code feed. A batch with no `repo` is a
+//! service whose code is not in the index.
 //!
 //! The logs of an agent go under the repository `littleguy/<agent>`, so
 //! `forget-repo` can drop them as one unit. Each batch is its own log
@@ -39,6 +44,8 @@ pub const FEED_BOARD_PATH: &str = "/feed/board";
 pub const FEED_PROJECT_PATH: &str = "/feed/project";
 /// The path of the log feed.
 pub const FEED_LOGS_PATH: &str = "/feed/logs";
+/// The path of the span feed (ADR `spans-in-the-index`).
+pub const FEED_SPANS_PATH: &str = "/feed/spans";
 
 /// The longest batch a data feed reads.
 pub const DATA_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -57,6 +64,8 @@ pub enum DataFeed {
     Project,
     /// Log text of one agent.
     Logs,
+    /// `span-rollup/1`.
+    Spans,
 }
 
 impl DataFeed {
@@ -68,6 +77,7 @@ impl DataFeed {
             FEED_BOARD_PATH => Some(Self::Board),
             FEED_PROJECT_PATH => Some(Self::Project),
             FEED_LOGS_PATH => Some(Self::Logs),
+            FEED_SPANS_PATH => Some(Self::Spans),
             _ => None,
         }
     }
@@ -78,6 +88,7 @@ impl DataFeed {
             Self::Board => "board",
             Self::Project => "project",
             Self::Logs => "logs",
+            Self::Spans => "spans",
         }
     }
 }
@@ -147,6 +158,14 @@ impl DataFeeds {
                 .map_err(|error| failed(&error.to_string()))?,
             DataFeed::Project => self.project(body)?,
             DataFeed::Logs => self.logs(query, body)?,
+            DataFeed::Spans => {
+                let repository = query_repo(query)?
+                    .map_or_else(String::new, |repo| feed_formats::pick_repository_id(&repo));
+                feed_formats::import_span_rollups(body, &repository)
+                    .map_err(DataError::Invalid)?
+                    .to_jsonl()
+                    .map_err(|error| failed(&error.to_string()))?
+            }
         };
         // A key names this batch at this time, not only its records. A
         // project that goes back to a state it had must be written again.
@@ -394,6 +413,24 @@ pub fn query_agent(query: &str) -> Result<String, DataError> {
     }
 }
 
+/// The pick named by `repo=<owner/name>` in a query string, if any.
+///
+/// # Errors
+///
+/// Returns `invalid_repo` when the query names two picks, or a name that
+/// is not `owner/name`.
+pub fn query_repo(query: &str) -> Result<Option<String>, DataError> {
+    let mut repos = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("repo="))
+        .map(|repo| repo.replace("%2F", "/").replace("%2f", "/"));
+    match (repos.next(), repos.next()) {
+        (None, _) => Ok(None),
+        (Some(repo), None) if feed_formats::pick_name_ok(&repo) => Ok(Some(repo)),
+        _ => Err(DataError::BadRequest("invalid_repo")),
+    }
+}
+
 /// Whether `jsonl` holds a `Diagnostic` node.
 fn has_diagnostic(jsonl: &str) -> bool {
     jsonl.lines().any(|line| {
@@ -444,8 +481,47 @@ mod tests {
             Some(DataFeed::Project)
         );
         assert_eq!(DataFeed::from_path("/feed/logs"), Some(DataFeed::Logs));
+        assert_eq!(DataFeed::from_path("/feed/spans"), Some(DataFeed::Spans));
         assert_eq!(DataFeed::from_path("/feed/code"), None);
         assert_eq!(DataFeed::from_path("/feed/runs/x"), None);
+    }
+
+    #[test]
+    fn a_span_batch_names_at_most_one_pick() {
+        assert_eq!(query_repo(""), Ok(None));
+        assert_eq!(
+            query_repo("repo=autumn-foundation/littleguy"),
+            Ok(Some(String::from("autumn-foundation/littleguy")))
+        );
+        assert_eq!(
+            query_repo("repo=autumn-foundation%2Flittleguy"),
+            Ok(Some(String::from("autumn-foundation/littleguy")))
+        );
+        for bad in [
+            "repo=littleguy",
+            "repo=../x",
+            "repo=a/b&repo=c/d",
+            "repo=a/b/c",
+            "repo=a/..",
+        ] {
+            assert_eq!(
+                query_repo(bad),
+                Err(DataError::BadRequest("invalid_repo")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_span_of_a_pick_shares_the_repository_of_its_code() {
+        let identity = crate::identity::compute_repository_identity(
+            std::path::Path::new("/tmp/clone"),
+            Some("autumn-foundation/littleguy"),
+        );
+        assert_eq!(
+            feed_formats::pick_repository_id("autumn-foundation/littleguy"),
+            identity.id
+        );
     }
 
     #[test]

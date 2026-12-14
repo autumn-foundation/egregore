@@ -247,7 +247,7 @@ its own `/sm` proxy as the API base, so the GitHub token of the owner never
 leaves zerg. `api_base` must be `https` (`invalid_api_base` otherwise), and
 the token must be one non-empty line (`invalid_git_authorization`).
 
-## The data feeds: runs, board posts, projects and logs
+## The data feeds: runs, board posts, projects, logs and spans
 
 Each data feed takes one batch in the body of a `POST`, at most 4 MiB, and
 answers when the batch is written:
@@ -258,6 +258,7 @@ answers when the batch is written:
 | `/feed/board` | `board-post/1` JSONL (`docs/schema/board-post.md`) | An `Observation` of the author per post, with the post as an `Artifact` |
 | `/feed/project` | One local project JSONL file (`docs/schema/local-project-jsonl.md`) | `Task`, `AcceptanceCriterion`, `ExternalLink` |
 | `/feed/logs?agent=<name>` | Log text of one agent | `scan-logs` records under the repository `littleguy/<agent>` |
+| `/feed/spans?repo=<owner>/<name>` | `span-rollup/1` JSONL (`docs/schema/span-rollup.md`) | `SpanSignature` and `SpanBucket` under the repository of that pick; `repo` is optional |
 
 ```json
 {"ok": true, "records_sent": 7}
@@ -269,6 +270,8 @@ answers when the batch is written:
   importer names no line, only that one breaks the format.
 - `400 invalid_project`: the project file has no header with a slug of
   `a-z`, `0-9`, `-`, `_` and `.`.
+- `400 invalid_repo`: the span feed names a `repo` that is not one
+  `<owner>/<name>` pick (the slash may come as `%2F`).
 - `400 invalid_agent`: the log feed names no agent, or a name that is not
   1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
 - `409 feed_busy`: another batch is being written. Send it again later.

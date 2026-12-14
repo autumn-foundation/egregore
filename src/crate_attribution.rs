@@ -521,7 +521,9 @@ pub const fn carries_crate_attribution(kind: NodeKind) -> bool {
         | NodeKind::LogSource
         | NodeKind::ErrorSignature
         | NodeKind::LogEvent
-        | NodeKind::LogOccurrenceBucket => false,
+        | NodeKind::LogOccurrenceBucket
+        | NodeKind::SpanSignature
+        | NodeKind::SpanBucket => false,
     }
 }
 

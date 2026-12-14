@@ -52,6 +52,7 @@ eg query public-api       --graph <PATH>   [--repo <SELECTOR>]
 eg query undocumented     --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--include-private] [--format json|text]
 eg query ownership [PATH] --graph <PATH>   [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
 eg query error-owners <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
+eg query hot-paths        --graph <PATH>   [--repo <SELECTOR>] [--under <PREFIX>] [--hours N | --range BASE..HEAD] [--sort p95|error-rate|count] [--limit N] [--format json|text]
 eg query unreferenced     --graph <PATH>   [--repo <SELECTOR>]
 eg query dead-code        --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query deprecated-symbols --graph <PATH> [--repo <SELECTOR>] [--file <PATH>] [--format json|text]
@@ -187,6 +188,10 @@ Evidence-backed audit subcommands have their own pages:
   they land in and weights each author's ownership share by the frames that
   landed there; scores are triage routing leads, never blame
   ([error-owners.md](error-owners.md)).
+- `eg query hot-paths` — **list span signatures by p95, error rate or
+  count** over a window of hourly span rollups, or compare two releases
+  symbol by symbol to see what got slower; percentiles come from merged
+  histograms ([hot-paths.md](hot-paths.md), ADR spans-in-the-index).
 - `eg query drift-reach` — **rank drifted symbols by how many callers their
   drift reaches**: `max_drift_score × transitive_caller_count` over a
   HEAD-anchored caller walk, with the nearest callers to re-test first; rows

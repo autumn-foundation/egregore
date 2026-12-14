@@ -200,7 +200,10 @@ pub fn audit_fields(record: &GraphRecord) -> Vec<(String, &str)> {
             LogPayload::LogEvent(p) => {
                 fields.push(("log.event_excerpt".to_owned(), p.event_excerpt.as_str()));
             }
-            LogPayload::LogSource(_) | LogPayload::LogOccurrenceBucket(_) => {}
+            LogPayload::LogSource(_)
+            | LogPayload::LogOccurrenceBucket(_)
+            | LogPayload::SpanSignature(_)
+            | LogPayload::SpanBucket(_) => {}
         }
     }
 

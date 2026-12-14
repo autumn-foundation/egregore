@@ -755,6 +755,11 @@ pub enum LogPayload {
     LogEvent(LogEventPayload),
     /// An hourly occurrence-count bucket for a signature.
     LogOccurrenceBucket(LogOccurrenceBucketPayload),
+    /// A span signature: one instrumented code path of one service at one
+    /// revision (ADR `spans-in-the-index`).
+    SpanSignature(SpanSignaturePayload),
+    /// One hour of one span signature.
+    SpanBucket(SpanBucketPayload),
 }
 
 impl LogPayload {
@@ -773,8 +778,87 @@ impl LogPayload {
             Self::ErrorSignature(p) => &p.repository_id,
             Self::LogEvent(p) => &p.repository_id,
             Self::LogOccurrenceBucket(p) => &p.repository_id,
+            Self::SpanSignature(p) => &p.repository_id,
+            Self::SpanBucket(p) => &p.repository_id,
         }
     }
+}
+
+/// The code location of a span signature: a file and line, or a function
+/// name alone.
+#[derive(
+    schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(untagged)]
+pub enum SpanCode {
+    /// A repository-relative file and a 1-based line.
+    Line {
+        /// Repository-relative path, as the span names it.
+        path: String,
+        /// 1-based line.
+        line: u32,
+    },
+    /// A function name with no file.
+    Function {
+        /// The function name, as the span names it.
+        function: String,
+    },
+}
+
+/// Payload for a `SpanSignature` node.
+///
+/// Identity inputs: `repository_id`, `service`, `revision`, `name`, `code`.
+/// The rest is non-identity and moves with each bucket.
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpanSignaturePayload {
+    /// Stable `Repository` record ID that the feed names, or empty for a
+    /// service whose repository is not in the store (`repository_absent`).
+    #[serde(default)]
+    pub repository_id: String,
+    /// The `service.name` of the spans.
+    pub service: String,
+    /// The 40-hex commit of the build, or absent when unpinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The templated span name.
+    pub name: String,
+    /// The code location, when the spans carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<SpanCode>,
+}
+
+/// Payload for a `SpanBucket` node: one hour of one span signature.
+///
+/// Identity inputs: `signature_id`, `hour`. A later line for the same key
+/// writes a new version.
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpanBucketPayload {
+    /// Stable `Repository` record ID, as on the signature.
+    #[serde(default)]
+    pub repository_id: String,
+    /// Stable `span:v1:` handle to the owning `SpanSignature`.
+    pub signature_id: String,
+    /// RFC 3339 UTC start of the hour.
+    pub hour: String,
+    /// Spans in the hour.
+    pub count: u64,
+    /// Failed spans in the hour.
+    pub errors: u64,
+    /// Sorted error kinds.
+    pub error_kinds: Vec<String>,
+    /// Exact p50 of the hour, in microseconds.
+    pub p50_us: u64,
+    /// Exact p95 of the hour, in microseconds.
+    pub p95_us: u64,
+    /// Exact max of the hour, in microseconds.
+    pub max_us: u64,
+    /// Sorted `[index, count]` pairs of the log-scale histogram. Index 0
+    /// holds `[0, 2)` microseconds and index `i` holds `[2^i, 2^(i+1))`.
+    pub histogram: Vec<(u8, u64)>,
+    /// Up to three exemplar trace ids.
+    pub exemplars: Vec<String>,
+    /// Up to sixteen sorted agent names.
+    pub agents: Vec<String>,
 }
 
 /// Payload for a `LogSource` node: the captured log artifact identity.
@@ -4167,6 +4251,11 @@ pub enum NodeKind {
     LogEvent,
     /// An hourly occurrence-count bucket aggregating a signature over time.
     LogOccurrenceBucket,
+    // ── Span node kinds (docs/schema/span-rollup.md, ADR spans-in-the-index) ─
+    /// One instrumented code path of one service at one revision.
+    SpanSignature,
+    /// One hour of one span signature: counts, errors and latency.
+    SpanBucket,
 }
 
 impl NodeKind {
@@ -4181,7 +4270,7 @@ impl NodeKind {
     /// macro regenerates from the enum definition itself. Adding a variant
     /// without listing it here fails that test. (A guard that merely iterated
     /// this array would be circular and could not fail.)
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 70] = [
         Self::Repository,
         Self::File,
         Self::Module,
@@ -4250,6 +4339,8 @@ impl NodeKind {
         Self::ErrorSignature,
         Self::LogEvent,
         Self::LogOccurrenceBucket,
+        Self::SpanSignature,
+        Self::SpanBucket,
     ];
 
     /// Returns the serialized node kind.
@@ -4324,6 +4415,8 @@ impl NodeKind {
             Self::ErrorSignature => "ErrorSignature",
             Self::LogEvent => "LogEvent",
             Self::LogOccurrenceBucket => "LogOccurrenceBucket",
+            Self::SpanSignature => "SpanSignature",
+            Self::SpanBucket => "SpanBucket",
         }
     }
 }
