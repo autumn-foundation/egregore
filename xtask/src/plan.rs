@@ -109,6 +109,30 @@ pub fn test_args(config: TestConfig, threads: u32, extra: &[String]) -> Vec<Stri
     args
 }
 
+/// `eg audit symbol-latency` for CI's query-budget job (issue #57): the
+/// suite's cheap profile (2 warm samples, 2 history commits, the first
+/// commit) under the manifest's own 2s warm-p95 budget, so no budget flag.
+///
+/// It runs here, alone on the runner, and not only in the test suite: in the
+/// suite the gate shares the CPU with the tests running beside it, and a
+/// wall-clock budget there measures those neighbours (see
+/// `docs/ci/test-health.md`). The full 25-commit manifest default still
+/// misses the budget on `symbol-at-commit`, so it is not the profile gated.
+pub fn symbol_latency_args() -> Vec<String> {
+    strings(&[
+        "audit",
+        "symbol-latency",
+        "--corpus",
+        "corpus/symbol_latency_corpus.json",
+        "--warm-samples",
+        "2",
+        "--history-commits",
+        "2",
+        "--at-commit-index",
+        "0",
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +192,20 @@ mod tests {
     fn fmt_checks_unless_fixing() {
         assert_eq!(fmt_args(false).join(" "), "fmt --all --check");
         assert_eq!(fmt_args(true).join(" "), "fmt --all");
+    }
+
+    #[test]
+    fn symbol_latency_gate_uses_the_manifest_budget_on_the_cheap_profile() {
+        let args = symbol_latency_args();
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--budget")),
+            "the gate must enforce the manifest's budget, not override it: {args:?}"
+        );
+        assert_eq!(
+            args.join(" "),
+            "audit symbol-latency --corpus corpus/symbol_latency_corpus.json \
+             --warm-samples 2 --history-commits 2 --at-commit-index 0"
+        );
     }
 
     #[test]

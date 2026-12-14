@@ -82,7 +82,8 @@ enum Task {
     },
     /// CI's cold query-latency budget gate (issue #255), on a release build.
     QueryLatency,
-    /// CI's structural query budget + scaling gate (issue #120).
+    /// CI's structural query budget + scaling gate (issue #120), then the
+    /// time-to-first-citable-answer gate (issue #57) on its own.
     QueryBudget,
     /// Everything the CI workflow runs on a pull request, one job after another.
     Ci,
@@ -272,6 +273,14 @@ fn query_budget(root: &Path) -> Result<()> {
     // 2.0x (the scaling assertion); the absolute p95 budget is advisory.
     sh::cmd(egregore_bin(root, "debug"))
         .args(["audit", "query-budget"])
+        .dir(root)
+        .echo()
+        .run()?;
+    // The time-to-first-citable-answer gate (issue #57) on the same debug
+    // binary: the manifest's 2s warm-p95 budget, measured with nothing else
+    // running. See `plan::symbol_latency_args`.
+    sh::cmd(egregore_bin(root, "debug"))
+        .args(plan::symbol_latency_args())
         .dir(root)
         .echo()
         .run()
