@@ -98,13 +98,20 @@ scan-logs`, and the importers, and any mixed `eg export` dump.
   retry with the same key replays them. A request the daemon refuses whole
   (HTTP error) fails with `daemon ingest of <domain> records failed;
   already written: <domains>`.
-- **Edges the daemon makes itself.** Every record of the file is sent. The
-  `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and `CLOSES_ACCEPTANCE_CRITERION`
-  edges that the importers write for an embedded store, and the evidence
-  edges an `eg export` dump carries next to their observation, collide with
-  the edges the daemon makes from node fields, so the daemon refuses such a
-  request (exit 1, nothing silently dropped). Routing those files through
-  the daemon is a follow-up.
+- **Edges the daemon makes itself (issue #578).** Every record of the file
+  is sent. The importers write the `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and
+  `CLOSES_ACCEPTANCE_CRITERION` edges for an embedded store, and an `eg
+  export` dump carries the evidence and user-context edges next to the
+  nodes they come from. The daemon makes those same edges from node fields.
+  A submitted edge with the ID of an edge the daemon makes in the same
+  request is a restatement when the two agree on every field but `summary`
+  and `producer` (label, endpoints, schema version, confidence, temporal
+  metadata): the daemon writes its own edge in its place and counts it
+  once. A submitted record that reuses such an ID for anything else is a
+  conflict, `synthesized edge ID '<id>' conflicts with a submitted record
+  that is not the same edge`, and the whole request is refused (exit 1).
+  So importer output and `eg export` dumps go through the daemon whole, and
+  an edge no node field makes (a criterion's `EXTERNAL_HANDLE`) is kept.
 
 The summary adds up the counts of every request.
 

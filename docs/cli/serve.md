@@ -275,9 +275,13 @@ answers when the batch is written:
 - `502 feed_failed` with a one-line `detail`: a reader or the daemon failed.
 
 A batch goes to the daemon one domain at a time, in a fixed order, under
-agent `zerg-feed`. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK`
-and `CLOSES_ACCEPTANCE_CRITERION` edges of project records itself, so the
-feed leaves those edges out of the batch.
+agent `zerg-feed`. Every record of the batch is sent, project edges
+included. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and
+`CLOSES_ACCEPTANCE_CRITERION` edges of project records itself from node
+fields, and takes a submitted copy of one of those edges as a restatement
+of it (issue #578). Before issue #578 the feed left those edges out, which
+lost the `EXTERNAL_HANDLE` of a criterion's external link and any task link
+other than the task's source link: no node field makes those.
 
 A domain goes in one daemon request when it can. It is split into several
 requests (issue #515) when it passes 20,000 records or 8 MiB of JSONL
