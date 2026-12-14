@@ -183,13 +183,27 @@ fn discover_files_matching_in_scope(
         } else {
             // Git command failed, fallback
             let ignored_dirs = git_ignored_dir_prefixes(repo_root);
-            collect_matching_files(repo_root, matcher, &ignored_dirs, &mut files)?;
+            collect_matching_files(
+                repo_root,
+                repo_root,
+                matcher,
+                &ignored_dirs,
+                scope,
+                &mut files,
+            )?;
             filter_git_ignored(repo_root, &mut files);
         }
     } else {
         // Fallback to pure filesystem walk for non-Git trees
         let ignored_dirs = HashSet::new();
-        collect_matching_files(repo_root, matcher, &ignored_dirs, &mut files)?;
+        collect_matching_files(
+            repo_root,
+            repo_root,
+            matcher,
+            &ignored_dirs,
+            scope,
+            &mut files,
+        )?;
     }
     if !scope.is_unscoped() && !tally.coverage_complete {
         // The fallback walks enumerate matching files only; drop the
@@ -281,9 +295,11 @@ fn git_tracked_files(repo_root: &Path) -> Option<Vec<PathBuf>> {
 }
 
 fn collect_matching_files(
+    repo_root: &Path,
     directory: &Path,
     matcher: &dyn Fn(&Path) -> bool,
     ignored_dirs: &HashSet<PathBuf>,
+    scope: &crate::scan_scope::ScanScope,
     files: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let entries = std::fs::read_dir(directory).map_err(|source| CodegraphError::ReadDirectory {
@@ -305,8 +321,12 @@ fn collect_matching_files(
             })?;
 
         if file_type.is_dir() {
-            if should_descend(&path) && !ignored_dirs.contains(&path) {
-                collect_matching_files(&path, matcher, ignored_dirs, files)?;
+            // A directory the scan scope excludes wholesale is never read, so
+            // an unreadable or huge excluded tree costs nothing, like `target/`.
+            let scoped_out =
+                repo_relative_path(repo_root, &path).is_ok_and(|rel| scope.excludes_dir(&rel));
+            if should_descend(&path) && !ignored_dirs.contains(&path) && !scoped_out {
+                collect_matching_files(repo_root, &path, matcher, ignored_dirs, scope, files)?;
             }
         } else if file_type.is_file() && matcher(&path) {
             files.push(path);

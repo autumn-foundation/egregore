@@ -277,3 +277,44 @@ fn invalid_scope_glob_fails_the_config_loudly() {
     assert!(stderr.contains("scan.exclude"), "{stderr}");
     assert!(!graph.exists());
 }
+
+/// Outside Git the scan walks the filesystem; an excluded `<dir>/**` subtree
+/// is pruned before it is read (Codex review on PR #605), and its files never
+/// reach the graph.
+#[test]
+fn non_git_walk_prunes_excluded_subtrees() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let tree = temp.path().join("tree");
+    write(&tree, "src/lib.rs", "pub fn real_api() -> u32 { 1 }\n");
+    write(
+        &tree,
+        "vendor/dep/lib.rs",
+        "pub fn vendored() -> u32 { 3 }\n",
+    );
+    write(
+        &tree,
+        "corpus/copy/lib.rs",
+        "pub fn real_api() -> u32 { 1 }\n",
+    );
+    fs::write(
+        temp.path().join("egregore.toml"),
+        "[scan]\nexclude = [\"vendor/**\", \"corpus/**\"]\n",
+    )
+    .expect("config");
+    let graph = temp.path().join("graph.jsonl");
+    let output = eg(
+        temp.path(),
+        &[
+            "scan",
+            tree.to_str().expect("utf8"),
+            "--out",
+            graph.to_str().expect("utf8"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(file_paths(&graph), ["src/lib.rs"]);
+}

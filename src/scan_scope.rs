@@ -32,6 +32,10 @@ use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 pub struct ScanScope {
     include: Option<GlobSet>,
     exclude: Option<GlobSet>,
+    /// The `exclude` patterns of the form `<dir glob>/**`, as `<dir glob>`:
+    /// a directory matching one has every path below it excluded, so a
+    /// filesystem walk can prune it without reading it.
+    excluded_dirs: Option<GlobSet>,
 }
 
 /// A scope pattern that is not a valid glob.
@@ -59,11 +63,21 @@ impl ScanScope {
         include: Option<&[String]>,
         exclude: Option<&[String]>,
     ) -> Result<Self, ScopePatternError> {
+        let exclude = exclude.filter(|patterns| !patterns.is_empty());
+        let dir_patterns: Vec<String> = exclude
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|pattern| pattern.strip_suffix("/**"))
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
             include: include.map(compile).transpose()?,
-            exclude: match exclude {
-                Some(patterns) if !patterns.is_empty() => Some(compile(patterns)?),
-                _ => None,
+            exclude: exclude.map(compile).transpose()?,
+            excluded_dirs: if dir_patterns.is_empty() {
+                None
+            } else {
+                Some(compile(&dir_patterns)?)
             },
         })
     }
@@ -86,6 +100,19 @@ impl ScanScope {
                 .exclude
                 .as_ref()
                 .is_some_and(|set| set.is_match(repo_relative_path))
+    }
+}
+
+impl ScanScope {
+    /// `true` when every path below the repo-relative directory `dir` is
+    /// excluded (an `exclude` pattern `<glob>/**` whose `<glob>` matches
+    /// `dir`), so a filesystem walk may skip reading it. Conservative: `false`
+    /// whenever that cannot be proven from the patterns' shape.
+    #[must_use]
+    pub fn excludes_dir(&self, dir: &str) -> bool {
+        self.excluded_dirs
+            .as_ref()
+            .is_some_and(|set| set.is_match(dir))
     }
 }
 
@@ -133,6 +160,7 @@ pub fn current() -> &'static ScanScope {
     static UNSCOPED: ScanScope = ScanScope {
         include: None,
         exclude: None,
+        excluded_dirs: None,
     };
     PROCESS_SCOPE.get().unwrap_or(&UNSCOPED)
 }
@@ -191,6 +219,19 @@ mod tests {
         assert!(!scope.admits("src/lib.rs"));
         let scope = ScanScope::new(None, Some(&empty)).expect("scope");
         assert!(scope.is_unscoped());
+    }
+
+    #[test]
+    fn only_double_star_excludes_prune_whole_directories() {
+        let exclude = strings(&["vendor/**", "tests/fixtures/**", "src/*.rs", "**/gen/**"]);
+        let scope = ScanScope::new(None, Some(&exclude)).expect("scope");
+        assert!(scope.excludes_dir("vendor"));
+        assert!(scope.excludes_dir("tests/fixtures"));
+        assert!(scope.excludes_dir("a/b/gen"));
+        assert!(!scope.excludes_dir("tests"));
+        assert!(!scope.excludes_dir("src"));
+        assert!(!scope.excludes_dir("vendor_tools"));
+        assert!(!ScanScope::default().excludes_dir("vendor"));
     }
 
     #[test]
