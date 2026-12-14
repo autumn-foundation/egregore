@@ -3157,6 +3157,12 @@ impl EmbeddedAletheiaSink {
 }
 
 impl GraphSink for EmbeddedAletheiaSink {
+    fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
+        self.node_lookup
+            .node_for_commit(record_id, git_commit)
+            .is_some()
+    }
+
     fn write_record(&mut self, record: &GraphRecord) -> AdapterResult<WriteOutcome> {
         validate_adapter_record_version(record)?;
         match record {

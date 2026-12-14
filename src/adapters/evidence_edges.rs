@@ -127,6 +127,92 @@ pub fn missing_inline_evidence_edges(
     edges
 }
 
+/// Stable code of the ingest diagnostic for two inline links of one record
+/// that map to the same traversal edge but disagree on confidence or
+/// `as_of_commit` (issue #550). The daemon applier refuses the same pair.
+pub const CONFLICTING_EVIDENCE_LINKS_CODE: &str = "conflicting_evidence_links";
+
+/// Stable code of the ingest diagnostic for an inline link whose
+/// `as_of_commit` names no observation of its target in the batch or the
+/// store (issue #550). The daemon applier refuses the same link.
+pub const UNRESOLVED_EVIDENCE_COMMIT_CODE: &str = "unresolved_evidence_commit";
+
+/// Records whose inline links cannot become their traversal edges as
+/// written, each with the machine-readable diagnostic for its first defect
+/// in link order, sorted by record ID.
+///
+/// Two defects are checked, both over the links that get an edge (see
+/// [`missing_inline_evidence_edges`]): two links to one edge whose confidence
+/// or `as_of_commit` differ, and an `as_of_commit` for which `has_commit`
+/// finds no observation of the target. Diagnostics carry only IDs, the
+/// relation and the commit, never record text.
+#[must_use]
+pub fn inline_link_defects<'a>(
+    records: &'a [GraphRecord],
+    has_commit: &dyn Fn(&str, &str) -> bool,
+) -> Vec<(&'a str, String)> {
+    let mut defects: std::collections::BTreeMap<&'a str, String> =
+        std::collections::BTreeMap::new();
+    for record in records {
+        let GraphRecord::Node {
+            id,
+            evidence_links: Some(links),
+            ..
+        } = record
+        else {
+            continue;
+        };
+        if !(id.starts_with("agent_memory:v1:") || id.starts_with("verification:v1:"))
+            || defects.contains_key(id.as_str())
+        {
+            continue;
+        }
+        let mut seen: std::collections::BTreeMap<String, &EvidenceLink> =
+            std::collections::BTreeMap::new();
+        for link in links {
+            let Some(edge) = inline_link_edge(id, link) else {
+                continue;
+            };
+            let target = link.target_record_id.as_deref().unwrap_or_default();
+            if let Some(first) = seen.get(edge.id()) {
+                if first.confidence != link.confidence || first.as_of_commit != link.as_of_commit {
+                    defects.insert(
+                        id.as_str(),
+                        serde_json::json!({
+                            "code": CONFLICTING_EVIDENCE_LINKS_CODE,
+                            "citing_record_id": id,
+                            "edge_id": edge.id(),
+                            "relation": link.relation,
+                            "target_record_id": target,
+                        })
+                        .to_string(),
+                    );
+                    break;
+                }
+                continue;
+            }
+            if let Some(commit) = link.as_of_commit.as_deref()
+                && !has_commit(target, commit)
+            {
+                defects.insert(
+                    id.as_str(),
+                    serde_json::json!({
+                        "code": UNRESOLVED_EVIDENCE_COMMIT_CODE,
+                        "citing_record_id": id,
+                        "target_record_id": target,
+                        "relation": link.relation,
+                        "as_of_commit": commit,
+                    })
+                    .to_string(),
+                );
+                break;
+            }
+            seen.insert(edge.id().to_owned(), link);
+        }
+    }
+    defects.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,15 +337,45 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_links_to_one_target_yield_one_edge() {
+    fn identical_links_to_one_target_yield_one_edge() {
         let obs = node(
             "agent_memory:v1:obs",
             vec![
                 link(Some("codegraph:v1:a"), "OBSERVES", Some("c1")),
-                link(Some("codegraph:v1:a"), "OBSERVES", Some("c2")),
+                link(Some("codegraph:v1:a"), "OBSERVES", Some("c1")),
             ],
         );
         let edges = missing_inline_evidence_edges(std::slice::from_ref(&obs), &|_| false);
         assert_eq!(edges.len(), 1);
+    }
+
+    #[test]
+    fn links_that_disagree_on_one_edge_are_a_defect() {
+        let conf_a = link(Some("codegraph:v1:a"), "OBSERVES", None);
+        let mut conf_b = conf_a.clone();
+        conf_b.confidence = "0.5".to_owned();
+        let obs = node("agent_memory:v1:obs", vec![conf_a.clone(), conf_b]);
+        let same = node("agent_memory:v1:same", vec![conf_a.clone(), conf_a]);
+        let batch = vec![obs, same];
+        let defects = inline_link_defects(&batch, &|_, _| true);
+        assert_eq!(defects.len(), 1, "{defects:?}");
+        assert_eq!(defects[0].0, "agent_memory:v1:obs");
+        assert!(defects[0].1.contains(CONFLICTING_EVIDENCE_LINKS_CODE));
+    }
+
+    #[test]
+    fn an_as_of_commit_with_no_observation_is_a_defect() {
+        let obs = node(
+            "agent_memory:v1:obs",
+            vec![link(Some("codegraph:v1:a"), "OBSERVES", Some("c2"))],
+        );
+        let batch = std::slice::from_ref(&obs);
+        let defects = inline_link_defects(batch, &|id, commit| {
+            id == "codegraph:v1:a" && commit == "c1"
+        });
+        assert_eq!(defects.len(), 1);
+        assert!(defects[0].1.contains(UNRESOLVED_EVIDENCE_COMMIT_CODE));
+        assert!(defects[0].1.contains("\"as_of_commit\":\"c2\""));
+        assert!(inline_link_defects(batch, &|_, commit| commit == "c2").is_empty());
     }
 }

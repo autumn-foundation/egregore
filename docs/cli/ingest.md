@@ -357,6 +357,13 @@ same observation therefore stores the same graph whether it went through
   `eg export`) is not built again, and re-ingesting is a no-op.
 - A quarantined citer gets no edge, and neither does a link whose target does
   not resolve, as the daemon leaves out an unresolved link.
+- A link the daemon would refuse quarantines its citer before anything is
+  written, so the node and its edges land together or not at all:
+  `unresolved_evidence_commit` when `as_of_commit` names no observation of
+  the target in the batch or store, and `conflicting_evidence_links` when two
+  links map to one edge but disagree on confidence or `as_of_commit`. Both
+  diagnostics are JSON carrying only IDs, the relation and the commit, and
+  `--dangling-citation-policy reject-batch` fails the whole batch on either.
 - Triple-only links (no `target_record_id`) get no edge at ingest: they name
   no record, and only the daemon resolves the triple against the store.
 - Only `agent_memory:v1:` and `verification:v1:` nodes carry evidence links;
