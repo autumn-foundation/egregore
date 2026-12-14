@@ -48,6 +48,8 @@ data next to the AletheiaDB files, never in them. Each kind of data is a
   sidecar.json                         # SIDECAR_VERSION, per-tenant policy and watermark
   .lease                               # the sidecar write lease
   raw_spans/
+    manifests/gen-0000137.json         # the live file list of generation 137
+    manifests/CURRENT                  # names the newest generation
     day=2026-12-13/part-000.parquet    # sealed: compacted, never written again
     day=2026-12-14/batch-0000041.parquet
     day=2026-12-14/batch-0000042.parquet
@@ -85,17 +87,56 @@ Data at rest is **Parquet, not a DuckDB database file**:
 - **Seal.** When the newest partition day has moved past a day plus the
   late-arrival grace (2 hours), the writer compacts that day's batches
   into one `part-000.parquet`, sorted by the tenant's stable order and
-  deduplicated on `dedup_key`, renames it in, then deletes the batch
-  files. A late row for a sealed day is refused with
+  deduplicated on `dedup_key`, renames it in, and publishes a generation
+  that lists it in place of the batch files. The batch files are retired,
+  not deleted (see "Generations and reader safety"). A late row for a sealed day is refused with
   `sidecar_partition_sealed` and counted. It is never silently dropped.
-- **Read.** Each read opens its own in-memory DuckDB and queries
-  `read_parquet('<tenant>/day=*/*.parquet', hive_partitioning = true)`.
+- **Read.** Each read pins one generation (below), opens its own
+  in-memory DuckDB, and queries `read_parquet([...])` over exactly the
+  file list of that generation. A read never globs the directory, so a
+  half-written `.tmp` file or a file published after the read began is
+  never seen.
 
 This shape is chosen because DuckDB allows only one process to open a
 database file for writing, and `eg` reads run beside a live writer.
 Parquet files are immutable once renamed in, so readers never touch a
-lock, never write a `-wal`, and never need a private copy. That keeps the
-read-only rule (`open_read_snapshot` doctrine) true by construction.
+lock the writer waits on, never write a `-wal`, and never need a private
+copy. That keeps the read-only rule (`open_read_snapshot` doctrine) true.
+Immutability alone does not keep a file *on disk* for the length of a
+read, though; the next section does.
+
+### Generations and reader safety
+
+Seal and prune remove published files. A reader that has already chosen
+a file must still be able to open it, so files are never deleted at the
+moment they leave the live set.
+
+- **Generations.** Every write that changes a tenant's live file set (a
+  new batch, a seal, a prune) writes `manifests/gen-<n>.json` listing the
+  live files, then atomically repoints `manifests/CURRENT` at it. `n`
+  only grows. A generation also records the files it *retired* compared
+  to the one before.
+- **Pinning.** A reader reads `CURRENT`, opens that generation's manifest
+  file, and holds a **shared advisory lock** on it (`flock` / `LockFileEx`)
+  for the whole read. The reader writes nothing to the data dir, and the
+  OS drops the lock if the reader crashes, so there are no stale pins to
+  clean up.
+- **Deferred deletion.** A retired file is unlinked only on a later write,
+  and only when (a) every generation that still lists it is older than
+  the newest and has no shared lock, tested with a non-blocking exclusive
+  lock attempt, and (b) it was retired at least the grace period ago
+  (default 10 minutes). Then those old manifests are deleted too. A prune
+  retires a whole day directory the same way and removes it once nothing
+  pins a generation that lists it.
+- **Watermark.** `retained_since` moves when a day leaves the live set, not
+  when its files are unlinked, so a new read never sees expired data,
+  while a read already in flight finishes on the generation it pinned.
+- **Failure.** If a file a pinned generation lists is still missing (an
+  operator deleted it by hand), the read fails with
+  `sidecar_snapshot_lost`, never with a partial answer.
+
+The writer is the only process that publishes, retires or unlinks, under
+the sidecar lease.
 
 Duplicate rows across unsealed batch files (a batch sent twice) are
 removed on read with the same `dedup_key`, so a re-send changes no answer.
@@ -107,11 +148,13 @@ the policy in `sidecar.json`. Raw spans default to 14 days and 2 GiB.
 Limits run from 1 to 90 days and from 64 MiB up.
 
 Pruning runs **only on write** (feed, import, or `eg sidecar prune`),
-never on read. It deletes whole sealed day directories, oldest first,
-until both limits hold, then moves the tenant's `retained_since`
-watermark to the start of the oldest remaining day. The newest day is
-never pruned. A prune is one directory removal per day: no per-row work,
-no vacuum, no graph write.
+never on read. It retires whole sealed days, oldest first, until both
+limits hold, publishes a generation without them, and moves the tenant's
+`retained_since` watermark to the start of the oldest remaining day. The
+directories are removed later by deferred deletion (above). The newest day
+is never pruned. A prune is one directory removal per day: no per-row
+work, no vacuum, no graph write. Retired days still on disk count toward
+`--max-bytes` until they are removed.
 
 Size: about 100,000 spans a day at roughly 60–100 bytes a row in
 zstd-compressed Parquet is about 6–10 MB a day, so the 14-day default is
@@ -131,7 +174,8 @@ tombstone. The watermark keeps answers honest:
 - A data dir with no sidecar, or a binary built without the `sidecar`
   feature, returns `sidecar_unavailable`.
 
-These are new typed-absence codes with new exit codes. None renumbers an
+These, and `sidecar_snapshot_lost` above, are new typed-absence codes
+with new exit codes. None renumbers an
 existing one. Graph records that point into the sidecar (bucket exemplars)
 are kept on their own, longer retention, so a lane can still say a path
 ran even after its raw rows are gone.
@@ -241,8 +285,9 @@ naming its row shape and join keys:
   separate from the graph write lease, so a span feed never contends with
   `ingest`, `refresh` or the daemon. A second sidecar writer gets
   `store_contended` naming the sidecar lease.
-- Reads take no lease and read only renamed-in Parquet files (see
-  "Engine").
+- Reads take no lease. They pin a generation with a shared advisory lock
+  on its manifest and read only the files it lists (see "Generations and
+  reader safety").
 
 ### Build boundary
 
@@ -328,14 +373,17 @@ Still rejected, for the rollup ADR's reasons.
 1. Toolchain bump to 1.97+, full matrix green, own commit.
 2. `SidecarStore` trait, `SidecarTenant`, and the DuckDB/Parquet store:
    atomic batch write, re-send dedup, seal and compaction, late-row
-   refusal, prune by time and by bytes, the watermark. Property tests for
+   refusal, prune by time and by bytes, the watermark, manifest
+   generations with shared-lock pins and deferred deletion. Property tests for
    "prune never removes the newest day", "`retained_since` only moves
-   forward" and "a re-sent batch changes no query answer".
+   forward", "a file listed by a pinned generation is never unlinked"
+   (a reader pinned across seal and prune still completes) and "a re-sent
+   batch changes no query answer".
 3. `raw-span/1` schema doc and validator, with RED tests for every
    refusal (unknown key, bad id, untemplated name, oversize field).
 4. `eg import raw-spans` and `POST /feed/spans/raw` under the sidecar
    lease; `eg sidecar retention` and `eg sidecar prune`.
-5. `query trace` and `query spans` (CLI and MCP), the three new absence
+5. `query trace` and `query spans` (CLI and MCP), the new absence
    codes, data-anchored relative times.
 6. Exemplar handles in `blast_radius` and `hot-paths`, once the rollup
    ADR's records land.
