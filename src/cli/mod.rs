@@ -103,6 +103,7 @@ mod records;
 mod redaction_audit;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod reembed_cmd;
+mod rename_slips;
 mod repair_cmd;
 mod repos;
 mod resolve;
@@ -244,6 +245,7 @@ pub(crate) use query_bench::*;
 pub(crate) use recency::*;
 pub(crate) use records::*;
 pub(crate) use redaction_audit::*;
+pub(crate) use rename_slips::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use repair_cmd::*;
 pub(crate) use repos::*;
@@ -1302,6 +1304,11 @@ pub(crate) enum Commands {
         /// the graph sidecar, not the embedded store's own indexes.
         #[arg(long)]
         no_index: bool,
+        /// The most records per daemon request on the batched
+        /// `--adapter daemon` path. For tests.
+        #[cfg(feature = "embedded-aletheiadb")]
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
+        daemon_batch_records: Option<u32>,
     },
     /// Export every persisted record from an embedded store as canonical JSONL.
     ///
@@ -1777,10 +1784,15 @@ pub(crate) enum Commands {
         /// directory).
         #[arg(long)]
         repo_path: Option<PathBuf>,
-        /// Extra `Host` header value to accept beyond loopback, such as the
-        /// Sprite URL host. Repeat for several.
-        #[arg(long = "allowed-host")]
+        /// Extra `Host` header value to accept beyond loopback. Repeat for
+        /// several.
+        #[arg(long = "allowed-host", conflicts_with = "any_host")]
         allowed_hosts: Vec<String>,
+        /// Accept any `Host` header. Use it behind a proxy that rewrites
+        /// `Host`, such as a Sprite URL. The serve token still gates every
+        /// route but `/health`.
+        #[arg(long)]
+        any_host: bool,
         /// Folder for feed clones and replay outputs (default:
         /// `<data-dir>.feeds`, beside the store).
         #[arg(long)]
@@ -1803,6 +1815,14 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_TIMEOUT_SECS,
               value_parser = clap::value_parser!(u64).range(1..))]
         feed_timeout_secs: u64,
+        /// The commits one clone step fetches and one replay step adds. A
+        /// slow link or a long history then makes progress across runs.
+        #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_STEP_COMMITS,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        feed_step_commits: u32,
+        /// The most replay steps one feed run takes. For tests.
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
+        feed_max_steps: Option<u32>,
     },
     /// Capture and retrieve protected raw artifact payloads (issue #60).
     ///
@@ -2498,6 +2518,52 @@ pub(crate) enum QuerySubcommand {
         /// Maximum pairs, or families with --families (1..=500; the answer
         /// states whether it was truncated).
         #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Force the HEAD-anchored view (the default over a scan-history
+        /// store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Find the identifier a copy-paste forgot to rename: in Rust functions
+    /// with the same token shape (identifiers and literals abstracted), a
+    /// position where one copy breaks the renaming it follows everywhere
+    /// else (CP-Miner style). Slips seen from more group members rank first.
+    /// Only plain identifiers are emitted, never other body text.
+    /// HEAD-anchored by default over a scan-history store. Rows are leads,
+    /// never proof. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/rename-slips.md`.
+    ///
+    /// Exit codes: 0 answer (an empty slip list included); 1 out-of-range
+    /// bound or conflicting corpus flags; 2 no live Rust function or method
+    /// in scope (`no_match`).
+    RenameSlips {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict compared symbols to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Restrict compared symbols to paths at or under this repo-relative prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Skip bodies with fewer tokens than this (10..=100000).
+        #[arg(long, default_value_t = query::RENAME_SLIPS_DEFAULT_MIN_TOKENS)]
+        min_tokens: usize,
+        /// Keep only slips seen from at least this many other group members
+        /// (1..=500).
+        #[arg(long, default_value_t = 1)]
+        min_corroboration: usize,
+        /// Maximum slips (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::RENAME_SLIPS_DEFAULT_LIMIT)]
         limit: usize,
         /// Force the HEAD-anchored view (the default over a scan-history
         /// store; mutually exclusive with --all-history).
@@ -7506,6 +7572,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             passphrase_env,
             dangling_citation_policy,
             no_index,
+            #[cfg(feature = "embedded-aletheiadb")]
+            daemon_batch_records,
         } => ingest(
             &graph,
             adapter,
@@ -7529,6 +7597,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             key_file.as_deref(),
             #[cfg(feature = "embedded-aletheiadb")]
             passphrase_env.as_deref(),
+            #[cfg(feature = "embedded-aletheiadb")]
+            daemon_batch_records.map_or(DAEMON_BATCH_RECORDS, |n| n as usize),
             dangling_citation_policy,
             no_index,
         ),
@@ -7758,22 +7828,28 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             listen,
             repo_path,
             allowed_hosts,
+            any_host,
             feeds_dir,
             allow_local_remotes,
             feed_max_commits,
             feed_max_rss_mib,
             feed_timeout_secs,
+            feed_step_commits,
+            feed_max_steps,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
             listen,
             allowed_hosts,
+            any_host,
             allow_local_remotes,
             feed_limits: crate::serve_feed::FeedLimits {
                 max_commits: feed_max_commits,
                 max_rss_bytes: feed_max_rss_mib.saturating_mul(1024 * 1024),
                 timeout: std::time::Duration::from_secs(feed_timeout_secs),
+                step_commits: feed_step_commits,
+                max_steps: feed_max_steps,
             },
         }),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
@@ -7973,9 +8049,10 @@ pub(crate) struct SymbolResult<'a> {
 ///
 /// This is the shared CLI-layer wiring the flipped lanes call: it composes
 /// [`query::resolve_corpus_mode`] (flag/selector precedence + mutual-exclusion)
-/// with [`query::non_head_current_record_ids`] (the HEAD-anchor pre-filter).
-/// The returned `Vec` — when `Some` — is the narrowed record set with every
-/// record NOT current at its owning repository's stamped HEAD dropped BEFORE the
+/// with [`query::head_anchored_view`] (the HEAD-anchor pre-filter).
+/// The returned `Vec` — when `Some` — is the narrowed record set holding one
+/// observation per live id, the one current at its owning repository's stamped
+/// HEAD (issue #558), with every other version dropped BEFORE the
 /// lane's pure query fn runs (whose own #468 liveness gate then applies over the
 /// narrowed slice; the two filters are orthogonal). `None` means "traverse the
 /// full slice unchanged" — [`query::CorpusMode::Union`],
@@ -8010,11 +8087,13 @@ pub(crate) fn resolve_current_state_corpus(
         };
     let filtered: Option<Vec<GraphRecord>> =
         if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let non_current = query::non_head_current_record_ids(records, index);
+            // One observation per live id, the HEAD one (issue #558): an
+            // id-level filter alone kept every historical version of each
+            // surviving id, so render-all lanes listed stale spans and
+            // pick-one lanes could cite one (issue #529).
             Some(
-                records
-                    .iter()
-                    .filter(|r| !non_current.contains(r.id()))
+                query::head_anchored_view(records, index)
+                    .into_iter()
                     .cloned()
                     .collect(),
             )
@@ -9028,7 +9107,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 eprintln!("{diag}");
                 std::process::exit(1);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Issue #561: no `--at`/`--as-of` selector here, so an active
+            // repository eviction drops the evicted repo's temporal snapshots
+            // from the loaded corpus before the lane reads it.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_complexity_cmd(&records, selected.as_deref(), limit, format)
@@ -9316,25 +9401,30 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // Sidecar-index fast path (issue #447) for the plain current-state,
             // unscoped `query symbol <name>`; `--repo`/`--at`/`--as-of` and
             // freshness stamping (`--repo-path`) need global topology or the
-            // commit timeline and stay cold.
-            let selector = if repo.is_none()
+            // commit timeline and stay cold. Every row's
+            // `extraction_completeness` reads the `Diagnostic` markers on the
+            // symbol's file, which have no edge to the symbol, so the fast path
+            // also hydrates each matched symbol's file (issue #538).
+            let fast_path = repo.is_none()
                 && package.is_none()
                 && at.is_none()
                 && as_of.is_none()
-                && repo_path.is_none()
-            {
-                symbol_handle_selector(&name)
-            } else {
-                crate::graph_index::Selector::Whole
-            };
+                && repo_path.is_none();
             // The plain current-state lookup also reads the retired code
             // nodes; they come from the same store snapshot as the records.
-            let (records, retired_nodes) = load_records_with_retired_selected(
-                graph.as_deref(),
-                data_dir.as_deref(),
-                &selector,
-                at.is_none() && as_of.is_none(),
-            )?;
+            // A `--graph` file's lines already carry every retired node.
+            let (records, retired_nodes) = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) if fast_path => (
+                    load_symbol_records_from_jsonl(graph_path, &name)?,
+                    Vec::new(),
+                ),
+                _ => load_records_with_retired_selected(
+                    graph.as_deref(),
+                    data_dir.as_deref(),
+                    &[crate::graph_index::Selector::Whole],
+                    at.is_none() && as_of.is_none(),
+                )?,
+            };
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let selected = selected.as_deref();
@@ -9727,7 +9817,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             } else {
                 crate::graph_index::Selector::Whole
             };
-            let records = load_records_selected(graph.as_deref(), data_dir.as_deref(), &selector)?;
+            // Issue #561: this is the current-state path (the `--at`/`--as-of`
+            // pin returned above), so an active repository eviction drops the
+            // evicted repo's temporal snapshots before `--all-history` sees them.
+            let records = crate::repo_evict::without_evicted_records(load_records_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &selector,
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let freshness_code = query_freshness_code_with_hint(
@@ -9819,7 +9916,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             all_history,
             format,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Issue #561: no `--at`/`--as-of` selector here, so an active
+            // repository eviction drops the evicted repo's temporal snapshots
+            // from the loaded corpus before the lane reads it.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let options = query::NearClonesOptions {
@@ -9841,6 +9944,30 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 },
                 format,
             )
+        }
+        QuerySubcommand::RenameSlips {
+            graph,
+            data_dir,
+            repo,
+            under,
+            min_tokens,
+            min_corroboration,
+            limit,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::RenameSlipsOptions {
+                repo_scope: selected.as_deref(),
+                under: under.as_deref(),
+                min_tokens,
+                min_corroboration,
+                limit,
+            };
+            query_rename_slips_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::Drift {
             graph,
@@ -10366,7 +10493,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 println!("{}", serde_json::to_string(&envelope)?);
                 std::process::exit(1);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Issue #561: no `--at`/`--as-of` selector here, so an active
+            // repository eviction drops the evicted repo's temporal snapshots
+            // from the loaded corpus before the lane reads it.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             query_subsystem_cmd(
                 &records,
                 &prefix,
@@ -13038,24 +13171,11 @@ fn package_catalog_corpus<'records>(
                 .collect(),
         );
     }
-    // HEAD-anchored: `non_head_current_record_ids` drops IDs with no version at
-    // HEAD, but keeps every VERSION of the IDs that survive — lanes pick the
-    // current one themselves. The catalog reads one field off "the current
-    // record", so it needs the version-level test too: without it a superseded
-    // version's stale package name still speaks for the ID, which is exactly
-    // how a renamed-away package kept contributing its repository to the
-    // ambiguity verdict.
-    filtered.map_or_else(
-        || std::borrow::Cow::Borrowed(records),
-        |head_anchored| {
-            std::borrow::Cow::Owned(
-                query::head_current_versions(head_anchored, index)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-            )
-        },
-    )
+    // HEAD-anchored: the resolver's view already holds one HEAD observation
+    // per live id (issue #558), so a superseded version's stale package name
+    // cannot speak for the ID — which is how a renamed-away package once kept
+    // contributing its repository to the ambiguity verdict.
+    std::borrow::Cow::Borrowed(filtered.unwrap_or(records))
 }
 
 /// A record's stamped valid time, parsed — the temporal block's when present,

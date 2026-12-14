@@ -187,6 +187,8 @@ pub(crate) fn ingest(
     #[cfg(feature = "embedded-aletheiadb")] encrypted: bool,
     #[cfg(feature = "embedded-aletheiadb")] key_file: Option<&Path>,
     #[cfg(feature = "embedded-aletheiadb")] passphrase_env: Option<&str>,
+    // Records per request on the batched daemon path.
+    #[cfg(feature = "embedded-aletheiadb")] daemon_batch_records: usize,
     // Dangling cross-domain evidence citation policy (issue #241).
     dangling_citation_policy: DanglingCitationPolicy,
     // Skip the producer-side sidecar build for the input graph (`--no-index`).
@@ -252,6 +254,23 @@ pub(crate) fn ingest(
         {
             return finish_ingest(&report, graph, no_index);
         }
+    }
+
+    // Batched daemon path (issues #513, #519): an eligible graph streams to
+    // the daemon in bounded requests, so neither the client memory nor the
+    // daemon request limit grows with the graph.
+    #[cfg(feature = "embedded-aletheiadb")]
+    if adapter == IngestAdapter::Daemon
+        && ingest_daemon_batched(
+            graph,
+            &data_dir,
+            (agent_id, session_id),
+            idempotency_key,
+            (daemon_batch_records, dangling_citation_policy),
+            no_index,
+        )?
+    {
+        return Ok(());
     }
 
     let jsonl = fs::read_to_string(graph)
@@ -398,6 +417,130 @@ pub(crate) fn ingest(
     };
 
     finish_ingest(&report, graph, no_index)
+}
+
+/// Records per daemon request on the batched path.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) const DAEMON_BATCH_RECORDS: usize = 20_000;
+
+/// JSONL bytes per daemon request on the batched path. The daemon refuses a
+/// body over 32 MiB, and the request envelope adds little, so 8 MiB leaves
+/// room.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) const DAEMON_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The idempotency key of batch `index` of one ingest. No batch reuses the
+/// key the caller gave: a daemon that kept a receipt of a whole ingest under
+/// that key would refuse a smaller payload with it as a reused key.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn batch_idempotency_key(key: &str, index: usize) -> String {
+    format!("{key}:batch:{index}")
+}
+
+/// The batched form of `eg ingest --adapter daemon` (issues #513, #519).
+///
+/// Streams an eligible graph from disk and sends it in requests of at most
+/// [`DAEMON_BATCH_RECORDS`] records and [`DAEMON_BATCH_BYTES`] bytes, in the
+/// whole-batch write order. Each daemon request applies its records one by
+/// one, so the split changes nothing in the store (see
+/// [`crate::adapters::chunked`]). The `Repository` nodes go first, in their
+/// own request, so the daemon checks the repository identity of the graph
+/// before it writes any other record. Answers `false` for a graph that fits
+/// one request, an ineligible graph, or one with a tombstone, which the
+/// caller then sends whole, as before batching.
+#[cfg(feature = "embedded-aletheiadb")]
+fn ingest_daemon_batched(
+    graph: &Path,
+    data_dir: &Path,
+    (agent_id, session_id): (&str, &str),
+    idempotency_key: Option<&str>,
+    (batch_records, dangling_citation_policy): (usize, DanglingCitationPolicy),
+    no_index: bool,
+) -> Result<bool> {
+    use crate::adapters::chunked::{
+        BatchError, ChunkedEligibility, for_each_batch, scan_for_daemon_batches,
+        streams_after_repositories,
+    };
+    let scan = scan_for_daemon_batches(graph).map_err(chunked_ingest_error)?;
+    // The daemon allows an identity migration only when the tombstone of
+    // the old Repository comes in the request of the new one.
+    // A graph that fits one request goes whole under the caller's key, so
+    // a daemon receipt of an earlier whole ingest still answers its retry.
+    let fits_one_request = scan.records <= batch_records && scan.bytes <= DAEMON_BATCH_BYTES;
+    if fits_one_request || scan.eligibility != ChunkedEligibility::Eligible || scan.has_tombstones {
+        return Ok(false);
+    }
+    let idempotency_key =
+        idempotency_key.context("--idempotency-key is required for --adapter daemon")?;
+    let client = DaemonClient::from_data_dir(data_dir)
+        .with_context(|| format!("failed to load daemon for {}", data_dir.display()))?;
+    let mut total = crate::daemon::DaemonIngestResponse {
+        attempted: 0,
+        succeeded: 0,
+        failed: 0,
+        failures: Vec::new(),
+        record_ids: Vec::new(),
+        idempotent: true,
+        inserted: 0,
+        unchanged: 0,
+    };
+    let mut index = 0_usize;
+    let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
+        let key = batch_idempotency_key(idempotency_key, index);
+        let response = client
+            .ingest_record_batch(
+                &batch,
+                (agent_id, session_id),
+                &key,
+                dangling_citation_policy,
+                false,
+            )
+            .with_context(|| format!("daemon ingest batch {index} failed"))?;
+        index += 1;
+        total.attempted += response.attempted;
+        total.succeeded += response.succeeded;
+        total.failed += response.failed;
+        total.inserted += response.inserted;
+        total.unchanged += response.unchanged;
+        total.idempotent &= response.idempotent;
+        total.failures.extend(response.failures);
+        Ok(())
+    };
+    // The Repository nodes go first, so the daemon judges the identity of
+    // the graph before any other record of it is written.
+    if !scan.repositories.is_empty() {
+        send(scan.repositories)?;
+    }
+    match for_each_batch(
+        graph,
+        (batch_records, DAEMON_BATCH_BYTES),
+        &streams_after_repositories,
+        &mut send,
+    ) {
+        Ok(()) => {}
+        Err(BatchError::Read(error)) => return Err(chunked_ingest_error(error)),
+        Err(BatchError::Send(error)) => return Err(error),
+    }
+    // Each batch defers its index persist, so one persist covers the ingest.
+    if total.succeeded > 0 {
+        client
+            .checkpoint()
+            .context("daemon ingest wrote every batch, but the checkpoint failed")?;
+    }
+    println!("attempted: {}", total.attempted);
+    println!("inserted: {}", total.inserted);
+    println!("unchanged: {}", total.unchanged);
+    println!("succeeded: {}", total.succeeded);
+    println!("failed: {}", total.failed);
+    println!("idempotent: {}", total.idempotent && index > 0);
+    if total.failed == 0 {
+        auto_build_sidecar_index_unless(graph, no_index);
+        return Ok(true);
+    }
+    for failure in &total.failures {
+        eprintln!("{}: {}", failure.record_id, failure.message);
+    }
+    anyhow::bail!("ingest failed for {} records", total.failed);
 }
 
 /// The chunked form of the embedded, non-embedding `eg ingest` (issue #519).

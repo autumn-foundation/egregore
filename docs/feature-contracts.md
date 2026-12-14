@@ -422,6 +422,10 @@ output; `docs/cli/scan-history.md`), and an embedded ingest without `--embed`
 (including `eg init`'s history batch) streams the file in 20,000-record chunks with the
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
+The daemon adapter streams an eligible graph too, as requests of at most 20,000 records
+and about 8 MiB, each with key `<key>:batch:<n>`, the `Repository` nodes first; records
+of one ID share a batch, a graph with a tombstone goes whole, and `eg serve`'s code feed diffs its outputs from disk by line digest, so a feed
+step holds neither the history text nor a request over the daemon's 32 MiB limit (#513).
 `eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
 `--from`/`--to`), refused before anything is written when invalid; with none given it
 still replays full history (`docs/cli/init.md`). The embedded store itself still holds
@@ -1745,6 +1749,13 @@ loader then falls back to the cold whole-file scan for the migrated lanes over
 such a store — the #457 HEAD-anchor gate needs global commit topology and every
 record version a targeted closure cannot supply — so the answer stays
 byte-identical, while a plain current-tree `scan` graph keeps the fast path.
+Issue #538: every indexed load also hydrates every `Repository` node (corpus-mode
+detection reads their `source_snapshot`, so `who-imports`' `Import` closure no
+longer discloses `single_snapshot` over a snapshot-bearing graph), and `query
+symbol` also hydrates each matched symbol's file as a `ByPath` closure (its
+`extraction_completeness` reads the `Diagnostic` markers on that file, which
+have no edge to the symbol), so the read grows with the matched files, not the
+graph.
 See `docs/cli/index.md`.
 
 ## More query lanes
@@ -1835,6 +1846,10 @@ Residual: on a `scan-history` store, commit-anchored temporal code snapshots are
 current-state read regardless of tombstones (the same wall #231's `--at` honesty relies on), so
 they are a DOCUMENTED residual gap disclosed in the report's `temporal_snapshots_retained` section
 (present in dry-run and `--confirm`), not silently suppressed; follow-up #472 tracks the full fix.
+#472 then suppressed active eviction targets (snapshots included) from `symbol`/`symbols`/`context`/
+`deps`/`transitive-callers`/`inspect`, and #561 extended that to the union-corpus lanes
+(`subsystem --all-history`, `complexity`, `near-clones --all-history`, `file --all-history`) via
+`repo_evict::without_evicted_records`; the snapshots stay readable only through `--at`/`--as-of`.
 See `docs/cli/forget-repo.md`.
 
 ## Inventory and triage lanes
@@ -2471,6 +2486,23 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
 
+### Rescan and refresh convergence (#553)
+
+The embedded sink's unchanged check (issue #130) compares records in their
+convergence form (`GraphRecord::convergence_form`): `producer.producer_started_at`
+cleared, and a node's `valid_time` cleared when its `valid_time_source` is
+`inferred_from_transaction_time`. So a rescan + ingest, or an `eg refresh`, of an
+unchanged tree re-versions only the per-scan snapshot nodes (`Repository`,
+`ScanCoverage`), plus any node whose stable ID one scan emits more than once with
+different content. Before this it re-versioned every node: the store grew by one
+version per node per refresh. An unchanged node's current version keeps the
+`valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
+current-tree rows read "recorded since first seen". A committer-date or agent-set
+`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
+`docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
+`docs/cli/refresh.md`.
+
 ### Embedded store write locking (#200)
 
 Embedded store write locking (issue #200):
@@ -2588,14 +2620,21 @@ widens: `invalid_max_commits`) a longer history replays its newest N commits
 and reports `history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
 (default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
 `error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
-resume never falls back to a full replay). The git
+resume never falls back to a full replay). A run moves in steps of
+`--feed-step-commits` (default 100): a new clone deepens in steps, with three
+tries each, and the replay builds its frontier in steps that each send and
+keep their progress; a run that reaches `--feed-timeout-secs` stops between
+steps and reports `history_progress`, and the next run goes on. The git
 credential travels in `GIT_CONFIG_*` env only. `POST /feed/github` runs `eg
 import github` against the API base zerg names (token in `GH_TOKEN` only).
 The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`
 (`board-post/1`), `/feed/project` (local project JSONL) and
 `/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
 one batch each, all or nothing, one daemon call per record domain (the
-daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
+daemon `log` ingest domain is new). A domain over 20,000 records or 8 MiB,
+or with two revisions of one record, goes in several requests that keep
+revisions in order and named records first (issue #515; "The data feeds"
+in `docs/cli/serve.md`); the GitHub feed shares that split. `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
@@ -2766,3 +2805,20 @@ Exit 0 answer, 1 `invalid_limit` / `unsupported_combination`, 2 `no_match`.
 Answers the self-orientation probe's "which files are largest" miss (#532).
 Rows are orientation leads, never proof of breakage. Read-only, byte-identical
 across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
+
+`eg query rename-slips` points at the identifier a copy-paste forgot to
+rename (CP-Miner style). Over the `near-clones` corpus (live Rust
+functions/methods, one version per ID, HEAD-anchored by default), bodies with
+EQUAL abstract Tree-sitter token sequences (identifiers `$id`, literals
+`$lit`) form clone groups, so tokens align by index with no heuristic. Each
+source entity (role: local / field / type / declared / macro / path segment;
+locals split per binding, a `let` binding active after its statement) maps to
+the suspect names at its positions; a strict-majority target of at least two
+positions makes every other-NAME position a slip. Slips merge per
+`(suspect, token)` with `corroborating_member_count`; reciprocal name swaps
+carry `reciprocal_token_index` and rank after the rest at equal
+corroboration. Only allow-listed ASCII identifiers are ever emitted, never
+other body text. Exit 0 answer (`no_rename_slips` when empty), 1
+`invalid_limit` / `unsupported_combination`, 2 `no_match`. Rows are leads,
+never proof. Read-only, byte-identical across runs and across
+`--graph`/`--data-dir`. See `docs/cli/rename-slips.md`.

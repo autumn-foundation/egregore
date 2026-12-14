@@ -14,6 +14,10 @@ use crate::error::Result;
 /// path-bearing code-graph node. Additive and never an identity input.
 pub const SCHEMA_VERSION: u32 = 11;
 
+/// `valid_time_source` of a current-tree node whose `valid_time` is the scan's
+/// own wall-clock instant (`docs/schema/temporal-selectors.md`).
+pub const VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME: &str = "inferred_from_transaction_time";
+
 /// Schema version for agent-memory records (`Agent`, `AgentSession`, `Observation`, etc.).
 /// Documented in `docs/schema/agent-memory.md`.
 pub const AGENT_MEMORY_SCHEMA_VERSION: u32 = 1;
@@ -3545,7 +3549,7 @@ impl GraphRecord {
         } = &mut self
         {
             *valid_time = Some(transaction_time.to_owned());
-            *valid_time_source = Some("inferred_from_transaction_time".to_owned());
+            *valid_time_source = Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME.to_owned());
         }
         self
     }
@@ -3652,6 +3656,40 @@ impl GraphRecord {
             }
         }
         self
+    }
+
+    /// Returns the form of this record the embedded store compares to decide
+    /// whether an incoming record is already stored (issues #130, #553).
+    ///
+    /// Two per-run wall-clock stamps are cleared, so re-observing an unchanged
+    /// fact never mints a new version:
+    ///
+    /// - `producer.producer_started_at` (see
+    ///   [`Self::with_cleared_producer_started_at`]);
+    /// - a node's `valid_time` when its `valid_time_source` is
+    ///   `inferred_from_transaction_time`, the scan's own wall-clock instant
+    ///   (`docs/schema/temporal-selectors.md`). The source field is kept, so
+    ///   an inferred stamp only ever matches another inferred stamp; a
+    ///   committer-date `valid_time` (`scan-history`) or an agent-set one is
+    ///   always compared exactly.
+    ///
+    /// The stored version, with its first-observed `valid_time`, stays the
+    /// current one: an unchanged node reads as recorded since it was first
+    /// seen, the same way an unchanged edge already does.
+    #[must_use]
+    pub fn convergence_form(&self) -> Self {
+        let mut cloned = self.with_cleared_producer_started_at();
+        if let Self::Node {
+            valid_time,
+            valid_time_source,
+            ..
+        } = &mut cloned
+            && valid_time_source.as_deref()
+                == Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME)
+        {
+            *valid_time = None;
+        }
+        cloned
     }
 
     /// Returns a clone with `producer.producer_started_at` set to an empty string.
@@ -4600,6 +4638,91 @@ impl EdgeLabel {
             Self::EmittedDuring => "EMITTED_DURING",
             Self::Constructs => "CONSTRUCTS",
             Self::RegistersRoute => "REGISTERS_ROUTE",
+        }
+    }
+
+    /// The node kinds that may carry this relation as an inline
+    /// `evidence_links` entry, or `None` when the relation puts no limit on
+    /// its source kind (issue #549).
+    ///
+    /// This is the one table both the daemon write gate
+    /// (`validate_evidence_endpoint_constraints`) and the offline `eg validate`
+    /// evidence-link gate read, so the two can never disagree about which
+    /// source kinds a relation allows. It follows the FROM-kind column of
+    /// `docs/schema/agent-memory.md` §6a; `ValidatedBy`, `ProducedPatch` and
+    /// `TouchedFile` also admit the legacy and verification kinds the daemon
+    /// has always accepted. The match has no wildcard arm, so a new label
+    /// fails to compile until it is classified (#247).
+    #[must_use]
+    pub const fn evidence_link_source_kinds(self) -> Option<&'static [NodeKind]> {
+        match self {
+            // A Decision cites the code it is about with OBSERVES and the
+            // commit it explains with EXPLAINS_CHANGE, exactly as an
+            // Observation does (issue #549).
+            Self::Observes | Self::ExplainsChange => {
+                Some(&[NodeKind::Observation, NodeKind::Decision])
+            }
+            Self::ValidatedBy => Some(&[
+                NodeKind::Observation,
+                NodeKind::Decision,
+                NodeKind::AgentRun,
+            ]),
+            Self::ProducedPatch => {
+                Some(&[NodeKind::FileEdit, NodeKind::AgentTurn, NodeKind::AgentRun])
+            }
+            Self::ProducedEvidence => Some(&[NodeKind::ToolCall]),
+            Self::TouchedFile => Some(&[
+                NodeKind::FileEdit,
+                NodeKind::ToolCall,
+                NodeKind::CommandRun,
+                NodeKind::TestRun,
+                NodeKind::CIStatus,
+                NodeKind::PatchArtifact,
+            ]),
+            Self::FailedOn => Some(&[NodeKind::TestRun, NodeKind::CIStatus, NodeKind::Failure]),
+            Self::Contains
+            | Self::Defines
+            | Self::Imports
+            | Self::References
+            | Self::Calls
+            | Self::Implements
+            | Self::Mentions
+            | Self::ChangedIn
+            | Self::ParentOf
+            | Self::DriftsFrom
+            | Self::DriftsPrior
+            | Self::MeasuredBy
+            | Self::SessionOf
+            | Self::AuthoredBy
+            | Self::HasEvidence
+            | Self::MentionsSymbol
+            | Self::ClosesAcceptanceCriterion
+            | Self::OwnedByTask
+            | Self::ExternalHandle
+            | Self::DependsOn
+            | Self::TouchesFile
+            | Self::MergedAs
+            | Self::ReviewsCommit
+            | Self::ReviewedBy
+            | Self::RequestedReviewFrom
+            | Self::TransitionsReview
+            | Self::ReferencesTask
+            | Self::Contradicts
+            | Self::Supersedes
+            | Self::ProposedBy
+            | Self::PromptedFor
+            | Self::DecidedOn
+            | Self::MaterializedAs
+            | Self::RevokedBy
+            | Self::ScopedToRepo
+            | Self::RelatesTo
+            | Self::FingerprintedAs
+            | Self::CapturedFrom
+            | Self::Aggregates
+            | Self::FrameResolvesTo
+            | Self::EmittedDuring
+            | Self::Constructs
+            | Self::RegistersRoute => None,
         }
     }
 }
@@ -5673,6 +5796,85 @@ mod decision_fields_tests {
         assert!(
             !json.contains("rationale_summary"),
             "unstamped record omits rationale_summary: {json}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod convergence_form_tests {
+    //! Issue #553: the store's unchanged check ignores per-run wall-clock
+    //! stamps, and only those.
+    use super::{GraphRecord, SourceSpan, VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME};
+
+    fn symbol() -> GraphRecord {
+        GraphRecord::symbol(
+            "codegraph:v11:sym".to_owned(),
+            "function",
+            "src/lib.rs".to_owned(),
+            SourceSpan {
+                start_byte: 0,
+                end_byte: 10,
+                start_line: 1,
+                end_line: 1,
+                start_column: Some(0),
+                end_column: Some(10),
+            },
+            "answer".to_owned(),
+            "fn answer".to_owned(),
+        )
+    }
+
+    #[test]
+    fn inferred_valid_time_from_two_scans_converges() {
+        let first = symbol().with_valid_time_inferred("2026-12-12T17:21:09Z");
+        let second = symbol().with_valid_time_inferred("2026-12-12T17:21:11Z");
+        assert_ne!(first, second, "the raw records differ in valid_time");
+        assert_eq!(first.convergence_form(), second.convergence_form());
+    }
+
+    #[test]
+    fn committer_date_valid_time_is_compared_exactly() {
+        let first = symbol().with_valid_time("2026-01-01T00:00:00Z", "git_commit_committer_date");
+        let second = symbol().with_valid_time("2026-01-02T00:00:00Z", "git_commit_committer_date");
+        assert_ne!(first.convergence_form(), second.convergence_form());
+    }
+
+    #[test]
+    fn inferred_stamp_never_matches_another_source() {
+        let inferred = symbol().with_valid_time_inferred("2026-01-01T00:00:00Z");
+        let dated = symbol().with_valid_time("2026-01-01T00:00:00Z", "git_commit_committer_date");
+        assert_ne!(inferred.convergence_form(), dated.convergence_form());
+        let absent = symbol();
+        assert_ne!(inferred.convergence_form(), absent.convergence_form());
+    }
+
+    #[test]
+    fn content_changes_still_differ_under_inferred_stamps() {
+        let first = symbol().with_valid_time_inferred("2026-01-01T00:00:00Z");
+        let mut second = symbol().with_valid_time_inferred("2026-01-01T00:00:05Z");
+        if let GraphRecord::Node { summary, .. } = &mut second {
+            *summary = "fn answer() -> u32".to_owned();
+        }
+        assert_ne!(first.convergence_form(), second.convergence_form());
+    }
+
+    #[test]
+    fn convergence_form_keeps_the_source_and_is_idempotent() {
+        let record = symbol().with_valid_time_inferred("2026-01-01T00:00:00Z");
+        let form = record.convergence_form();
+        assert_eq!(form.convergence_form(), form);
+        let GraphRecord::Node {
+            valid_time,
+            valid_time_source,
+            ..
+        } = &form
+        else {
+            panic!("symbol is a node");
+        };
+        assert_eq!(*valid_time, None);
+        assert_eq!(
+            valid_time_source.as_deref(),
+            Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME)
         );
     }
 }

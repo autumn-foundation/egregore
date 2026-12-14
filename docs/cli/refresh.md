@@ -229,6 +229,33 @@ fresh `eg scan` + `eg ingest` of the same tree. A cache written before this was
 tracked has no manifest IDs to compare against, so declarations that went stale
 before the upgrade stay live until the store is rebuilt.
 
+### A refresh with no source change writes (almost) nothing (issue #553)
+
+Every refresh stamps current-tree nodes with the refresh's own wall-clock
+instant as `valid_time` (`valid_time_source: "inferred_from_transaction_time"`).
+The embedded store's unchanged check ignores that stamp, the same way it
+ignores `producer.producer_started_at` (see the re-ingest convergence section
+of [`ingest.md`](ingest.md)). A node whose content did not change is therefore
+not written again: the stored version stays current and keeps the `valid_time`
+of the refresh that first wrote it, so its time handle reads "recorded since
+first seen". An edge has always behaved this way.
+
+What a no-change refresh does write: the `Repository` node (its source
+snapshot's `scanned_at` moves) and the `ScanCoverage` node (its generation
+moves). It also writes any node whose stable ID one scan emits more than once
+with different content, because the copies replace each other. The
+`ingest_attempted` count still covers every record, since every record goes
+through the check.
+
+Before this, every refresh wrote a new version of every node. On serde_json,
+10 no-change refreshes took the store from 23,724 to 60,824 stored records,
+and `eg query symbol` ran 144% more instructions for the same answer. See
+[`docs/perf/refresh-convergence-baselines.md`](../perf/refresh-convergence-baselines.md).
+
+The first refresh after `eg scan` + `eg ingest` still writes every record
+once, because the producer kind changes from `code_graph_extractor` to
+`incremental_cache`. That is a real provenance change.
+
 ---
 
 ## Determinism

@@ -359,6 +359,147 @@ fn a_long_history_replays_only_its_newest_commits() {
     }
 }
 
+/// The clone of `acme/widget` that the feed keeps.
+fn feed_clone(index: &Index) -> std::path::PathBuf {
+    let mut feeds = index.data_dir.as_os_str().to_owned();
+    feeds.push(".feeds");
+    std::path::PathBuf::from(feeds).join("acme+widget")
+}
+
+fn is_shallow(clone: &Path) -> bool {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(clone)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&out.stdout).trim() == "true"
+}
+
+#[test]
+fn a_long_history_replays_in_steps_that_keep_their_progress() {
+    let index = start_with(&["--feed-step-commits", "2", "--feed-max-steps", "1"]);
+    for name in ["b", "c", "d", "e"] {
+        commit(
+            &index.repo,
+            &format!("src/{name}.rs"),
+            &format!("pub fn {name}_probe() {{}}\n"),
+            name,
+        );
+    }
+
+    // The clone deepens in steps of two until the history is whole.
+    let first = feed_and_wait(&index);
+    assert_eq!(first["state"], "done", "{first}");
+    assert!(!is_shallow(&feed_clone(&index)), "the clone is whole");
+    assert_eq!(
+        first["history_progress"],
+        json!({ "replayed_commits": 2, "total_commits": 5 }),
+        "{first}"
+    );
+    assert!(
+        first["records_sent"].as_u64().expect("count") > 0,
+        "{first}"
+    );
+    let second_commit = Command::new("git")
+        .arg("-C")
+        .arg(&index.repo)
+        .args(["rev-parse", "HEAD~3"])
+        .output()
+        .expect("git runs");
+    assert_eq!(
+        first["head"].as_str(),
+        Some(String::from_utf8_lossy(&second_commit.stdout).trim()),
+        "a run that stopped part way names the commit it reached"
+    );
+    assert_eq!(symbol_context(&index, "b::b_probe")["ok"], true);
+    assert_ne!(symbol_context(&index, "e::e_probe")["ok"], true);
+
+    // Each run goes on from the last step.
+    let second = feed_and_wait(&index);
+    assert_eq!(
+        second["history_progress"],
+        json!({ "replayed_commits": 4, "total_commits": 5 }),
+        "{second}"
+    );
+    let third = feed_and_wait(&index);
+    assert_eq!(third["state"], "done", "{third}");
+    assert!(third.get("history_progress").is_none(), "{third}");
+    assert_eq!(symbol_context(&index, "e::e_probe")["ok"], true);
+
+    // The steps built a whole frontier: a refeed sends nothing.
+    let again = feed_and_wait(&index);
+    assert_eq!(again["records_sent"], 0, "{again}");
+}
+
+#[test]
+fn a_history_of_exactly_one_step_clones_whole() {
+    // The first step reaches the root commit, so a deepen brings nothing
+    // and must not ask to unshallow a whole clone.
+    let index = start_with(&["--feed-step-commits", "2"]);
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(!is_shallow(&feed_clone(&index)));
+    assert_eq!(symbol_context(&index, "b::b_probe")["ok"], true);
+}
+
+#[test]
+fn a_shallow_clone_of_an_unrelated_remote_gives_way_to_a_new_clone() {
+    let index = start();
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    // An earlier run left a shallow clone of another repository, and the
+    // pick now names this one. Its boundary can never become whole here.
+    let other = tempfile::tempdir().expect("temp dir");
+    git(other.path(), &["init", "-q", "-b", "main"]);
+    commit(other.path(), "src/x.rs", "pub fn x_probe() {}\n", "x");
+    commit(other.path(), "src/y.rs", "pub fn y_probe() {}\n", "y");
+    let clone = feed_clone(&index);
+    std::fs::create_dir_all(clone.parent().expect("feeds dir")).expect("feeds dir");
+    let status = Command::new("git")
+        .args(["clone", "-q", "--depth=1", "--single-branch"])
+        .arg(format!("file://{}", other.path().display()))
+        .arg(&clone)
+        .status()
+        .expect("git runs");
+    assert!(status.success());
+    assert!(is_shallow(&clone));
+
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(!is_shallow(&clone));
+    assert_eq!(symbol_context(&index, "b::b_probe")["ok"], true);
+}
+
+#[test]
+fn a_shallow_clone_that_a_run_left_behind_deepens_on() {
+    let index = start();
+    commit(&index.repo, "src/b.rs", "pub fn b_probe() {}\n", "b");
+    commit(&index.repo, "src/c.rs", "pub fn c_probe() {}\n", "c");
+    // An earlier run lost its link after the first step of its clone.
+    let clone = feed_clone(&index);
+    std::fs::create_dir_all(clone.parent().expect("feeds dir")).expect("feeds dir");
+    let status = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            "--depth=1",
+            "--single-branch",
+            &remote(&index),
+        ])
+        .arg(&clone)
+        .status()
+        .expect("git runs");
+    assert!(status.success());
+    assert!(is_shallow(&clone));
+
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(!is_shallow(&clone), "the run fetched the rest");
+    assert_eq!(symbol_context(&index, "b::b_probe")["ok"], true);
+    assert_eq!(symbol_context(&index, "c::c_probe")["ok"], true);
+}
+
 #[test]
 fn the_default_window_is_the_full_history_and_a_request_may_narrow_it() {
     let index = start();
@@ -648,6 +789,24 @@ fn an_inbox_project_becomes_tasks() {
         (status, reply["error"]["code"].as_str()),
         (400, Some("invalid_project"))
     );
+}
+
+#[test]
+fn a_project_batch_with_two_revisions_of_one_task_keeps_both() {
+    // Issue #515: two revisions of one task make two Task nodes with one
+    // ID. One daemon request refuses that, so the feed sends them in order.
+    let index = start();
+    let project = concat!(
+        r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"open","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"closed_completed","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T11:00:00Z"}"#,
+        "\n",
+    );
+    let (status, reply) = post_data(&index, "/feed/project", project);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "Task"), 2, "both revisions are stored");
 }
 
 #[test]

@@ -2,7 +2,10 @@
 
 use aletheia_egregore::{
     GraphRecord, NodeKind,
-    redaction::{detect_secret_span, redact_code_graph, redact_code_text, redact_value},
+    redaction::{
+        RedactionMemo, detect_secret_span, redact_code_graph, redact_code_graph_memoized,
+        redact_code_text, redact_value,
+    },
 };
 use assert_cmd::Command as CargoCommand;
 use std::{
@@ -119,6 +122,70 @@ fn test_redact_code_graph_appends_diagnostic() {
     assert_eq!(name.as_deref(), Some("redaction_evidence"));
     assert!(diag_summary.contains("Redacted 1 literals across 1 nodes"));
     assert!(diag_summary.contains("api_token: 1"));
+}
+
+fn commit_batch(commit: &str, summaries: &[&str]) -> Vec<GraphRecord> {
+    summaries
+        .iter()
+        .enumerate()
+        .map(|(index, summary)| {
+            GraphRecord::syntax_symbol(
+                format!("node:symbol:{commit}:{index}"),
+                "const",
+                "src/lib.rs".to_owned(),
+                aletheia_egregore::ir::SourceSpan {
+                    start_byte: 0,
+                    end_byte: 10,
+                    start_line: 1,
+                    end_line: 1,
+                    start_column: None,
+                    end_column: None,
+                },
+                format!("ITEM_{index}"),
+                "rust",
+                0,
+                (*summary).to_owned(),
+            )
+            .with_temporal(aletheia_egregore::ir::TemporalMetadata {
+                git_commit: commit.to_owned(),
+                git_parent_commits: vec![],
+                valid_time: "2026-01-01T00:00:00Z".to_owned(),
+                author_time: None,
+                observed_at: "2026-01-01T00:00:00Z".to_owned(),
+                valid_time_source: Some("git_commit_committer_date".to_owned()),
+            })
+        })
+        .collect()
+}
+
+// The scan-history redaction memo must never change an answer: every batch it
+// redacts, including texts it answers from an earlier batch, a text that left
+// and came back after a batch dropped it, and repeats inside one batch, must equal
+// the plain `redact_code_graph` records and diagnostic byte for byte.
+#[test]
+fn memoized_code_graph_redaction_matches_plain_redaction() {
+    let secret = "const KEY: &str = \"sk-live-123456789012345678901234567890\";";
+    let other_secret = "const PAT: &str = \"ghp_1234567890123456789012345678901234567890\";";
+    let batches: [(&str, Vec<&str>); 4] = [
+        ("c1", vec![secret, "fn clean() {}", secret, "fn other() {}"]),
+        ("c2", vec![secret, "fn clean() {}", other_secret]),
+        ("c3", vec!["fn clean() {}", other_secret, other_secret]),
+        // `secret` was dropped from the memo after c3; it must still
+        // be redacted and counted.
+        ("c4", vec![secret, "fn clean() {}", "fn brand_new() {}"]),
+    ];
+    let mut memo = RedactionMemo::default();
+    for (commit, summaries) in batches {
+        let mut plain = commit_batch(commit, &summaries);
+        redact_code_graph(&mut plain, false, "repo-123");
+        let mut memoized = commit_batch(commit, &summaries);
+        redact_code_graph_memoized(&mut memoized, false, "repo-123", &mut memo);
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain");
+        let memo_json = serde_json::to_string(&memoized).expect("serialize memoized");
+        assert_eq!(memo_json, plain_json, "commit {commit} diverged");
+        assert!(!memo_json.contains("sk-live-"), "commit {commit} leaked");
+        assert!(!memo_json.contains("ghp_"), "commit {commit} leaked");
+    }
 }
 
 #[test]

@@ -77,10 +77,10 @@ pub const NEAR_CLONES_DISCLAIMER: &str = "Leads, not proof: similarity is the Ja
 const SYMBOL_BODY_MARKER: &str = "\nSource:\n";
 
 /// Placeholder for an identifier under `rename_insensitive`.
-const ID_TOKEN: &str = "$id";
+pub(super) const ID_TOKEN: &str = "$id";
 
 /// Placeholder for a literal under `rename_insensitive`.
-const LIT_TOKEN: &str = "$lit";
+pub(super) const LIT_TOKEN: &str = "$lit";
 
 /// Options for [`near_clone_pairs`].
 #[derive(Debug, Clone, Copy)]
@@ -207,7 +207,7 @@ impl NearClonesError {
 }
 
 /// Whether a Tree-sitter node kind is an identifier for `rename_insensitive`.
-fn is_identifier_kind(kind: &str) -> bool {
+pub(super) fn is_identifier_kind(kind: &str) -> bool {
     matches!(
         kind,
         "identifier" | "field_identifier" | "type_identifier" | "shorthand_field_identifier"
@@ -216,7 +216,7 @@ fn is_identifier_kind(kind: &str) -> bool {
 
 /// Whether a Tree-sitter node kind is a literal for `rename_insensitive`.
 /// Literal nodes are taken whole: their inner pieces are never descended.
-fn is_literal_kind(kind: &str) -> bool {
+pub(super) fn is_literal_kind(kind: &str) -> bool {
     matches!(
         kind,
         "string_literal"
@@ -422,13 +422,59 @@ struct Corpus {
     skipped_without_body: usize,
 }
 
-/// Collects the compared candidates: one version per live Rust function or
-/// method symbol in scope, tokenized and shingled.
-fn collect_corpus(
-    records: &[GraphRecord],
+/// One live Rust function or method body in scope, before tokenizing.
+pub(super) struct LiveBody<'r> {
+    /// Stable record ID of the symbol node.
+    pub(super) id: &'r str,
+    /// Qualified symbol name.
+    pub(super) name: &'r str,
+    /// Repo-relative file handle.
+    pub(super) path: &'r str,
+    /// Source span handle.
+    pub(super) span: SourceSpan,
+    /// The comment-stripped, whitespace-collapsed body (#206).
+    pub(super) body: &'r str,
+}
+
+impl LiveBody<'_> {
+    /// The citable member handle for this body with `token_count` tokens.
+    pub(super) fn member(&self, token_count: usize) -> NearCloneMember {
+        NearCloneMember {
+            record_id: self.id.to_owned(),
+            qualified_name: self.name.to_owned(),
+            repo_relative_path: self.path.to_owned(),
+            span: self.span,
+            token_count,
+        }
+    }
+}
+
+/// Live Rust function/method bodies in scope, in record-ID order.
+pub(super) struct LiveBodies<'r> {
+    /// Bodies in record-ID order.
+    pub(super) bodies: Vec<LiveBody<'r>>,
+    /// In-scope symbols whose summary carries no body.
+    pub(super) skipped_without_body: usize,
+}
+
+/// One version per live Rust function or method symbol in scope, with its
+/// stored body. Shared by `near-clones` and `rename-slips` so both lanes
+/// read the same corpus.
+///
+/// One version speaks for each record ID: temporal versions are picked by
+/// `(valid_time, git_commit)`, otherwise the last write wins; tombstoned IDs
+/// drop out.
+///
+/// # Errors
+///
+/// [`NearClonesError::NoMatch`] when no live Rust function or method symbol
+/// is in scope.
+pub(super) fn live_rust_function_bodies<'r>(
+    records: &'r [GraphRecord],
     index: &RepositoryIndex,
-    options: &NearClonesOptions<'_>,
-) -> Result<Corpus, NearClonesError> {
+    repo_scope: Option<&str>,
+    under: Option<&str>,
+) -> Result<LiveBodies<'r>, NearClonesError> {
     let liveness = Liveness::new(records);
     let mut symbols: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     for record in records {
@@ -455,15 +501,9 @@ fn collect_corpus(
         }
     }
 
-    let mut parser = Parser::new();
-    let parser_ready = parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .is_ok();
-
     let mut in_scope = 0usize;
-    let mut skipped_small = 0usize;
     let mut skipped_without_body = 0usize;
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut bodies: Vec<LiveBody<'r>> = Vec::new();
     for (&id, record) in &symbols {
         let GraphRecord::Node {
             repo_relative_path: Some(path),
@@ -482,16 +522,10 @@ fn collect_corpus(
         {
             continue;
         }
-        if options
-            .repo_scope
-            .is_some_and(|repo| index.owner_of(id) != Some(repo))
-        {
+        if repo_scope.is_some_and(|repo| index.owner_of(id) != Some(repo)) {
             continue;
         }
-        if options
-            .under
-            .is_some_and(|prefix| !path_is_under_prefix(path, prefix))
-        {
+        if under.is_some_and(|prefix| !path_is_under_prefix(path, prefix)) {
             continue;
         }
         in_scope += 1;
@@ -499,13 +533,56 @@ fn collect_corpus(
             .find(SYMBOL_BODY_MARKER)
             .map(|at| &summary[at + SYMBOL_BODY_MARKER.len()..])
             .filter(|body| !body.trim().is_empty());
-        let tokens = match body {
-            Some(body) if parser_ready => {
-                body_tokens(&mut parser, body, options.rename_insensitive)
-            }
-            _ => None,
+        let Some(body) = body else {
+            skipped_without_body += 1;
+            continue;
         };
-        let (Some(body), Some(tokens)) = (body, tokens) else {
+        bodies.push(LiveBody {
+            id,
+            name,
+            path,
+            span: *span,
+            body,
+        });
+    }
+    if in_scope == 0 {
+        return Err(NearClonesError::NoMatch);
+    }
+    Ok(LiveBodies {
+        bodies,
+        skipped_without_body,
+    })
+}
+
+/// A Rust Tree-sitter parser, or `None` when the grammar cannot load (every
+/// body then counts as having no usable body, never a panic).
+pub(super) fn rust_parser() -> Option<Parser> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_ok()
+        .then_some(parser)
+}
+
+/// Collects the compared candidates: one version per live Rust function or
+/// method symbol in scope, tokenized and shingled.
+fn collect_corpus(
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &NearClonesOptions<'_>,
+) -> Result<Corpus, NearClonesError> {
+    let LiveBodies {
+        bodies,
+        mut skipped_without_body,
+    } = live_rust_function_bodies(records, index, options.repo_scope, options.under)?;
+    let mut parser = rust_parser();
+    let mut skipped_small = 0usize;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for live in &bodies {
+        let tokens = parser
+            .as_mut()
+            .and_then(|parser| body_tokens(parser, live.body, options.rename_insensitive));
+        let Some(tokens) = tokens else {
             skipped_without_body += 1;
             continue;
         };
@@ -514,19 +591,10 @@ fn collect_corpus(
             continue;
         }
         candidates.push(Candidate {
-            member: NearCloneMember {
-                record_id: id.to_owned(),
-                qualified_name: name.clone(),
-                repo_relative_path: path.clone(),
-                span: *span,
-                token_count: tokens.len(),
-            },
-            body_hash: blake3::hash(body.as_bytes()),
+            member: live.member(tokens.len()),
+            body_hash: blake3::hash(live.body.as_bytes()),
             shingles: shingle_set(&tokens, NEAR_CLONES_SHINGLE_WIDTH),
         });
-    }
-    if in_scope == 0 {
-        return Err(NearClonesError::NoMatch);
     }
     Ok(Corpus {
         candidates,

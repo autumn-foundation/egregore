@@ -4580,7 +4580,7 @@ impl EmbeddedAletheiaSink {
     /// Classifies an edge record against the bulk edge index. Semantics
     /// mirror [`Self::compare_edge_record`] exactly: `Matched` when any
     /// physical edge with the record's stable ID reconstructs to the same
-    /// record (producer start time cleared), `Mismatched` when the ID
+    /// record in convergence form (`GraphRecord::convergence_form`), `Mismatched` when the ID
     /// exists but no version matches, `Missing` when it does not.
     fn classify_edge_with_index(
         &self,
@@ -4589,12 +4589,17 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<ExpectedRecordState> {
         let mut saw_same_id = false;
         if let Some(candidates) = edge_index.get(record.id()) {
+            let expected = record.convergence_form();
+            let expected_commit = edge_record_git_commit(record);
             for &edge_id in candidates {
                 saw_same_id = true;
+                if !self.edge_version_commit_matches(record.id(), edge_id, expected_commit)? {
+                    continue;
+                }
                 if self
                     .read_edge_record(record.id(), edge_id)?
-                    .with_cleared_producer_started_at()
-                    == record.with_cleared_producer_started_at()
+                    .convergence_form()
+                    == expected
                 {
                     return Ok(ExpectedRecordState::Matched);
                 }
@@ -5110,10 +5115,7 @@ impl EmbeddedAletheiaSink {
 
     fn compare_latest_record(&self, record: &GraphRecord) -> AdapterResult<ExpectedRecordState> {
         match self.read_back(record.id())? {
-            Some(read_back)
-                if read_back.with_cleared_producer_started_at()
-                    == record.with_cleared_producer_started_at() =>
-            {
+            Some(read_back) if read_back.convergence_form() == record.convergence_form() => {
                 Ok(ExpectedRecordState::Matched)
             }
             Some(_) => Ok(ExpectedRecordState::Mismatched),
@@ -5128,9 +5130,7 @@ impl EmbeddedAletheiaSink {
         expected: &GraphRecord,
     ) -> AdapterResult<ExpectedRecordState> {
         let read_back = self.read_node_record(record_id, node_id)?;
-        if read_back.with_cleared_producer_started_at()
-            == expected.with_cleared_producer_started_at()
-        {
+        if read_back.convergence_form() == expected.convergence_form() {
             Ok(ExpectedRecordState::Matched)
         } else {
             Ok(ExpectedRecordState::Mismatched)
@@ -5147,7 +5147,7 @@ impl EmbeddedAletheiaSink {
 
     /// Classifies an edge record against every physical edge carrying its
     /// stable ID: `Matched` when any of them reconstructs to `expected`
-    /// (producer start time cleared), `Mismatched` when the ID is stored but
+    /// (in convergence form, `GraphRecord::convergence_form`), `Mismatched` when the ID is stored but
     /// no version matches, `Missing` when it is not stored. Candidates come
     /// from [`Self::edge_ids_by_record`], which holds exactly the edges a full
     /// store scan would find, so the verdict is the full-scan verdict.
@@ -5165,11 +5165,16 @@ impl EmbeddedAletheiaSink {
                 .unwrap_or_default(),
         );
         let saw_same_id = !candidates.is_empty();
+        let expected_commit = edge_record_git_commit(expected);
+        let expected = expected.convergence_form();
         for edge_id in candidates {
+            if !self.edge_version_commit_matches(record_id, edge_id, expected_commit)? {
+                continue;
+            }
             if self
                 .read_edge_record(record_id, edge_id)?
-                .with_cleared_producer_started_at()
-                == expected.with_cleared_producer_started_at()
+                .convergence_form()
+                == expected
             {
                 return Ok(ExpectedRecordState::Matched);
             }
@@ -6108,6 +6113,41 @@ impl EmbeddedAletheiaSink {
         Ok(record)
     }
 
+    /// Whether the stored edge version `edge_id` carries the Git commit
+    /// `expected_commit` (`None`: no `git_commit` property, a non-temporal
+    /// version).
+    ///
+    /// Edge classification asks whether ANY stored version of an ID
+    /// reconstructs to the incoming record. The reconstructed
+    /// `temporal.git_commit` is exactly this property
+    /// ([`temporal_from_properties`]) and both sides of that comparison keep
+    /// it, so a version whose commit differs can never be equal: checking one
+    /// property here rules it out without rebuilding the whole record. A
+    /// history store keeps one version per observing commit, so this is what
+    /// keeps classification from rebuilding every version of every edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the edge cannot be read or its `git_commit`
+    /// property is not a string, exactly as the full read would.
+    fn edge_version_commit_matches(
+        &self,
+        record_id: &str,
+        edge_id: ::aletheiadb::EdgeId,
+        expected_commit: Option<&str>,
+    ) -> AdapterResult<bool> {
+        let edge = self
+            .view_edge(edge_id)
+            .map_err(|error| read_back_error(record_id, error.to_string()))?;
+        let stored = match edge.get_property("git_commit") {
+            None => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                read_back_error(record_id, "embedded property git_commit is not a string")
+            })?),
+        };
+        Ok(stored == expected_commit)
+    }
+
     fn read_edge_record(
         &self,
         record_id: &str,
@@ -6350,6 +6390,21 @@ fn source_span_from_properties<'a>(
             record_id,
             "embedded source span is only partially present",
         )),
+    }
+}
+
+/// The `git_commit` an edge record's temporal metadata carries, `None` for a
+/// non-temporal edge (or a node/tombstone, which never reach edge
+/// classification).
+const fn edge_record_git_commit(record: &GraphRecord) -> Option<&str> {
+    match record {
+        GraphRecord::Edge {
+            temporal: Some(temporal),
+            ..
+        } => Some(temporal.git_commit.as_str()),
+        GraphRecord::Edge { temporal: None, .. }
+        | GraphRecord::Node { .. }
+        | GraphRecord::Tombstone { .. } => None,
     }
 }
 
@@ -11167,6 +11222,190 @@ mod tests {
         ] {
             let report = ingest_records(&batch, &mut sink);
             assert_eq!(report.failed, 0, "{name} batch: {:?}", report.failures);
+        }
+    }
+
+    /// Reference verdict for edge classification: rebuild EVERY stored
+    /// version of the ID and accept any equal one. The commit prefilter in
+    /// `compare_edge_record` / `classify_edge_with_index` must agree with it
+    /// on every probe.
+    fn full_reconstruction_verdict(
+        sink: &EmbeddedAletheiaSink,
+        record: &GraphRecord,
+    ) -> ExpectedRecordState {
+        let candidates = sink
+            .edge_ids_by_record
+            .get(record.id())
+            .cloned()
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return ExpectedRecordState::Missing;
+        }
+        let expected = record.convergence_form();
+        if candidates.into_iter().any(|edge_id| {
+            sink.read_edge_record(record.id(), edge_id)
+                .expect("stored edge version reads back")
+                .convergence_form()
+                == expected
+        }) {
+            ExpectedRecordState::Matched
+        } else {
+            ExpectedRecordState::Mismatched
+        }
+    }
+
+    /// An edge observed at several commits (plus its non-temporal tree
+    /// version) is stored as one physical version per observation. Every
+    /// classification probe (each stored version, a stored commit with
+    /// changed content, an unseen commit, the tree form, changed tree
+    /// content, an unstored ID) must get the same verdict from the
+    /// per-record and the bulk classifier as from rebuilding every version,
+    /// in the writing session and after reopen.
+    #[test]
+    fn edge_classification_over_commit_versions_matches_full_reconstruction() {
+        use crate::adapters::ingest_records;
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("edge-commit-versions-store");
+        let file_id = stable_id(&["node", "file", "src/lib.rs"]);
+        let symbol_id = stable_id(&["node", "symbol", "src/lib.rs", "stable"]);
+        let tree_edge = GraphRecord::edge(
+            EdgeLabel::Defines,
+            file_id.clone(),
+            symbol_id.clone(),
+            Some("1.0".to_owned()),
+            "defines edge".to_owned(),
+        );
+        let observed = |commit: &str, second: u32| {
+            tree_edge.clone().with_temporal(temporal_observed(
+                commit,
+                &format!("2026-01-01T00:00:{second:02}Z"),
+                &format!("2026-01-01T00:01:{second:02}Z"),
+            ))
+        };
+        let stored_versions = vec![
+            observed("c0ffee01", 1),
+            observed("c0ffee02", 2),
+            observed("c0ffee03", 3),
+        ];
+
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        let mut tree_batch = vec![
+            file_record(&file_id, "file"),
+            current_symbol_record(&symbol_id, "symbol", 10),
+            tree_edge.clone(),
+        ];
+        let report = ingest_records(&tree_batch, &mut sink);
+        assert_eq!(report.failed, 0, "tree batch: {:?}", report.failures);
+        for version in &stored_versions {
+            let report = ingest_records(std::slice::from_ref(version), &mut sink);
+            assert_eq!(report.failed, 0, "history version: {:?}", report.failures);
+        }
+        assert_eq!(
+            sink.edge_ids_by_record[tree_edge.id()].len(),
+            4,
+            "one physical version per observation plus the tree version"
+        );
+
+        let unstored = GraphRecord::edge(
+            EdgeLabel::Defines,
+            symbol_id,
+            file_id,
+            None,
+            "never stored".to_owned(),
+        );
+        let mut probes = stored_versions.clone();
+        probes.extend(vec![
+            tree_edge.clone(),
+            with_edge_summary_text(observed("c0ffee02", 2), "changed content"),
+            with_edge_summary_text(observed("c0ffee02", 9), "defines edge"),
+            observed("c0ffee99", 4),
+            with_edge_summary_text(tree_edge.clone(), "changed tree content"),
+            unstored,
+        ]);
+        let expected = [
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Missing,
+        ];
+
+        let check = |sink: &EmbeddedAletheiaSink| {
+            let index = sink.build_edge_index().expect("edge index");
+            for (probe, want) in probes.iter().zip(expected) {
+                let reference = full_reconstruction_verdict(sink, probe);
+                assert_eq!(reference, want, "reference verdict for {probe:?}");
+                assert_eq!(
+                    sink.compare_edge_record(probe.id(), probe)
+                        .expect("compare"),
+                    reference,
+                    "per-record verdict for {probe:?}"
+                );
+                assert_eq!(
+                    sink.classify_edge_with_index(probe, &index)
+                        .expect("classify"),
+                    reference,
+                    "bulk verdict for {probe:?}"
+                );
+            }
+        };
+        check(&sink);
+        drop(sink);
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should reopen");
+        check(&sink);
+
+        // Re-ingesting every stored observation writes nothing new.
+        tree_batch.extend(stored_versions);
+        let report = ingest_records(&tree_batch, &mut sink);
+        assert_eq!(report.failed, 0, "re-ingest: {:?}", report.failures);
+        assert_eq!(
+            sink.edge_ids_by_record[tree_edge.id()].len(),
+            4,
+            "an unchanged re-ingest adds no edge version"
+        );
+    }
+
+    fn with_edge_summary_text(record: GraphRecord, text: &str) -> GraphRecord {
+        match record {
+            GraphRecord::Edge {
+                id,
+                schema_version,
+                label,
+                source,
+                target,
+                confidence,
+                resolution,
+                frame_resolution,
+                frame_index,
+                basis,
+                call_site_spans,
+                is_exhaustive,
+                temporal,
+                producer,
+                ..
+            } => GraphRecord::Edge {
+                id,
+                schema_version,
+                label,
+                source,
+                target,
+                confidence,
+                resolution,
+                frame_resolution,
+                frame_index,
+                basis,
+                call_site_spans,
+                is_exhaustive,
+                temporal,
+                summary: text.to_owned(),
+                producer,
+            },
+            other => other,
         }
     }
 }

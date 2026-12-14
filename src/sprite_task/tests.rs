@@ -1,4 +1,4 @@
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,29 +37,33 @@ pub fn fake_api(socket: &Path, fail_first: usize) -> Seen {
     seen
 }
 
-/// Reads one whole request: the head, then as many body bytes as its
-/// `Content-Length` names. The client writes the head and the body in two
-/// writes, so one `read` can return the head alone; answering then would
-/// record a request with no body and break the client's pipe.
-fn read_request(stream: &mut std::os::unix::net::UnixStream) -> String {
-    let mut data = Vec::new();
-    let mut buf = [0_u8; 4096];
+/// Reads one whole request: the head, then `Content-Length` bytes of body.
+///
+/// A client can write the head and the body in two writes. One read then
+/// sees the head only, and an answer over an unread body resets the
+/// connection, so the fake reads on until the request is whole.
+fn read_request(stream: &mut impl std::io::Read) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
     loop {
-        let text = String::from_utf8_lossy(&data).into_owned();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some((head, body)) = text.split_once("\r\n\r\n") {
-            let want = head
+            let length = head
                 .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
                 .unwrap_or(0);
-            if body.len() >= want {
+            if body.len() >= length {
                 return text;
             }
         }
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return text,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
         }
     }
 }

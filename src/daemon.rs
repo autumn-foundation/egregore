@@ -60,6 +60,11 @@ const DEFAULT_PORT: u16 = 37_383;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// The client wait for `POST /v1/admin/checkpoint` and for one batch of a
+/// batched ingest. Both take longer as the store grows: a checkpoint
+/// rewrites every index, and a batch holds up to 20,000 records. The caller
+/// bounds the whole ingest, as `eg serve` does with `--feed-timeout-secs`.
+const CLIENT_LONG_OPERATION_TIMEOUT: Duration = Duration::from_mins(10);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_LIMIT: usize = 1024 * 1024 * 32;
 const INLINE_PAYLOAD_CEILING: u64 = 16 * 1024;
@@ -684,6 +689,11 @@ struct WriteCommand {
     records: Vec<GraphRecord>,
     /// Dangling-citation policy for this write (issue #241).
     dangling_citation_policy: DanglingCitationPolicy,
+    /// Whether the write persists the store indexes after it commits. A
+    /// batched ingest clears it on every batch but the last: a persist
+    /// rewrites every index of the store, so a persist per batch makes a long
+    /// ingest quadratic. The WAL keeps each batch durable either way.
+    persist_indexes: bool,
     response_tx: mpsc::Sender<WriteResult>,
 }
 
@@ -1632,6 +1642,11 @@ struct IngestPayload {
     /// or `"reject-batch"`. Unknown values are a 400.
     #[serde(default)]
     dangling_citation_policy: Option<String>,
+    /// Optional: `false` defers the index persist of this write to a later
+    /// write or checkpoint. A batched ingest sends `false` on every batch but
+    /// its last. Default `true`.
+    #[serde(default)]
+    persist_indexes: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2170,6 +2185,41 @@ impl FeedDomain {
     }
 }
 
+/// An ingest the daemon refused on its merits (HTTP 400, 409 or 422).
+///
+/// For example a bad evidence link, a conflicting idempotency key, or an
+/// invalid record. Nothing was persisted. Callers that tell a store refusal apart
+/// from a transport failure (the MCP write tools' `write_rejected` versus
+/// `write_failed`, issue #560) downcast an ingest error to this type.
+#[derive(Debug, thiserror::Error)]
+#[error("daemon ingest failed with HTTP {status}: {body}")]
+pub struct DaemonIngestRefused {
+    /// The HTTP status the daemon answered with.
+    pub status: u16,
+    /// The daemon's response body (its structured error envelope).
+    pub body: String,
+}
+
+impl DaemonIngestRefused {
+    /// Whether `status` means the daemon refused the request itself, as
+    /// opposed to an authentication, availability or server failure.
+    #[must_use]
+    pub const fn is_refusal_status(status: u16) -> bool {
+        matches!(status, 400 | 409 | 422)
+    }
+
+    /// The daemon's own error message from its `{"error": {"message": ...}}`
+    /// envelope, or the raw body when the body is not that envelope. The
+    /// daemon's messages name stable record handles, never payload text.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        serde_json::from_str::<serde_json::Value>(&self.body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| self.body.clone())
+    }
+}
+
 /// Client for the local Egregore daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -2272,7 +2322,58 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             dangling_citation_policy,
-            "codegraph",
+            ("codegraph", true),
+        )
+    }
+
+    /// Asks the daemon to persist its store indexes now
+    /// (`POST /v1/admin/checkpoint`). A batched ingest calls it once, after
+    /// its last batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon refuses the checkpoint or cannot be
+    /// reached.
+    pub fn checkpoint(&self) -> Result<()> {
+        let (status, body) = self.request_with_rotation_retry(
+            "POST",
+            "/v1/admin/checkpoint",
+            None,
+            CLIENT_LONG_OPERATION_TIMEOUT,
+            true,
+        )?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "daemon checkpoint failed with HTTP {status}: {body}"
+            ))
+        }
+    }
+
+    /// Sends one batch of a batched codegraph ingest to the daemon.
+    ///
+    /// `persist_indexes` is `false` on every batch but the last, so the
+    /// daemon persists its indexes once per ingest instead of once per batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon rejects the request or cannot be reached.
+    pub fn ingest_record_batch(
+        &self,
+        records: &[GraphRecord],
+        (agent_id, session_id): (&str, &str),
+        idempotency_key: &str,
+        dangling_citation_policy: DanglingCitationPolicy,
+        persist_indexes: bool,
+    ) -> Result<DaemonIngestResponse> {
+        self.ingest_records_in_domain(
+            records,
+            agent_id,
+            session_id,
+            idempotency_key,
+            dangling_citation_policy,
+            ("codegraph", persist_indexes),
         )
     }
 
@@ -2301,7 +2402,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             dangling_citation_policy,
-            "agent_memory",
+            ("agent_memory", true),
         )
     }
 
@@ -2310,7 +2411,9 @@ impl DaemonClient {
     ///
     /// Every record of `records` must carry the ID prefix of `domain`; the
     /// daemon refuses the batch otherwise. A feed sends each domain of its
-    /// batch in its own call.
+    /// batch in its own call, or in several when the domain does not fit one
+    /// request (issue #515). Such a call passes `persist_indexes: false` and
+    /// the feed checkpoints once after its last request.
     ///
     /// # Errors
     ///
@@ -2321,6 +2424,7 @@ impl DaemonClient {
         domain: FeedDomain,
         session_id: &str,
         idempotency_key: &str,
+        persist_indexes: bool,
     ) -> Result<DaemonIngestResponse> {
         self.ingest_records_in_domain(
             records,
@@ -2328,7 +2432,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             DanglingCitationPolicy::RejectBatch,
-            domain.as_str(),
+            (domain.as_str(), persist_indexes),
         )
     }
 
@@ -2349,8 +2453,14 @@ impl DaemonClient {
         session_id: &str,
         idempotency_key: &str,
         dangling_citation_policy: DanglingCitationPolicy,
-        domain: &str,
+        (domain, persist_indexes): (&str, bool),
     ) -> Result<DaemonIngestResponse> {
+        // A batch that defers its persist is one batch of a long ingest.
+        let timeout = if persist_indexes {
+            CLIENT_OPERATION_TIMEOUT
+        } else {
+            CLIENT_LONG_OPERATION_TIMEOUT
+        };
         self.health()
             .context("daemon health validation failed before ingest")?;
         let body = json!({
@@ -2363,16 +2473,20 @@ impl DaemonClient {
             "payload": {
                 "records": records,
                 "dangling_citation_policy": dangling_citation_policy.as_str(),
+                "persist_indexes": persist_indexes,
             },
         });
         let (status, body) = self.request_with_rotation_retry(
             "POST",
             "/v1/records/ingest",
             Some(body),
-            CLIENT_OPERATION_TIMEOUT,
+            timeout,
             true,
         )?;
         if status != 200 {
+            if DaemonIngestRefused::is_refusal_status(status) {
+                return Err(DaemonIngestRefused { status, body }.into());
+            }
             return Err(anyhow!("daemon ingest failed with HTTP {status}: {body}"));
         }
         let envelope: serde_json::Value =
@@ -2975,7 +3089,7 @@ fn apply_write(
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
         let report =
             ingest_records_with_policy(&all_records, &mut *sink, command.dangling_citation_policy);
-        if report.succeeded > 0 {
+        if report.succeeded > 0 && command.persist_indexes {
             sink.persist_indexes()
                 .map_err(|error| ApiError::internal(error.to_string()))?;
         }
@@ -7028,7 +7142,8 @@ fn validate_evidence_target_domain(id: &str, target_domain: &str) -> WriteResult
 // appear in the same batch are accepted so one request can atomically create a target
 // node and an observation that cites it.
 // For triple resolution, routing_commit is link.target_git_commit.
-// For direct ID with as_of_commit, validates the commit exists as a temporal observation.
+// For direct ID with as_of_commit, validates the commit exists as a temporal observation;
+// without it, a multi-observation target routes to its current observation (issue #560).
 #[allow(clippy::too_many_lines)]
 fn resolve_evidence_target(
     link: &EvidenceLink,
@@ -7086,43 +7201,29 @@ fn resolve_evidence_target(
                 }
             });
             if !commit_found {
-                return Err(ApiError::new(
+                // `field` marks this as a pinned-commit miss rather than a
+                // dangling target ID: the ingest dangling-citation policy only
+                // sees target IDs, so the write applier must refuse this link
+                // itself instead of skipping it (issue #560).
+                let mut error = ApiError::new(
                     ErrorCode::UnresolvedEvidenceTarget,
                     format!(
                         "evidence link target '{id}' has no temporal observation at commit '{commit}'"
                     ),
-                ));
+                );
+                error.field = Some(PINNED_COMMIT_FIELD.to_owned());
+                return Err(error);
             }
             return Ok((id.clone(), Some(commit.clone())));
         }
-        // No as_of_commit — reject if the target has multiple distinct temporal observations
-        // (ambiguous: the edge writer cannot determine which to link to).
-        // Deduplicate by (id, git_commit) so an idempotent re-submission that includes an
-        // already-written temporal node in both the store and the batch is not double-counted.
-        let distinct_temporal_commits: BTreeSet<&str> = store_records
-            .iter()
-            .chain(batch.iter())
-            .filter_map(|r| {
-                if let GraphRecord::Node {
-                    id: nid,
-                    temporal: Some(t),
-                    ..
-                } = r
-                    && nid == id
-                {
-                    Some(t.git_commit.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let temporal_count = distinct_temporal_commits.len();
-        if temporal_count > 1 {
-            return Err(ApiError::bad_request(format!(
-                "evidence link to '{id}' is ambiguous: the target has {temporal_count} temporal observations; supply as_of_commit to select a specific observation"
-            )));
-        }
-        return Ok((id.clone(), None));
+        // No as_of_commit (issue #560): a stable-ID citation of a target with
+        // several temporal observations (every symbol that a scan-history store
+        // saw in more than one commit) routes to the target's CURRENT
+        // observation, the same one `read_back` and `eg query resolve` treat as
+        // the current view. A target with zero or one temporal observation
+        // needs no routing commit.
+        let routing_commit = current_temporal_commit(id, store_records.iter().chain(batch.iter()));
+        return Ok((id.clone(), routing_commit));
     }
     // Triple-based resolution: scan store + batch for matching (path, span, commit).
     // target_span is required to avoid ambiguity for files with multiple path-backed nodes.
@@ -7187,6 +7288,65 @@ fn resolve_evidence_target(
     }
 }
 
+/// `ApiError::field` of the refusal for an `as_of_commit` that the cited
+/// target has no temporal observation at.
+const PINNED_COMMIT_FIELD: &str = "evidence_links[].as_of_commit";
+
+/// The commit of the current temporal observation of `id` among `records`, or
+/// `None` when `id` has fewer than two distinct temporal observations (one
+/// observation, or a non-temporal node, needs no routing commit).
+///
+/// "Current" is the observation with the greatest
+/// `(valid_time, observed_at, git_commit)` key: the same order the embedded
+/// store's read-back index uses to pick a record's latest version, so an
+/// evidence link without `as_of_commit` lands on the observation that
+/// `read_back` and `eg query resolve` show as the current view. Timestamps are
+/// compared as parsed RFC 3339 instants; an unparseable timestamp sorts before
+/// every parseable one, and the commit SHA breaks any remaining tie, so the
+/// choice is deterministic and independent of record order. A symbol that the
+/// newest commit no longer has resolves to its last live observation: deleted
+/// code stays citable.
+fn current_temporal_commit<'a>(
+    id: &str,
+    records: impl Iterator<Item = &'a GraphRecord>,
+) -> Option<String> {
+    type Key<'k> = (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        &'k str,
+    );
+    fn instant(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    }
+    let mut commits: BTreeSet<&str> = BTreeSet::new();
+    let mut current: Option<Key<'a>> = None;
+    for record in records {
+        if let GraphRecord::Node {
+            id: node_id,
+            temporal: Some(t),
+            ..
+        } = record
+            && node_id == id
+        {
+            commits.insert(t.git_commit.as_str());
+            let key = (
+                instant(&t.valid_time),
+                instant(&t.observed_at),
+                t.git_commit.as_str(),
+            );
+            if current.as_ref().is_none_or(|best| key > *best) {
+                current = Some(key);
+            }
+        }
+    }
+    if commits.len() < 2 {
+        return None;
+    }
+    current.map(|(_, _, commit)| commit.to_owned())
+}
+
 // Validates evidence link invariants and synthesizes the required graph Edge records.
 struct ResolvedLink {
     node_id: String,
@@ -7248,6 +7408,33 @@ fn lookup_node_source_kind(
     }
 }
 
+// The bad-request message for an inline evidence link whose source node kind
+// the relation does not allow, or `None` when the kind is allowed. The allowed
+// kinds come from `EdgeLabel::evidence_link_source_kinds` (issue #549).
+fn evidence_link_source_kind_violation(label: EdgeLabel, source_kind: NodeKind) -> Option<String> {
+    let allowed = label.evidence_link_source_kinds()?;
+    if allowed.contains(&source_kind) {
+        return None;
+    }
+    let names: Vec<&str> = allowed.iter().map(|kind| kind.as_str()).collect();
+    let list = match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} or {second}"),
+        [head @ .., last] => format!("{}, or {last}", head.join(", ")),
+    };
+    let article = if list.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        "an"
+    } else {
+        "a"
+    };
+    Some(format!(
+        "evidence link relation '{}' requires {article} {list} source node, not {}",
+        label.as_str(),
+        source_kind.as_str()
+    ))
+}
+
 // Validates source-kind and target-kind constraints per evidence-link relation.
 // `source_kind` is None when the source node cannot be resolved (e.g. a directly
 // submitted edge whose source is not in the current batch or store); source-side
@@ -7259,94 +7446,12 @@ fn validate_evidence_endpoint_constraints(
     target_kind: Option<NodeKind>,
     target_id: &str,
 ) -> WriteResult<()> {
-    // Source-side constraints.
-    match label {
-        EdgeLabel::Observes | EdgeLabel::ExplainsChange => {
-            if let Some(sk) = source_kind
-                && sk != NodeKind::Observation
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires an Observation source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ValidatedBy => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::Observation | NodeKind::Decision | NodeKind::AgentRun
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires an Observation, Decision, or legacy AgentRun source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ProducedPatch => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::FileEdit | NodeKind::AgentTurn | NodeKind::AgentRun
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a FileEdit, AgentTurn, or legacy AgentRun source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ProducedEvidence => {
-            if let Some(sk) = source_kind
-                && sk != NodeKind::ToolCall
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a ToolCall source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::TouchedFile => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::FileEdit
-                        | NodeKind::ToolCall
-                        | NodeKind::CommandRun
-                        | NodeKind::TestRun
-                        | NodeKind::CIStatus
-                        | NodeKind::PatchArtifact
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a FileEdit, ToolCall, CommandRun, TestRun, CIStatus, or PatchArtifact source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        // FAILED_ON: supported from TestRun, CIStatus (verification), and Failure (agent_memory).
-        EdgeLabel::FailedOn => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::TestRun | NodeKind::CIStatus | NodeKind::Failure
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation 'FAILED_ON' requires a TestRun, CIStatus, or \
-                     Failure source node; got source kind {}",
-                    sk.as_str()
-                )));
-            }
-        }
-        // TouchedFile, MentionsSymbol, and all other labels: any agent-memory source kind is permitted.
-        _ => {}
+    // Source-side constraints, read from the one table `eg validate` also
+    // reads (issue #549), so the offline gate and this one cannot drift.
+    if let Some(sk) = source_kind
+        && let Some(message) = evidence_link_source_kind_violation(label, sk)
+    {
+        return Err(ApiError::bad_request(message));
     }
     // Target-side constraints.
     let target_kind_str =
@@ -8118,7 +8223,15 @@ fn validate_and_synthesize_evidence_edges(
                     let (target_id, routing_commit) =
                         match resolve_evidence_target(link, &sink_guard, records) {
                             Ok(resolved) => resolved,
-                            Err(e) if e.code == ErrorCode::UnresolvedEvidenceTarget => {
+                            // A pinned `as_of_commit` the target has no
+                            // observation at is invisible to that policy
+                            // (the target ID itself is live), so skipping it
+                            // would persist the observation with the citation
+                            // silently unlinked (issue #560): refuse it.
+                            Err(e)
+                                if e.code == ErrorCode::UnresolvedEvidenceTarget
+                                    && e.field.as_deref() != Some(PINNED_COMMIT_FIELD) =>
+                            {
                                 continue;
                             }
                             Err(e) => return Err(e),
@@ -8393,7 +8506,10 @@ fn has_ambiguous_recovery_keys(records: &[GraphRecord]) -> bool {
     false
 }
 
-fn recovery_key(record: &GraphRecord) -> String {
+/// The key under which the daemon refuses two records of one request
+/// (`validate_unique_recovery_keys`). A feed that splits a batch into
+/// requests keeps every key once per request.
+pub(crate) fn recovery_key(record: &GraphRecord) -> String {
     match record {
         GraphRecord::Node {
             id,
@@ -9368,12 +9484,13 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         Ok(policy) => policy,
         Err(response) => return response,
     };
-    match enqueue_write(
+    match enqueue_write_with_persist(
         state,
         scoped_key,
         payload.records,
         &request_id,
         citation_policy,
+        payload.persist_indexes.unwrap_or(true),
     ) {
         Ok(response) => HttpResponse::success(Some(&request_id), 200, json!(response)),
         Err(error) => HttpResponse::error_with_id(&request_id, error),
@@ -14007,6 +14124,26 @@ fn enqueue_write(
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
 ) -> WriteResult {
+    enqueue_write_with_persist(
+        state,
+        idempotency_key,
+        records,
+        request_id,
+        dangling_citation_policy,
+        true,
+    )
+}
+
+/// Enqueues a write like [`enqueue_write`], and says whether the write
+/// persists the store indexes after it commits.
+fn enqueue_write_with_persist(
+    state: &ServerState,
+    idempotency_key: String,
+    records: Vec<GraphRecord>,
+    request_id: &str,
+    dangling_citation_policy: DanglingCitationPolicy,
+    persist_indexes: bool,
+) -> WriteResult {
     let payload_hash =
         records_hash(&records).map_err(|error| ApiError::internal(error.to_string()))?;
     let (response_tx, response_rx) = mpsc::channel();
@@ -14015,6 +14152,7 @@ fn enqueue_write(
         payload_hash,
         records,
         dangling_citation_policy,
+        persist_indexes,
         response_tx,
     };
     // Count the in-flight write before the worker can observe it, so the
@@ -15063,6 +15201,63 @@ mod tests {
     use super::*;
     use crate::adapters::ingest_records;
 
+    // ── Inline evidence-link source kinds (issue #549) ──────────────────────
+
+    #[test]
+    fn decision_may_carry_observes_and_explains_change() {
+        for label in [EdgeLabel::Observes, EdgeLabel::ExplainsChange] {
+            assert_eq!(
+                evidence_link_source_kind_violation(label, NodeKind::Decision),
+                None,
+                "{} must accept a Decision source",
+                label.as_str()
+            );
+            let target = if label == EdgeLabel::Observes {
+                Some(NodeKind::Symbol)
+            } else {
+                Some(NodeKind::Commit)
+            };
+            assert!(
+                validate_evidence_endpoint_constraints(
+                    Some(NodeKind::Decision),
+                    label,
+                    target,
+                    "t"
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn observes_from_a_wrong_source_names_every_allowed_kind() {
+        assert_eq!(
+            evidence_link_source_kind_violation(EdgeLabel::Observes, NodeKind::AgentTurn)
+                .as_deref(),
+            Some(
+                "evidence link relation 'OBSERVES' requires an Observation or Decision \
+                 source node, not AgentTurn"
+            )
+        );
+        assert_eq!(
+            evidence_link_source_kind_violation(EdgeLabel::ProducedEvidence, NodeKind::Decision)
+                .as_deref(),
+            Some(
+                "evidence link relation 'PRODUCED_EVIDENCE' requires a ToolCall source node, \
+                 not Decision"
+            )
+        );
+        assert!(
+            validate_evidence_endpoint_constraints(
+                Some(NodeKind::AgentTurn),
+                EdgeLabel::Observes,
+                Some(NodeKind::Symbol),
+                "t"
+            )
+            .is_err()
+        );
+    }
+
     /// Builds a same-id (`n:task`) Task record batch from a forward sequence of
     /// per-record importer attributions: `Some(kind)` mints a Task carrying that
     /// `source_kind`, `None` mints a same-id Task with none (issue #369).
@@ -15656,6 +15851,7 @@ mod tests {
             payload_hash,
             records: vec![record],
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         };
 
@@ -16238,6 +16434,7 @@ mod tests {
                 payload_hash: records_hash(std::slice::from_ref(&record))?,
                 records: vec![record.clone()],
                 dangling_citation_policy: DanglingCitationPolicy::default(),
+                persist_indexes: true,
                 response_tx,
             };
             let response = apply_write(&command, &sink, &idempotency)
@@ -16305,6 +16502,7 @@ mod tests {
                 payload_hash: records_hash(&records)?,
                 records: records.clone(),
                 dangling_citation_policy: DanglingCitationPolicy::default(),
+                persist_indexes: true,
                 response_tx,
             };
             let response = apply_write(&command, &sink, &idempotency)
@@ -16359,6 +16557,21 @@ mod tests {
         Ok((state, write_tx, write_rx))
     }
 
+    #[test]
+    fn an_ingest_payload_persists_its_indexes_unless_it_defers() {
+        let plain: IngestPayload = serde_json::from_value(json!({"records": []})).unwrap();
+        assert_eq!(plain.persist_indexes, None);
+        let deferred: IngestPayload =
+            serde_json::from_value(json!({"records": [], "persist_indexes": false})).unwrap();
+        assert_eq!(deferred.persist_indexes, Some(false));
+        assert!(
+            serde_json::from_value::<IngestPayload>(
+                json!({"records": [], "persist_indexes": "no"})
+            )
+            .is_err()
+        );
+    }
+
     fn dummy_write_command() -> WriteCommand {
         let (response_tx, _response_rx) = mpsc::channel();
         WriteCommand {
@@ -16366,6 +16579,7 @@ mod tests {
             payload_hash: "queue-filler-hash".to_owned(),
             records: Vec::new(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         }
     }
@@ -16984,6 +17198,7 @@ mod tests {
             payload_hash,
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         })
     }
@@ -18894,5 +19109,88 @@ mod tests {
             envelope["error"]["details"]["differing_fields"],
             json!(["name"])
         );
+    }
+
+    // ── current_temporal_commit (issue #560) ─────────────────────────────────
+
+    const MULTI_COMMIT_ID: &str =
+        "codegraph:v1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn temporal_symbol(id: &str, commit: &str, valid_time: &str) -> GraphRecord {
+        serde_json::from_value(json!({
+            "record_type": "node",
+            "id": id,
+            "kind": "Symbol",
+            "schema_version": 1,
+            "summary": "issue 560 fixture",
+            "user_context": {},
+            "name": "alpha",
+            "temporal": {
+                "git_commit": commit,
+                "git_parent_commits": [],
+                "valid_time": valid_time,
+                "observed_at": valid_time
+            },
+        }))
+        .expect("fixture must deserialize")
+    }
+
+    #[test]
+    fn current_temporal_commit_picks_the_newest_observation_in_any_order() {
+        let c1 = temporal_symbol(MULTI_COMMIT_ID, "c1", "2026-01-01T00:00:00Z");
+        let c2 = temporal_symbol(MULTI_COMMIT_ID, "c2", "2026-01-02T00:00:00Z");
+        let other = temporal_symbol(
+            "codegraph:v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "c9",
+            "2027-01-01T00:00:00Z",
+        );
+        let forward = [c1.clone(), c2.clone(), other.clone()];
+        let backward = [other, c2, c1];
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, forward.iter()),
+            Some("c2".to_owned())
+        );
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, backward.iter()),
+            Some("c2".to_owned()),
+            "the choice must not depend on record order"
+        );
+    }
+
+    #[test]
+    fn current_temporal_commit_compares_instants_not_strings() {
+        // 01:00+02:00 is 23:00Z the day before: earlier than c1 despite the
+        // lexically larger string.
+        let c1 = temporal_symbol(MULTI_COMMIT_ID, "c1", "2026-01-01T00:00:00Z");
+        let c2 = temporal_symbol(MULTI_COMMIT_ID, "c2", "2026-01-01T01:00:00+02:00");
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [c1, c2].iter()),
+            Some("c1".to_owned())
+        );
+    }
+
+    #[test]
+    fn current_temporal_commit_breaks_time_ties_by_commit() {
+        let a = temporal_symbol(MULTI_COMMIT_ID, "aaa", "2026-01-01T00:00:00Z");
+        let b = temporal_symbol(MULTI_COMMIT_ID, "bbb", "2026-01-01T00:00:00Z");
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [b.clone(), a.clone()].iter()),
+            Some("bbb".to_owned())
+        );
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [a, b].iter()),
+            Some("bbb".to_owned())
+        );
+    }
+
+    #[test]
+    fn current_temporal_commit_needs_no_routing_for_one_observation() {
+        let c1 = temporal_symbol(MULTI_COMMIT_ID, "c1", "2026-01-01T00:00:00Z");
+        // The same observation twice (store + retry batch) is still one.
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [c1.clone(), c1].iter()),
+            None
+        );
+        assert_eq!(current_temporal_commit(MULTI_COMMIT_ID, [].iter()), None);
     }
 }

@@ -47,15 +47,8 @@ pub(crate) fn query_near_clones_cmd(
     );
     let (corpus_mode, corpus_mode_source, head_view) =
         resolve_current_state_corpus(records, index, false, at_head, all_history)?;
-    // `head_view` keeps every version of an ID that has a HEAD version;
-    // collapse to the HEAD-stamped versions themselves (as load-bearing does).
-    let head_versions: Option<Vec<GraphRecord>> = head_view.as_deref().map(|view| {
-        query::head_current_versions(view, index)
-            .into_iter()
-            .cloned()
-            .collect()
-    });
-    let corpus: &[GraphRecord] = head_versions.as_deref().unwrap_or(records);
+    // `head_view` holds one HEAD observation per live id (issue #558).
+    let corpus: &[GraphRecord] = head_view.as_deref().unwrap_or(records);
 
     if families {
         return match query::near_clone_families(corpus, index, options) {
@@ -95,7 +88,7 @@ pub(crate) fn query_near_clones_cmd(
 }
 
 /// Prints one JSON line: the corpus disclosure, then the flattened answer.
-fn print_corpus_json<T: serde::Serialize>(
+pub(super) fn print_corpus_json<T: serde::Serialize>(
     answer: &T,
     corpus_mode: &str,
     corpus_mode_source: &str,
@@ -117,13 +110,13 @@ fn print_corpus_json<T: serde::Serialize>(
         corpus_disclaimer,
         answer,
     })
-    .context("failed to serialize near-clones answer")?;
+    .context("failed to serialize clone-lane answer")?;
     println!("{output}");
     Ok(())
 }
 
 /// Prints the typed error envelope and exits with its code.
-fn exit_with(err: query::NearClonesError) -> Result<()> {
+pub(super) fn exit_with(err: query::NearClonesError) -> Result<()> {
     let envelope = serde_json::json!({
         "ok": false,
         "error": { "code": err.code(), "message": err.to_string() },
@@ -133,7 +126,7 @@ fn exit_with(err: query::NearClonesError) -> Result<()> {
 }
 
 /// Cites one member as `name @ path:start-end (N tokens)`, sanitized.
-fn member_handle(m: &query::NearCloneMember) -> String {
+pub(super) fn member_handle(m: &query::NearCloneMember) -> String {
     format!(
         "{} @ {}:{}-{} ({} tokens)",
         crate::embeddings::sanitized_handle(&m.qualified_name),

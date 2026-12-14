@@ -19,17 +19,9 @@ pub(crate) fn query_drift_reach_cmd(
 ) -> Result<()> {
     let (corpus_mode, corpus_mode_source, head_view) =
         resolve_current_state_corpus(records, index, false, at_head, all_history)?;
-    // `head_view` drops IDs with no HEAD version but keeps every version of the
-    // IDs that survive, and the caller walk keeps the LAST version per ID — so
-    // a non-HEAD version written later would speak for the symbol (its span,
-    // its name). Collapse to the HEAD-stamped versions themselves.
-    let head_versions: Option<Vec<GraphRecord>> = head_view.as_deref().map(|view| {
-        query::head_current_versions(view, index)
-            .into_iter()
-            .cloned()
-            .collect()
-    });
-    let walk_records: &[GraphRecord] = head_versions.as_deref().unwrap_or(records);
+    // `head_view` already holds one HEAD observation per live id (issue #558),
+    // so no non-HEAD version can speak for a symbol's span or name.
+    let walk_records: &[GraphRecord] = head_view.as_deref().unwrap_or(records);
     let (mode, source, disclaimer) = (
         corpus_mode.as_str(),
         corpus_mode_source.as_str(),

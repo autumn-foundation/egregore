@@ -1,7 +1,7 @@
 //! MCP server for Egregore tools — issue #53.
 //!
 //! Implements the Model Context Protocol using the [`rmcp`] crate and exposes
-//! eight read-only tools backed by the existing daemon query, symbol-context,
+//! ten read-only tools backed by the existing daemon query, symbol-context,
 //! task-evidence, failure-history, and semantic-search contracts, plus one
 //! write tool:
 //!
@@ -18,6 +18,9 @@
 //!   vector index (issue #182). Reuses the daemon's `semantic_search` verb and
 //!   the issue #104 embedding-compatibility gate, so per-match fields and the
 //!   ranked order are identical to `eg query semantic`.
+//! - **`browse_nodes`** and **`node_neighbors`** — browse the nodes of the
+//!   store and the edges of one node, for the index explorer of zerg
+//!   (`crate::explore`).
 //! - **`record_observation`** — records an evidence-backed agent observation
 //!   into the `agent_memory` domain (issue #183). The first write tool on this
 //!   transport: it enforces the same provenance contract as
@@ -171,6 +174,13 @@ pub struct RecordObservationEvidenceTarget {
     /// Domain of the cited record: `codegraph` or `verification`
     /// (must be non-empty).
     pub target_domain: Option<String>,
+    /// Optional Git commit SHA that pins the citation to the target's
+    /// observation at that commit (issue #560). When absent, a target that a
+    /// `scan-history` store holds at several commits is cited at its current
+    /// observation. A commit the target has no observation at is rejected
+    /// with `write_rejected`.
+    #[serde(default)]
+    pub as_of_commit: Option<String>,
 }
 
 /// Parameters for the `record_observation` write tool (issue #183).
@@ -288,6 +298,43 @@ pub struct BlastRadiusArgs {
     pub repo_path: Option<String>,
 }
 
+/// Arguments for the `browse_nodes` tool (the index explorer of zerg).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct BrowseNodesArgs {
+    /// Case-insensitive substring of the record id, name, path or title.
+    pub text: Option<String>,
+    /// Node kind as the store spells it (`Symbol`, `File`, `Observation`, ...).
+    pub kind: Option<String>,
+    /// Domain (`codegraph`, `agent_memory`, `project`, `log`, ...).
+    pub domain: Option<String>,
+    /// Restrict to one repository (record ID or display handle).
+    pub repo: Option<String>,
+    /// Start the page after this record ID (the `next_after` of a page).
+    pub after: Option<String>,
+    /// Page size; default 50, clamped to 1..=200.
+    pub limit: Option<u64>,
+    /// `AletheiaDB` data directory (default: the server's configured store).
+    pub data_dir: Option<String>,
+    /// Working-tree path the store freshness verdict is computed against
+    /// (default: the MCP server's current directory).
+    pub repo_path: Option<String>,
+}
+
+/// Arguments for the `node_neighbors` tool (the index explorer of zerg).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct NodeNeighborsArgs {
+    /// The record ID of the node.
+    #[serde(default)]
+    pub id: String,
+    /// Edges per direction; default 100, clamped to 1..=500.
+    pub limit: Option<u64>,
+    /// `AletheiaDB` data directory (default: the server's configured store).
+    pub data_dir: Option<String>,
+    /// Working-tree path the store freshness verdict is computed against
+    /// (default: the MCP server's current directory).
+    pub repo_path: Option<String>,
+}
+
 /// Parameters for the `record_failure` write tool (ADR 0008).
 ///
 /// Wraps `eg write failure`: a reserved failure kind, a redacted
@@ -384,6 +431,20 @@ impl EgregoreMcpServer {
         opt_data_dir(requested, &self.default_data_dir)
     }
 
+    /// Every current record of the store at `data_dir`, through its daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `daemon_not_running` or `daemon_stale` envelope.
+    fn read_records(data_dir: &Path) -> Result<Vec<GraphRecord>, Value> {
+        let client = DaemonClient::from_data_dir(data_dir)
+            .map_err(|error| daemon_error(&error.to_string()))?;
+        client
+            .get_all_records()
+            .map(|(records, _unknown, _ts)| records)
+            .map_err(|error| daemon_error(&error.to_string()))
+    }
+
     /// The working tree a freshness verdict reads: the argument over stdio,
     /// the pinned tree under `eg serve`.
     fn repo_path_for(&self, requested: Option<&str>) -> PathBuf {
@@ -464,9 +525,7 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
                 serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
             }
-            Err(error) => {
-                serde_json::to_string(&write_failed_error(&error.to_string())).unwrap_or_default()
-            }
+            Err(error) => serde_json::to_string(&ingest_error_payload(&error)).unwrap_or_default(),
         }
     }
 }
@@ -981,9 +1040,7 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
                 serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
             }
-            Err(error) => {
-                serde_json::to_string(&write_failed_error(&error.to_string())).unwrap_or_default()
-            }
+            Err(error) => serde_json::to_string(&ingest_error_payload(&error)).unwrap_or_default(),
         }
     }
 
@@ -1214,6 +1271,68 @@ impl EgregoreMcpServer {
         serde_json::to_string(&payload).unwrap_or_default()
     }
 
+    /// Lists the live nodes of the store that match a text, a kind, a
+    /// domain and a repository, a page at a time, with the counts of each
+    /// kind and domain. The read side of the zerg index explorer.
+    #[tool(description = "Browse the nodes of the store: give any of `text` \
+            (case-insensitive substring of the id, name, path or title), \
+            `kind`, `domain` and `repo`. Returns one page of node rows \
+            sorted by record ID (`limit`, default 50, at most 200), \
+            `next_after` to pass as `after` for the next page, the `total` \
+            match count, the counts of each kind and domain among the nodes \
+            that match the text and repo, and every repository of the \
+            store. The latest write of each id wins and a tombstoned id is \
+            gone. `outcome` is `no_match` when nothing matches. Rows are \
+            leads; the domain says how far to trust each one.")]
+    #[must_use]
+    pub fn browse_nodes(&self, Parameters(args): Parameters<BrowseNodesArgs>) -> String {
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
+        let records = match Self::read_records(&data_dir) {
+            Ok(records) => records,
+            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
+        };
+        let mut payload = crate::explore::browse_nodes(
+            &records,
+            &crate::explore::BrowseQuery {
+                text: args.text.as_deref(),
+                kind: args.kind.as_deref(),
+                domain: args.domain.as_deref(),
+                repo: args.repo.as_deref(),
+                after: args.after.as_deref(),
+                limit: args.limit,
+            },
+        );
+        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
+        serde_json::to_string(&payload).unwrap_or_default()
+    }
+
+    /// Returns one node, its fields, and the edges in and out of it with a
+    /// row for the node at the other end. The read side of the zerg index
+    /// explorer.
+    #[tool(description = "One node of the store by record `id`: its row, \
+            its fields (strings control-sanitized, free text capped), and \
+            the edges in and out of it, each with its label and a row for \
+            the node at the other end (`missing: true` when that node is \
+            gone). At most `limit` edges per direction (default 100, at \
+            most 500); `counts` and `labels` cover every edge. Errors use \
+            the stable envelope (no_match, missing_argument).")]
+    #[must_use]
+    pub fn node_neighbors(&self, Parameters(args): Parameters<NodeNeighborsArgs>) -> String {
+        if args.id.trim().is_empty() {
+            return serde_json::to_string(&missing_argument_error("id")).unwrap_or_default();
+        }
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
+        let records = match Self::read_records(&data_dir) {
+            Ok(records) => records,
+            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
+        };
+        let mut payload = crate::explore::node_neighbors(&records, &args.id, args.limit);
+        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
+        serde_json::to_string(&payload).unwrap_or_default()
+    }
+
     /// Records a live-authored failure into the `agent_memory` domain
     /// (ADR 0008), with the same rules as `eg write failure`.
     #[tool(description = "Records a failed attempt into the agent_memory \
@@ -1306,7 +1425,7 @@ impl ServerHandler for EgregoreMcpServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("egregore", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
-                "Egregore knowledge graph tools: eight read-only evidence-query, \
+                "Egregore knowledge graph tools: ten read-only evidence-query, browse, \
                 temporal-lookup, blast-radius, and semantic-search tools plus three \
                 write tools, `record_observation`, `record_failure` and \
                 `record_decision`, which record evidence-backed agent claims \
@@ -3508,7 +3627,11 @@ fn record_observation_evidence_link(
         target_domain: target_domain.to_owned(),
         relation: relation.to_owned(),
         confidence: confidence.to_string(),
-        as_of_commit: None,
+        as_of_commit: match target.as_of_commit.as_deref() {
+            None => None,
+            Some(commit) if !commit.is_empty() => Some(commit.to_owned()),
+            Some(_) => return Err(ProvenanceError::invalid("evidence.as_of_commit")),
+        },
         target_repo_relative_path: None,
         target_span: None,
         target_git_commit: None,
@@ -3550,6 +3673,19 @@ fn write_rejected_error(detail: &str) -> Value {
             "detail": detail,
         }
     })
+}
+
+/// Maps an ingest error to the write envelope: a batch the daemon refused on
+/// its merits is `write_rejected` (issue #560; nothing was persisted and a
+/// retry gets the same answer), anything else is a `write_failed` transport
+/// failure.
+fn ingest_error_payload(error: &anyhow::Error) -> Value {
+    error
+        .downcast_ref::<crate::daemon::DaemonIngestRefused>()
+        .map_or_else(
+            || write_failed_error(&error.to_string()),
+            |refused| write_rejected_error(&refused.detail()),
+        )
 }
 
 /// Structured error for a write that failed in transport (daemon unreachable
@@ -3597,5 +3733,53 @@ fn domain_category(domain: &str) -> &'static str {
         "user_context" => "User Context",
         "log" => "Runtime Observations",
         _ => "Unknown Domain",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_refusal_maps_to_write_rejected_with_the_daemon_message() {
+        let refused = crate::daemon::DaemonIngestRefused {
+            status: 400,
+            body: r#"{"error":{"code":"bad_request","message":"evidence link target 'codegraph:v1:x' is not a node record"}}"#.to_owned(),
+        };
+        let payload = ingest_error_payload(&anyhow::Error::new(refused));
+        assert_eq!(payload["error"]["code"], "write_rejected");
+        assert_eq!(
+            payload["error"]["detail"],
+            "evidence link target 'codegraph:v1:x' is not a node record"
+        );
+    }
+
+    #[test]
+    fn daemon_refusal_survives_added_context() {
+        let refused = crate::daemon::DaemonIngestRefused {
+            status: 409,
+            body: "not json".to_owned(),
+        };
+        let error = anyhow::Error::new(refused).context("while recording");
+        let payload = ingest_error_payload(&error);
+        assert_eq!(payload["error"]["code"], "write_rejected");
+        assert_eq!(payload["error"]["detail"], "not json");
+    }
+
+    #[test]
+    fn transport_failure_stays_write_failed() {
+        let payload = ingest_error_payload(&anyhow::anyhow!("daemon ingest failed with HTTP 503"));
+        assert_eq!(payload["error"]["code"], "write_failed");
+    }
+
+    #[test]
+    fn refusal_statuses_exclude_auth_and_server_failures() {
+        use crate::daemon::DaemonIngestRefused;
+        for status in [400, 409, 422] {
+            assert!(DaemonIngestRefused::is_refusal_status(status), "{status}");
+        }
+        for status in [401, 403, 404, 408, 429, 500, 503] {
+            assert!(!DaemonIngestRefused::is_refusal_status(status), "{status}");
+        }
     }
 }

@@ -252,7 +252,10 @@ for malformed input, as a top-level `error` (exit 1):
 
 1. **Current-tree scans** (`scan`): `valid_time` is set to the wall-clock instant of the
    scan with `valid_time_source: "inferred_from_transaction_time"`.  This is a best-effort
-   approximation; it is not cryptographically anchored to a commit.
+   approximation; it is not cryptographically anchored to a commit.  In an embedded
+   store, a later scan or refresh that finds the node unchanged does not write it again
+   (issue #553), so the stored `valid_time` is the instant the node was **first**
+   recorded with its current content, not the latest scan's.
 
 2. **History scans** (`scan-history`): `valid_time` is set from the Git commit's committer
    date with `valid_time_source: "git_commit_committer_date"`.  This is reproducible and
