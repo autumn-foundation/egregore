@@ -28,7 +28,7 @@ One JSON object per line. A blank line is skipped.
 | `code.path` | string | with `line` | A relative path, 1 to 256 characters, no `..`, no leading `/`. |
 | `code.line` | integer | with `path` | 1 or more. |
 | `code.function` | string | alone | 1 to 200 printable ASCII characters. |
-| `hour` | RFC 3339 | yes | Floored to the hour, UTC. |
+| `hour` | RFC 3339 | yes | Floored to the hour, UTC, spelled `YYYY-MM-DDTHH:00:00Z` only. Another spelling of the same hour is refused, because the hour is part of the bucket id. |
 | `count` | integer | yes | 1 or more. |
 | `errors` | integer | no | 0 to `count`. Absent means 0. |
 | `error_kinds` | array | no | At most 16 codes, each 1 to 64 of `a-z`, `0-9`, `_`, `.`, `-`. |

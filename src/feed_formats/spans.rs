@@ -130,14 +130,12 @@ fn code_of(line: usize, code: Option<&CodeLine>) -> Result<Option<SpanCode>, Fee
     }
 }
 
-/// Whether `value` is an RFC 3339 UTC time on the hour.
+/// Whether `value` is an RFC 3339 UTC time on the hour, in its one
+/// canonical spelling `YYYY-MM-DDTHH:00:00Z`. The hour is part of the bucket
+/// id, so two spellings of one hour must not make two buckets.
 fn hour_ok(value: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(value).is_ok_and(|at| {
-        use chrono::Timelike as _;
-        at.offset().local_minus_utc() == 0
-            && at.minute() == 0
-            && at.second() == 0
-            && at.nanosecond() == 0
+        at.offset().local_minus_utc() == 0 && at.format("%Y-%m-%dT%H:00:00Z").to_string() == value
     })
 }
 
