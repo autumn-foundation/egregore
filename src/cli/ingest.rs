@@ -470,7 +470,7 @@ fn ingest_daemon_batched(
     let mut index = 0_usize;
     let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
         // A batch that spans several record-ID domains goes as one request
-        // per domain (issue #559), keyed `<key>:batch:<n>:<domain>`.
+        // per domain (issue #559), keyed `<key>:batch:<n>:<group>`.
         let key = batch_idempotency_key(idempotency_key, index);
         let outcome = client
             .ingest_records_by_domain(
@@ -554,7 +554,7 @@ fn finish_daemon_ingest(
     for (domain, records) in &outcome.unsent {
         eprintln!(
             "not sent: {records} {} records, after a refused record",
-            domain.as_str()
+            domain.group_name()
         );
     }
     anyhow::bail!("ingest failed for {} records", total.failed);

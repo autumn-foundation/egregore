@@ -438,9 +438,10 @@ domain it names, and the CLI used to send every record as `codegraph`, so no
 agent-memory, log, verification, artifact, project, semantic, or user-context record
 could reach a daemon-served store from `eg ingest` (the documented remedy for
 `store_contended`). The client now splits the graph by record-ID prefix and sends one
-request per domain, code graph first and agent memory after the domains it cites. A
+request per domain, code graph first, then agent sessions (a `PatchArtifact` names
+its producer session), and the rest of agent memory after the domains it cites. A
 single-domain graph keeps the caller's key; a mixed one keys each request
-`<key>:<domain>` (on the batched path `<key>:batch:<n>:<domain>`). An unknown prefix is
+`<key>:<group>` (on the batched path `<key>:batch:<n>:<group>`; the group is the domain name, or `agent_sessions`). An unknown prefix is
 refused before anything is sent; a refused record stops the domains after it, each
 reported as `not sent`. Daemon-made project edges are left out and counted in
 `skipped_daemon_synthesized_edges`. A mixed graph is no longer one atomic request: the

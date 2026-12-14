@@ -2185,20 +2185,26 @@ impl FeedDomain {
     }
 }
 
-/// The ingest domain of a record that `eg ingest --adapter daemon` sends,
-/// named by the prefix of its record ID (issue #559).
+/// The ingest request group of a record that `eg ingest --adapter daemon`
+/// sends, named by the prefix of its record ID (issue #559).
 ///
 /// The daemon checks every record of an ingest request against the one
 /// domain the request names, so the CLI sends each domain of a graph in its
 /// own request. The variants are declared in send order, which the derived
-/// `Ord` follows: the code graph first, then the domains that agent memory
-/// cites (verification, artifact, project, semantic, log), then agent
-/// memory, then user context. A record that cites a record of an earlier
-/// domain in the same graph then finds its target already written.
+/// `Ord` follows: the code graph first; then the agents and sessions of
+/// agent memory, which a `PatchArtifact` names as its producer; then the
+/// domains that agent memory cites (verification, artifact, project,
+/// semantic, log); then the rest of agent memory; then user context. A
+/// record that cites a record of an earlier group in the same graph then
+/// finds its target already written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IngestDomain {
     /// `codegraph:` records.
     Codegraph,
+    /// The `Agent` and `AgentSession` nodes and `SESSION_OF` edges of
+    /// agent memory (`agent_memory:v1:`), sent under domain
+    /// `agent_memory` ahead of the domains that name a producer session.
+    AgentSessions,
     /// `verification:v1:` records.
     Verification,
     /// `artifact:v1:` records.
@@ -2209,16 +2215,17 @@ pub enum IngestDomain {
     Semantic,
     /// `log:v<N>:` records.
     Log,
-    /// `agent_memory:v1:` records.
+    /// The other `agent_memory:v1:` records.
     AgentMemory,
     /// `user_context:v1:` records.
     UserContext,
 }
 
 impl IngestDomain {
-    /// Every domain, in send order.
-    pub const ALL: [Self; 8] = [
+    /// Every group, in send order.
+    pub const ALL: [Self; 9] = [
         Self::Codegraph,
+        Self::AgentSessions,
         Self::Verification,
         Self::Artifact,
         Self::Project,
@@ -2229,11 +2236,35 @@ impl IngestDomain {
     ];
 
     /// The domain whose ID prefix `id` carries, if the daemon ingests it.
+    /// An `agent_memory:v1:` ID answers [`Self::AgentMemory`]; only
+    /// [`Self::of_record`] tells the agents and sessions apart.
     #[must_use]
     pub fn of_id(id: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
+            .filter(|domain| *domain != Self::AgentSessions)
             .find(|domain| record_id_matches_domain(id, domain.as_str()))
+    }
+
+    /// The request group `record` goes in, if the daemon ingests its domain.
+    #[must_use]
+    pub fn of_record(record: &GraphRecord) -> Option<Self> {
+        let domain = Self::of_id(record.id())?;
+        let is_session_record = matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Agent | NodeKind::AgentSession,
+                ..
+            } | GraphRecord::Edge {
+                label: EdgeLabel::SessionOf,
+                ..
+            }
+        );
+        Some(if domain == Self::AgentMemory && is_session_record {
+            Self::AgentSessions
+        } else {
+            domain
+        })
     }
 
     /// The domain name the daemon takes.
@@ -2241,6 +2272,7 @@ impl IngestDomain {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Codegraph => "codegraph",
+            Self::AgentSessions => "agent_memory",
             Self::Verification => "verification",
             Self::Artifact => "artifact",
             Self::Project => "project",
@@ -2248,6 +2280,16 @@ impl IngestDomain {
             Self::Log => "log",
             Self::AgentMemory => "agent_memory",
             Self::UserContext => "user_context",
+        }
+    }
+
+    /// The name of the group in its idempotency key and in diagnostics:
+    /// the domain name, except `agent_sessions` for [`Self::AgentSessions`].
+    #[must_use]
+    pub const fn group_name(self) -> &'static str {
+        match self {
+            Self::AgentSessions => "agent_sessions",
+            other => other.as_str(),
         }
     }
 }
@@ -2301,7 +2343,7 @@ pub fn group_records_by_domain(
             synthesized_project_edges += 1;
             continue;
         }
-        let domain = IngestDomain::of_id(record.id()).ok_or_else(|| UnknownIngestDomain {
+        let domain = IngestDomain::of_record(record).ok_or_else(|| UnknownIngestDomain {
             record_id: sanitize_record_id_for_message(record.id()),
         })?;
         groups.entry(domain).or_default().push(record);
@@ -2334,7 +2376,7 @@ fn sanitize_record_id_for_message(id: &str) -> String {
 #[must_use]
 pub fn domain_idempotency_key(key: &str, domain: IngestDomain, domains: usize) -> String {
     if domains > 1 {
-        format!("{key}:{}", domain.as_str())
+        format!("{key}:{}", domain.group_name())
     } else {
         key.to_owned()
     }
@@ -2370,8 +2412,10 @@ impl DaemonIngestResponse {
         }
     }
 
-    /// Adds the counts of `other` into `self`. `idempotent` stays true only
-    /// while every added response was a replay.
+    /// Adds the counts and failures of `other` into `self`. `idempotent`
+    /// stays true only while every added response was a replay. The record
+    /// IDs of `other` are dropped: a streamed ingest adds up one response
+    /// per batch, and keeping every ID would grow with the whole graph.
     pub fn absorb(&mut self, other: Self) {
         self.attempted += other.attempted;
         self.succeeded += other.succeeded;
@@ -2380,7 +2424,6 @@ impl DaemonIngestResponse {
         self.unchanged += other.unchanged;
         self.idempotent &= other.idempotent;
         self.failures.extend(other.failures);
-        self.record_ids.extend(other.record_ids);
     }
 }
 
@@ -2571,13 +2614,13 @@ impl DaemonClient {
                 )
                 .with_context(|| {
                     let written: Vec<&str> =
-                        outcome.sent.iter().map(|sent| sent.as_str()).collect();
+                        outcome.sent.iter().map(|sent| sent.group_name()).collect();
                     if written.is_empty() {
-                        format!("daemon ingest of {} records failed", domain.as_str())
+                        format!("daemon ingest of {} records failed", domain.group_name())
                     } else {
                         format!(
                             "daemon ingest of {} records failed; already written: {}",
-                            domain.as_str(),
+                            domain.group_name(),
                             written.join(", ")
                         )
                     }
@@ -19291,7 +19334,65 @@ mod tests {
         }
         assert_eq!(IngestDomain::of_id("mystery:v1:aa"), None);
         assert_eq!(IngestDomain::of_id(""), None);
-        assert_eq!(IngestDomain::ALL.len(), cases.len());
+        // Every domain once, plus the agent-session group of agent memory.
+        assert_eq!(IngestDomain::ALL.len(), cases.len() + 1);
+    }
+
+    #[test]
+    fn agent_sessions_go_before_the_artifacts_that_name_them() {
+        // A `PatchArtifact` names its producer `AgentSession`, which the
+        // daemon looks up in the request or the store, so `eg write
+        // artifact` output (session + artifact in one file) needs the
+        // sessions sent first; the rest of agent memory still goes late.
+        let mut session = domain_probe_node("agent_memory:v1:session");
+        if let GraphRecord::Node { kind, .. } = &mut session {
+            *kind = NodeKind::AgentSession;
+        }
+        let mut agent = domain_probe_node("agent_memory:v1:agent");
+        if let GraphRecord::Node { kind, .. } = &mut agent {
+            *kind = NodeKind::Agent;
+        }
+        let mut session_of = GraphRecord::edge(
+            EdgeLabel::SessionOf,
+            "agent_memory:v1:session".to_owned(),
+            "agent_memory:v1:agent".to_owned(),
+            None,
+            "session of".to_owned(),
+        );
+        if let GraphRecord::Edge { id, .. } = &mut session_of {
+            *id = "agent_memory:v1:session-of".to_owned();
+        }
+        let records = vec![
+            domain_probe_node("artifact:v1:patch"),
+            domain_probe_node("agent_memory:v1:obs"),
+            session_of,
+            agent,
+            session,
+        ];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        let order: Vec<(IngestDomain, usize)> = groups
+            .groups
+            .iter()
+            .map(|(domain, group)| (*domain, group.len()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (IngestDomain::AgentSessions, 3),
+                (IngestDomain::Artifact, 1),
+                (IngestDomain::AgentMemory, 1),
+            ]
+        );
+        assert_eq!(IngestDomain::AgentSessions.as_str(), "agent_memory");
+        assert_eq!(IngestDomain::AgentSessions.group_name(), "agent_sessions");
+        assert_eq!(
+            domain_idempotency_key("k", IngestDomain::AgentSessions, 2),
+            "k:agent_sessions"
+        );
+        assert_eq!(
+            IngestDomain::of_id("agent_memory:v1:session"),
+            Some(IngestDomain::AgentMemory)
+        );
     }
 
     #[test]
@@ -19424,7 +19525,8 @@ mod tests {
             (3, 2, 1, 1, 1)
         );
         assert!(!total.idempotent);
-        assert_eq!(total.record_ids, ["a", "b", "c"]);
+        // Bounded memory on the streamed path: no ID is kept.
+        assert!(total.record_ids.is_empty());
         assert_eq!(total.failures.len(), 1);
     }
 }

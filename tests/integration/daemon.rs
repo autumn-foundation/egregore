@@ -1757,6 +1757,73 @@ fn batched_daemon_ingest_splits_a_batch_that_spans_domains() {
 }
 
 #[test]
+fn daemon_ingest_sends_a_patch_artifact_after_its_producer_session() {
+    // Issue #559 review: `eg write artifact` writes the producer
+    // `AgentSession` and the `PatchArtifact` that names it in one file. The
+    // daemon resolves `producer_session_id` against the request or the
+    // store, so the agent sessions go before the artifact domain.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let dir = temp.path();
+    let data_dir = dir.join("store");
+    let patch = dir.join("fix.diff");
+    fs::write(
+        &patch,
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n",
+    )
+    .expect("patch file");
+    let artifact = dir.join("artifact.jsonl");
+    let patch_arg = patch.to_str().expect("utf8 path");
+    let artifact_arg = artifact.to_str().expect("utf8 path");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args([
+            "write",
+            "artifact",
+            "--agent-id",
+            "a1",
+            "--agent-kind",
+            "other",
+            "--session-id",
+            "s1",
+            "--observed-at",
+            "2026-03-01T00:00:00Z",
+            "--patch-file",
+            patch_arg,
+            "--source-artifact-path",
+            patch_arg,
+            "--source-artifact-hash",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--validation-summary",
+            "fixture patch",
+            "--target-file",
+            "src/lib.rs",
+            "--out",
+            artifact_arg,
+        ])
+        .assert()
+        .success();
+    let text = fs::read_to_string(&artifact).expect("artifact graph");
+    let ids = jsonl_ids(&text);
+    assert!(
+        ids.iter().any(|id| id.starts_with("artifact:v1:")),
+        "{text}"
+    );
+    assert!(
+        ids.iter().any(|id| id.starts_with("agent_memory:v1:")),
+        "{text}"
+    );
+
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&artifact, &data_dir, "artifact", &[]);
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    let metadata = read_metadata(&data_dir);
+    for id in &ids {
+        assert_daemon_serves(&metadata, id);
+    }
+    daemon.stop();
+}
+
+#[test]
 fn daemon_ingest_refuses_an_unknown_record_domain_before_sending() {
     // Issue #559: a record whose ID names no daemon domain is refused by the
     // client, naming the record, and nothing of the graph is written.

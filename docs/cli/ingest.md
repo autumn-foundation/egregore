@@ -66,18 +66,22 @@ one request per domain. Before issue #559 it sent every record as
 `codegraph`, so the daemon refused all output of `eg write …`, `eg
 scan-logs`, and the importers, and any mixed `eg export` dump.
 
-- **Send order.** `codegraph`, then `verification`, `artifact`, `project`,
-  `semantic`, `log`, then `agent_memory`, then `user_context`. Agent memory
-  cites the code graph and verification evidence, so it goes after them: an
+- **Send order.** `codegraph`; then the `Agent` and `AgentSession` nodes
+  and `SESSION_OF` edges of agent memory (domain `agent_memory`, key name
+  `agent_sessions`), because a `PatchArtifact` names its producer session;
+  then `verification`, `artifact`, `project`, `semantic`, `log`; then the
+  rest of `agent_memory`; then `user_context`. Agent memory cites the code
+  graph, verification evidence, and artifacts, so it goes after them: an
   observation that cites a record of the same file finds its target already
   written, wherever the two lines sit in the file. File order is kept
-  within a domain.
+  within a group. `eg write artifact` output (session plus artifact) goes
+  through as one file.
 - **Idempotency keys.** A graph of one domain is sent under the key of the
   ingest unchanged, so a daemon receipt from before this change still
   answers its retry. A graph of several domains sends each request under
-  `<key>:<domain>`, for example `k1:agent_memory`. On the batched path
+  `<key>:<group>`, for example `k1:agent_sessions` and `k1:artifact`. On the batched path
   (below) a batch that spans domains does the same with its batch key,
-  `<key>:batch:<n>:<domain>`. A retry with the same key replays every
+  `<key>:batch:<n>:<group>`. A retry with the same key replays every
   request and reports `idempotent: true` only when every one was a replay.
 - **An unknown domain.** A record whose ID names none of these domains is
   refused before anything is sent, with
