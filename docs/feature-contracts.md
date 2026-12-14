@@ -2590,6 +2590,37 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
 
+### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
+
+`eg refresh` appends the commits since the store's `HistoryReplayTip` to the
+history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
+(kept by a full-history `eg init` and by each catch-up) and ingesting only the
+lines the frontier lacks. The report's `history.status` is a stable code:
+`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
+caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
+A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
+replay. `--no-history` keeps the tree-only refresh. `failed` exits 1 after the
+tree refresh is written.
+
+`eg refresh --watch` polls `HEAD` plus the changed tracked files' status, size
+and mtime (read-only `git status`, untracked/ignored/store paths excluded) and
+runs one refresh once a change has settled for `--settle-polls` polls. A
+settled signature equal to the last refreshed one never refreshes again; a
+failed refresh forgets that baseline (it may have written) and retries after
+1, 2, 4, … polls, at most 32. Index-hidden (`assume-unchanged` /
+`skip-worktree`) source files are stat'ed too. The catch-up writes the new
+`HistoryReplayTip` last, so a partial failure is retried, never answered
+`current`. These rules are a
+pure state machine (`src/refresh_watch.rs`) model checked over every
+observation sequence of length 1..=7. Each refresh takes the write lease for
+that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
+`no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
+`watch_requires_repository_root` (a subdirectory scan walks untracked files
+the tracked-only probe cannot see).
+Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`. See
+`docs/cli/refresh.md` and ADR 0012.
+
 ### Rescan and refresh convergence (#553)
 
 The embedded sink's unchanged check (issue #130) compares records in their

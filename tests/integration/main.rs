@@ -199,6 +199,8 @@ mod redaction;
 mod redaction_report;
 mod reembed;
 mod refresh;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_watch;
 mod reingest_noop;
 mod repair;
 mod repo_catalog;

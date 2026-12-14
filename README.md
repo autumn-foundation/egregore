@@ -38,12 +38,12 @@ machine-readable JSON bootstrap report:
 
 1. **`scan_tree`** — parses the current working tree with Tree-sitter
    (`.rs`, `.py`, `.ts`/`.tsx`, `.go`) into a deterministic JSONL graph
-2. **`ingest_tree`** — ingests it into the embedded store **with semantic
-   embeddings by default** (384-dimensional vectors for every file and
-   symbol node)
-3. **`scan_history`** — replays Git history **read-only**; your working
+2. **`scan_history`** — replays Git history **read-only**; your working
    tree, `HEAD`, and Git state are never mutated
-4. **`ingest_history`** — ingests the history graph into the same store
+3. **`ingest_history`** — ingests the history graph into the embedded store
+4. **`ingest_tree`** — ingests the current tree last, **with semantic
+   embeddings by default** (384-dimensional vectors for every file and
+   symbol node), so uncommitted edits win over the commit they edit
 
 ```powershell
 egregore init . --data-dir .egregore
@@ -80,6 +80,15 @@ Notes:
 
 See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
 (0/1/2/3), the full report schema, and the partial-store guarantees.
+
+**Keep it current.** Leave this running while you work, and the store follows
+every edit and commit (new commits are appended to the history too):
+
+```powershell
+egregore refresh . --data-dir .egregore --watch
+```
+
+See [docs/cli/refresh.md](docs/cli/refresh.md#auto-refresh---watch).
 
 ### 4. Query
 
@@ -142,9 +151,9 @@ graph, skipping history, or passing flags `init` does not expose:
 
 ```powershell
 egregore scan . --out graph.jsonl
-egregore ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
 egregore scan-history . --out history.graph.jsonl
 egregore ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+egregore ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
 ```
 
 On a long-lived repository, bound the history replay to recent commits with

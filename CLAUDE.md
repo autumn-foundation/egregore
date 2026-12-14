@@ -31,6 +31,7 @@ cargo run -- validate graph.jsonl
 cargo run -- ingest graph.jsonl --adapter dry-run
 cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
 cargo run -- inspect --data-dir .egregore
+cargo run -- refresh . --data-dir .egregore --watch
 cargo run -- query context <symbol> --graph graph.jsonl
 cargo run -- query deps <symbol> --graph graph.jsonl
 cargo run -- query semantic "request timeout handling" --data-dir .egregore --under src/daemon
