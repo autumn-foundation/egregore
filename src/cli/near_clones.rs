@@ -88,7 +88,7 @@ pub(crate) fn query_near_clones_cmd(
 }
 
 /// Prints one JSON line: the corpus disclosure, then the flattened answer.
-fn print_corpus_json<T: serde::Serialize>(
+pub(super) fn print_corpus_json<T: serde::Serialize>(
     answer: &T,
     corpus_mode: &str,
     corpus_mode_source: &str,
@@ -110,13 +110,13 @@ fn print_corpus_json<T: serde::Serialize>(
         corpus_disclaimer,
         answer,
     })
-    .context("failed to serialize near-clones answer")?;
+    .context("failed to serialize clone-lane answer")?;
     println!("{output}");
     Ok(())
 }
 
 /// Prints the typed error envelope and exits with its code.
-fn exit_with(err: query::NearClonesError) -> Result<()> {
+pub(super) fn exit_with(err: query::NearClonesError) -> Result<()> {
     let envelope = serde_json::json!({
         "ok": false,
         "error": { "code": err.code(), "message": err.to_string() },
@@ -126,7 +126,7 @@ fn exit_with(err: query::NearClonesError) -> Result<()> {
 }
 
 /// Cites one member as `name @ path:start-end (N tokens)`, sanitized.
-fn member_handle(m: &query::NearCloneMember) -> String {
+pub(super) fn member_handle(m: &query::NearCloneMember) -> String {
     format!(
         "{} @ {}:{}-{} ({} tokens)",
         crate::embeddings::sanitized_handle(&m.qualified_name),
