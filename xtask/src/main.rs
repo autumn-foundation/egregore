@@ -62,6 +62,18 @@ enum Task {
     QueryBudget,
     /// Everything the CI workflow runs on a pull request, one job after another.
     Ci,
+    /// Orient in this repository with eg: scan it and print the orientation map.
+    ///
+    /// Builds the release `eg` (unless `--eg` names one), scans the repository
+    /// root into `target/egregore/self.graph.jsonl` (honoring `egregore.toml`),
+    /// and prints `eg query orient --depth 2`. Query the graph afterwards with
+    /// `--graph target/egregore/self.graph.jsonl`; see CLAUDE.md.
+    Orient {
+        /// An `eg` binary to use instead of building one (an `edge` release,
+        /// say).
+        #[arg(long)]
+        eg: Option<PathBuf>,
+    },
     /// Build the release `eg` into `dist/` with its SHA-256 file.
     Dist {
         /// The asset name. Defaults to `eg-<host triple>`.
@@ -118,6 +130,7 @@ fn run(task: Task, root: &Path) -> Result<()> {
             query_latency(root)?;
             query_budget(root)
         }
+        Task::Orient { eg } => orient(root, eg),
         Task::Dist { asset } => dist(root, asset),
         Task::Publish { target } => publish(root, target),
     }
@@ -195,6 +208,41 @@ fn query_budget(root: &Path) -> Result<()> {
         .dir(root)
         .echo()
         .run()
+}
+
+fn orient(root: &Path, eg: Option<PathBuf>) -> Result<()> {
+    let eg = if let Some(eg) = eg {
+        eg
+    } else {
+        cargo(root, &plan::orient_build_args())?;
+        target_dir(root)
+            .join("release")
+            .join(format!("eg{}", std::env::consts::EXE_SUFFIX))
+    };
+    let graph = target_dir(root).join(plan::ORIENT_GRAPH);
+    if let Some(parent) = graph.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let graph = graph
+        .to_str()
+        .context("the target directory path is not UTF-8")?
+        .to_owned();
+    script::timed("eg scan", || {
+        sh::cmd(&eg)
+            .args(plan::orient_scan_args(&graph))
+            .dir(root)
+            .echo()
+            .run()
+    })?;
+    sh::cmd(&eg)
+        .args(plan::orient_map_args(&graph))
+        .dir(root)
+        .run()?;
+    println!("\ngraph: {graph}");
+    println!(
+        "next: eg query <lane> ... --graph {graph} (lanes: eg query --help; CLAUDE.md lists the common ones)"
+    );
+    Ok(())
 }
 
 fn dist(root: &Path, asset: Option<String>) -> Result<()> {

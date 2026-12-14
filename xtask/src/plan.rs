@@ -109,9 +109,47 @@ pub fn test_args(config: TestConfig, threads: u32, extra: &[String]) -> Vec<Stri
     args
 }
 
+/// Where `cargo xtask orient` writes this repository's code graph, relative
+/// to the target directory. Under `target/` so it is never committed.
+pub const ORIENT_GRAPH: &str = "egregore/self.graph.jsonl";
+
+/// `cargo build` for the optimised `eg` the orientation step runs: a debug
+/// scan of this repository is several times slower.
+pub fn orient_build_args() -> Vec<String> {
+    strings(&["build", "--release", "--bin", "eg"])
+}
+
+/// `eg scan` of the repository root into `graph` (also writes `<graph>.idx`).
+/// Run from the root so `egregore.toml`'s `[scan] exclude` applies.
+pub fn orient_scan_args(graph: &str) -> Vec<String> {
+    strings(&["scan", ".", "--out", graph])
+}
+
+/// The orientation map an agent reads first: two directory levels, the 15
+/// most-referenced symbols, as text (about 17 KB on this repository).
+pub fn orient_map_args(graph: &str) -> Vec<String> {
+    strings(&[
+        "query", "orient", "--graph", graph, "--depth", "2", "--limit", "15", "--format", "text",
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orient_builds_release_eg_scans_the_root_and_prints_a_two_level_map() {
+        assert_eq!(orient_build_args().join(" "), "build --release --bin eg");
+        assert_eq!(
+            orient_scan_args("g.jsonl").join(" "),
+            "scan . --out g.jsonl"
+        );
+        assert_eq!(
+            orient_map_args("g.jsonl").join(" "),
+            "query orient --graph g.jsonl --depth 2 --limit 15 --format text"
+        );
+        assert_eq!(ORIENT_GRAPH, "egregore/self.graph.jsonl");
+    }
 
     #[test]
     fn matrix_matches_ci_order_and_flags() {

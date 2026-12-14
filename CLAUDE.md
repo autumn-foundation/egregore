@@ -77,6 +77,30 @@ These hold across every surface; the per-command docs say how each lane honors t
 - Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - The ingest preflight interner cap and the store's `max_interned_strings` both come from `adapters::preflight::MAX_INTERNED_STRINGS`; keep them one constant.
 
+## Orient with eg first
+
+Use Egregore on itself before grepping (dogfooding, follow-up to #532). One command builds the release `eg`, scans this repository (about 30 s; `egregore.toml` keeps `tests/fixtures/` and `corpus/` out) and prints a two-level map with the most-referenced symbols:
+
+```powershell
+cargo xtask orient                 # or: cargo xtask orient --eg <path-to-eg>
+```
+
+Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Rows cite record IDs and `path:line`; they are leads, not proof.
+
+| Question | Command | Cost here |
+| --- | --- | --- |
+| Where is X defined? | `eg query symbol <qualified::name> --graph G --format text` | <1 s |
+| Find by partial name | `eg query symbols "*fragment*" --graph G --format text` | ~15 s |
+| What does a file define? | `eg query file src/fs.rs --graph G --format text` | <1 s |
+| What is at `file:line`? | `eg query at src/fs.rs:120 --graph G` | <1 s |
+| Who imports a module? | `eg query who-imports crate::adapters --graph G --format text` | <1 s |
+| Who calls X? | `eg query transitive-callers <name> --max-depth 1 --graph G --format text` | ~12 s |
+| Which tests cover X? | `eg query tests <name> --graph G --format text` | ~13 s |
+| Biggest / most depended-on files | `eg query load-bearing --limit 10 --graph G --format text` | ~12 s |
+| Declared dependency versions | `eg query manifest-deps --name <crate> --graph G --format text` | ~6 s |
+
+Limits: run the lanes over this tree graph, not a `scan-history` graph or an `eg init` store. Loading history currently rebuilds every commit in memory and runs out of memory on this repository. `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
+
 ## Working Rules
 
 - Use SPEC-PROOF-RED-GREEN-REFACTOR for implementation work.
