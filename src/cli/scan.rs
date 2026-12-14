@@ -692,12 +692,43 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
 
     // Retire what the working tree no longer has. A cold cache has no
     // previous per-file record sets to diff against, so the store supplies
-    // that diff (`cold_refresh_stale_tombstones`). A history catch-up that
-    // wrote records stamps them at HEAD, and a record a commit added but an
-    // uncommitted edit removed again was in no cache; retire those too
-    // (`head_stale_tombstones`), or the HEAD-anchored view answers them live.
-    // A clean tree equals HEAD, so only a dirty one can lack a HEAD record;
-    // the gate spares a full store read after every clean catch-up.
+    // that diff (`cold_refresh_stale_tombstones`).
+    let mut cold_cache_retired_records = 0;
+    let mut cold_store_ids: Option<std::collections::HashSet<String>> = None;
+    let repository_id = records.iter().find_map(|record| match record {
+        GraphRecord::Node {
+            id,
+            kind: NodeKind::Repository,
+            ..
+        } => Some(id.clone()),
+        _ => None,
+    });
+    let transaction_time = chrono::Utc::now().to_rfc3339();
+    if cold_cache && let Some(repository_id) = &repository_id {
+        let store_records = sink
+            .read_all_records()
+            .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
+        let retired = crate::incremental::cold_refresh_stale_tombstones(
+            &store_records,
+            &records,
+            repository_id,
+            &transaction_time,
+        );
+        cold_cache_retired_records = retired.len();
+        records.extend(retired);
+        cold_store_ids = Some(
+            store_records
+                .iter()
+                .map(|record| record.id().to_owned())
+                .collect(),
+        );
+    }
+
+    // A history record stamped at HEAD that an uncommitted edit removed was
+    // in no file cache, so nothing above retires it, and the HEAD-anchored
+    // view would answer it live (`head_stale_tombstones`). Only a dirty tree
+    // can lack a HEAD record, and only a catch-up that wrote history (or a
+    // cold refresh, over what the store holds) can have just stamped one.
     let tree_dirty = records.iter().any(|record| {
         matches!(
             record,
@@ -708,68 +739,38 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
             } if snapshot.dirty
         )
     });
-    let history_wrote = tree_dirty
-        && matches!(
-            history.status,
-            crate::cli::refresh_history::HISTORY_ADVANCED
-                | crate::cli::refresh_history::HISTORY_BOOTSTRAPPED
-        );
-    let mut cold_cache_retired_records = 0;
+    let history_wrote = matches!(
+        history.status,
+        crate::cli::refresh_history::HISTORY_ADVANCED
+            | crate::cli::refresh_history::HISTORY_BOOTSTRAPPED
+    );
     let mut head_stale_retired_records = 0;
-    if cold_cache || history_wrote {
-        let repository = records.iter().find_map(|record| match record {
-            GraphRecord::Node {
-                id,
-                kind: NodeKind::Repository,
-                source_snapshot,
-                ..
-            } => Some((id.clone(), source_snapshot.clone())),
-            _ => None,
-        });
-        if let Some((repository_id, source_snapshot)) = repository {
-            let store_records = sink
-                .read_all_records()
-                .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
-            let transaction_time = chrono::Utc::now().to_rfc3339();
-            let mut retired = Vec::new();
-            if cold_cache {
-                let cold = crate::incremental::cold_refresh_stale_tombstones(
-                    &store_records,
-                    &records,
-                    &repository_id,
-                    &transaction_time,
-                );
-                cold_cache_retired_records = cold.len();
-                retired.extend(cold);
-            }
-            if let Some(crate::ir::SnapshotHead::Commit { sha }) =
-                source_snapshot.as_ref().map(|snapshot| &snapshot.head)
-            {
-                let already: std::collections::BTreeSet<String> = retired
-                    .iter()
-                    .filter_map(|record| match record {
-                        GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let head_stale: Vec<GraphRecord> = crate::incremental::head_stale_tombstones(
-                    &store_records,
-                    &records,
-                    &repository_id,
-                    sha,
-                    &transaction_time,
-                )
+    if tree_dirty && (history_wrote || cold_store_ids.is_some()) {
+        let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
+            .context("failed to replay the HEAD commit")?;
+        let already: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let retired_at_head: Vec<GraphRecord> =
+            crate::incremental::head_stale_tombstones(&head_state, &records, &transaction_time)
                 .into_iter()
                 .filter(|record| match record {
-                    GraphRecord::Tombstone { deleted_id, .. } => !already.contains(deleted_id),
+                    GraphRecord::Tombstone { deleted_id, .. } => {
+                        !already.contains(deleted_id)
+                            && (history_wrote
+                                || cold_store_ids
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(deleted_id)))
+                    }
                     _ => true,
                 })
                 .collect();
-                head_stale_retired_records = head_stale.len();
-                retired.extend(head_stale);
-            }
-            records.extend(retired);
-        }
+        head_stale_retired_records = retired_at_head.len();
+        records.extend(retired_at_head);
     }
 
     let ingest_report = ingest_records(&records, &mut sink);

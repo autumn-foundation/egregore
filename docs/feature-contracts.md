@@ -2619,7 +2619,8 @@ that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
 `watch_requires_repository_root` (a subdirectory scan walks untracked files
 the tracked-only probe cannot see).
 On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
-and `eg init`, tombstone every HEAD-stamped history record of a tree-shaped
+and `eg init`, replay the HEAD commit alone (`incremental::replay_head_state`,
+bounded to one commit) and tombstone every HEAD record of a tree-shaped
 kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
 tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;

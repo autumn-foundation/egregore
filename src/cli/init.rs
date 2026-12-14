@@ -493,7 +493,11 @@ fn run_tree_ingest_stage(
         .iter()
         .any(|stage| stage.name == "ingest_history" && stage.status == StageStatus::Completed);
     let retired = if history_ingested {
-        retire_head_stale_into_tree(tree_jsonl, data_dir)
+        retire_head_stale_into_tree(
+            tree_jsonl,
+            &args.repo_path,
+            args.repo_id_override.as_deref(),
+        )
     } else {
         Ok(0)
     };
@@ -538,38 +542,36 @@ fn run_tree_ingest_stage(
 /// view answers the working tree. See
 /// [`crate::incremental::head_stale_tombstones`]; `eg refresh` applies the
 /// same rule. A clean tree equals HEAD, so only a dirty one is checked (and
-/// pays the store read). Answers how many tombstones were appended.
+/// pays a one-commit replay of HEAD; never a read of the stored history).
+/// Answers how many tombstones were appended.
 #[cfg(feature = "embedded-aletheiadb")]
-fn retire_head_stale_into_tree(tree_jsonl: &Path, data_dir: &Path) -> Result<usize> {
+fn retire_head_stale_into_tree(
+    tree_jsonl: &Path,
+    repo_path: &Path,
+    repo_id_override: Option<&str>,
+) -> Result<usize> {
     use std::io::Write as _;
     let jsonl = fs::read_to_string(tree_jsonl)
         .with_context(|| format!("failed to read graph JSONL from {}", tree_jsonl.display()))?;
     let tree_records = records_from_jsonl(&jsonl).context("failed to parse graph JSONL")?;
-    let Some((repository_id, head_sha)) = tree_records.iter().find_map(|record| match record {
-        GraphRecord::Node {
-            id,
-            kind: NodeKind::Repository,
-            source_snapshot: Some(snapshot),
-            ..
-        } if snapshot.dirty => match &snapshot.head {
-            crate::ir::SnapshotHead::Commit { sha } => Some((id.clone(), sha.clone())),
-            _ => None,
-        },
-        _ => None,
-    }) else {
+    let tree_dirty = tree_records.iter().any(|record| {
+        matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Repository,
+                source_snapshot: Some(snapshot),
+                ..
+            } if snapshot.dirty
+        )
+    });
+    if !tree_dirty {
         return Ok(0);
-    };
-    let store = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-    let store_records = store
-        .read_all_records()
-        .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
-    drop(store);
+    }
+    let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
+        .context("failed to replay the HEAD commit")?;
     let tombstones = crate::incremental::head_stale_tombstones(
-        &store_records,
+        &head_state,
         &tree_records,
-        &repository_id,
-        &head_sha,
         &chrono::Utc::now().to_rfc3339(),
     );
     if tombstones.is_empty() {

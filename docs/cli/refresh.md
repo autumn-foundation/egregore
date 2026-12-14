@@ -142,10 +142,12 @@ History records are stamped at the commit they were replayed at, and the
 HEAD-anchored view reads the version stamped at HEAD. When a commit adds a
 symbol (or a file) and an uncommitted edit removes it again before the next
 refresh, the history catch-up stores it stamped at HEAD, and no file cache
-ever held it, so the per-file diff has nothing to retire. Whenever the
-refresh reads the store (a cold cache, or a catch-up that wrote history), it
-also tombstones every HEAD-stamped record of this repository that the
-working tree no longer produces, counted in `head_stale_retired_records`.
+ever held it, so the per-file diff has nothing to retire. On a dirty tree,
+when the catch-up wrote history (or the cache is cold), the refresh replays
+the HEAD commit alone (one commit, the memory of one tree scan, never a read
+of the stored history) and tombstones every record of it that the working
+tree no longer produces, counted in `head_stale_retired_records`. A clean
+tree equals HEAD and skips this.
 Only tree-shaped kinds (files, symbols, imports, their edges, and the other
 facts a working-tree scan emits) qualify; `Commit`, `Change`, the replay tip
 and the `Repository` node never do. The tombstone is a current-state
