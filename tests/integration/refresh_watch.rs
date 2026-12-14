@@ -11,6 +11,8 @@
 //!   H6 — an encrypted store keeps no plaintext frontier
 //!        (`skipped_encrypted_store`)
 //!   H7 — a windowed `eg init` keeps no frontier
+//!   H8 — working-tree edits outrank caught-up history, in `eg refresh` and
+//!        in `eg init` on a dirty tree
 //!   W1 — `--watch` refreshes at start, on an edit and on a commit, one JSON
 //!        line each, and exits 0 at `--max-refreshes`
 //!   W2 — `--watch` outside a Git tree exits 2 `not_a_git_repository`
@@ -204,10 +206,36 @@ fn working_tree_edits_win_over_caught_up_history() {
     assert_eq!(report["history"]["status"], "advanced", "{report}");
     assert_eq!(report["freshness_after_refresh"], "stale_dirty");
 
+    assert_live_beta_on_line(&repo, &data_dir, 4);
+}
+
+#[test]
+fn init_on_a_dirty_tree_answers_the_working_tree() {
+    // Regression (PR #602): `eg init` ingested the tree, then history, so the
+    // HEAD commit's version of an edited file outranked the edit.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    commit_file(
+        &repo,
+        "lib.rs",
+        "pub fn alpha() {}\npub fn beta() {}\n",
+        "two",
+    );
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn alpha() {}\n\n\npub fn beta() {}\n",
+    )
+    .expect("edit");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    assert_live_beta_on_line(&repo, &data_dir, 4);
+}
+
+fn assert_live_beta_on_line(repo: &Path, data_dir: &Path, start_line: u64) {
     let output = eg()
-        .current_dir(&repo)
+        .current_dir(repo)
         .args(["query", "symbol", "beta", "--format", "json", "--data-dir"])
-        .arg(&data_dir)
+        .arg(data_dir)
         .output()
         .expect("query runs");
     let rows: Vec<Value> = String::from_utf8_lossy(&output.stdout)
@@ -220,8 +248,9 @@ fn working_tree_edits_win_over_caught_up_history() {
         .collect();
     assert!(!live.is_empty(), "beta should be live: {rows:?}");
     assert!(
-        live.iter().all(|row| row["span"]["start_line"] == 4),
-        "the working tree puts beta on line 4: {live:?}"
+        live.iter()
+            .all(|row| row["span"]["start_line"] == start_line),
+        "the working tree puts beta on line {start_line}: {live:?}"
     );
 }
 

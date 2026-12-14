@@ -323,7 +323,7 @@ struct ExistingStoreState {
 /// the one-command equivalent of the documented multi-step sequence — then
 /// prints the bootstrap report. See the module docs for the exit-code
 /// contract.
-/// Stages 3-4 of the bootstrap: replay Git history read-only (best-effort),
+/// Stages 2-3 of the bootstrap: replay Git history read-only (best-effort),
 /// then ingest the history graph structurally. A failed history ingest is
 /// fatal like any required stage; a skipped or failed replay leaves the
 /// tree store queryable and is reported honestly.
@@ -338,9 +338,9 @@ fn run_history_stages(
     history_jsonl: &Path,
     head_sha: Option<&str>,
     stages: &mut Vec<StageReport>,
-    embed_plan: &mut EmbedPlan,
+    embed_plan: &EmbedPlan,
 ) -> Result<()> {
-    // Stage 3: Git history replay (best-effort). The `eg scan-history` lane
+    // Stage 2: Git history replay (best-effort). The `eg scan-history` lane
     // function reads Git objects read-only, so the working tree and Git state
     // are never mutated; a preflight failure (not a git repo, no history)
     // skips the stage with a recorded reason instead of failing the bootstrap.
@@ -378,14 +378,17 @@ fn run_history_stages(
         }
     };
 
-    // Stage 4: embedded ingest of the history graph (required when the replay
+    // Stage 3: embedded ingest of the history graph (required when the replay
     // produced one) — the in-process equivalent of the second `eg ingest`.
     // The history batch is structural by design: the manual sequence's second
     // ingest passes no `--embed`, so the embed plan stays `TreeEmbedded` (or
     // the recorded `Skip` when tree generation failed or was declined).
     if history_scanned {
         eprintln!("init: ingesting Git history…");
-        match ingest_graph_batch(history_jsonl, data_dir, "history", embed_plan) {
+        // Structural by design, whatever the plan: the tree batch, ingested
+        // after this one, is the only one ever embedded.
+        let mut structural = EmbedPlan::TreeEmbedded;
+        match ingest_graph_batch(history_jsonl, data_dir, "history", &mut structural) {
             Ok(outcome) => {
                 stages.push(StageReport::completed_ingest(
                     "ingest_history",
@@ -427,9 +430,10 @@ fn run_history_stages(
     Ok(())
 }
 
-/// Stages 1-2 of the bootstrap: scan the current tree, then ingest it
-/// (embedding by default). A failed required stage prints the partial report
-/// and returns the error (exit 1); the caller does not continue.
+/// Stage 1 of the bootstrap: scan the current tree. The tree ingest runs
+/// last ([`run_tree_ingest_stage`]). A failed required stage prints the
+/// partial report and returns the error (exit 1); the caller does not
+/// continue.
 #[cfg(feature = "embedded-aletheiadb")]
 #[allow(clippy::too_many_arguments)]
 fn run_tree_stages(
@@ -440,7 +444,7 @@ fn run_tree_stages(
     tree_jsonl: &Path,
     head_sha: Option<&str>,
     stages: &mut Vec<StageReport>,
-    embed_plan: &mut EmbedPlan,
+    embed_plan: &EmbedPlan,
 ) -> Result<()> {
     // Stage 1: current-tree scan (required). Calls the `eg scan` lane
     // function directly — same flags, same JSONL contract.
@@ -462,8 +466,26 @@ fn run_tree_stages(
     }
     let tree_records = count_jsonl_records(tree_jsonl)?;
     stages.push(StageReport::completed("scan_tree", tree_records));
+    Ok(())
+}
 
-    // Stage 2: embedded ingest of the tree (required), with embeddings by
+/// The tree ingest, run LAST, after the history stages: the history batch
+/// holds the HEAD commit's version of every record the tree batch also
+/// writes, and the newest write of an ID is what current-state reads
+/// answer. Ingesting the tree last keeps uncommitted edits ahead of the
+/// commit they edit (the order `eg refresh` uses too, ADR 0012).
+#[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_arguments)]
+fn run_tree_ingest_stage(
+    args: &InitArgs,
+    data_dir: &Path,
+    identity: &identity::RepositoryIdentity,
+    tree_jsonl: &Path,
+    head_sha: Option<&str>,
+    stages: &mut Vec<StageReport>,
+    embed_plan: &mut EmbedPlan,
+) -> Result<()> {
+    // Stage 4: embedded ingest of the tree (required), with embeddings by
     // default — the in-process equivalent of
     // `eg ingest <tree> --adapter embedded --data-dir <dir> --embed`.
     eprintln!("init: ingesting repository tree…");
@@ -475,7 +497,7 @@ fn run_tree_stages(
                 outcome.succeeded,
             ));
             // The tree batch is the only one ever embedded: the history batch
-            // below ingests structurally by design, mirroring the manual
+            // (ingested before it) is structural by design, mirroring the manual
             // sequence whose second `eg ingest` passes no `--embed`. A failed
             // tree-batch generation already recorded its own skip reason.
             if matches!(embed_plan, EmbedPlan::Attempt { .. }) {
@@ -576,6 +598,7 @@ fn probe_idempotency_and_refuse(
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
     if !args.repo_path.is_dir() {
         anyhow::bail!(
@@ -664,7 +687,7 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
         &tree_jsonl,
         head_sha.as_deref(),
         &mut stages,
-        &mut embed_plan,
+        &embed_plan,
     )?;
 
     run_history_stages(
@@ -674,6 +697,16 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
         &scan_args,
         &tree_jsonl,
         &history_jsonl,
+        head_sha.as_deref(),
+        &mut stages,
+        &embed_plan,
+    )?;
+
+    run_tree_ingest_stage(
+        args,
+        &data_dir,
+        &identity,
+        &tree_jsonl,
         head_sha.as_deref(),
         &mut stages,
         &mut embed_plan,

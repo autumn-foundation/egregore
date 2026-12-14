@@ -38,12 +38,12 @@ machine-readable JSON bootstrap report:
 
 1. **`scan_tree`** — parses the current working tree with Tree-sitter
    (`.rs`, `.py`, `.ts`/`.tsx`, `.go`) into a deterministic JSONL graph
-2. **`ingest_tree`** — ingests it into the embedded store **with semantic
-   embeddings by default** (384-dimensional vectors for every file and
-   symbol node)
-3. **`scan_history`** — replays Git history **read-only**; your working
+2. **`scan_history`** — replays Git history **read-only**; your working
    tree, `HEAD`, and Git state are never mutated
-4. **`ingest_history`** — ingests the history graph into the same store
+3. **`ingest_history`** — ingests the history graph into the embedded store
+4. **`ingest_tree`** — ingests the current tree last, **with semantic
+   embeddings by default** (384-dimensional vectors for every file and
+   symbol node), so uncommitted edits win over the commit they edit
 
 ```powershell
 egregore init . --data-dir .egregore

@@ -882,9 +882,11 @@ fn init_required_stage_failure_prints_json_report() {
             .unwrap_or_else(|| panic!("stage {name} should be present"))
     };
     assert_eq!(stage("scan_tree")["status"], "completed");
-    assert_eq!(stage("ingest_tree")["status"], "failed");
+    // The history batch is ingested before the tree (PR #602), so it is the
+    // first write to hit the unusable data dir.
+    assert_eq!(stage("ingest_history")["status"], "failed");
     assert!(
-        !stage("ingest_tree")["detail"]
+        !stage("ingest_history")["detail"]
             .as_str()
             .unwrap_or_default()
             .is_empty(),
