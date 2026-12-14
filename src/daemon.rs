@@ -2201,9 +2201,10 @@ impl FeedDomain {
 pub enum IngestDomain {
     /// `codegraph:` records.
     Codegraph,
-    /// The `Agent` and `AgentSession` nodes and `SESSION_OF` edges of
-    /// agent memory (`agent_memory:v1:`), sent under domain
-    /// `agent_memory` ahead of the domains that name a producer session.
+    /// The `Agent` and `AgentSession` nodes of agent memory
+    /// (`agent_memory:v1:`), sent under domain `agent_memory` ahead of the
+    /// domains that name a producer session. Their edges go with the rest
+    /// of agent memory.
     AgentSessions,
     /// `verification:v1:` records.
     Verification,
@@ -2250,13 +2251,13 @@ impl IngestDomain {
     #[must_use]
     pub fn of_record(record: &GraphRecord) -> Option<Self> {
         let domain = Self::of_id(record.id())?;
+        // Only the nodes go early: an edge can start at a node of the late
+        // group (an importer's `AgentRun -SESSION_OF-> AgentSession`), and
+        // the daemon refuses an edge whose endpoint is not yet written.
         let is_session_record = matches!(
             record,
             GraphRecord::Node {
                 kind: NodeKind::Agent | NodeKind::AgentSession,
-                ..
-            } | GraphRecord::Edge {
-                label: EdgeLabel::SessionOf,
                 ..
             }
         );
@@ -19362,12 +19363,17 @@ mod tests {
         if let GraphRecord::Edge { id, .. } = &mut session_of {
             *id = "agent_memory:v1:session-of".to_owned();
         }
+        let mut run = domain_probe_node("agent_memory:v1:run");
+        if let GraphRecord::Node { kind, .. } = &mut run {
+            *kind = NodeKind::AgentRun;
+        }
         let records = vec![
             domain_probe_node("artifact:v1:patch"),
             domain_probe_node("agent_memory:v1:obs"),
             session_of,
             agent,
             session,
+            run,
         ];
         let groups = group_records_by_domain(&records).expect("every ID names a domain");
         let order: Vec<(IngestDomain, usize)> = groups
@@ -19378,9 +19384,12 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                (IngestDomain::AgentSessions, 3),
+                // Agent and session nodes early; every edge (a
+                // `SESSION_OF` can start at a late `AgentRun`) and the run
+                // go with the rest of agent memory.
+                (IngestDomain::AgentSessions, 2),
                 (IngestDomain::Artifact, 1),
-                (IngestDomain::AgentMemory, 1),
+                (IngestDomain::AgentMemory, 3),
             ]
         );
         assert_eq!(IngestDomain::AgentSessions.as_str(), "agent_memory");

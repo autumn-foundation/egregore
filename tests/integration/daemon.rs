@@ -1824,6 +1824,38 @@ fn daemon_ingest_sends_a_patch_artifact_after_its_producer_session() {
 }
 
 #[test]
+fn daemon_ingest_sends_an_imported_trajectory_with_run_to_session_edges() {
+    // Issue #559 review: an importer writes the legacy
+    // `AgentRun -SESSION_OF-> AgentSession` edge. Only the agent and session
+    // nodes go in the early request, so the edge waits for its run.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let traj = temp.path().join("traj.jsonl");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/agent_memory/link_evidence_basic/trajectory.traj");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("import-traj")
+        .arg(&fixture)
+        .arg("--out")
+        .arg(&traj)
+        .assert()
+        .success();
+    let text = fs::read_to_string(&traj).expect("trajectory graph");
+    assert!(text.contains(r#""kind":"AgentRun""#), "{text}");
+    assert!(text.contains(r#""label":"SESSION_OF""#), "{text}");
+
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&traj, &data_dir, "traj", &[]);
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    let metadata = read_metadata(&data_dir);
+    for id in jsonl_ids(&text) {
+        assert_daemon_serves(&metadata, &id);
+    }
+    daemon.stop();
+}
+
+#[test]
 fn daemon_ingest_refuses_an_unknown_record_domain_before_sending() {
     // Issue #559: a record whose ID names no daemon domain is refused by the
     // client, naming the record, and nothing of the graph is written.

@@ -67,7 +67,7 @@ one request per domain. Before issue #559 it sent every record as
 scan-logs`, and the importers, and any mixed `eg export` dump.
 
 - **Send order.** `codegraph`; then the `Agent` and `AgentSession` nodes
-  and `SESSION_OF` edges of agent memory (domain `agent_memory`, key name
+  of agent memory (their edges go with the rest of agent memory) (domain `agent_memory`, key name
   `agent_sessions`), because a `PatchArtifact` names its producer session;
   then `verification`, `artifact`, `project`, `semantic`, `log`; then the
   rest of `agent_memory`; then `user_context`. Agent memory cites the code
