@@ -1333,10 +1333,98 @@ pub fn redact_node_text_fields(
     counts
 }
 
+/// Redaction outcome for one text value: `None` when the text is clean,
+/// otherwise the redacted text and its per-class literal counts.
+type RedactedText = Option<(String, std::collections::HashMap<SecretClass, usize>)>;
+
+/// Two-generation memo of [`redact_code_text`] results for repeated texts.
+///
+/// [`redact_code_text`] is a pure function of its input, so a text seen
+/// before can reuse the earlier answer instead of re-running every detector.
+/// A history replay re-emits every unchanged file's nodes on every commit, so
+/// almost every text it redacts is one it redacted for the previous commit.
+///
+/// Keys are the full raw texts (never a hash: a collision would skip
+/// redaction of a secret). Memory stays bounded to about two batches of
+/// text: [`redact_code_graph_memoized`] drops, after each batch, every entry
+/// that batch did not use, so a text survives only while consecutive batches
+/// keep it.
+#[derive(Debug, Default)]
+pub struct RedactionMemo {
+    current: std::collections::HashMap<String, RedactedText>,
+    previous: std::collections::HashMap<String, RedactedText>,
+}
+
+impl RedactionMemo {
+    /// Ends a batch: entries the batch used stay, every other entry is dropped.
+    fn advance(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    /// Redacts `text` in place with the code placeholder, returning its
+    /// per-class counts (empty when clean). Byte-identical to
+    /// [`redact_code_text`].
+    fn redact(&mut self, text: &mut String) -> std::collections::HashMap<SecretClass, usize> {
+        if let Some(outcome) = self.current.get(text.as_str()) {
+            return apply_redacted_text(text, outcome.as_ref());
+        }
+        let (key, outcome) = self
+            .previous
+            .remove_entry(text.as_str())
+            .unwrap_or_else(|| {
+                let (clean, counts) = redact_code_text(text.clone(), REDACTION_MARKER);
+                let outcome = (!counts.is_empty()).then_some((clean, counts));
+                (text.clone(), outcome)
+            });
+        let counts = apply_redacted_text(text, outcome.as_ref());
+        self.current.insert(key, outcome);
+        counts
+    }
+}
+
+/// Writes a memoized redaction outcome over `text` and returns its counts.
+fn apply_redacted_text(
+    text: &mut String,
+    outcome: Option<&(String, std::collections::HashMap<SecretClass, usize>)>,
+) -> std::collections::HashMap<SecretClass, usize> {
+    match outcome {
+        None => std::collections::HashMap::new(),
+        Some((clean, counts)) => {
+            text.clone_from(clean);
+            counts.clone()
+        }
+    }
+}
+
 /// Post-processes and redacts all code-graph records in place, appending a
 /// `Diagnostic` node recording the redaction evidence count/classes.
-#[allow(clippy::too_many_lines)]
 pub fn redact_code_graph(records: &mut Vec<GraphRecord>, raw_literals: bool, repository_id: &str) {
+    redact_code_graph_inner(records, raw_literals, repository_id, None);
+}
+
+/// [`redact_code_graph`] over one batch that answers repeated texts from `memo`.
+///
+/// Produces exactly the records [`redact_code_graph`] would; the memo only
+/// skips re-running the detectors on a text it has already redacted. Each call
+/// is one batch: it ends with [`RedactionMemo::advance`], so texts the next
+/// batch does not repeat are dropped and the memo's memory stays bounded.
+pub fn redact_code_graph_memoized(
+    records: &mut Vec<GraphRecord>,
+    raw_literals: bool,
+    repository_id: &str,
+    memo: &mut RedactionMemo,
+) {
+    redact_code_graph_inner(records, raw_literals, repository_id, Some(&mut *memo));
+    memo.advance();
+}
+
+#[allow(clippy::too_many_lines)]
+fn redact_code_graph_inner(
+    records: &mut Vec<GraphRecord>,
+    raw_literals: bool,
+    repository_id: &str,
+    mut memo: Option<&mut RedactionMemo>,
+) {
     use crate::ir::TemporalMetadata;
     use std::collections::{BTreeMap, HashMap};
 
@@ -1385,7 +1473,18 @@ pub fn redact_code_graph(records: &mut Vec<GraphRecord>, raw_literals: bool, rep
         } = record
             && is_code_graph_kind(*kind)
         {
-            let counts = redact_node_text_fields(summary, signature, doc, "«redacted:secret»");
+            let counts = match memo.as_deref_mut() {
+                Some(memo) => {
+                    let mut counts = memo.redact(summary);
+                    for text in [signature, doc].into_iter().flatten() {
+                        for (class, count) in memo.redact(text) {
+                            *counts.entry(class).or_insert(0) += count;
+                        }
+                    }
+                    counts
+                }
+                None => redact_node_text_fields(summary, signature, doc, REDACTION_MARKER),
+            };
             if !counts.is_empty() {
                 let t_key = temporal.clone();
                 *group_masked_nodes.entry(t_key.clone()).or_insert(0) += 1;
