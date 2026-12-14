@@ -27,8 +27,8 @@ pub(crate) struct WatchSettings {
 /// `max_refreshes` refreshes.
 ///
 /// Exits 2, like `eg refresh`, on a refresh precondition (`no_prior_scan`,
-/// `repository_identity_mismatch`) and on `not_a_git_repository`: none of
-/// them can be fixed by waiting.
+/// `repository_identity_mismatch`), on `not_a_git_repository` and on
+/// `watch_requires_repository_root`: none of them can be fixed by waiting.
 pub(crate) fn refresh_watch_cmd(
     options: &RefreshOptions,
     format: OutputFormat,
@@ -49,6 +49,21 @@ pub(crate) fn refresh_watch_cmd(
             "code": "not_a_git_repository",
             "message": format!(
                 "--watch needs a Git working tree to watch: {}: {error}",
+                options.repo_path.display()
+            ),
+        });
+        eprintln!("{diagnostic}");
+        process::exit(2);
+    }
+
+    // A subdirectory scan walks the file system (untracked and ignored
+    // sources included), which the tracked-only probe cannot see, so the
+    // loop would miss edits. Watch the repository root only (PR #602 review).
+    if !crate::identity::is_repo_root(&options.repo_path) {
+        let diagnostic = serde_json::json!({
+            "code": "watch_requires_repository_root",
+            "message": format!(
+                "--watch needs the root of a Git working tree, not a subdirectory: {}",
                 options.repo_path.display()
             ),
         });

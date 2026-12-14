@@ -2615,7 +2615,9 @@ failed refresh forgets that baseline (it may have written) and retries after
 pure state machine (`src/refresh_watch.rs`) model checked over every
 observation sequence of length 1..=7. Each refresh takes the write lease for
 that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
-`no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`.
+`no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
+`watch_requires_repository_root` (a subdirectory scan walks untracked files
+the tracked-only probe cannot see).
 Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`. See
 `docs/cli/refresh.md` and ADR 0012.
 

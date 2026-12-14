@@ -14,7 +14,8 @@
 //!   W1 — `--watch` refreshes at start, on an edit and on a commit, one JSON
 //!        line each, and exits 0 at `--max-refreshes`
 //!   W2 — `--watch` outside a Git tree exits 2 `not_a_git_repository`
-//!   W3 — `--watch` with no store exits 2 `no_prior_scan`
+//!   W3 — `--watch` with no store exits 2 `no_prior_scan`; of a subdirectory,
+//!        exits 2 `watch_requires_repository_root`
 //!   W4 — the watch flags require `--watch`
 
 #![allow(missing_docs)]
@@ -408,6 +409,29 @@ fn watch_outside_a_git_tree_exits_2() {
         .expect("runs");
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains(r#""code":"not_a_git_repository""#));
+}
+
+#[test]
+fn watch_of_a_subdirectory_exits_2() {
+    // A subdirectory scan walks untracked files the probe cannot see.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    std::fs::create_dir_all(repo.join("sub")).expect("mkdir");
+    let data_dir = temp.path().join("store");
+    std::fs::create_dir_all(&data_dir).expect("mkdir");
+    let output = eg()
+        .arg("refresh")
+        .arg(repo.join("sub"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--watch")
+        .output()
+        .expect("runs");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(r#""code":"watch_requires_repository_root""#)
+    );
 }
 
 #[test]

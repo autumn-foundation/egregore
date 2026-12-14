@@ -208,7 +208,10 @@ reverted before it settles refreshes nothing.
   exits 0 after N refreshes, for scripts and tests.
 - **Exit 2** before the loop starts, as one JSON line on stderr:
   `no_prior_scan`, `repository_identity_mismatch` (also if it appears
-  later), and `not_a_git_repository`: `--watch` needs a Git working tree.
+  later), `not_a_git_repository` (`--watch` needs a Git working tree) and
+  `watch_requires_repository_root`: a subdirectory scan walks untracked and
+  ignored files the probe cannot see, so `--watch` takes the repository root
+  only.
 
 `--embed` reloads the embedding model for each refresh.
 
