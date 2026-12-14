@@ -232,9 +232,9 @@ Example (truncated):
 
 ```powershell
 eg scan . --out tree.jsonl
-eg ingest tree.jsonl --adapter embedded --data-dir .egregore --embed
 eg scan-history . --out history.jsonl
 eg ingest history.jsonl --adapter embedded --data-dir .egregore
+eg ingest tree.jsonl --adapter embedded --data-dir .egregore --embed
 ```
 
 The multi-step sequence remains the documented manual path when you need

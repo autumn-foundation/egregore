@@ -151,9 +151,9 @@ graph, skipping history, or passing flags `init` does not expose:
 
 ```powershell
 egregore scan . --out graph.jsonl
-egregore ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
 egregore scan-history . --out history.graph.jsonl
 egregore ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+egregore ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
 ```
 
 On a long-lived repository, bound the history replay to recent commits with

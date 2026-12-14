@@ -238,15 +238,6 @@ fn run_manual_sequence(repo: &Path, workdir: &Path, data_dir: &Path) {
         .arg(&tree)
         .assert()
         .success();
-    eg().arg("ingest")
-        .arg(&tree)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--embed")
-        .assert()
-        .success();
     eg().arg("scan-history")
         .arg(repo)
         .arg("--out")
@@ -259,6 +250,15 @@ fn run_manual_sequence(repo: &Path, workdir: &Path, data_dir: &Path) {
         .arg("embedded")
         .arg("--data-dir")
         .arg(data_dir)
+        .assert()
+        .success();
+    eg().arg("ingest")
+        .arg(&tree)
+        .arg("--adapter")
+        .arg("embedded")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--embed")
         .assert()
         .success();
 }
