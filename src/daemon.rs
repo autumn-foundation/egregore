@@ -2272,13 +2272,13 @@ impl IngestDomain {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Codegraph => "codegraph",
-            Self::AgentSessions => "agent_memory",
             Self::Verification => "verification",
             Self::Artifact => "artifact",
             Self::Project => "project",
             Self::Semantic => "semantic",
             Self::Log => "log",
-            Self::AgentMemory => "agent_memory",
+            // The agent sessions are agent memory, sent in an early request.
+            Self::AgentSessions | Self::AgentMemory => "agent_memory",
             Self::UserContext => "user_context",
         }
     }
