@@ -386,11 +386,23 @@ fn run_history_stages(
     if history_scanned {
         eprintln!("init: ingesting Git history…");
         match ingest_graph_batch(history_jsonl, data_dir, "history", embed_plan) {
-            Ok(outcome) => stages.push(StageReport::completed_ingest(
-                "ingest_history",
-                outcome.attempted,
-                outcome.succeeded,
-            )),
+            Ok(outcome) => {
+                stages.push(StageReport::completed_ingest(
+                    "ingest_history",
+                    outcome.attempted,
+                    outcome.succeeded,
+                ));
+                // A full replay is a resume frontier: keep it beside the
+                // store so `eg refresh` appends new commits instead of
+                // replaying everything (a windowed replay is not one).
+                if scan_args.max_commits.is_none()
+                    && scan_args.since.is_none()
+                    && scan_args.from_rev.is_none()
+                    && scan_args.to_rev.is_none()
+                {
+                    super::refresh_history::keep_init_frontier(history_jsonl, data_dir);
+                }
+            }
             Err(error) => {
                 return fail_init(
                     &args.repo_path,
@@ -926,6 +938,21 @@ fn align_history_snapshot_to_tree(tree_jsonl: &Path, history_jsonl: &Path) -> Re
             _ => None,
         })
         .context("tree graph should stamp a source snapshot on its Repository record")?;
+    if align_history_snapshot(history_jsonl, &tree_snapshot)? == 0 {
+        anyhow::bail!("history graph contains no Repository record to align");
+    }
+    Ok(())
+}
+
+/// Rewrites every `Repository` record of the history graph at
+/// `history_jsonl` to carry `tree_snapshot`, in place, and answers how many
+/// it rewrote. Shared by `eg init` and the history catch-up of `eg refresh`
+/// (whose delta may hold no Repository record at all).
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn align_history_snapshot(
+    history_jsonl: &Path,
+    tree_snapshot: &crate::ir::SourceSnapshotPayload,
+) -> Result<usize> {
     // Streamed line by line (issue #519): the history graph holds one copy
     // of the tree per commit, so it is never loaded whole. Every record is
     // re-serialized in file order exactly as before; only Repository nodes
@@ -992,14 +1019,11 @@ fn align_history_snapshot_to_tree(tree_jsonl: &Path, history_jsonl: &Path) -> Re
         out.flush()
             .context("failed to write aligned history graph")?;
     }
-    if aligned == 0 {
-        anyhow::bail!("history graph contains no Repository record to align");
-    }
     staged
         .persist(history_jsonl)
         .map_err(|error| error.error)
         .context("failed to write aligned history graph")?;
-    Ok(())
+    Ok(aligned)
 }
 
 /// Resolves the repository's current commit tip without touching the working

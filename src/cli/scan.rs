@@ -341,21 +341,9 @@ fn scan_history_resumed(
             });
         }
     };
-
-    // Redact the merged record set exactly as the full path does: the prior
-    // records were already redacted when the frontier was written (redaction
-    // is idempotent over them), and the new commits' records need it now.
-    let mut records = outcome.graph.into_records();
-    crate::redaction::redact_code_graph(&mut records, args.raw_literals, &repository_id);
-    // Delta-encode the new commits against the frontier's tip, after
-    // redaction, exactly as a full replay encodes each commit.
-    let records = crate::history_delta::encode_resumed(
-        records,
-        &repository_id,
-        &outcome.prior_tip_sha,
-        &outcome.new_commit_shas,
-    );
-    let graph = Graph::from_records(records);
+    let processed = outcome.processed;
+    let skipped = outcome.skipped;
+    let graph = resumed_history_graph(outcome, &repository_id, args.raw_literals);
 
     let jsonl = graph
         .to_jsonl()
@@ -364,7 +352,7 @@ fn scan_history_resumed(
     // converged record set, so `--out` is left untouched — never truncated or
     // rewritten, preserving its mtime — while the processed/skipped report
     // below still prints.
-    if outcome.processed > 0 {
+    if processed > 0 {
         fs::write(out, jsonl)
             .with_context(|| format!("failed to write history graph JSONL to {}", out.display()))?;
         // The graph was rewritten, so refresh its sidecar too (issue
@@ -375,11 +363,34 @@ fn scan_history_resumed(
     }
 
     let report = serde_json::json!({
-        "processed": outcome.processed,
-        "skipped": outcome.skipped,
+        "processed": processed,
+        "skipped": skipped,
     });
     eprintln!("{}", serde_json::to_string(&report).unwrap_or_default());
     Ok(())
+}
+
+/// Redacts and delta-encodes a resumed replay's merged records, exactly as a
+/// full replay treats each commit: redaction first (idempotent over the prior
+/// records, which were redacted when the frontier was written), then the new
+/// commits are delta-encoded against the frontier's tip (ADR 0009).
+///
+/// Shared by `eg scan-history --resume-from` and the history catch-up of
+/// `eg refresh`, so both write the same bytes for the same resume.
+pub(crate) fn resumed_history_graph(
+    outcome: crate::history::HistoryResumeOutcome,
+    repository_id: &str,
+    raw_literals: bool,
+) -> Graph {
+    let mut records = outcome.graph.into_records();
+    crate::redaction::redact_code_graph(&mut records, raw_literals, repository_id);
+    let records = crate::history_delta::encode_resumed(
+        records,
+        repository_id,
+        &outcome.prior_tip_sha,
+        &outcome.new_commit_shas,
+    );
+    Graph::from_records(records)
 }
 
 /// Machine-readable report emitted by `eg refresh`.
@@ -430,24 +441,128 @@ pub(crate) struct RefreshReport {
     /// state). This is the write counterpart to the read-only staleness signal
     /// (issue #82) and stays consistent with a follow-up freshness check (OO1).
     freshness_after_refresh: String,
+    /// What the history catch-up did (auto-refresh): see
+    /// `docs/cli/refresh.md#history-catch-up`.
+    pub(crate) history: crate::cli::refresh_history::HistoryCatchUpReport,
+}
+
+/// A refresh refused before anything was written (exit 2).
+///
+/// The store does not exist yet, or the cache belongs to another repository.
+/// Retrying cannot fix either, so `eg refresh --watch` stops on them too.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RefreshPrecondition {
+    /// `--data-dir` does not exist.
+    #[error("embedded store not found at {}", data_dir.display())]
+    NoPriorScan {
+        /// The missing data directory.
+        data_dir: PathBuf,
+    },
+    /// The incremental cache was built for a different repository.
+    #[error("cache at {} was built for a different repository", cache_path.display())]
+    RepositoryIdentityMismatch {
+        /// Repository ID recorded in the cache.
+        cached_id: String,
+        /// Repository ID of the tree being refreshed.
+        current_id: String,
+        /// The cache file.
+        cache_path: PathBuf,
+    },
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+impl RefreshPrecondition {
+    /// The single-line machine-readable diagnostic `eg refresh` prints on
+    /// stderr before exiting 2.
+    pub(crate) fn diagnostic(&self) -> String {
+        match self {
+            Self::NoPriorScan { data_dir } => format!(
+                r#"{{"code":"no_prior_scan","message":"embedded store not found at {}; run `eg scan <repo> --out g.jsonl && eg ingest g.jsonl --adapter embedded --data-dir {}` first"}}"#,
+                data_dir.display(),
+                data_dir.display()
+            ),
+            Self::RepositoryIdentityMismatch {
+                cached_id,
+                current_id,
+                cache_path,
+            } => format!(
+                r#"{{"code":"repository_identity_mismatch","cached_id":"{}","current_id":"{}","message":"cache at {} was built for a different repository; delete it and re-run from `eg scan`"}}"#,
+                cached_id,
+                current_id,
+                cache_path.display()
+            ),
+        }
+    }
+}
+
+/// Everything one refresh needs; shared by `eg refresh` and every cycle of
+/// `eg refresh --watch`.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Debug, Clone)]
+pub(crate) struct RefreshOptions {
+    /// Repository path to scan.
+    pub(crate) repo_path: PathBuf,
+    /// Embedded store to refresh.
+    pub(crate) data_dir: PathBuf,
+    /// Incremental cache path; `<data-dir>/codegraph-cache.json` when `None`.
+    pub(crate) cache: Option<PathBuf>,
+    /// Refresh semantic embeddings for changed nodes.
+    #[cfg(feature = "embeddings")]
+    pub(crate) embed: bool,
+    /// Embedding model for `embed`.
+    #[cfg(feature = "embeddings")]
+    pub(crate) embed_model: Option<String>,
+    /// Keep string literals unredacted (`--raw-literals`).
+    pub(crate) raw_literals: bool,
+    /// Catch the store's history up to `HEAD` (off with `--no-history`).
+    pub(crate) history: bool,
 }
 
 /// Handles `eg refresh <repo_path> --data-dir <dir> [--cache <path>] [--format json|text]`.
 ///
 /// Performs an incremental scan (BLAKE3 file-hash cache) and ingests only the
-/// changed/added/removed records into the embedded store.  Non-codegraph records
+/// changed/added/removed records into the embedded store, then catches the
+/// store's history up to `HEAD` when it holds one.  Non-codegraph records
 /// (agent-memory, project, artifact, verification) are never touched.
 #[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn scan_refresh_cmd(options: &RefreshOptions, format: OutputFormat) -> Result<()> {
+    let report = match refresh_once(options) {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(precondition) = error.downcast_ref::<RefreshPrecondition>() {
+                eprintln!("{}", precondition.diagnostic());
+                process::exit(2);
+            }
+            return Err(error);
+        }
+    };
+    print_refresh_report(&report, format)?;
+    if report.history.status == crate::cli::refresh_history::HISTORY_FAILED {
+        anyhow::bail!(
+            "history catch-up failed: {}",
+            report.history.message.as_deref().unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}
+
+/// Runs one refresh and returns its report without printing it.
+///
+/// # Errors
+///
+/// A [`RefreshPrecondition`] (inside the `anyhow` error) when the refresh was
+/// refused before writing; any other error when the scan or the tree ingest
+/// failed. A failed history catch-up is not an error here: it is reported in
+/// [`RefreshReport::history`] so the tree refresh it follows still counts.
+#[cfg(feature = "embedded-aletheiadb")]
 #[allow(clippy::too_many_lines)]
-pub(crate) fn scan_refresh_cmd(
-    repo_path: &Path,
-    data_dir: &Path,
-    cache: Option<&Path>,
-    format: OutputFormat,
-    #[cfg(feature = "embeddings")] embed: bool,
-    #[cfg(feature = "embeddings")] embed_model: Option<String>,
-    raw_literals: bool,
-) -> Result<()> {
+pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
+    let repo_path = options.repo_path.as_path();
+    let data_dir = options.data_dir.as_path();
+    let cache = options.cache.as_deref();
+    #[cfg(feature = "embeddings")]
+    let embed = options.embed;
     // Resolve the checked-in config (issue #261): fail fast on a malformed
     // file, warn on scope pins the refresh does not consume, and let the
     // config pin the redaction behavior and repository identity. The data dir
@@ -456,19 +571,17 @@ pub(crate) fn scan_refresh_cmd(
     let loaded = cli_project_config();
     let config = loaded.as_ref().map(|loaded| &loaded.config);
     let (raw_literals, _) = crate::project_config::resolve_flag(
-        raw_literals,
+        options.raw_literals,
         config.and_then(|c| c.redaction.raw_literals),
     );
     let repo_id_override = config.and_then(|c| c.repo_id_override.as_deref());
 
     // AC9: The embedded store must already exist before we can refresh it.
     if !data_dir.exists() {
-        eprintln!(
-            r#"{{"code":"no_prior_scan","message":"embedded store not found at {}; run `eg scan <repo> --out g.jsonl && eg ingest g.jsonl --adapter embedded --data-dir {}` first"}}"#,
-            data_dir.display(),
-            data_dir.display()
-        );
-        process::exit(2);
+        return Err(RefreshPrecondition::NoPriorScan {
+            data_dir: data_dir.to_path_buf(),
+        }
+        .into());
     }
 
     // Derive effective cache path: defaults to <data_dir>/codegraph-cache.json.
@@ -490,13 +603,12 @@ pub(crate) fn scan_refresh_cmd(
             let current_identity =
                 crate::identity::compute_repository_identity(repo_path, repo_id_override);
             if current_identity.id != cached_repo_id {
-                eprintln!(
-                    r#"{{"code":"repository_identity_mismatch","cached_id":"{}","current_id":"{}","message":"cache at {} was built for a different repository; delete it and re-run from `eg scan`"}}"#,
-                    cached_repo_id,
-                    current_identity.id,
-                    cache_path.display()
-                );
-                process::exit(2);
+                return Err(RefreshPrecondition::RepositoryIdentityMismatch {
+                    cached_id: cached_repo_id.to_owned(),
+                    current_id: current_identity.id,
+                    cache_path: cache_path.to_path_buf(),
+                }
+                .into());
             }
         }
     }
@@ -531,7 +643,7 @@ pub(crate) fn scan_refresh_cmd(
         // the embedder loads AND what the refreshed identity records; the
         // write-time conflict refusal below still prevents blending two
         // vector spaces when the resolved model differs from the index's.
-        let (embed_model, _) = resolve_embed_model(embed_model);
+        let (embed_model, _) = resolve_embed_model(options.embed_model.clone());
         let (vectors, dimensions, model) =
             generate_embeddings(&records, &embed_model).map_err(refuse_unavailable_embed_model)?;
         let sink = EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, dimensions)
@@ -623,7 +735,26 @@ pub(crate) fn scan_refresh_cmd(
         .code()
         .to_owned();
 
-    let refresh_report = RefreshReport {
+    // History catch-up (auto-refresh): after the tree is current, replay
+    // only the commits that landed since the store's history tip, and give
+    // their Repository record the tree's snapshot, exactly as `eg init`
+    // aligns its history batch. The tree sink is dropped first so the
+    // catch-up opens the store on its own, structurally.
+    drop(sink);
+    let history = if options.history {
+        let tree_snapshot = freshness::stored_snapshot(&records, &refresh_identity.id).cloned();
+        crate::cli::refresh_history::catch_up_history(
+            repo_path,
+            data_dir,
+            repo_id_override,
+            raw_literals,
+            tree_snapshot.as_ref(),
+        )
+    } else {
+        crate::cli::refresh_history::HistoryCatchUpReport::not_requested()
+    };
+
+    Ok(RefreshReport {
         rebuilt_files,
         rebuilt_count,
         reused_files,
@@ -636,8 +767,18 @@ pub(crate) fn scan_refresh_cmd(
         ingest_failed: ingest_report.failed,
         embed_status,
         freshness_after_refresh,
-    };
+        history,
+    })
+}
 
+/// Prints a refresh report in the requested format. `json` is the pretty
+/// object of `eg refresh`; [`print_refresh_report_line`] is the one-line form
+/// of `eg refresh --watch`.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn print_refresh_report(
+    refresh_report: &RefreshReport,
+    format: OutputFormat,
+) -> Result<()> {
     match format {
         OutputFormat::Json => {
             println!(
@@ -671,6 +812,7 @@ pub(crate) fn scan_refresh_cmd(
             for f in &refresh_report.tombstoned_files {
                 println!("tombstoned_file: {f}");
             }
+            println!("history: {}", refresh_report.history.status);
         }
     }
 

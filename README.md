@@ -81,6 +81,15 @@ Notes:
 See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
 (0/1/2/3), the full report schema, and the partial-store guarantees.
 
+**Keep it current.** Leave this running while you work, and the store follows
+every edit and commit (new commits are appended to the history too):
+
+```powershell
+egregore refresh . --data-dir .egregore --watch
+```
+
+See [docs/cli/refresh.md](docs/cli/refresh.md#auto-refresh---watch).
+
 ### 4. Query
 
 **Structural queries** (exact name, file, or drift — work with or without embeddings):

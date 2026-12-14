@@ -1,0 +1,442 @@
+//! Integration tests for auto-refresh: the history catch-up of `eg refresh`
+//! and the `eg refresh --watch` loop.
+//!
+//! Coverage map:
+//!   H1 — new commits after `eg init` are appended (`advanced`), and the store
+//!        then converges with a fresh `eg init` (`already_current`, exit 3)
+//!   H2 — `--no-history` leaves history alone (`not_requested`)
+//!   H3 — no frontier: one full replay (`bootstrapped`), then convergence
+//!   H4 — a store built without history reports `no_history`
+//!   H5 — a branch switch off the stored line reports `diverged`, exit 0
+//!   H6 — an encrypted store keeps no plaintext frontier
+//!        (`skipped_encrypted_store`)
+//!   H7 — a windowed `eg init` keeps no frontier
+//!   W1 — `--watch` refreshes at start, on an edit and on a commit, one JSON
+//!        line each, and exits 0 at `--max-refreshes`
+//!   W2 — `--watch` outside a Git tree exits 2 `not_a_git_repository`
+//!   W3 — `--watch` with no store exits 2 `no_prior_scan`
+//!   W4 — the watch flags require `--watch`
+
+#![allow(missing_docs)]
+
+use std::io::{BufRead as _, BufReader};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+fn eg() -> Command {
+    Command::cargo_bin("egregore").expect("binary should run")
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A repository with one commit, `lib.rs` defining `alpha`.
+fn repo_with_one_commit(root: &Path) -> std::path::PathBuf {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn alpha() {}\n").expect("write");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "one"]);
+    repo
+}
+
+fn commit_file(repo: &Path, file: &str, body: &str, message: &str) {
+    std::fs::write(repo.join(file), body).expect("write");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", message]);
+}
+
+fn init_store(repo: &Path, data_dir: &Path, extra: &[&str]) {
+    eg().arg("init")
+        .arg(repo)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args(["--no-embed", "--format", "json"])
+        .args(extra)
+        .assert()
+        .success();
+}
+
+fn refresh_json(repo: &Path, data_dir: &Path, extra: &[&str]) -> Value {
+    let output = eg()
+        .arg("refresh")
+        .arg(repo)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args(["--format", "json"])
+        .args(extra)
+        .output()
+        .expect("refresh runs");
+    assert!(
+        output.status.success(),
+        "refresh failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("refresh report is JSON")
+}
+
+fn init_exit_code(repo: &Path, data_dir: &Path) -> i32 {
+    eg().arg("init")
+        .arg(repo)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args(["--no-embed", "--format", "json"])
+        .output()
+        .expect("init runs")
+        .status
+        .code()
+        .expect("exit code")
+}
+
+fn head(repo: &Path) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn lifeline_commits(repo: &Path, data_dir: &Path, symbol: &str) -> Vec<String> {
+    let output = eg()
+        .current_dir(repo)
+        .args(["query", "lifeline", symbol, "--data-dir"])
+        .arg(data_dir)
+        .output()
+        .expect("lifeline runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|event| event["commit"].as_str().map(str::to_owned))
+        .collect()
+}
+
+// ── H1 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_appends_new_commits_and_converges_with_init() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    assert!(
+        data_dir.join("history-frontier.jsonl").is_file(),
+        "a full-history init keeps its frontier beside the store"
+    );
+
+    commit_file(
+        &repo,
+        "lib.rs",
+        "pub fn alpha() {}\npub fn beta() {}\n",
+        "two",
+    );
+    let beta_commit = head(&repo);
+    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "three");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "advanced", "{report}");
+    assert_eq!(report["history"]["processed_commits"], 2);
+    assert_eq!(report["history"]["tip"], head(&repo));
+    assert!(report["history"]["records_written"].as_u64() > Some(0));
+    assert_eq!(report["freshness_after_refresh"], "fresh");
+
+    // The new commits are history now: beta was introduced at commit two.
+    assert!(
+        lifeline_commits(&repo, &data_dir, "beta").contains(&beta_commit),
+        "lifeline should cite the commit that introduced beta"
+    );
+    // The caught-up store is what a fresh init would converge to.
+    assert_eq!(init_exit_code(&repo, &data_dir), 3, "already_current");
+
+    // Nothing new: the next refresh reports history current.
+    let again = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(again["history"]["status"], "current");
+    assert_eq!(again["history"]["processed_commits"], 0);
+}
+
+// ── H2 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_no_history_leaves_history_alone() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
+
+    let report = refresh_json(&repo, &data_dir, &["--no-history"]);
+    assert_eq!(report["history"]["status"], "not_requested");
+    // History still stops at the first commit: init must rebuild it.
+    assert_ne!(init_exit_code(&repo, &data_dir), 3);
+}
+
+// ── H3 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_without_a_frontier_replays_history_once() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    std::fs::remove_file(data_dir.join("history-frontier.jsonl")).expect("rm frontier");
+    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "bootstrapped", "{report}");
+    assert_eq!(report["history"]["processed_commits"], 2);
+    assert!(data_dir.join("history-frontier.jsonl").is_file());
+    assert_eq!(init_exit_code(&repo, &data_dir), 3);
+
+    // The next commit resumes from the frontier the bootstrap kept.
+    commit_file(&repo, "h.rs", "pub fn eta() {}\n", "three");
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "advanced");
+    assert_eq!(report["history"]["processed_commits"], 1);
+}
+
+// ── H4 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_of_a_store_without_history_reports_no_history() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    let graph = temp.path().join("graph.jsonl");
+    eg().arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    eg().arg("ingest")
+        .arg(&graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "no_history");
+    assert!(!data_dir.join("history-frontier.jsonl").exists());
+}
+
+// ── H5 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_after_a_branch_switch_reports_diverged() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    let stored_tip = head(&repo);
+
+    git(&repo, &["checkout", "-qb", "side", "HEAD~1"]);
+    commit_file(&repo, "d.rs", "pub fn delta() {}\n", "side");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "diverged", "{report}");
+    assert_eq!(report["history"]["tip"], stored_tip.as_str());
+    let message = report["history"]["message"].as_str().expect("message");
+    assert!(message.contains("history-frontier.jsonl"), "{message}");
+    // The tree itself was still refreshed.
+    assert!(
+        report["rebuilt_files"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|file| file == "d.rs")
+    );
+}
+
+// ── H6 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_of_an_encrypted_store_keeps_no_plaintext_frontier() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let key = temp.path().join("store.key");
+    eg().arg("keygen").arg("--out").arg(&key).assert().success();
+    let graph = temp.path().join("graph.jsonl");
+    eg().arg("scan-history")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    let data_dir = temp.path().join("store");
+    eg().arg("ingest")
+        .arg(&graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--encrypted")
+        .arg("--key-file")
+        .arg(&key)
+        .assert()
+        .success();
+    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "skipped_encrypted_store");
+    assert!(!data_dir.join("history-frontier.jsonl").exists());
+}
+
+// ── H7 ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_windowed_init_keeps_no_frontier() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &["--max-commits", "1"]);
+    assert!(!data_dir.join("history-frontier.jsonl").exists());
+}
+
+// ── W1 ────────────────────────────────────────────────────────────────────
+
+/// Waits for the next stdout line of the watch process, failing the test if
+/// none arrives within a minute (a debug build refresh takes seconds).
+fn next_line(lines: &mpsc::Receiver<String>) -> Value {
+    let line = lines
+        .recv_timeout(Duration::from_mins(1))
+        .expect("watch should print a report line");
+    serde_json::from_str(&line).expect("each watch line is one JSON object")
+}
+
+#[test]
+fn watch_refreshes_on_start_edit_and_commit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("egregore"))
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "--format",
+            "json",
+            "--watch",
+            "--poll-interval-ms",
+            "100",
+            "--max-refreshes",
+            "3",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("watch starts");
+    let stdout = child.stdout.take().expect("stdout");
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // 1. Start: history is current. `eg init` writes no file cache, so the
+    //    first refresh builds it (every file counts as rebuilt once).
+    let start = next_line(&lines);
+    assert_eq!(start["history"]["status"], "current", "{start}");
+    assert_eq!(start["freshness_after_refresh"], "fresh");
+
+    // 2. An uncommitted edit: lib.rs rebuilt, HEAD unchanged.
+    std::fs::write(repo.join("lib.rs"), "pub fn alpha() {}\npub fn beta() {}\n").expect("edit");
+    let edit = next_line(&lines);
+    assert_eq!(edit["history"]["status"], "head_unchanged", "{edit}");
+    assert_eq!(edit["rebuilt_files"], serde_json::json!(["lib.rs"]));
+    assert_eq!(edit["freshness_after_refresh"], "stale_dirty");
+
+    // 3. The commit: history advances by one commit, the tree is clean.
+    git(&repo, &["commit", "-qam", "two"]);
+    let commit = next_line(&lines);
+    assert_eq!(commit["history"]["status"], "advanced", "{commit}");
+    assert_eq!(commit["history"]["processed_commits"], 1);
+    assert_eq!(commit["freshness_after_refresh"], "fresh");
+
+    let status = child.wait().expect("watch exits");
+    assert!(status.success(), "watch exits 0 at --max-refreshes");
+    assert_eq!(init_exit_code(&repo, &data_dir), 3);
+}
+
+// ── W2 / W3 / W4 ──────────────────────────────────────────────────────────
+
+#[test]
+fn watch_outside_a_git_tree_exits_2() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("store");
+    std::fs::create_dir_all(&data_dir).expect("mkdir");
+    let plain = temp.path().join("plain");
+    std::fs::create_dir_all(&plain).expect("mkdir");
+    let output = eg()
+        .arg("refresh")
+        .arg(&plain)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--watch")
+        .output()
+        .expect("runs");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(r#""code":"not_a_git_repository""#));
+}
+
+#[test]
+fn watch_without_a_store_exits_2_no_prior_scan() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let output = eg()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(temp.path().join("missing"))
+        .arg("--watch")
+        .output()
+        .expect("runs");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(r#""code":"no_prior_scan""#));
+}
+
+#[test]
+fn watch_flags_require_watch() {
+    for flag in [
+        &["--poll-interval-ms", "500"][..],
+        &["--settle-polls", "2"][..],
+        &["--max-refreshes", "1"][..],
+    ] {
+        eg().args(["refresh", ".", "--data-dir", "nowhere"])
+            .args(flag)
+            .assert()
+            .failure()
+            .code(2);
+    }
+}

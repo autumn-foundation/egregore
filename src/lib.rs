@@ -136,6 +136,8 @@ pub mod redaction_report;
 /// In-place re-embedding of an `--embed` store under a new local model (issue #167).
 #[cfg(feature = "embeddings")]
 pub mod reembed;
+/// Decision core of `eg refresh --watch` (auto-refresh).
+pub mod refresh_watch;
 /// Offline repair workflow for Egregore stores (issue #49).
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod repair;

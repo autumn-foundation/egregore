@@ -99,6 +99,14 @@ When all three hold, nothing is rebuilt and `init` exits with code **3**
 (non-Git directory, unborn HEAD) honestly reports
 `store_state: "partial_history"` — history replay had nothing to index.
 
+## Keeping it current
+
+A full-history `init` keeps its history replay beside the store as
+`<data-dir>/history-frontier.jsonl`. `eg refresh` (and `eg refresh --watch`)
+resume from it, so a later commit is appended to the history without
+replaying everything again. A windowed replay keeps none, and neither does an
+encrypted store. See [`refresh.md`](refresh.md#history-catch-up).
+
 ## Bounding history: `--max-commits`, `--since`, `--from`/`--to` (issue #519)
 
 With no window flag `init` replays **full history**, so every deleted symbol
