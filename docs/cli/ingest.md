@@ -106,8 +106,10 @@ scan-logs`, and the importers, and any mixed `eg export` dump.
   A submitted edge with the ID of an edge the daemon makes in the same
   request is a restatement when the two agree on every field but `summary`
   and `producer` (label, endpoints, schema version, confidence, temporal
-  metadata): the daemon writes its own edge in its place and counts it
-  once. A submitted record that reuses such an ID for anything else is a
+  metadata): the daemon writes the submitted edge, drops its own copy,
+  and counts the edge once. Writing the submitted edge keeps the pending
+  idempotency receipt (which holds the submitted records) equal to the
+  store, so restart recovery and offline receipt repair find it durable. A submitted record that reuses such an ID for anything else is a
   conflict, `synthesized edge ID '<id>' conflicts with a submitted record
   that is not the same edge`, and the whole request is refused (exit 1).
   So importer output and `eg export` dumps go through the daemon whole, and

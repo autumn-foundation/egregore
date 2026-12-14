@@ -192,8 +192,8 @@ eligibility, and `closed_dropped` does not satisfy a dependency.
 The daemon applier synthesizes `OWNED_BY_TASK`, `EXTERNAL_HANDLE`, and
 `CLOSES_ACCEPTANCE_CRITERION` from the denormalized project fields. A submitted
 copy of a synthesized edge (same ID, label, endpoints and every other field but
-`summary` and `producer`) is a restatement, and the daemon writes its own edge in
-its place (issue #578); a record that reuses the ID for anything else is refused. Directly
+`summary` and `producer`) is a restatement: the daemon writes the submitted edge
+and drops its own copy (issue #578); a record that reuses the ID for anything else is refused. Directly
 submitted project edges (e.g. the importer's `TOUCHES_FILE` and `MERGED_AS`)
 must obey the same FROM/TO kind rules and MUST carry a project-domain identity —
 a `project:v<schema_version>:` record ID and `schema_version = PROJECT_SCHEMA_VERSION`

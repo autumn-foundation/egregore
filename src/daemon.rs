@@ -3304,11 +3304,18 @@ fn apply_write(
 
     // A submitted record whose ID matches a synthesized edge ID is either the
     // same edge restated (an importer's output or an `eg export` dump carries
-    // the edges a store already holds, issue #578) or a conflict. A
-    // restatement is dropped so the daemon's own edge is the one written; a
-    // conflict refuses the whole request, so the submitted record is never
-    // written first and the synthesized edge then refused as a mismatch.
+    // the edges a store already holds, issue #578) or a conflict. For a
+    // restatement the submitted edge is written and the daemon's copy is
+    // dropped: the pending receipt keeps the submitted records, so restart
+    // recovery and offline receipt repair compare the store against exactly
+    // what was written. A conflict refuses the whole request, so the
+    // submitted record is never written first and the synthesized edge then
+    // refused as a mismatch.
     let restated = restated_synthesized_edge_ids(&command.records, &synthesized_edges)?;
+    let synthesized_edges = synthesized_edges
+        .into_iter()
+        .filter(|edge| !restated.contains(edge.id()))
+        .collect::<Vec<_>>();
 
     // Replace triple-resolved source nodes with their canonical versions (evidence_links
     // filled with the resolved target_record_id) so both representations agree.
@@ -3317,7 +3324,6 @@ fn apply_write(
     let all_records: Vec<GraphRecord> = command
         .records
         .iter()
-        .filter(|r| !restated.contains(r.id()))
         .map(|r| {
             canonical_node_map
                 .get(r.id())
@@ -3394,7 +3400,7 @@ fn apply_write(
 /// schema version, label, endpoints, confidence and temporal metadata. The
 /// importers and the embedded adapter word their summaries their own way,
 /// and an export carries whatever the store holds, so neither text is part
-/// of the fact. The daemon writes its own edge in place of the restatement,
+/// of the fact. The daemon writes the restatement in place of its own edge,
 /// so one request never writes two versions of one edge.
 fn restated_synthesized_edge_ids<'a>(
     submitted: &'a [GraphRecord],
@@ -19788,7 +19794,7 @@ mod tests {
         let first = apply_write(&fresh_write_command("k1", &records)?, &sink, &idempotency)
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(first.failed, 0, "{:?}", first.failures);
-        // Each restated edge is written once, as the daemon's own edge.
+        // Each restated edge is written once, as submitted.
         assert_eq!(first.attempted, records.len());
         let unique: BTreeSet<&str> = first.record_ids.iter().map(String::as_str).collect();
         assert_eq!(unique.len(), first.record_ids.len());
@@ -19813,6 +19819,29 @@ mod tests {
         let again = apply_write(&fresh_write_command("k2", &records)?, &sink, &idempotency)
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!((again.failed, again.inserted), (0, 0), "{again:?}");
+
+        // A crash before the receipt commits leaves a pending receipt with
+        // the submitted records: offline repair finds them durable, not in
+        // conflict (Codex review of #597).
+        let guard = sink
+            .read()
+            .map_err(|_| anyhow!("embedded sink lock poisoned"))?;
+        let anomaly = classify_pending_receipt(
+            "k1",
+            &records_hash(&records)?,
+            &first.record_ids,
+            &records,
+            &guard,
+        )
+        .map_err(|error| anyhow!(error.to_string()))?
+        .context("a committed pending receipt is an anomaly to finalize")?;
+        assert!(
+            matches!(anomaly.class, WriteReceiptAnomalyClass::PartialCommitted),
+            "{:?}",
+            anomaly.class
+        );
+        assert!(anomaly.structurally_repairable);
+        drop(guard);
         Ok(())
     }
 
