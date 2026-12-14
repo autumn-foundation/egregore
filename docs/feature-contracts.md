@@ -1493,6 +1493,13 @@ source/transcript/command/patch text), deterministic and byte-identical across r
 path proves a live evidence-edge chain connects two records; it is NOT proof the cited code
 still matches current source. See `docs/cli/evidence-path.md`.
 
+Transport parity (#550): the walk reads edges, so every ingest stores each inline evidence
+link's `OBSERVES`/`VALIDATED_BY`/… edge, not only the daemon. An observation written with
+`eg write observation --out` and `eg ingest` (embedded, dry-run, chunked) stores the same
+graph as the same observation recorded through MCP `record_observation`, and
+`evidence-path` answers `ok` on both. See "Inline evidence links become traversal edges" in
+`docs/cli/ingest.md`.
+
 ### `eg query file` (#158)
 
 `eg query file <path> --at <commit>` / `--as-of <instant>` reconstructs the deterministic

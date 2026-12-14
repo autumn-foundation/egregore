@@ -17,6 +17,8 @@ mod aletheiadb;
 
 /// Chunked JSONL ingest that streams a graph file instead of loading it (issue #519).
 pub mod chunked;
+/// The traversal edge behind each inline evidence link (issue #550).
+pub(crate) mod evidence_edges;
 pub mod preflight;
 
 #[cfg(feature = "embedded-aletheiadb")]
@@ -231,6 +233,32 @@ pub trait GraphSink {
     ///
     /// Returns an error if the sink cannot perform read-back verification.
     fn read_back(&self, record_id: &str) -> AdapterResult<Option<GraphRecord>>;
+
+    /// True when the sink holds an observation of node `record_id` at
+    /// `git_commit` (issue #550: an evidence link's `as_of_commit` must name
+    /// a real observation before its edge is written). The default checks
+    /// the current read-back; sinks that keep every temporal observation
+    /// override it.
+    fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
+        matches!(
+            self.read_back(record_id),
+            Ok(Some(GraphRecord::Node { temporal: Some(t), .. })) if t.git_commit == git_commit
+        )
+    }
+
+    /// How many temporal observations of node `record_id` the sink holds
+    /// (issue #550: an evidence edge to a target with several needs a routing
+    /// commit). The default counts the current read-back; sinks that keep
+    /// every temporal observation override it.
+    fn temporal_observation_count(&self, record_id: &str) -> usize {
+        usize::from(matches!(
+            self.read_back(record_id),
+            Ok(Some(GraphRecord::Node {
+                temporal: Some(_),
+                ..
+            }))
+        ))
+    }
 
     /// Verifies that a just-written graph record can be reconstructed.
     ///
@@ -588,6 +616,24 @@ pub fn ingest_records_with_policy<S: GraphSink>(
     // quarantined record keeps the diagnostic for its first dangling citation
     // in input order.
     let mut diagnostics: BTreeMap<&str, String> = BTreeMap::new();
+    // Issue #550: an inline link whose traversal edge cannot be built as
+    // written (an `as_of_commit` naming no observation of the target, or two
+    // links to one edge that disagree) quarantines its citer up front, so the
+    // node and its edges are written together or not at all, and citers of
+    // it cascade below. The daemon applier refuses the same links.
+    let batch_observations = BatchObservations::new(records);
+    let has_commit = |id: &str, commit: &str| -> bool {
+        batch_observations
+            .of(id)
+            .iter()
+            .any(|t| t.git_commit == commit)
+            || sink.has_observation_at_commit(id, commit)
+    };
+    for (citer, diagnostic) in evidence_edges::inline_link_defects(records, &has_commit) {
+        if resolution.quarantined.insert(citer) {
+            diagnostics.insert(citer, diagnostic);
+        }
+    }
     loop {
         let mut newly: Vec<(&str, String)> = Vec::new();
         for (&citer, cites) in &by_citer {
@@ -644,8 +690,91 @@ pub fn ingest_records_with_policy<S: GraphSink>(
         return report;
     }
 
-    let ordered = ordered_records(records);
+    // Issue #550: every inline evidence link is also stored as its §5
+    // traversal edge (`docs/schema/agent-memory.md`), whatever the transport.
+    // The daemon applier submits those edges with the batch; a batch written
+    // by `eg write … --out` carries only the inline links, so the edges are
+    // built here. Quarantined citers get none, and an edge whose target does
+    // not resolve is left out, as the daemon leaves out an unresolved link.
+    let mut synthesized = evidence_edges::missing_inline_evidence_edges(records, &|id| {
+        resolution.quarantined.contains(id)
+    });
+    synthesized.retain(|edge| match edge {
+        GraphRecord::Edge { target, .. } => resolution.target_is_live(sink, target),
+        GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => false,
+    });
+    for edge in &mut synthesized {
+        route_to_current_observation(edge, &batch_observations, sink);
+    }
+    let ordered = ordered_records(records.iter().chain(&synthesized));
     write_and_tally(&ordered, sink, &resolution, &diagnostic_for)
+}
+
+/// The batch's temporal node observations by record ID, built once per
+/// ingest so the per-link commit check and edge routing stay linear in the
+/// batch (issue #550 review).
+struct BatchObservations<'a> {
+    by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>>,
+}
+
+impl<'a> BatchObservations<'a> {
+    fn new(records: &'a [GraphRecord]) -> Self {
+        let mut by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>> = BTreeMap::new();
+        for record in records {
+            if let GraphRecord::Node {
+                id,
+                temporal: Some(t),
+                ..
+            } = record
+            {
+                by_id.entry(id.as_str()).or_default().push(t);
+            }
+        }
+        Self { by_id }
+    }
+
+    fn of(&self, id: &str) -> &[&'a crate::ir::TemporalMetadata] {
+        self.by_id.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Routes a synthesized evidence edge that names no commit to the target's
+/// current observation when the batch and the store together hold several
+/// (issue #550). Without a routing commit the sink cannot pick an endpoint
+/// and the edge write fails after its citer is written. "Current" follows
+/// the daemon's read-back rule: the newest by `(valid_time, observed_at,
+/// git_commit)`, times compared as UTC instants, among the batch's observations and the store's read-back.
+/// The edge ID never changes; a target with one observation is left alone.
+fn route_to_current_observation<S: GraphSink>(
+    edge: &mut GraphRecord,
+    batch: &BatchObservations<'_>,
+    sink: &S,
+) {
+    let GraphRecord::Edge {
+        target,
+        temporal: edge_temporal @ None,
+        ..
+    } = edge
+    else {
+        return;
+    };
+    let mut observations: Vec<&crate::ir::TemporalMetadata> = batch.of(target).to_vec();
+    let stored = sink.read_back(target).ok().flatten();
+    if let Some(GraphRecord::Node {
+        temporal: Some(t), ..
+    }) = &stored
+    {
+        observations.push(t);
+    }
+    let distinct: BTreeSet<&str> = observations.iter().map(|t| t.git_commit.as_str()).collect();
+    if distinct.len() < 2 && sink.temporal_observation_count(target) < 2 {
+        return;
+    }
+    let Some(current) = evidence_edges::newest_observation_commit(observations.into_iter()) else {
+        return;
+    };
+    let routed = evidence_edges::routing_temporal(current.to_owned());
+    *edge_temporal = Some(routed);
 }
 
 /// Writes the ordered records through the sink and tallies the ingest
@@ -848,8 +977,8 @@ pub(crate) fn validate_adapter_record_version(record: &GraphRecord) -> AdapterRe
     })
 }
 
-fn ordered_records(records: &[GraphRecord]) -> Vec<&GraphRecord> {
-    let mut ordered = records.iter().collect::<Vec<_>>();
+fn ordered_records<'a>(records: impl IntoIterator<Item = &'a GraphRecord>) -> Vec<&'a GraphRecord> {
+    let mut ordered = records.into_iter().collect::<Vec<_>>();
     ordered.sort_by_key(|record| match record {
         GraphRecord::Node { .. } => (0_u8, record.id()),
         GraphRecord::Edge { .. } => (1_u8, record.id()),
@@ -969,6 +1098,164 @@ mod tests {
         assert_eq!(value["target_record_id"], target);
         assert_eq!(value["relation"], relation);
         assert_eq!(value["target_domain"], domain);
+    }
+
+    /// A codegraph symbol observed at `commit`.
+    fn symbol_at(id: &str, commit: &str) -> GraphRecord {
+        plain_node(id, NodeKind::Symbol).with_temporal(crate::ir::TemporalMetadata {
+            git_commit: commit.to_owned(),
+            git_parent_commits: Vec::new(),
+            valid_time: "2026-01-01T00:00:00Z".to_owned(),
+            observed_at: "2026-01-01T00:00:00Z".to_owned(),
+            author_time: None,
+            valid_time_source: None,
+        })
+    }
+
+    fn with_links(mut record: GraphRecord, links: Vec<EvidenceLink>) -> GraphRecord {
+        if let GraphRecord::Node { evidence_links, .. } = &mut record {
+            *evidence_links = Some(links);
+        }
+        record
+    }
+
+    fn observes_link(target: &str, confidence: &str, as_of: Option<&str>) -> EvidenceLink {
+        EvidenceLink {
+            target_record_id: Some(target.to_owned()),
+            target_domain: "codegraph".to_owned(),
+            relation: "OBSERVES".to_owned(),
+            confidence: confidence.to_owned(),
+            as_of_commit: as_of.map(str::to_owned),
+            target_repo_relative_path: None,
+            target_span: None,
+            target_git_commit: None,
+        }
+    }
+
+    fn evidence_edge_ids(sink: &DryRunSink) -> Vec<String> {
+        sink.records
+            .values()
+            .filter_map(|record| match record {
+                GraphRecord::Edge {
+                    id,
+                    label: EdgeLabel::Observes,
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Issue #550: a CLI-shaped batch (inline links only) stores the edge.
+    #[test]
+    fn inline_link_is_stored_as_its_traversal_edge() {
+        let mut sink = DryRunSink::default();
+        let records = vec![
+            citing_observation("agent_memory:v1:obs", "codegraph:v1:sym", "OBSERVES", "x"),
+            plain_node("codegraph:v1:sym", NodeKind::Symbol),
+        ];
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
+        assert!(report.is_success(), "{report:?}");
+        assert_eq!(report.attempted, 3);
+        assert_eq!(evidence_edge_ids(&sink).len(), 1);
+    }
+
+    // Issue #550 review: an as_of_commit naming no observation of the target
+    // quarantines the citer instead of grounding it at another commit.
+    #[test]
+    fn as_of_commit_with_no_observation_quarantines_the_citer() {
+        let mut sink = DryRunSink::default();
+        let obs = with_links(
+            plain_node("agent_memory:v1:obs", NodeKind::Observation),
+            vec![observes_link("codegraph:v1:sym", "0.9", Some("c2"))],
+        );
+        let records = vec![obs, symbol_at("codegraph:v1:sym", "c1")];
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
+        assert_eq!(report.failed, 1, "{report:?}");
+        assert_eq!(report.failures[0].record_id, "agent_memory:v1:obs");
+        assert!(
+            report.failures[0]
+                .message
+                .contains(evidence_edges::UNRESOLVED_EVIDENCE_COMMIT_CODE)
+        );
+        assert!(sink.read_back("agent_memory:v1:obs").unwrap().is_none());
+        assert!(evidence_edge_ids(&sink).is_empty());
+
+        // The right commit grounds it, routed to that observation.
+        let mut sink = DryRunSink::default();
+        let obs = with_links(
+            plain_node("agent_memory:v1:obs", NodeKind::Observation),
+            vec![observes_link("codegraph:v1:sym", "0.9", Some("c1"))],
+        );
+        let records = vec![obs, symbol_at("codegraph:v1:sym", "c1")];
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
+        assert!(report.is_success(), "{report:?}");
+        assert_eq!(evidence_edge_ids(&sink).len(), 1);
+    }
+
+    // Issue #550 review round 3: the current observation is picked by UTC
+    // instant, not by timestamp text.
+    #[test]
+    fn current_observation_compares_instants_across_offsets() {
+        let at = |commit: &str, time: &str| {
+            plain_node("codegraph:v1:sym", NodeKind::Symbol).with_temporal(
+                crate::ir::TemporalMetadata {
+                    git_commit: commit.to_owned(),
+                    git_parent_commits: Vec::new(),
+                    valid_time: time.to_owned(),
+                    observed_at: time.to_owned(),
+                    author_time: None,
+                    valid_time_source: None,
+                },
+            )
+        };
+        // 12:00+02:00 is 10:00Z: earlier than 11:00Z although its text sorts later.
+        let records = vec![
+            at("older", "2026-01-01T12:00:00+02:00"),
+            at("newer", "2026-01-01T11:00:00Z"),
+        ];
+        let mut edge = evidence_edges::evidence_link_edge(
+            EdgeLabel::Observes,
+            "agent_memory:v1:obs".to_owned(),
+            "codegraph:v1:sym".to_owned(),
+            None,
+            None,
+        );
+        route_to_current_observation(
+            &mut edge,
+            &BatchObservations::new(&records),
+            &DryRunSink::default(),
+        );
+        let GraphRecord::Edge { temporal, .. } = edge else {
+            panic!("expected an edge");
+        };
+        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("newer"));
+    }
+
+    // Issue #550 review: two links to one edge that disagree are refused, not
+    // resolved by link order.
+    #[test]
+    fn conflicting_links_to_one_edge_quarantine_the_citer() {
+        let mut sink = DryRunSink::default();
+        let obs = with_links(
+            plain_node("agent_memory:v1:obs", NodeKind::Observation),
+            vec![
+                observes_link("codegraph:v1:sym", "0.9", None),
+                observes_link("codegraph:v1:sym", "0.4", None),
+            ],
+        );
+        let records = vec![obs, plain_node("codegraph:v1:sym", NodeKind::Symbol)];
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::RejectBatch);
+        assert_eq!(report.failed, 2, "{report:?}");
+        assert!(report.failures.iter().any(|f| {
+            f.message
+                .contains(evidence_edges::CONFLICTING_EVIDENCE_LINKS_CODE)
+        }));
+        assert!(sink.records.is_empty());
     }
 
     #[test]

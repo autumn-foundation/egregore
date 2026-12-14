@@ -476,7 +476,6 @@ impl NodeLookupIndex {
         }
     }
 
-    #[cfg(test)]
     fn candidate_count(&self, record_id: &str) -> usize {
         self.candidate_counts
             .get(record_id)
@@ -3157,6 +3156,16 @@ impl EmbeddedAletheiaSink {
 }
 
 impl GraphSink for EmbeddedAletheiaSink {
+    fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
+        self.node_lookup
+            .node_for_commit(record_id, git_commit)
+            .is_some()
+    }
+
+    fn temporal_observation_count(&self, record_id: &str) -> usize {
+        self.node_lookup.candidate_count(record_id)
+    }
+
     fn write_record(&mut self, record: &GraphRecord) -> AdapterResult<WriteOutcome> {
         validate_adapter_record_version(record)?;
         match record {
@@ -11223,6 +11232,90 @@ mod tests {
             let report = ingest_records(&batch, &mut sink);
             assert_eq!(report.failed, 0, "{name} batch: {:?}", report.failures);
         }
+    }
+
+    /// Issue #550: an inline evidence link with no `as_of_commit` to a
+    /// target the store holds at two commits gets its edge, routed to the
+    /// current observation, instead of failing after the citer is written.
+    #[test]
+    fn inline_link_to_multi_commit_target_routes_to_current_observation() {
+        use crate::ir::{AGENT_MEMORY_SCHEMA_VERSION, EvidenceLink};
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("store");
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        let symbol = |commit: &str, time: &str| {
+            GraphRecord::node(
+                "codegraph:v1:sym".to_owned(),
+                NodeKind::Symbol,
+                Some("lib.rs".to_owned()),
+                None,
+                Some("sym".to_owned()),
+                format!("sym at {commit}"),
+            )
+            .with_temporal(TemporalMetadata {
+                git_commit: commit.to_owned(),
+                git_parent_commits: Vec::new(),
+                valid_time: time.to_owned(),
+                observed_at: time.to_owned(),
+                author_time: None,
+                valid_time_source: None,
+            })
+        };
+        let history = vec![
+            symbol("c1", "2026-01-01T00:00:00Z"),
+            symbol("c2", "2026-02-01T00:00:00Z"),
+        ];
+        let report = crate::adapters::ingest_records(&history, &mut sink);
+        assert!(report.is_success(), "{:?}", report.failures);
+
+        let mut obs = GraphRecord::node(
+            "agent_memory:v1:obs".to_owned(),
+            NodeKind::Observation,
+            None,
+            None,
+            None,
+            "observation".to_owned(),
+        );
+        if let GraphRecord::Node {
+            evidence_links,
+            schema_version,
+            ..
+        } = &mut obs
+        {
+            *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
+            *evidence_links = Some(vec![EvidenceLink {
+                target_record_id: Some("codegraph:v1:sym".to_owned()),
+                target_domain: "codegraph".to_owned(),
+                relation: "OBSERVES".to_owned(),
+                confidence: "0.9".to_owned(),
+                as_of_commit: None,
+                target_repo_relative_path: None,
+                target_span: None,
+                target_git_commit: None,
+            }]);
+        }
+        let report = crate::adapters::ingest_records(std::slice::from_ref(&obs), &mut sink);
+        assert!(report.is_success(), "{:?}", report.failures);
+        assert_eq!(report.attempted, 2);
+        let edge = sink
+            .read_all_records()
+            .expect("store should read")
+            .into_iter()
+            .find(|record| {
+                matches!(
+                    record,
+                    GraphRecord::Edge {
+                        label: EdgeLabel::Observes,
+                        ..
+                    }
+                )
+            })
+            .expect("the OBSERVES edge must be stored");
+        let GraphRecord::Edge { temporal, .. } = edge else {
+            unreachable!("filtered to edges");
+        };
+        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("c2"));
     }
 
     /// Reference verdict for edge classification: rebuild EVERY stored

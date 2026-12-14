@@ -34,7 +34,7 @@ use crate::{
     ir::{
         AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, EdgeLabel, EvidenceLink, GraphRecord,
         IdentitySource, NodeKind, OutputHandle, PROJECT_SCHEMA_VERSION,
-        SEMANTIC_DRIFT_REPLAY_SCORE_TOLERANCE, SEMANTIC_SCHEMA_VERSION, TemporalMetadata,
+        SEMANTIC_DRIFT_REPLAY_SCORE_TOLERANCE, SEMANTIC_SCHEMA_VERSION,
         USER_CONTEXT_SCHEMA_VERSION, UserContextFields, UserContextScope,
         VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, user_context_stable_id,
     },
@@ -7310,41 +7310,22 @@ fn current_temporal_commit<'a>(
     id: &str,
     records: impl Iterator<Item = &'a GraphRecord>,
 ) -> Option<String> {
-    type Key<'k> = (
-        Option<chrono::DateTime<chrono::Utc>>,
-        Option<chrono::DateTime<chrono::Utc>>,
-        &'k str,
-    );
-    fn instant(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        chrono::DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|t| t.with_timezone(&chrono::Utc))
-    }
-    let mut commits: BTreeSet<&str> = BTreeSet::new();
-    let mut current: Option<Key<'a>> = None;
-    for record in records {
-        if let GraphRecord::Node {
-            id: node_id,
-            temporal: Some(t),
-            ..
-        } = record
-            && node_id == id
-        {
-            commits.insert(t.git_commit.as_str());
-            let key = (
-                instant(&t.valid_time),
-                instant(&t.observed_at),
-                t.git_commit.as_str(),
-            );
-            if current.as_ref().is_none_or(|best| key > *best) {
-                current = Some(key);
-            }
-        }
-    }
+    let observations: Vec<&crate::ir::TemporalMetadata> = records
+        .filter_map(|record| match record {
+            GraphRecord::Node {
+                id: node_id,
+                temporal: Some(t),
+                ..
+            } if node_id == id => Some(t),
+            _ => None,
+        })
+        .collect();
+    let commits: BTreeSet<&str> = observations.iter().map(|t| t.git_commit.as_str()).collect();
     if commits.len() < 2 {
         return None;
     }
-    current.map(|(_, _, commit)| commit.to_owned())
+    crate::adapters::evidence_edges::newest_observation_commit(observations.into_iter())
+        .map(str::to_owned)
 }
 
 // Validates evidence link invariants and synthesizes the required graph Edge records.
@@ -7567,11 +7548,6 @@ fn validate_evidence_endpoint_constraints(
     }
     Ok(())
 }
-
-// Sentinel timestamps used for evidence-edge temporal routing metadata.
-// These are valid RFC 3339 but semantically unimportant; agent-memory edges are
-// not used in time-range queries.
-const EVIDENCE_EDGE_ROUTING_TIMESTAMP: &str = "1970-01-01T00:00:00Z";
 
 /// Agent kinds defined in docs/schema/agent-memory.md.
 const VALID_AGENT_KINDS: &[&str] = &[
@@ -8394,34 +8370,18 @@ fn validate_and_synthesize_evidence_edges(
     let mut edges = Vec::with_capacity(resolved.len());
     for rl in resolved {
         // edge_label and is_evidence_link_label were already validated in Phase 1.
-        let summary = format!(
-            "{} {} (from evidence link)",
-            rl.node_id,
-            rl.edge_label.as_str()
-        );
+        // The edge is built by the same helper every ingest uses for inline
+        // links (issue #550), so the daemon and `eg ingest` store one graph.
+        // A citation that anchors a specific commit routes the edge to that
+        // temporal observation of the target.
         let conf = rl.confidence.clone().unwrap_or_default();
-        let edge = GraphRecord::agent_memory_edge(
+        let edge = crate::adapters::evidence_edges::evidence_link_edge(
             rl.edge_label,
             rl.node_id,
             rl.target_id,
             rl.confidence,
-            summary,
+            rl.routing_commit.clone(),
         );
-        // If the citation anchors a specific commit, attach it as routing-only temporal metadata
-        // so write_edge can resolve the correct temporal endpoint when the target has multiple
-        // historical observations.
-        let edge = if let Some(ref commit) = rl.routing_commit {
-            edge.with_temporal(TemporalMetadata {
-                git_commit: commit.clone(),
-                git_parent_commits: Vec::new(),
-                valid_time: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
-                observed_at: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
-                author_time: None,
-                valid_time_source: None,
-            })
-        } else {
-            edge
-        };
         let edge_id = edge.id().to_owned();
         match seen_edges.get(&edge_id) {
             Some((existing_commit, existing_conf)) if *existing_commit == rl.routing_commit => {

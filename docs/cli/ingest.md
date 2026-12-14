@@ -338,6 +338,42 @@ request (`dangling_citation_policy` payload field; unknown values are a 400).
 The offline `eg write` step is unchanged: it cannot see the store, so
 enforcement lives at the ingest boundary, which can see both batch and store.
 
+## Inline evidence links become traversal edges (issue #550)
+
+`docs/schema/agent-memory.md` §5 stores every evidence link twice: inline, in
+the citing node's `evidence_links` array, and as a graph edge for the
+traversal lanes (`evidence-path`, `sessions`, `blind-spots`, `load-bearing`,
+`track-record`). Every adapter (dry-run, embedded, chunked, daemon) writes
+both. A batch from `eg write observation|decision|failure --out` carries only
+the inline links, so ingest builds the edge for each one, with the same ID,
+label, endpoints and confidence the daemon applier gives it, and an
+`as_of_commit` routes it to that commit's observation of the target. The
+same observation therefore stores the same graph whether it went through
+`eg write` + `eg ingest` or MCP `record_observation`.
+
+- The summary counts the built edges: an observation batch of 5 records with
+  one evidence target reports `attempted: 6`.
+- An edge the batch already carries (a daemon write, a re-ingested
+  `eg export`) is not built again, and re-ingesting is a no-op.
+- A quarantined citer gets no edge, and neither does a link whose target does
+  not resolve, as the daemon leaves out an unresolved link.
+- A link the daemon would refuse quarantines its citer before anything is
+  written, so the node and its edges land together or not at all:
+  `unresolved_evidence_commit` when `as_of_commit` names no observation of
+  the target in the batch or store, and `conflicting_evidence_links` when two
+  links map to one edge but disagree on confidence or `as_of_commit`. Both
+  diagnostics are JSON carrying only IDs, the relation and the commit, and
+  `--dangling-citation-policy reject-batch` fails the whole batch on either.
+- A link with no `as_of_commit` to a target held at several commits (a
+  scan-history store) is routed to the target's current observation, the
+  newest by `(valid_time, observed_at, git_commit)`, as the daemon routes it.
+  `eg write` has no commit flag, so this is how a CLI observation about a
+  symbol with history gets its edge.
+- Triple-only links (no `target_record_id`) get no edge at ingest: they name
+  no record, and only the daemon resolves the triple against the store.
+- Only `agent_memory:v1:` and `verification:v1:` nodes carry evidence links;
+  the project-only relations are written as project edges by their importers.
+
 ## Exit codes
 
 | Code | Meaning |
