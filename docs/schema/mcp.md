@@ -662,6 +662,47 @@ ID), plus the daemon codes.
 
 ---
 
+### 4.14 `hot_paths`
+
+The span signatures of the store ranked by p95, error rate or count, for the
+Runtime tab of zerg. The answer is the JSON of `eg query hot-paths`
+(`docs/cli/hot-paths.md`) with `ok: true` and `freshness`.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `repo` | string | no | Repository record ID or display handle |
+| `under` | string | no | Code path prefix |
+| `hours` | integer | no | Window before the newest bucket hour; default 168, at most 2160; ignored with `range` |
+| `sort` | string | no | `p95` (default), `error_rate`, `count` |
+| `range` | string | no | `BASE..HEAD`, two 40-hex revisions |
+| `limit` | integer | no | Row cap; default 20, at most 200 |
+| `data_dir` | string | no | Ignored under `eg serve` |
+| `repo_path` | string | no | Working tree for the freshness verdict |
+
+**Success response**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `mode` | string | stable | `window` or `range` |
+| `window_end_hour`, `window_hours` | string, integer, or null | stable | The window; null in a range |
+| `base_revision`, `head_revision` | string or null | stable | The range; null in a window |
+| `sort` | string | stable | |
+| `rows` | array | stable | One row per signature: `signature_id`, `service`, `name`, code location, `target` (resolution, basis, target record IDs), `stats`, and `base` in a range |
+| `total_rows`, `truncated` | integer, boolean | stable | Before the cap |
+| `only_in_base` | array | stable | Base signatures that HEAD lacks |
+| `diagnostics` | array | stable | Codes such as `no_resolved_spans` |
+| `percentile_note`, `disclaimer` | string | stable | |
+| `freshness` | object | stable | §6 |
+
+**Errors**: `no_spans`, `unknown_revision`, `invalid_limit`, `invalid_hours`,
+`malformed_range`, `invalid_sort`, `unknown_repository_selector`,
+`ambiguous_repository_selector`, plus the daemon codes.
+
+---
+
 ## 5 — Shared shapes
 
 ### 5.1 Source-fact row

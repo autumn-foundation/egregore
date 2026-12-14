@@ -47,8 +47,8 @@ envelope intact.
    The first line must contain `"serverInfo":{"name":"egregore",…}` and the
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
    `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
-   `blast_radius`, `browse_nodes`, `node_neighbors`, `record_observation`,
-   `record_failure`, `record_decision`.
+   `blast_radius`, `browse_nodes`, `node_neighbors`, `hot_paths`,
+   `record_observation`, `record_failure`, `record_decision`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -370,6 +370,16 @@ the other end. See `docs/schema/mcp.md` §4.12 and §4.13.
 Arguments: `{ "text"?: string, "kind"?: string, "domain"?: string,
 "repo"?: string, "after"?: string, "limit"?: integer }` and `{ "id": string,
 "limit"?: integer }`, each with `data_dir` and `repo_path`.
+
+### `hot_paths`
+
+The span signatures of the store by p95, error rate or count, over a window
+or between two releases: the answer of `eg query hot-paths` with `ok: true`.
+The Runtime tab of zerg reads it. See `docs/schema/mcp.md` §4.14.
+
+Arguments: `{ "repo"?: string, "under"?: string, "hours"?: integer,
+"sort"?: "p95" | "error_rate" | "count", "range"?: string, "limit"?: integer,
+"data_dir"?: string, "repo_path"?: string }`
 
 ### `record_failure` and `record_decision`
 
