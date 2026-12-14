@@ -59,7 +59,8 @@ topological rank, SHA-ascending tie-break), the same anchor
   anchor. History replay writes no tombstone when code is deleted between
   commits, so a removed function or a deleted file is detected by its absence
   at the anchor and never ranks as a live hotspot. An explicit `Tombstone`
-  record also removes the symbol.
+  record also removes the symbol, unless a later write of the same ID follows
+  it (latest write wins, as in the embedded read).
 - **Score above zero.** Unchanged code is not a hotspot, however complex.
 - **Scored callables.** Symbols with no complexity score (Python, TypeScript
   and Go callables, and non-callable Rust items today) never rank.

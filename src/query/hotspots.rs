@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::liveness::Liveness;
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
@@ -171,13 +172,11 @@ pub fn symbol_hotspots(
     let is_owned =
         |id: &str| -> bool { repo_id.is_none_or(|r_id| index.owner_of(id) == Some(r_id)) };
 
-    let tombstoned: BTreeSet<&str> = records
-        .iter()
-        .filter_map(|r| match r {
-            GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.as_str()),
-            _ => None,
-        })
-        .collect();
+    // Latest-write-wins (#421/#432): a tombstone followed by a later write of
+    // the same id is stale, matching the embedded read. `tombstone_active`
+    // rather than `deleted`, so an explicit tombstone still removes a symbol
+    // that carries history snapshots.
+    let tombstoned = Liveness::new(records).active_tombstoned_ids();
 
     let mut parent_map: BTreeMap<&str, &[String]> = BTreeMap::new();
     let mut commits_by_owner: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
@@ -526,6 +525,35 @@ mod tests {
         records.reverse();
         let backward = symbol_hotspots(&records, None, 10).expect("ranks");
         assert_eq!(forward, backward);
+    }
+
+    fn tombstone(id: &str) -> GraphRecord {
+        GraphRecord::Tombstone {
+            id: format!("tombstone:{id}"),
+            schema_version: 1,
+            deleted_id: id.to_owned(),
+            summary: String::new(),
+            producer: None,
+        }
+    }
+
+    #[test]
+    fn active_tombstone_removes_a_symbol_and_a_later_rewrite_revives_it() {
+        let mut records = linear();
+        for (sha, body) in [("c1", "a"), ("c2", "b"), ("c3", "c")] {
+            records.push(snap("f", sha, body, 2));
+        }
+        records.push(tombstone("f"));
+        assert_eq!(
+            symbol_hotspots(&records, None, 10),
+            Err(HotspotError::NoMatch)
+        );
+        // Re-ingested history after the tombstone makes it stale.
+        for (sha, body) in [("c1", "a"), ("c2", "b"), ("c3", "c")] {
+            records.push(snap("f", sha, body, 2));
+        }
+        let out = symbol_hotspots(&records, None, 10).expect("revived symbol ranks");
+        assert_eq!(out.symbols[0].record_id, "f");
     }
 
     #[test]
