@@ -3421,6 +3421,21 @@ pub fn tool_hot_paths_from_records(records: &[GraphRecord], args: &HotPathsArgs)
             None => return hot_paths_error(&query::HotPathsError::MalformedRange),
         },
     };
+    // A pinned span resolves among the records of its own revision. A
+    // delta-encoded `scan-history` store holds only what changed at each
+    // commit, so rebuild every commit's full state first, as the CLI
+    // history loader does.
+    let records: std::borrow::Cow<'_, [GraphRecord]> = if records
+        .iter()
+        .any(|record| record.history_delta().is_some())
+    {
+        std::borrow::Cow::Owned(crate::history_delta::materialize_in_store_order(
+            records.to_vec(),
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(records)
+    };
+    let records = records.as_ref();
     let index = query::RepositoryIndex::build(records);
     let scope = match args.repo.as_deref().filter(|repo| !repo.is_empty()) {
         None => None,
