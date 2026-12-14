@@ -73,16 +73,8 @@ pub(crate) fn query_load_bearing_cmd(
     );
     let (corpus_mode, corpus_mode_source, head_view) =
         resolve_current_state_corpus(records, index, false, at_head, all_history)?;
-    // `head_view` keeps every version of an ID that has a HEAD version; the
-    // lane keeps the last version per ID, so collapse to the HEAD-stamped
-    // versions themselves (same reasoning as drift-reach).
-    let head_versions: Option<Vec<GraphRecord>> = head_view.as_deref().map(|view| {
-        query::head_current_versions(view, index)
-            .into_iter()
-            .cloned()
-            .collect()
-    });
-    let walk: &[GraphRecord] = head_versions.as_deref().unwrap_or(records);
+    // `head_view` holds one HEAD observation per live id (issue #558).
+    let walk: &[GraphRecord] = head_view.as_deref().unwrap_or(records);
 
     match query::load_bearing_files(walk, index, options) {
         Ok(answer) => {

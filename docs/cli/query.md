@@ -683,7 +683,8 @@ flag pair, and the per-category defaults — is documented once in
 - **`eg query subsystem`, `eg query symbol`, `eg query context`** are now
   **HEAD-anchored** by default too (issue #456): over a `scan-history` store they
   read the records current at each repository's stamped HEAD (a record removed
-  before HEAD no longer appears), disclosing `head_anchored` / `default` (or
+  before HEAD no longer appears, and a live record is listed once, at its HEAD
+  span, not once per commit it survived; issue #558), disclosing `head_anchored` / `default` (or
   `single_snapshot` over a snapshot-less store). Pass `--all-history` for the
   **union of all commit snapshots** (`union` / `explicit_flag`) — the pre-#456
   default — or `--at-head` to force the HEAD-anchored view explicitly. The two

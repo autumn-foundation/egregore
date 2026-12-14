@@ -8001,9 +8001,10 @@ pub(crate) struct SymbolResult<'a> {
 ///
 /// This is the shared CLI-layer wiring the flipped lanes call: it composes
 /// [`query::resolve_corpus_mode`] (flag/selector precedence + mutual-exclusion)
-/// with [`query::non_head_current_record_ids`] (the HEAD-anchor pre-filter).
-/// The returned `Vec` — when `Some` — is the narrowed record set with every
-/// record NOT current at its owning repository's stamped HEAD dropped BEFORE the
+/// with [`query::head_anchored_view`] (the HEAD-anchor pre-filter).
+/// The returned `Vec` — when `Some` — is the narrowed record set holding one
+/// observation per live id, the one current at its owning repository's stamped
+/// HEAD (issue #558), with every other version dropped BEFORE the
 /// lane's pure query fn runs (whose own #468 liveness gate then applies over the
 /// narrowed slice; the two filters are orthogonal). `None` means "traverse the
 /// full slice unchanged" — [`query::CorpusMode::Union`],
@@ -8038,11 +8039,13 @@ pub(crate) fn resolve_current_state_corpus(
         };
     let filtered: Option<Vec<GraphRecord>> =
         if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let non_current = query::non_head_current_record_ids(records, index);
+            // One observation per live id, the HEAD one (issue #558): an
+            // id-level filter alone kept every historical version of each
+            // surviving id, so render-all lanes listed stale spans and
+            // pick-one lanes could cite one (issue #529).
             Some(
-                records
-                    .iter()
-                    .filter(|r| !non_current.contains(r.id()))
+                query::head_anchored_view(records, index)
+                    .into_iter()
                     .cloned()
                     .collect(),
             )
@@ -13091,24 +13094,11 @@ fn package_catalog_corpus<'records>(
                 .collect(),
         );
     }
-    // HEAD-anchored: `non_head_current_record_ids` drops IDs with no version at
-    // HEAD, but keeps every VERSION of the IDs that survive — lanes pick the
-    // current one themselves. The catalog reads one field off "the current
-    // record", so it needs the version-level test too: without it a superseded
-    // version's stale package name still speaks for the ID, which is exactly
-    // how a renamed-away package kept contributing its repository to the
-    // ambiguity verdict.
-    filtered.map_or_else(
-        || std::borrow::Cow::Borrowed(records),
-        |head_anchored| {
-            std::borrow::Cow::Owned(
-                query::head_current_versions(head_anchored, index)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-            )
-        },
-    )
+    // HEAD-anchored: the resolver's view already holds one HEAD observation
+    // per live id (issue #558), so a superseded version's stale package name
+    // cannot speak for the ID — which is how a renamed-away package once kept
+    // contributing its repository to the ambiguity verdict.
+    std::borrow::Cow::Borrowed(filtered.unwrap_or(records))
 }
 
 /// A record's stamped valid time, parsed — the temporal block's when present,
