@@ -210,10 +210,11 @@ fn spawn_mcp_server(data_dir: &Path) -> Child {
 // ── The smoke test ────────────────────────────────────────────────────────────
 
 /// Every tool `tools/list` must return, sorted by name.
-const SORTED_TOOL_NAMES: [&str; 13] = [
+const SORTED_TOOL_NAMES: [&str; 14] = [
     "blast_radius",
     "browse_nodes",
     "failure_history",
+    "hot_paths",
     "inspect_store",
     "node_neighbors",
     "record_decision",

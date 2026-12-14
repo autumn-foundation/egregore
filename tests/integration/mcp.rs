@@ -159,6 +159,8 @@ fn tool_router_registers_exactly_seven_required_read_tools() {
     assert_eq!(browse.name, "browse_nodes", "explorer browse tool name");
     let neighbors = EgregoreMcpServer::node_neighbors_tool_attr();
     assert_eq!(neighbors.name, "node_neighbors", "explorer node tool name");
+    let hot = EgregoreMcpServer::hot_paths_tool_attr();
+    assert_eq!(hot.name, "hot_paths", "runtime hot paths tool name");
     let failure = EgregoreMcpServer::record_failure_tool_attr();
     assert_eq!(failure.name, "record_failure", "failure write tool name");
     let decision = EgregoreMcpServer::record_decision_tool_attr();
@@ -179,6 +181,7 @@ fn all_tools_have_nonempty_description_and_object_input_schema() {
         EgregoreMcpServer::blast_radius_tool_attr(),
         EgregoreMcpServer::browse_nodes_tool_attr(),
         EgregoreMcpServer::node_neighbors_tool_attr(),
+        EgregoreMcpServer::hot_paths_tool_attr(),
         EgregoreMcpServer::record_failure_tool_attr(),
         EgregoreMcpServer::record_decision_tool_attr(),
     ] {
