@@ -854,6 +854,36 @@ fn recency_excludes_symbols_deleted_before_head_in_real_history() {
     assert!(!rendered.contains("src/b.rs"), "a deleted file never ranks");
 }
 
+/// Regression (#586 review): liveness is judged at the newest INDEXED commit,
+/// not the checkout HEAD stamped in `source_snapshot`, so a `--to` window that
+/// stops before HEAD still ranks the symbols live at its tip.
+#[test]
+fn recency_ranks_symbols_live_at_the_tip_of_a_to_window() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    let shas = seed_recency_repo(&repo);
+    let graph = temp.path().join("window.graph.jsonl");
+    egregore()
+        .args(["scan-history"])
+        .arg(&repo)
+        .args(["--to", "HEAD~1", "--out"])
+        .arg(&graph)
+        .assert()
+        .success();
+
+    let parsed = run_recency_json(&graph, &[]);
+    let result = &parsed["result"];
+    assert_eq!(result["anchors"][0]["commit_sha"], shas[1].as_str());
+    let paths: Vec<&str> = result["symbols"]
+        .as_array()
+        .expect("symbols array")
+        .iter()
+        .filter_map(|row| row["repo_relative_path"].as_str())
+        .collect();
+    assert_eq!(paths, ["src/dormant.rs", "src/active.rs"]);
+}
+
 #[test]
 fn recency_text_format_lists_ranking() {
     let (_temp, graph) = ordering_fixture();
