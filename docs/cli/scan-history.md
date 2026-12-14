@@ -193,8 +193,11 @@ The pre-existing `git_unavailable`, `not_a_git_repository`, and
 
 ## Per-commit deltas
 
-Replay re-extracts the **whole tree at every commit**, but it writes only what
-changed. A commit's records are compared, by stable ID, with the records of the
+Replay computes the **whole tree's state at every commit**, but it writes only
+what changed. (Since ADR 0013 it also *derives* only what changed: unchanged
+files keep their cached records, and only files whose blob or per-commit
+context changed are re-extracted and re-derived. The output is byte-identical
+to a full rebuild; see [ADR 0013](../adr/0013-unit-cached-history-replay.md).) A commit's records are compared, by stable ID, with the records of the
 commit replayed just before it (temporal provenance and producer aside): an
 unchanged record is left out, a changed or new one is written stamped with the
 commit, and the IDs that disappeared are listed on the commit's `Commit` node

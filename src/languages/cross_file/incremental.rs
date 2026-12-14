@@ -27,13 +27,14 @@
 //! this against full resolution over random fact histories.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 
 use super::{
     DefinitionIndex, FileCallMaps, FileFacts, GraphRecord, apply_crate_root_remap,
     apply_same_file_call_resolutions, call_records_from_maps, crate_root_id,
-    reassign_aux_helper_crate_roots, resolve_file_calls,
+    cross_file_construct_records, cross_file_route_records, emit_call_edge_records,
+    emit_unresolved_records, reassign_aux_helper_crate_roots, resolve_file_calls,
 };
 
 /// One keyed [`DefinitionIndex`] lookup a call resolution made.
@@ -103,6 +104,34 @@ struct FileState {
     reads: Vec<(ReadKey, Digest)>,
     /// The resolution itself.
     maps: FileCallMaps,
+    /// The caller IDs its map keys name (see [`IncrementalCallResolver::callers_disjoint`]).
+    callers: BTreeSet<String>,
+}
+
+/// The caller IDs `maps`' caller-keyed entries name.
+fn map_callers(maps: &FileCallMaps) -> BTreeSet<String> {
+    maps.edges
+        .keys()
+        .map(|(caller, _)| caller)
+        .chain(maps.same_file.keys().map(|(caller, _)| caller))
+        .chain(maps.diagnostic_edges.keys().map(|(_, _, caller)| caller))
+        .chain(
+            maps.dispatch_diagnostic_edges
+                .keys()
+                .map(|(_, _, _, caller)| caller),
+        )
+        .cloned()
+        .collect()
+}
+
+/// What [`IncrementalCallResolver::resolve_with`] merges across files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeScope {
+    /// Every map: what [`IncrementalCallResolver::call_records`] emits from.
+    All,
+    /// Only the same-file labeling map; per-file records come from
+    /// [`IncrementalCallResolver::file_call_records`].
+    SameFileOnly,
 }
 
 /// Counters for one [`IncrementalCallResolver::resolve`] call.
@@ -130,6 +159,8 @@ pub struct IncrementalCallResolver {
     /// The previous tree's facts with the remap applied (what the CONSTRUCTS
     /// and route passes read).
     remapped: Option<BTreeMap<String, FileFacts>>,
+    /// Paths resolved from scratch (not reused) by the last call.
+    recomputed: BTreeSet<String>,
 }
 
 impl IncrementalCallResolver {
@@ -142,6 +173,15 @@ impl IncrementalCallResolver {
     /// Resolves the calls of the tree `facts_by_file`, reusing every cached
     /// file result whose inputs are unchanged.
     pub fn resolve(&mut self, facts_by_file: &BTreeMap<String, FileFacts>) -> ResolveStats {
+        self.resolve_with(facts_by_file, MergeScope::All)
+    }
+
+    /// [`Self::resolve`], merging only what `scope` names.
+    pub fn resolve_with(
+        &mut self,
+        facts_by_file: &BTreeMap<String, FileFacts>,
+        scope: MergeScope,
+    ) -> ResolveStats {
         let remap = reassign_aux_helper_crate_roots(facts_by_file);
         if self.remap.as_ref() != Some(&remap) {
             // The remap moves definitions between crate roots repo-wide, which
@@ -163,6 +203,7 @@ impl IncrementalCallResolver {
         let mut counts = ResolveStats::default();
         let mut files = BTreeMap::new();
         let mut merged = FileCallMaps::default();
+        let mut recomputed = BTreeSet::new();
         for (path, facts) in facts_by_file {
             let cached = self.files.remove(path).filter(|state| {
                 state.facts == *facts
@@ -197,13 +238,21 @@ impl IncrementalCallResolver {
                         (key, value)
                     })
                     .collect();
+                recomputed.insert(path.clone());
                 FileState {
                     facts: facts.clone(),
                     reads,
+                    callers: map_callers(&maps),
                     maps,
                 }
             };
-            merged.merge(&state.maps);
+            match scope {
+                MergeScope::All => merged.merge(&state.maps),
+                MergeScope::SameFileOnly => merged.merge(&FileCallMaps {
+                    same_file: state.maps.same_file.clone(),
+                    ..FileCallMaps::default()
+                }),
+            }
             files.insert(path.clone(), state);
         }
         drop(index);
@@ -211,7 +260,78 @@ impl IncrementalCallResolver {
         self.remap = Some(remap);
         self.merged = merged;
         self.remapped = remapped;
+        self.recomputed = recomputed;
         counts
+    }
+
+    /// Paths the last resolve computed from scratch; every other path's
+    /// result (and so its [`Self::file_call_records`]) equals the previous
+    /// tree's.
+    #[must_use]
+    pub const fn recomputed(&self) -> &BTreeSet<String> {
+        &self.recomputed
+    }
+
+    /// Whether no two files' results name the same caller ID.
+    ///
+    /// Every caller-keyed map entry is keyed by its caller (the other entries
+    /// by their file), so when this holds no key occurs in two files and the
+    /// merged maps are the disjoint union of the per-file maps: emitting each
+    /// file's records alone ([`Self::file_call_records`]) gives exactly the
+    /// merged records. Symbol IDs carry their path (ADR 0004), so a collision
+    /// is not expected; a replay that relies on per-file emission checks this
+    /// and falls back to merged emission when it fails.
+    #[must_use]
+    pub fn callers_disjoint(&self) -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        self.files
+            .values()
+            .flat_map(|state| state.callers.iter())
+            .all(|caller| seen.insert(caller.as_str()))
+    }
+
+    /// The cross-file CALLS edges and unresolved-call markers of one file of
+    /// the last tree, as [`super::cross_file_call_records`] emits them when no
+    /// other file shares their keys (see [`Self::callers_disjoint`]).
+    #[must_use]
+    pub fn file_call_records(&self, repository_id: &str, path: &str) -> Vec<GraphRecord> {
+        let Some(state) = self.files.get(path) else {
+            return Vec::new();
+        };
+        let maps = state.maps.clone();
+        let mut records = Vec::new();
+        emit_call_edge_records(&mut records, maps.edges);
+        emit_unresolved_records(
+            repository_id,
+            &mut records,
+            &maps.diagnostics,
+            &maps.dispatch_diagnostics,
+            maps.diagnostic_edges,
+            maps.dispatch_diagnostic_edges,
+        );
+        records
+    }
+
+    /// The CONSTRUCTS (issue #443) and route (issue #445) records of the last
+    /// tree: the tail [`super::cross_file_call_records`] appends.
+    #[must_use]
+    pub fn construct_and_route_records(
+        &self,
+        repository_id: &str,
+        facts_by_file: &BTreeMap<String, FileFacts>,
+    ) -> Vec<GraphRecord> {
+        let resolved_facts = self.remapped.as_ref().unwrap_or(facts_by_file);
+        let mut records = cross_file_construct_records(repository_id, resolved_facts);
+        records.extend(cross_file_route_records(repository_id, resolved_facts));
+        records
+    }
+
+    /// The merged same-file resolutions of the last tree (issue #134).
+    #[must_use]
+    pub const fn same_file_resolutions(
+        &self,
+    ) -> &BTreeMap<(String, String), (super::CallResolution, Vec<super::SourceSpan>)> {
+        &self.merged.same_file
     }
 
     /// The cross-file CALLS (+ CONSTRUCTS and route) records of the tree last

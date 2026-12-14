@@ -122,6 +122,34 @@ pub fn write_repository_history_jsonl(
     out: &Path,
     run_budget_bytes: usize,
 ) -> Result<StreamedHistoryStats> {
+    write_repository_history_jsonl_with_mode(
+        repo_path,
+        repo_id_override,
+        window,
+        raw_literals,
+        out,
+        run_budget_bytes,
+        ReplayMode::UnitCached,
+    )
+}
+
+/// [`write_repository_history_jsonl`] with an explicit [`ReplayMode`]. Both
+/// modes write identical bytes; [`ReplayMode::Full`] exists as the reference
+/// the unit-cached replay is tested against.
+///
+/// # Errors
+///
+/// As [`write_repository_history_jsonl`].
+#[allow(clippy::too_many_lines)]
+pub fn write_repository_history_jsonl_with_mode(
+    repo_path: impl AsRef<Path>,
+    repo_id_override: Option<&str>,
+    window: &HistoryWindow,
+    raw_literals: bool,
+    out: &Path,
+    run_budget_bytes: usize,
+    mode: ReplayMode,
+) -> Result<StreamedHistoryStats> {
     use crate::redaction::redact_code_graph_memoized;
     use std::io::{BufRead, BufReader, BufWriter, Write};
 
@@ -178,11 +206,18 @@ pub fn write_repository_history_jsonl(
         Ok::<(), CodegraphError>(())
     };
 
-    let transaction_time = replay_history_batches(
+    let transaction_time = replay_history_batches_with(
         repo_root,
         repo_id_override,
         window,
+        (mode == ReplayMode::UnitCached).then_some(raw_literals),
         &mut |batch| match batch {
+            ReplayBatch::Encoded(batch_commit) => {
+                commits += 1;
+                language_tags.extend(batch_commit.language_tags);
+                residual.append(Graph::from_records(batch_commit.foreign));
+                spill_records(batch_commit.own, &mut spill)
+            }
             ReplayBatch::Repository(graph) => {
                 crate::collect_language_tags(graph.records(), &mut language_tags);
                 residual.append(graph);
@@ -1377,27 +1412,12 @@ fn replay_commit_sources(
     );
     // Records pushed from here on belong to this commit's replayed tree.
     let commit_records_start = graph.records().len();
-    // Entries for paths this tree no longer has are dropped as the memo
-    // advances, so it holds at most one tree's extractions.
-    let mut previous = std::mem::take(&mut memo.sources);
-    // Whether this tree's `(path, blob OID)` set equals the previous tree's:
-    // every source reused from the memo and none left over. Facts are a pure
-    // function of those pairs, so the tree-wide cross-file passes may reuse
-    // the previous commit's output (see `ReplayMemo::cross_file`).
-    let mut sources_unchanged = true;
+    advance_source_memo(repo_root, repository_id, commit, &commit_tree, memo)?;
     let temporal = commit.temporal();
-    for (path, oid) in &commit_tree.sources {
-        let extraction = match previous.remove(path) {
-            Some((memo_oid, extraction)) if memo_oid == *oid => extraction,
-            _ => {
-                sources_unchanged = false;
-                extract_committed_blob(repo_root, repository_id, commit, path)?
-            }
+    for (path, _) in &commit_tree.sources {
+        let Some(entry) = memo.sources.get(path) else {
+            continue;
         };
-        let entry = memo
-            .sources
-            .entry(path.clone())
-            .or_insert_with(|| (oid.clone(), extraction));
         let (records, facts) = match &entry.1 {
             BlobExtraction::Extracted(extracted) => (&extracted.0, &extracted.1),
             BlobExtraction::NonUtf8 => {
@@ -1457,10 +1477,67 @@ fn replay_commit_sources(
             }
         }
     }
-    if !(sources_unchanged && previous.is_empty()) {
+    Ok((facts_by_file, attribution, commit_records_start))
+}
+
+/// Advances `memo.sources` to `commit_tree`'s sources: an unchanged
+/// `(path, blob OID)` keeps its extraction, anything else is extracted from
+/// the commit, and paths the tree no longer has are dropped, so the memo holds
+/// exactly this tree's extractions. Clears `memo.cross_file` unless the
+/// tree's source set equals the previous tree's.
+///
+/// # Errors
+///
+/// Returns an error when a changed blob cannot be read (see
+/// [`extract_committed_blob`]).
+fn advance_source_memo(
+    repo_root: &Path,
+    repository_id: &str,
+    commit: &GitCommit,
+    commit_tree: &CommitTree,
+    memo: &mut ReplayMemo,
+) -> Result<bool> {
+    // Entries for paths this tree no longer has are dropped as the memo
+    // advances, so it holds at most one tree's extractions.
+    let mut previous = std::mem::take(&mut memo.sources);
+    // Whether this tree's `(path, blob OID)` set equals the previous tree's:
+    // every source reused from the memo and none left over. Facts are a pure
+    // function of those pairs, so the tree-wide cross-file passes may reuse
+    // the previous commit's output (see `ReplayMemo::cross_file`).
+    let mut sources_unchanged = true;
+    let mut reused: Vec<Option<BlobExtraction>> = Vec::with_capacity(commit_tree.sources.len());
+    let mut changed: Vec<&str> = Vec::new();
+    for (path, oid) in &commit_tree.sources {
+        match previous.remove(path) {
+            Some((memo_oid, extraction)) if memo_oid == *oid => reused.push(Some(extraction)),
+            _ => {
+                sources_unchanged = false;
+                reused.push(None);
+                changed.push(path);
+            }
+        }
+    }
+    // Extraction is a pure function of the blob, so changed blobs are read
+    // and parsed in parallel; results are consumed in tree order, so the
+    // memo, and the first error reported, are what a sequential walk gives.
+    let mut extracted =
+        extract_committed_blobs(repo_root, repository_id, commit, &changed).into_iter();
+    for ((path, oid), slot) in commit_tree.sources.iter().zip(reused) {
+        let extraction = match slot {
+            Some(extraction) => extraction,
+            None => extracted
+                .next()
+                .unwrap_or_else(|| unreachable!("one extraction per changed path"))?,
+        };
+        memo.sources
+            .entry(path.clone())
+            .or_insert_with(|| (oid.clone(), extraction));
+    }
+    let unchanged = sources_unchanged && previous.is_empty();
+    if !unchanged {
         memo.cross_file = None;
     }
-    Ok((facts_by_file, attribution, commit_records_start))
+    Ok(unchanged)
 }
 
 /// The commit-independent outcome of extracting one committed source blob.
@@ -1508,6 +1585,49 @@ struct ReplayMemo {
     /// Per-file call resolution carried from commit to commit (see
     /// [`crate::languages::cross_file::incremental`]).
     calls: crate::languages::cross_file::incremental::IncrementalCallResolver,
+}
+
+/// [`extract_committed_blob`] over `paths`, spread across the available
+/// cores; results are in `paths` order.
+fn extract_committed_blobs(
+    repo_root: &Path,
+    repository_id: &str,
+    commit: &GitCommit,
+    paths: &[&str],
+) -> Vec<Result<BlobExtraction>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(paths.len());
+    if threads <= 1 {
+        return paths
+            .iter()
+            .map(|path| extract_committed_blob(repo_root, repository_id, commit, path))
+            .collect();
+    }
+    let chunk = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        // Spawn every worker before joining any, so the chunks run in parallel.
+        #[allow(clippy::needless_collect)]
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| extract_committed_blob(repo_root, repository_id, commit, path))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect()
+    })
 }
 
 /// Reads one committed source blob and extracts it, mapping the skip classes
@@ -1738,6 +1858,8 @@ fn replay_commit_cross_file_passes(
     );
 }
 
+mod native;
+
 /// Re-resolves this commit's DELETION `Change` records against the parent
 /// tree where the file last existed (issue #117).
 ///
@@ -1855,14 +1977,33 @@ pub(crate) enum ReplayBatch {
         /// The commit's records.
         graph: Graph,
     },
+    /// One commit replayed by the unit-cached replay (ADR 0013): already
+    /// redacted and delta-encoded.
+    Encoded(native::EncodedCommit),
 }
 
 impl ReplayBatch {
     fn into_graph(self) -> Graph {
         match self {
             Self::Repository(graph) | Self::Commit { graph, .. } => graph,
+            Self::Encoded(encoded) => {
+                let mut records = encoded.own;
+                records.extend(encoded.foreign);
+                Graph::from_records(records)
+            }
         }
     }
+}
+
+/// How [`write_repository_history_jsonl_with_mode`] replays each commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayMode {
+    /// Rebuild only what changed since the previous commit (ADR 0013). The
+    /// default; writes exactly what [`ReplayMode::Full`] writes.
+    UnitCached,
+    /// Rebuild, redact and delta-encode the whole tree at every commit (the
+    /// reference pipeline).
+    Full,
 }
 
 /// Drives a history replay, handing each batch to `sink` as soon as it is
@@ -1878,6 +2019,20 @@ fn replay_history_batches(
     repo_root: &Path,
     repo_id_override: Option<&str>,
     window: &HistoryWindow,
+    sink: &mut dyn FnMut(ReplayBatch) -> Result<()>,
+) -> Result<String> {
+    replay_history_batches_with(repo_root, repo_id_override, window, None, sink)
+}
+
+/// [`replay_history_batches`], replaying commits through the unit-cached
+/// replay (yielding [`ReplayBatch::Encoded`]) when `cached_raw_literals` is
+/// given; its value is the replay's `raw_literals` (redaction off).
+#[allow(clippy::too_many_lines)]
+fn replay_history_batches_with(
+    repo_root: &Path,
+    repo_id_override: Option<&str>,
+    window: &HistoryWindow,
+    cached_raw_literals: Option<bool>,
     sink: &mut dyn FnMut(ReplayBatch) -> Result<()>,
 ) -> Result<String> {
     std::sync::LazyLock::force(&PROCESS_STARTED_AT);
@@ -1974,7 +2129,15 @@ fn replay_history_batches(
     // are nearly the same size, and growing by doubling would copy every
     // (multi-kilobyte, inline) record several times over.
     let mut capacity_hint = 0usize;
+    let mut native = cached_raw_literals
+        .map(|raw_literals| native::NativeReplay::new(&repository_id, raw_literals));
     for commit in &resolved.commits {
+        if let Some(native) = native.as_mut() {
+            let encoded =
+                native.replay_commit(repo_root, commit, replayed_shas.as_ref(), &mut memo)?;
+            sink(ReplayBatch::Encoded(encoded))?;
+            continue;
+        }
         let mut commit_graph = Graph::with_capacity(capacity_hint + capacity_hint / 16);
         replay_commit(
             repo_root,

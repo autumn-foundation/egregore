@@ -1044,6 +1044,28 @@ pub fn apply_out_of_line_test_scope(
 ) {
     let known_paths = known_file_paths(records, facts_by_file);
     let test_files = test_only_module_files(facts_by_file, &known_paths);
+    apply_test_scope_for(records, &test_files);
+}
+
+/// The files only ever loaded through a `#[cfg(test)]` out-of-line module
+/// (issues #223, #238).
+///
+/// `known_paths` is every path the tree's records carry and must include
+/// `facts_by_file`'s keys. This is the set
+/// [`apply_out_of_line_test_scope`] and [`apply_out_of_line_test_roles`]
+/// derive from a slice; a history replay that does not materialize the slice
+/// computes it once per commit here.
+#[must_use]
+pub fn out_of_line_test_files(
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    known_paths: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    test_only_module_files(facts_by_file, known_paths)
+}
+
+/// The marking half of [`apply_out_of_line_test_scope`], for a precomputed
+/// [`out_of_line_test_files`] set.
+pub fn apply_test_scope_for(records: &mut [GraphRecord], test_files: &BTreeSet<String>) {
     if test_files.is_empty() {
         return;
     }
@@ -1084,6 +1106,12 @@ pub fn apply_out_of_line_test_roles(
 ) {
     let known_paths = known_file_paths(records, facts_by_file);
     let test_files = test_only_module_files(facts_by_file, &known_paths);
+    apply_test_roles_for(records, &test_files);
+}
+
+/// The stamping half of [`apply_out_of_line_test_roles`], for a precomputed
+/// [`out_of_line_test_files`] set.
+pub fn apply_test_roles_for(records: &mut [GraphRecord], test_files: &BTreeSet<String>) {
     if test_files.is_empty() {
         return;
     }
@@ -3202,7 +3230,7 @@ pub fn label_same_file_call_resolutions(
 /// [`label_same_file_call_resolutions`] with the resolution map already
 /// computed (by [`same_file_call_resolutions`] or, in a history replay, by
 /// [`incremental::IncrementalCallResolver`]).
-fn apply_same_file_call_resolutions(
+pub fn apply_same_file_call_resolutions(
     records: &mut [GraphRecord],
     resolutions: &BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
 ) {
