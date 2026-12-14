@@ -48,6 +48,7 @@ mod cross_file_constructs;
 mod daemon;
 mod decision_write;
 mod deep_syntax_scan;
+mod dependency_floors;
 mod deprecation_note_secret_truncation;
 mod deps;
 mod deterministic_scan;
@@ -262,6 +263,7 @@ mod query_dead_code;
 // Appended (issue #196); kept at the end to minimize cross-lane merge conflicts.
 mod query_store_coverage;
 mod text_render_control_chars;
+mod transcript_test_verification;
 // Warden: credential URLs in scan-logs input must be redacted (database_url).
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.
