@@ -43,10 +43,13 @@ impl SpanWindow {
             return None;
         }
         // The rank of the quantile, one-based: ceil(count * q).
-        let rank = (self.count * numerator).div_ceil(denominator).max(1);
-        let mut seen = 0_u64;
+        // In 128 bits, so a large count times the numerator never wraps.
+        let rank = (u128::from(self.count) * u128::from(numerator))
+            .div_ceil(u128::from(denominator))
+            .max(1);
+        let mut seen = 0_u128;
         for (&index, &count) in &self.histogram {
-            seen += count;
+            seen += u128::from(count);
             if seen >= rank {
                 return Some(upper_edge_us(index));
             }
@@ -150,12 +153,15 @@ impl<'a> SpanBuckets<'a> {
             if hour < start || hour > end {
                 continue;
             }
-            window.buckets += 1;
-            window.count += bucket.count;
-            window.errors += bucket.errors;
+            // Sums saturate at u64::MAX: a window past that many spans
+            // reads as that many, never as a wrapped small count.
+            window.buckets = window.buckets.saturating_add(1);
+            window.count = window.count.saturating_add(bucket.count);
+            window.errors = window.errors.saturating_add(bucket.errors);
             window.max_us = window.max_us.max(bucket.max_us);
             for &(index, count) in &bucket.histogram {
-                *window.histogram.entry(index).or_default() += count;
+                let slot = window.histogram.entry(index).or_default();
+                *slot = slot.saturating_add(count);
             }
         }
         window

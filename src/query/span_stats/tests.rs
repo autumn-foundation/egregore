@@ -171,3 +171,19 @@ fn rates_are_fixed_point_strings() {
     assert_eq!(rate_string(5, 5), Some("1.0000".to_owned()));
     assert_eq!(rate_string(u64::MAX, u64::MAX), Some("1.0000".to_owned()));
 }
+
+#[test]
+fn counts_past_u64_saturate_and_never_wrap() {
+    let half = 1_u64 << 63;
+    let records = records(&[
+        bucket_line("2026-12-13T22:00:00Z", half, 0, 2_000, &json!([[10, half]])),
+        bucket_line("2026-12-13T23:00:00Z", half, 0, 2_000, &json!([[10, half]])),
+    ]);
+    let buckets = SpanBuckets::build(&records);
+    let end = buckets.newest_hour().expect("hours");
+    let window = buckets.window(signature(&records), end, SPAN_WINDOW_HOURS);
+    assert_eq!(window.count, u64::MAX);
+    assert_eq!(window.histogram.get(&10), Some(&u64::MAX));
+    // The rank takes 128 bits, so the p95 still reads.
+    assert_eq!(window.p95_at_most_us(), Some(upper_edge_us(10)));
+}
