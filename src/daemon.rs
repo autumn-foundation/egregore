@@ -3302,18 +3302,20 @@ fn apply_write(
         .chain(synthesized_edges)
         .collect::<Vec<_>>();
 
-    // Reject any submitted record whose ID matches a synthesized evidence-edge ID.
-    // This prevents a partial ingest where the submitted record is written first and
-    // the synthesized edge is then rejected as a mismatched record with the same ID.
-    let submitted_ids: BTreeSet<&str> = command.records.iter().map(GraphRecord::id).collect();
-    for edge in &synthesized_edges {
-        if submitted_ids.contains(edge.id()) {
-            return Err(ApiError::conflict(format!(
-                "synthesized evidence-edge ID '{}' conflicts with a submitted record",
-                edge.id()
-            )));
-        }
-    }
+    // A submitted record whose ID matches a synthesized edge ID is either the
+    // same edge restated (an importer's output or an `eg export` dump carries
+    // the edges a store already holds, issue #578) or a conflict. For a
+    // restatement the submitted edge is written and the daemon's copy is
+    // dropped: the pending receipt keeps the submitted records, so restart
+    // recovery and offline receipt repair compare the store against exactly
+    // what was written. A conflict refuses the whole request, so the
+    // submitted record is never written first and the synthesized edge then
+    // refused as a mismatch.
+    let restated = restated_synthesized_edge_ids(&command.records, &synthesized_edges)?;
+    let synthesized_edges = synthesized_edges
+        .into_iter()
+        .filter(|edge| !restated.contains(edge.id()))
+        .collect::<Vec<_>>();
 
     // Replace triple-resolved source nodes with their canonical versions (evidence_links
     // filled with the resolved target_record_id) so both representations agree.
@@ -3387,6 +3389,57 @@ fn apply_write(
         idempotency,
     )?;
     Ok(response)
+}
+
+/// The IDs of submitted records that restate an edge the daemon synthesizes
+/// in the same request, or a conflict naming the first submitted record that
+/// reuses a synthesized edge ID for anything else (issue #578).
+///
+/// A submitted edge restates a synthesized one when the two agree on every
+/// field but the descriptive `summary` and the `producer` envelope: same ID,
+/// schema version, label, endpoints, confidence and temporal metadata. The
+/// importers and the embedded adapter word their summaries their own way,
+/// and an export carries whatever the store holds, so neither text is part
+/// of the fact. The daemon writes the restatement in place of its own edge,
+/// so one request never writes two versions of one edge.
+fn restated_synthesized_edge_ids<'a>(
+    submitted: &'a [GraphRecord],
+    synthesized: &[GraphRecord],
+) -> WriteResult<BTreeSet<&'a str>> {
+    let by_id: BTreeMap<&str, &GraphRecord> =
+        synthesized.iter().map(|edge| (edge.id(), edge)).collect();
+    let mut restated = BTreeSet::new();
+    // Every submitted record is compared, not one per ID: a request may hold
+    // several edge records under one ID (temporal versions), and each must
+    // be the same edge for the ID to be dropped as restated.
+    for record in submitted {
+        let id = record.id();
+        let Some(&edge) = by_id.get(id) else {
+            continue;
+        };
+        if edge_fact(record) != edge_fact(edge) {
+            return Err(ApiError::conflict(format!(
+                "synthesized edge ID '{id}' conflicts with a submitted record that is not the same edge"
+            )));
+        }
+        restated.insert(id);
+    }
+    Ok(restated)
+}
+
+/// An edge with its descriptive fields (`summary`, `producer`) cleared, for
+/// comparing two statements of one edge. Any other record is returned as is,
+/// so it never equals an edge.
+fn edge_fact(record: &GraphRecord) -> GraphRecord {
+    let mut fact = record.clone();
+    if let GraphRecord::Edge {
+        summary, producer, ..
+    } = &mut fact
+    {
+        summary.clear();
+        *producer = None;
+    }
+    fact
 }
 
 fn recover_pending_write(
@@ -5001,25 +5054,6 @@ fn project_edge(label: EdgeLabel, source: &str, target: &str, summary: &str) -> 
         summary: summary.to_owned(),
         producer: None,
     }
-}
-
-/// Whether `record` is a project edge that the daemon makes itself on ingest.
-///
-/// That is an `EXTERNAL_HANDLE`, `OWNED_BY_TASK` or
-/// `CLOSES_ACCEPTANCE_CRITERION` edge from a project node, which
-/// `validate_project_domain_records` makes from node fields. The importers write these edges too, for an embedded store. The daemon
-/// refuses a batch that holds one, so a feed leaves them to the daemon. The
-/// daemon makes each one from a field that the node must carry, so no edge
-/// is lost.
-#[must_use]
-pub fn is_daemon_synthesized_project_edge(record: &GraphRecord) -> bool {
-    let GraphRecord::Edge { label, source, .. } = record else {
-        return false;
-    };
-    matches!(
-        label,
-        EdgeLabel::ExternalHandle | EdgeLabel::OwnedByTask | EdgeLabel::ClosesAcceptanceCriterion
-    ) && source.starts_with("project:v1:")
 }
 
 fn project_edge_id(label: EdgeLabel, source: &str, target: &str) -> String {
@@ -19678,7 +19712,6 @@ mod tests {
         if let GraphRecord::Edge { id, .. } = &mut handle {
             *id = "project:v1:handle".to_owned();
         }
-        assert!(is_daemon_synthesized_project_edge(&handle));
         let records = vec![domain_probe_node("project:v1:criterion"), handle];
         let groups = group_records_by_domain(&records).expect("every ID names a domain");
         assert_eq!(groups.groups.len(), 1);
@@ -19769,5 +19802,229 @@ mod tests {
         // Bounded memory on the streamed path: no ID is kept.
         assert!(total.record_ids.is_empty());
         assert_eq!(total.failures.len(), 1);
+    }
+
+    /// The project graph of a local task file with a criterion that has an
+    /// external link of its own: a link no node field makes (issue #578).
+    fn criterion_link_project_records(dir: &Path) -> Result<Vec<GraphRecord>> {
+        let tasks = dir.join("p578.jsonl");
+        std::fs::write(
+            &tasks,
+            concat!(
+                "{\"kind\":\"header\",\"schema_version\":1,\"project_slug\":\"p578\",\"created_at\":\"2026-05-18T00:00:00Z\"}\n",
+                "{\"kind\":\"task\",\"local_id\":\"t1\",\"title\":\"Keep criterion links\",\"status\":\"open\",\"priority\":\"normal\",\"assignees\":[],\"labels\":[],\"created_at\":\"2026-05-18T00:00:00Z\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+                "{\"kind\":\"acceptance_criterion\",\"local_id\":\"t1-ac-1\",\"parent_task_local_id\":\"t1\",\"ordinal\":1,\"text\":\"The link survives.\",\"status\":\"unverified\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+                "{\"kind\":\"external_link\",\"local_id\":\"t1-ac-1-gh\",\"parent_local_id\":\"t1-ac-1\",\"system\":\"github\",\"url\":\"https://github.com/acme/widget/issues/7\",\"system_native_id\":\"acme/widget#7\",\"discovered_at\":\"2026-05-18T00:00:00Z\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+                "{\"kind\":\"external_link\",\"local_id\":\"t1-gh\",\"parent_local_id\":\"t1\",\"system\":\"github\",\"url\":\"https://github.com/acme/widget/issues/8\",\"system_native_id\":\"acme/widget#8\",\"discovered_at\":\"2026-05-18T00:00:00Z\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+            ),
+        )
+        .context("task file should be written")?;
+        let opts = crate::local_project::ImportOptions {
+            transaction_time: Some("2026-05-18T00:00:00Z".to_owned()),
+            ..crate::local_project::ImportOptions::default()
+        };
+        let imported = crate::local_project::import_local_tasks(&tasks, dir, &opts)?;
+        assert_eq!(
+            imported.diagnostic_count,
+            0,
+            "{:?}",
+            imported
+                .graph
+                .records()
+                .iter()
+                .filter_map(|record| match record {
+                    GraphRecord::Node {
+                        kind: NodeKind::Diagnostic,
+                        summary,
+                        ..
+                    } => Some(summary.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+        Ok(imported.graph.records().to_vec())
+    }
+
+    fn fresh_write_command(key: &str, records: &[GraphRecord]) -> Result<WriteCommand> {
+        let (response_tx, _response_rx) = mpsc::channel();
+        Ok(WriteCommand {
+            idempotency_key: key.to_owned(),
+            payload_hash: records_hash(records)?,
+            records: records.to_vec(),
+            dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
+            response_tx,
+        })
+    }
+
+    #[test]
+    fn importer_project_edges_go_through_the_daemon_and_keep_criterion_links() -> Result<()> {
+        // Issue #578: the importer writes the EXTERNAL_HANDLE and
+        // OWNED_BY_TASK edges the daemon also makes from node fields. The
+        // daemon refused the whole request; dropping the edges client-side
+        // lost the criterion's link. The daemon now takes a restated edge.
+        let (temp, sink) = empty_daemon_sink()?;
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
+            path: temp.path().join("idempotency.json"),
+            entries: BTreeMap::new(),
+        }));
+        let records = criterion_link_project_records(temp.path())?;
+        let handles: Vec<(String, String)> = records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Edge {
+                    label: EdgeLabel::ExternalHandle,
+                    source,
+                    target,
+                    ..
+                } => Some((source.clone(), target.clone())),
+                _ => None,
+            })
+            .collect();
+        // The task's source link, its explicit link, and the criterion's link.
+        assert_eq!(handles.len(), 3, "{handles:?}");
+        assert!(records.iter().any(|record| matches!(
+            record,
+            GraphRecord::Edge {
+                label: EdgeLabel::OwnedByTask,
+                ..
+            }
+        )));
+
+        let first = apply_write(&fresh_write_command("k1", &records)?, &sink, &idempotency)
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(first.failed, 0, "{:?}", first.failures);
+        // Each restated edge is written once, as submitted.
+        assert_eq!(first.attempted, records.len());
+        let unique: BTreeSet<&str> = first.record_ids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), first.record_ids.len());
+
+        let stored = sink
+            .read()
+            .map_err(|_| anyhow!("embedded sink lock poisoned"))?
+            .read_all_records()
+            .map_err(|error| anyhow!(error.to_string()))?;
+        for (source, target) in &handles {
+            assert!(
+                stored.iter().any(|record| matches!(
+                    record,
+                    GraphRecord::Edge { label: EdgeLabel::ExternalHandle, source: s, target: t, .. }
+                        if s == source && t == target
+                )),
+                "EXTERNAL_HANDLE {source} -> {target} must be stored"
+            );
+        }
+
+        // The same file again under a new key changes nothing.
+        let again = apply_write(&fresh_write_command("k2", &records)?, &sink, &idempotency)
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!((again.failed, again.inserted), (0, 0), "{again:?}");
+
+        // A crash before the receipt commits leaves a pending receipt with
+        // the submitted records: offline repair finds them durable, not in
+        // conflict (Codex review of #597).
+        let guard = sink
+            .read()
+            .map_err(|_| anyhow!("embedded sink lock poisoned"))?;
+        let anomaly = classify_pending_receipt(
+            "k1",
+            &records_hash(&records)?,
+            &first.record_ids,
+            &records,
+            &guard,
+        )
+        .map_err(|error| anyhow!(error.to_string()))?
+        .context("a committed pending receipt is an anomaly to finalize")?;
+        assert!(
+            matches!(anomaly.class, WriteReceiptAnomalyClass::PartialCommitted),
+            "{:?}",
+            anomaly.class
+        );
+        assert!(anomaly.structurally_repairable);
+        drop(guard);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restated_synthesized_edge_may_differ_only_in_summary_and_producer() -> Result<()> {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let records = criterion_link_project_records(temp.path())?;
+        let synthesized = project_edge(
+            EdgeLabel::OwnedByTask,
+            "project:v1:criterion",
+            "project:v1:task",
+            "AcceptanceCriterion belongs to Task",
+        );
+        let mut restated = synthesized.clone();
+        if let GraphRecord::Edge {
+            summary, producer, ..
+        } = &mut restated
+        {
+            *summary = "importer wording".to_owned();
+            *producer = records.iter().find_map(|record| match record {
+                GraphRecord::Node { producer, .. } => producer.clone(),
+                _ => None,
+            });
+        }
+        let ids = restated_synthesized_edge_ids(
+            std::slice::from_ref(&restated),
+            std::slice::from_ref(&synthesized),
+        )
+        .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![synthesized.id()]);
+
+        // Another fact under the ID: a confidence the daemon would not write.
+        let mut other = synthesized.clone();
+        if let GraphRecord::Edge { confidence, .. } = &mut other {
+            *confidence = Some("0.5".to_owned());
+        }
+        // A node that takes the ID of the edge.
+        let node = GraphRecord::node(
+            synthesized.id().to_owned(),
+            NodeKind::Task,
+            None,
+            None,
+            None,
+            "not an edge".to_owned(),
+        );
+        for submitted in [other, node] {
+            let error = restated_synthesized_edge_ids(
+                std::slice::from_ref(&submitted),
+                std::slice::from_ref(&synthesized),
+            )
+            .expect_err("another record under a synthesized ID is a conflict");
+            assert!(
+                error
+                    .message
+                    .contains("conflicts with a submitted record that is not the same edge"),
+                "{}",
+                error.message
+            );
+        }
+
+        // A conflicting edge next to a matching restatement under one ID is
+        // still a conflict, in either order (Codex review of #597).
+        let mut conflicting = synthesized.clone();
+        if let GraphRecord::Edge { confidence, .. } = &mut conflicting {
+            *confidence = Some("0.5".to_owned());
+        }
+        for pair in [
+            [conflicting.clone(), restated.clone()],
+            [restated.clone(), conflicting],
+        ] {
+            let error = restated_synthesized_edge_ids(&pair, std::slice::from_ref(&synthesized))
+                .expect_err("a conflict beside a restatement is still a conflict");
+            assert!(
+                error.message.contains("not the same edge"),
+                "{}",
+                error.message
+            );
+        }
+
+        // An unrelated submitted record is not touched.
+        let ids = restated_synthesized_edge_ids(&records, std::slice::from_ref(&synthesized))
+            .map_err(|error| anyhow!(error.message))?;
+        assert!(ids.is_empty());
+        Ok(())
     }
 }

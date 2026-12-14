@@ -473,8 +473,11 @@ single-domain graph keeps the caller's key; a mixed one keys each request
 code-graph-only graph streams in batches, so a mixed graph goes whole, per domain. An
 unknown prefix is
 refused before anything is sent; a refused record stops the domains after it, each
-reported as `not sent`. Every record is sent: the daemon still refuses, loudly, the project and
-evidence edges it makes itself, which importer output and `eg export` dumps carry. A mixed graph is no longer one atomic request: the
+reported as `not sent`. Every record is sent. The project, evidence, and user-context edges the
+daemon makes itself, which importer output and `eg export` dumps carry, are restatements when they
+match the daemon's edge on every field but `summary` and `producer`: the daemon writes the submitted edge
+and drops its own copy (#578). A record that reuses such an ID for anything else refuses the request. The
+`eg serve` feed sends those edges too, so a criterion's `EXTERNAL_HANDLE` is no longer lost. A mixed graph is no longer one atomic request: the
 domains before a refusal stay written, and a same-key retry replays them. See
 `docs/cli/ingest.md`.
 

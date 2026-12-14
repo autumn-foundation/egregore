@@ -21,7 +21,7 @@
 
 use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
 
-use crate::daemon::{DaemonClient, FeedDomain, is_daemon_synthesized_project_edge};
+use crate::daemon::{DaemonClient, FeedDomain};
 use crate::ir::GraphRecord;
 
 use crate::feed_formats::{self, FeedLineError};
@@ -286,9 +286,6 @@ fn plan_jsonl(jsonl: &str, bounds: (usize, usize)) -> Result<FeedPlan, String> {
         }
         let record: GraphRecord = serde_json::from_str(line)
             .map_err(|_| format!("line {} is not a graph record", index + 1))?;
-        if is_daemon_synthesized_project_edge(&record) {
-            continue;
-        }
         let domain = FeedDomain::of_id(record.id())
             .ok_or_else(|| format!("line {} names no domain a feed may write", index + 1))?;
         groups.entry(domain).or_default().push(SizedRecord {
