@@ -8,5 +8,6 @@ Use filenames like `0001-standalone-repo.md`.
 - [0006: Tamper-Evidence via the AletheiaDB Provenance Hash Chain](0006-tamper-evidence-provenance-chain.md)
 - [0007: Ambiguous Symbol Recall Is Disambiguated, Never Merged](0007-ambiguous-symbol-disambiguation.md)
 - [0008: A Served Index for a Fleet of Agents](0008-a-served-index.md)
+- [0009: Per-Commit History Deltas](0009-per-commit-history-deltas.md)
 - [Spans in the Index](spans-in-the-index.md)
 - [0010: Every CI Job Is a `cargo xtask` Task Written with smop](0010-ci-runs-cargo-xtask.md)
