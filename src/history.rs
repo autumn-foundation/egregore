@@ -191,10 +191,12 @@ pub fn write_repository_history_jsonl(
             ReplayBatch::Commit { temporal, graph } => {
                 commits += 1;
                 crate::collect_language_tags(graph.records(), &mut language_tags);
-                let (mut own, foreign): (Vec<_>, Vec<_>) = graph
-                    .into_records()
-                    .into_iter()
-                    .partition(|record| record_temporal(record) == Some(&temporal));
+                // Split off the (few) foreign records in place: rebuilding
+                // both halves would copy every multi-kilobyte record.
+                let mut own = graph.into_records();
+                let foreign: Vec<GraphRecord> = own
+                    .extract_if(.., |record| record_temporal(record) != Some(&temporal))
+                    .collect();
                 residual.append(Graph::from_records(foreign));
                 redact_code_graph_memoized(&mut own, raw_literals, &repository_id, &mut memo);
                 // Encode after redaction: the delta compares the records
@@ -1381,6 +1383,7 @@ fn replay_commit_sources(
     // function of those pairs, so the tree-wide cross-file passes may reuse
     // the previous commit's output (see `ReplayMemo::cross_file`).
     let mut sources_unchanged = true;
+    let temporal = commit.temporal();
     for (path, oid) in &commit_tree.sources {
         let extraction = match previous.remove(path) {
             Some((memo_oid, extraction)) if memo_oid == *oid => extraction,
@@ -1420,7 +1423,8 @@ fn replay_commit_sources(
         }
         let change_id = change_ids_by_path.get(path);
         for record in records {
-            let record = record.clone().with_temporal(commit.temporal());
+            let mut record = record.clone();
+            record.set_temporal(temporal.clone());
             if is_temporal_change_target(&record) {
                 let source_id = record.id().to_owned();
                 graph.push(record);
@@ -1649,8 +1653,11 @@ fn push_cross_file_records(
         records.shrink_to_fit();
         records
     });
+    let temporal = commit.temporal();
     for record in cross_file.iter() {
-        graph.push(record.clone().with_temporal(commit.temporal()));
+        let mut record = record.clone();
+        record.set_temporal(temporal.clone());
+        graph.push(record);
     }
 }
 
@@ -1952,8 +1959,12 @@ fn replay_history_batches(
     // never the whole history. Every slice-scoped pass inside
     // `replay_commit` already keys off the commit's own slice, so a fresh
     // per-commit graph is exactly the slice it always operated on.
+    // Each commit's graph is sized by the previous commit's: consecutive trees
+    // are nearly the same size, and growing by doubling would copy every
+    // (multi-kilobyte, inline) record several times over.
+    let mut capacity_hint = 0usize;
     for commit in &resolved.commits {
-        let mut commit_graph = Graph::new();
+        let mut commit_graph = Graph::with_capacity(capacity_hint + capacity_hint / 16);
         replay_commit(
             repo_root,
             &repository_id,
@@ -1962,6 +1973,7 @@ fn replay_history_batches(
             &mut memo,
             &mut commit_graph,
         )?;
+        capacity_hint = commit_graph.records().len();
         sink(ReplayBatch::Commit {
             temporal: commit.temporal(),
             graph: commit_graph,
