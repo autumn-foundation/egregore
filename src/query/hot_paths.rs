@@ -260,8 +260,7 @@ pub fn hot_paths(
                 }
             }
             // Two locations inside one function share a key, so each key
-            // keeps every base signature. A HEAD row takes the one at its
-            // own location first, else the first left.
+            // keeps every base signature; `pair_heads` hands them out.
             let mut base_by_key: BTreeMap<String, Vec<&SpanResolution<'_>>> = BTreeMap::new();
             for resolution in resolutions
                 .iter()
@@ -272,19 +271,19 @@ pub fn hot_paths(
                     .or_default()
                     .push(resolution);
             }
-            for resolution in &resolutions {
-                if revision_of(resolution) != Some(head) {
-                    continue;
-                }
-                let window = lifetime(resolution.signature.id());
-                if window.buckets == 0 {
-                    continue;
-                }
-                let before = base_by_key
-                    .get_mut(&path_key(resolution))
-                    .and_then(|candidates| take_pair(candidates, resolution))
-                    .map(|base| (base, lifetime(base.signature.id())));
-                rows.push(row(resolution, &window, before));
+            let heads: Vec<(&SpanResolution<'_>, SpanWindow)> = resolutions
+                .iter()
+                .filter(|resolution| revision_of(resolution) == Some(head))
+                .map(|resolution| (resolution, lifetime(resolution.signature.id())))
+                .filter(|(_, window)| window.buckets > 0)
+                .collect();
+            let pairs = pair_heads(
+                heads.iter().map(|(resolution, _)| *resolution),
+                &mut base_by_key,
+            );
+            for ((resolution, window), base) in heads.iter().zip(pairs) {
+                let before = base.map(|base| (base, lifetime(base.signature.id())));
+                rows.push(row(resolution, window, before));
             }
             only_in_base = base_by_key
                 .into_values()
@@ -380,22 +379,45 @@ fn path_key(resolution: &SpanResolution<'_>) -> String {
     })
 }
 
-/// Takes the base signature that `head` pairs with out of `candidates`:
-/// the one at the same code location, else the first. None when no
-/// candidate is left.
-fn take_pair<'a, 'b>(
-    candidates: &mut Vec<&'b SpanResolution<'a>>,
-    head: &SpanResolution<'_>,
-) -> Option<&'b SpanResolution<'a>> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let code = payload(head).and_then(|payload| payload.code.as_ref());
-    let at = candidates
+/// Pairs each HEAD signature with the base signature it is compared to,
+/// taking the pairs out of `base_by_key`. The answer lines up with `heads`.
+///
+/// Within a pairing key, every HEAD signature first takes a base signature
+/// at its own code location. Only then do the HEAD signatures still without
+/// one take the base signatures left over, in `heads` order, each the first
+/// left. Doing the exact matches first keeps a HEAD row at a new location
+/// from taking the base signature of a HEAD row whose location did not
+/// change, which would make that unchanged row look new (#582).
+fn pair_heads<'a, 'b, 'h>(
+    heads: impl IntoIterator<Item = &'h SpanResolution<'h>>,
+    base_by_key: &mut BTreeMap<String, Vec<&'b SpanResolution<'a>>>,
+) -> Vec<Option<&'b SpanResolution<'a>>> {
+    let heads: Vec<(&SpanResolution<'_>, String)> = heads
+        .into_iter()
+        .map(|head| (head, path_key(head)))
+        .collect();
+    let mut pairs: Vec<Option<&'b SpanResolution<'a>>> = heads
         .iter()
-        .position(|base| payload(base).and_then(|payload| payload.code.as_ref()) == code)
-        .unwrap_or(0);
-    Some(candidates.remove(at))
+        .map(|(head, key)| {
+            let candidates = base_by_key.get_mut(key)?;
+            let code = code_of(head);
+            let at = candidates.iter().position(|base| code_of(base) == code)?;
+            Some(candidates.remove(at))
+        })
+        .collect();
+    for ((_, key), pair) in heads.iter().zip(&mut pairs) {
+        if pair.is_some() {
+            continue;
+        }
+        if let Some(candidates) = base_by_key.get_mut(key).filter(|c| !c.is_empty()) {
+            *pair = Some(candidates.remove(0));
+        }
+    }
+    pairs
+}
+
+fn code_of<'a>(resolution: &SpanResolution<'a>) -> Option<&'a SpanCode> {
+    payload(resolution).and_then(|payload| payload.code.as_ref())
 }
 
 fn target(resolution: &SpanResolution<'_>) -> HotPathTarget {

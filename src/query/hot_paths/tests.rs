@@ -311,6 +311,19 @@ fn rate_changes_order_exactly_at_counts_past_128_bits() {
     assert_eq!(a.cmp_exact(&b), Ordering::Equal);
 }
 
+/// `resolution` resolved to the one function `work`, as two locations inside
+/// it would be, so they share a pairing key.
+fn in_work<'a>(resolution: &SpanResolution<'a>) -> SpanResolution<'a> {
+    let mut resolution = resolution.clone();
+    resolution.outcome = SpanOutcome::Resolved(crate::log_resolve::SpanTarget {
+        target_id: "sym:work".to_owned(),
+        path: Some("src/lib.rs".to_owned()),
+        span: None,
+        commit: None,
+    });
+    resolution
+}
+
 #[test]
 fn a_head_row_pairs_with_the_base_signature_at_its_own_location() {
     let at = |name: &str, revision: &str, line: u32| {
@@ -347,12 +360,77 @@ fn a_head_row_pairs_with_the_base_signature_at_its_own_location() {
             .find(|r| revision_of(r) == Some(revision) && line_of(r) == line)
             .expect("signature")
     };
-    let mut candidates = vec![find(BASE, 2), find(BASE, 5)];
-    // The HEAD signature at line 5 takes the base one at line 5.
-    let paired = take_pair(&mut candidates, find(HEAD, 5)).expect("a pair");
-    assert_eq!(line_of(paired), 5);
-    // The HEAD signature at line 9 takes the first left.
-    let paired = take_pair(&mut candidates, find(HEAD, 9)).expect("a pair");
-    assert_eq!(line_of(paired), 2);
-    assert!(take_pair(&mut candidates, find(HEAD, 9)).is_none());
+    let (base2, base5, head5, head9) = (
+        in_work(find(BASE, 2)),
+        in_work(find(BASE, 5)),
+        in_work(find(HEAD, 5)),
+        in_work(find(HEAD, 9)),
+    );
+    let key = path_key(&head5);
+    let base_by_key = || BTreeMap::from([(key.clone(), vec![&base2, &base5])]);
+    // The HEAD signature at line 5 takes the base one at line 5, and the one
+    // at line 9 takes the first left.
+    let mut left = base_by_key();
+    let pairs = pair_heads([&head5, &head9], &mut left);
+    assert_eq!(
+        pairs.iter().map(|p| p.map(line_of)).collect::<Vec<_>>(),
+        [Some(5), Some(2)]
+    );
+    assert!(left[&key].is_empty());
+    // In the other order the pairs are the same.
+    let pairs = pair_heads([&head9, &head5], &mut base_by_key());
+    assert_eq!(
+        pairs.iter().map(|p| p.map(line_of)).collect::<Vec<_>>(),
+        [Some(2), Some(5)]
+    );
+}
+
+/// #582: a HEAD row at a new location that comes first must not take the
+/// only base signature from the HEAD row whose location did not change.
+#[test]
+fn an_exact_location_match_wins_over_an_earlier_fallback() {
+    let at = |revision: &str, line: u32| {
+        format!(
+            "{}\n",
+            json!({
+                "format": "span-rollup/1", "service": "app", "name": "work",
+                "revision": revision, "code": {"path": "src/lib.rs", "line": line},
+                "hour": "2026-12-13T10:00:00Z", "count": 1, "p50_us": 1, "p95_us": 1,
+                "max_us": 1, "histogram": {"base_us": 1, "counts": [[0, 1]]},
+            })
+        )
+    };
+    let text = [at(BASE, 5), at(HEAD, 5), at(HEAD, 9)].concat();
+    let records = import_span_rollups(&text, &pick_repository_id("acme/app"))
+        .expect("valid")
+        .records()
+        .to_vec();
+    let resolutions = resolve_spans(&records);
+    let line_of =
+        |resolution: &SpanResolution<'_>| match payload(resolution).and_then(|p| p.code.as_ref()) {
+            Some(SpanCode::Line { line, .. }) => *line,
+            _ => 0,
+        };
+    let find = |revision: &str, line: u32| {
+        resolutions
+            .iter()
+            .find(|r| revision_of(r) == Some(revision) && line_of(r) == line)
+            .expect("signature")
+    };
+    // Both locations sit in one function, so all three share a pairing key.
+    let (base5, head5, head9) = (
+        in_work(find(BASE, 5)),
+        in_work(find(HEAD, 5)),
+        in_work(find(HEAD, 9)),
+    );
+    let key = path_key(&head5);
+    assert_eq!(key, path_key(&head9), "one function, one key");
+    assert_eq!(key, path_key(&base5), "one function, one key");
+    let mut left = BTreeMap::from([(key, vec![&base5])]);
+    // The line-9 HEAD signature comes first, as it would if its ID sorted first.
+    let pairs = pair_heads([&head9, &head5], &mut left);
+    assert_eq!(
+        pairs.iter().map(|p| p.map(line_of)).collect::<Vec<_>>(),
+        [None, Some(5)]
+    );
 }
