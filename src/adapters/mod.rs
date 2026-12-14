@@ -713,7 +713,7 @@ pub fn ingest_records_with_policy<S: GraphSink>(
 /// (issue #550). Without a routing commit the sink cannot pick an endpoint
 /// and the edge write fails after its citer is written. "Current" follows
 /// the daemon's read-back rule: the newest by `(valid_time, observed_at,
-/// git_commit)` among the batch's observations and the store's read-back.
+/// git_commit)`, times compared as UTC instants, among the batch's observations and the store's read-back.
 /// The edge ID never changes; a target with one observation is left alone.
 fn route_to_current_observation<S: GraphSink>(
     edge: &mut GraphRecord,
@@ -750,17 +750,21 @@ fn route_to_current_observation<S: GraphSink>(
     if distinct.len() < 2 && sink.temporal_observation_count(target) < 2 {
         return;
     }
-    let Some(current) = observations.into_iter().max_by(|a, b| {
+    // Compare instants, not strings: scan-history keeps a commit's UTC
+    // offset, and `+02:00` text can sort after an earlier `Z` instant. The
+    // embedded sink orders its read-back the same way (parsed UTC, then
+    // commit). An unparseable time sorts lowest.
+    let instant = |raw: &str| {
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    };
+    let Some(current) = observations.into_iter().max_by_key(|t| {
         (
-            a.valid_time.as_str(),
-            a.observed_at.as_str(),
-            a.git_commit.as_str(),
+            instant(&t.valid_time),
+            instant(&t.observed_at),
+            t.git_commit.clone(),
         )
-            .cmp(&(
-                b.valid_time.as_str(),
-                b.observed_at.as_str(),
-                b.git_commit.as_str(),
-            ))
     }) else {
         return;
     };
@@ -1185,6 +1189,41 @@ mod tests {
             ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
         assert!(report.is_success(), "{report:?}");
         assert_eq!(evidence_edge_ids(&sink).len(), 1);
+    }
+
+    // Issue #550 review round 3: the current observation is picked by UTC
+    // instant, not by timestamp text.
+    #[test]
+    fn current_observation_compares_instants_across_offsets() {
+        let at = |commit: &str, time: &str| {
+            plain_node("codegraph:v1:sym", NodeKind::Symbol).with_temporal(
+                crate::ir::TemporalMetadata {
+                    git_commit: commit.to_owned(),
+                    git_parent_commits: Vec::new(),
+                    valid_time: time.to_owned(),
+                    observed_at: time.to_owned(),
+                    author_time: None,
+                    valid_time_source: None,
+                },
+            )
+        };
+        // 12:00+02:00 is 10:00Z: earlier than 11:00Z although its text sorts later.
+        let records = vec![
+            at("older", "2026-01-01T12:00:00+02:00"),
+            at("newer", "2026-01-01T11:00:00Z"),
+        ];
+        let mut edge = evidence_edges::evidence_link_edge(
+            EdgeLabel::Observes,
+            "agent_memory:v1:obs".to_owned(),
+            "codegraph:v1:sym".to_owned(),
+            None,
+            None,
+        );
+        route_to_current_observation(&mut edge, &records, &DryRunSink::default());
+        let GraphRecord::Edge { temporal, .. } = edge else {
+            panic!("expected an edge");
+        };
+        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("newer"));
     }
 
     // Issue #550 review: two links to one edge that disagree are refused, not
