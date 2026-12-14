@@ -48,6 +48,7 @@ mod cross_file_constructs;
 mod daemon;
 mod decision_write;
 mod deep_syntax_scan;
+mod dependency_floors;
 mod deprecation_note_secret_truncation;
 mod deps;
 mod deterministic_scan;
