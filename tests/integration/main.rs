@@ -101,6 +101,7 @@ mod ingest;
 mod ingest_chunked;
 mod init;
 mod inspect_store;
+mod inventory_scope_errors;
 mod lane_manifest;
 mod line_ending_determinism;
 mod line_ending_stability;
