@@ -1216,12 +1216,14 @@ fn replay_commit(
         commit,
         &facts_by_file,
         &mut memo.cross_file,
+        &mut memo.calls,
         graph,
     );
     replay_commit_cross_file_passes(
         repository_id,
         commit,
         &facts_by_file,
+        &memo.calls,
         &attribution,
         commit_attribution_start,
         commit_records_start,
@@ -1503,6 +1505,9 @@ struct ReplayMemo {
     /// is always exactly what the passes would compute for the current tree.
     /// Commits that touch no source file (docs, CI, lockfiles) reuse it.
     cross_file: Option<Vec<GraphRecord>>,
+    /// Per-file call resolution carried from commit to commit (see
+    /// [`crate::languages::cross_file::incremental`]).
+    calls: crate::languages::cross_file::incremental::IncrementalCallResolver,
 }
 
 /// Reads one committed source blob and extracts it, mapping the skip classes
@@ -1620,6 +1625,7 @@ fn push_cross_file_records(
     commit: &GitCommit,
     facts_by_file: &BTreeMap<String, crate::languages::cross_file::FileFacts>,
     cross_file_memo: &mut Option<Vec<GraphRecord>>,
+    calls: &mut crate::languages::cross_file::incremental::IncrementalCallResolver,
     graph: &mut Graph,
 ) {
     // Repo-wide cross-file call resolution for this commit's tree
@@ -1639,8 +1645,11 @@ fn push_cross_file_records(
     // All three read only `repository_id` and `facts_by_file`, so a commit
     // whose source tree equals the previous commit's reuses that output.
     let cross_file = cross_file_memo.get_or_insert_with(|| {
-        let mut records =
-            crate::languages::cross_file::cross_file_call_records(repository_id, facts_by_file);
+        // Call resolution carries per-file results from the previous commit
+        // and re-resolves only files whose facts or index reads changed; its
+        // records are exactly `cross_file_call_records` over this tree.
+        calls.resolve(facts_by_file);
+        let mut records = calls.call_records(repository_id, facts_by_file);
         records.extend(crate::languages::cross_file::cross_file_implements_records(
             repository_id,
             facts_by_file,
@@ -1677,10 +1686,12 @@ fn push_cross_file_records(
 /// carries no commit component, so a whole-graph pass would stamp every
 /// historical version of a record with the LAST commit's manifest tree — a
 /// fabricated fact at a pinned historical point.
+#[allow(clippy::too_many_arguments)]
 fn replay_commit_cross_file_passes(
     repository_id: &str,
     commit: &GitCommit,
     facts_by_file: &BTreeMap<String, crate::languages::cross_file::FileFacts>,
+    calls: &crate::languages::cross_file::incremental::IncrementalCallResolver,
     attribution: &CrateAttributionIndex,
     commit_attribution_start: usize,
     commit_records_start: usize,
@@ -1702,11 +1713,11 @@ fn replay_commit_cross_file_passes(
     for record in import_target_edges {
         graph.push(record.with_temporal(commit.temporal()));
     }
-    // Same-file resolution labeling (issue #134) over this commit's slice.
-    crate::languages::cross_file::label_same_file_call_resolutions(
-        &mut graph.records_mut()[commit_records_start..],
-        facts_by_file,
-    );
+    // Same-file resolution labeling (issue #134) over this commit's slice,
+    // from the resolution `push_cross_file_records` ran for this tree (or, when
+    // it reused the previous commit's records, for the identical previous
+    // tree): exactly `label_same_file_call_resolutions` over `facts_by_file`.
+    calls.label_same_file(&mut graph.records_mut()[commit_records_start..]);
     // Out-of-line `#[cfg(test)] mod x;` test-scope marking (issue #223)
     // over this commit's replayed tree.
     crate::languages::cross_file::apply_out_of_line_test_scope(
