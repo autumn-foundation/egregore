@@ -25,7 +25,7 @@ emits three fields in its summary envelope:
 
 | Value | Meaning |
 | --- | --- |
-| `head_anchored` | Records current at each repository's stamped HEAD commit (`source_snapshot`, issue #82). An edge or target removed at HEAD is **excluded**. This is the default for current-state code lanes over a snapshot-bearing history store. |
+| `head_anchored` | Records current at each repository's stamped HEAD commit (`source_snapshot`, issue #82). An edge or target removed at HEAD is **excluded**, and a record that survives to HEAD contributes exactly **one** observation, its HEAD version (or a later working-tree `eg refresh` write), never its earlier per-commit versions or their stale spans (issue #558). This is the default for current-state code lanes over a snapshot-bearing history store. |
 | `union` | The union of all commit snapshots — no head anchoring. An edge or target removed at a later commit **still appears**. This is the by-design default for history-analysis lanes, and the opt-in (`--all-history`) view for the flipped code lanes. |
 | `commit_pinned` | A single commit's snapshot, selected by `--at <sha>` or `--as-of <instant>`. |
 | `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. |

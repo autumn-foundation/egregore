@@ -76,6 +76,7 @@ mod freshness;
 mod git_scope_scan;
 mod go_scan;
 mod graph_index;
+mod head_anchor_versions_558;
 mod history;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
