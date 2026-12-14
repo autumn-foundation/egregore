@@ -621,11 +621,13 @@ pub fn ingest_records_with_policy<S: GraphSink>(
     // links to one edge that disagree) quarantines its citer up front, so the
     // node and its edges are written together or not at all, and citers of
     // it cascade below. The daemon applier refuses the same links.
+    let batch_observations = BatchObservations::new(records);
     let has_commit = |id: &str, commit: &str| -> bool {
-        records.iter().any(|record| {
-            matches!(record, GraphRecord::Node { id: rid, temporal: Some(t), .. }
-                if rid == id && t.git_commit == commit)
-        }) || sink.has_observation_at_commit(id, commit)
+        batch_observations
+            .of(id)
+            .iter()
+            .any(|t| t.git_commit == commit)
+            || sink.has_observation_at_commit(id, commit)
     };
     for (citer, diagnostic) in evidence_edges::inline_link_defects(records, &has_commit) {
         if resolution.quarantined.insert(citer) {
@@ -702,10 +704,38 @@ pub fn ingest_records_with_policy<S: GraphSink>(
         GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => false,
     });
     for edge in &mut synthesized {
-        route_to_current_observation(edge, records, sink);
+        route_to_current_observation(edge, &batch_observations, sink);
     }
     let ordered = ordered_records(records.iter().chain(&synthesized));
     write_and_tally(&ordered, sink, &resolution, &diagnostic_for)
+}
+
+/// The batch's temporal node observations by record ID, built once per
+/// ingest so the per-link commit check and edge routing stay linear in the
+/// batch (issue #550 review).
+struct BatchObservations<'a> {
+    by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>>,
+}
+
+impl<'a> BatchObservations<'a> {
+    fn new(records: &'a [GraphRecord]) -> Self {
+        let mut by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>> = BTreeMap::new();
+        for record in records {
+            if let GraphRecord::Node {
+                id,
+                temporal: Some(t),
+                ..
+            } = record
+            {
+                by_id.entry(id.as_str()).or_default().push(t);
+            }
+        }
+        Self { by_id }
+    }
+
+    fn of(&self, id: &str) -> &[&'a crate::ir::TemporalMetadata] {
+        self.by_id.get(id).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Routes a synthesized evidence edge that names no commit to the target's
@@ -717,7 +747,7 @@ pub fn ingest_records_with_policy<S: GraphSink>(
 /// The edge ID never changes; a target with one observation is left alone.
 fn route_to_current_observation<S: GraphSink>(
     edge: &mut GraphRecord,
-    records: &[GraphRecord],
+    batch: &BatchObservations<'_>,
     sink: &S,
 ) {
     let GraphRecord::Edge {
@@ -728,17 +758,7 @@ fn route_to_current_observation<S: GraphSink>(
     else {
         return;
     };
-    let mut observations: Vec<&crate::ir::TemporalMetadata> = records
-        .iter()
-        .filter_map(|record| match record {
-            GraphRecord::Node {
-                id,
-                temporal: Some(t),
-                ..
-            } if id == target.as_str() => Some(t),
-            _ => None,
-        })
-        .collect();
+    let mut observations: Vec<&crate::ir::TemporalMetadata> = batch.of(target).to_vec();
     let stored = sink.read_back(target).ok().flatten();
     if let Some(GraphRecord::Node {
         temporal: Some(t), ..
@@ -1219,7 +1239,11 @@ mod tests {
             None,
             None,
         );
-        route_to_current_observation(&mut edge, &records, &DryRunSink::default());
+        route_to_current_observation(
+            &mut edge,
+            &BatchObservations::new(&records),
+            &DryRunSink::default(),
+        );
         let GraphRecord::Edge { temporal, .. } = edge else {
             panic!("expected an edge");
         };
