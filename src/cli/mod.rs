@@ -53,6 +53,8 @@ mod dep_usage;
 mod deprecated_symbols;
 mod deps;
 mod diagnostics;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_command_drift;
 mod doctor;
 mod drift;
 mod drift_reach;
