@@ -2415,8 +2415,10 @@ similarity, or any `agent_memory:v<N>:` record whatever its kind (notably the
 verification evidence, NOT that its outcome was independently observed:
 `eg write verification --status pass` mints a `verification:v1:` `Verification`
 whose status comes straight from its caller, and the Claude Code / Antigravity
-transcript importers mint verification-domain records from what a transcript SAID
-a command did; only `eg capture-tests` parses an independent libtest artifact.
+transcript importers mint verification-domain `Verification` records from what a
+transcript SAID a test command did (their per-command `CommandRun`s are
+`agent_memory:v1:` since #591, so a transcript's `echo hello` can never close a
+criterion or back a claim); only `eg capture-tests` parses an independent libtest artifact.
 Rather than silently rank writers, every closing link discloses the
 `producer_kind` that wrote it (which does NOT fully discriminate —
 `eg capture-tests` and `eg write verification` both record `observation_writer`),
@@ -2491,6 +2493,23 @@ domain, node kind, edge vocabulary, importer, trust model, or schema version. Se
 `docs/cli/criteria-coverage.md`.
 
 ## Importers, daemon, store
+
+### `eg import-claude-code` command runs are agent memory (#591)
+
+`eg import-claude-code` mints one `CommandRun` per `Bash` tool call that has a
+result, under an `agent_memory:v1:` id (like the Codex, traj and Antigravity
+importers), never `verification:v1:`. A transcript `CommandRun` is the agent's
+own report that some command exited: before #591 it lived in the verification
+domain, so a zero exit from `echo hello` passed the trust gate's domain check and
+could certify the agent's own claim (`eg query memory --verified-only`,
+`agent_verified`, `eg query session` `verification_status: verified`). The
+`ToolCall` keeps its `PRODUCED_EVIDENCE` edge and `produced_evidence_id`; the
+daemon and ingest validators accept an `agent_memory:v1:` target for that label
+only when it is a `CommandRun`. A transcript test command (`cargo test`, …) still
+earns a pass only through the importer's separate verification-domain
+`Verification` record. The `CommandRun` ID changed, so a store holding an earlier
+import keeps the old verification-domain record until that session is forgotten
+(`eg forget`) or the store is rebuilt; re-import into a fresh store.
 
 ### `eg import github` review-state history (#336)
 

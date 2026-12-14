@@ -94,7 +94,7 @@ prove the outcome was independently observed. Concretely, on trunk today:
 | --- | --- | --- |
 | `eg capture-tests` | `verification:v1:` `TestRun` | a parsed libtest artifact — an independent observation |
 | `eg write verification --status pass` | `verification:v1:` `Verification` | **its caller**, verbatim |
-| Claude Code / Antigravity transcript importers | `verification:v1:` `Verification` / `CommandRun` | what an agent transcript *said* a command did |
+| Claude Code / Antigravity transcript importers | `verification:v1:` `Verification` (their `CommandRun`s are `agent_memory:v1:` since issue #591) | what an agent transcript *said* a command did |
 | `eg command-evidence` | `agent_memory:v1:` `CommandEvidence` | an agent-supplied `--exit-code` — correctly **excluded** |
 
 Rather than silently rank writers, every closing link discloses the

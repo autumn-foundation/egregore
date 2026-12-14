@@ -33,6 +33,7 @@ mod change_impact;
 mod changes_query;
 mod citation_audit;
 mod claude_code;
+mod claude_code_self_verification;
 mod cli;
 mod clones;
 mod co_change_coupling;
