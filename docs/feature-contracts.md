@@ -422,6 +422,10 @@ output; `docs/cli/scan-history.md`), and an embedded ingest without `--embed`
 (including `eg init`'s history batch) streams the file in 20,000-record chunks with the
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
+The daemon adapter streams an eligible graph too, as requests of at most 20,000 records
+and about 8 MiB, each with key `<key>:batch:<n>`, the `Repository` nodes first; records
+of one ID share a batch, a graph with a tombstone goes whole, and `eg serve`'s code feed diffs its outputs from disk by line digest, so a feed
+step holds neither the history text nor a request over the daemon's 32 MiB limit (#513).
 `eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
 `--from`/`--to`), refused before anything is written when invalid; with none given it
 still replays full history (`docs/cli/init.md`). The embedded store itself still holds
@@ -2460,6 +2464,23 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
 
+### Rescan and refresh convergence (#553)
+
+The embedded sink's unchanged check (issue #130) compares records in their
+convergence form (`GraphRecord::convergence_form`): `producer.producer_started_at`
+cleared, and a node's `valid_time` cleared when its `valid_time_source` is
+`inferred_from_transaction_time`. So a rescan + ingest, or an `eg refresh`, of an
+unchanged tree re-versions only the per-scan snapshot nodes (`Repository`,
+`ScanCoverage`), plus any node whose stable ID one scan emits more than once with
+different content. Before this it re-versioned every node: the store grew by one
+version per node per refresh. An unchanged node's current version keeps the
+`valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
+current-tree rows read "recorded since first seen". A committer-date or agent-set
+`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
+`docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
+`docs/cli/refresh.md`.
+
 ### Embedded store write locking (#200)
 
 Embedded store write locking (issue #200):
@@ -2577,7 +2598,11 @@ widens: `invalid_max_commits`) a longer history replays its newest N commits
 and reports `history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
 (default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
 `error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
-resume never falls back to a full replay). The git
+resume never falls back to a full replay). A run moves in steps of
+`--feed-step-commits` (default 100): a new clone deepens in steps, with three
+tries each, and the replay builds its frontier in steps that each send and
+keep their progress; a run that reaches `--feed-timeout-secs` stops between
+steps and reports `history_progress`, and the next run goes on. The git
 credential travels in `GIT_CONFIG_*` env only. `POST /feed/github` runs `eg
 import github` against the API base zerg names (token in `GH_TOKEN` only).
 The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`

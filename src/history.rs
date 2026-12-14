@@ -117,6 +117,7 @@ pub fn write_repository_history_jsonl(
     out: &Path,
     run_budget_bytes: usize,
 ) -> Result<StreamedHistoryStats> {
+    use crate::redaction::redact_code_graph_memoized;
     use std::io::{BufRead, BufReader, BufWriter, Write};
 
     let repo_root = repo_path.as_ref();
@@ -151,6 +152,8 @@ pub fn write_repository_history_jsonl(
     // group must be redacted in one call to mint exactly the per-group
     // diagnostic the whole-graph pass would. These are a handful of records.
     let mut residual = Graph::new();
+    // Unchanged files re-emit identical texts every commit (`ReplayMemo`).
+    let mut memo = crate::redaction::RedactionMemo::default();
     let spill_records = |records: Vec<GraphRecord>, spill: &mut BufWriter<std::fs::File>| {
         for mut record in records {
             // Pass 2 stamps the replay-wide producer onto every line, which
@@ -185,7 +188,7 @@ pub fn write_repository_history_jsonl(
                     .into_iter()
                     .partition(|record| record_temporal(record) == Some(&temporal));
                 residual.append(Graph::from_records(foreign));
-                crate::redaction::redact_code_graph(&mut own, raw_literals, &repository_id);
+                redact_code_graph_memoized(&mut own, raw_literals, &repository_id, &mut memo);
                 spill_records(own, &mut spill)
             }
         },

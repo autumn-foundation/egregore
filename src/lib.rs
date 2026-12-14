@@ -52,6 +52,8 @@ pub mod evidence_freshness;
 pub mod evidence_link_audit;
 /// Versioned SOC2 control->evidence-class catalog loader, validator, and hash-pin (issue #337).
 pub mod evidence_pack;
+/// Browse the records of a store: the read side of an index explorer.
+pub mod explore;
 /// The run and board post formats that zerg feeds to an index (ADR 0008).
 pub mod feed_formats;
 /// Operator-facing logical retraction of persisted records (issue #231).

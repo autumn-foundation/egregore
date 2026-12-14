@@ -311,6 +311,16 @@ to paste into a bug report.
 
 `payload`: `{ "records": [ <GraphRecord...> ] }`
 
+Optional payload fields:
+
+- `dangling_citation_policy`: `"quarantine"` (default) or `"reject-batch"`.
+- `persist_indexes`: `true` (default) persists the store indexes after the
+  write. `false` defers it to a later write or `POST /v1/admin/checkpoint`.
+  The WAL keeps the write durable either way. `eg ingest --adapter daemon`
+  sends `false` on each batch and one checkpoint after the last, because a
+  persist rewrites every index and a persist per batch makes a long ingest
+  quadratic. The field is not part of the idempotency payload hash.
+
 Success result:
 
 ```json
