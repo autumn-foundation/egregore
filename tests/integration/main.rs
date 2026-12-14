@@ -92,6 +92,7 @@ mod history_reappearing_edge;
 mod history_safety;
 mod history_source_memo;
 mod history_streaming;
+mod history_unit_cache;
 mod history_window;
 mod hot_paths;
 mod identity;

@@ -215,6 +215,19 @@ impl Graph {
         }
     }
 
+    /// Creates an empty graph with room for `capacity` records.
+    ///
+    /// A `GraphRecord` is several kilobytes inline, so growing a large graph
+    /// by doubling copies gigabytes; callers that know the rough size (a
+    /// history replay sizing one commit's graph by the previous commit's)
+    /// reserve it up front.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            records: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Creates a graph from a vector of records.
     #[must_use]
     pub const fn from_records(records: Vec<GraphRecord>) -> Self {
@@ -2998,13 +3011,19 @@ impl GraphRecord {
     /// Attaches Git and bitemporal provenance to a node or edge record.
     #[must_use]
     pub fn with_temporal(mut self, temporal_metadata: TemporalMetadata) -> Self {
-        match &mut self {
+        self.set_temporal(temporal_metadata);
+        self
+    }
+
+    /// In-place form of [`Self::with_temporal`], for hot loops where moving
+    /// the (large, inline) record through a builder would copy it.
+    pub fn set_temporal(&mut self, temporal_metadata: TemporalMetadata) {
+        match self {
             Self::Node { temporal, .. } | Self::Edge { temporal, .. } => {
                 *temporal = Some(temporal_metadata);
             }
             Self::Tombstone { .. } => {}
         }
-        self
     }
 
     /// Attaches author name and email to a node record.
