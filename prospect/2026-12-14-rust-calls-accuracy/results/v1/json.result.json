@@ -1,0 +1,81 @@
+{
+ "control_name_match": {
+  "edges": 8427,
+  "precision": 0.14406075709030497,
+  "recall": 0.988599348534202,
+  "tp": 1214
+ },
+ "egregore_all_symbol_calls": {
+  "edges": 3340,
+  "precision": 0.23892215568862277,
+  "recall": 0.6498371335504886,
+  "tp": 798
+ },
+ "egregore_by_resolution": {
+  "absent": {
+   "edges": 813,
+   "precision": 0.15375153751537515,
+   "recall": 0.10179153094462541,
+   "tp": 125
+  },
+  "ambiguous": {
+   "edges": 1612,
+   "precision": 0.09801488833746898,
+   "recall": 0.12866449511400652,
+   "tp": 158
+  },
+  "resolved": {
+   "edges": 915,
+   "precision": 0.5628415300546448,
+   "recall": 0.4193811074918567,
+   "tp": 515
+  }
+ },
+ "egregore_resolved": {
+  "edges": 915,
+  "precision": 0.5628415300546448,
+  "recall": 0.4193811074918567,
+  "tp": 515
+ },
+ "egregore_resolved_target_not_fn": 208,
+ "fn_symbols": 1334,
+ "mapping_fail_callee": 250,
+ "mapping_fail_caller": 2,
+ "mapping_fail_rate": 0.11444141689373297,
+ "oracle_call_occurrences": 2202,
+ "oracle_edges": 1228,
+ "top_unmapped_callees": [
+  [
+   "value/Value#Object#",
+   33
+  ],
+  [
+   "value/Value#Array#",
+   30
+  ],
+  [
+   "value/Value#Number#",
+   28
+  ],
+  [
+   "value/Value#String#",
+   21
+  ],
+  [
+   "number/N#PosInt#",
+   18
+  ],
+  [
+   "number/N#Float#",
+   18
+  ],
+  [
+   "number/N#NegInt#",
+   17
+  ],
+  [
+   "value/Value#Bool#",
+   12
+  ]
+ ]
+}

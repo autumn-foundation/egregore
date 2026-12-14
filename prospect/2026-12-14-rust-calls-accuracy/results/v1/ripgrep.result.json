@@ -1,0 +1,81 @@
+{
+ "control_name_match": {
+  "edges": 92847,
+  "precision": 0.061994464010684244,
+  "recall": 0.9979195561719834,
+  "tp": 5756
+ },
+ "egregore_all_symbol_calls": {
+  "edges": 27076,
+  "precision": 0.1625055399615896,
+  "recall": 0.7628294036061026,
+  "tp": 4400
+ },
+ "egregore_by_resolution": {
+  "absent": {
+   "edges": 2342,
+   "precision": 0.16695132365499574,
+   "recall": 0.0677877947295423,
+   "tp": 391
+  },
+  "ambiguous": {
+   "edges": 22423,
+   "precision": 0.08839138384694287,
+   "recall": 0.343619972260749,
+   "tp": 1982
+  },
+  "resolved": {
+   "edges": 2311,
+   "precision": 0.8771094764171354,
+   "recall": 0.3514216366158114,
+   "tp": 2027
+  }
+ },
+ "egregore_resolved": {
+  "edges": 2311,
+  "precision": 0.8771094764171354,
+  "recall": 0.3514216366158114,
+  "tp": 2027
+ },
+ "egregore_resolved_target_not_fn": 28,
+ "fn_symbols": 3034,
+ "mapping_fail_callee": 611,
+ "mapping_fail_caller": 2669,
+ "mapping_fail_rate": 0.26799575128686987,
+ "oracle_call_occurrences": 12239,
+ "oracle_edges": 5768,
+ "top_unmapped_callees": [
+  [
+   "flags/lowargs/Mode#Search#",
+   47
+  ],
+  [
+   "Error#Io#",
+   29
+  ],
+  [
+   "glob/Token#Literal#",
+   20
+  ],
+  [
+   "flags/lowargs/PatternSource#File#",
+   18
+  ],
+  [
+   "flags/lowargs/InputSource#LineTerminated#",
+   17
+  ],
+  [
+   "flags/lowargs/InputSource#NulTerminated#",
+   15
+  ],
+  [
+   "flags/lowargs/PatternSource#Regexp#",
+   15
+  ],
+  [
+   "Match#Ignore#",
+   15
+  ]
+ ]
+}

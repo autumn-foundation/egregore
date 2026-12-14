@@ -1,0 +1,81 @@
+{
+ "control_name_match": {
+  "edges": 11653,
+  "precision": 0.0958551445979576,
+  "recall": 1.0,
+  "tp": 1117
+ },
+ "egregore_all_symbol_calls": {
+  "edges": 5010,
+  "precision": 0.1630738522954092,
+  "recall": 0.7314234556848702,
+  "tp": 817
+ },
+ "egregore_by_resolution": {
+  "absent": {
+   "edges": 502,
+   "precision": 0.061752988047808766,
+   "recall": 0.02775290957923008,
+   "tp": 31
+  },
+  "ambiguous": {
+   "edges": 3954,
+   "precision": 0.09357612544258978,
+   "recall": 0.3312444046553268,
+   "tp": 370
+  },
+  "resolved": {
+   "edges": 554,
+   "precision": 0.7509025270758123,
+   "recall": 0.37242614145031333,
+   "tp": 416
+  }
+ },
+ "egregore_resolved": {
+  "edges": 554,
+  "precision": 0.7509025270758123,
+  "recall": 0.37242614145031333,
+  "tp": 416
+ },
+ "egregore_resolved_target_not_fn": 8,
+ "fn_symbols": 887,
+ "mapping_fail_callee": 40,
+ "mapping_fail_caller": 109,
+ "mapping_fail_rate": 0.0886904761904762,
+ "oracle_call_occurrences": 1680,
+ "oracle_edges": 1117,
+ "top_unmapped_callees": [
+  [
+   "util/debug/DebugByte#",
+   9
+  ],
+  [
+   "packed/teddy/builder/x86_64/SlimSSSE3#",
+   4
+  ],
+  [
+   "packed/teddy/builder/x86_64/SlimAVX2#",
+   4
+  ],
+  [
+   "packed/teddy/builder/x86_64/FatAVX2#",
+   4
+  ],
+  [
+   "util/prefilter/Candidate#Match#",
+   3
+  ],
+  [
+   "packed/api/SearchKind#Teddy#",
+   3
+  ],
+  [
+   "util/prefilter/Candidate#PossibleStartOfMatch#",
+   2
+  ],
+  [
+   "packed/pattern/Pattern#",
+   2
+  ]
+ ]
+}
