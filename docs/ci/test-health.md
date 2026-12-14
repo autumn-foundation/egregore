@@ -86,7 +86,18 @@ Taken on a 4-core, 15 GB container, the same shape as the CI runner.
 | lib unit tests (`--lib`) | 2 | 20, shuffled | 0 | 21 to 28 s |
 | lib unit tests (`--lib`) | 8 | 10, shuffled | 0 | 14 to 22 s |
 | `tests/integration` | 2 | 1, shuffled | 0 | 443 s |
-| `tests/integration` | 4 | see the PR that set 4 threads | | ~314 s |
+| `tests/integration` | 4 | 4, shuffled, before the `symbol_latency` fix | 2 (both `symbol_latency`, below) | 287 to 346 s |
+| every binary of the config (`cargo xtask rerun --test-threads 4 --first-seed 2001`) | 4 | 20, shuffled, after the fix | 0 of 6807 tests | 285 to 326 s, median 300 s |
+
+The `symbol_latency` failures were a wall-clock budget asserted inside the
+parallel suite: `eg audit symbol-latency` answers `symbol-at-commit` in
+572 to 765 ms alone (10 runs, debug build) but took 2064 ms and 3247 ms with
+three other tests beside it, over the 2000 ms budget. One failure also
+poisoned the gate tests' shared mutex and failed the other two gate tests
+with `PoisonError`. The suite now checks gate mechanics only, and the 2 s
+budget is enforced alone on the CI runner by `cargo xtask query-budget`
+(see `docs/cli/symbol-latency.md`). With that fixed, CI runs every test
+binary with 4 threads (`DEFAULT_TEST_THREADS` in `xtask/src/plan.rs`).
 
 Five integration tests need the Hugging Face Hub and fail in any container
 that blocks it (`init::init_bootstraps_git_repo_with_real_embeddings`,

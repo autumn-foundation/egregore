@@ -51,7 +51,7 @@ enum Task {
         /// A feature config to test; repeat for several.
         #[arg(long = "config", value_enum)]
         configs: Vec<TestConfig>,
-        /// Test threads per binary. CI uses 2; see `plan::DEFAULT_TEST_THREADS`.
+        /// Test threads per binary. CI uses 4; see `plan::DEFAULT_TEST_THREADS`.
         #[arg(long, default_value_t = plan::DEFAULT_TEST_THREADS)]
         test_threads: u32,
         /// Extra arguments for the test binaries.
@@ -70,7 +70,7 @@ enum Task {
         /// Number of runs.
         #[arg(long, default_value_t = rerun::DEFAULT_RUNS)]
         runs: u32,
-        /// Test threads per binary. CI uses 2; see `plan::DEFAULT_TEST_THREADS`.
+        /// Test threads per binary. CI uses 4; see `plan::DEFAULT_TEST_THREADS`.
         #[arg(long, default_value_t = plan::DEFAULT_TEST_THREADS)]
         test_threads: u32,
         /// The shuffle seed of the first run; run i uses `first_seed + i`.
