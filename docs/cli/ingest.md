@@ -95,12 +95,24 @@ All records of one ID go in the same batch, because the daemon checks
 duplicate IDs within a request. So a batch can pass its bound only by the
 records of its last ID.
 
-Each batch carries its own idempotency key: the first batch takes the key of
-the ingest, and batch `n` takes `<key>:<n>`. A retry of the whole ingest
-with the same key is answered from the daemon's idempotency record of each
-batch, and reports `idempotent: true` only when every batch was a replay. A
-refused batch ends the ingest with `daemon ingest batch <n> failed`; the
-batches before it stay written, and a retry with the same key replays them.
+A graph that fits one request (20,000 records and 8 MiB) still goes whole
+under the key of the ingest, so a daemon receipt of an earlier whole ingest
+still answers its retry. A larger graph is batched as follows.
+
+The `Repository` nodes of the graph go first, in their own request, so the
+daemon checks the repository identity (the local-path guard) before it writes
+any other record of the graph. A graph with a tombstone goes in one request,
+because the daemon allows an identity migration only when the tombstone of
+the old `Repository` comes in the same request as the new one.
+
+Each batch carries its own idempotency key, `<key>:batch:<n>` from 0. No
+batch reuses the key of the ingest itself, so a daemon that kept a receipt of
+a whole ingest under that key does not refuse a smaller payload as a reused
+key. A retry of the whole ingest with the same key is answered from the
+daemon's idempotency record of each batch, and reports `idempotent: true`
+only when every batch was a replay. A refused batch ends the ingest with
+`daemon ingest batch <n> failed`; the batches before it stay written, and a
+retry with the same key replays them.
 The summary adds up the counts of every batch. Each batch asks the daemon
 to defer its index persist, and the ingest asks for one checkpoint after
 the last batch, so the cost of a batch does not grow with every index of

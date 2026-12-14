@@ -423,8 +423,8 @@ output; `docs/cli/scan-history.md`), and an embedded ingest without `--embed`
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
 The daemon adapter streams an eligible graph too, as requests of at most 20,000 records
-and about 8 MiB, each with key `<key>:<n>` after the first; records of one ID share a
-batch, and `eg serve`'s code feed diffs its outputs from disk by line digest, so a feed
+and about 8 MiB, each with key `<key>:batch:<n>`, the `Repository` nodes first; records
+of one ID share a batch, a graph with a tombstone goes whole, and `eg serve`'s code feed diffs its outputs from disk by line digest, so a feed
 step holds neither the history text nor a request over the daemon's 32 MiB limit (#513).
 `eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
 `--from`/`--to`), refused before anything is written when invalid; with none given it

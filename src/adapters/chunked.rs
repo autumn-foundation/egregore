@@ -194,32 +194,95 @@ pub fn scan_jsonl(path: &Path) -> Result<JsonlScan, ChunkedIngestError> {
     })
 }
 
-/// One streaming pass over `path` that validates every line and decides
-/// chunked eligibility, with no capacity estimate.
+/// What a daemon ingest needs to know before it sends a graph in batches.
+#[derive(Debug)]
+pub struct DaemonBatchScan {
+    /// Whether the graph may stream at all (the rules above).
+    pub eligibility: ChunkedEligibility,
+    /// Whether the graph holds a tombstone. The daemon judges a tombstone
+    /// of a stored Repository together with the Repository nodes of the
+    /// same request (an identity migration), so such a graph goes whole.
+    pub has_tombstones: bool,
+    /// Every `Repository` node of the graph, in file order. A batched
+    /// ingest sends them first, in their own request, so the daemon checks
+    /// the repository identity before it writes any other record.
+    pub repositories: Vec<GraphRecord>,
+    /// The records of the graph.
+    pub records: usize,
+    /// The bytes of its JSONL lines.
+    pub bytes: usize,
+}
+
+/// One streaming pass over `path` that validates every line and plans a
+/// batched daemon ingest, with no capacity estimate.
 ///
 /// A daemon ingest needs no estimate: the daemon checks its own store. The
 /// estimate keeps every distinct string, so skipping it keeps this pass at
-/// one record of memory.
+/// one record of memory, plus the few `Repository` nodes.
 ///
 /// # Errors
 ///
 /// Returns [`ChunkedIngestError`] when the file cannot be read or a line is
 /// not a supported record.
-pub fn jsonl_eligibility(path: &Path) -> Result<ChunkedEligibility, ChunkedIngestError> {
-    scan_eligibility(path, None)
+pub fn scan_for_daemon_batches(path: &Path) -> Result<DaemonBatchScan, ChunkedIngestError> {
+    let mut has_tombstones = false;
+    let mut repositories = Vec::new();
+    let mut records = 0_usize;
+    let mut bytes = 0_usize;
+    let eligibility = scan_records(path, None, &mut |record, length| {
+        records += 1;
+        bytes = bytes.saturating_add(length);
+        match record {
+            GraphRecord::Tombstone { .. } => has_tombstones = true,
+            GraphRecord::Node {
+                kind: crate::ir::NodeKind::Repository,
+                ..
+            } => repositories.push(record.clone()),
+            GraphRecord::Node { .. } | GraphRecord::Edge { .. } => {}
+        }
+    })?;
+    Ok(DaemonBatchScan {
+        eligibility,
+        has_tombstones,
+        repositories,
+        records,
+        bytes,
+    })
+}
+
+/// Whether a batched daemon ingest sends `record` with the stream, rather
+/// than in the first request with the other `Repository` nodes.
+#[must_use]
+pub const fn streams_after_repositories(record: &GraphRecord) -> bool {
+    !matches!(
+        record,
+        GraphRecord::Node {
+            kind: crate::ir::NodeKind::Repository,
+            ..
+        }
+    )
 }
 
 fn scan_eligibility(
     path: &Path,
+    estimator: Option<&mut InternEstimator>,
+) -> Result<ChunkedEligibility, ChunkedIngestError> {
+    scan_records(path, estimator, &mut |_, _| {})
+}
+
+fn scan_records(
+    path: &Path,
     mut estimator: Option<&mut InternEstimator>,
+    seen: &mut dyn FnMut(&GraphRecord, usize),
 ) -> Result<ChunkedEligibility, ChunkedIngestError> {
     let mut last_id: [Option<String>; 3] = [None, None, None];
     let mut out_of_order = false;
     let mut citations = false;
-    for_each_record(path, None, &mut |record, _| {
+    for_each_record(path, None, &mut |record, length| {
         if let Some(estimator) = estimator.as_deref_mut() {
             estimator.add(&record);
         }
+        seen(&record, length);
         if !citations && !collect_evidence_citations(std::slice::from_ref(&record)).is_empty() {
             citations = true;
         }
@@ -319,8 +382,9 @@ pub enum BatchError<E> {
     Send(E),
 }
 
-/// Streams a graph file that [`jsonl_eligibility`] found eligible, in the
-/// whole-batch write order, and hands `send` one batch at a time.
+/// Streams a graph file that [`scan_for_daemon_batches`] found eligible, in
+/// the whole-batch write order, and hands `send` one batch at a time. Only
+/// the records that `keep` accepts go in a batch.
 ///
 /// A batch holds at most `max_records` records and at most `max_bytes`
 /// bytes of JSONL lines, except that a single line longer than `max_bytes`
@@ -333,8 +397,8 @@ pub enum BatchError<E> {
 /// not parse, and [`BatchError::Send`] with the first error of `send`.
 pub fn for_each_batch<E>(
     path: &Path,
-    max_records: usize,
-    max_bytes: usize,
+    (max_records, max_bytes): (usize, usize),
+    keep: &dyn Fn(&GraphRecord) -> bool,
     send: &mut dyn FnMut(Vec<GraphRecord>) -> Result<(), E>,
 ) -> Result<(), BatchError<E>> {
     let max_records = max_records.max(1);
@@ -343,7 +407,7 @@ pub fn for_each_batch<E>(
         let mut batch: Vec<GraphRecord> = Vec::new();
         let mut bytes = 0_usize;
         let mut visit = |record: GraphRecord, length: usize| -> Result<(), ChunkedIngestError> {
-            if failed.is_some() || class_of(&record) != class {
+            if failed.is_some() || class_of(&record) != class || !keep(&record) {
                 return Ok(());
             }
             // Records of one ID stay in one batch, so the daemon judges
@@ -670,7 +734,7 @@ mod tests {
         for (max_records, max_bytes) in [(1, usize::MAX), (2, usize::MAX), (100, longest), (100, 1)]
         {
             let mut batches: Vec<Vec<String>> = Vec::new();
-            for_each_batch::<()>(&path, max_records, max_bytes, &mut |batch| {
+            for_each_batch::<()>(&path, (max_records, max_bytes), &|_| true, &mut |batch| {
                 batches.push(batch.iter().map(|record| record.id().to_owned()).collect());
                 Ok(())
             })
@@ -708,6 +772,48 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_plan_lists_the_repositories_and_sees_tombstones() {
+        let repository = GraphRecord::node(
+            stable_id(&["repository", "acme"]),
+            NodeKind::Repository,
+            None,
+            None,
+            Some("acme".to_owned()),
+            "acme".to_owned(),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut graph = history_graph();
+        graph.push(repository.clone());
+        let path = write_graph(dir.path(), &graph.to_jsonl().expect("serialize"));
+        let scan = scan_for_daemon_batches(&path).expect("scan");
+        assert_eq!(scan.eligibility, ChunkedEligibility::Eligible);
+        assert!(scan.has_tombstones);
+        assert_eq!(scan.repositories, vec![repository.clone()]);
+        // The stream leaves the Repository node out, since it went first.
+        let mut streamed = Vec::new();
+        for_each_batch::<()>(
+            &path,
+            (100, usize::MAX),
+            &streams_after_repositories,
+            &mut |batch| {
+                streamed.extend(batch);
+                Ok(())
+            },
+        )
+        .expect("batches");
+        assert!(!streamed.contains(&repository));
+        assert_eq!(streamed.len() + 1, graph.records().len());
+
+        let plain = dir.path().join("plain.jsonl");
+        let mut symbols = Graph::new();
+        symbols.push(symbol(1, 0));
+        std::fs::write(&plain, symbols.to_jsonl().expect("serialize")).expect("write");
+        let scan = scan_for_daemon_batches(&plain).expect("scan");
+        assert!(!scan.has_tombstones);
+        assert!(scan.repositories.is_empty());
+    }
+
+    #[test]
     fn records_of_one_id_stay_in_one_batch() {
         let jsonl = [symbol(1, 1), symbol(1, 2), symbol(1, 3), symbol(2, 1)]
             .iter()
@@ -717,7 +823,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_graph(dir.path(), &jsonl);
         let mut sizes = Vec::new();
-        for_each_batch::<()>(&path, 1, usize::MAX, &mut |batch| {
+        for_each_batch::<()>(&path, (1, usize::MAX), &|_| true, &mut |batch| {
             sizes.push(batch.len());
             Ok(())
         })
@@ -731,7 +837,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_graph(dir.path(), &jsonl);
         let mut calls = 0;
-        let outcome = for_each_batch(&path, 1, usize::MAX, &mut |_| {
+        let outcome = for_each_batch(&path, (1, usize::MAX), &|_| true, &mut |_| {
             calls += 1;
             if calls == 2 { Err("refused") } else { Ok(()) }
         });

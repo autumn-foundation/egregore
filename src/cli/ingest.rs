@@ -429,16 +429,12 @@ pub(crate) const DAEMON_BATCH_RECORDS: usize = 20_000;
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) const DAEMON_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-/// The idempotency key of batch `index` of one ingest. The first batch keeps
-/// the key the caller gave, so a graph of one batch sends what it sent
-/// before batching.
+/// The idempotency key of batch `index` of one ingest. No batch reuses the
+/// key the caller gave: a daemon that kept a receipt of a whole ingest under
+/// that key would refuse a smaller payload with it as a reused key.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn batch_idempotency_key(key: &str, index: usize) -> String {
-    if index == 0 {
-        key.to_owned()
-    } else {
-        format!("{key}:{index}")
-    }
+    format!("{key}:batch:{index}")
 }
 
 /// The batched form of `eg ingest --adapter daemon` (issues #513, #519).
@@ -447,8 +443,11 @@ pub(crate) fn batch_idempotency_key(key: &str, index: usize) -> String {
 /// [`DAEMON_BATCH_RECORDS`] records and [`DAEMON_BATCH_BYTES`] bytes, in the
 /// whole-batch write order. Each daemon request applies its records one by
 /// one, so the split changes nothing in the store (see
-/// [`crate::adapters::chunked`]). Answers `false` for an ineligible graph,
-/// which the caller then sends whole.
+/// [`crate::adapters::chunked`]). The `Repository` nodes go first, in their
+/// own request, so the daemon checks the repository identity of the graph
+/// before it writes any other record. Answers `false` for a graph that fits
+/// one request, an ineligible graph, or one with a tombstone, which the
+/// caller then sends whole, as before batching.
 #[cfg(feature = "embedded-aletheiadb")]
 fn ingest_daemon_batched(
     graph: &Path,
@@ -459,10 +458,16 @@ fn ingest_daemon_batched(
     no_index: bool,
 ) -> Result<bool> {
     use crate::adapters::chunked::{
-        BatchError, ChunkedEligibility, for_each_batch, jsonl_eligibility,
+        BatchError, ChunkedEligibility, for_each_batch, scan_for_daemon_batches,
+        streams_after_repositories,
     };
-    let eligibility = jsonl_eligibility(graph).map_err(chunked_ingest_error)?;
-    if eligibility != ChunkedEligibility::Eligible {
+    let scan = scan_for_daemon_batches(graph).map_err(chunked_ingest_error)?;
+    // The daemon allows an identity migration only when the tombstone of
+    // the old Repository comes in the request of the new one.
+    // A graph that fits one request goes whole under the caller's key, so
+    // a daemon receipt of an earlier whole ingest still answers its retry.
+    let fits_one_request = scan.records <= batch_records && scan.bytes <= DAEMON_BATCH_BYTES;
+    if fits_one_request || scan.eligibility != ChunkedEligibility::Eligible || scan.has_tombstones {
         return Ok(false);
     }
     let idempotency_key =
@@ -480,36 +485,41 @@ fn ingest_daemon_batched(
         unchanged: 0,
     };
     let mut index = 0_usize;
-    let sent = for_each_batch(
-        graph,
-        batch_records,
-        DAEMON_BATCH_BYTES,
-        &mut |batch| -> Result<()> {
-            let key = batch_idempotency_key(idempotency_key, index);
-            index += 1;
-            let response = client.ingest_record_batch(
+    let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
+        let key = batch_idempotency_key(idempotency_key, index);
+        let response = client
+            .ingest_record_batch(
                 &batch,
                 (agent_id, session_id),
                 &key,
                 dangling_citation_policy,
                 false,
-            )?;
-            total.attempted += response.attempted;
-            total.succeeded += response.succeeded;
-            total.failed += response.failed;
-            total.inserted += response.inserted;
-            total.unchanged += response.unchanged;
-            total.idempotent &= response.idempotent;
-            total.failures.extend(response.failures);
-            Ok(())
-        },
-    );
-    match sent {
+            )
+            .with_context(|| format!("daemon ingest batch {index} failed"))?;
+        index += 1;
+        total.attempted += response.attempted;
+        total.succeeded += response.succeeded;
+        total.failed += response.failed;
+        total.inserted += response.inserted;
+        total.unchanged += response.unchanged;
+        total.idempotent &= response.idempotent;
+        total.failures.extend(response.failures);
+        Ok(())
+    };
+    // The Repository nodes go first, so the daemon judges the identity of
+    // the graph before any other record of it is written.
+    if !scan.repositories.is_empty() {
+        send(scan.repositories)?;
+    }
+    match for_each_batch(
+        graph,
+        (batch_records, DAEMON_BATCH_BYTES),
+        &streams_after_repositories,
+        &mut send,
+    ) {
         Ok(()) => {}
         Err(BatchError::Read(error)) => return Err(chunked_ingest_error(error)),
-        Err(BatchError::Send(error)) => {
-            return Err(error.context(format!("daemon ingest batch {index} failed")));
-        }
+        Err(BatchError::Send(error)) => return Err(error),
     }
     // Each batch defers its index persist, so one persist covers the ingest.
     if total.succeeded > 0 {

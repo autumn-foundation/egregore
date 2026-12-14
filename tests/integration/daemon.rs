@@ -1522,6 +1522,88 @@ fn daemon_ingest_streams_a_graph_in_bounded_batches() {
 }
 
 #[test]
+fn a_batched_ingest_that_the_store_identity_refuses_writes_nothing() {
+    // The Repository nodes go in the first request, so a graph that the
+    // local-path guard refuses writes none of its other records first.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let graph_path = temp.path().join("graph.jsonl");
+    let mut daemon = start_daemon(&data_dir);
+    let metadata = read_metadata(&data_dir);
+    let local_repo = GraphRecord::node(
+        "codegraph:v3:local-path-only-repo".to_owned(),
+        NodeKind::Repository,
+        None,
+        None,
+        Some("only".to_owned()),
+        "Only".to_owned(),
+    )
+    .with_repository_identity(RepositoryIdentityPayload {
+        identity_source: IdentitySource::LocalPath,
+        remote_url: None,
+        root_commit_sha: None,
+        canonical_path: Some("/tmp/only".to_owned()),
+        basename: "only".to_owned(),
+    });
+    let first = http_json(
+        &metadata,
+        "POST",
+        "/v1/records/ingest",
+        &serde_json::json!({
+            "request_id": "local-path-only",
+            "agent_id": "test-agent",
+            "session_id": "test-session",
+            "idempotency_key": "local-path-only",
+            "domain": "codegraph",
+            "created_at": "2026-12-14T00:00:00Z",
+            "payload": { "records": [local_repo] }
+        }),
+    );
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("scan")
+        .arg(fixture_repo())
+        .arg("--out")
+        .arg(&graph_path)
+        .assert()
+        .success();
+    let jsonl = fs::read_to_string(&graph_path).expect("graph should be readable");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("ingest")
+        .arg(&graph_path)
+        .args(["--adapter", "daemon", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--agent-id", "test-agent", "--session-id", "test-session"])
+        .args([
+            "--idempotency-key",
+            "foreign",
+            "--daemon-batch-records",
+            "3",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("daemon ingest batch 0 failed"));
+    for line in jsonl.lines().filter(|line| !line.trim().is_empty()) {
+        let value: serde_json::Value = serde_json::from_str(line).expect("record should parse");
+        let id = value["id"].as_str().expect("record should have id");
+        let response = http_request(
+            &metadata.address,
+            &format!(
+                "GET /v1/records/{id} HTTP/1.1\r\nHost: egregore\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                metadata.token
+            ),
+        );
+        assert!(
+            response.contains("\"record\":null"),
+            "{id} was written: {response}"
+        );
+    }
+    daemon.stop();
+}
+
+#[test]
 fn daemon_recovers_pending_idempotency_receipt_after_restart() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let data_dir = temp.path().join("store");
