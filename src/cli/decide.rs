@@ -269,25 +269,13 @@ pub(crate) fn decide_cmd(
                                 && let Some(label) =
                                     crate::ir::EdgeLabel::from_relation(&link.relation)
                             {
-                                let summary =
-                                    format!("{} {} (from evidence link)", id, label.as_str());
-                                let mut edge = GraphRecord::agent_memory_edge(
+                                let edge = crate::adapters::evidence_edges::evidence_link_edge(
                                     label,
                                     id.clone(),
                                     target_id.clone(),
                                     Some(link.confidence.clone()),
-                                    summary,
+                                    link.as_of_commit.clone(),
                                 );
-                                if let Some(ref commit) = link.as_of_commit {
-                                    edge = edge.with_temporal(crate::ir::TemporalMetadata {
-                                        git_commit: commit.clone(),
-                                        git_parent_commits: Vec::new(),
-                                        valid_time: "1970-01-01T00:00:00Z".to_owned(),
-                                        author_time: None,
-                                        observed_at: "1970-01-01T00:00:00Z".to_owned(),
-                                        valid_time_source: None,
-                                    });
-                                }
                                 let edge_id = edge.id().to_owned();
                                 match seen_memory_edges.get(&edge_id) {
                                     Some((existing_commit, existing_conf))

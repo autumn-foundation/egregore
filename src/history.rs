@@ -87,14 +87,19 @@ pub struct StreamedHistoryStats {
 /// Replays Git history straight to canonical JSONL at `out` with bounded
 /// memory (issue #519).
 ///
-/// Produces the same bytes as [`scan_repository_history_with_window`] followed
-/// by [`redact_code_graph`](crate::redaction::redact_code_graph) and
-/// [`Graph::to_jsonl`], but never holds more than one commit's records plus
-/// one sort run in memory:
+/// Writes the per-commit DELTA encoding of the replay (see
+/// [`crate::history_delta`]): a commit carries only the records that differ
+/// from the commit replayed before it, and its `Commit` node lists the IDs
+/// that disappeared. [`crate::history_delta::materialize`] over the output
+/// gives the same records as [`scan_repository_history_with_window`]
+/// followed by [`redact_code_graph`](crate::redaction::redact_code_graph)
+/// (pinned by test). It never holds more than one commit's records plus one
+/// sort run in memory:
 ///
-/// 1. each commit is replayed into its own graph, redacted, and appended to an
-///    unstamped spill file (the producer envelope names every language seen
-///    across the whole replay, so it is not known until the last commit);
+/// 1. each commit is replayed into its own graph, redacted, delta-encoded
+///    against the previous commit, and appended to an unstamped spill file
+///    (the producer envelope names every language seen across the whole
+///    replay, so it is not known until the last commit);
 /// 2. the spill is re-read line by line, producer-stamped, re-serialized, and
 ///    fed to an [`ExternalLineSorter`](crate::jsonl_sort::ExternalLineSorter)
 ///    that spills sorted runs of at most `run_budget_bytes`;
@@ -117,6 +122,7 @@ pub fn write_repository_history_jsonl(
     out: &Path,
     run_budget_bytes: usize,
 ) -> Result<StreamedHistoryStats> {
+    use crate::redaction::redact_code_graph_memoized;
     use std::io::{BufRead, BufReader, BufWriter, Write};
 
     let repo_root = repo_path.as_ref();
@@ -145,12 +151,17 @@ pub fn write_repository_history_jsonl(
     .0;
     let mut language_tags = BTreeSet::new();
     let mut commits = 0usize;
+    // Per-commit delta encoding: a commit writes only the records that
+    // differ from the commit replayed before it (see `history_delta`).
+    let mut encoder = crate::history_delta::DeltaEncoder::new();
     // Records that cannot be redacted inside their own commit batch: the
     // non-commit Repository batches, plus any record whose temporal metadata
     // is not its batch's commit. Redaction groups by temporal metadata, so a
     // group must be redacted in one call to mint exactly the per-group
     // diagnostic the whole-graph pass would. These are a handful of records.
     let mut residual = Graph::new();
+    // Unchanged files re-emit identical texts every commit (`ReplayMemo`).
+    let mut memo = crate::redaction::RedactionMemo::default();
     let spill_records = |records: Vec<GraphRecord>, spill: &mut BufWriter<std::fs::File>| {
         for mut record in records {
             // Pass 2 stamps the replay-wide producer onto every line, which
@@ -185,7 +196,10 @@ pub fn write_repository_history_jsonl(
                     .into_iter()
                     .partition(|record| record_temporal(record) == Some(&temporal));
                 residual.append(Graph::from_records(foreign));
-                crate::redaction::redact_code_graph(&mut own, raw_literals, &repository_id);
+                redact_code_graph_memoized(&mut own, raw_literals, &repository_id, &mut memo);
+                // Encode after redaction: the delta compares the records
+                // exactly as they are written.
+                let own = encoder.encode_commit(&temporal.git_commit, own);
                 spill_records(own, &mut spill)
             }
         },
@@ -756,6 +770,13 @@ pub struct HistoryResumeOutcome {
     pub skipped: usize,
     /// Full SHA of the new tip commit (`HEAD` after the replay).
     pub new_tip_sha: String,
+    /// Full SHA of the prior replay's tip, the commit the first new commit
+    /// is delta-encoded against.
+    pub prior_tip_sha: String,
+    /// Full SHAs of the replayed new commits, in replay order. Their records
+    /// in `graph` are full copies; the caller delta-encodes them after
+    /// redaction with [`crate::history_delta::encode_resumed`].
+    pub new_commit_shas: Vec<String>,
 }
 
 /// Returns the repository identities of all history-replay tips in `records`.
@@ -1008,6 +1029,11 @@ pub fn scan_repository_history_resumed(
         processed: new_commits.len(),
         skipped: resume.covered_commit_count,
         new_tip_sha: new_head.sha,
+        prior_tip_sha: resume.tip_sha,
+        new_commit_shas: new_commits
+            .iter()
+            .map(|commit| commit.sha.clone())
+            .collect(),
     })
 }
 

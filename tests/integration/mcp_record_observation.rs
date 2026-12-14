@@ -49,6 +49,7 @@ fn evidence_target(target_record_id: &str, target_domain: &str) -> RecordObserva
     RecordObservationEvidenceTarget {
         target_record_id: Some(target_record_id.to_owned()),
         target_domain: Some(target_domain.to_owned()),
+        as_of_commit: None,
     }
 }
 
@@ -144,7 +145,23 @@ fn tool_response_schema_pins_citable_record_id() {
 /// structurally and must write nothing.
 type ArgsMutator = Box<dyn Fn(&mut RecordObservationArgs)>;
 
+/// Every malformed call fixture: the provenance and evidence-shape ones plus
+/// an empty `as_of_commit` pin (issue #560).
 fn malformed_fixtures() -> Vec<(&'static str, ArgsMutator)> {
+    let mut fixtures = provenance_malformed_fixtures();
+    fixtures.push((
+        "evidence target with empty as_of_commit",
+        Box::new(|a| {
+            a.evidence = Some(vec![RecordObservationEvidenceTarget {
+                as_of_commit: Some(String::new()),
+                ..evidence_target(DANGLING_SYMBOL_ID, "codegraph")
+            }]);
+        }),
+    ));
+    fixtures
+}
+
+fn provenance_malformed_fixtures() -> Vec<(&'static str, ArgsMutator)> {
     vec![
         ("missing session_id", Box::new(|a| a.session_id = None)),
         (
@@ -224,7 +241,7 @@ fn malformed_fixtures() -> Vec<(&'static str, ArgsMutator)> {
             Box::new(|a| {
                 a.evidence = Some(vec![RecordObservationEvidenceTarget {
                     target_record_id: None,
-                    target_domain: Some("codegraph".to_owned()),
+                    ..evidence_target("", "codegraph")
                 }]);
             }),
         ),
@@ -232,8 +249,8 @@ fn malformed_fixtures() -> Vec<(&'static str, ArgsMutator)> {
             "evidence target without domain",
             Box::new(|a| {
                 a.evidence = Some(vec![RecordObservationEvidenceTarget {
-                    target_record_id: Some(DANGLING_SYMBOL_ID.to_owned()),
                     target_domain: None,
+                    ..evidence_target(DANGLING_SYMBOL_ID, "")
                 }]);
             }),
         ),
@@ -866,5 +883,355 @@ fn cli_provenance_builder_parity() {
     assert!(
         cli.record_id.starts_with("agent_memory:v1:"),
         "the citable handle lives in the agent_memory domain"
+    );
+}
+
+// ── Issue #550: CLI write + embedded ingest stores the MCP graph ─────────────
+
+/// The transport-independent shape of every agent-memory record in an
+/// exported store: kind or label, ID, edge endpoints and confidence. The
+/// producer envelope is left out on purpose: it names the transport (CLI vs
+/// MCP, issue #183) and is the one field the two paths must differ on.
+fn agent_memory_shape(export: &Path) -> Vec<String> {
+    let jsonl = fs::read_to_string(export).expect("export should be readable");
+    let mut shape: Vec<String> = jsonl
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("export line is JSON"))
+        .filter(|record| {
+            record["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("agent_memory:"))
+        })
+        .map(|record| {
+            format!(
+                "{} {} {} {} {} {}",
+                record["record_type"],
+                record["kind"]
+                    .as_str()
+                    .or_else(|| record["label"].as_str())
+                    .unwrap_or(""),
+                record["id"],
+                record["source"],
+                record["target"],
+                record["confidence"],
+            )
+        })
+        .collect();
+    shape.sort_unstable();
+    shape
+}
+
+fn export_store(data_dir: &Path, out: &Path) {
+    assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args(["export", "--data-dir"])
+        .arg(data_dir)
+        .arg("--out")
+        .arg(out)
+        .assert()
+        .success();
+}
+
+fn ingest_embedded(graph: &Path, data_dir: &Path) {
+    assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("ingest")
+        .arg(graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(data_dir)
+        .assert()
+        .success();
+}
+
+/// An observation written with `eg write observation --out` and ingested
+/// embedded stores the same graph as the same observation recorded over MCP
+/// through the daemon, `OBSERVES` edge included, so `evidence-path` finds the
+/// grounding chain on both (issue #550).
+#[test]
+fn cli_written_observation_stores_the_same_graph_as_mcp() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+
+    // MCP transport: daemon store, seed, record_observation.
+    let mcp_dir = temp.path().join("mcp").join("store");
+    let daemon = start_daemon(&mcp_dir);
+    let widget_id = seed_widget_symbol(&mcp_dir);
+    let server = EgregoreMcpServer::new(mcp_dir.clone());
+    let raw = server.record_observation(
+        Parameters(valid_args(&mcp_dir, &widget_id, "codegraph")),
+        Extensions::default(),
+    );
+    let payload: Value = serde_json::from_str(&raw).expect("JSON payload");
+    assert_eq!(payload["ok"], Value::from(true), "MCP write: {payload}");
+    let mcp_record_id = payload["record_id"].as_str().expect("record_id").to_owned();
+    drop(daemon);
+
+    // CLI transport: the same scan, embedded ingest, `eg write` then ingest.
+    let cli_dir = temp.path().join("cli").join("store");
+    let graph = temp.path().join("mcp").join("graph.jsonl");
+    ingest_embedded(&graph, &cli_dir);
+    let obs = temp.path().join("obs.jsonl");
+    let args = valid_args(&cli_dir, &widget_id, "codegraph");
+    let output = assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args(["write", "observation"])
+        .args(["--agent-id", args.agent_id.as_deref().expect("agent")])
+        .args(["--agent-kind", args.agent_kind.as_deref().expect("kind")])
+        .args(["--session-id", args.session_id.as_deref().expect("session")])
+        .args(["--observed-at", args.observed_at.as_deref().expect("time")])
+        .args([
+            "--source-handle",
+            args.source_handle.as_deref().expect("src"),
+        ])
+        .args(["--confidence", "0.85"])
+        .args(["--evidence-target", &widget_id])
+        .args(["--text", args.text.as_deref().expect("text")])
+        .arg("--out")
+        .arg(&obs)
+        .output()
+        .expect("eg write should run");
+    assert!(output.status.success(), "eg write observation must succeed");
+    let written: Value = serde_json::from_slice(&output.stdout).expect("write summary is JSON");
+    assert_eq!(
+        written["evidence_handle"].as_str(),
+        Some(mcp_record_id.as_str()),
+        "both transports mint the same record ID"
+    );
+    ingest_embedded(&obs, &cli_dir);
+
+    // Both stores hold the same agent-memory graph, OBSERVES edge included.
+    let mcp_export = temp.path().join("mcp.export.jsonl");
+    let cli_export = temp.path().join("cli.export.jsonl");
+    export_store(&mcp_dir, &mcp_export);
+    export_store(&cli_dir, &cli_export);
+    let cli_shape = agent_memory_shape(&cli_export);
+    assert_eq!(cli_shape, agent_memory_shape(&mcp_export));
+    assert!(
+        cli_shape
+            .iter()
+            .any(|row| row.contains("OBSERVES") && row.contains(&mcp_record_id)),
+        "the CLI store must carry the OBSERVES edge: {cli_shape:#?}"
+    );
+
+    // evidence-path finds the one-hop grounding chain on the CLI store.
+    let path = assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args([
+            "query",
+            "evidence-path",
+            &mcp_record_id,
+            &widget_id,
+            "--data-dir",
+        ])
+        .arg(&cli_dir)
+        .args(["--format", "json"])
+        .output()
+        .expect("evidence-path should run");
+    assert!(
+        path.status.success(),
+        "evidence-path must find the grounding chain: {}",
+        String::from_utf8_lossy(&path.stdout)
+    );
+
+    // Re-ingesting the observation is a no-op: the edge is not written twice.
+    let again = assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("ingest")
+        .arg(&obs)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&cli_dir)
+        .output()
+        .expect("re-ingest should run");
+    assert!(again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("inserted: 0"),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+}
+
+// ── Multi-commit targets (issue #560) ────────────────────────────────────────
+
+/// A codegraph handle that the seeded store holds at two commits, the shape
+/// every symbol takes in a `scan-history` store once it survives a commit.
+const MULTI_COMMIT_SYMBOL_ID: &str =
+    "codegraph:v1:5600000000000000000000000000000000000000000000000000000000000560";
+const C1: &str = "1111111111111111111111111111111111111111";
+const C2: &str = "2222222222222222222222222222222222222222";
+
+fn multi_commit_symbol(commit: &str, line: u32, valid_time: &str) -> GraphRecord {
+    serde_json::from_value(serde_json::json!({
+        "record_type": "node",
+        "id": MULTI_COMMIT_SYMBOL_ID,
+        "kind": "Symbol",
+        "schema_version": 1,
+        "summary": "issue 560 multi-commit fixture",
+        "user_context": {},
+        "name": "alpha",
+        "repo_relative_path": "lib.rs",
+        "span": {
+            "start_byte": 0, "end_byte": 10,
+            "start_line": line, "end_line": line,
+            "start_column": 1, "end_column": 10
+        },
+        "temporal": {
+            "git_commit": commit,
+            "git_parent_commits": [],
+            "valid_time": valid_time,
+            "observed_at": valid_time
+        },
+    }))
+    .expect("fixture must deserialize")
+}
+
+/// Seeds the symbol at c1 (2026-01-01) and c2 (2026-01-02).
+fn seed_multi_commit_symbol(data_dir: &Path) {
+    let client = DaemonClient::from_data_dir(data_dir).expect("daemon client should connect");
+    let response = client
+        .ingest_records(
+            &[
+                multi_commit_symbol(C1, 1, "2026-01-01T00:00:00Z"),
+                multi_commit_symbol(C2, 2, "2026-01-02T00:00:00Z"),
+            ],
+            "test-agent",
+            "sess-000",
+            "issue-560-seed",
+            aletheia_egregore::adapters::DanglingCitationPolicy::RejectBatch,
+        )
+        .expect("seed ingest must succeed");
+    assert_eq!(response.failed, 0, "seed ingest must write every record");
+}
+
+/// Calls `record_observation` citing the multi-commit symbol, optionally
+/// pinned to `as_of_commit`.
+fn record_multi_commit_observation(
+    server: &EgregoreMcpServer,
+    data_dir: &Path,
+    text: &str,
+    as_of_commit: Option<&str>,
+) -> Value {
+    let mut args = valid_args(data_dir, MULTI_COMMIT_SYMBOL_ID, "codegraph");
+    args.text = Some(text.to_owned());
+    args.evidence = Some(vec![RecordObservationEvidenceTarget {
+        as_of_commit: as_of_commit.map(str::to_owned),
+        ..evidence_target(MULTI_COMMIT_SYMBOL_ID, "codegraph")
+    }]);
+    let raw = server.record_observation(Parameters(args), Extensions::default());
+    serde_json::from_str(&raw).expect("record_observation must return a JSON payload")
+}
+
+/// The commit the persisted `OBSERVES` edge from `observation_id` routes to.
+fn observes_edge_commit(client: &DaemonClient, observation_id: &str) -> Option<String> {
+    let (records, _, _) = client
+        .get_all_records()
+        .expect("get_all_records must succeed");
+    let edges: Vec<Option<String>> = records
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Edge {
+                label,
+                source,
+                target,
+                temporal,
+                ..
+            } if *label == aletheia_egregore::ir::EdgeLabel::Observes
+                && source == observation_id =>
+            {
+                assert_eq!(target, MULTI_COMMIT_SYMBOL_ID);
+                Some(temporal.as_ref().map(|t| t.git_commit.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        edges.len(),
+        1,
+        "the observation must have exactly one OBSERVES edge: {edges:?}"
+    );
+    edges.into_iter().next().flatten()
+}
+
+/// Issue #560 regression: a stable-ID citation of a symbol the store holds
+/// at several commits used to fail with `write_failed` ("ambiguous ... supply
+/// as_of_commit", a field the tool did not offer). It now lands on the
+/// symbol's current observation, and an explicit `as_of_commit` pins an
+/// older one.
+#[test]
+fn multi_commit_symbol_is_citable_without_and_with_as_of_commit() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let _daemon = start_daemon(&data_dir);
+    seed_multi_commit_symbol(&data_dir);
+    let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client should connect");
+    let server = EgregoreMcpServer::new(data_dir.clone());
+
+    // Unpinned: the current (c2) observation.
+    let payload = record_multi_commit_observation(&server, &data_dir, "unpinned note", None);
+    assert_eq!(
+        payload["ok"],
+        Value::from(true),
+        "write must succeed: {payload}"
+    );
+    assert_valid(
+        &response_schema("record_observation").expect("schema must be published"),
+        &payload,
+        "record_observation success",
+    );
+    let unpinned = payload["record_id"].as_str().expect("record_id").to_owned();
+    assert_eq!(
+        observes_edge_commit(&client, &unpinned).as_deref(),
+        Some(C2),
+        "an unpinned citation must route to the current observation"
+    );
+
+    // Pinned: the historical (c1) observation.
+    let payload = record_multi_commit_observation(&server, &data_dir, "pinned note", Some(C1));
+    assert_eq!(
+        payload["ok"],
+        Value::from(true),
+        "pinned write must succeed: {payload}"
+    );
+    let pinned = payload["record_id"].as_str().expect("record_id").to_owned();
+    assert_eq!(
+        observes_edge_commit(&client, &pinned).as_deref(),
+        Some(C1),
+        "as_of_commit must pin the cited observation"
+    );
+}
+
+/// A commit the target has no observation at is a store refusal: the batch
+/// is rejected atomically with `write_rejected`, never a `write_failed`
+/// transport error that invites a retry loop.
+#[test]
+fn as_of_commit_without_an_observation_is_write_rejected() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let _daemon = start_daemon(&data_dir);
+    seed_multi_commit_symbol(&data_dir);
+    let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client should connect");
+    let server = EgregoreMcpServer::new(data_dir.clone());
+
+    let before_ids = live_record_ids(&client);
+    let payload = record_multi_commit_observation(
+        &server,
+        &data_dir,
+        "note at a commit the symbol never had",
+        Some("3333333333333333333333333333333333333333"),
+    );
+    assert_eq!(
+        payload["ok"],
+        Value::from(false),
+        "write must be refused: {payload}"
+    );
+    assert_eq!(
+        payload["error"]["code"].as_str(),
+        Some("write_rejected"),
+        "a refused citation must carry write_rejected: {payload}"
+    );
+    assert_valid(&error_schema(), &payload, "write_rejected error");
+    assert_eq!(
+        live_record_ids(&client),
+        before_ids,
+        "rejected batch must leave the store unchanged"
     );
 }

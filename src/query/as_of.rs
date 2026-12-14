@@ -192,6 +192,50 @@ pub fn head_current_versions<'records>(
         .collect()
 }
 
+/// The HEAD-anchored corpus: exactly ONE observation per live record ID, the
+/// one current at its repository's stamped HEAD (issue #558).
+///
+/// History replay re-emits a record at every commit under the same stable ID.
+/// [`non_head_current_record_ids`] drops the IDs with no HEAD version but keeps
+/// every version of the IDs that survive, so a lane that renders records
+/// rather than keep-last deduping them (`context`, `subsystem`) listed every
+/// historical span of every live symbol, and a lane that picks one version
+/// could pick a stale one (issue #529). This view keeps only the versions
+/// [`head_current_versions`] calls current (HEAD-commit stamped, or unstamped
+/// — a working-tree `eg refresh` writes unstamped records), then keeps the
+/// LAST write of each node ID and, separately, of each edge ID, so a refresh
+/// written after the replay speaks for the ID. Tombstones are all kept, in
+/// write order, so the downstream liveness gate still sees every retirement.
+///
+/// A store with no stamped repository head is returned whole (fallback b of
+/// [`non_head_current_record_ids`]: its keep-last view is the lane's own job).
+#[must_use]
+pub fn head_anchored_view<'records>(
+    records: &'records [GraphRecord],
+    index: &RepositoryIndex,
+) -> Vec<&'records GraphRecord> {
+    if collect_repo_heads(records).is_empty() {
+        return records.iter().collect();
+    }
+    let current = head_current_versions(records, index);
+    // Nodes and edges are versioned separately: the graph lets a node and an
+    // edge share one stable id (issue #391), and a later write of one kind
+    // must never supersede the other (`liveness` keeps separate maps too).
+    let mut seen_nodes: HashSet<&str> = HashSet::with_capacity(current.len());
+    let mut seen_edges: HashSet<&str> = HashSet::new();
+    let mut kept: Vec<&GraphRecord> = current
+        .into_iter()
+        .rev()
+        .filter(|record| match record {
+            GraphRecord::Node { id, .. } => seen_nodes.insert(id),
+            GraphRecord::Edge { id, .. } => seen_edges.insert(id),
+            GraphRecord::Tombstone { .. } => true,
+        })
+        .collect();
+    kept.reverse();
+    kept
+}
+
 /// Code-graph record IDs a working-tree tombstone retired AFTER their last
 /// write — a file deleted (or a symbol removed) in the working tree and then
 /// `eg refresh`ed.
@@ -1129,5 +1173,125 @@ mod corpus_tests {
         assert_eq!(mode, CorpusMode::Union);
         assert_eq!(source, CorpusModeSource::Default);
         assert_eq!(disclaimer, CorpusMode::Union.disclaimer());
+    }
+
+    // ── head_anchored_view (issue #558) ─────────────────────────────────────
+    fn unstamped(mut record: GraphRecord) -> GraphRecord {
+        if let GraphRecord::Node { temporal, .. } = &mut record {
+            *temporal = None;
+        }
+        record
+    }
+
+    /// A live symbol re-emitted at every commit keeps ONLY its HEAD version;
+    /// the union-equivalent "every version of a surviving ID" was the bug.
+    #[test]
+    fn head_anchored_view_keeps_one_head_version_per_live_id() {
+        let records = vec![
+            repo_node("codegraph:repo", Some(C2)),
+            sym("codegraph:alpha", "alpha", C1, T1),
+            sym("codegraph:alpha", "alpha", C2, T2),
+            sym("codegraph:gone", "gone", C1, T1),
+        ];
+        let index = RepositoryIndex::build(&records);
+        let view = head_anchored_view(&records, &index);
+        let alpha: Vec<&GraphRecord> = view
+            .iter()
+            .copied()
+            .filter(|r| r.id() == "codegraph:alpha")
+            .collect();
+        assert_eq!(alpha.len(), 1, "one observation per live id: {alpha:?}");
+        assert_eq!(
+            record_temporal(alpha[0]).map(|t| t.git_commit.as_str()),
+            Some(C2),
+            "the surviving observation is the HEAD one"
+        );
+        assert!(
+            view.iter().all(|r| r.id() != "codegraph:gone"),
+            "an id with no HEAD version is dropped"
+        );
+    }
+
+    /// A working-tree refresh writes an unstamped version after the replay;
+    /// as the last write it speaks for the id, and the HEAD replay version
+    /// is not listed beside it.
+    #[test]
+    fn head_anchored_view_last_unstamped_refresh_write_wins() {
+        let refreshed = unstamped(sym("codegraph:alpha", "alpha_refreshed", C2, T2));
+        let records = vec![
+            repo_node("codegraph:repo", Some(C2)),
+            sym("codegraph:alpha", "alpha", C1, T1),
+            sym("codegraph:alpha", "alpha", C2, T2),
+            refreshed.clone(),
+        ];
+        let index = RepositoryIndex::build(&records);
+        let view = head_anchored_view(&records, &index);
+        let alpha: Vec<&GraphRecord> = view
+            .iter()
+            .copied()
+            .filter(|r| r.id() == "codegraph:alpha")
+            .collect();
+        assert_eq!(alpha, vec![&refreshed]);
+    }
+
+    /// Tombstones survive in write order, and a refresh-retired id is out.
+    #[test]
+    fn head_anchored_view_keeps_tombstones_and_drops_retired_ids() {
+        let records = vec![
+            repo_node("codegraph:repo", Some(C2)),
+            sym("codegraph:gone", "gone", C2, T2),
+            sym("codegraph:kept", "kept", C2, T2),
+            retire("codegraph:gone"),
+        ];
+        let index = RepositoryIndex::build(&records);
+        let ids: Vec<&str> = head_anchored_view(&records, &index)
+            .into_iter()
+            .map(GraphRecord::id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "codegraph:repo",
+                "codegraph:kept",
+                "codegraph:tomb:codegraph:gone"
+            ]
+        );
+    }
+
+    /// A node and an edge sharing one stable id are versioned separately: a
+    /// later node write must not drop the edge (issue #391 shadowing case).
+    #[test]
+    fn head_anchored_view_keeps_node_and_edge_sharing_an_id() {
+        let edge = GraphRecord::edge(
+            EdgeLabel::Calls,
+            "codegraph:a".to_owned(),
+            "codegraph:b".to_owned(),
+            None,
+            "call".to_owned(),
+        );
+        let shared = edge.id().to_owned();
+        let shadow = sym(&shared, "shadow", C2, T2);
+        let records = vec![repo_node("codegraph:repo", Some(C2)), edge, shadow];
+        let index = RepositoryIndex::build(&records);
+        let view = head_anchored_view(&records, &index);
+        assert!(
+            view.iter()
+                .any(|r| matches!(r, GraphRecord::Edge { id, .. } if *id == shared))
+        );
+        assert!(
+            view.iter()
+                .any(|r| matches!(r, GraphRecord::Node { id, .. } if *id == shared))
+        );
+    }
+
+    /// A store with no stamped head is returned whole, every version kept.
+    #[test]
+    fn head_anchored_view_snapshotless_store_is_unchanged() {
+        let records = vec![
+            sym("codegraph:alpha", "alpha", C1, T1),
+            sym("codegraph:alpha", "alpha", C2, T2),
+        ];
+        let index = RepositoryIndex::build(&records);
+        assert_eq!(head_anchored_view(&records, &index).len(), 2);
     }
 }

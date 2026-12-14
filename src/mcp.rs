@@ -174,6 +174,13 @@ pub struct RecordObservationEvidenceTarget {
     /// Domain of the cited record: `codegraph` or `verification`
     /// (must be non-empty).
     pub target_domain: Option<String>,
+    /// Optional Git commit SHA that pins the citation to the target's
+    /// observation at that commit (issue #560). When absent, a target that a
+    /// `scan-history` store holds at several commits is cited at its current
+    /// observation. A commit the target has no observation at is rejected
+    /// with `write_rejected`.
+    #[serde(default)]
+    pub as_of_commit: Option<String>,
 }
 
 /// Parameters for the `record_observation` write tool (issue #183).
@@ -518,9 +525,7 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
                 serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
             }
-            Err(error) => {
-                serde_json::to_string(&write_failed_error(&error.to_string())).unwrap_or_default()
-            }
+            Err(error) => serde_json::to_string(&ingest_error_payload(&error)).unwrap_or_default(),
         }
     }
 }
@@ -1035,9 +1040,7 @@ impl EgregoreMcpServer {
                     .unwrap_or_default();
                 serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
             }
-            Err(error) => {
-                serde_json::to_string(&write_failed_error(&error.to_string())).unwrap_or_default()
-            }
+            Err(error) => serde_json::to_string(&ingest_error_payload(&error)).unwrap_or_default(),
         }
     }
 
@@ -3624,7 +3627,11 @@ fn record_observation_evidence_link(
         target_domain: target_domain.to_owned(),
         relation: relation.to_owned(),
         confidence: confidence.to_string(),
-        as_of_commit: None,
+        as_of_commit: match target.as_of_commit.as_deref() {
+            None => None,
+            Some(commit) if !commit.is_empty() => Some(commit.to_owned()),
+            Some(_) => return Err(ProvenanceError::invalid("evidence.as_of_commit")),
+        },
         target_repo_relative_path: None,
         target_span: None,
         target_git_commit: None,
@@ -3666,6 +3673,19 @@ fn write_rejected_error(detail: &str) -> Value {
             "detail": detail,
         }
     })
+}
+
+/// Maps an ingest error to the write envelope: a batch the daemon refused on
+/// its merits is `write_rejected` (issue #560; nothing was persisted and a
+/// retry gets the same answer), anything else is a `write_failed` transport
+/// failure.
+fn ingest_error_payload(error: &anyhow::Error) -> Value {
+    error
+        .downcast_ref::<crate::daemon::DaemonIngestRefused>()
+        .map_or_else(
+            || write_failed_error(&error.to_string()),
+            |refused| write_rejected_error(&refused.detail()),
+        )
 }
 
 /// Structured error for a write that failed in transport (daemon unreachable
@@ -3713,5 +3733,53 @@ fn domain_category(domain: &str) -> &'static str {
         "user_context" => "User Context",
         "log" => "Runtime Observations",
         _ => "Unknown Domain",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_refusal_maps_to_write_rejected_with_the_daemon_message() {
+        let refused = crate::daemon::DaemonIngestRefused {
+            status: 400,
+            body: r#"{"error":{"code":"bad_request","message":"evidence link target 'codegraph:v1:x' is not a node record"}}"#.to_owned(),
+        };
+        let payload = ingest_error_payload(&anyhow::Error::new(refused));
+        assert_eq!(payload["error"]["code"], "write_rejected");
+        assert_eq!(
+            payload["error"]["detail"],
+            "evidence link target 'codegraph:v1:x' is not a node record"
+        );
+    }
+
+    #[test]
+    fn daemon_refusal_survives_added_context() {
+        let refused = crate::daemon::DaemonIngestRefused {
+            status: 409,
+            body: "not json".to_owned(),
+        };
+        let error = anyhow::Error::new(refused).context("while recording");
+        let payload = ingest_error_payload(&error);
+        assert_eq!(payload["error"]["code"], "write_rejected");
+        assert_eq!(payload["error"]["detail"], "not json");
+    }
+
+    #[test]
+    fn transport_failure_stays_write_failed() {
+        let payload = ingest_error_payload(&anyhow::anyhow!("daemon ingest failed with HTTP 503"));
+        assert_eq!(payload["error"]["code"], "write_failed");
+    }
+
+    #[test]
+    fn refusal_statuses_exclude_auth_and_server_failures() {
+        use crate::daemon::DaemonIngestRefused;
+        for status in [400, 409, 422] {
+            assert!(DaemonIngestRefused::is_refusal_status(status), "{status}");
+        }
+        for status in [401, 403, 404, 408, 429, 500, 503] {
+            assert!(!DaemonIngestRefused::is_refusal_status(status), "{status}");
+        }
     }
 }

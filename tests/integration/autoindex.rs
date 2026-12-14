@@ -230,6 +230,82 @@ fn auto_built_index_query_output_is_byte_identical_to_cold() {
     }
 }
 
+/// Issue #538: on a plain `eg scan` of a git working tree whose file carries a
+/// `Diagnostic` marker (an unparsed macro invocation), the auto-built index
+/// must not change any migrated lane's answer. Before the fix, `query symbol`
+/// said `extraction_completeness: complete` (its closure missed the file's
+/// Diagnostic node) and `query who-imports` said `corpus_mode:
+/// single_snapshot` (its `Import` closure missed the snapshot-bearing
+/// `Repository` node), while the cold read said `partial` / `head_anchored`.
+#[test]
+fn indexed_lanes_keep_diagnostics_and_snapshot_corpus_mode() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, ["init"]);
+    git(&repo, ["config", "user.email", "codegraph@example.invalid"]);
+    git(&repo, ["config", "user.name", "Codegraph Test"]);
+    git(&repo, ["config", "core.autocrlf", "false"]);
+    git(&repo, ["config", "commit.gpgsign", "false"]);
+    write_source(
+        &repo,
+        "src/lib.rs",
+        "use std::fmt;\npub fn f() {}\nfoo!(x);\n",
+    );
+    commit(&repo, "seed", "2026-01-01T00:00:00Z");
+    let graph = temp.path().join("graph.jsonl");
+    run_scan(&repo, &graph, &[]);
+    assert_valid_index(&graph);
+
+    // The fixture must actually exercise both halves of the bug.
+    let graph_text = fs::read_to_string(&graph).expect("read graph");
+    assert!(
+        graph_text.contains("\"kind\":\"Diagnostic\""),
+        "fixture should carry a Diagnostic node"
+    );
+    assert!(
+        graph_text.contains("source_snapshot"),
+        "fixture should carry a source snapshot"
+    );
+
+    let lanes: [&[&str]; 8] = [
+        &["query", "symbol", "f"],
+        &["query", "symbol", "f", "--format", "text"],
+        &["query", "who-imports", "std"],
+        &["query", "who-imports", "std::fmt"],
+        &["query", "deps", "f"],
+        &["query", "context", "f"],
+        &["query", "file", "src/lib.rs"],
+        &["query", "at", "src/lib.rs:2"],
+    ];
+    for args in lanes {
+        let (indexed_out, indexed_code) = run_query(&graph, args);
+        fs::remove_file(idx_path(&graph)).expect("remove idx for cold run");
+        let (cold_out, cold_code) = run_query(&graph, args);
+        egregore().args(["index"]).arg(&graph).assert().success();
+        assert_eq!(cold_code, indexed_code, "exit code differs for {args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&cold_out),
+            String::from_utf8_lossy(&indexed_out),
+            "stdout differs cold vs auto-indexed for {args:?}"
+        );
+    }
+
+    // Pin the correct (cold) values, not just parity.
+    let (symbol_out, _) = run_query(&graph, &["query", "symbol", "f"]);
+    let symbol_out = String::from_utf8_lossy(&symbol_out);
+    assert!(
+        symbol_out.contains("\"extraction_completeness\":\"partial\""),
+        "query symbol must report partial extraction: {symbol_out}"
+    );
+    let (imports_out, _) = run_query(&graph, &["query", "who-imports", "std"]);
+    let imports_out = String::from_utf8_lossy(&imports_out);
+    assert!(
+        imports_out.contains("\"corpus_mode\":\"head_anchored\""),
+        "who-imports must disclose head_anchored: {imports_out}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // scan-history
 // ---------------------------------------------------------------------------

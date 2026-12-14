@@ -381,6 +381,9 @@ struct NodeLookupIndex {
     non_temporal: BTreeMap<String, ::aletheiadb::NodeId>,
     single_candidate: BTreeMap<String, ::aletheiadb::NodeId>,
     candidate_counts: BTreeMap<String, usize>,
+    /// Delta-chain markers of the stored `Commit` nodes, for resolving an
+    /// edge endpoint that did not change at the edge's commit.
+    delta_chains: crate::history_delta::DeltaChainIndex,
 }
 
 impl NodeLookupIndex {
@@ -460,6 +463,14 @@ impl NodeLookupIndex {
         {
             return Ok(Some(node_id));
         }
+        // A delta-encoded history stores an unchanged endpoint only at the
+        // commit where it last changed: resolve to the version live at the
+        // edge's commit.
+        if let Some(git_commit) = git_commit
+            && let Some(node_id) = self.delta_live_node(record_id, git_commit)
+        {
+            return Ok(Some(node_id));
+        }
         if let Some(node_id) = self.non_temporal.get(record_id).copied() {
             return Ok(Some(node_id));
         }
@@ -472,11 +483,35 @@ impl NodeLookupIndex {
         {
             0 => Ok(None),
             1 => Ok(self.single_candidate.get(record_id).copied()),
-            _ => Err("has multiple temporal observations and no matching edge commit"),
+            // Every stored version observes the same commit: a replay that
+            // wrote the record again (a shifted history window re-roots
+            // its delta chain, so the commit's marker differs). The newest
+            // write at that commit is the endpoint.
+            _ => match self.by_commit.get(record_id) {
+                Some(commits) if commits.len() == 1 => Ok(commits
+                    .values()
+                    .next()
+                    .map(|candidate| candidate.storage_id)),
+                _ => Err("has multiple temporal observations and no matching edge commit"),
+            },
         }
     }
 
-    #[cfg(test)]
+    /// The stored version of `record_id` live at `git_commit` on a delta
+    /// chain, for a commit the record has no physical version at.
+    fn delta_live_node(&self, record_id: &str, git_commit: &str) -> Option<::aletheiadb::NodeId> {
+        if self.delta_chains.is_empty() {
+            return None;
+        }
+        let commits = self.by_commit.get(record_id)?;
+        let live = self.delta_chains.live_version_at(
+            record_id,
+            git_commit,
+            commits.keys().map(String::as_str),
+        )?;
+        commits.get(live).map(|candidate| candidate.storage_id)
+    }
+
     fn candidate_count(&self, record_id: &str) -> usize {
         self.candidate_counts
             .get(record_id)
@@ -1242,12 +1277,29 @@ impl EmbeddedAletheiaSink {
     /// Returns the latest observation of each node (by `codegraph_id`), all
     /// tombstones, and all edges (deduplicated by `codegraph_id`). The result
     /// mirrors a JSONL graph slice and can be passed directly to the CLI query
-    /// helpers.
+    /// helpers: code nodes and edges each come back in write (`egregore_seq`)
+    /// order, so a keep-last consumer picks the same version of an ID as it
+    /// would over the append-ordered JSONL. A delta-encoded `scan-history`
+    /// ingest is read back as every commit's full state
+    /// ([`crate::history_delta::materialize_in_store_order`]), with the
+    /// rebuilt copies in the order a `--graph` read of the same deltas gives.
     ///
     /// # Errors
     ///
     /// Returns an error when the embedded store cannot read a node or edge.
     pub fn read_all_records(&self) -> AdapterResult<Vec<GraphRecord>> {
+        Ok(crate::history_delta::materialize_in_store_order(
+            self.read_all_records_physical()?,
+        ))
+    }
+
+    /// [`Self::read_all_records`] without rebuilding delta-encoded history:
+    /// one record per stored commit observation, as ingested.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedded store cannot read a node or edge.
+    pub fn read_all_records_physical(&self) -> AdapterResult<Vec<GraphRecord>> {
         // active_deleted_ids uses egregore_seq to correctly detect whether a tombstone has
         // been superseded by a later node or edge write (seq comparison beats a simple count).
         let active_tombstoned = self.active_deleted_ids()?;
@@ -1307,6 +1359,14 @@ impl EmbeddedAletheiaSink {
             records.push(self.read_node_record(&record_id, node_id)?);
         }
 
+        // Code nodes, temporal and non-temporal together, in WRITE order
+        // (issue #558 follow-up). A keep-last consumer (the HEAD-anchored
+        // view, `query symbol`) decides which version of a stable ID speaks
+        // for it by input order, exactly as over the append-ordered JSONL
+        // graph. Emitting every temporal observation before every
+        // non-temporal node made an unstamped `eg scan` ingested BEFORE a
+        // `scan-history` replay win over the later HEAD observation.
+        let mut code_nodes: Vec<(u64, ::aletheiadb::NodeId, &str)> = Vec::new();
         // Temporal observations: include ALL commit snapshots even for tombstoned records so
         // that `--at <commit>` queries can resolve past state after a deletion.
         for (record_id, commits) in &self.node_lookup.by_commit {
@@ -1314,7 +1374,8 @@ impl EmbeddedAletheiaSink {
                 if emitted_project_node_ids.contains(&candidate.storage_id) {
                     continue;
                 }
-                records.push(self.read_node_record(record_id, candidate.storage_id)?);
+                let seq = self.node_write_seq("read_all_records", candidate.storage_id)?;
+                code_nodes.push((seq, candidate.storage_id, record_id.as_str()));
             }
         }
 
@@ -1326,6 +1387,15 @@ impl EmbeddedAletheiaSink {
             if emitted_project_node_ids.contains(&node_id) {
                 continue;
             }
+            let seq = self.node_write_seq("read_all_records", node_id)?;
+            code_nodes.push((seq, node_id, record_id.as_str()));
+        }
+        // Ascending write sequence. Legacy nodes predating it read as 0 and
+        // order among themselves by storage id, which the store assigns in
+        // write order, so the tie-break is deterministic and still a write
+        // order.
+        code_nodes.sort_by_key(|&(seq, node_id, _)| (seq, node_id));
+        for (_, node_id, record_id) in code_nodes {
             records.push(self.read_node_record(record_id, node_id)?);
         }
 
@@ -1450,13 +1520,36 @@ impl EmbeddedAletheiaSink {
                 }
             }
         }
-        Ok(edge_emit_order
+        // Emit in WRITE order (issue #558 follow-up), as the nodes are: a
+        // keep-last consumer must see a later write of an edge ID after an
+        // earlier one, as it does over the append-ordered JSONL graph.
+        // Legacy edges without a sequence read as 0 and order among
+        // themselves by the write-ordered `EdgeId`.
+        let mut ordered: Vec<(u64, ::aletheiadb::EdgeId, String)> = edge_emit_order
             .into_iter()
             .map(|key| {
-                let (_, edge_id) = latest_edges[&key];
-                (key.0, edge_id)
+                let (seq, edge_id) = latest_edges[&key];
+                (seq.unwrap_or(0), edge_id, key.0)
             })
+            .collect();
+        ordered.sort_by_key(|&(seq, edge_id, _)| (seq, edge_id));
+        Ok(ordered
+            .into_iter()
+            .map(|(_, edge_id, codegraph_id)| (codegraph_id, edge_id))
             .collect())
+    }
+
+    /// The `egregore_seq` write sequence of a physical node; legacy nodes
+    /// written before the sequence system read as 0.
+    fn node_write_seq(&self, operation: &str, node_id: ::aletheiadb::NodeId) -> AdapterResult<u64> {
+        let node = self
+            .view_node(node_id)
+            .map_err(|error| read_back_error(operation, error.to_string()))?;
+        Ok(
+            optional_str_property(operation, "egregore_seq", node.get_property("egregore_seq"))?
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0),
+        )
     }
 
     /// Maps each actively tombstoned record's stable ID to its attribution
@@ -3157,6 +3250,16 @@ impl EmbeddedAletheiaSink {
 }
 
 impl GraphSink for EmbeddedAletheiaSink {
+    fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
+        self.node_lookup
+            .node_for_commit(record_id, git_commit)
+            .is_some()
+    }
+
+    fn temporal_observation_count(&self, record_id: &str) -> usize {
+        self.node_lookup.candidate_count(record_id)
+    }
+
     fn write_record(&mut self, record: &GraphRecord) -> AdapterResult<WriteOutcome> {
         validate_adapter_record_version(record)?;
         match record {
@@ -3313,6 +3416,21 @@ impl EmbeddedAletheiaSink {
             Some("node") => {
                 let temporal_key =
                     temporal_read_key_from_properties(&record_id, |key| node.get_property(key))?;
+                if let Some(key) = &temporal_key
+                    && let Some(json) = optional_str_property(
+                        error_record_id,
+                        "history_delta_json",
+                        node.get_property("history_delta_json"),
+                    )?
+                {
+                    let payload: crate::ir::HistoryDeltaPayload = serde_json::from_str(&json)
+                        .map_err(|e| {
+                            read_back_error(&record_id, format!("history_delta_json invalid: {e}"))
+                        })?;
+                    self.node_lookup
+                        .delta_chains
+                        .register(&record_id, &key.git_commit, &payload);
+                }
                 self.node_lookup.insert(record_id, node_id, temporal_key);
                 // Restore the write-sequence high-water mark so a re-opened store
                 // keeps assigning strictly increasing `egregore_seq` to new node
@@ -3413,6 +3531,7 @@ impl EmbeddedAletheiaSink {
             scan_coverage,
             history_replay_window,
             history_replay_tip,
+            history_delta,
             embedding_model,
             text,
             // Issue #191: decision-only fields, bound for exhaustiveness.
@@ -3691,6 +3810,13 @@ impl EmbeddedAletheiaSink {
         {
             builder = builder.insert("history_replay_tip_json", json.as_str());
         }
+        // Per-commit delta marker: persisted beside the tip so a
+        // delta-encoded history store can rebuild each commit's state.
+        if let Some(payload) = history_delta
+            && let Ok(json) = serde_json::to_string(payload.as_ref())
+        {
+            builder = builder.insert("history_delta_json", json.as_str());
+        }
         // Vector-index embedding-model identity (issue #104): the queryable
         // index's producing model, persisted so `eg query semantic` can prove
         // the query embedder shares the index's vector space.
@@ -3874,6 +4000,11 @@ impl EmbeddedAletheiaSink {
         }
 
         let temporal_key = temporal_read_key_from_properties(&id, |key| node.get_property(key))?;
+        if let (Some(key), Some(payload)) = (&temporal_key, record.history_delta()) {
+            self.node_lookup
+                .delta_chains
+                .register(&id, &key.git_commit, payload);
+        }
         self.node_lookup.insert(id.clone(), node_id, temporal_key);
         self.record_handles.insert(id, StoredRecord::Node(node_id));
         Ok(())
@@ -3913,7 +4044,25 @@ impl EmbeddedAletheiaSink {
     #[cfg(feature = "embeddings")]
     #[must_use]
     pub fn stored_embedding_vector(&self, record: &GraphRecord) -> Option<Vec<f32>> {
-        self.existing_embedding_for_record(record)
+        let GraphRecord::Node { id, temporal, .. } = record else {
+            return None;
+        };
+        // A delta-encoded history read back through `read_all_records` holds
+        // copies of an unchanged record stamped with commits it has no
+        // physical node at; those copies share the vector of the version
+        // live at their commit.
+        let node_id = self
+            .node_id_for_observation(id, temporal.as_ref())
+            .or_else(|| {
+                temporal
+                    .as_ref()
+                    .and_then(|temporal| self.node_lookup.delta_live_node(id, &temporal.git_commit))
+            })?;
+        self.view_node(node_id)
+            .ok()?
+            .get_property("embedding")
+            .and_then(::aletheiadb::PropertyValue::as_vector)
+            .map(<[f32]>::to_vec)
     }
 
     #[cfg(feature = "embeddings")]
@@ -3984,7 +4133,9 @@ impl EmbeddedAletheiaSink {
     #[cfg(feature = "embeddings")]
     pub fn reembed_candidate_nodes(&self) -> AdapterResult<Vec<ReembedNode>> {
         let identity_id = crate::embeddings::embedding_index_identity_id();
-        let records = self.read_all_records()?;
+        // Physical observations: a rebuilt per-commit copy has no node of its
+        // own to carry a vector.
+        let records = self.read_all_records_physical()?;
         let mut nodes = Vec::new();
         for record in &records {
             let GraphRecord::Node { id, temporal, .. } = record else {
@@ -4589,12 +4740,17 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<ExpectedRecordState> {
         let mut saw_same_id = false;
         if let Some(candidates) = edge_index.get(record.id()) {
+            let expected = record.convergence_form();
+            let expected_commit = edge_record_git_commit(record);
             for &edge_id in candidates {
                 saw_same_id = true;
+                if !self.edge_version_commit_matches(record.id(), edge_id, expected_commit)? {
+                    continue;
+                }
                 if self
                     .read_edge_record(record.id(), edge_id)?
                     .convergence_form()
-                    == record.convergence_form()
+                    == expected
                 {
                     return Ok(ExpectedRecordState::Matched);
                 }
@@ -5160,11 +5316,16 @@ impl EmbeddedAletheiaSink {
                 .unwrap_or_default(),
         );
         let saw_same_id = !candidates.is_empty();
+        let expected_commit = edge_record_git_commit(expected);
+        let expected = expected.convergence_form();
         for edge_id in candidates {
+            if !self.edge_version_commit_matches(record_id, edge_id, expected_commit)? {
+                continue;
+            }
             if self
                 .read_edge_record(record_id, edge_id)?
                 .convergence_form()
-                == expected.convergence_form()
+                == expected
             {
                 return Ok(ExpectedRecordState::Matched);
             }
@@ -5485,6 +5646,16 @@ impl EmbeddedAletheiaSink {
             .map_err(|e| {
                 read_back_error(record_id, format!("history_replay_tip_json invalid: {e}"))
             })?
+            .map(Box::new),
+            history_delta: optional_str_property(
+                record_id,
+                "history_delta_json",
+                node.get_property("history_delta_json"),
+            )?
+            .as_deref()
+            .map(serde_json::from_str::<crate::ir::HistoryDeltaPayload>)
+            .transpose()
+            .map_err(|e| read_back_error(record_id, format!("history_delta_json invalid: {e}")))?
             .map(Box::new),
             embedding_model: optional_str_property(
                 record_id,
@@ -6103,6 +6274,41 @@ impl EmbeddedAletheiaSink {
         Ok(record)
     }
 
+    /// Whether the stored edge version `edge_id` carries the Git commit
+    /// `expected_commit` (`None`: no `git_commit` property, a non-temporal
+    /// version).
+    ///
+    /// Edge classification asks whether ANY stored version of an ID
+    /// reconstructs to the incoming record. The reconstructed
+    /// `temporal.git_commit` is exactly this property
+    /// ([`temporal_from_properties`]) and both sides of that comparison keep
+    /// it, so a version whose commit differs can never be equal: checking one
+    /// property here rules it out without rebuilding the whole record. A
+    /// history store keeps one version per observing commit, so this is what
+    /// keeps classification from rebuilding every version of every edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the edge cannot be read or its `git_commit`
+    /// property is not a string, exactly as the full read would.
+    fn edge_version_commit_matches(
+        &self,
+        record_id: &str,
+        edge_id: ::aletheiadb::EdgeId,
+        expected_commit: Option<&str>,
+    ) -> AdapterResult<bool> {
+        let edge = self
+            .view_edge(edge_id)
+            .map_err(|error| read_back_error(record_id, error.to_string()))?;
+        let stored = match edge.get_property("git_commit") {
+            None => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                read_back_error(record_id, "embedded property git_commit is not a string")
+            })?),
+        };
+        Ok(stored == expected_commit)
+    }
+
     fn read_edge_record(
         &self,
         record_id: &str,
@@ -6348,6 +6554,21 @@ fn source_span_from_properties<'a>(
             record_id,
             "embedded source span is only partially present",
         )),
+    }
+}
+
+/// The `git_commit` an edge record's temporal metadata carries, `None` for a
+/// non-temporal edge (or a node/tombstone, which never reach edge
+/// classification).
+const fn edge_record_git_commit(record: &GraphRecord) -> Option<&str> {
+    match record {
+        GraphRecord::Edge {
+            temporal: Some(temporal),
+            ..
+        } => Some(temporal.git_commit.as_str()),
+        GraphRecord::Edge { temporal: None, .. }
+        | GraphRecord::Node { .. }
+        | GraphRecord::Tombstone { .. } => None,
     }
 }
 
@@ -9370,6 +9591,73 @@ mod tests {
         );
     }
 
+    /// Codex review on upstream PR 536: a delta-encoded history read back
+    /// through `read_all_records` carries an unchanged symbol to later
+    /// commits with no physical node there. `query similar` must still find
+    /// the vector of the version live at the carried copy's commit.
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn stored_embedding_vector_resolves_a_carried_delta_copy() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("carried-delta-vector-store");
+        let symbol_id = stable_id(&["node", "symbol", "src/lib.rs", "carried"]);
+        let (first_sha, second_sha) = ("bbbbbbbb", "aaaaaaaa");
+        let first_temporal =
+            temporal_observed(first_sha, "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        let second_temporal =
+            temporal_observed(second_sha, "2026-01-02T00:00:00Z", "2026-01-02T00:00:01Z");
+        let commit = |sha: &str, temporal: &TemporalMetadata, base: Option<&str>| {
+            GraphRecord::node(
+                stable_id(&["node", "commit", "repo", sha]),
+                NodeKind::Commit,
+                None,
+                None,
+                Some(sha.to_owned()),
+                format!("Git commit {sha}"),
+            )
+            .with_temporal(temporal.clone())
+            .with_history_delta(crate::ir::HistoryDeltaPayload {
+                base_commit: base.map(str::to_owned),
+                retired: Vec::new(),
+            })
+        };
+        let symbol = symbol_record(&symbol_id, "unchanged symbol", first_temporal.clone());
+        let mut vectors = EmbeddingVectorMap::new();
+        vectors.insert(
+            EmbeddingVectorKey::from_record(&symbol).expect("symbol should be embeddable"),
+            vec![1.0, 0.0],
+        );
+        let mut sink = EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, 2)
+            .expect("semantic store should open");
+        sink.write_record(&commit(first_sha, &first_temporal, None))
+            .expect("first commit should write");
+        sink.write_record(&commit(second_sha, &second_temporal, Some(first_sha)))
+            .expect("second commit should write");
+        sink.write_record(&symbol).expect("symbol should write");
+
+        let carried = symbol.clone().with_temporal(second_temporal);
+        assert_eq!(
+            sink.stored_embedding_vector(&symbol).as_deref(),
+            Some(&[1.0, 0.0][..]),
+            "the physical version keeps its vector"
+        );
+        assert_eq!(
+            sink.stored_embedding_vector(&carried).as_deref(),
+            Some(&[1.0, 0.0][..]),
+            "a carried copy resolves to the live version's vector"
+        );
+        let unrelated = symbol.with_temporal(temporal_observed(
+            "cccccccc",
+            "2026-01-03T00:00:00Z",
+            "2026-01-03T00:00:01Z",
+        ));
+        assert_eq!(
+            sink.stored_embedding_vector(&unrelated),
+            None,
+            "a commit outside every chain still has no vector"
+        );
+    }
+
     #[cfg(feature = "embeddings")]
     #[test]
     fn temporal_write_without_embedding_map_does_not_inherit_prior_commit_vector() {
@@ -11170,6 +11458,274 @@ mod tests {
         ] {
             let report = ingest_records(&batch, &mut sink);
             assert_eq!(report.failed, 0, "{name} batch: {:?}", report.failures);
+        }
+    }
+
+    /// Issue #550: an inline evidence link with no `as_of_commit` to a
+    /// target the store holds at two commits gets its edge, routed to the
+    /// current observation, instead of failing after the citer is written.
+    #[test]
+    fn inline_link_to_multi_commit_target_routes_to_current_observation() {
+        use crate::ir::{AGENT_MEMORY_SCHEMA_VERSION, EvidenceLink};
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("store");
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        let symbol = |commit: &str, time: &str| {
+            GraphRecord::node(
+                "codegraph:v1:sym".to_owned(),
+                NodeKind::Symbol,
+                Some("lib.rs".to_owned()),
+                None,
+                Some("sym".to_owned()),
+                format!("sym at {commit}"),
+            )
+            .with_temporal(TemporalMetadata {
+                git_commit: commit.to_owned(),
+                git_parent_commits: Vec::new(),
+                valid_time: time.to_owned(),
+                observed_at: time.to_owned(),
+                author_time: None,
+                valid_time_source: None,
+            })
+        };
+        let history = vec![
+            symbol("c1", "2026-01-01T00:00:00Z"),
+            symbol("c2", "2026-02-01T00:00:00Z"),
+        ];
+        let report = crate::adapters::ingest_records(&history, &mut sink);
+        assert!(report.is_success(), "{:?}", report.failures);
+
+        let mut obs = GraphRecord::node(
+            "agent_memory:v1:obs".to_owned(),
+            NodeKind::Observation,
+            None,
+            None,
+            None,
+            "observation".to_owned(),
+        );
+        if let GraphRecord::Node {
+            evidence_links,
+            schema_version,
+            ..
+        } = &mut obs
+        {
+            *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
+            *evidence_links = Some(vec![EvidenceLink {
+                target_record_id: Some("codegraph:v1:sym".to_owned()),
+                target_domain: "codegraph".to_owned(),
+                relation: "OBSERVES".to_owned(),
+                confidence: "0.9".to_owned(),
+                as_of_commit: None,
+                target_repo_relative_path: None,
+                target_span: None,
+                target_git_commit: None,
+            }]);
+        }
+        let report = crate::adapters::ingest_records(std::slice::from_ref(&obs), &mut sink);
+        assert!(report.is_success(), "{:?}", report.failures);
+        assert_eq!(report.attempted, 2);
+        let edge = sink
+            .read_all_records()
+            .expect("store should read")
+            .into_iter()
+            .find(|record| {
+                matches!(
+                    record,
+                    GraphRecord::Edge {
+                        label: EdgeLabel::Observes,
+                        ..
+                    }
+                )
+            })
+            .expect("the OBSERVES edge must be stored");
+        let GraphRecord::Edge { temporal, .. } = edge else {
+            unreachable!("filtered to edges");
+        };
+        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("c2"));
+    }
+
+    /// Reference verdict for edge classification: rebuild EVERY stored
+    /// version of the ID and accept any equal one. The commit prefilter in
+    /// `compare_edge_record` / `classify_edge_with_index` must agree with it
+    /// on every probe.
+    fn full_reconstruction_verdict(
+        sink: &EmbeddedAletheiaSink,
+        record: &GraphRecord,
+    ) -> ExpectedRecordState {
+        let candidates = sink
+            .edge_ids_by_record
+            .get(record.id())
+            .cloned()
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return ExpectedRecordState::Missing;
+        }
+        let expected = record.convergence_form();
+        if candidates.into_iter().any(|edge_id| {
+            sink.read_edge_record(record.id(), edge_id)
+                .expect("stored edge version reads back")
+                .convergence_form()
+                == expected
+        }) {
+            ExpectedRecordState::Matched
+        } else {
+            ExpectedRecordState::Mismatched
+        }
+    }
+
+    /// An edge observed at several commits (plus its non-temporal tree
+    /// version) is stored as one physical version per observation. Every
+    /// classification probe (each stored version, a stored commit with
+    /// changed content, an unseen commit, the tree form, changed tree
+    /// content, an unstored ID) must get the same verdict from the
+    /// per-record and the bulk classifier as from rebuilding every version,
+    /// in the writing session and after reopen.
+    #[test]
+    fn edge_classification_over_commit_versions_matches_full_reconstruction() {
+        use crate::adapters::ingest_records;
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("edge-commit-versions-store");
+        let file_id = stable_id(&["node", "file", "src/lib.rs"]);
+        let symbol_id = stable_id(&["node", "symbol", "src/lib.rs", "stable"]);
+        let tree_edge = GraphRecord::edge(
+            EdgeLabel::Defines,
+            file_id.clone(),
+            symbol_id.clone(),
+            Some("1.0".to_owned()),
+            "defines edge".to_owned(),
+        );
+        let observed = |commit: &str, second: u32| {
+            tree_edge.clone().with_temporal(temporal_observed(
+                commit,
+                &format!("2026-01-01T00:00:{second:02}Z"),
+                &format!("2026-01-01T00:01:{second:02}Z"),
+            ))
+        };
+        let stored_versions = vec![
+            observed("c0ffee01", 1),
+            observed("c0ffee02", 2),
+            observed("c0ffee03", 3),
+        ];
+
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        let mut tree_batch = vec![
+            file_record(&file_id, "file"),
+            current_symbol_record(&symbol_id, "symbol", 10),
+            tree_edge.clone(),
+        ];
+        let report = ingest_records(&tree_batch, &mut sink);
+        assert_eq!(report.failed, 0, "tree batch: {:?}", report.failures);
+        for version in &stored_versions {
+            let report = ingest_records(std::slice::from_ref(version), &mut sink);
+            assert_eq!(report.failed, 0, "history version: {:?}", report.failures);
+        }
+        assert_eq!(
+            sink.edge_ids_by_record[tree_edge.id()].len(),
+            4,
+            "one physical version per observation plus the tree version"
+        );
+
+        let unstored = GraphRecord::edge(
+            EdgeLabel::Defines,
+            symbol_id,
+            file_id,
+            None,
+            "never stored".to_owned(),
+        );
+        let mut probes = stored_versions.clone();
+        probes.extend(vec![
+            tree_edge.clone(),
+            with_edge_summary_text(observed("c0ffee02", 2), "changed content"),
+            with_edge_summary_text(observed("c0ffee02", 9), "defines edge"),
+            observed("c0ffee99", 4),
+            with_edge_summary_text(tree_edge.clone(), "changed tree content"),
+            unstored,
+        ]);
+        let expected = [
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Matched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Mismatched,
+            ExpectedRecordState::Missing,
+        ];
+
+        let check = |sink: &EmbeddedAletheiaSink| {
+            let index = sink.build_edge_index().expect("edge index");
+            for (probe, want) in probes.iter().zip(expected) {
+                let reference = full_reconstruction_verdict(sink, probe);
+                assert_eq!(reference, want, "reference verdict for {probe:?}");
+                assert_eq!(
+                    sink.compare_edge_record(probe.id(), probe)
+                        .expect("compare"),
+                    reference,
+                    "per-record verdict for {probe:?}"
+                );
+                assert_eq!(
+                    sink.classify_edge_with_index(probe, &index)
+                        .expect("classify"),
+                    reference,
+                    "bulk verdict for {probe:?}"
+                );
+            }
+        };
+        check(&sink);
+        drop(sink);
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should reopen");
+        check(&sink);
+
+        // Re-ingesting every stored observation writes nothing new.
+        tree_batch.extend(stored_versions);
+        let report = ingest_records(&tree_batch, &mut sink);
+        assert_eq!(report.failed, 0, "re-ingest: {:?}", report.failures);
+        assert_eq!(
+            sink.edge_ids_by_record[tree_edge.id()].len(),
+            4,
+            "an unchanged re-ingest adds no edge version"
+        );
+    }
+
+    fn with_edge_summary_text(record: GraphRecord, text: &str) -> GraphRecord {
+        match record {
+            GraphRecord::Edge {
+                id,
+                schema_version,
+                label,
+                source,
+                target,
+                confidence,
+                resolution,
+                frame_resolution,
+                frame_index,
+                basis,
+                call_site_spans,
+                is_exhaustive,
+                temporal,
+                producer,
+                ..
+            } => GraphRecord::Edge {
+                id,
+                schema_version,
+                label,
+                source,
+                target,
+                confidence,
+                resolution,
+                frame_resolution,
+                frame_index,
+                basis,
+                call_site_spans,
+                is_exhaustive,
+                temporal,
+                summary: text.to_owned(),
+                producer,
+            },
+            other => other,
         }
     }
 }

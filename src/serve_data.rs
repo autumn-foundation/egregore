@@ -30,7 +30,11 @@ use crate::daemon::{DaemonClient, FeedDomain, is_daemon_synthesized_project_edge
 use crate::ir::GraphRecord;
 
 use crate::feed_formats::{self, FeedLineError};
+
+mod requests;
+
 use crate::serve_feed::FeedConfig;
+pub use requests::{REQUEST_MAX_BYTES, REQUEST_MAX_RECORDS, SizedRecord, plan_requests};
 
 /// The path of the run feed.
 pub const FEED_RUNS_PATH: &str = "/feed/runs";
@@ -251,10 +255,15 @@ impl DataFeeds {
 }
 
 /// Sends the records of a JSONL batch to the daemon that owns `data_dir`,
-/// one call per domain, and answers the records sent.
+/// one domain after another, and answers the records sent.
 ///
 /// The domains go in a fixed order, so an edge that crosses domains finds
-/// the node it names when the node is in the same batch.
+/// the node it names when the node is in the same batch. Each domain goes in
+/// one request when it can, or in the requests that [`plan_requests`] gives
+/// (issue #515): no request passes [`REQUEST_MAX_BYTES`] or
+/// [`REQUEST_MAX_RECORDS`], no request holds two revisions of one record,
+/// and every record a record names goes first. Split requests defer their
+/// index persist, and one checkpoint follows the last of them.
 ///
 /// # Errors
 ///
@@ -266,7 +275,30 @@ pub fn send_jsonl(
     session_id: &str,
     key: &str,
 ) -> Result<usize, String> {
-    let mut groups: BTreeMap<FeedDomain, Vec<GraphRecord>> = BTreeMap::new();
+    let plan = plan_jsonl(jsonl, (REQUEST_MAX_RECORDS, REQUEST_MAX_BYTES))?;
+    if plan.is_empty() {
+        return Ok(0);
+    }
+    let client = DaemonClient::from_data_dir(data_dir).map_err(|error| error.to_string())?;
+    let split = plan.iter().any(|(_, requests)| requests.len() > 1);
+    let sent = send_plan(&client, &plan, (session_id, key), split);
+    if split && sent.as_ref().is_ok_and(|&sent| sent > 0) {
+        client.checkpoint().map_err(|error| {
+            format!("every request was written, but the checkpoint failed: {error}")
+        })?;
+    } else if split {
+        // The requests before a refused one stay written; persist them.
+        let _ = client.checkpoint();
+    }
+    sent
+}
+
+/// The daemon requests of a JSONL batch, per domain, in send order.
+type FeedPlan = Vec<(FeedDomain, Vec<Vec<GraphRecord>>)>;
+
+/// Reads a JSONL batch and plans its daemon requests.
+fn plan_jsonl(jsonl: &str, bounds: (usize, usize)) -> Result<FeedPlan, String> {
+    let mut groups: BTreeMap<FeedDomain, Vec<SizedRecord>> = BTreeMap::new();
     for (index, line) in jsonl.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -278,35 +310,55 @@ pub fn send_jsonl(
         }
         let domain = FeedDomain::of_id(record.id())
             .ok_or_else(|| format!("line {} names no domain a feed may write", index + 1))?;
-        groups.entry(domain).or_default().push(record);
+        groups.entry(domain).or_default().push(SizedRecord {
+            record,
+            bytes: line.len() + 1,
+        });
     }
-    if groups.is_empty() {
-        return Ok(0);
-    }
-    let client = DaemonClient::from_data_dir(data_dir).map_err(|error| error.to_string())?;
+    Ok(groups
+        .into_iter()
+        .map(|(domain, records)| (domain, plan_requests(records, bounds)))
+        .collect())
+}
+
+/// Sends every request of `plan` and answers the records sent.
+fn send_plan(
+    client: &DaemonClient,
+    plan: &FeedPlan,
+    (session_id, key): (&str, &str),
+    split: bool,
+) -> Result<usize, String> {
     let mut sent = 0;
-    for (domain, records) in &groups {
-        let response = client
-            .ingest_feed_records(
-                records,
-                *domain,
-                session_id,
-                &format!("{key}:{}", domain.as_str()),
-            )
-            .map_err(|error| error.to_string())?;
-        if response.failed > 0 {
-            let reason = response
-                .failures
-                .first()
-                .map(|failure| failure.message.clone())
-                .unwrap_or_default();
-            return Err(format!(
-                "the daemon refused {} {} records: {reason}",
-                response.failed,
-                domain.as_str()
-            ));
+    for (domain, requests) in plan {
+        for (number, records) in requests.iter().enumerate() {
+            // One request keeps the key a feed has always used.
+            let request_key = if requests.len() == 1 {
+                format!("{key}:{}", domain.as_str())
+            } else {
+                format!("{key}:{}:batch:{number}", domain.as_str())
+            };
+            let response = client
+                .ingest_feed_records(records, *domain, session_id, &request_key, !split)
+                .map_err(|error| error.to_string())?;
+            if response.failed > 0 {
+                let reason = response
+                    .failures
+                    .first()
+                    .map(|failure| failure.message.clone())
+                    .unwrap_or_default();
+                let part = if requests.len() == 1 {
+                    String::new()
+                } else {
+                    format!(" in request {} of {}", number + 1, requests.len())
+                };
+                return Err(format!(
+                    "the daemon refused {} {} records{part}: {reason}",
+                    response.failed,
+                    domain.as_str()
+                ));
+            }
+            sent += records.len();
         }
-        sent += records.len();
     }
     Ok(sent)
 }

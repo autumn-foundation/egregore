@@ -187,6 +187,8 @@ pub(crate) fn ingest(
     #[cfg(feature = "embedded-aletheiadb")] encrypted: bool,
     #[cfg(feature = "embedded-aletheiadb")] key_file: Option<&Path>,
     #[cfg(feature = "embedded-aletheiadb")] passphrase_env: Option<&str>,
+    // Records per request on the batched daemon path.
+    #[cfg(feature = "embedded-aletheiadb")] daemon_batch_records: usize,
     // Dangling cross-domain evidence citation policy (issue #241).
     dangling_citation_policy: DanglingCitationPolicy,
     // Skip the producer-side sidecar build for the input graph (`--no-index`).
@@ -252,6 +254,23 @@ pub(crate) fn ingest(
         {
             return finish_ingest(&report, graph, no_index);
         }
+    }
+
+    // Batched daemon path (issues #513, #519): an eligible graph streams to
+    // the daemon in bounded requests, so neither the client memory nor the
+    // daemon request limit grows with the graph.
+    #[cfg(feature = "embedded-aletheiadb")]
+    if adapter == IngestAdapter::Daemon
+        && ingest_daemon_batched(
+            graph,
+            &data_dir,
+            (agent_id, session_id),
+            idempotency_key,
+            (daemon_batch_records, dangling_citation_policy),
+            no_index,
+        )?
+    {
+        return Ok(());
     }
 
     let jsonl = fs::read_to_string(graph)
@@ -371,33 +390,172 @@ pub(crate) fn ingest(
                 idempotency_key.context("--idempotency-key is required for --adapter daemon")?;
             let client = DaemonClient::from_data_dir(&data_dir)
                 .with_context(|| format!("failed to load daemon for {}", data_dir.display()))?;
-            let response = client.ingest_records(
+            // Issue #559: one request per record-ID domain, so agent
+            // memory, log, and other non-code records reach the daemon too.
+            let outcome = client.ingest_records_by_domain(
                 &records,
-                agent_id,
-                session_id,
+                (agent_id, session_id),
                 idempotency_key,
                 dangling_citation_policy,
+                true,
             )?;
-            println!("attempted: {}", response.attempted);
-            println!("inserted: {}", response.inserted);
-            println!("unchanged: {}", response.unchanged);
-            println!("succeeded: {}", response.succeeded);
-            println!("failed: {}", response.failed);
-            println!("idempotent: {}", response.idempotent);
-            if response.failed == 0 {
-                // Producer-side sidecar build (issue #447) for the input
-                // graph, as on the fall-through path below.
-                auto_build_sidecar_index_unless(graph, no_index);
-                return Ok(());
-            }
-            for failure in &response.failures {
-                eprintln!("{}: {}", failure.record_id, failure.message);
-            }
-            anyhow::bail!("ingest failed for {} records", response.failed);
+            return finish_daemon_ingest(&outcome, graph, no_index, true);
         }
     };
 
     finish_ingest(&report, graph, no_index)
+}
+
+/// Records per daemon request on the batched path.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) const DAEMON_BATCH_RECORDS: usize = 20_000;
+
+/// JSONL bytes per daemon request on the batched path. The daemon refuses a
+/// body over 32 MiB, and the request envelope adds little, so 8 MiB leaves
+/// room.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) const DAEMON_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The idempotency key of batch `index` of one ingest. No batch reuses the
+/// key the caller gave: a daemon that kept a receipt of a whole ingest under
+/// that key would refuse a smaller payload with it as a reused key.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn batch_idempotency_key(key: &str, index: usize) -> String {
+    format!("{key}:batch:{index}")
+}
+
+/// The batched form of `eg ingest --adapter daemon` (issues #513, #519).
+///
+/// Streams an eligible graph from disk and sends it in requests of at most
+/// [`DAEMON_BATCH_RECORDS`] records and [`DAEMON_BATCH_BYTES`] bytes, in the
+/// whole-batch write order. Each daemon request applies its records one by
+/// one, so the split changes nothing in the store (see
+/// [`crate::adapters::chunked`]). The `Repository` nodes go first, in their
+/// own request, so the daemon checks the repository identity of the graph
+/// before it writes any other record. Answers `false` for a graph that fits
+/// one request, an ineligible graph, or one with a tombstone, which the
+/// caller then sends whole, as before batching.
+#[cfg(feature = "embedded-aletheiadb")]
+fn ingest_daemon_batched(
+    graph: &Path,
+    data_dir: &Path,
+    (agent_id, session_id): (&str, &str),
+    idempotency_key: Option<&str>,
+    (batch_records, dangling_citation_policy): (usize, DanglingCitationPolicy),
+    no_index: bool,
+) -> Result<bool> {
+    use crate::adapters::chunked::{
+        BatchError, ChunkedEligibility, for_each_batch, scan_for_daemon_batches,
+        streams_after_repositories,
+    };
+    let scan = scan_for_daemon_batches(graph).map_err(chunked_ingest_error)?;
+    // The daemon allows an identity migration only when the tombstone of
+    // the old Repository comes in the request of the new one.
+    // A graph that fits one request goes whole under the caller's key, so
+    // a daemon receipt of an earlier whole ingest still answers its retry.
+    let fits_one_request = scan.records <= batch_records && scan.bytes <= DAEMON_BATCH_BYTES;
+    // A graph with records outside the code graph goes whole, one request
+    // per domain (issue #559): some domains need records of the same
+    // request that the stream would put in another batch.
+    if fits_one_request
+        || scan.eligibility != ChunkedEligibility::Eligible
+        || scan.has_tombstones
+        || scan.has_non_codegraph
+    {
+        return Ok(false);
+    }
+    let idempotency_key =
+        idempotency_key.context("--idempotency-key is required for --adapter daemon")?;
+    let client = DaemonClient::from_data_dir(data_dir)
+        .with_context(|| format!("failed to load daemon for {}", data_dir.display()))?;
+    let mut total = crate::daemon::DomainIngestOutcome {
+        response: crate::daemon::DaemonIngestResponse::empty(),
+        sent: Vec::new(),
+        unsent: Vec::new(),
+    };
+    let mut index = 0_usize;
+    let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
+        // Only a code-graph-only graph streams, so each batch is one
+        // `codegraph` request under `<key>:batch:<n>`.
+        let key = batch_idempotency_key(idempotency_key, index);
+        let outcome = client
+            .ingest_records_by_domain(
+                &batch,
+                (agent_id, session_id),
+                &key,
+                dangling_citation_policy,
+                false,
+            )
+            .with_context(|| format!("daemon ingest batch {index} failed"))?;
+        index += 1;
+        total.response.absorb(outcome.response);
+        for domain in outcome.sent {
+            if !total.sent.contains(&domain) {
+                total.sent.push(domain);
+            }
+        }
+        total.unsent.extend(outcome.unsent);
+        Ok(())
+    };
+    // The Repository nodes go first, so the daemon judges the identity of
+    // the graph before any other record of it is written.
+    if !scan.repositories.is_empty() {
+        send(scan.repositories)?;
+    }
+    match for_each_batch(
+        graph,
+        (batch_records, DAEMON_BATCH_BYTES),
+        &streams_after_repositories,
+        &mut send,
+    ) {
+        Ok(()) => {}
+        Err(BatchError::Read(error)) => return Err(chunked_ingest_error(error)),
+        Err(BatchError::Send(error)) => return Err(error),
+    }
+    // Each batch defers its index persist, so one persist covers the ingest.
+    if total.response.succeeded > 0 {
+        client
+            .checkpoint()
+            .context("daemon ingest wrote every batch, but the checkpoint failed")?;
+    }
+    finish_daemon_ingest(&total, graph, no_index, index > 0)?;
+    Ok(true)
+}
+
+/// Prints the summary of a daemon ingest and ends it (issue #559).
+///
+/// The six count lines are as before issue #559. Fails, after printing
+/// each refused record and each domain left unsent, when any record was
+/// refused.
+#[cfg(feature = "embedded-aletheiadb")]
+fn finish_daemon_ingest(
+    outcome: &crate::daemon::DomainIngestOutcome,
+    graph: &Path,
+    no_index: bool,
+    sent_any: bool,
+) -> Result<()> {
+    let total = &outcome.response;
+    println!("attempted: {}", total.attempted);
+    println!("inserted: {}", total.inserted);
+    println!("unchanged: {}", total.unchanged);
+    println!("succeeded: {}", total.succeeded);
+    println!("failed: {}", total.failed);
+    println!("idempotent: {}", total.idempotent && sent_any);
+    if total.failed == 0 {
+        // Producer-side sidecar build (issue #447) for the input graph.
+        auto_build_sidecar_index_unless(graph, no_index);
+        return Ok(());
+    }
+    for failure in &total.failures {
+        eprintln!("{}: {}", failure.record_id, failure.message);
+    }
+    for (domain, records) in &outcome.unsent {
+        eprintln!(
+            "not sent: {records} {} records, after a refused record",
+            domain.group_name()
+        );
+    }
+    anyhow::bail!("ingest failed for {} records", total.failed);
 }
 
 /// The chunked form of the embedded, non-embedding `eg ingest` (issue #519).

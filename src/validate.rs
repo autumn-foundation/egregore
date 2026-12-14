@@ -53,6 +53,16 @@ pub const EDGE_SOURCE_KIND_VIOLATION: &str = "edge_source_kind_violation";
 /// relation, so a wrong-kind source is reported once as
 /// `edge_source_kind_violation`, never doubly.
 pub const EDGE_SOURCE_KIND_ATTRIBUTION_VIOLATION: &str = "edge_source_kind_attribution_violation";
+/// Stable defect category: a node carries an inline `evidence_links` entry
+/// whose relation does not allow the node's kind as its source (issue #549).
+///
+/// The daemon's write gate (`validate_evidence_endpoint_constraints`) refuses
+/// such a batch, for example an `AgentTurn` carrying an `OBSERVES` link; the
+/// offline gate reads the same `EdgeLabel::evidence_link_source_kinds` table,
+/// so `eg validate` and the daemon agree on every inline link. The diagnostic
+/// names the carrying node in `record_id`/`kind`, the link's `relation`, its
+/// target ID when set, and the relation's `allowed_kinds`.
+pub const EVIDENCE_LINK_SOURCE_KIND_VIOLATION: &str = "evidence_link_source_kind_violation";
 /// Stable defect category: an edge endpoint that resolves only to a tombstone
 /// (the record is deleted and no node record with the same ID supersedes it).
 pub const EDGE_TO_TOMBSTONED_RECORD: &str = "edge_to_tombstoned_record";
@@ -855,6 +865,51 @@ fn check_edge_source_kind_attribution(
     }
 }
 
+/// Inline evidence-link source-kind gate (issue #549). Every node's
+/// `evidence_links` entry is a cross-domain edge the daemon synthesizes from
+/// that node, so the node is the edge's source. The daemon refuses a link whose
+/// relation does not allow the node's kind; this gate reads the same
+/// `EdgeLabel::evidence_link_source_kinds` table so `eg validate` reports the
+/// same batch as defective. An unknown relation string is left to the daemon,
+/// which rejects it with its own error.
+fn check_evidence_link_source_kinds(
+    records: &[GraphRecord],
+    index: &GraphIndex<'_>,
+    diagnostics: &mut BTreeSet<ValidationDiagnostic>,
+) {
+    for record in records {
+        let GraphRecord::Node {
+            id,
+            kind,
+            evidence_links: Some(links),
+            ..
+        } = record
+        else {
+            continue;
+        };
+        for link in links {
+            let Some(label) = EdgeLabel::from_relation(&link.relation) else {
+                continue;
+            };
+            let Some(allowed) = label.evidence_link_source_kinds() else {
+                continue;
+            };
+            if allowed.contains(kind) {
+                continue;
+            }
+            let mut diagnostic = ValidationDiagnostic::new(EVIDENCE_LINK_SOURCE_KIND_VIOLATION);
+            diagnostic.relation = Some(label.as_str().to_owned());
+            diagnostic.endpoint = Some("source");
+            diagnostic.record_id = Some(id.clone());
+            diagnostic.kind = Some(kind.as_str());
+            diagnostic.target_id.clone_from(&link.target_record_id);
+            diagnostic.allowed_kinds = Some(allowed.iter().map(|kind| kind.as_str()).collect());
+            index.cite_node(&mut diagnostic, id);
+            diagnostics.insert(diagnostic);
+        }
+    }
+}
+
 /// Reports every tombstone whose deleted record is still referenced by a live
 /// edge as source or target.
 fn check_tombstones(
@@ -1251,6 +1306,7 @@ pub fn validate_records(records: &[GraphRecord]) -> ValidationReport {
     check_dependency_containment(records, &index, &incident, &mut diagnostics);
     check_required_containment(records, &index, &mut diagnostics);
     check_log_completeness(records, &index, &incident, &mut diagnostics);
+    check_evidence_link_source_kinds(records, &index, &mut diagnostics);
 
     ValidationReport {
         diagnostics: diagnostics.into_iter().collect(),
@@ -3422,5 +3478,95 @@ mod tests {
             codes.contains(&EDGE_SOURCE_KIND_VIOLATION),
             "Review—TRANSITIONS_REVIEW→Review must be rejected, got {codes:?}"
         );
+    }
+
+    // ── Inline evidence-link source kinds (issue #549) ──────────────────────
+
+    /// A node of `kind` carrying one inline evidence link to `target`.
+    fn node_citing(id: &str, kind: NodeKind, relation: &str, target: &str) -> GraphRecord {
+        let mut record = node(id, kind);
+        if let GraphRecord::Node { evidence_links, .. } = &mut record {
+            *evidence_links = Some(vec![crate::ir::EvidenceLink {
+                target_record_id: Some(target.to_owned()),
+                target_domain: "codegraph".to_owned(),
+                relation: relation.to_owned(),
+                confidence: "0.9".to_owned(),
+                as_of_commit: None,
+                target_repo_relative_path: None,
+                target_span: None,
+                target_git_commit: None,
+            }]);
+        }
+        record
+    }
+
+    fn evidence_violations(report: &ValidationReport) -> Vec<&ValidationDiagnostic> {
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == EVIDENCE_LINK_SOURCE_KIND_VIOLATION)
+            .collect()
+    }
+
+    #[test]
+    fn decision_citing_code_with_observes_is_clean() {
+        // Issue #549: `eg write decision` and MCP `record_decision` cite code
+        // evidence with OBSERVES; the schema allows a Decision source.
+        let records = vec![
+            node("n:sym", NodeKind::Symbol),
+            node_citing("n:dec", NodeKind::Decision, "OBSERVES", "n:sym"),
+        ];
+        let report = validate_records(&records);
+        assert!(
+            evidence_violations(&report).is_empty(),
+            "a Decision may carry OBSERVES, got {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn decision_explaining_a_commit_is_clean() {
+        // §6a lists Decision as an EXPLAINS_CHANGE source; the daemon gate now
+        // agrees (issue #549).
+        let records = vec![
+            node("n:commit", NodeKind::Commit),
+            node_citing("n:dec", NodeKind::Decision, "EXPLAINS_CHANGE", "n:commit"),
+        ];
+        let report = validate_records(&records);
+        assert!(evidence_violations(&report).is_empty());
+    }
+
+    #[test]
+    fn observes_from_a_wrong_source_kind_is_a_defect() {
+        // Issue #549: the daemon refuses an AgentTurn carrying OBSERVES, so the
+        // offline gate must report it instead of `defects: 0`.
+        let records = vec![
+            node("n:sym", NodeKind::Symbol),
+            node_citing("n:turn", NodeKind::AgentTurn, "OBSERVES", "n:sym"),
+        ];
+        let report = validate_records(&records);
+        let violations = evidence_violations(&report);
+        assert_eq!(violations.len(), 1, "got {:?}", report.diagnostics);
+        let d = violations[0];
+        assert_eq!(d.record_id.as_deref(), Some("n:turn"));
+        assert_eq!(d.kind, Some("AgentTurn"));
+        assert_eq!(d.relation.as_deref(), Some("OBSERVES"));
+        assert_eq!(d.target_id.as_deref(), Some("n:sym"));
+        assert_eq!(
+            d.allowed_kinds.as_deref(),
+            Some(&["Observation", "Decision"][..])
+        );
+        assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn unconstrained_and_unknown_relations_are_not_source_gated() {
+        let records = vec![
+            node("n:sym", NodeKind::Symbol),
+            node_citing("n:turn", NodeKind::AgentTurn, "MENTIONS_SYMBOL", "n:sym"),
+            node_citing("n:obs", NodeKind::Observation, "NOT_A_LABEL", "n:sym"),
+        ];
+        let report = validate_records(&records);
+        assert!(evidence_violations(&report).is_empty());
     }
 }

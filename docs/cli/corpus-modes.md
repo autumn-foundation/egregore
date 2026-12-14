@@ -25,7 +25,7 @@ emits three fields in its summary envelope:
 
 | Value | Meaning |
 | --- | --- |
-| `head_anchored` | Records current at each repository's stamped HEAD commit (`source_snapshot`, issue #82). An edge or target removed at HEAD is **excluded**. This is the default for current-state code lanes over a snapshot-bearing history store. |
+| `head_anchored` | Records current at each repository's stamped HEAD commit (`source_snapshot`, issue #82). An edge or target removed at HEAD is **excluded**, and a record that survives to HEAD contributes exactly **one** observation, its HEAD version (or a later working-tree `eg refresh` write), never its earlier per-commit versions or their stale spans (issue #558). This is the default for current-state code lanes over a snapshot-bearing history store. |
 | `union` | The union of all commit snapshots — no head anchoring. An edge or target removed at a later commit **still appears**. This is the by-design default for history-analysis lanes, and the opt-in (`--all-history`) view for the flipped code lanes. |
 | `commit_pinned` | A single commit's snapshot, selected by `--at <sha>` or `--as-of <instant>`. |
 | `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. |
@@ -92,3 +92,17 @@ It now lists each symbol once, at its latest version, and gains the flag pair
 (`file` stamps rows only over a store that carries commit history); the
 inventory lanes that already offered `--at` keep it as `commit_pinned` and reject
 `--at` combined with either corpus flag.
+
+`head_anchored` is a VERSION filter, not only an ID filter (issue #529). History
+replay re-emits a record at every commit under the same stable ID, so a symbol
+that moved and moved back has several versions whose ID is live at HEAD. The
+anchored corpus keeps only the version stamped at the repository's HEAD commit
+(plus non-temporal records), and of those only the last write per ID, so a
+working-tree `eg refresh` write supersedes the HEAD replay version (issue #558).
+Over `--data-dir` the store returns code nodes and edges in write
+(`egregore_seq`) order, so "last write" means the same thing on both transports:
+a plain `eg scan` ingested before a `scan-history` replay is superseded by the
+replay's HEAD version, exactly as in the concatenated JSONL.
+`deps`, `transitive-callers`, `transitive-callees` and `path` therefore cite the
+HEAD span, matching `symbol` and `at`, and never an older commit's location
+chosen by record order; `context` and `subsystem` list each live record once.

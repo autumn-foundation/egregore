@@ -392,7 +392,7 @@ producer.
 |------|-------------|
 | `Task` | Work item tracked by an agent; first-class project-domain shape is defined in [`docs/schema/project-graph.md`](project-graph.md). |
 | `Artifact` | File, patch, report, or generated output linked to work. |
-| `Verification` | Evidence for a claim, test, or check (emitted by traj importer for test commands). |
+| `Verification` | Evidence for a claim, test, or check (emitted by the transcript importers for a successful test command). Only a single known test command counts (`crate::test_command`): a pipeline, list, background job, redirection or substitution such as `cargo test \| tail` reports another command's exit status, so it yields a `CommandRun` but never a `Verification`. |
 | `CommandEvidence` | Command output or terminal evidence. |
 
 Adding a new reserved kind requires updating this table and the compile-time
@@ -418,6 +418,14 @@ The daemon write applier is the enforcement point. When a node with
   is missing.
 - Emit a corresponding graph edge for each link.
 
+Every other ingest emits the same edge (issue #550): `eg ingest` with the
+dry-run, embedded or chunked adapter builds the edge for each inline link
+that names a `target_record_id` and resolves, unless the batch already
+carries it, so a record written by `eg write … --out` + `eg ingest` and the
+same record written through the daemon store the same graph. Missing targets
+are handled by the ingest dangling-citation policy (issue #241). See
+`docs/cli/ingest.md`.
+
 ### EvidenceLink fields
 
 | Field | Type | Required | Notes |
@@ -438,6 +446,22 @@ A writer MAY specify the target either:
   canonical ID and rejects with `unresolved_evidence_target` if no matching
   record exists.
 
+A stable ID names one logical record, which a `scan-history` store holds as one
+temporal observation per commit. The daemon routes the synthesized edge to one
+observation (issue #560):
+
+- With `as_of_commit`: the observation at that commit; a commit the target has
+  no observation at is rejected with `unresolved_evidence_target`.
+- Without `as_of_commit`: the target's current observation, the one with the
+  greatest `(valid_time, observed_at, git_commit)` key (the embedded store's
+  read-back order, so the same observation `eg query resolve` reports as
+  current). A target deleted at the newest commit routes to its last live
+  observation. A target with one observation, or none with temporal metadata,
+  needs no routing.
+- A triple routes by its `git_commit`.
+
+The routed commit is stored as the edge's routing-only `temporal.git_commit`.
+
 ---
 
 ## 6 — Cross-domain edge label registry
@@ -457,7 +481,7 @@ removing a label is a schema version bump.
 | `SESSION_OF` | `agent_memory` | `agent_memory` | `AgentSession` | `Agent` | many:1 | no |
 | `AUTHORED_BY` | any | `agent_memory` | any | `AgentSession` | many:1 | no |
 | `HAS_EVIDENCE` | any | `agent_memory` | any | `Verification`, `CommandEvidence` | many:many | no |
-| `OBSERVES` | `agent_memory` | `codegraph` | `Observation` | any | many:many | yes |
+| `OBSERVES` | `agent_memory` | `codegraph` | `Observation`, `Decision` | any | many:many | yes |
 | `MENTIONS_SYMBOL` | `agent_memory`, `verification` | `codegraph` | any | `Symbol` | many:many | yes |
 | `MENTIONS_SYMBOL` | `project` | `codegraph` | `Task` | `Symbol` | many:many | yes |
 | `TOUCHED_FILE` | `agent_memory`, `verification` | `codegraph` | `FileEdit`, `ToolCall`, `CommandRun`, `TestRun`, `CIStatus` | `File` | many:many | no |

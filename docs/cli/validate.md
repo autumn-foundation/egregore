@@ -196,6 +196,29 @@ same input is byte-identical.
    duplicates its source edge is flagged rather than silently stranding both
    its own and its buckets' source attribution.
 
+8. **Inline evidence-link source kinds** (issue #549) — every node's
+   `evidence_links` entry becomes a cross-domain edge FROM that node when the
+   daemon applies the batch, so the relation must allow the node's kind as a
+   source (`evidence_link_source_kind_violation`). The allowed kinds come from
+   `EdgeLabel::evidence_link_source_kinds`, the same table the daemon's write
+   gate reads, so a batch `eg validate` calls clean is never refused by the
+   daemon for this reason, and the reverse:
+
+   | Relation | Allowed source kinds |
+   |----------|----------------------|
+   | `OBSERVES`, `EXPLAINS_CHANGE` | `Observation`, `Decision` |
+   | `VALIDATED_BY` | `Observation`, `Decision`, legacy `AgentRun` |
+   | `PRODUCED_PATCH` | `FileEdit`, `AgentTurn`, legacy `AgentRun` |
+   | `PRODUCED_EVIDENCE` | `ToolCall` |
+   | `TOUCHED_FILE` | `FileEdit`, `ToolCall`, `CommandRun`, `TestRun`, `CIStatus`, `PatchArtifact` |
+   | `FAILED_ON` | `TestRun`, `CIStatus`, `Failure` |
+
+   Every other relation leaves its source kind open, and an unknown relation
+   string is left to the daemon's own error. The diagnostic names the carrying
+   node (`record`, `kind`), the `relation`, the link's `target` when set, and
+   `allowed_kinds`. `eg write decision` and MCP `record_decision` cite code
+   with `OBSERVES`, which a `Decision` may carry.
+
 Clean `eg scan`, `eg scan-history`, and `eg scan-logs` outputs pass all checks.
 
 ## Diagnostics

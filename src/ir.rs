@@ -12,7 +12,13 @@ use crate::error::Result;
 /// 8→9: issue #117 adds the optional `crate_attribution` field (owning Cargo
 /// package name + the repo-relative path of the owning `Cargo.toml`) on every
 /// path-bearing code-graph node. Additive and never an identity input.
-pub const SCHEMA_VERSION: u32 = 11;
+/// 11→12: `scan-history` writes per-commit deltas: a commit repeats only the
+/// records that changed since the commit replayed before it, and its `Commit`
+/// node carries a `history_delta` marker (base commit + retired IDs). A v11
+/// reader would read a delta graph as sparse snapshots and answer HEAD-anchored
+/// queries without the unchanged records, so the version gate makes it refuse
+/// instead.
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// `valid_time_source` of a current-tree node whose `valid_time` is the scan's
 /// own wall-clock instant (`docs/schema/temporal-selectors.md`).
@@ -696,6 +702,33 @@ pub struct HistoryReplayTipPayload {
     pub covered_commit_count: usize,
     /// Committer date of the tip commit, UTC `Z` RFC 3339.
     pub tip_committed_at: String,
+}
+
+/// Per-commit delta marker stamped on every `Commit` node a delta-encoded
+/// `eg scan-history` emits (issue #519 follow-up).
+///
+/// A delta-encoded history graph does not repeat a record at a commit when
+/// it is byte-identical (temporal provenance aside) to the record of the
+/// same ID at the commit replayed just before. The commit's state is
+/// rebuilt by applying the deltas in replay order: start from the state at
+/// `base_commit` (empty when `None`), drop every ID in `retired`, then put
+/// every record stamped with this commit in place of the records of the
+/// same ID. [`crate::history_delta::materialize`] does exactly that.
+///
+/// The fields carry only commit SHAs and stable record IDs, so the payload
+/// is redaction-exempt deterministic code-graph data, like
+/// [`HistoryReplayTipPayload`].
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HistoryDeltaPayload {
+    /// Full SHA of the commit replayed just before this one, whose state
+    /// this commit's delta applies to; `None` on the first replayed commit,
+    /// whose delta is its whole state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// Stable IDs present at `base_commit` and absent at this commit,
+    /// sorted and unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<String>,
 }
 
 /// Per-kind payload stamped on the four log-signature node kinds (issues
@@ -1620,6 +1653,11 @@ pub enum GraphRecord {
         /// resume bases.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history_replay_tip: Option<Box<HistoryReplayTipPayload>>,
+        /// Per-commit delta marker on the `Commit` nodes of a delta-encoded
+        /// `scan-history` graph; absent on all other kinds and on graphs
+        /// that repeat the whole tree at every commit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_delta: Option<Box<HistoryDeltaPayload>>,
         /// Embedding-model identity for the semantic `EmbeddingModel` node that
         /// records which model produced a store's queryable vector index (issue
         /// #104); absent on all other kinds and on stores embedded before
@@ -2255,6 +2293,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -2394,6 +2433,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -2532,6 +2572,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -2675,6 +2716,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -3523,6 +3565,26 @@ impl GraphRecord {
             Self::Node {
                 history_replay_tip, ..
             } => history_replay_tip.as_deref(),
+            Self::Edge { .. } | Self::Tombstone { .. } => None,
+        }
+    }
+
+    /// Stamps a [`HistoryDeltaPayload`] on a `Commit` node. No-op on
+    /// non-node records.
+    #[must_use]
+    pub fn with_history_delta(mut self, payload: HistoryDeltaPayload) -> Self {
+        if let Self::Node { history_delta, .. } = &mut self {
+            *history_delta = Some(Box::new(payload));
+        }
+        self
+    }
+
+    /// Returns the per-commit delta marker when this record is a `Commit`
+    /// node of a delta-encoded history graph; `None` otherwise.
+    #[must_use]
+    pub fn history_delta(&self) -> Option<&HistoryDeltaPayload> {
+        match self {
+            Self::Node { history_delta, .. } => history_delta.as_deref(),
             Self::Edge { .. } | Self::Tombstone { .. } => None,
         }
     }
@@ -4731,6 +4793,91 @@ impl EdgeLabel {
             Self::EmittedDuring => "EMITTED_DURING",
             Self::Constructs => "CONSTRUCTS",
             Self::RegistersRoute => "REGISTERS_ROUTE",
+        }
+    }
+
+    /// The node kinds that may carry this relation as an inline
+    /// `evidence_links` entry, or `None` when the relation puts no limit on
+    /// its source kind (issue #549).
+    ///
+    /// This is the one table both the daemon write gate
+    /// (`validate_evidence_endpoint_constraints`) and the offline `eg validate`
+    /// evidence-link gate read, so the two can never disagree about which
+    /// source kinds a relation allows. It follows the FROM-kind column of
+    /// `docs/schema/agent-memory.md` §6a; `ValidatedBy`, `ProducedPatch` and
+    /// `TouchedFile` also admit the legacy and verification kinds the daemon
+    /// has always accepted. The match has no wildcard arm, so a new label
+    /// fails to compile until it is classified (#247).
+    #[must_use]
+    pub const fn evidence_link_source_kinds(self) -> Option<&'static [NodeKind]> {
+        match self {
+            // A Decision cites the code it is about with OBSERVES and the
+            // commit it explains with EXPLAINS_CHANGE, exactly as an
+            // Observation does (issue #549).
+            Self::Observes | Self::ExplainsChange => {
+                Some(&[NodeKind::Observation, NodeKind::Decision])
+            }
+            Self::ValidatedBy => Some(&[
+                NodeKind::Observation,
+                NodeKind::Decision,
+                NodeKind::AgentRun,
+            ]),
+            Self::ProducedPatch => {
+                Some(&[NodeKind::FileEdit, NodeKind::AgentTurn, NodeKind::AgentRun])
+            }
+            Self::ProducedEvidence => Some(&[NodeKind::ToolCall]),
+            Self::TouchedFile => Some(&[
+                NodeKind::FileEdit,
+                NodeKind::ToolCall,
+                NodeKind::CommandRun,
+                NodeKind::TestRun,
+                NodeKind::CIStatus,
+                NodeKind::PatchArtifact,
+            ]),
+            Self::FailedOn => Some(&[NodeKind::TestRun, NodeKind::CIStatus, NodeKind::Failure]),
+            Self::Contains
+            | Self::Defines
+            | Self::Imports
+            | Self::References
+            | Self::Calls
+            | Self::Implements
+            | Self::Mentions
+            | Self::ChangedIn
+            | Self::ParentOf
+            | Self::DriftsFrom
+            | Self::DriftsPrior
+            | Self::MeasuredBy
+            | Self::SessionOf
+            | Self::AuthoredBy
+            | Self::HasEvidence
+            | Self::MentionsSymbol
+            | Self::ClosesAcceptanceCriterion
+            | Self::OwnedByTask
+            | Self::ExternalHandle
+            | Self::DependsOn
+            | Self::TouchesFile
+            | Self::MergedAs
+            | Self::ReviewsCommit
+            | Self::ReviewedBy
+            | Self::RequestedReviewFrom
+            | Self::TransitionsReview
+            | Self::ReferencesTask
+            | Self::Contradicts
+            | Self::Supersedes
+            | Self::ProposedBy
+            | Self::PromptedFor
+            | Self::DecidedOn
+            | Self::MaterializedAs
+            | Self::RevokedBy
+            | Self::ScopedToRepo
+            | Self::RelatesTo
+            | Self::FingerprintedAs
+            | Self::CapturedFrom
+            | Self::Aggregates
+            | Self::FrameResolvesTo
+            | Self::EmittedDuring
+            | Self::Constructs
+            | Self::RegistersRoute => None,
         }
     }
 }

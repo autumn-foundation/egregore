@@ -28,8 +28,11 @@ pub(crate) fn load_query_records(
 pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
     let jsonl = fs::read_to_string(graph)
         .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
-    crate::adapters::records_from_jsonl(&jsonl)
-        .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))
+    let records = crate::adapters::records_from_jsonl(&jsonl)
+        .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))?;
+    // A delta-encoded `scan-history` graph is read back as every commit's
+    // full state, exactly as a full-copy graph file reads.
+    Ok(crate::history_delta::materialize_in_file_order(records))
 }
 
 /// Loads query records for a targeted lane, using the sidecar index (issue #447)
@@ -79,9 +82,30 @@ pub(crate) fn load_records_from_jsonl_selected(
     graph: &Path,
     selector: &crate::graph_index::Selector,
 ) -> Result<Vec<GraphRecord>> {
+    load_records_from_jsonl_selected_many(graph, std::slice::from_ref(selector))
+}
+
+/// [`load_records_from_jsonl_selected`] over the union of several selectors'
+/// closures, for a lane whose answer reads records that no single closure
+/// reaches.
+///
+/// Every indexed load also hydrates every `Repository` node: corpus-mode
+/// detection reads the `source_snapshot` they carry, and owner / display
+/// attribution reads their names. A closure that does not climb to the
+/// repository (`ByKind("Import")` for `who-imports`) would otherwise see a
+/// snapshot-less corpus and disclose `single_snapshot` where the cold read
+/// says `head_anchored` (issue #538). Repository nodes are a handful of lines,
+/// so this keeps the read targeted.
+///
+/// An empty slice, or any [`Selector::Whole`](crate::graph_index::Selector::Whole)
+/// in it, is the cold whole-file scan.
+pub(crate) fn load_records_from_jsonl_selected_many(
+    graph: &Path,
+    selectors: &[crate::graph_index::Selector],
+) -> Result<Vec<GraphRecord>> {
     use crate::graph_index::{LazyGraphIndex, Selector};
 
-    if matches!(selector, Selector::Whole) {
+    if selectors.is_empty() || selectors.iter().any(|s| matches!(s, Selector::Whole)) {
         return load_records_from_jsonl(graph);
     }
     // Try the index; ANY failure (absent, stale, corrupt, version mismatch, or a
@@ -101,10 +125,60 @@ pub(crate) fn load_records_from_jsonl_selected(
     if index.has_temporal_history() {
         return load_records_from_jsonl(graph);
     }
-    match index.hydrate(selector) {
+    let mut all = selectors.to_vec();
+    all.push(Selector::ByKind("Repository".to_owned()));
+    match index.hydrate_many(&all) {
         Ok(Some(records)) => Ok(records),
         Ok(None) | Err(_) => load_records_from_jsonl(graph),
     }
+}
+
+/// Loads the records `eg query symbol <handle> --graph` needs on the plain
+/// current-state fast path (issues #447, #538).
+///
+/// Each row's `extraction_completeness` reads the `Diagnostic` markers on the
+/// symbol's file, and those markers have no edge to the symbol, so the symbol's
+/// own closure never reaches them. Through a valid sidecar index this hydrates
+/// the symbol closure first, then adds a [`ByPath`](crate::graph_index::Selector::ByPath)
+/// closure for every file a matched symbol lives in. The read grows with the
+/// matched files, not with the graph (hydrating every `Diagnostic` node would
+/// grow with the graph and break the `query-budget` scaling gate). Without a
+/// usable index, or over a history store, it cold-scans the whole file.
+pub(crate) fn load_symbol_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::{LazyGraphIndex, Selector};
+
+    let indexed = || -> Option<Vec<GraphRecord>> {
+        let index = LazyGraphIndex::open(graph).ok()?;
+        if index.has_temporal_history() {
+            return None;
+        }
+        let symbol = super::symbol_handle_selector(handle);
+        let closure = index.hydrate(&symbol).ok()??;
+        let paths: std::collections::BTreeSet<&str> = closure
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    id,
+                    kind: crate::NodeKind::Symbol,
+                    name,
+                    repo_relative_path: Some(path),
+                    ..
+                } if id == handle || name.as_deref() == Some(handle) => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut selectors = vec![symbol, Selector::ByKind("Repository".to_owned())];
+        selectors.extend(
+            paths
+                .into_iter()
+                .map(|path| Selector::ByPath(path.to_owned())),
+        );
+        index.hydrate_many(&selectors).ok()?
+    };
+    indexed().map_or_else(|| load_records_from_jsonl(graph), Ok)
 }
 
 /// Loads the records `eg query drift --graph` needs (issue #120).
@@ -195,7 +269,7 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
 pub(crate) fn load_records_with_retired_selected(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
-    selector: &crate::graph_index::Selector,
+    selectors: &[crate::graph_index::Selector],
     want_retired: bool,
 ) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
     // Same `egregore.toml` fallback as [`load_records_selected`].
@@ -206,7 +280,7 @@ pub(crate) fn load_records_with_retired_selected(
     };
     match (graph, data_dir) {
         (Some(path), None) => Ok((
-            load_records_from_jsonl_selected(path, selector)?,
+            load_records_from_jsonl_selected_many(path, selectors)?,
             Vec::new(),
         )),
         (None, Some(dir)) => load_records_with_retired_from_db(dir, want_retired),
@@ -590,7 +664,7 @@ mod tests {
 
         let before = read_snapshot_opens_for_test();
         let (records, retired_nodes) =
-            load_records_with_retired_selected(None, Some(&data_dir), &Selector::Whole, true)
+            load_records_with_retired_selected(None, Some(&data_dir), &[Selector::Whole], true)
                 .expect("combined load");
         assert_eq!(
             read_snapshot_opens_for_test() - before,
@@ -612,7 +686,7 @@ mod tests {
         let expected_records = load_records_from_db(&data_dir).expect("records load");
         let before = read_snapshot_opens_for_test();
         let (records, retired_nodes) =
-            load_records_with_retired_selected(None, Some(&data_dir), &Selector::Whole, false)
+            load_records_with_retired_selected(None, Some(&data_dir), &[Selector::Whole], false)
                 .expect("combined load");
         assert_eq!(read_snapshot_opens_for_test() - before, 1);
         assert_eq!(records, expected_records);
@@ -634,7 +708,7 @@ mod tests {
 
         let before = read_snapshot_opens_for_test();
         let (records, retired_nodes) =
-            load_records_with_retired_selected(Some(&graph), None, &Selector::Whole, true)
+            load_records_with_retired_selected(Some(&graph), None, &[Selector::Whole], true)
                 .expect("combined load");
         assert_eq!(read_snapshot_opens_for_test(), before);
         assert_eq!(records, vec![record]);

@@ -347,6 +347,14 @@ fn scan_history_resumed(
     // is idempotent over them), and the new commits' records need it now.
     let mut records = outcome.graph.into_records();
     crate::redaction::redact_code_graph(&mut records, args.raw_literals, &repository_id);
+    // Delta-encode the new commits against the frontier's tip, after
+    // redaction, exactly as a full replay encodes each commit.
+    let records = crate::history_delta::encode_resumed(
+        records,
+        &repository_id,
+        &outcome.prior_tip_sha,
+        &outcome.new_commit_shas,
+    );
     let graph = Graph::from_records(records);
 
     let jsonl = graph

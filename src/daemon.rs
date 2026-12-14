@@ -34,7 +34,7 @@ use crate::{
     ir::{
         AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, EdgeLabel, EvidenceLink, GraphRecord,
         IdentitySource, NodeKind, OutputHandle, PROJECT_SCHEMA_VERSION,
-        SEMANTIC_DRIFT_REPLAY_SCORE_TOLERANCE, SEMANTIC_SCHEMA_VERSION, TemporalMetadata,
+        SEMANTIC_DRIFT_REPLAY_SCORE_TOLERANCE, SEMANTIC_SCHEMA_VERSION,
         USER_CONTEXT_SCHEMA_VERSION, UserContextFields, UserContextScope,
         VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, user_context_stable_id,
     },
@@ -60,6 +60,11 @@ const DEFAULT_PORT: u16 = 37_383;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// The client wait for `POST /v1/admin/checkpoint` and for one batch of a
+/// batched ingest. Both take longer as the store grows: a checkpoint
+/// rewrites every index, and a batch holds up to 20,000 records. The caller
+/// bounds the whole ingest, as `eg serve` does with `--feed-timeout-secs`.
+const CLIENT_LONG_OPERATION_TIMEOUT: Duration = Duration::from_mins(10);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_LIMIT: usize = 1024 * 1024 * 32;
 const INLINE_PAYLOAD_CEILING: u64 = 16 * 1024;
@@ -684,6 +689,11 @@ struct WriteCommand {
     records: Vec<GraphRecord>,
     /// Dangling-citation policy for this write (issue #241).
     dangling_citation_policy: DanglingCitationPolicy,
+    /// Whether the write persists the store indexes after it commits. A
+    /// batched ingest clears it on every batch but the last: a persist
+    /// rewrites every index of the store, so a persist per batch makes a long
+    /// ingest quadratic. The WAL keeps each batch durable either way.
+    persist_indexes: bool,
     response_tx: mpsc::Sender<WriteResult>,
 }
 
@@ -1632,6 +1642,11 @@ struct IngestPayload {
     /// or `"reject-batch"`. Unknown values are a 400.
     #[serde(default)]
     dangling_citation_policy: Option<String>,
+    /// Optional: `false` defers the index persist of this write to a later
+    /// write or checkpoint. A batched ingest sends `false` on every batch but
+    /// its last. Default `true`.
+    #[serde(default)]
+    persist_indexes: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2170,6 +2185,274 @@ impl FeedDomain {
     }
 }
 
+/// An ingest the daemon refused on its merits (HTTP 400, 409 or 422).
+///
+/// For example a bad evidence link, a conflicting idempotency key, or an
+/// invalid record. Nothing was persisted. Callers that tell a store refusal apart
+/// from a transport failure (the MCP write tools' `write_rejected` versus
+/// `write_failed`, issue #560) downcast an ingest error to this type.
+#[derive(Debug, thiserror::Error)]
+#[error("daemon ingest failed with HTTP {status}: {body}")]
+pub struct DaemonIngestRefused {
+    /// The HTTP status the daemon answered with.
+    pub status: u16,
+    /// The daemon's response body (its structured error envelope).
+    pub body: String,
+}
+
+impl DaemonIngestRefused {
+    /// Whether `status` means the daemon refused the request itself, as
+    /// opposed to an authentication, availability or server failure.
+    #[must_use]
+    pub const fn is_refusal_status(status: u16) -> bool {
+        matches!(status, 400 | 409 | 422)
+    }
+
+    /// The daemon's own error message from its `{"error": {"message": ...}}`
+    /// envelope, or the raw body when the body is not that envelope. The
+    /// daemon's messages name stable record handles, never payload text.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        serde_json::from_str::<serde_json::Value>(&self.body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| self.body.clone())
+    }
+}
+
+/// The ingest request group of a record that `eg ingest --adapter daemon`
+/// sends, named by the prefix of its record ID (issue #559).
+///
+/// The daemon checks every record of an ingest request against the one
+/// domain the request names, so the CLI sends each domain of a graph in its
+/// own request. The variants are declared in send order, which the derived
+/// `Ord` follows: the code graph first; then the agents and sessions of
+/// agent memory, which a `PatchArtifact` names as its producer; then the
+/// domains that agent memory cites (verification, artifact, project,
+/// semantic, log); then the rest of agent memory; then user context. A
+/// record that cites a record of an earlier group in the same graph then
+/// finds its target already written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IngestDomain {
+    /// `codegraph:` records.
+    Codegraph,
+    /// The `Agent` and `AgentSession` nodes of agent memory
+    /// (`agent_memory:v1:`), sent under domain `agent_memory` ahead of the
+    /// domains that name a producer session. Their edges go with the rest
+    /// of agent memory.
+    AgentSessions,
+    /// `verification:v1:` records.
+    Verification,
+    /// `artifact:v1:` records.
+    Artifact,
+    /// `project:v1:` records.
+    Project,
+    /// `semantic:v1:` records.
+    Semantic,
+    /// `log:v<N>:` records.
+    Log,
+    /// The other `agent_memory:v1:` records.
+    AgentMemory,
+    /// `user_context:v1:` records.
+    UserContext,
+}
+
+impl IngestDomain {
+    /// Every group, in send order.
+    pub const ALL: [Self; 9] = [
+        Self::Codegraph,
+        Self::AgentSessions,
+        Self::Verification,
+        Self::Artifact,
+        Self::Project,
+        Self::Semantic,
+        Self::Log,
+        Self::AgentMemory,
+        Self::UserContext,
+    ];
+
+    /// The domain whose ID prefix `id` carries, if the daemon ingests it.
+    /// An `agent_memory:v1:` ID answers [`Self::AgentMemory`]; only
+    /// [`Self::of_record`] tells the agents and sessions apart.
+    #[must_use]
+    pub fn of_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|domain| *domain != Self::AgentSessions)
+            .find(|domain| record_id_matches_domain(id, domain.as_str()))
+    }
+
+    /// The request group `record` goes in, if the daemon ingests its domain.
+    #[must_use]
+    pub fn of_record(record: &GraphRecord) -> Option<Self> {
+        let domain = Self::of_id(record.id())?;
+        // Only the nodes go early: an edge can start at a node of the late
+        // group (an importer's `AgentRun -SESSION_OF-> AgentSession`), and
+        // the daemon refuses an edge whose endpoint is not yet written.
+        let is_session_record = matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Agent | NodeKind::AgentSession,
+                ..
+            }
+        );
+        Some(if domain == Self::AgentMemory && is_session_record {
+            Self::AgentSessions
+        } else {
+            domain
+        })
+    }
+
+    /// The domain name the daemon takes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codegraph => "codegraph",
+            Self::Verification => "verification",
+            Self::Artifact => "artifact",
+            Self::Project => "project",
+            Self::Semantic => "semantic",
+            Self::Log => "log",
+            // The agent sessions are agent memory, sent in an early request.
+            Self::AgentSessions | Self::AgentMemory => "agent_memory",
+            Self::UserContext => "user_context",
+        }
+    }
+
+    /// The name of the group in its idempotency key and in diagnostics:
+    /// the domain name, except `agent_sessions` for [`Self::AgentSessions`].
+    #[must_use]
+    pub const fn group_name(self) -> &'static str {
+        match self {
+            Self::AgentSessions => "agent_sessions",
+            other => other.as_str(),
+        }
+    }
+}
+
+/// The records of one graph split by [`IngestDomain`], in send order.
+#[derive(Debug, Default)]
+pub struct DomainGroups<'a> {
+    /// Each domain with its records, in send order and in file order within
+    /// a domain. Never holds an empty group.
+    pub groups: Vec<(IngestDomain, Vec<&'a GraphRecord>)>,
+}
+
+/// A record whose ID names no domain the daemon ingests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownIngestDomain {
+    /// The record ID, control-sanitized and length-capped.
+    pub record_id: String,
+}
+
+impl std::fmt::Display for UnknownIngestDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "record '{}' has an ID that names no domain the daemon ingests",
+            self.record_id
+        )
+    }
+}
+
+impl std::error::Error for UnknownIngestDomain {}
+
+/// Splits `records` by the domain each record ID names (issue #559).
+///
+/// Every record is kept: an edge the daemon would make itself is still
+/// sent, and the daemon refuses it loudly, rather than the client dropping
+/// a record whose node fields might not regenerate it.
+///
+/// # Errors
+///
+/// Returns [`UnknownIngestDomain`] for the first record whose ID names no
+/// domain the daemon ingests, before anything is sent.
+pub fn group_records_by_domain(
+    records: &[GraphRecord],
+) -> Result<DomainGroups<'_>, UnknownIngestDomain> {
+    let mut groups: BTreeMap<IngestDomain, Vec<&GraphRecord>> = BTreeMap::new();
+    for record in records {
+        let domain = IngestDomain::of_record(record).ok_or_else(|| UnknownIngestDomain {
+            record_id: sanitize_record_id_for_message(record.id()),
+        })?;
+        groups.entry(domain).or_default().push(record);
+    }
+    Ok(DomainGroups {
+        groups: groups.into_iter().collect(),
+    })
+}
+
+/// A record ID from an operator file, safe to echo in one diagnostic line.
+fn sanitize_record_id_for_message(id: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let mut out: String = id
+        .chars()
+        .take(MAX_CHARS)
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect();
+    if id.chars().count() > MAX_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The idempotency key of the `domain` request of one ingest keyed `key`.
+///
+/// A graph of one domain keeps the key unchanged, so a daemon receipt
+/// of an ingest from before issue #559 still answers its retry; a graph of
+/// several domains gives each request `<key>:<domain>`.
+#[must_use]
+pub fn domain_idempotency_key(key: &str, domain: IngestDomain, domains: usize) -> String {
+    if domains > 1 {
+        format!("{key}:{}", domain.group_name())
+    } else {
+        key.to_owned()
+    }
+}
+
+/// The outcome of [`DaemonClient::ingest_records_by_domain`].
+#[derive(Debug)]
+pub struct DomainIngestOutcome {
+    /// The counts of every request sent, added up.
+    pub response: DaemonIngestResponse,
+    /// The domains sent, in order.
+    pub sent: Vec<IngestDomain>,
+    /// The domains not sent, with their record counts, because an earlier
+    /// domain had a refused record.
+    pub unsent: Vec<(IngestDomain, usize)>,
+}
+
+impl DaemonIngestResponse {
+    /// An empty response, to add request responses into.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            attempted: 0,
+            succeeded: 0,
+            failed: 0,
+            failures: Vec::new(),
+            record_ids: Vec::new(),
+            idempotent: true,
+            inserted: 0,
+            unchanged: 0,
+        }
+    }
+
+    /// Adds the counts and failures of `other` into `self`. `idempotent`
+    /// stays true only while every added response was a replay. The record
+    /// IDs of `other` are dropped: a streamed ingest adds up one response
+    /// per batch, and keeping every ID would grow with the whole graph.
+    pub fn absorb(&mut self, other: Self) {
+        self.attempted += other.attempted;
+        self.succeeded += other.succeeded;
+        self.failed += other.failed;
+        self.inserted += other.inserted;
+        self.unchanged += other.unchanged;
+        self.idempotent &= other.idempotent;
+        self.failures.extend(other.failures);
+    }
+}
+
 /// Client for the local Egregore daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -2272,8 +2555,109 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             dangling_citation_policy,
-            "codegraph",
+            ("codegraph", true),
         )
+    }
+
+    /// Asks the daemon to persist its store indexes now
+    /// (`POST /v1/admin/checkpoint`). A batched ingest calls it once, after
+    /// its last batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon refuses the checkpoint or cannot be
+    /// reached.
+    pub fn checkpoint(&self) -> Result<()> {
+        let (status, body) = self.request_with_rotation_retry(
+            "POST",
+            "/v1/admin/checkpoint",
+            None,
+            CLIENT_LONG_OPERATION_TIMEOUT,
+            true,
+        )?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "daemon checkpoint failed with HTTP {status}: {body}"
+            ))
+        }
+    }
+
+    /// Sends graph records of any mix of domains to the daemon, one request
+    /// per [`IngestDomain`] in send order (issue #559).
+    ///
+    /// This is the client of `eg ingest --adapter daemon`, whose input can
+    /// be the output of any producer: `eg scan`, `eg write …`, `eg
+    /// scan-logs`, an importer, or an `eg export` dump. Each request carries
+    /// the key [`domain_idempotency_key`] gives. A domain with a refused
+    /// record ends the ingest; the domains after it are reported in
+    /// `unsent` and not sent, and the domains before it stay written. An
+    /// empty `records` sends one empty `codegraph` request, as before.
+    ///
+    /// `persist_indexes` is passed to every request: `false` on every batch
+    /// of a batched ingest but the last checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before sending anything if a record ID names no
+    /// domain the daemon ingests, and an error naming the domain and the
+    /// domains already written if the daemon cannot be reached or refuses a
+    /// request.
+    pub fn ingest_records_by_domain(
+        &self,
+        records: &[GraphRecord],
+        (agent_id, session_id): (&str, &str),
+        idempotency_key: &str,
+        dangling_citation_policy: DanglingCitationPolicy,
+        persist_indexes: bool,
+    ) -> Result<DomainIngestOutcome> {
+        let DomainGroups { mut groups } = group_records_by_domain(records)?;
+        if groups.is_empty() {
+            groups.push((IngestDomain::Codegraph, Vec::new()));
+        }
+        let domains = groups.len();
+        let mut outcome = DomainIngestOutcome {
+            response: DaemonIngestResponse::empty(),
+            sent: Vec::new(),
+            unsent: Vec::new(),
+        };
+        let mut groups = groups.into_iter();
+        for (domain, group) in groups.by_ref() {
+            let key = domain_idempotency_key(idempotency_key, domain, domains);
+            let response = self
+                .ingest_records_in_domain(
+                    &group,
+                    agent_id,
+                    session_id,
+                    &key,
+                    dangling_citation_policy,
+                    (domain.as_str(), persist_indexes),
+                )
+                .with_context(|| {
+                    let written: Vec<&str> =
+                        outcome.sent.iter().map(|sent| sent.group_name()).collect();
+                    if written.is_empty() {
+                        format!("daemon ingest of {} records failed", domain.group_name())
+                    } else {
+                        format!(
+                            "daemon ingest of {} records failed; already written: {}",
+                            domain.group_name(),
+                            written.join(", ")
+                        )
+                    }
+                })?;
+            let refused = response.failed > 0;
+            outcome.response.absorb(response);
+            outcome.sent.push(domain);
+            if refused {
+                break;
+            }
+        }
+        outcome.unsent = groups
+            .map(|(domain, group)| (domain, group.len()))
+            .collect();
+        Ok(outcome)
     }
 
     /// Sends agent-memory records to the daemon.
@@ -2301,7 +2685,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             dangling_citation_policy,
-            "agent_memory",
+            ("agent_memory", true),
         )
     }
 
@@ -2310,7 +2694,9 @@ impl DaemonClient {
     ///
     /// Every record of `records` must carry the ID prefix of `domain`; the
     /// daemon refuses the batch otherwise. A feed sends each domain of its
-    /// batch in its own call.
+    /// batch in its own call, or in several when the domain does not fit one
+    /// request (issue #515). Such a call passes `persist_indexes: false` and
+    /// the feed checkpoints once after its last request.
     ///
     /// # Errors
     ///
@@ -2321,6 +2707,7 @@ impl DaemonClient {
         domain: FeedDomain,
         session_id: &str,
         idempotency_key: &str,
+        persist_indexes: bool,
     ) -> Result<DaemonIngestResponse> {
         self.ingest_records_in_domain(
             records,
@@ -2328,29 +2715,36 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             DanglingCitationPolicy::RejectBatch,
-            domain.as_str(),
+            (domain.as_str(), persist_indexes),
         )
     }
 
     /// Sends graph records to the daemon under an explicit ingest domain.
     ///
     /// Private: domain selection is a per-caller-type decision, so each
-    /// caller type gets its own hardcoded-domain wrapper (`ingest_records`
-    /// for `codegraph`, `ingest_agent_memory_records` for `agent_memory`,
-    /// `ingest_feed_records` for a domain that a feed record ID names).
+    /// caller type gets its own wrapper (`ingest_records` for `codegraph`,
+    /// `ingest_agent_memory_records` for `agent_memory`,
+    /// `ingest_feed_records` for a domain that a feed record ID names,
+    /// `ingest_records_by_domain` for the domain each record ID names).
     ///
     /// # Errors
     ///
     /// Returns an error if the daemon rejects the request or cannot be reached.
-    fn ingest_records_in_domain(
+    fn ingest_records_in_domain<R: Serialize>(
         &self,
-        records: &[GraphRecord],
+        records: &[R],
         agent_id: &str,
         session_id: &str,
         idempotency_key: &str,
         dangling_citation_policy: DanglingCitationPolicy,
-        domain: &str,
+        (domain, persist_indexes): (&str, bool),
     ) -> Result<DaemonIngestResponse> {
+        // A batch that defers its persist is one batch of a long ingest.
+        let timeout = if persist_indexes {
+            CLIENT_OPERATION_TIMEOUT
+        } else {
+            CLIENT_LONG_OPERATION_TIMEOUT
+        };
         self.health()
             .context("daemon health validation failed before ingest")?;
         let body = json!({
@@ -2363,16 +2757,20 @@ impl DaemonClient {
             "payload": {
                 "records": records,
                 "dangling_citation_policy": dangling_citation_policy.as_str(),
+                "persist_indexes": persist_indexes,
             },
         });
         let (status, body) = self.request_with_rotation_retry(
             "POST",
             "/v1/records/ingest",
             Some(body),
-            CLIENT_OPERATION_TIMEOUT,
+            timeout,
             true,
         )?;
         if status != 200 {
+            if DaemonIngestRefused::is_refusal_status(status) {
+                return Err(DaemonIngestRefused { status, body }.into());
+            }
             return Err(anyhow!("daemon ingest failed with HTTP {status}: {body}"));
         }
         let envelope: serde_json::Value =
@@ -2975,7 +3373,7 @@ fn apply_write(
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
         let report =
             ingest_records_with_policy(&all_records, &mut *sink, command.dangling_citation_policy);
-        if report.succeeded > 0 {
+        if report.succeeded > 0 && command.persist_indexes {
             sink.persist_indexes()
                 .map_err(|error| ApiError::internal(error.to_string()))?;
         }
@@ -7028,7 +7426,8 @@ fn validate_evidence_target_domain(id: &str, target_domain: &str) -> WriteResult
 // appear in the same batch are accepted so one request can atomically create a target
 // node and an observation that cites it.
 // For triple resolution, routing_commit is link.target_git_commit.
-// For direct ID with as_of_commit, validates the commit exists as a temporal observation.
+// For direct ID with as_of_commit, validates the commit exists as a temporal observation;
+// without it, a multi-observation target routes to its current observation (issue #560).
 #[allow(clippy::too_many_lines)]
 fn resolve_evidence_target(
     link: &EvidenceLink,
@@ -7086,43 +7485,29 @@ fn resolve_evidence_target(
                 }
             });
             if !commit_found {
-                return Err(ApiError::new(
+                // `field` marks this as a pinned-commit miss rather than a
+                // dangling target ID: the ingest dangling-citation policy only
+                // sees target IDs, so the write applier must refuse this link
+                // itself instead of skipping it (issue #560).
+                let mut error = ApiError::new(
                     ErrorCode::UnresolvedEvidenceTarget,
                     format!(
                         "evidence link target '{id}' has no temporal observation at commit '{commit}'"
                     ),
-                ));
+                );
+                error.field = Some(PINNED_COMMIT_FIELD.to_owned());
+                return Err(error);
             }
             return Ok((id.clone(), Some(commit.clone())));
         }
-        // No as_of_commit — reject if the target has multiple distinct temporal observations
-        // (ambiguous: the edge writer cannot determine which to link to).
-        // Deduplicate by (id, git_commit) so an idempotent re-submission that includes an
-        // already-written temporal node in both the store and the batch is not double-counted.
-        let distinct_temporal_commits: BTreeSet<&str> = store_records
-            .iter()
-            .chain(batch.iter())
-            .filter_map(|r| {
-                if let GraphRecord::Node {
-                    id: nid,
-                    temporal: Some(t),
-                    ..
-                } = r
-                    && nid == id
-                {
-                    Some(t.git_commit.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let temporal_count = distinct_temporal_commits.len();
-        if temporal_count > 1 {
-            return Err(ApiError::bad_request(format!(
-                "evidence link to '{id}' is ambiguous: the target has {temporal_count} temporal observations; supply as_of_commit to select a specific observation"
-            )));
-        }
-        return Ok((id.clone(), None));
+        // No as_of_commit (issue #560): a stable-ID citation of a target with
+        // several temporal observations (every symbol that a scan-history store
+        // saw in more than one commit) routes to the target's CURRENT
+        // observation, the same one `read_back` and `eg query resolve` treat as
+        // the current view. A target with zero or one temporal observation
+        // needs no routing commit.
+        let routing_commit = current_temporal_commit(id, store_records.iter().chain(batch.iter()));
+        return Ok((id.clone(), routing_commit));
     }
     // Triple-based resolution: scan store + batch for matching (path, span, commit).
     // target_span is required to avoid ambiguity for files with multiple path-backed nodes.
@@ -7187,6 +7572,46 @@ fn resolve_evidence_target(
     }
 }
 
+/// `ApiError::field` of the refusal for an `as_of_commit` that the cited
+/// target has no temporal observation at.
+const PINNED_COMMIT_FIELD: &str = "evidence_links[].as_of_commit";
+
+/// The commit of the current temporal observation of `id` among `records`, or
+/// `None` when `id` has fewer than two distinct temporal observations (one
+/// observation, or a non-temporal node, needs no routing commit).
+///
+/// "Current" is the observation with the greatest
+/// `(valid_time, observed_at, git_commit)` key: the same order the embedded
+/// store's read-back index uses to pick a record's latest version, so an
+/// evidence link without `as_of_commit` lands on the observation that
+/// `read_back` and `eg query resolve` show as the current view. Timestamps are
+/// compared as parsed RFC 3339 instants; an unparseable timestamp sorts before
+/// every parseable one, and the commit SHA breaks any remaining tie, so the
+/// choice is deterministic and independent of record order. A symbol that the
+/// newest commit no longer has resolves to its last live observation: deleted
+/// code stays citable.
+fn current_temporal_commit<'a>(
+    id: &str,
+    records: impl Iterator<Item = &'a GraphRecord>,
+) -> Option<String> {
+    let observations: Vec<&crate::ir::TemporalMetadata> = records
+        .filter_map(|record| match record {
+            GraphRecord::Node {
+                id: node_id,
+                temporal: Some(t),
+                ..
+            } if node_id == id => Some(t),
+            _ => None,
+        })
+        .collect();
+    let commits: BTreeSet<&str> = observations.iter().map(|t| t.git_commit.as_str()).collect();
+    if commits.len() < 2 {
+        return None;
+    }
+    crate::adapters::evidence_edges::newest_observation_commit(observations.into_iter())
+        .map(str::to_owned)
+}
+
 // Validates evidence link invariants and synthesizes the required graph Edge records.
 struct ResolvedLink {
     node_id: String,
@@ -7248,6 +7673,33 @@ fn lookup_node_source_kind(
     }
 }
 
+// The bad-request message for an inline evidence link whose source node kind
+// the relation does not allow, or `None` when the kind is allowed. The allowed
+// kinds come from `EdgeLabel::evidence_link_source_kinds` (issue #549).
+fn evidence_link_source_kind_violation(label: EdgeLabel, source_kind: NodeKind) -> Option<String> {
+    let allowed = label.evidence_link_source_kinds()?;
+    if allowed.contains(&source_kind) {
+        return None;
+    }
+    let names: Vec<&str> = allowed.iter().map(|kind| kind.as_str()).collect();
+    let list = match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} or {second}"),
+        [head @ .., last] => format!("{}, or {last}", head.join(", ")),
+    };
+    let article = if list.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        "an"
+    } else {
+        "a"
+    };
+    Some(format!(
+        "evidence link relation '{}' requires {article} {list} source node, not {}",
+        label.as_str(),
+        source_kind.as_str()
+    ))
+}
+
 // Validates source-kind and target-kind constraints per evidence-link relation.
 // `source_kind` is None when the source node cannot be resolved (e.g. a directly
 // submitted edge whose source is not in the current batch or store); source-side
@@ -7259,94 +7711,12 @@ fn validate_evidence_endpoint_constraints(
     target_kind: Option<NodeKind>,
     target_id: &str,
 ) -> WriteResult<()> {
-    // Source-side constraints.
-    match label {
-        EdgeLabel::Observes | EdgeLabel::ExplainsChange => {
-            if let Some(sk) = source_kind
-                && sk != NodeKind::Observation
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires an Observation source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ValidatedBy => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::Observation | NodeKind::Decision | NodeKind::AgentRun
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires an Observation, Decision, or legacy AgentRun source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ProducedPatch => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::FileEdit | NodeKind::AgentTurn | NodeKind::AgentRun
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a FileEdit, AgentTurn, or legacy AgentRun source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ProducedEvidence => {
-            if let Some(sk) = source_kind
-                && sk != NodeKind::ToolCall
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a ToolCall source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::TouchedFile => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::FileEdit
-                        | NodeKind::ToolCall
-                        | NodeKind::CommandRun
-                        | NodeKind::TestRun
-                        | NodeKind::CIStatus
-                        | NodeKind::PatchArtifact
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a FileEdit, ToolCall, CommandRun, TestRun, CIStatus, or PatchArtifact source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        // FAILED_ON: supported from TestRun, CIStatus (verification), and Failure (agent_memory).
-        EdgeLabel::FailedOn => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::TestRun | NodeKind::CIStatus | NodeKind::Failure
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation 'FAILED_ON' requires a TestRun, CIStatus, or \
-                     Failure source node; got source kind {}",
-                    sk.as_str()
-                )));
-            }
-        }
-        // TouchedFile, MentionsSymbol, and all other labels: any agent-memory source kind is permitted.
-        _ => {}
+    // Source-side constraints, read from the one table `eg validate` also
+    // reads (issue #549), so the offline gate and this one cannot drift.
+    if let Some(sk) = source_kind
+        && let Some(message) = evidence_link_source_kind_violation(label, sk)
+    {
+        return Err(ApiError::bad_request(message));
     }
     // Target-side constraints.
     let target_kind_str =
@@ -7462,11 +7832,6 @@ fn validate_evidence_endpoint_constraints(
     }
     Ok(())
 }
-
-// Sentinel timestamps used for evidence-edge temporal routing metadata.
-// These are valid RFC 3339 but semantically unimportant; agent-memory edges are
-// not used in time-range queries.
-const EVIDENCE_EDGE_ROUTING_TIMESTAMP: &str = "1970-01-01T00:00:00Z";
 
 /// Agent kinds defined in docs/schema/agent-memory.md.
 const VALID_AGENT_KINDS: &[&str] = &[
@@ -8118,7 +8483,15 @@ fn validate_and_synthesize_evidence_edges(
                     let (target_id, routing_commit) =
                         match resolve_evidence_target(link, &sink_guard, records) {
                             Ok(resolved) => resolved,
-                            Err(e) if e.code == ErrorCode::UnresolvedEvidenceTarget => {
+                            // A pinned `as_of_commit` the target has no
+                            // observation at is invisible to that policy
+                            // (the target ID itself is live), so skipping it
+                            // would persist the observation with the citation
+                            // silently unlinked (issue #560): refuse it.
+                            Err(e)
+                                if e.code == ErrorCode::UnresolvedEvidenceTarget
+                                    && e.field.as_deref() != Some(PINNED_COMMIT_FIELD) =>
+                            {
                                 continue;
                             }
                             Err(e) => return Err(e),
@@ -8281,34 +8654,18 @@ fn validate_and_synthesize_evidence_edges(
     let mut edges = Vec::with_capacity(resolved.len());
     for rl in resolved {
         // edge_label and is_evidence_link_label were already validated in Phase 1.
-        let summary = format!(
-            "{} {} (from evidence link)",
-            rl.node_id,
-            rl.edge_label.as_str()
-        );
+        // The edge is built by the same helper every ingest uses for inline
+        // links (issue #550), so the daemon and `eg ingest` store one graph.
+        // A citation that anchors a specific commit routes the edge to that
+        // temporal observation of the target.
         let conf = rl.confidence.clone().unwrap_or_default();
-        let edge = GraphRecord::agent_memory_edge(
+        let edge = crate::adapters::evidence_edges::evidence_link_edge(
             rl.edge_label,
             rl.node_id,
             rl.target_id,
             rl.confidence,
-            summary,
+            rl.routing_commit.clone(),
         );
-        // If the citation anchors a specific commit, attach it as routing-only temporal metadata
-        // so write_edge can resolve the correct temporal endpoint when the target has multiple
-        // historical observations.
-        let edge = if let Some(ref commit) = rl.routing_commit {
-            edge.with_temporal(TemporalMetadata {
-                git_commit: commit.clone(),
-                git_parent_commits: Vec::new(),
-                valid_time: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
-                observed_at: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
-                author_time: None,
-                valid_time_source: None,
-            })
-        } else {
-            edge
-        };
         let edge_id = edge.id().to_owned();
         match seen_edges.get(&edge_id) {
             Some((existing_commit, existing_conf)) if *existing_commit == rl.routing_commit => {
@@ -8393,7 +8750,10 @@ fn has_ambiguous_recovery_keys(records: &[GraphRecord]) -> bool {
     false
 }
 
-fn recovery_key(record: &GraphRecord) -> String {
+/// The key under which the daemon refuses two records of one request
+/// (`validate_unique_recovery_keys`). A feed that splits a batch into
+/// requests keeps every key once per request.
+pub(crate) fn recovery_key(record: &GraphRecord) -> String {
     match record {
         GraphRecord::Node {
             id,
@@ -9368,12 +9728,13 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         Ok(policy) => policy,
         Err(response) => return response,
     };
-    match enqueue_write(
+    match enqueue_write_with_persist(
         state,
         scoped_key,
         payload.records,
         &request_id,
         citation_policy,
+        payload.persist_indexes.unwrap_or(true),
     ) {
         Ok(response) => HttpResponse::success(Some(&request_id), 200, json!(response)),
         Err(error) => HttpResponse::error_with_id(&request_id, error),
@@ -14007,6 +14368,26 @@ fn enqueue_write(
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
 ) -> WriteResult {
+    enqueue_write_with_persist(
+        state,
+        idempotency_key,
+        records,
+        request_id,
+        dangling_citation_policy,
+        true,
+    )
+}
+
+/// Enqueues a write like [`enqueue_write`], and says whether the write
+/// persists the store indexes after it commits.
+fn enqueue_write_with_persist(
+    state: &ServerState,
+    idempotency_key: String,
+    records: Vec<GraphRecord>,
+    request_id: &str,
+    dangling_citation_policy: DanglingCitationPolicy,
+    persist_indexes: bool,
+) -> WriteResult {
     let payload_hash =
         records_hash(&records).map_err(|error| ApiError::internal(error.to_string()))?;
     let (response_tx, response_rx) = mpsc::channel();
@@ -14015,6 +14396,7 @@ fn enqueue_write(
         payload_hash,
         records,
         dangling_citation_policy,
+        persist_indexes,
         response_tx,
     };
     // Count the in-flight write before the worker can observe it, so the
@@ -15063,6 +15445,63 @@ mod tests {
     use super::*;
     use crate::adapters::ingest_records;
 
+    // ── Inline evidence-link source kinds (issue #549) ──────────────────────
+
+    #[test]
+    fn decision_may_carry_observes_and_explains_change() {
+        for label in [EdgeLabel::Observes, EdgeLabel::ExplainsChange] {
+            assert_eq!(
+                evidence_link_source_kind_violation(label, NodeKind::Decision),
+                None,
+                "{} must accept a Decision source",
+                label.as_str()
+            );
+            let target = if label == EdgeLabel::Observes {
+                Some(NodeKind::Symbol)
+            } else {
+                Some(NodeKind::Commit)
+            };
+            assert!(
+                validate_evidence_endpoint_constraints(
+                    Some(NodeKind::Decision),
+                    label,
+                    target,
+                    "t"
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn observes_from_a_wrong_source_names_every_allowed_kind() {
+        assert_eq!(
+            evidence_link_source_kind_violation(EdgeLabel::Observes, NodeKind::AgentTurn)
+                .as_deref(),
+            Some(
+                "evidence link relation 'OBSERVES' requires an Observation or Decision \
+                 source node, not AgentTurn"
+            )
+        );
+        assert_eq!(
+            evidence_link_source_kind_violation(EdgeLabel::ProducedEvidence, NodeKind::Decision)
+                .as_deref(),
+            Some(
+                "evidence link relation 'PRODUCED_EVIDENCE' requires a ToolCall source node, \
+                 not Decision"
+            )
+        );
+        assert!(
+            validate_evidence_endpoint_constraints(
+                Some(NodeKind::AgentTurn),
+                EdgeLabel::Observes,
+                Some(NodeKind::Symbol),
+                "t"
+            )
+            .is_err()
+        );
+    }
+
     /// Builds a same-id (`n:task`) Task record batch from a forward sequence of
     /// per-record importer attributions: `Some(kind)` mints a Task carrying that
     /// `source_kind`, `None` mints a same-id Task with none (issue #369).
@@ -15656,6 +16095,7 @@ mod tests {
             payload_hash,
             records: vec![record],
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         };
 
@@ -16238,6 +16678,7 @@ mod tests {
                 payload_hash: records_hash(std::slice::from_ref(&record))?,
                 records: vec![record.clone()],
                 dangling_citation_policy: DanglingCitationPolicy::default(),
+                persist_indexes: true,
                 response_tx,
             };
             let response = apply_write(&command, &sink, &idempotency)
@@ -16305,6 +16746,7 @@ mod tests {
                 payload_hash: records_hash(&records)?,
                 records: records.clone(),
                 dangling_citation_policy: DanglingCitationPolicy::default(),
+                persist_indexes: true,
                 response_tx,
             };
             let response = apply_write(&command, &sink, &idempotency)
@@ -16359,6 +16801,21 @@ mod tests {
         Ok((state, write_tx, write_rx))
     }
 
+    #[test]
+    fn an_ingest_payload_persists_its_indexes_unless_it_defers() {
+        let plain: IngestPayload = serde_json::from_value(json!({"records": []})).unwrap();
+        assert_eq!(plain.persist_indexes, None);
+        let deferred: IngestPayload =
+            serde_json::from_value(json!({"records": [], "persist_indexes": false})).unwrap();
+        assert_eq!(deferred.persist_indexes, Some(false));
+        assert!(
+            serde_json::from_value::<IngestPayload>(
+                json!({"records": [], "persist_indexes": "no"})
+            )
+            .is_err()
+        );
+    }
+
     fn dummy_write_command() -> WriteCommand {
         let (response_tx, _response_rx) = mpsc::channel();
         WriteCommand {
@@ -16366,6 +16823,7 @@ mod tests {
             payload_hash: "queue-filler-hash".to_owned(),
             records: Vec::new(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         }
     }
@@ -16984,6 +17442,7 @@ mod tests {
             payload_hash,
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         })
     }
@@ -18894,5 +19353,321 @@ mod tests {
             envelope["error"]["details"]["differing_fields"],
             json!(["name"])
         );
+    }
+
+    // ── current_temporal_commit (issue #560) ─────────────────────────────────
+
+    const MULTI_COMMIT_ID: &str =
+        "codegraph:v1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn temporal_symbol(id: &str, commit: &str, valid_time: &str) -> GraphRecord {
+        serde_json::from_value(json!({
+            "record_type": "node",
+            "id": id,
+            "kind": "Symbol",
+            "schema_version": 1,
+            "summary": "issue 560 fixture",
+            "user_context": {},
+            "name": "alpha",
+            "temporal": {
+                "git_commit": commit,
+                "git_parent_commits": [],
+                "valid_time": valid_time,
+                "observed_at": valid_time
+            },
+        }))
+        .expect("fixture must deserialize")
+    }
+
+    #[test]
+    fn current_temporal_commit_picks_the_newest_observation_in_any_order() {
+        let c1 = temporal_symbol(MULTI_COMMIT_ID, "c1", "2026-01-01T00:00:00Z");
+        let c2 = temporal_symbol(MULTI_COMMIT_ID, "c2", "2026-01-02T00:00:00Z");
+        let other = temporal_symbol(
+            "codegraph:v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "c9",
+            "2027-01-01T00:00:00Z",
+        );
+        let forward = [c1.clone(), c2.clone(), other.clone()];
+        let backward = [other, c2, c1];
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, forward.iter()),
+            Some("c2".to_owned())
+        );
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, backward.iter()),
+            Some("c2".to_owned()),
+            "the choice must not depend on record order"
+        );
+    }
+
+    #[test]
+    fn current_temporal_commit_compares_instants_not_strings() {
+        // 01:00+02:00 is 23:00Z the day before: earlier than c1 despite the
+        // lexically larger string.
+        let c1 = temporal_symbol(MULTI_COMMIT_ID, "c1", "2026-01-01T00:00:00Z");
+        let c2 = temporal_symbol(MULTI_COMMIT_ID, "c2", "2026-01-01T01:00:00+02:00");
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [c1, c2].iter()),
+            Some("c1".to_owned())
+        );
+    }
+
+    #[test]
+    fn current_temporal_commit_breaks_time_ties_by_commit() {
+        let a = temporal_symbol(MULTI_COMMIT_ID, "aaa", "2026-01-01T00:00:00Z");
+        let b = temporal_symbol(MULTI_COMMIT_ID, "bbb", "2026-01-01T00:00:00Z");
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [b.clone(), a.clone()].iter()),
+            Some("bbb".to_owned())
+        );
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [a, b].iter()),
+            Some("bbb".to_owned())
+        );
+    }
+
+    #[test]
+    fn current_temporal_commit_needs_no_routing_for_one_observation() {
+        let c1 = temporal_symbol(MULTI_COMMIT_ID, "c1", "2026-01-01T00:00:00Z");
+        // The same observation twice (store + retry batch) is still one.
+        assert_eq!(
+            current_temporal_commit(MULTI_COMMIT_ID, [c1.clone(), c1].iter()),
+            None
+        );
+        assert_eq!(current_temporal_commit(MULTI_COMMIT_ID, [].iter()), None);
+    }
+
+    // Issue #559: `eg ingest --adapter daemon` splits a graph by the domain
+    // each record ID names, so the daemon's per-request domain check passes.
+    fn domain_probe_node(id: &str) -> GraphRecord {
+        receipt_node(id, "domain probe")
+    }
+
+    #[test]
+    fn ingest_domain_of_id_names_every_daemon_domain() {
+        let cases = [
+            ("codegraph:v12:aa", IngestDomain::Codegraph),
+            ("verification:v1:aa", IngestDomain::Verification),
+            ("artifact:v1:aa", IngestDomain::Artifact),
+            ("project:v1:aa", IngestDomain::Project),
+            ("semantic:v1:aa", IngestDomain::Semantic),
+            ("log:v1:aa", IngestDomain::Log),
+            ("agent_memory:v1:aa", IngestDomain::AgentMemory),
+            ("user_context:v1:aa", IngestDomain::UserContext),
+        ];
+        for (id, domain) in cases {
+            assert_eq!(IngestDomain::of_id(id), Some(domain), "{id}");
+            // The name is one the daemon's ingest handler accepts, and the
+            // daemon's own prefix check agrees with the split.
+            assert!(record_id_matches_domain(id, domain.as_str()), "{id}");
+        }
+        assert_eq!(IngestDomain::of_id("mystery:v1:aa"), None);
+        assert_eq!(IngestDomain::of_id(""), None);
+        // Every domain once, plus the agent-session group of agent memory.
+        assert_eq!(IngestDomain::ALL.len(), cases.len() + 1);
+    }
+
+    #[test]
+    fn agent_sessions_go_before_the_artifacts_that_name_them() {
+        // A `PatchArtifact` names its producer `AgentSession`, which the
+        // daemon looks up in the request or the store, so `eg write
+        // artifact` output (session + artifact in one file) needs the
+        // sessions sent first; the rest of agent memory still goes late.
+        let mut session = domain_probe_node("agent_memory:v1:session");
+        if let GraphRecord::Node { kind, .. } = &mut session {
+            *kind = NodeKind::AgentSession;
+        }
+        let mut agent = domain_probe_node("agent_memory:v1:agent");
+        if let GraphRecord::Node { kind, .. } = &mut agent {
+            *kind = NodeKind::Agent;
+        }
+        let mut session_of = GraphRecord::edge(
+            EdgeLabel::SessionOf,
+            "agent_memory:v1:session".to_owned(),
+            "agent_memory:v1:agent".to_owned(),
+            None,
+            "session of".to_owned(),
+        );
+        if let GraphRecord::Edge { id, .. } = &mut session_of {
+            *id = "agent_memory:v1:session-of".to_owned();
+        }
+        let mut run = domain_probe_node("agent_memory:v1:run");
+        if let GraphRecord::Node { kind, .. } = &mut run {
+            *kind = NodeKind::AgentRun;
+        }
+        let records = vec![
+            domain_probe_node("artifact:v1:patch"),
+            domain_probe_node("agent_memory:v1:obs"),
+            session_of,
+            agent,
+            session,
+            run,
+        ];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        let order: Vec<(IngestDomain, usize)> = groups
+            .groups
+            .iter()
+            .map(|(domain, group)| (*domain, group.len()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Agent and session nodes early; every edge (a
+                // `SESSION_OF` can start at a late `AgentRun`) and the run
+                // go with the rest of agent memory.
+                (IngestDomain::AgentSessions, 2),
+                (IngestDomain::Artifact, 1),
+                (IngestDomain::AgentMemory, 3),
+            ]
+        );
+        assert_eq!(IngestDomain::AgentSessions.as_str(), "agent_memory");
+        assert_eq!(IngestDomain::AgentSessions.group_name(), "agent_sessions");
+        assert_eq!(
+            domain_idempotency_key("k", IngestDomain::AgentSessions, 2),
+            "k:agent_sessions"
+        );
+        assert_eq!(
+            IngestDomain::of_id("agent_memory:v1:session"),
+            Some(IngestDomain::AgentMemory)
+        );
+    }
+
+    #[test]
+    fn group_records_by_domain_sends_code_first_and_agent_memory_late() {
+        let records = vec![
+            domain_probe_node("agent_memory:v1:obs"),
+            domain_probe_node("log:v1:line"),
+            domain_probe_node("codegraph:v12:b"),
+            domain_probe_node("verification:v1:run"),
+            domain_probe_node("codegraph:v12:a"),
+        ];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        let order: Vec<(IngestDomain, Vec<&str>)> = groups
+            .groups
+            .iter()
+            .map(|(domain, group)| (*domain, group.iter().map(|r| r.id()).collect()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // File order is kept within a domain.
+                (
+                    IngestDomain::Codegraph,
+                    vec!["codegraph:v12:b", "codegraph:v12:a"]
+                ),
+                (IngestDomain::Verification, vec!["verification:v1:run"]),
+                (IngestDomain::Log, vec!["log:v1:line"]),
+                (IngestDomain::AgentMemory, vec!["agent_memory:v1:obs"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_records_by_domain_keeps_edges_the_daemon_could_make_itself() {
+        // Review of #559: dropping such an edge client-side lost the
+        // criterion `EXTERNAL_HANDLE` edges that no node field regenerates,
+        // so every record is sent and the daemon decides, loudly.
+        let mut handle = GraphRecord::edge(
+            EdgeLabel::ExternalHandle,
+            "project:v1:criterion".to_owned(),
+            "project:v1:link".to_owned(),
+            None,
+            "external handle".to_owned(),
+        );
+        if let GraphRecord::Edge { id, .. } = &mut handle {
+            *id = "project:v1:handle".to_owned();
+        }
+        assert!(is_daemon_synthesized_project_edge(&handle));
+        let records = vec![domain_probe_node("project:v1:criterion"), handle];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        assert_eq!(groups.groups.len(), 1);
+        assert_eq!(groups.groups[0].0, IngestDomain::Project);
+        assert_eq!(groups.groups[0].1.len(), 2);
+    }
+
+    #[test]
+    fn group_records_by_domain_refuses_an_unknown_prefix_with_a_safe_id() {
+        let records = vec![
+            domain_probe_node("codegraph:v12:a"),
+            domain_probe_node("mystery:v1:\u{1b}[31mred"),
+        ];
+        let error = group_records_by_domain(&records).expect_err("unknown prefix");
+        assert_eq!(error.record_id, "mystery:v1:?[31mred");
+        assert!(
+            error
+                .to_string()
+                .contains("names no domain the daemon ingests")
+        );
+
+        let long = format!("mystery:{}", "x".repeat(500));
+        let error = group_records_by_domain(&[domain_probe_node(&long)]).expect_err("unknown");
+        assert!(error.record_id.ends_with("..."));
+        assert_eq!(error.record_id.chars().count(), 203);
+    }
+
+    #[test]
+    fn group_records_by_domain_of_nothing_is_empty() {
+        let groups = group_records_by_domain(&[]).expect("empty graph");
+        assert!(groups.groups.is_empty());
+    }
+
+    #[test]
+    fn domain_idempotency_key_keeps_a_single_domain_key_unchanged() {
+        assert_eq!(
+            domain_idempotency_key("k1", IngestDomain::AgentMemory, 1),
+            "k1"
+        );
+        assert_eq!(
+            domain_idempotency_key("k1", IngestDomain::AgentMemory, 2),
+            "k1:agent_memory"
+        );
+        assert_eq!(
+            domain_idempotency_key("k1:batch:3", IngestDomain::Log, 3),
+            "k1:batch:3:log"
+        );
+    }
+
+    #[test]
+    fn daemon_ingest_response_absorb_adds_counts_and_ands_idempotent() {
+        let mut total = DaemonIngestResponse::empty();
+        assert!(total.idempotent);
+        total.absorb(DaemonIngestResponse {
+            attempted: 2,
+            succeeded: 2,
+            failed: 0,
+            failures: Vec::new(),
+            record_ids: vec!["a".to_owned(), "b".to_owned()],
+            idempotent: true,
+            inserted: 1,
+            unchanged: 1,
+        });
+        total.absorb(DaemonIngestResponse {
+            attempted: 1,
+            succeeded: 0,
+            failed: 1,
+            failures: vec![DaemonIngestFailure {
+                record_id: "c".to_owned(),
+                message: "refused".to_owned(),
+            }],
+            record_ids: vec!["c".to_owned()],
+            idempotent: false,
+            inserted: 0,
+            unchanged: 0,
+        });
+        assert_eq!(
+            (
+                total.attempted,
+                total.succeeded,
+                total.failed,
+                total.inserted,
+                total.unchanged
+            ),
+            (3, 2, 1, 1, 1)
+        );
+        assert!(!total.idempotent);
+        // Bounded memory on the streamed path: no ID is kept.
+        assert!(total.record_ids.is_empty());
+        assert_eq!(total.failures.len(), 1);
     }
 }

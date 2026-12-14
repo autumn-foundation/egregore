@@ -29,10 +29,12 @@
 //! # Verification Trust Rule
 //!
 //! A `Verification` record is only emitted when a `Bash` tool call whose command
-//! matches a known-test-command pattern completes with `is_error: false`.
-//! Assistant prose alone (e.g. "Tests pass.") never promotes to a `Verification`
-//! record. The known-test-command pattern list is owned by engineering; see
-//! `TEST_COMMAND_PATTERNS` below.
+//! is a single known test command completes with `is_error: false`. A command
+//! whose exit status is not the test runner's (a pipeline, list, background job
+//! or substitution, such as `cargo test | tail`) never promotes. Assistant prose
+//! alone (e.g. "Tests pass.") never promotes to a `Verification` record. The
+//! classifier and its pattern list are shared by every transcript importer; see
+//! [`crate::test_command`].
 //!
 //! # Idempotency
 //!
@@ -54,6 +56,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use crate::test_command::is_test_command;
 use crate::{
     error::Result,
     ir::{
@@ -552,27 +555,6 @@ fn extract_file_path(tool_name: &str, input: &serde_json::Value) -> Option<Strin
 }
 
 // ── Command classification ────────────────────────────────────────────────────
-
-/// Known test command patterns (engineering-owned list per spec).
-const TEST_COMMAND_PATTERNS: &[&str] = &[
-    "pytest",
-    "python -m pytest",
-    "python3 -m pytest",
-    "cargo test",
-    "npm test",
-    "npm run test",
-    "go test",
-    "make test",
-    "./gradlew test",
-    "mvn test",
-];
-
-fn is_test_command(cmd: &str) -> bool {
-    let cmd = cmd.trim();
-    TEST_COMMAND_PATTERNS
-        .iter()
-        .any(|pat| cmd == *pat || cmd.starts_with(&format!("{pat} ")))
-}
 
 fn is_patch_command(cmd: &str) -> bool {
     let cmd = cmd.trim();
@@ -1654,6 +1636,7 @@ fn make_node(
         scan_coverage: None,
         history_replay_window: None,
         history_replay_tip: None,
+        history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
         producer: None,

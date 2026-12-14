@@ -27,6 +27,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::test_command::is_test_command;
 use crate::{
     error::Result,
     ir::{
@@ -938,19 +939,6 @@ fn is_patch_command(cmd: &str) -> bool {
         || cmd.contains("patch -p")
 }
 
-fn is_test_command(cmd: &str) -> bool {
-    let cmd = cmd.trim();
-    cmd.starts_with("pytest")
-        || cmd.starts_with("python -m pytest")
-        || cmd.starts_with("python3 -m pytest")
-        || cmd.starts_with("cargo test")
-        || cmd.starts_with("npm test")
-        || cmd.starts_with("go test")
-        || cmd.starts_with("make test")
-        || cmd.starts_with("./gradlew test")
-        || cmd.starts_with("mvn test")
-}
-
 fn extract_bash_command(content: &str) -> Option<String> {
     let start = content.find("```bash\n")?;
     let after = &content[start + 8..];
@@ -1178,6 +1166,7 @@ fn make_node(
         scan_coverage: None,
         history_replay_window: None,
         history_replay_tip: None,
+        history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
         producer: None,

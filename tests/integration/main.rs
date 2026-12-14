@@ -48,6 +48,7 @@ mod cross_file_constructs;
 mod daemon;
 mod decision_write;
 mod deep_syntax_scan;
+mod dependency_floors;
 mod deprecation_note_secret_truncation;
 mod deps;
 mod deterministic_scan;
@@ -72,11 +73,18 @@ mod feed_import;
 mod five_domain_context_join;
 mod forget;
 mod forget_repo;
+#[cfg(feature = "embedded-aletheiadb")]
+mod forget_repo_history_lanes;
 mod freshness;
 mod git_scope_scan;
 mod go_scan;
 mod graph_index;
+#[cfg(feature = "embedded-aletheiadb")]
+mod head_anchor_versions_558;
+#[cfg(feature = "embedded-aletheiadb")]
+mod head_anchored_span_529;
 mod history;
+mod history_deltas;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;
@@ -168,6 +176,7 @@ mod query_tx_delta;
 mod query_undocumented;
 mod query_unreferenced;
 mod query_unsafe_sites;
+mod rename_slips;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
 mod query_suppressions;
 // Appended (issue #265); kept at the end to minimize cross-lane merge conflicts.
@@ -216,6 +225,8 @@ mod session_retrospective;
 mod similar_symbols;
 mod store_contention;
 mod store_export;
+#[cfg(feature = "embedded-aletheiadb")]
+mod store_write_order;
 mod supersede_write;
 mod symbol_latency;
 mod symbol_metadata;
@@ -252,6 +263,7 @@ mod query_dead_code;
 // Appended (issue #196); kept at the end to minimize cross-lane merge conflicts.
 mod query_store_coverage;
 mod text_render_control_chars;
+mod transcript_test_verification;
 // Warden: credential URLs in scan-logs input must be redacted (database_url).
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.

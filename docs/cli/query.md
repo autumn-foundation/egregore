@@ -18,6 +18,7 @@ eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--f
 eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query load-bearing     --graph <PATH>    [--repo <SELECTOR>] [--by load|lines|bytes|symbols|fan-in] [--limit N] [--dependents-per-row N] [--at-head | --all-history] [--format json|text]
 eg query near-clones      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--families] [--limit N] [--at-head | --all-history] [--format json|text]
+eg query rename-slips     --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-tokens N] [--min-corroboration N] [--limit N] [--at-head | --all-history] [--format json|text]
 eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--tx-as-of <RFC3339>] [--format json|text]
 eg query semantic-context <QUERY> --data-dir <DIR> [--limit N] [--min-score F] [--repo <SELECTOR>]
 eg query semantic-memory <QUERY> --data-dir <DIR> [--limit N] [--repo <SELECTOR>] [--verified-only] [--format json|text]
@@ -253,6 +254,12 @@ Evidence-backed audit subcommands have their own pages:
   Type-2 copies; byte-identical pairs are counted, not listed. `--families`
   groups the pairs into clone families ranked by removable tokens and names
   each family's most divergent copy ([near-clones.md](near-clones.md)).
+- `eg query rename-slips` — point at the **identifier a copy-paste forgot to
+  rename** (CP-Miner style): in Rust functions with the same token shape, a
+  position where one copy breaks the renaming it follows everywhere else.
+  Role- and binding-aware, ranked by how many other copies corroborate it;
+  deliberate argument swaps are marked `reciprocal_token_index`
+  ([rename-slips.md](rename-slips.md)).
 - `eg query complexity` — rank Rust callable symbols by **deterministic
   structural complexity** (`1 + decision points` in the item's own body),
   highest first, for hotspot triage. A source-derived code fact, never agent
@@ -688,7 +695,8 @@ flag pair, and the per-category defaults — is documented once in
 - **`eg query subsystem`, `eg query symbol`, `eg query context`** are now
   **HEAD-anchored** by default too (issue #456): over a `scan-history` store they
   read the records current at each repository's stamped HEAD (a record removed
-  before HEAD no longer appears), disclosing `head_anchored` / `default` (or
+  before HEAD no longer appears, and a live record is listed once, at its HEAD
+  span, not once per commit it survived; issue #558), disclosing `head_anchored` / `default` (or
   `single_snapshot` over a snapshot-less store). Pass `--all-history` for the
   **union of all commit snapshots** (`union` / `explicit_flag`) — the pre-#456
   default — or `--at-head` to force the HEAD-anchored view explicitly. The two

@@ -254,13 +254,14 @@ pub(crate) fn query_symbol_tx_as_of(
                         let role_suffix = row
                             .role
                             .map_or(String::new(), |r| format!(" [{}]", r.as_str()));
-                        println!(
+                        text_line!(
                             "{} (Symbol) @ {path}:{line} tx={}{role_suffix}",
-                            row.name, row.transaction_time
+                            row.name,
+                            row.transaction_time
                         );
                     }
                     for diag in &envelope.diagnostics {
-                        println!("# {}: {}", diag.code, diag.message);
+                        text_line!("# {}: {}", diag.code, diag.message);
                     }
                 }
             }
@@ -400,7 +401,7 @@ fn print_symbol_tx_daemon_result(
                         .unwrap_or("");
                     let role_suffix = daemon_record_role(rec)
                         .map_or(String::new(), |r| format!(" [{}]", r.as_str()));
-                    println!("{name} (Symbol) @ {path} tx={tx}{role_suffix}");
+                    text_line!("{name} (Symbol) @ {path} tx={tx}{role_suffix}");
                 }
             }
             // Mirror the non-daemon text path: surface diagnostics so the
@@ -410,7 +411,7 @@ fn print_symbol_tx_daemon_result(
                 for diag in diags {
                     let code = diag.get("code").and_then(|v| v.as_str()).unwrap_or("");
                     let message = diag.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("# {code}: {message}");
+                    text_line!("# {code}: {message}");
                 }
             }
         }

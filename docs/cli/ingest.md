@@ -56,6 +56,58 @@ prepared node write carries the record's embedding vector exactly as the
 per-record write does, and matched-node embedding backfill runs in both
 paths.
 
+## The daemon adapter sends each record domain on its own (issue #559)
+
+The daemon checks every record of an ingest request against the one domain
+the request names (`codegraph`, `verification`, `artifact`, `project`,
+`semantic`, `log`, `agent_memory`, `user_context`). `eg ingest --adapter
+daemon` therefore splits its graph by the prefix of each record ID and sends
+one request per domain. Before issue #559 it sent every record as
+`codegraph`, so the daemon refused all output of `eg write …`, `eg
+scan-logs`, and the importers, and any mixed `eg export` dump.
+
+- **Send order.** `codegraph`; then the `Agent` and `AgentSession` nodes
+  of agent memory (domain `agent_memory`, key name `agent_sessions`),
+  because a `PatchArtifact` names its producer session (their edges go
+  with the rest of agent memory, since an importer's `SESSION_OF` edge
+  starts at an `AgentRun`);
+  then `verification`, `artifact`, `project`, `semantic`, `log`; then the
+  rest of `agent_memory`; then `user_context`. Agent memory cites the code
+  graph, verification evidence, and artifacts, so it goes after them: an
+  observation that cites a record of the same file finds its target already
+  written, wherever the two lines sit in the file. File order is kept
+  within a group. `eg write artifact` output (session plus artifact) goes
+  through as one file.
+- **Idempotency keys.** A graph of one domain is sent under the key of the
+  ingest unchanged, so a daemon receipt from before this change still
+  answers its retry. A graph of several domains sends each request under
+  `<key>:<group>`, for example `k1:agent_sessions` and `k1:artifact`. A
+  graph with any record outside the code graph never takes the batched
+  path (below): some domains check fields that name another record of the
+  same request (a project `Task` and its `ExternalLink`), which a batch
+  boundary could split, so it goes whole, one request per domain. A retry with the same key replays every
+  request and reports `idempotent: true` only when every one was a replay.
+- **An unknown domain.** A record whose ID names none of these domains is
+  refused before anything is sent, with
+  `record '<id>' has an ID that names no domain the daemon ingests` (the ID
+  control-sanitized and capped at 200 characters), exit 1.
+- **A refused record.** The domain whose request has a refused record ends
+  the ingest. Each refused record is printed, then one line
+  `not sent: <n> <domain> records, after a refused record` for each domain
+  after it, and the ingest exits 1. The domains before it stay written; a
+  retry with the same key replays them. A request the daemon refuses whole
+  (HTTP error) fails with `daemon ingest of <domain> records failed;
+  already written: <domains>`.
+- **Edges the daemon makes itself.** Every record of the file is sent. The
+  `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and `CLOSES_ACCEPTANCE_CRITERION`
+  edges that the importers write for an embedded store, and the evidence
+  edges an `eg export` dump carries next to their observation, collide with
+  the edges the daemon makes from node fields, so the daemon refuses such a
+  request (exit 1, nothing silently dropped). Routing those files through
+  the daemon is a follow-up.
+
+The summary adds up the counts of every request.
+
 ## Chunked ingest: the graph streams from disk (issue #519)
 
 An embedded ingest without `--embed` no longer reads the whole graph into
@@ -81,10 +133,43 @@ which stays correct for them:
 - a graph that carries checked cross-domain evidence citations, because the
   dangling-citation check below resolves them against the entire batch.
 
-`--embed`, the dry-run adapter, and the daemon adapter also keep the
-whole-batch path: embedding generation and the daemon request need every
-record at once. The price of streaming is time: the file is parsed once per
-pass.
+`--embed` and the dry-run adapter also keep the whole-batch path: embedding
+generation needs every record at once. The price of streaming is time: the
+file is parsed once per pass.
+
+### The daemon adapter sends bounded batches
+
+`eg ingest --adapter daemon` streams an eligible graph the same way. It sends
+the records in the same three passes, as daemon requests of at most 20,000
+records and about 8 MiB of JSONL each, so no request passes the daemon's
+32 MiB request limit (issue #513) and the client holds one batch at a time.
+All records of one ID go in the same batch, because the daemon checks
+duplicate IDs within a request. So a batch can pass its bound only by the
+records of its last ID.
+
+A graph that fits one request (20,000 records and 8 MiB) still goes whole
+under the key of the ingest, so a daemon receipt of an earlier whole ingest
+still answers its retry. A larger graph is batched as follows.
+
+The `Repository` nodes of the graph go first, in their own request, so the
+daemon checks the repository identity (the local-path guard) before it writes
+any other record of the graph. A graph with a tombstone goes in one request,
+because the daemon allows an identity migration only when the tombstone of
+the old `Repository` comes in the same request as the new one.
+
+Each batch carries its own idempotency key, `<key>:batch:<n>` from 0. No
+batch reuses the key of the ingest itself, so a daemon that kept a receipt of
+a whole ingest under that key does not refuse a smaller payload as a reused
+key. A retry of the whole ingest with the same key is answered from the
+daemon's idempotency record of each batch, and reports `idempotent: true`
+only when every batch was a replay. A refused batch ends the ingest with
+`daemon ingest batch <n> failed`; the batches before it stay written, and a
+retry with the same key replays them.
+The summary adds up the counts of every batch. Each batch asks the daemon
+to defer its index persist, and the ingest asks for one checkpoint after
+the last batch, so the cost of a batch does not grow with every index of
+the store. A batch waits up to 600 s for its answer. An ineligible graph
+(above) still goes in one request.
 
 ## Sidecar index auto-build (issue #447)
 
@@ -304,6 +389,42 @@ For `--adapter daemon` the flag is forwarded to the daemon in the ingest
 request (`dangling_citation_policy` payload field; unknown values are a 400).
 The offline `eg write` step is unchanged: it cannot see the store, so
 enforcement lives at the ingest boundary, which can see both batch and store.
+
+## Inline evidence links become traversal edges (issue #550)
+
+`docs/schema/agent-memory.md` §5 stores every evidence link twice: inline, in
+the citing node's `evidence_links` array, and as a graph edge for the
+traversal lanes (`evidence-path`, `sessions`, `blind-spots`, `load-bearing`,
+`track-record`). Every adapter (dry-run, embedded, chunked, daemon) writes
+both. A batch from `eg write observation|decision|failure --out` carries only
+the inline links, so ingest builds the edge for each one, with the same ID,
+label, endpoints and confidence the daemon applier gives it, and an
+`as_of_commit` routes it to that commit's observation of the target. The
+same observation therefore stores the same graph whether it went through
+`eg write` + `eg ingest` or MCP `record_observation`.
+
+- The summary counts the built edges: an observation batch of 5 records with
+  one evidence target reports `attempted: 6`.
+- An edge the batch already carries (a daemon write, a re-ingested
+  `eg export`) is not built again, and re-ingesting is a no-op.
+- A quarantined citer gets no edge, and neither does a link whose target does
+  not resolve, as the daemon leaves out an unresolved link.
+- A link the daemon would refuse quarantines its citer before anything is
+  written, so the node and its edges land together or not at all:
+  `unresolved_evidence_commit` when `as_of_commit` names no observation of
+  the target in the batch or store, and `conflicting_evidence_links` when two
+  links map to one edge but disagree on confidence or `as_of_commit`. Both
+  diagnostics are JSON carrying only IDs, the relation and the commit, and
+  `--dangling-citation-policy reject-batch` fails the whole batch on either.
+- A link with no `as_of_commit` to a target held at several commits (a
+  scan-history store) is routed to the target's current observation, the
+  newest by `(valid_time, observed_at, git_commit)`, as the daemon routes it.
+  `eg write` has no commit flag, so this is how a CLI observation about a
+  symbol with history gets its edge.
+- Triple-only links (no `target_record_id`) get no edge at ingest: they name
+  no record, and only the daemon resolves the triple against the store.
+- Only `agent_memory:v1:` and `verification:v1:` nodes carry evidence links;
+  the project-only relations are written as project edges by their importers.
 
 ## Exit codes
 

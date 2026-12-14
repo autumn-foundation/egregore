@@ -78,6 +78,11 @@ fn start_daemon(data_dir: &Path) {
         .arg("start")
         .arg("--data-dir")
         .arg(data_dir)
+        // An ephemeral port, so this file's tests (and any other test that
+        // starts a daemon) can run in parallel instead of racing for the
+        // fixed default port.
+        .arg("--port")
+        .arg("0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -327,4 +332,79 @@ fn mcp_stdio_handshake_lists_tools_and_calls_symbol_context() {
     stop_daemon(&data_dir);
 
     assert!(test_result.is_ok(), "{}", test_result.unwrap_err());
+}
+
+/// Calls `record_decision` over the real stdio transport with one evidence
+/// target and returns the tool's decoded JSON payload.
+fn record_decision_over_stdio(data_dir: &Path, evidence: &Value) -> Result<Value, String> {
+    let mut child = spawn_mcp_server(data_dir);
+    let mut session = StdioSession::spawn(&mut child);
+    let result = (|| -> Result<Value, String> {
+        session.request(
+            "initialize",
+            &json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "eg-stdio-decision-test", "version": "0.0.0" },
+            }),
+        );
+        session.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        let call = session.request(
+            "tools/call",
+            &json!({
+                "name": "record_decision",
+                "arguments": {
+                    "agent_id": "ag",
+                    "agent_kind": "other",
+                    "session_id": "s1",
+                    "observed_at": "2026-02-01T00:00:00Z",
+                    "source_handle": SYMBOL_PATH,
+                    "confidence": 0.9,
+                    "evidence": [evidence],
+                    "decision_text": "cache stdio_smoke_probe",
+                    "rationale_summary": "hot path",
+                    "scope": "repo",
+                    "data_dir": data_dir.to_string_lossy(),
+                },
+            }),
+        );
+        let text = call["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| format!("tools/call result has no text content: {call}"))?;
+        serde_json::from_str(text)
+            .map_err(|e| format!("tools/call text content is not JSON: {e}; text={text}"))
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// Issue #549 regression: MCP `record_decision` citing a code-graph symbol
+/// (the default, `OBSERVES`) must round-trip through the daemon. Before the
+/// fix the daemon refused every such batch with "evidence link relation
+/// 'OBSERVES' requires an Observation source node, not Decision".
+#[test]
+fn mcp_stdio_record_decision_with_code_evidence_round_trips_through_daemon() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir: PathBuf = temp.path().join("store");
+    seed_store(&data_dir);
+    start_daemon(&data_dir);
+
+    let payload = record_decision_over_stdio(
+        &data_dir,
+        &json!({ "target_record_id": SYMBOL_ID, "target_domain": "codegraph" }),
+    );
+
+    stop_daemon(&data_dir);
+
+    let payload = payload.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        payload["ok"], true,
+        "record_decision with codegraph evidence must succeed, got {payload}"
+    );
+    let record_id = payload["record_id"].as_str().unwrap_or_default();
+    assert!(
+        record_id.starts_with("agent_memory:v1:"),
+        "record_decision must return the stored Decision id, got {payload}"
+    );
 }

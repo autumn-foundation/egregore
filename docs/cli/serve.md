@@ -160,6 +160,14 @@ A run:
 3. Sends only the lines that are new since the last output to the daemon,
    with `eg ingest --adapter daemon` as agent `zerg-feed`. Lines are sorted
    and deterministic, so the set difference is exactly the new records.
+   The difference streams from disk: the run keeps a 32-byte digest of each
+   line of the last output, never the text, and writes the new lines to a
+   delta file. The ingest sends that file in bounded batches (see
+   [`ingest.md`](ingest.md)), so the memory of a step grows with its line
+   count, not with the size of the history. When a force push restarts the
+   steps, the last output is kept as `<repo>.history.old.jsonl` until the
+   first new step has used it as its base, so that step sends only lines
+   that are new.
 
 `git_authorization` reaches git through `GIT_CONFIG_*` environment
 variables only. It is never on a command line, in a file, or in a status
@@ -273,6 +281,29 @@ A batch goes to the daemon one domain at a time, in a fixed order, under
 agent `zerg-feed`. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK`
 and `CLOSES_ACCEPTANCE_CRITERION` edges of project records itself, so the
 feed leaves those edges out of the batch.
+
+A domain goes in one daemon request when it can. It is split into several
+requests (issue #515) when it passes 20,000 records or 8 MiB of JSONL
+(the daemon refuses a request over 32 MiB), or when it holds two records
+with one key, such as two revisions of one task in a project file
+(`docs/schema/local-project-jsonl.md`). The split keeps the outcome of one
+whole request:
+
+- Every revision of a record goes in its own request, in file order, so the
+  store keeps each revision at its `valid_time` and the last one is current.
+- Every record that a record names (an edge endpoint, an evidence-link
+  target, the task of a criterion: any field that holds the ID of another
+  record of the domain) goes in the same or an earlier request.
+- A tombstone goes after every write of the record it deletes.
+- A single record over 8 MiB goes alone.
+
+One request keeps the key `<key>:<domain>`; split requests take
+`<key>:<domain>:batch:<n>` from 0, defer their index persist, and the feed
+asks the daemon for one checkpoint after the last. The same split covers
+`POST /feed/github`, whose import has no size bound of its own. A refused
+request ends the batch with `502 feed_failed` (`... in request <n> of <m>`);
+the requests before it stay written, as earlier domains of a batch always
+did, and a batch sent again writes the same records.
 
 A run line and a post line make the same records each time, so a batch
 sent twice writes nothing new. Lines of one batch that share a record,
