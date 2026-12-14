@@ -3400,13 +3400,15 @@ fn restated_synthesized_edge_ids<'a>(
     submitted: &'a [GraphRecord],
     synthesized: &[GraphRecord],
 ) -> WriteResult<BTreeSet<&'a str>> {
-    let by_id: BTreeMap<&str, &GraphRecord> = submitted
-        .iter()
-        .map(|record| (record.id(), record))
-        .collect();
+    let by_id: BTreeMap<&str, &GraphRecord> =
+        synthesized.iter().map(|edge| (edge.id(), edge)).collect();
     let mut restated = BTreeSet::new();
-    for edge in synthesized {
-        let Some((&id, &record)) = by_id.get_key_value(edge.id()) else {
+    // Every submitted record is compared, not one per ID: a request may hold
+    // several edge records under one ID (temporal versions), and each must
+    // be the same edge for the ID to be dropped as restated.
+    for record in submitted {
+        let id = record.id();
+        let Some(&edge) = by_id.get(id) else {
             continue;
         };
         if edge_fact(record) != edge_fact(edge) {
@@ -19866,6 +19868,25 @@ mod tests {
                 error
                     .message
                     .contains("conflicts with a submitted record that is not the same edge"),
+                "{}",
+                error.message
+            );
+        }
+
+        // A conflicting edge next to a matching restatement under one ID is
+        // still a conflict, in either order (Codex review of #597).
+        let mut conflicting = synthesized.clone();
+        if let GraphRecord::Edge { confidence, .. } = &mut conflicting {
+            *confidence = Some("0.5".to_owned());
+        }
+        for pair in [
+            [conflicting.clone(), restated.clone()],
+            [restated.clone(), conflicting],
+        ] {
+            let error = restated_synthesized_edge_ids(&pair, std::slice::from_ref(&synthesized))
+                .expect_err("a conflict beside a restatement is still a conflict");
+            assert!(
+                error.message.contains("not the same edge"),
                 "{}",
                 error.message
             );
