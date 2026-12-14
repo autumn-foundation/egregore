@@ -53,6 +53,7 @@ fn a_bad_batch_writes_no_output_and_names_its_line() {
 const SPAN: &str = r#"{"format":"span-rollup/1","service":"littleguy","revision":"0c039b0e5a1f4b8f0d6a2c9e7b1d3f5a8c0e2d4b","name":"execute_tool {name}","code":{"path":"crates/littleguy/src/tools/run.rs","line":88},"hour":"2026-12-13T22:00:00Z","count":3,"errors":1,"error_kinds":["timeout"],"p50_us":900,"p95_us":4000,"max_us":4100,"histogram":{"base_us":1,"counts":[[9,2],[11,1]]},"exemplars":["4bf92f3577b34da6a3ce929d0e0e4736"],"agents":["vesper"]}"#;
 
 #[test]
+#[cfg(feature = "embedded-aletheiadb")]
 fn a_span_batch_imports_and_round_trips_through_the_store() {
     let dir = tempfile::tempdir().expect("temp dir");
     let input = dir.path().join("spans.jsonl");
