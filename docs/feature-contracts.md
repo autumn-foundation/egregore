@@ -1601,6 +1601,17 @@ store snapshot as the records: one store copy and one engine open per answer
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
+### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
+
+`eg query symbols <PATTERN>` used to list every commit version of every
+matching symbol over a `scan-history` store, deleted ones as if live, so the
+first row could cite a stale span. It now follows `eg query symbol`: HEAD-anchored
+by default (one HEAD row per live symbol), each removed match once after the live
+rows as a `status: "deleted"` row with the same `deletion` object, `--all-history`
+for the every-version union, `--at-head` to make the default explicit, and
+`corpus_mode` disclosed on every row. Identical on `--graph` and `--data-dir`.
+See `docs/cli/query.md` § `eg query symbols`.
+
 ### `eg query lifeline` (#96, #215)
 
 `eg query lifeline <symbol>` returns one symbol's chronologically ordered lifecycle events

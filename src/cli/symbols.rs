@@ -313,13 +313,34 @@ fn push_deleted_symbol_rows<'a>(
     index: &'a query::RepositoryIndex,
     corpus_mode: query::CorpusMode,
 ) {
+    push_deleted_symbol_rows_matching(
+        results,
+        all_records,
+        retired_nodes,
+        |n| n == name,
+        index,
+        corpus_mode,
+    );
+}
+
+/// The predicate form of [`push_deleted_symbol_rows`], shared with the
+/// partial-name `eg query symbols` lane (issue #585).
+fn push_deleted_symbol_rows_matching<'a>(
+    results: &mut Vec<SymbolResult<'a>>,
+    all_records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
+    matches: impl Fn(&str) -> bool,
+    index: &'a query::RepositoryIndex,
+    corpus_mode: query::CorpusMode,
+) {
     if matches!(corpus_mode, query::CorpusMode::Union) {
         return;
     }
     let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);
     let live: std::collections::HashSet<&str> = results.iter().map(|r| r.record_id).collect();
     let deleted_ids = current_deleted_ids(all_records);
-    for deleted in query::deleted_symbols_named(all_records, retired_nodes, name, index, committed)
+    for deleted in
+        query::deleted_symbols_matching(all_records, retired_nodes, &matches, index, committed)
     {
         if live.contains(deleted.record.id()) {
             continue;
@@ -553,18 +574,32 @@ pub(crate) fn symbol_row<'a>(
 /// pattern against the structural store — no embedding model required.
 ///
 /// Only `Symbol` node names are searched, so comments, string literals, and
-/// doc text can never produce a match. Tombstoned current-state symbols are
-/// excluded (parity with `file_defines`). Output is deterministic and
-/// byte-stable: rows are sorted by `(repo_relative_path, span.start_line,
-/// record_id)`.
-pub(crate) fn query_symbols_matching(
-    records: &[GraphRecord],
+/// doc text can never produce a match. Output is deterministic and
+/// byte-stable: live rows sorted by `(repo_relative_path, span.start_line,
+/// record_id)`, then deleted rows in the same order.
+///
+/// Corpus (issue #585, parity with `eg query symbol`, issue #456): `records`
+/// is the corpus slice the caller resolved — over a `scan-history` store the
+/// HEAD-anchored view by default (one HEAD row per live symbol), the full
+/// union under `--all-history`. A matching symbol the current code no longer
+/// has is never listed as live: it comes back once, after the live rows, as a
+/// `status: "deleted"` row with a `deletion` basis. `all_records` is the whole
+/// store (the corpus slice is exactly what drops a deleted symbol) and
+/// `retired_nodes` the retired code nodes an embedded store's serving read
+/// drops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_symbols_matching<'a>(
+    records: &'a [GraphRecord],
+    all_records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
     pattern: &str,
     case_insensitive: bool,
     format: OutputFormat,
-    index: &query::RepositoryIndex,
+    index: &'a query::RepositoryIndex,
     selected_repo: Option<&str>,
     package: Option<&str>,
+    corpus_mode: query::CorpusMode,
+    corpus_mode_source: query::CorpusModeSource,
 ) -> Result<()> {
     let deleted = current_deleted_ids(records);
     // Issue #472: targets of ACTIVE repository-eviction tombstones are suppressed
@@ -605,6 +640,14 @@ pub(crate) fn query_symbols_matching(
         })
         .filter_map(|r| symbol_row(r, index, records, &deleted))
         .collect();
+    push_deleted_symbol_rows_matching(
+        &mut results,
+        all_records,
+        retired_nodes,
+        |name| query::symbol_name_matches(pattern, name, case_insensitive),
+        index,
+        corpus_mode,
+    );
     if let Some(repo) = selected_repo {
         results.retain(|r| r.repository_id == Some(repo));
     }
@@ -615,13 +658,16 @@ pub(crate) fn query_symbols_matching(
         std::process::exit(2);
     }
 
+    // Live rows first, in their established order; deleted rows after them.
     results.sort_by_key(|r| {
         (
+            r.status.is_some(),
             r.repo_relative_path,
             r.span.map(|s| s.start_line),
             r.record_id,
         )
     });
+    stamp_symbol_corpus(&mut results, corpus_mode, corpus_mode_source);
     for result in &results {
         print_result(result, format)?;
     }
