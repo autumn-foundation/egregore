@@ -654,8 +654,17 @@ fn record_owners(records: &[GraphRecord]) -> HashMap<String, String> {
 /// with no delta-marked `Commit` node is returned as is.
 #[must_use]
 pub fn materialize(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    materialize_indexed(records)
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect()
+}
+
+/// [`materialize`], with each output record paired with the index of the
+/// stored record it was rebuilt from.
+fn materialize_indexed(records: Vec<GraphRecord>) -> Vec<(usize, GraphRecord)> {
     let Some(chains) = Chains::build(&records) else {
-        return records;
+        return records.into_iter().enumerate().collect();
     };
     let children = chains.children();
     // Commits each routed record is part of, in visit order.
@@ -691,25 +700,29 @@ pub fn materialize(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
     for (index, record) in records.into_iter().enumerate() {
         let tags = &copies[index];
         if !chains.is_routed[index] || tags.is_empty() {
-            output.push(record);
+            output.push((index, record));
             continue;
         }
         if tags
             .iter()
             .any(|&tag| !visited.get(tag as usize).copied().unwrap_or(false))
         {
-            output.push(record);
+            output.push((index, record));
             continue;
         }
         let (last, rest) = tags.split_last().unwrap_or((&tags[0], &[]));
         for &tag in rest {
-            output.push(
+            output.push((
+                index,
                 record
                     .clone()
                     .with_temporal(chains.nodes[tag as usize].temporal.clone()),
-            );
+            ));
         }
-        output.push(record.with_temporal(chains.nodes[*last as usize].temporal.clone()));
+        output.push((
+            index,
+            record.with_temporal(chains.nodes[*last as usize].temporal.clone()),
+        ));
     }
     output
 }
@@ -737,13 +750,17 @@ pub fn materialize_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> 
 
 /// [`materialize`] for a store read.
 ///
-/// Every rebuilt chain record is put in canonical graph-file order (sorted
-/// by serialized line), nodes where the first chain node stood and edges
-/// where the first chain edge stood, while every other record keeps its
-/// place. A lane that breaks ties by input
-/// order therefore picks among a commit's copies exactly as it does over the
-/// `--graph` file, so the two transports agree. A graph with no delta marker
-/// is returned as is.
+/// The store returns code nodes, then code edges, each in write order. The
+/// stored chain records form runs in each of the two streams, split where
+/// another version of a chain record's ID was written between them (a plain
+/// `eg scan` ingested between two history replays). Each rebuilt chain record goes to a run: the last run
+/// holding a stored record of its own commit, or else the run of the stored
+/// record it was rebuilt from. Each run is put in canonical graph-file order
+/// (sorted by serialized line) at its own place, and every other record
+/// keeps its place. So a lane that breaks ties by input order picks among a
+/// commit's copies exactly as it does over the `--graph` file, and a keep-last
+/// lane still sees a later replay after an earlier scan. A graph with no delta
+/// marker is returned as is.
 #[must_use]
 pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
     let chain_shas: HashSet<String> = records
@@ -754,51 +771,83 @@ pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord>
     if chain_shas.is_empty() {
         return records;
     }
-    let materialized = materialize(records);
     let is_chain =
         |record: &GraphRecord| record_commit(record).is_some_and(|sha| chain_shas.contains(sha));
-    let sorted = |records: Vec<GraphRecord>| {
-        let mut keyed: Vec<(String, GraphRecord)> = records
-            .into_iter()
-            .map(|record| (serde_json::to_string(&record).unwrap_or_default(), record))
-            .collect();
-        keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        keyed.into_iter().map(|(_, record)| record)
-    };
-    let mut chain_nodes = Vec::new();
-    let mut chain_edges = Vec::new();
-    // Slot markers: where the sorted chain nodes / edges go.
-    let mut layout: Vec<Option<GraphRecord>> = Vec::with_capacity(materialized.len());
-    let (mut node_slot, mut edge_slot) = (None, None);
-    for record in materialized {
-        if is_chain(&record) {
-            if matches!(record, GraphRecord::Edge { .. }) {
-                edge_slot.get_or_insert(layout.len());
-                if edge_slot == Some(layout.len()) {
-                    layout.push(None);
-                }
-                chain_edges.push(record);
-            } else {
-                node_slot.get_or_insert(layout.len());
-                if node_slot == Some(layout.len()) {
-                    layout.push(None);
-                }
-                chain_nodes.push(record);
+    let is_edge = |record: &GraphRecord| matches!(record, GraphRecord::Edge { .. });
+
+    // Runs of stored chain records, per stream (false: nodes, true: edges),
+    // split by a stored non-chain record that shares an ID with a chain
+    // record: another version of a code record (a plain scan) written
+    // between two replays. Other records (a replay's own unstamped
+    // `Repository CONTAINS Commit` edges, project records) keep their place
+    // without splitting a run. `run_of[index]` is the run a stored chain
+    // record belongs to; runs are numbered across both streams.
+    let chain_ids: HashSet<&str> = records
+        .iter()
+        .filter(|record| is_chain(record))
+        .map(GraphRecord::id)
+        .collect();
+    let mut boundary = vec![false; records.len()];
+    for (index, record) in records.iter().enumerate() {
+        boundary[index] = !is_chain(record) && chain_ids.contains(record.id());
+    }
+    drop(chain_ids);
+    let mut run_of: Vec<Option<usize>> = vec![None; records.len()];
+    let mut run_count = 0usize;
+    let mut open_run: [Option<usize>; 2] = [None, None];
+    // Last run holding a stored record of each commit, per stream.
+    let mut commit_run: HashMap<(bool, String), usize> = HashMap::new();
+    for (index, record) in records.iter().enumerate() {
+        let stream = usize::from(is_edge(record));
+        if is_chain(record) {
+            let run = *open_run[stream].get_or_insert_with(|| {
+                run_count += 1;
+                run_count - 1
+            });
+            run_of[index] = Some(run);
+            if let Some(sha) = record_commit(record) {
+                let entry = commit_run
+                    .entry((stream == 1, sha.to_owned()))
+                    .or_insert(run);
+                *entry = (*entry).max(run);
             }
-        } else {
-            layout.push(Some(record));
+        } else if boundary[index] {
+            open_run[stream] = None;
         }
     }
-    let mut chain_nodes = Some(sorted(chain_nodes));
-    let mut chain_edges = Some(sorted(chain_edges));
+
+    let materialized = materialize_indexed(records);
+    // Where each run goes: the place of its first stored record.
+    let mut runs: Vec<Vec<GraphRecord>> = vec![Vec::new(); run_count];
+    let mut layout: Vec<Result<GraphRecord, usize>> = Vec::with_capacity(materialized.len());
+    let mut placed = vec![false; run_count];
+    for (origin, record) in materialized {
+        let Some(origin_run) = run_of[origin].filter(|_| is_chain(&record)) else {
+            layout.push(Ok(record));
+            continue;
+        };
+        if !placed[origin_run] {
+            placed[origin_run] = true;
+            layout.push(Err(origin_run));
+        }
+        let run = record_commit(&record)
+            .and_then(|sha| commit_run.get(&(is_edge(&record), sha.to_owned())))
+            .copied()
+            .unwrap_or(origin_run);
+        runs[run].push(record);
+    }
     let mut output = Vec::with_capacity(layout.len());
-    for (slot, record) in layout.into_iter().enumerate() {
-        match record {
-            Some(record) => output.push(record),
-            None if Some(slot) == node_slot => {
-                output.extend(chain_nodes.take().into_iter().flatten());
+    for slot in layout {
+        match slot {
+            Ok(record) => output.push(record),
+            Err(run) => {
+                let mut keyed: Vec<(String, GraphRecord)> = std::mem::take(&mut runs[run])
+                    .into_iter()
+                    .map(|record| (serde_json::to_string(&record).unwrap_or_default(), record))
+                    .collect();
+                keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                output.extend(keyed.into_iter().map(|(_, record)| record));
             }
-            None => output.extend(chain_edges.take().into_iter().flatten()),
         }
     }
     output

@@ -771,3 +771,75 @@ fn a_resume_leaves_another_repositorys_records_at_the_new_sha_alone() {
             .all(|record| record_commit(record) == Some(tip))
     );
 }
+
+/// Codex review on upstream PR 581 (P2): a store that ingested a history
+/// replay, then a plain scan, then a resumed replay must keep the resumed
+/// commits (and the copies carried to them) after the scan, so a keep-last
+/// lane picks the later replay's state.
+#[test]
+fn store_order_keeps_a_later_replay_after_an_intervening_scan() {
+    let commits = history(REPO, &sample_trees());
+    let mut encoder = DeltaEncoder::new();
+    let mut stored = Vec::new();
+    let scan = GraphRecord::node(
+        "sym:a".to_owned(),
+        NodeKind::Symbol,
+        Some("src/lib.rs".to_owned()),
+        None,
+        Some("a".to_owned()),
+        "fn a stale-scan".to_owned(),
+    );
+    let scan_edge = GraphRecord::edge(
+        EdgeLabel::Calls,
+        "sym:a".to_owned(),
+        "sym:b".to_owned(),
+        Some("1.0".to_owned()),
+        "a calls b".to_owned(),
+    );
+    for (index, commit) in commits.iter().enumerate() {
+        if index == 3 {
+            stored.push(scan.clone());
+            stored.push(scan_edge.clone());
+        }
+        stored.extend(encoder.encode_commit(&commit.sha, commit.records.clone()));
+    }
+    // The store's shape: nodes then edges, each in write order.
+    let (nodes, edges): (Vec<GraphRecord>, Vec<GraphRecord>) = stored
+        .into_iter()
+        .partition(|record| !matches!(record, GraphRecord::Edge { .. }));
+    let mut records = nodes;
+    records.extend(edges);
+
+    let out = materialize_in_store_order(records.clone());
+    assert_eq!(canonical(&out), canonical(&materialize(records)));
+    let position = |pred: &dyn Fn(&GraphRecord) -> bool| -> Vec<usize> {
+        out.iter()
+            .enumerate()
+            .filter(|(_, record)| pred(record))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let later: BTreeSet<&str> = commits[3..].iter().map(|c| c.sha.as_str()).collect();
+    let earlier: BTreeSet<&str> = commits[..3].iter().map(|c| c.sha.as_str()).collect();
+    for (scan_record, is_edge) in [(&scan, false), (&scan_edge, true)] {
+        let scan_at = position(&|record| record == scan_record)[0];
+        let same = |record: &GraphRecord, shas: &BTreeSet<&str>| {
+            record.id() == scan_record.id()
+                && matches!(record, GraphRecord::Edge { .. }) == is_edge
+                && record_commit(record).is_some_and(|sha| shas.contains(sha))
+        };
+        let after = position(&|record| same(record, &later));
+        let before = position(&|record| same(record, &earlier));
+        assert!(!after.is_empty() && !before.is_empty());
+        assert!(
+            after.iter().all(|&index| index > scan_at),
+            "{}: later replay copies follow the scan",
+            scan_record.id()
+        );
+        assert!(
+            before.iter().all(|&index| index < scan_at),
+            "{}: earlier replay copies precede the scan",
+            scan_record.id()
+        );
+    }
+}
