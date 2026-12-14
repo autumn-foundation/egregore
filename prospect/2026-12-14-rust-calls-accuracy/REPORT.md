@@ -77,7 +77,7 @@ A type-checked import is not yet justified by these numbers.
 
 **Shelf with trigger:** re-run `run_v2.sh` unchanged (same corpora, same lines) when the resolver
 stops labeling non-`self` receiver method calls `resolved` on a unique name match. If the 97%
-false-positive class were removed outright, regex/http/bytes precision would be ~0.99; that is an
+false-positive class were removed outright (and every correct edge kept), regex/http/bytes precision would be 0.98–0.99; that is an
 extrapolation, not a measurement, and is why the re-run is the trigger.
 
 ## 🔬 Reproduce
