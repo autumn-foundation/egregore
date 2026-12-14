@@ -46,10 +46,12 @@
 //!
 //! # Verification Trust Rule
 //!
-//! A `Verification` record is only emitted when a tool call whose command matches a
-//! known-test-command pattern returns exit code 0. Assistant prose alone (e.g.
-//! "tests pass") never promotes to a `Verification` record. The known-test-command
-//! pattern list is owned by engineering; see `TEST_COMMAND_PATTERNS` below.
+//! A `Verification` record is only emitted when a tool call whose command is a
+//! single known test command returns exit code 0. A command whose exit status is
+//! not the test runner's (a pipeline, list, background job or substitution) never
+//! promotes. Assistant prose alone (e.g. "tests pass") never promotes to a
+//! `Verification` record. The classifier and its pattern list are shared by every
+//! transcript importer; see [`crate::test_command`].
 //!
 //! # Upgrade Contract
 //!
@@ -64,6 +66,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::test_command::is_test_command;
 use crate::{
     error::Result,
     ir::{
@@ -412,27 +415,6 @@ fn extract_cmd_parts(arguments: &str) -> Vec<String> {
 }
 
 // ── Command classification ────────────────────────────────────────────────────
-
-/// Known test command patterns (engineering-owned list per spec).
-const TEST_COMMAND_PATTERNS: &[&str] = &[
-    "pytest",
-    "python -m pytest",
-    "python3 -m pytest",
-    "cargo test",
-    "npm test",
-    "npm run test",
-    "go test",
-    "make test",
-    "./gradlew test",
-    "mvn test",
-];
-
-fn is_test_command(cmd: &str) -> bool {
-    let cmd = cmd.trim();
-    TEST_COMMAND_PATTERNS
-        .iter()
-        .any(|pat| cmd == *pat || cmd.starts_with(&format!("{pat} ")))
-}
 
 fn is_patch_command_parts(parts: &[String]) -> bool {
     let first = parts.first().map_or("", String::as_str);

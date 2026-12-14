@@ -42,6 +42,17 @@ const LAUNDERED_COMMANDS: &[&str] = &[
 /// The failing test output every laundered run prints.
 const FAILING_OUTPUT: &str = "test result: FAILED. 4 passed; 1 failed; 0 ignored";
 
+/// One JSON value per line, each newline-terminated.
+fn to_jsonl(lines: &[Value]) -> String {
+    let mut out = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
 /// A Claude Code transcript whose only test run is `command`, reported by the
 /// harness as successful (`is_error: false`) with failing test output.
 fn claude_code_transcript(command: &str, output: &str) -> String {
@@ -51,7 +62,7 @@ fn claude_code_transcript(command: &str, output: &str) -> String {
         json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b1","content":[{"type":"text","text":output}],"is_error":false}]},"timestamp":"2025-01-01T00:00:02Z","session_id":"sess_warden"}),
         json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Tests pass."}]},"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"timestamp":"2025-01-01T00:00:03Z","session_id":"sess_warden"}),
     ];
-    lines.iter().map(|l| format!("{l}\n")).collect()
+    to_jsonl(&lines)
 }
 
 /// An Antigravity transcript whose only test run is `command`, completed
@@ -63,7 +74,7 @@ fn antigravity_transcript(command: &str, output: &str) -> String {
         json!({"step_index":2,"source":"MODEL","type":"RUN_COMMAND","status":"DONE","created_at":"2026-06-23T18:28:56Z","content":output}),
         json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-23T18:28:57Z","content":"All tests passed."}),
     ];
-    lines.iter().map(|l| format!("{l}\n")).collect()
+    to_jsonl(&lines)
 }
 
 /// Runs `egregore <import_cmd> <transcript> --out <graph>` and returns the
