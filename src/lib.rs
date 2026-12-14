@@ -13,6 +13,8 @@ pub mod antigravity;
 /// Criterion benchmark capture as verification-domain `BenchmarkRun` records
 /// (issue #237).
 pub mod bench_capture;
+/// Quiet exit when a downstream reader closes stdout early (`eg … | head`).
+pub mod broken_pipe;
 /// Evidence bundle export, verification, and inspection (issue #68).
 pub mod bundle;
 /// Citation-completeness audit over public query workflows (issue #65).

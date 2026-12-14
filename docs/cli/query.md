@@ -454,6 +454,7 @@ ingested store, no project config. See [query-lanes.md](query-lanes.md).
 | `0` | At least one result was found and printed. |
 | `1` | An error occurred (missing file, malformed JSONL, ambiguous commit prefix, unknown/ambiguous repository selector, ambiguous unscoped repository collision). A single-line message is written to stderr. No partial JSON appears on stdout. |
 | `2` | No match found. A single-line message is written to stderr. Stdout is empty. (Exception: `eg query resolve` reports a dangling handle as a structured `dangling_handle` JSON envelope on stdout — see the read-back citation contract below.) |
+| `141` | Stdout's reader closed early (`eg query … \| head`). Nothing is written to stderr; the rows the reader took were already printed. Applies to every `eg`/`egregore` command (`src/broken_pipe.rs`). |
 
 ## Read-back citation contract (`eg query resolve`, issue #160)
 

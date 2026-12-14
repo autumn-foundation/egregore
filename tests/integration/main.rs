@@ -23,6 +23,7 @@ mod author_attribution_doc;
 mod autoindex;
 mod blast_radius;
 mod brief;
+mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
 mod capture_bench;
