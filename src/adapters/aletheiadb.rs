@@ -1242,7 +1242,9 @@ impl EmbeddedAletheiaSink {
     /// Returns the latest observation of each node (by `codegraph_id`), all
     /// tombstones, and all edges (deduplicated by `codegraph_id`). The result
     /// mirrors a JSONL graph slice and can be passed directly to the CLI query
-    /// helpers.
+    /// helpers: code nodes and edges each come back in write (`egregore_seq`)
+    /// order, so a keep-last consumer picks the same version of an ID as it
+    /// would over the append-ordered JSONL.
     ///
     /// # Errors
     ///
@@ -1307,6 +1309,14 @@ impl EmbeddedAletheiaSink {
             records.push(self.read_node_record(&record_id, node_id)?);
         }
 
+        // Code nodes, temporal and non-temporal together, in WRITE order
+        // (issue #558 follow-up). A keep-last consumer (the HEAD-anchored
+        // view, `query symbol`) decides which version of a stable ID speaks
+        // for it by input order, exactly as over the append-ordered JSONL
+        // graph. Emitting every temporal observation before every
+        // non-temporal node made an unstamped `eg scan` ingested BEFORE a
+        // `scan-history` replay win over the later HEAD observation.
+        let mut code_nodes: Vec<(u64, ::aletheiadb::NodeId, &str)> = Vec::new();
         // Temporal observations: include ALL commit snapshots even for tombstoned records so
         // that `--at <commit>` queries can resolve past state after a deletion.
         for (record_id, commits) in &self.node_lookup.by_commit {
@@ -1314,7 +1324,8 @@ impl EmbeddedAletheiaSink {
                 if emitted_project_node_ids.contains(&candidate.storage_id) {
                     continue;
                 }
-                records.push(self.read_node_record(record_id, candidate.storage_id)?);
+                let seq = self.node_write_seq("read_all_records", candidate.storage_id)?;
+                code_nodes.push((seq, candidate.storage_id, record_id.as_str()));
             }
         }
 
@@ -1326,6 +1337,15 @@ impl EmbeddedAletheiaSink {
             if emitted_project_node_ids.contains(&node_id) {
                 continue;
             }
+            let seq = self.node_write_seq("read_all_records", node_id)?;
+            code_nodes.push((seq, node_id, record_id.as_str()));
+        }
+        // Ascending write sequence. Legacy nodes predating it read as 0 and
+        // order among themselves by storage id, which the store assigns in
+        // write order, so the tie-break is deterministic and still a write
+        // order.
+        code_nodes.sort_by_key(|&(seq, node_id, _)| (seq, node_id));
+        for (_, node_id, record_id) in code_nodes {
             records.push(self.read_node_record(record_id, node_id)?);
         }
 
@@ -1450,13 +1470,36 @@ impl EmbeddedAletheiaSink {
                 }
             }
         }
-        Ok(edge_emit_order
+        // Emit in WRITE order (issue #558 follow-up), as the nodes are: a
+        // keep-last consumer must see a later write of an edge ID after an
+        // earlier one, as it does over the append-ordered JSONL graph.
+        // Legacy edges without a sequence read as 0 and order among
+        // themselves by the write-ordered `EdgeId`.
+        let mut ordered: Vec<(u64, ::aletheiadb::EdgeId, String)> = edge_emit_order
             .into_iter()
             .map(|key| {
-                let (_, edge_id) = latest_edges[&key];
-                (key.0, edge_id)
+                let (seq, edge_id) = latest_edges[&key];
+                (seq.unwrap_or(0), edge_id, key.0)
             })
+            .collect();
+        ordered.sort_by_key(|&(seq, edge_id, _)| (seq, edge_id));
+        Ok(ordered
+            .into_iter()
+            .map(|(_, edge_id, codegraph_id)| (codegraph_id, edge_id))
             .collect())
+    }
+
+    /// The `egregore_seq` write sequence of a physical node; legacy nodes
+    /// written before the sequence system read as 0.
+    fn node_write_seq(&self, operation: &str, node_id: ::aletheiadb::NodeId) -> AdapterResult<u64> {
+        let node = self
+            .view_node(node_id)
+            .map_err(|error| read_back_error(operation, error.to_string()))?;
+        Ok(
+            optional_str_property(operation, "egregore_seq", node.get_property("egregore_seq"))?
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0),
+        )
     }
 
     /// Maps each actively tombstoned record's stable ID to its attribution
