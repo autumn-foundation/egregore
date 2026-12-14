@@ -323,7 +323,7 @@ struct ExistingStoreState {
 /// the one-command equivalent of the documented multi-step sequence — then
 /// prints the bootstrap report. See the module docs for the exit-code
 /// contract.
-/// Stages 3-4 of the bootstrap: replay Git history read-only (best-effort),
+/// Stages 2-3 of the bootstrap: replay Git history read-only (best-effort),
 /// then ingest the history graph structurally. A failed history ingest is
 /// fatal like any required stage; a skipped or failed replay leaves the
 /// tree store queryable and is reported honestly.
@@ -338,9 +338,9 @@ fn run_history_stages(
     history_jsonl: &Path,
     head_sha: Option<&str>,
     stages: &mut Vec<StageReport>,
-    embed_plan: &mut EmbedPlan,
+    embed_plan: &EmbedPlan,
 ) -> Result<()> {
-    // Stage 3: Git history replay (best-effort). The `eg scan-history` lane
+    // Stage 2: Git history replay (best-effort). The `eg scan-history` lane
     // function reads Git objects read-only, so the working tree and Git state
     // are never mutated; a preflight failure (not a git repo, no history)
     // skips the stage with a recorded reason instead of failing the bootstrap.
@@ -378,19 +378,34 @@ fn run_history_stages(
         }
     };
 
-    // Stage 4: embedded ingest of the history graph (required when the replay
+    // Stage 3: embedded ingest of the history graph (required when the replay
     // produced one) — the in-process equivalent of the second `eg ingest`.
     // The history batch is structural by design: the manual sequence's second
     // ingest passes no `--embed`, so the embed plan stays `TreeEmbedded` (or
     // the recorded `Skip` when tree generation failed or was declined).
     if history_scanned {
         eprintln!("init: ingesting Git history…");
-        match ingest_graph_batch(history_jsonl, data_dir, "history", embed_plan) {
-            Ok(outcome) => stages.push(StageReport::completed_ingest(
-                "ingest_history",
-                outcome.attempted,
-                outcome.succeeded,
-            )),
+        // Structural by design, whatever the plan: the tree batch, ingested
+        // after this one, is the only one ever embedded.
+        let mut structural = EmbedPlan::TreeEmbedded;
+        match ingest_graph_batch(history_jsonl, data_dir, "history", &mut structural) {
+            Ok(outcome) => {
+                stages.push(StageReport::completed_ingest(
+                    "ingest_history",
+                    outcome.attempted,
+                    outcome.succeeded,
+                ));
+                // A full replay is a resume frontier: keep it beside the
+                // store so `eg refresh` appends new commits instead of
+                // replaying everything (a windowed replay is not one).
+                if scan_args.max_commits.is_none()
+                    && scan_args.since.is_none()
+                    && scan_args.from_rev.is_none()
+                    && scan_args.to_rev.is_none()
+                {
+                    super::refresh_history::keep_init_frontier(history_jsonl, data_dir);
+                }
+            }
             Err(error) => {
                 return fail_init(
                     &args.repo_path,
@@ -415,9 +430,10 @@ fn run_history_stages(
     Ok(())
 }
 
-/// Stages 1-2 of the bootstrap: scan the current tree, then ingest it
-/// (embedding by default). A failed required stage prints the partial report
-/// and returns the error (exit 1); the caller does not continue.
+/// Stage 1 of the bootstrap: scan the current tree. The tree ingest runs
+/// last ([`run_tree_ingest_stage`]). A failed required stage prints the
+/// partial report and returns the error (exit 1); the caller does not
+/// continue.
 #[cfg(feature = "embedded-aletheiadb")]
 #[allow(clippy::too_many_arguments)]
 fn run_tree_stages(
@@ -428,7 +444,7 @@ fn run_tree_stages(
     tree_jsonl: &Path,
     head_sha: Option<&str>,
     stages: &mut Vec<StageReport>,
-    embed_plan: &mut EmbedPlan,
+    embed_plan: &EmbedPlan,
 ) -> Result<()> {
     // Stage 1: current-tree scan (required). Calls the `eg scan` lane
     // function directly — same flags, same JSONL contract.
@@ -450,8 +466,26 @@ fn run_tree_stages(
     }
     let tree_records = count_jsonl_records(tree_jsonl)?;
     stages.push(StageReport::completed("scan_tree", tree_records));
+    Ok(())
+}
 
-    // Stage 2: embedded ingest of the tree (required), with embeddings by
+/// The tree ingest, run LAST, after the history stages: the history batch
+/// holds the HEAD commit's version of every record the tree batch also
+/// writes, and the newest write of an ID is what current-state reads
+/// answer. Ingesting the tree last keeps uncommitted edits ahead of the
+/// commit they edit (the order `eg refresh` uses too, ADR 0012).
+#[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_arguments)]
+fn run_tree_ingest_stage(
+    args: &InitArgs,
+    data_dir: &Path,
+    identity: &identity::RepositoryIdentity,
+    tree_jsonl: &Path,
+    head_sha: Option<&str>,
+    stages: &mut Vec<StageReport>,
+    embed_plan: &mut EmbedPlan,
+) -> Result<()> {
+    // Stage 4: embedded ingest of the tree (required), with embeddings by
     // default — the in-process equivalent of
     // `eg ingest <tree> --adapter embedded --data-dir <dir> --embed`.
     eprintln!("init: ingesting repository tree…");
@@ -463,7 +497,7 @@ fn run_tree_stages(
                 outcome.succeeded,
             ));
             // The tree batch is the only one ever embedded: the history batch
-            // below ingests structurally by design, mirroring the manual
+            // (ingested before it) is structural by design, mirroring the manual
             // sequence whose second `eg ingest` passes no `--embed`. A failed
             // tree-batch generation already recorded its own skip reason.
             if matches!(embed_plan, EmbedPlan::Attempt { .. }) {
@@ -564,6 +598,7 @@ fn probe_idempotency_and_refuse(
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
     if !args.repo_path.is_dir() {
         anyhow::bail!(
@@ -652,7 +687,7 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
         &tree_jsonl,
         head_sha.as_deref(),
         &mut stages,
-        &mut embed_plan,
+        &embed_plan,
     )?;
 
     run_history_stages(
@@ -662,6 +697,16 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
         &scan_args,
         &tree_jsonl,
         &history_jsonl,
+        head_sha.as_deref(),
+        &mut stages,
+        &embed_plan,
+    )?;
+
+    run_tree_ingest_stage(
+        args,
+        &data_dir,
+        &identity,
+        &tree_jsonl,
         head_sha.as_deref(),
         &mut stages,
         &mut embed_plan,
@@ -926,6 +971,21 @@ fn align_history_snapshot_to_tree(tree_jsonl: &Path, history_jsonl: &Path) -> Re
             _ => None,
         })
         .context("tree graph should stamp a source snapshot on its Repository record")?;
+    if align_history_snapshot(history_jsonl, &tree_snapshot)? == 0 {
+        anyhow::bail!("history graph contains no Repository record to align");
+    }
+    Ok(())
+}
+
+/// Rewrites every `Repository` record of the history graph at
+/// `history_jsonl` to carry `tree_snapshot`, in place, and answers how many
+/// it rewrote. Shared by `eg init` and the history catch-up of `eg refresh`
+/// (whose delta may hold no Repository record at all).
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn align_history_snapshot(
+    history_jsonl: &Path,
+    tree_snapshot: &crate::ir::SourceSnapshotPayload,
+) -> Result<usize> {
     // Streamed line by line (issue #519): the history graph holds one copy
     // of the tree per commit, so it is never loaded whole. Every record is
     // re-serialized in file order exactly as before; only Repository nodes
@@ -992,14 +1052,11 @@ fn align_history_snapshot_to_tree(tree_jsonl: &Path, history_jsonl: &Path) -> Re
         out.flush()
             .context("failed to write aligned history graph")?;
     }
-    if aligned == 0 {
-        anyhow::bail!("history graph contains no Repository record to align");
-    }
     staged
         .persist(history_jsonl)
         .map_err(|error| error.error)
         .context("failed to write aligned history graph")?;
-    Ok(())
+    Ok(aligned)
 }
 
 /// Resolves the repository's current commit tip without touching the working

@@ -1298,3 +1298,82 @@ fn scan_history_resume_noop_does_not_create_out() {
         "a no-op resume must not create --out; the frontier already holds the converged records"
     );
 }
+
+/// CALLS edge IDs stamped with `sha`.
+fn calls_edge_ids_at(records: &[Value], sha: &str) -> BTreeSet<String> {
+    records
+        .iter()
+        .filter(|record| {
+            record["record_type"] == "edge"
+                && record["label"] == "CALLS"
+                && record["temporal"]["git_commit"] == sha
+        })
+        .map(|record| record["id"].as_str().expect("edge id").to_owned())
+        .collect()
+}
+
+/// Commits that touch no source file reuse the previous commit's cross-file
+/// records, re-stamped with their own temporal provenance; any source change,
+/// including a pure deletion that leaves every remaining blob unchanged,
+/// recomputes them.
+#[test]
+fn source_free_commits_restamp_cross_file_calls_and_deletions_recompute_them() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path();
+    git(repo, ["init"]);
+    git(repo, ["config", "user.email", "codegraph@example.invalid"]);
+    git(repo, ["config", "user.name", "Codegraph Test"]);
+    git(repo, ["config", "core.autocrlf", "false"]);
+    git(repo, ["config", "commit.gpgsign", "false"]);
+
+    let helper = "pub fn helper() -> u32 {\n    1\n}\n";
+    write(repo, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(repo, "src/a.rs", helper);
+    write(
+        repo,
+        "src/b.rs",
+        "pub fn caller() -> u32 {\n    crate::a::helper()\n}\n",
+    );
+    let with_call = commit(repo, "cross-file call", "2026-05-01T00:00:00Z");
+    write(repo, "README.md", "docs only\n");
+    let docs = commit(repo, "docs only", "2026-05-02T00:00:00Z");
+    fs::remove_file(repo.join("src/a.rs")).expect("remove callee file");
+    let deleted = commit(repo, "delete callee", "2026-05-03T00:00:00Z");
+    write(repo, "README.md", "more docs\n");
+    let docs_after_delete = commit(repo, "docs again", "2026-05-04T00:00:00Z");
+    write(repo, "src/a.rs", helper);
+    let restored = commit(repo, "restore callee", "2026-05-05T00:00:00Z");
+
+    let records = parse_jsonl(
+        &scan_repository_history(repo)
+            .expect("history should scan")
+            .to_jsonl()
+            .expect("history graph should serialize"),
+    );
+
+    let calls = calls_edge_ids_at(&records, &with_call);
+    assert!(
+        !calls.is_empty(),
+        "the cross-file call must resolve at the first commit"
+    );
+    assert_eq!(
+        calls_edge_ids_at(&records, &docs),
+        calls,
+        "a docs-only commit must carry the same CALLS edges, stamped with its own commit"
+    );
+    let after_delete = calls_edge_ids_at(&records, &deleted);
+    assert!(
+        after_delete.is_disjoint(&calls),
+        "deleting the callee file must drop the resolved CALLS edge"
+    );
+    assert_eq!(
+        calls_edge_ids_at(&records, &docs_after_delete),
+        after_delete,
+        "a docs-only commit after the deletion must not resurrect the edge"
+    );
+    assert_eq!(
+        calls_edge_ids_at(&records, &restored),
+        calls,
+        "restoring the callee must resolve the call again"
+    );
+}

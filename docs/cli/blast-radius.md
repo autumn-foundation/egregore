@@ -17,7 +17,19 @@ composes lanes that already exist into one answer:
 - **history**: prior runtime and agent failures on the radius, from
   `eg query failures`.
 - **runtime**: `ErrorSignature` records whose `resolved` or `path_only`
-  frames land in the radius. Ambiguous and unresolved frames never count.
+  frames land in the radius (`"source": "log"`). Ambiguous and unresolved
+  frames never count. `SpanSignature` records whose code location resolves
+  into the radius join them (`"source": "span"`, ADR
+  `spans-in-the-index`). A span row carries `basis` (`pinned` or
+  `revision_unpinned`), `at_commit`, and a `window` of the last 168 hours
+  of buckets: `buckets`, `count`, `errors`, `error_rate` (a four-place
+  decimal string), `p95_us_at_most` and `max_us`. The window ends at the
+  newest bucket hour in the store, never at the wall clock, so an
+  unchanged store answers the same bytes. `p95_us_at_most` is the upper
+  edge of the merged-histogram bucket that holds the 95th percentile, so it
+  is within a factor of two. A span resolves when the lane runs, with the
+  ladder of `resolve-frames`, so a fed store needs no resolution pass.
+  `counts.runtime` counts both kinds and `counts.runtime_spans` the spans.
 
 Every row is a lead to inspect, never proof of breakage. The absence of a
 row is not proof that a change is safe.

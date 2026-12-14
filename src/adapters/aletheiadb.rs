@@ -6422,7 +6422,10 @@ fn log_observation_key(record: &GraphRecord) -> Option<String> {
     match payload {
         crate::ir::LogPayload::ErrorSignature(_)
         | crate::ir::LogPayload::LogOccurrenceBucket(_) => serde_json::to_string(payload).ok(),
-        crate::ir::LogPayload::LogSource(_) | crate::ir::LogPayload::LogEvent(_) => None,
+        crate::ir::LogPayload::LogSource(_)
+        | crate::ir::LogPayload::LogEvent(_)
+        | crate::ir::LogPayload::SpanSignature(_)
+        | crate::ir::LogPayload::SpanBucket(_) => None,
     }
 }
 
@@ -6920,6 +6923,9 @@ fn parse_node_kind(record_id: &str, kind: &str) -> AdapterResult<NodeKind> {
         "ErrorSignature" => Ok(NodeKind::ErrorSignature),
         "LogEvent" => Ok(NodeKind::LogEvent),
         "LogOccurrenceBucket" => Ok(NodeKind::LogOccurrenceBucket),
+        // Span rollups ride the log domain (ADR spans-in-the-index).
+        "SpanSignature" => Ok(NodeKind::SpanSignature),
+        "SpanBucket" => Ok(NodeKind::SpanBucket),
         _ => Err(read_back_error(
             record_id,
             format!("unknown embedded node kind {kind}"),
@@ -7272,7 +7278,9 @@ const fn node_label(kind: NodeKind) -> &'static str {
         | NodeKind::LogSource
         | NodeKind::ErrorSignature
         | NodeKind::LogEvent
-        | NodeKind::LogOccurrenceBucket => kind.as_str(),
+        | NodeKind::LogOccurrenceBucket
+        | NodeKind::SpanSignature
+        | NodeKind::SpanBucket => kind.as_str(),
     }
 }
 

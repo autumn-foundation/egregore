@@ -93,6 +93,7 @@ mod history_safety;
 mod history_source_memo;
 mod history_streaming;
 mod history_window;
+mod hot_paths;
 mod identity;
 mod import_github;
 mod import_github_behaviour;
@@ -200,6 +201,8 @@ mod redaction;
 mod redaction_report;
 mod reembed;
 mod refresh;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_watch;
 mod reingest_noop;
 mod repair;
 mod repo_catalog;
