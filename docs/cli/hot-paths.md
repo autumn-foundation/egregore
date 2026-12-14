@@ -27,8 +27,11 @@ eg query hot-paths --graph <PATH> | --data-dir <DIR>
 - `--range BASE..HEAD` takes two 40-hex revisions. Each signature of HEAD
   stands beside the signature of BASE with the same service and name that
   ran the same symbol. A span that does not resolve to one symbol matches
-  by its code location instead. Each side reads every bucket of its
-  signature. The rows order by the change from BASE: the largest p95
+  by its code location instead. When one symbol ran at several locations,
+  every HEAD signature first takes the BASE signature at its own location;
+  only then do the HEAD signatures still without one take the BASE
+  signatures left, in signature ID order. Each side reads every bucket of
+  its signature. The rows order by the change from BASE: the largest p95
   growth, error-rate growth or count growth first. `only_in_base` lists
   the BASE signatures that HEAD no longer has.
 - `--sort` (default `p95`). Ties break on the signature ID.
