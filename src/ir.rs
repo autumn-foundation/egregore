@@ -1134,8 +1134,13 @@ impl UserContextFields {
 /// edges through one field:
 ///
 /// - `resolved` — the call site's name (plus any syntactic path/receiver
-///   narrowing) matched exactly one in-repo definition.
-/// - `ambiguous` — the name matched two or more in-repo definitions; an edge
+///   narrowing) matched exactly one in-repo definition, and the call site
+///   pins its callee to in-repo code: a bare or path call, a `self.m()`
+///   call, or a receiver whose type is provably a unique local type or a
+///   local trait declaring the method (issue #589).
+/// - `ambiguous` — the name matched two or more in-repo definitions, or one
+///   in-repo method behind a receiver of unproven type (`s.as_bytes()`,
+///   which may be a method of a type outside the graph, issue #589); an edge
 ///   is emitted to every candidate, each labeled `ambiguous`.
 /// - `unresolved` — no in-repo definition matched; the edge targets a
 ///   `Diagnostic` node recording the callee, never an invented symbol.
@@ -1155,9 +1160,11 @@ impl UserContextFields {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CallResolution {
-    /// Exactly one in-repo definition matched the call site.
+    /// Exactly one in-repo definition matched a call site that pins its
+    /// callee to in-repo code.
     Resolved,
-    /// Two or more in-repo definitions matched; all candidates carry edges.
+    /// Two or more in-repo definitions matched, or one matched behind a
+    /// receiver of unproven type (issue #589); all candidates carry edges.
     Ambiguous,
     /// No in-repo definition matched; the target is a `Diagnostic` marker.
     Unresolved,
