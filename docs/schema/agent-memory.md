@@ -438,6 +438,22 @@ A writer MAY specify the target either:
   canonical ID and rejects with `unresolved_evidence_target` if no matching
   record exists.
 
+A stable ID names one logical record, which a `scan-history` store holds as one
+temporal observation per commit. The daemon routes the synthesized edge to one
+observation (issue #560):
+
+- With `as_of_commit`: the observation at that commit; a commit the target has
+  no observation at is rejected with `unresolved_evidence_target`.
+- Without `as_of_commit`: the target's current observation, the one with the
+  greatest `(valid_time, observed_at, git_commit)` key (the embedded store's
+  read-back order, so the same observation `eg query resolve` reports as
+  current). A target deleted at the newest commit routes to its last live
+  observation. A target with one observation, or none with temporal metadata,
+  needs no routing.
+- A triple routes by its `git_commit`.
+
+The routed commit is stored as the edge's routing-only `temporal.git_commit`.
+
 ---
 
 ## 6 — Cross-domain edge label registry
