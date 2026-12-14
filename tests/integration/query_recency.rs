@@ -808,6 +808,82 @@ fn recency_excludes_tombstoned_symbols() {
     assert!(!rendered.contains("src/gone.rs"));
 }
 
+/// Regression: history replay never emits a `Tombstone` for a between-commit
+/// deletion — a removed symbol simply has no snapshot at HEAD. Recency must
+/// still treat it as gone, not dormant, whether the symbol was removed from a
+/// file that survives or the whole file was deleted (`query symbol` reports
+/// both as `status: deleted`).
+#[test]
+fn recency_excludes_symbols_deleted_before_head_in_real_history() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    git(&repo, ["init"]);
+    git(&repo, ["config", "user.email", "codegraph@example.invalid"]);
+    git(&repo, ["config", "user.name", "Codegraph Test"]);
+    git(&repo, ["config", "core.autocrlf", "false"]);
+    git(&repo, ["config", "commit.gpgsign", "false"]);
+
+    write(&repo, "src/a.rs", "pub fn keep() {}\npub fn drop_me() {}\n");
+    write(&repo, "src/b.rs", "pub fn gone() {}\n");
+    commit(&repo, "initial", "2026-01-01T00:00:00Z");
+
+    write(&repo, "src/a.rs", "pub fn keep() {}\n");
+    git(&repo, ["rm", "-q", "src/b.rs"]);
+    let head = commit(&repo, "remove drop_me and b.rs", "2026-01-02T00:00:00Z");
+
+    let jsonl = scan_repository_history(&repo)
+        .expect("history should scan")
+        .to_jsonl()
+        .expect("history graph should serialize");
+    let graph = temp.path().join("history.graph.jsonl");
+    fs::write(&graph, &jsonl).expect("graph should be written");
+
+    let parsed = run_recency_json(&graph, &[]);
+    let result = &parsed["result"];
+    let names: Vec<&str> = result["symbols"]
+        .as_array()
+        .expect("symbols array")
+        .iter()
+        .filter_map(|row| row["symbol_name"].as_str())
+        .collect();
+    assert_eq!(names, ["a::keep"], "only the HEAD-live symbol ranks");
+    assert_eq!(result["total_symbol_count"], 1);
+    assert_eq!(result["anchors"][0]["commit_sha"], head.as_str());
+    let rendered = serde_json::to_string(&parsed).expect("serialize");
+    assert!(!rendered.contains("src/b.rs"), "a deleted file never ranks");
+}
+
+/// Regression (#586 review): liveness is judged at the newest INDEXED commit,
+/// not the checkout HEAD stamped in `source_snapshot`, so a `--to` window that
+/// stops before HEAD still ranks the symbols live at its tip.
+#[test]
+fn recency_ranks_symbols_live_at_the_tip_of_a_to_window() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    let shas = seed_recency_repo(&repo);
+    let graph = temp.path().join("window.graph.jsonl");
+    egregore()
+        .args(["scan-history"])
+        .arg(&repo)
+        .args(["--to", "HEAD~1", "--out"])
+        .arg(&graph)
+        .assert()
+        .success();
+
+    let parsed = run_recency_json(&graph, &[]);
+    let result = &parsed["result"];
+    assert_eq!(result["anchors"][0]["commit_sha"], shas[1].as_str());
+    let paths: Vec<&str> = result["symbols"]
+        .as_array()
+        .expect("symbols array")
+        .iter()
+        .filter_map(|row| row["repo_relative_path"].as_str())
+        .collect();
+    assert_eq!(paths, ["src/dormant.rs", "src/active.rs"]);
+}
+
 #[test]
 fn recency_text_format_lists_ranking() {
     let (_temp, graph) = ordering_fixture();

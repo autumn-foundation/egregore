@@ -1,6 +1,7 @@
 # span-rollup JSONL, version 1
 
-**Status:** Proposed. ADR [spans-in-the-index](../adr/spans-in-the-index.md)
+**Status:** Accepted. Import, `/feed/spans`, symbol resolution and the
+`blast_radius` rows and `query hot-paths` are built. ADR [spans-in-the-index](../adr/spans-in-the-index.md)
 names this format. zerg writes it from the spans that its OTLP relay
 takes for each owner. `eg import span-rollups` and `POST /feed/spans` of
 `eg serve` read it.
@@ -27,14 +28,14 @@ One JSON object per line. A blank line is skipped.
 | `code.path` | string | with `line` | A relative path, 1 to 256 characters, no `..`, no leading `/`. |
 | `code.line` | integer | with `path` | 1 or more. |
 | `code.function` | string | alone | 1 to 200 printable ASCII characters. |
-| `hour` | RFC 3339 | yes | Floored to the hour, UTC. |
+| `hour` | RFC 3339 | yes | Floored to the hour, UTC, spelled `YYYY-MM-DDTHH:00:00Z` only. Another spelling of the same hour is refused, because the hour is part of the bucket id. |
 | `count` | integer | yes | 1 or more. |
 | `errors` | integer | no | 0 to `count`. Absent means 0. |
 | `error_kinds` | array | no | At most 16 codes, each 1 to 64 of `a-z`, `0-9`, `_`, `.`, `-`. |
 | `p50_us`, `p95_us`, `max_us` | integer | yes | Microseconds. `p50_us` <= `p95_us` <= `max_us`. |
 | `histogram` | object | yes | The latency histogram of the hour, so buckets merge across hours. |
 | `histogram.base_us` | integer | yes | Always `1` in version 1. |
-| `histogram.counts` | array | yes | Pairs `[index, count]`, sorted by index, indexes unique, each count 1 or more, at most 64 pairs. Index `i` holds latencies in `[2^i, 2^(i+1))` microseconds, `i` from 0 to 40. The counts add up to `count`. |
+| `histogram.counts` | array | yes | Pairs `[index, count]`, sorted by index, indexes unique, each count 1 or more, at most 64 pairs. Index 0 holds latencies in `[0, 2)` microseconds, so a zero-length span has a bucket. Index `i` of 1 or more holds `[2^i, 2^(i+1))`. `i` runs from 0 to 40. The counts add up to `count`. |
 | `exemplars` | array | no | At most 3 trace ids of 32 lowercase hex. |
 | `agents` | array | no | At most 16 agent names, sorted, unique, same rule as `littleguy-run/1`. |
 
@@ -44,19 +45,29 @@ hour in one batch fail it too: the writer merges them first.
 
 ## Records
 
-Each line becomes records of the `span:v1:` domain. `observed_at` is
-`hour`, so a batch sent twice writes the same records.
-`source_artifact_path` is `span-rollup:<service>/<hour>` and
-`source_artifact_hash` is the BLAKE3 of the canonical line.
+Span records live in the `log` domain at `LOG_SCHEMA_VERSION`, beside
+the log-signature kinds, and carry their payload in the `log` field with
+`log_kind` `span_signature` or `span_bucket`. Their ids are `log:v3:`
+stable ids, so a batch sent twice writes the same records. Each record
+takes `hour` as its valid time, with source `span_rollup_hour`.
 
 | Record | Key | Notes |
 |---|---|---|
-| `SpanSignature` | repository, `service`, `revision`, `name`, `code` | `first_seen` and `last_seen` move with each bucket. The totals add up. The repository is the one that `/feed/spans?repo=<pick>` names for the batch, else empty (`repository_absent`). zerg names it from the service map of the owner. |
-| `SpanBucket` | signature, `hour` | Every numeric field of the line, the histogram, the error kinds, the exemplars and the agents. A later line for the same key replaces the bucket as a new version. |
+| `SpanSignature` | repository, `service`, `revision`, `name`, `code` | Written once per batch, with the hour of its first bucket. Totals over time come from its buckets, never from the signature. |
+| `SpanBucket` | signature, `hour` | Every numeric field of the line, the histogram, the error kinds (sorted, unique), the exemplars and the agents. A later line for the same key replaces the bucket as a new version. Each bucket has one `AGGREGATES` edge to its signature. |
+
+The repository is the one that `/feed/spans?repo=<owner>/<name>` (or
+`eg import span-rollups --repo`) names for the batch. It is the same
+repository id that the code feed of that pick writes, so a span and the
+code it ran share one `Repository` node. The span feed writes no
+`Repository` node of its own. Without `repo` the repository is empty,
+and resolution reports `repository_absent`. zerg names the pick from the
+service map of the owner.
 
 `resolve-frames` reads each `SpanSignature` with a `code` as a frame at
-index 0 and writes `SPAN_RESOLVES_TO` edges. Both kinds have trust class
-`runtime_observation`.
+index 0 and writes `FRAME_RESOLVES_TO` edges (`docs/cli/resolve-frames.md`).
+`blast_radius` runs the same ladder when it answers. Both kinds have trust
+class `runtime_observation`.
 
 ## Percentiles over many hours
 

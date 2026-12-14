@@ -247,7 +247,7 @@ its own `/sm` proxy as the API base, so the GitHub token of the owner never
 leaves zerg. `api_base` must be `https` (`invalid_api_base` otherwise), and
 the token must be one non-empty line (`invalid_git_authorization`).
 
-## The data feeds: runs, board posts, projects and logs
+## The data feeds: runs, board posts, projects, logs and spans
 
 Each data feed takes one batch in the body of a `POST`, at most 4 MiB, and
 answers when the batch is written:
@@ -258,6 +258,7 @@ answers when the batch is written:
 | `/feed/board` | `board-post/1` JSONL (`docs/schema/board-post.md`) | An `Observation` of the author per post, with the post as an `Artifact` |
 | `/feed/project` | One local project JSONL file (`docs/schema/local-project-jsonl.md`) | `Task`, `AcceptanceCriterion`, `ExternalLink` |
 | `/feed/logs?agent=<name>` | Log text of one agent | `scan-logs` records under the repository `littleguy/<agent>` |
+| `/feed/spans?repo=<owner>/<name>` | `span-rollup/1` JSONL (`docs/schema/span-rollup.md`) | `SpanSignature` and `SpanBucket` under the repository of that pick; `repo` is optional |
 
 ```json
 {"ok": true, "records_sent": 7}
@@ -269,15 +270,21 @@ answers when the batch is written:
   importer names no line, only that one breaks the format.
 - `400 invalid_project`: the project file has no header with a slug of
   `a-z`, `0-9`, `-`, `_` and `.`.
+- `400 invalid_repo`: the span feed names a `repo` that is not one
+  `<owner>/<name>` pick (the slash may come as `%2F`).
 - `400 invalid_agent`: the log feed names no agent, or a name that is not
   1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
 - `409 feed_busy`: another batch is being written. Send it again later.
 - `502 feed_failed` with a one-line `detail`: a reader or the daemon failed.
 
 A batch goes to the daemon one domain at a time, in a fixed order, under
-agent `zerg-feed`. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK`
-and `CLOSES_ACCEPTANCE_CRITERION` edges of project records itself, so the
-feed leaves those edges out of the batch.
+agent `zerg-feed`. Every record of the batch is sent, project edges
+included. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and
+`CLOSES_ACCEPTANCE_CRITERION` edges of project records itself from node
+fields, and takes a submitted copy of one of those edges as a restatement
+of it (issue #578). Before issue #578 the feed left those edges out, which
+lost the `EXTERNAL_HANDLE` of a criterion's external link and any task link
+other than the task's source link: no node field makes those.
 
 A domain goes in one daemon request when it can. It is split into several
 requests (issue #515) when it passes 20,000 records or 8 MiB of JSONL

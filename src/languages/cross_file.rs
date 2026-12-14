@@ -14,9 +14,11 @@
 //! 2. The pass builds a repo-wide index of callable definitions and resolves
 //!    every call site against it, labeling each emitted `CALLS` edge with a
 //!    [`CallResolution`] status:
-//!    - `resolved` — exactly one in-repo candidate matched.
-//!    - `ambiguous` — two or more candidates matched; an edge is emitted to
-//!      every candidate.
+//!    - `resolved` — exactly one in-repo candidate matched, and the call
+//!      site pins its callee to in-repo code (not a receiver of unproven
+//!      type, issue #589).
+//!    - `ambiguous` — two or more candidates matched, or one matched behind a
+//!      receiver of unproven type; an edge is emitted to every candidate.
 //!    - `unresolved` — no in-repo candidate; the call is recorded against a
 //!      deterministic `Diagnostic` node instead of being dropped or bound to
 //!      an invented symbol.
@@ -2028,8 +2030,8 @@ pub fn cross_file_call_records(
                 || dispatch_suppressed
                     .get(call.caller_id.as_str())
                     .is_some_and(|names| names.contains(simple_name.as_str()));
-            match candidates.len() {
-                0 => {
+            match index.call_resolution(call, &candidates, &caller_crate_root) {
+                None => {
                     if let Some(trait_path) = &call.dispatch_trait {
                         record_unresolved_dispatch(
                             path,
@@ -2048,25 +2050,13 @@ pub fn cross_file_call_records(
                         );
                     }
                 }
-                1 => {
-                    record_candidate_edge(
-                        path,
-                        call,
-                        candidates[0],
-                        CallResolution::Resolved,
-                        1,
-                        emit_same_file,
-                        &mut edges,
-                    );
-                }
-                n => {
+                Some(resolution) => {
                     for candidate in &candidates {
                         record_candidate_edge(
                             path,
                             call,
                             candidate,
-                            CallResolution::Ambiguous,
-                            n,
+                            resolution,
                             emit_same_file,
                             &mut edges,
                         );
@@ -2980,8 +2970,9 @@ fn normalize_absolute_trait_path(target: &str, module_names: &[String]) -> Optio
 ///
 /// For every Tree-sitter call site whose candidate set includes a definition
 /// in the caller's own file, the (caller, target) pair is labeled `resolved`
-/// (exactly one in-repo candidate) or `ambiguous` (two or more in-repo
-/// candidates) on the already-emitted per-file edge. Edge IDs, sources,
+/// (exactly one in-repo candidate, at a call site that pins its callee) or
+/// `ambiguous` (two or more in-repo candidates, or one behind a receiver of
+/// unproven type, issue #589) on the already-emitted per-file edge. Edge IDs, sources,
 /// targets, and summaries are untouched, so stable-ID contracts hold; an
 /// `ambiguous` label also clears the asserted `1.0` confidence, matching the
 /// repo-wide pass. Per-file `CALLS` edges with no corresponding call site
@@ -3103,10 +3094,8 @@ fn same_file_call_resolutions(
                 continue;
             }
             let candidates = index.candidates(call, simple_name, &caller_crate_root);
-            let status = match candidates.len() {
-                0 => continue,
-                1 => CallResolution::Resolved,
-                _ => CallResolution::Ambiguous,
+            let Some(status) = index.call_resolution(call, &candidates, &caller_crate_root) else {
+                continue;
             };
             for candidate in candidates {
                 if candidate.repo_relative_path != *path || candidate.id == call.caller_id {
@@ -3209,7 +3198,6 @@ fn record_candidate_edge(
     call: &CallSiteFact,
     candidate: &DefinitionFact,
     resolution: CallResolution,
-    candidate_count: usize,
     // Emit same-file (caller, candidate) pairs. `false` for ordinary names:
     // the per-file textual pass already covers those and re-emitting would
     // duplicate stable edge IDs. `true` for trait-dispatch call sites (issue
@@ -3233,8 +3221,13 @@ fn record_candidate_edge(
             "{} calls {} (cross-file, resolved)",
             call.caller_name, candidate.qualified_name
         ),
+        // The candidate count stays out of the summary: adding or removing
+        // one same-named definition anywhere would rewrite every ambiguous
+        // edge to that name, and a delta-encoded history (ADR 0009) would
+        // then repeat them all at that commit. The count is the number of
+        // ambiguous edges from the call site, so it is not lost.
         CallResolution::Ambiguous => format!(
-            "{} calls {} (cross-file, ambiguous: {candidate_count} in-repo candidates)",
+            "{} calls {} (cross-file, ambiguous)",
             call.caller_name, candidate.qualified_name
         ),
         CallResolution::Unresolved => unreachable!("unresolved calls never bind a candidate"),
@@ -3858,6 +3851,76 @@ impl<'facts> DefinitionIndex<'facts> {
                 call.caller_id == definition.enclosing_scope_id || call.caller_id == definition.id
             })
             .collect()
+    }
+
+    /// Labels a call site against its in-repo `candidates`, or returns `None`
+    /// when nothing matched.
+    ///
+    /// Two or more candidates are `Ambiguous`. One candidate is `Resolved`
+    /// only when the call site pins its callee to in-repo code (see
+    /// [`call_pins_callee`](Self::call_pins_callee)); otherwise the lone
+    /// in-repo match competes with methods of types outside the graph and is
+    /// `Ambiguous` too (issue #589).
+    fn call_resolution(
+        &self,
+        call: &CallSiteFact,
+        candidates: &[&DefinitionFact],
+        caller_crate_root: &str,
+    ) -> Option<CallResolution> {
+        match candidates {
+            [] => None,
+            [only] if self.call_pins_callee(call, only, caller_crate_root) => {
+                Some(CallResolution::Resolved)
+            }
+            _ => Some(CallResolution::Ambiguous),
+        }
+    }
+
+    /// Reports whether the call site's syntax pins its lone in-repo
+    /// `candidate` as the callee.
+    ///
+    /// `Direct` and `Path` calls name the callee itself. A `self.m()` call is
+    /// narrowed to its enclosing owner. A `Method` call on another receiver
+    /// pins its callee only when the receiver is provably typed: trait-typed
+    /// through `dyn` or a bound (issue #267), a unique local non-trait type
+    /// (issue #441), or a unique local trait named as a type whose own method
+    /// is the candidate (`d: &crate::Device` calling `Device::read`). Any
+    /// other receiver may be a type outside the graph (`s.as_bytes()` on a
+    /// `String`), and a name match alone does not tell the two apart (issue
+    /// #589).
+    fn call_pins_callee(
+        &self,
+        call: &CallSiteFact,
+        candidate: &DefinitionFact,
+        caller_crate_root: &str,
+    ) -> bool {
+        match call.call_kind {
+            CallKind::Direct | CallKind::Path => true,
+            CallKind::SelfMethod => call.receiver_owner.is_some(),
+            CallKind::Method => {
+                if call.dispatch_trait.is_some() {
+                    return true;
+                }
+                let Some(receiver_type) = call.receiver_type.as_deref() else {
+                    return false;
+                };
+                if self
+                    .resolve_receiver_type_owner(caller_crate_root, receiver_type)
+                    .is_some()
+                {
+                    return true;
+                }
+                self.resolve_dispatch_trait(caller_crate_root, receiver_type)
+                    .is_some_and(|trait_name| {
+                        let leaf = trait_name.rsplit("::").next().unwrap_or(&trait_name);
+                        candidate.is_trait_method
+                            && segments_end_with(
+                                &candidate.match_segments,
+                                &[leaf, candidate.simple_name.as_str()],
+                            )
+                    })
+            }
+        }
     }
 
     /// Returns the in-repo candidates for a call site, deterministically
@@ -4856,6 +4919,121 @@ mod tests {
                 } if confidence == "1.0"
             ),
             "a resolved edge keeps its asserted confidence"
+        );
+    }
+
+    /// Issue #589: one in-repo method behind a receiver of unproven type may
+    /// be a method of a type outside the graph (`s.as_bytes()` on a `String`),
+    /// so a lone name match is `ambiguous`, never `resolved`.
+    #[test]
+    fn open_receiver_unique_method_is_ambiguous_cross_file() {
+        let facts = facts(&[
+            (
+                "src/header.rs",
+                vec![definition(
+                    "as-bytes",
+                    "method",
+                    "src/header.rs",
+                    &["header", "HeaderValue", "as_bytes"],
+                )],
+                vec![],
+            ),
+            (
+                "src/user.rs",
+                vec![],
+                vec![call(
+                    "caller",
+                    "s.as_bytes",
+                    &["as_bytes"],
+                    CallKind::Method,
+                    None,
+                )],
+            ),
+        ]);
+        let records = cross_file_call_records("repo", &facts);
+        assert!(edge_targets(&records, CallResolution::Resolved).is_empty());
+        assert_eq!(
+            edge_targets(&records, CallResolution::Ambiguous),
+            vec!["as-bytes".to_owned()]
+        );
+        let edge = records
+            .iter()
+            .find(|record| record.resolution() == Some(CallResolution::Ambiguous))
+            .expect("ambiguous edge");
+        assert!(
+            matches!(
+                edge,
+                GraphRecord::Edge {
+                    confidence: None,
+                    call_site_spans: None,
+                    ..
+                }
+            ),
+            "an open-receiver edge asserts no confidence and no spans: {edge:?}"
+        );
+    }
+
+    #[test]
+    fn open_receiver_unique_method_is_ambiguous_same_file() {
+        let facts = facts(&[(
+            "src/a.rs",
+            vec![definition(
+                "as-bytes",
+                "method",
+                "src/a.rs",
+                &["a", "HeaderValue", "as_bytes"],
+            )],
+            vec![call(
+                "caller",
+                "s.as_bytes",
+                &["as_bytes"],
+                CallKind::Method,
+                None,
+            )],
+        )]);
+        let mut records = vec![per_file_calls_edge("caller", "as-bytes")];
+        label_same_file_call_resolutions(&mut records, &facts);
+        assert_eq!(records[0].resolution(), Some(CallResolution::Ambiguous));
+        assert!(matches!(
+            &records[0],
+            GraphRecord::Edge {
+                confidence: None,
+                ..
+            }
+        ));
+    }
+
+    /// A `self.m()` call narrowed to its owner pins the callee, so a unique
+    /// match stays `resolved` (the issue #589 change is receiver-scoped).
+    #[test]
+    fn self_method_unique_match_stays_resolved() {
+        let facts = facts(&[
+            (
+                "src/a.rs",
+                vec![definition(
+                    "render",
+                    "method",
+                    "src/a.rs",
+                    &["a", "Widget", "render"],
+                )],
+                vec![],
+            ),
+            (
+                "src/b.rs",
+                vec![],
+                vec![call(
+                    "caller",
+                    "self.render",
+                    &["render"],
+                    CallKind::SelfMethod,
+                    Some("Widget"),
+                )],
+            ),
+        ]);
+        let records = cross_file_call_records("repo", &facts);
+        assert_eq!(
+            edge_targets(&records, CallResolution::Resolved),
+            vec!["render".to_owned()]
         );
     }
 

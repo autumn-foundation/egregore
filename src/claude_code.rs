@@ -29,10 +29,12 @@
 //! # Verification Trust Rule
 //!
 //! A `Verification` record is only emitted when a `Bash` tool call whose command
-//! matches a known-test-command pattern completes with `is_error: false`.
-//! Assistant prose alone (e.g. "Tests pass.") never promotes to a `Verification`
-//! record. The known-test-command pattern list is owned by engineering; see
-//! `TEST_COMMAND_PATTERNS` below.
+//! is a single known test command completes with `is_error: false`. A command
+//! whose exit status is not the test runner's (a pipeline, list, background job
+//! or substitution, such as `cargo test | tail`) never promotes. Assistant prose
+//! alone (e.g. "Tests pass.") never promotes to a `Verification` record. The
+//! classifier and its pattern list are shared by every transcript importer; see
+//! [`crate::test_command`].
 //!
 //! # Idempotency
 //!
@@ -54,6 +56,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use crate::test_command::is_test_command;
 use crate::{
     error::Result,
     ir::{
@@ -553,27 +556,6 @@ fn extract_file_path(tool_name: &str, input: &serde_json::Value) -> Option<Strin
 
 // ── Command classification ────────────────────────────────────────────────────
 
-/// Known test command patterns (engineering-owned list per spec).
-const TEST_COMMAND_PATTERNS: &[&str] = &[
-    "pytest",
-    "python -m pytest",
-    "python3 -m pytest",
-    "cargo test",
-    "npm test",
-    "npm run test",
-    "go test",
-    "make test",
-    "./gradlew test",
-    "mvn test",
-];
-
-fn is_test_command(cmd: &str) -> bool {
-    let cmd = cmd.trim();
-    TEST_COMMAND_PATTERNS
-        .iter()
-        .any(|pat| cmd == *pat || cmd.starts_with(&format!("{pat} ")))
-}
-
 fn is_patch_command(cmd: &str) -> bool {
     let cmd = cmd.trim();
     cmd == "patch"
@@ -958,11 +940,14 @@ fn emit_tool_action(
 
     let tool_call_id =
         agent_memory_stable_id(&["node", "tool_call", turn_id, &action_idx.to_string()]);
-    // CommandRun is emitted in the verification domain so PRODUCED_EVIDENCE
-    // edges from ToolCall can satisfy the verification:v1: target prefix
-    // requirement enforced by validate_agent_memory_edge_endpoints.
+    // CommandRun is minted in the agent_memory domain, like every other
+    // transcript importer's (issue #591). It records only that the agent
+    // reported some shell command exiting; minted under verification:v1: it
+    // satisfied the trust gate's domain check, so `echo hello` could certify
+    // the agent's own claim. Test commands earn a verification-domain record
+    // through the separate `Verification` below.
     let cmd_run_id =
-        verification_stable_id(&["node", "command_run", turn_id, &action_idx.to_string()]);
+        agent_memory_stable_id(&["node", "command_run", turn_id, &action_idx.to_string()]);
 
     let status_str = match exit_code {
         Some(0) => "succeeded",
@@ -1026,13 +1011,12 @@ fn emit_tool_action(
         ctx,
     ));
 
-    // ── CommandRun (Bash only, verification domain, result required) ─────────
+    // ── CommandRun (Bash only, agent_memory domain, result required) ─────────
     // Only emit CommandRun when a tool_result has been observed (has_result).
     // Truncated transcripts where the Bash call has no matching tool_result must
     // not produce command evidence, since no execution outcome is known.
-    // CommandRun is placed in the verification domain so that the PRODUCED_EVIDENCE
-    // edge from ToolCall satisfies the verification:v1: target-prefix constraint
-    // enforced by validate_agent_memory_edge_endpoints.
+    // CommandRun lives in the agent_memory domain (issue #591): it is the
+    // agent's own report of a command, never verification evidence.
     if tool_name == "Bash" && has_result {
         graph.push(make_node(
             cmd_run_id.clone(),
@@ -1048,8 +1032,6 @@ fn emit_tool_action(
                 exit_code,
                 stdout_handle: result_text.as_deref().map(|s| Box::new(output_handle(s))),
                 agent_kind: Some("claude-code".to_owned()),
-                schema_version_override: Some(VERIFICATION_SCHEMA_VERSION),
-                domain_override: Some("verification"),
                 ..Default::default()
             },
         ));
@@ -1060,7 +1042,7 @@ fn emit_tool_action(
             "CommandRun belongs to AgentTurn",
             ctx,
         ));
-        // ToolCall --PRODUCED_EVIDENCE--> CommandRun (verification domain)
+        // ToolCall --PRODUCED_EVIDENCE--> CommandRun (agent_memory domain)
         graph.push(make_edge(
             EdgeLabel::ProducedEvidence,
             tool_call_id,
@@ -1654,6 +1636,7 @@ fn make_node(
         scan_coverage: None,
         history_replay_window: None,
         history_replay_tip: None,
+        history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
         producer: None,

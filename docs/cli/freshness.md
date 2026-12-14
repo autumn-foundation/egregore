@@ -79,7 +79,9 @@ eg freshness . --graph graph.jsonl
 
 When not `fresh`, refresh the store (`eg refresh` or a full `eg scan`+`eg ingest`)
 before relying on its handles. `eg freshness` only **detects and reports**
-staleness; it never re-scans, watches files, or repairs the store.
+staleness; it never re-scans, watches files, or repairs the store. To keep a
+store fresh automatically, run `eg refresh . --data-dir .egregore --watch`
+(see [`refresh.md`](refresh.md#auto-refresh---watch)).
 
 ---
 

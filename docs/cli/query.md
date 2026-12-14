@@ -7,8 +7,8 @@ Query an existing graph JSONL for symbols, files, who last changed a symbol, sem
 ```text
 eg query symbol   <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <INSTANT>] [--candidate <HANDLE>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query symbol   <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <INSTANT>] [--candidate <HANDLE>] [--repo <SELECTOR>] [--package <NAME>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
-eg query symbols  <PATTERN> --graph <PATH>  [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
-eg query symbols  <PATTERN> --data-dir <DIR> [--case-insensitive] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
+eg query symbols  <PATTERN> --graph <PATH>  [--case-insensitive] [--at-head | --all-history] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
+eg query symbols  <PATTERN> --data-dir <DIR> [--case-insensitive] [--at-head | --all-history] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 eg query file     <PATH>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339> | --at-head | --all-history] [--repo <SELECTOR>] [--role all|production|test] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
@@ -52,6 +52,7 @@ eg query public-api       --graph <PATH>   [--repo <SELECTOR>]
 eg query undocumented     --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--include-private] [--format json|text]
 eg query ownership [PATH] --graph <PATH>   [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
 eg query error-owners <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--threshold <PERCENT>] [--limit N] [--format json|text]
+eg query hot-paths        --graph <PATH>   [--repo <SELECTOR>] [--under <PREFIX>] [--hours N | --range BASE..HEAD] [--sort p95|error-rate|count] [--limit N] [--format json|text]
 eg query unreferenced     --graph <PATH>   [--repo <SELECTOR>]
 eg query dead-code        --graph <PATH>   [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query deprecated-symbols --graph <PATH> [--repo <SELECTOR>] [--file <PATH>] [--format json|text]
@@ -189,6 +190,10 @@ Evidence-backed audit subcommands have their own pages:
   they land in and weights each author's ownership share by the frames that
   landed there; scores are triage routing leads, never blame
   ([error-owners.md](error-owners.md)).
+- `eg query hot-paths` — **list span signatures by p95, error rate or
+  count** over a window of hourly span rollups, or compare two releases
+  symbol by symbol to see what got slower; percentiles come from merged
+  histograms ([hot-paths.md](hot-paths.md), ADR spans-in-the-index).
 - `eg query drift-reach` — **rank drifted symbols by how many callers their
   drift reaches**: `max_drift_score × transitive_caller_count` over a
   HEAD-anchored caller walk, with the nearest callers to re-test first; rows
@@ -1598,7 +1603,7 @@ Find `Symbol` nodes by **partial name** — a literal substring or an anchored
 store required (issue #102).
 
 ```text
-eg query symbols <PATTERN> --graph <PATH> [--case-insensitive] [--repo <SELECTOR>] [--format json|text]
+eg query symbols <PATTERN> --graph <PATH> [--case-insensitive] [--at-head | --all-history] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
 ```
 
 ### Pattern semantics
@@ -1617,8 +1622,38 @@ compare both sides Unicode-lowercased.
 
 Only `Symbol` node names are searched. Comments, string literals, and doc
 text never produce a match — the false-positive class a raw `rg` search
-cannot avoid. Tombstoned (deleted) symbols are excluded from current-state
-results, in parity with `eg query file`.
+cannot avoid.
+
+### Corpus and deleted symbols (issue #585)
+
+Over a `scan-history` store the lane is **HEAD-anchored by default**, in
+parity with [`eg query symbol`](#eg-query-symbol): each live symbol is listed
+**once**, at the version current at its repository's stamped HEAD (so its span
+is HEAD's, never an older commit's). A matching symbol the current code no
+longer has is never listed as live and never hidden: it comes back once, after
+the live rows, as a `"status": "deleted"` row carrying the same `deletion`
+object `eg query symbol` emits (`basis: commit` / `refresh` /
+`absent_at_head`). Every row discloses `corpus_mode`, `corpus_mode_source` and
+`corpus_disclaimer`.
+
+| Flag | Corpus | Rows |
+|------|--------|------|
+| (none) | `head_anchored` (`single_snapshot` over a plain `eg scan`) | One HEAD row per live symbol, then one `deleted` row per removed symbol. |
+| `--at-head` | `head_anchored` | Same as the default, made explicit. |
+| `--all-history` | `union` | One row per historical version, deleted code included, no deletion markers. |
+
+`--at-head` and `--all-history` together exit `1` with an
+`unsupported_combination` envelope. Over a plain snapshot store (`eg scan`)
+there are no commits, so the only deletions are the ones `eg refresh`
+tombstoned from the working tree: those come back as `deleted` rows with
+`basis: refresh`, never as live rows.
+
+A deleted row keeps its repository even after `eg refresh` tombstoned the
+containment edges that tied it to one: its owner is recovered from those
+recorded edges (over `--data-dir`, from the store's tombstoned-edge parents),
+so `--repo` keeps a deleted match its repository really owns, in both
+`query symbol` and `query symbols`. A deleted row is never a second live
+owner of a `--package`; it names its own repository instead.
 
 ### Arguments
 
@@ -1628,7 +1663,10 @@ results, in parity with `eg query file`.
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
 | `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store. Structural records only — the store does **not** need `--embed`. |
 | `--case-insensitive` | no | Lowercase both pattern and names before matching. |
+| `--at-head` | no | Force the HEAD-anchored corpus (the default over a `scan-history` store). |
+| `--all-history` | no | List the union of every commit snapshot, one row per version. |
 | `--repo <SELECTOR>` | no | Restrict results to one repository (see [Repository scope](#repository-scope---repo-issue-67)). |
+| `--package <NAME>` | no | Restrict results to one owning Cargo package (see [Owning-package scope](#owning-package-scope---package-issue-117)). |
 | `--format` | no | `json` (default) or `text`. |
 
 ### Output
@@ -1640,8 +1678,8 @@ the declaration-surface fields when present, `git_commit` for temporal
 `extraction_completeness`.
 
 Output is deterministic and byte-stable: identical inputs produce identical
-bytes, with rows sorted by `(repo_relative_path, span.start_line,
-record_id)` ascending.
+bytes, with live rows sorted by `(repo_relative_path, span.start_line,
+record_id)` ascending, then deleted rows in the same order.
 
 ### Exit codes
 
@@ -1670,7 +1708,8 @@ This subcommand is **CLI-only** in this slice: the daemon exposes no
 partial-name verb (see
 [`docs/schema/daemon-query.md`](../schema/daemon-query.md)), and it does not
 accept `--at`/`--as-of`/`--tx-as-of` temporal selectors or `--daemon`
-routing.
+routing; use `eg query file --at` or `eg query symbol --at` for a
+commit-pinned view.
 
 ---
 

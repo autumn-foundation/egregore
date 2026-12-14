@@ -690,7 +690,9 @@ fn task_and_link(
         *repository_remote = Some(format!("https://github.com/{}", ctx.source_repo));
     }
 
-    let edge = GraphRecord::edge(
+    // A project edge (#578): the daemon refuses an evidence label on a
+    // code-graph edge, and makes this same edge from `source_external_link_id`.
+    let edge = GraphRecord::project_edge(
         EdgeLabel::ExternalHandle,
         task_id,
         link_id,

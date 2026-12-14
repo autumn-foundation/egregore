@@ -384,13 +384,19 @@ fn query_symbols_exits_1_on_empty_pattern() {
 // Tombstone exclusion (parity with file_defines)
 // ---------------------------------------------------------------------------
 
+/// A tombstoned symbol is never answered as live. Since issue #585 it is not
+/// hidden either (deleted code stays searchable, parity with `eg query
+/// symbol`): it comes back after the live rows, marked `deleted`.
 #[test]
-fn query_symbols_excludes_tombstoned_symbols() {
+fn query_symbols_marks_tombstoned_symbols_deleted_after_live_rows() {
     let (_temp, graph) = fixture_graph_with_tombstoned_symbol();
 
     let rows = stdout_lines(&["handle_"], &graph);
     let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
-    assert_eq!(names, vec!["handle_live"]);
+    assert_eq!(names, vec!["handle_live", "handle_deleted"]);
+    assert!(rows[0].get("status").is_none(), "{}", rows[0]);
+    assert_eq!(rows[1]["status"], "deleted", "{}", rows[1]);
+    assert_eq!(rows[1]["deletion"]["basis"], "refresh", "{}", rows[1]);
 }
 
 // ---------------------------------------------------------------------------
