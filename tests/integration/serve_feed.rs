@@ -792,6 +792,24 @@ fn an_inbox_project_becomes_tasks() {
 }
 
 #[test]
+fn a_project_batch_with_two_revisions_of_one_task_keeps_both() {
+    // Issue #515: two revisions of one task make two Task nodes with one
+    // ID. One daemon request refuses that, so the feed sends them in order.
+    let index = start();
+    let project = concat!(
+        r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"open","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"closed_completed","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T11:00:00Z"}"#,
+        "\n",
+    );
+    let (status, reply) = post_data(&index, "/feed/project", project);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "Task"), 2, "both revisions are stored");
+}
+
+#[test]
 fn a_github_feed_never_echoes_its_token() {
     let index = start();
     let github = |body: &Value| {

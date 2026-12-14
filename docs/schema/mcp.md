@@ -309,7 +309,7 @@ returns the same `record_id` without duplicating records.
 | `source_handle` | string | yes | Citable source artifact path or hash |
 | `text` | string | yes | Observation body |
 | `confidence` | number | yes | Extraction confidence in `[0.0, 1.0]` |
-| `evidence` | array | yes | At least one target; items: `{ "target_record_id": string, "target_domain": string }`. `target_domain` must be `codegraph` (cited via `OBSERVES`) or `verification` (cited via `VALIDATED_BY`) |
+| `evidence` | array | yes | At least one target; items: `{ "target_record_id": string, "target_domain": string, "as_of_commit"?: string }`. `target_domain` must be `codegraph` (cited via `OBSERVES`) or `verification` (cited via `VALIDATED_BY`). `as_of_commit` is optional (see "Multi-commit targets" below); when present it must be non-empty |
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 
 **Success response**
@@ -320,12 +320,26 @@ returns the same `record_id` without duplicating records.
 | `record_id` | string | stable | Stable content-addressed ID of the new `Observation` node (`agent_memory` domain); the citable evidence handle |
 | `records_written` | integer | stable | Records the daemon accepted in the batch (Agent, AgentSession, Observation nodes plus `SESSION_OF` and `AUTHORED_BY` edges) |
 
+**Multi-commit targets** (issue #560): a `scan-history` store holds one
+temporal observation per commit under each symbol's stable ID. An evidence item
+without `as_of_commit` cites the target's **current** observation: the one with
+the greatest `(valid_time, observed_at, git_commit)`, the same observation that
+`eg query resolve` reports as the current view. A symbol the newest commit no
+longer has is cited at its last live observation, so deleted code stays
+citable. An item with `as_of_commit` pins the observation at that commit; a
+commit the target has no observation at is refused with `write_rejected`. The
+persisted `OBSERVES` edge carries the routed commit.
+
 **Errors** — see §5.8: `missing_field` / `invalid_field` (naming the
 offending field; a call missing any required provenance field or citing zero
 evidence targets is rejected and writes nothing), `write_rejected` (the store
-refused the batch, e.g. a dangling evidence target — nothing was persisted),
-`write_failed` (transport failure during the write), plus the daemon codes
-(`daemon_not_running` / `daemon_stale` when no usable daemon is discovered).
+refused the batch, e.g. a dangling evidence target, an `as_of_commit` the target
+has no observation at, or any other daemon refusal answered with HTTP 400, 409
+or 422 — nothing was persisted, and a retry gets the same answer),
+`write_failed` (transport failure during the write: the daemon was unreachable,
+answered with another status, or sent an unparseable response), plus the daemon
+codes (`daemon_not_running` / `daemon_stale` when no usable daemon is
+discovered).
 
 ---
 

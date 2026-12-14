@@ -394,6 +394,42 @@ pub fn active_eviction_tombstoned_ids(
         .collect()
 }
 
+/// Drops every node and edge an ACTIVE repository-eviction tombstone
+/// suppresses (issue #561), including commit-anchored temporal snapshots,
+/// plus any edge left dangling on an evicted endpoint.
+///
+/// This is the input gate for current-state lanes that read the loaded corpus
+/// directly and have no `--at` / `--as-of` selector: `query subsystem`,
+/// `query complexity`, `query near-clones`, and the current-state path of
+/// `query file`. Their liveness checks keep the
+/// issue #231 temporal exemption, which is right for `forget` tombstones but
+/// let an evicted repository's `scan-history` snapshots back into the union
+/// (`--all-history`, or complexity's default) corpus. Lanes with a temporal
+/// selector must not call this on the pinned path: an explicit history read
+/// still sees evicted snapshots.
+///
+/// Tombstone records themselves are kept, so the lanes' own tombstone
+/// handling is unchanged. A store with no active eviction is returned as is.
+#[must_use]
+pub fn without_evicted_records(mut records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    let evicted = active_eviction_tombstoned_ids(&records);
+    if evicted.is_empty() {
+        return records;
+    }
+    records.retain(|record| match record {
+        GraphRecord::Node { id, .. } => !evicted.contains(id.as_str()),
+        GraphRecord::Edge {
+            id, source, target, ..
+        } => {
+            !evicted.contains(id.as_str())
+                && !evicted.contains(source.as_str())
+                && !evicted.contains(target.as_str())
+        }
+        GraphRecord::Tombstone { .. } => true,
+    });
+    records
+}
+
 /// Classifies an [`EdgeLabel`] as a cross-domain evidence/provenance edge the
 /// attribution walk may traverse.
 ///
@@ -1187,6 +1223,108 @@ mod tests {
         );
         let records = vec![node, eviction_tombstone, reingested];
         assert!(active_eviction_tombstoned_ids(&records).is_empty());
+    }
+
+    fn temporal_symbol(id: &str, name: &str, commit: &str) -> GraphRecord {
+        GraphRecord::node(
+            id.to_owned(),
+            crate::ir::NodeKind::Symbol,
+            Some("lib.rs".to_owned()),
+            None,
+            Some(name.to_owned()),
+            format!("symbol {name} at {commit}"),
+        )
+        .with_temporal(crate::ir::TemporalMetadata {
+            git_commit: commit.to_owned(),
+            git_parent_commits: vec![],
+            valid_time: "2026-01-01T00:00:00Z".to_owned(),
+            author_time: None,
+            observed_at: "2026-01-01T00:00:00Z".to_owned(),
+            valid_time_source: None,
+        })
+    }
+
+    fn eviction_tombstone_for(target: &str) -> GraphRecord {
+        let (id, schema_version) = eviction_tombstone_id(target);
+        GraphRecord::Tombstone {
+            id,
+            schema_version,
+            deleted_id: target.to_owned(),
+            summary: "evicted".to_owned(),
+            producer: None,
+        }
+    }
+
+    #[test]
+    fn without_evicted_records_drops_temporal_snapshots_and_dangling_edges() {
+        // Issue #561: the union corpus must not carry an evicted repository's
+        // commit-anchored snapshots, nor an edge that still points at one.
+        let gone = stable_id(&["node", "symbol", "gone"]);
+        let kept = stable_id(&["node", "symbol", "kept"]);
+        let forgotten = stable_id(&["node", "symbol", "forgotten"]);
+        let edge = GraphRecord::edge(
+            crate::ir::EdgeLabel::Calls,
+            kept.clone(),
+            gone.clone(),
+            Some("1.0".to_owned()),
+            "kept calls gone".to_owned(),
+        );
+        let edge_id = edge.id().to_owned();
+        let ordinary_tombstone = GraphRecord::Tombstone {
+            id: format!("codegraph:v9:ordinary_{forgotten}"),
+            schema_version: 9,
+            deleted_id: forgotten.clone(),
+            summary: "forgotten".to_owned(),
+            producer: None,
+        };
+        let records = vec![
+            temporal_symbol(&gone, "gone", "c1"),
+            temporal_symbol(&gone, "gone", "c2"),
+            temporal_symbol(&kept, "kept", "c1"),
+            temporal_symbol(&forgotten, "forgotten", "c1"),
+            edge,
+            eviction_tombstone_for(&gone),
+            ordinary_tombstone,
+        ];
+        let tombstone_count = records
+            .iter()
+            .filter(|r| matches!(r, GraphRecord::Tombstone { .. }))
+            .count();
+
+        let view = without_evicted_records(records);
+
+        assert!(
+            view.iter().all(|r| r.id() != gone),
+            "evicted snapshots drop"
+        );
+        assert!(
+            view.iter().all(|r| r.id() != edge_id),
+            "dangling edge drops"
+        );
+        assert!(view.iter().any(|r| r.id() == kept), "co-resident repo kept");
+        // An ordinary `forget` tombstone keeps the #231 temporal exemption.
+        assert!(view.iter().any(|r| r.id() == forgotten));
+        assert_eq!(
+            view.iter()
+                .filter(|r| matches!(r, GraphRecord::Tombstone { .. }))
+                .count(),
+            tombstone_count,
+            "tombstone records themselves are kept"
+        );
+    }
+
+    #[test]
+    fn without_evicted_records_is_identity_without_an_active_eviction() {
+        let target = stable_id(&["node", "symbol", "revived"]);
+        // A re-ingest after the eviction tombstone revives the ID.
+        let records = vec![
+            temporal_symbol(&target, "revived", "c1"),
+            eviction_tombstone_for(&target),
+            temporal_symbol(&target, "revived", "c2"),
+        ];
+        assert_eq!(without_evicted_records(records.clone()), records);
+        let plain = vec![temporal_symbol(&target, "plain", "c1")];
+        assert_eq!(without_evicted_records(plain.clone()), plain);
     }
 
     #[test]

@@ -47,15 +47,8 @@ pub(crate) fn query_near_clones_cmd(
     );
     let (corpus_mode, corpus_mode_source, head_view) =
         resolve_current_state_corpus(records, index, false, at_head, all_history)?;
-    // `head_view` keeps every version of an ID that has a HEAD version;
-    // collapse to the HEAD-stamped versions themselves (as load-bearing does).
-    let head_versions: Option<Vec<GraphRecord>> = head_view.as_deref().map(|view| {
-        query::head_current_versions(view, index)
-            .into_iter()
-            .cloned()
-            .collect()
-    });
-    let corpus: &[GraphRecord] = head_versions.as_deref().unwrap_or(records);
+    // `head_view` holds one HEAD observation per live id (issue #558).
+    let corpus: &[GraphRecord] = head_view.as_deref().unwrap_or(records);
 
     if families {
         return match query::near_clone_families(corpus, index, options) {

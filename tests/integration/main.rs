@@ -72,10 +72,16 @@ mod feed_import;
 mod five_domain_context_join;
 mod forget;
 mod forget_repo;
+#[cfg(feature = "embedded-aletheiadb")]
+mod forget_repo_history_lanes;
 mod freshness;
 mod git_scope_scan;
 mod go_scan;
 mod graph_index;
+#[cfg(feature = "embedded-aletheiadb")]
+mod head_anchor_versions_558;
+#[cfg(feature = "embedded-aletheiadb")]
+mod head_anchored_span_529;
 mod history;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;

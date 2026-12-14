@@ -1757,6 +1757,13 @@ loader then falls back to the cold whole-file scan for the migrated lanes over
 such a store — the #457 HEAD-anchor gate needs global commit topology and every
 record version a targeted closure cannot supply — so the answer stays
 byte-identical, while a plain current-tree `scan` graph keeps the fast path.
+Issue #538: every indexed load also hydrates every `Repository` node (corpus-mode
+detection reads their `source_snapshot`, so `who-imports`' `Import` closure no
+longer discloses `single_snapshot` over a snapshot-bearing graph), and `query
+symbol` also hydrates each matched symbol's file as a `ByPath` closure (its
+`extraction_completeness` reads the `Diagnostic` markers on that file, which
+have no edge to the symbol), so the read grows with the matched files, not the
+graph.
 See `docs/cli/index.md`.
 
 ## More query lanes
@@ -1847,6 +1854,10 @@ Residual: on a `scan-history` store, commit-anchored temporal code snapshots are
 current-state read regardless of tombstones (the same wall #231's `--at` honesty relies on), so
 they are a DOCUMENTED residual gap disclosed in the report's `temporal_snapshots_retained` section
 (present in dry-run and `--confirm`), not silently suppressed; follow-up #472 tracks the full fix.
+#472 then suppressed active eviction targets (snapshots included) from `symbol`/`symbols`/`context`/
+`deps`/`transitive-callers`/`inspect`, and #561 extended that to the union-corpus lanes
+(`subsystem --all-history`, `complexity`, `near-clones --all-history`, `file --all-history`) via
+`repo_evict::without_evicted_records`; the snapshots stay readable only through `--at`/`--as-of`.
 See `docs/cli/forget-repo.md`.
 
 ## Inventory and triage lanes
@@ -2628,7 +2639,10 @@ The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`
 (`board-post/1`), `/feed/project` (local project JSONL) and
 `/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
 one batch each, all or nothing, one daemon call per record domain (the
-daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
+daemon `log` ingest domain is new). A domain over 20,000 records or 8 MiB,
+or with two revisions of one record, goes in several requests that keep
+revisions in order and named records first (issue #515; "The data feeds"
+in `docs/cli/serve.md`); the GitHub feed shares that split. `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
