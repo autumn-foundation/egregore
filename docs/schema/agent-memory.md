@@ -392,7 +392,7 @@ producer.
 |------|-------------|
 | `Task` | Work item tracked by an agent; first-class project-domain shape is defined in [`docs/schema/project-graph.md`](project-graph.md). |
 | `Artifact` | File, patch, report, or generated output linked to work. |
-| `Verification` | Evidence for a claim, test, or check (emitted by traj importer for test commands). |
+| `Verification` | Evidence for a claim, test, or check (emitted by the transcript importers for a successful test command). Only a single known test command counts (`crate::test_command`): a pipeline, list, background job, redirection or substitution such as `cargo test \| tail` reports another command's exit status, so it yields a `CommandRun` but never a `Verification`. |
 | `CommandEvidence` | Command output or terminal evidence. |
 
 Adding a new reserved kind requires updating this table and the compile-time
