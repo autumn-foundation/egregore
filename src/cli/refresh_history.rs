@@ -19,8 +19,10 @@
 //!    store keeps the history it has, and a return to the old branch resumes.
 //! 4. No usable frontier: replay the full history once (`bootstrapped`).
 //! 5. Ingest only the lines the frontier does not already hold, with every
-//!    `Repository` record given the tree refresh's source snapshot, then
-//!    replace the frontier.
+//!    `Repository` record given the tree refresh's source snapshot. The new
+//!    `HistoryReplayTip` is written last, only after everything else, so a
+//!    failed catch-up leaves the old tip and is retried. Then replace the
+//!    frontier.
 //!
 //! An encrypted store gets no plaintext frontier beside it, so its history is
 //! not caught up (`skipped_encrypted_store`).
@@ -230,11 +232,20 @@ fn try_catch_up(
     if let Some(snapshot) = tree_snapshot {
         super::init::align_history_snapshot(delta.path(), snapshot)?;
     }
-    let records_written = if lines > 0 {
-        ingest_history_delta(delta.path(), data_dir)?
-    } else {
-        0
-    };
+    // The tip is published last: a catch-up that fails part way must leave
+    // the old tip in the store, or the next refresh would answer `current`
+    // over the missing records (PR #602 review).
+    let tip_file =
+        tempfile::NamedTempFile::new_in(data_dir).context("failed to stage the history tip")?;
+    let tip_id = crate::history::history_replay_tip_id(&repository_id);
+    let tip_lines = split_out_record(delta.path(), &tip_id, tip_file.path())?;
+    let mut records_written = 0;
+    if lines > tip_lines {
+        records_written += ingest_history_delta(delta.path(), data_dir)?;
+    }
+    if tip_lines > 0 {
+        records_written += ingest_history_delta(tip_file.path(), data_dir)?;
+    }
     next.persist(&frontier)
         .map_err(|error| error.error)
         .context("failed to keep the history frontier")?;
@@ -318,6 +329,49 @@ fn frontier_tip_sha(frontier: &Path, repository_id: &str) -> Option<String> {
                 .then(|| record.history_replay_tip().map(|tip| tip.tip_sha.clone()))
                 .flatten()
         })
+}
+
+/// Moves the lines of `graph` whose record ID is `record_id` into `out`,
+/// keeping every other line in place and in order. Answers the lines moved.
+fn split_out_record(graph: &Path, record_id: &str, out: &Path) -> Result<usize> {
+    use std::io::{BufRead as _, Write as _};
+    let dir = graph.parent().unwrap_or_else(|| Path::new("."));
+    let mut kept = tempfile::NamedTempFile::new_in(dir).context("failed to stage the delta")?;
+    let mut moved_out = std::io::BufWriter::new(
+        std::fs::File::create(out).context("failed to stage the history tip")?,
+    );
+    let mut moved = 0;
+    {
+        let mut kept_out = std::io::BufWriter::new(kept.as_file_mut());
+        let input = std::io::BufReader::new(
+            std::fs::File::open(graph).context("failed to read the history delta")?,
+        );
+        for line in input.lines() {
+            let line = line.context("failed to read the history delta")?;
+            let is_target = line.contains(record_id)
+                && serde_json::from_str::<GraphRecord>(&line)
+                    .is_ok_and(|record| record.id() == record_id);
+            let sink: &mut dyn std::io::Write = if is_target {
+                moved += 1;
+                &mut moved_out
+            } else {
+                &mut kept_out
+            };
+            sink.write_all(line.as_bytes())
+                .and_then(|()| sink.write_all(b"\n"))
+                .context("failed to write the history delta")?;
+        }
+        kept_out
+            .flush()
+            .context("failed to write the history delta")?;
+    }
+    moved_out
+        .flush()
+        .context("failed to write the history tip")?;
+    kept.persist(graph)
+        .map_err(|error| error.error)
+        .context("failed to write the history delta")?;
+    Ok(moved)
 }
 
 fn head_sha(repo_path: &Path) -> Option<String> {
@@ -445,6 +499,32 @@ mod tests {
         assert_eq!(bounded.chars().count(), MESSAGE_MAX_CHARS);
         assert!(bounded.ends_with('…'));
         assert_eq!(super::bounded("ok"), "ok");
+    }
+
+    #[test]
+    fn split_out_record_moves_only_that_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let graph = dir.path().join("g.jsonl");
+        let node = |id: &str| {
+            serde_json::to_string(&GraphRecord::node(
+                id.to_owned(),
+                crate::ir::NodeKind::Repository,
+                None,
+                None,
+                Some(id.to_owned()),
+                format!("Repository {id}"),
+            ))
+            .expect("serialize")
+        };
+        // "tip-other" contains "tip" as a substring but is another record.
+        let lines = [node("a"), node("tip"), node("tip-other"), node("b")];
+        std::fs::write(&graph, lines.join("\n") + "\n").expect("write");
+        let out = dir.path().join("tip.jsonl");
+        assert_eq!(split_out_record(&graph, "tip", &out).expect("split"), 1);
+        let kept = std::fs::read_to_string(&graph).expect("read");
+        let tip = std::fs::read_to_string(&out).expect("read");
+        assert_eq!(tip, format!("{}\n", lines[1]));
+        assert_eq!(kept, format!("{}\n{}\n{}\n", lines[0], lines[2], lines[3]));
     }
 
     #[test]

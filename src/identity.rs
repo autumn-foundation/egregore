@@ -619,6 +619,22 @@ fn git_index_hidden_source_inputs(repo_root: &Path) -> bool {
         })
 }
 
+/// Returns the repo-relative paths of every source-set input that is
+/// index-hidden (`skip-worktree`/`assume-unchanged`), present or not.
+///
+/// `git status` never reports edits to these files, so the `eg refresh
+/// --watch` probe stats them itself. Empty when Git is unavailable.
+#[must_use]
+pub fn index_hidden_source_inputs(repo_root: &Path) -> Vec<String> {
+    let Some(text) = git_ls_files_v(repo_root) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(hidden_source_input_path)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 /// Returns the repo-relative paths of source-set inputs (`.rs` / versioned
 /// `.gitignore`) that are index-hidden (`skip-worktree`/`assume-unchanged`) AND
 /// absent from the working tree.

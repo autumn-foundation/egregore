@@ -2607,7 +2607,11 @@ tree refresh is written.
 and mtime (read-only `git status`, untracked/ignored/store paths excluded) and
 runs one refresh once a change has settled for `--settle-polls` polls. A
 settled signature equal to the last refreshed one never refreshes again; a
-failed refresh retries after 1, 2, 4, … polls, at most 32. These rules are a
+failed refresh forgets that baseline (it may have written) and retries after
+1, 2, 4, … polls, at most 32. Index-hidden (`assume-unchanged` /
+`skip-worktree`) source files are stat'ed too. The catch-up writes the new
+`HistoryReplayTip` last, so a partial failure is retried, never answered
+`current`. These rules are a
 pure state machine (`src/refresh_watch.rs`) model checked over every
 observation sequence of length 1..=7. Each refresh takes the write lease for
 that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:

@@ -14,9 +14,10 @@
 //!   the last successfully refreshed one is a no-op, including an edit that
 //!   was reverted before it settled.
 //! - **Retry with backoff.** A failed refresh (for example `store_contended`
-//!   while another writer holds the lease) leaves the refreshed signature
-//!   unchanged, so the same settled signature refreshes again, after a backoff
-//!   that doubles per consecutive failure up to [`MAX_BACKOFF_POLLS`].
+//!   while another writer holds the lease) forgets the refreshed signature,
+//!   because a partial refresh may have written, so whatever signature is
+//!   settled next refreshes, after a backoff that doubles per consecutive
+//!   failure up to [`MAX_BACKOFF_POLLS`].
 //! - **History follows `HEAD`.** A refresh reports `head_moved` whenever the
 //!   settled `HEAD` differs from the last refreshed one (or nothing has been
 //!   refreshed yet), which is when the caller catches the history store up.
@@ -30,6 +31,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{CodegraphError, Result};
 
+/// The status a [`DirtyEntry`] carries for an index-hidden file
+/// (`assume-unchanged` or `skip-worktree`), whatever its content.
+pub const HIDDEN_STATUS: &str = "H ";
+
 /// Upper bound on the polls a failing refresh waits before its next retry.
 pub const MAX_BACKOFF_POLLS: u32 = 32;
 
@@ -42,7 +47,8 @@ pub const MAX_BACKOFF_POLLS: u32 = 32;
 pub struct DirtyEntry {
     /// Repository-relative path, as `git status` prints it.
     pub path: String,
-    /// The two-letter porcelain status code (`" M"`, `"A "`, `"D "`, …).
+    /// The two-letter porcelain status code (`" M"`, `"A "`, `"D "`, …), or
+    /// [`HIDDEN_STATUS`] for an index-hidden file.
     pub status: String,
     /// File size in bytes, when the path exists.
     pub len: Option<u64>,
@@ -145,11 +151,16 @@ impl WatchState {
         self.backoff_remaining = 0;
     }
 
-    /// The refresh started by the last [`Decision::Refresh`] failed: keep the
-    /// refreshed state, and wait `min(2^(failures-1), MAX_BACKOFF_POLLS)`
-    /// polls before the next attempt.
+    /// The refresh started by the last [`Decision::Refresh`] failed: wait
+    /// `min(2^(failures-1), MAX_BACKOFF_POLLS)` polls before the next attempt.
+    ///
+    /// A failed refresh may still have written (the tree ingest can succeed
+    /// before the history catch-up fails), so the store no longer provably
+    /// matches the last refreshed signature: forget it. The next settled
+    /// signature, whatever it is, refreshes with `head_moved`.
     pub fn refresh_failed(&mut self) {
         self.pending = None;
+        self.refreshed = None;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let exponent = self.consecutive_failures.saturating_sub(1).min(31);
         self.backoff_remaining = (1_u32 << exponent).min(MAX_BACKOFF_POLLS);
@@ -200,8 +211,13 @@ pub fn probe_signature(repo_path: &Path, excluded: &[PathBuf]) -> Result<TreeSig
         .iter()
         .filter_map(|path| relative_to(&top, path))
         .collect();
+    // `git status` is blind to edits of `assume-unchanged` / `skip-worktree`
+    // files, which the scanner still reads: stat those too.
+    let hidden = crate::identity::index_hidden_source_inputs(&top)
+        .into_iter()
+        .map(|path| (HIDDEN_STATUS.to_owned(), path));
     let mut dirty = Vec::new();
-    for (status, path) in parse_porcelain_z(&status) {
+    for (status, path) in parse_porcelain_z(&status).into_iter().chain(hidden) {
         if excluded_relative
             .iter()
             .any(|excluded| Path::new(&path).starts_with(excluded))
@@ -418,6 +434,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_refresh_forgets_the_baseline_so_a_revert_refreshes() {
+        // Regression (PR #602 review): A refreshed, B's refresh wrote the tree
+        // then failed. Returning to A must refresh A, not wait forever.
+        let mut state = WatchState::new(0);
+        let _ = state.observe(sig("a", &[]));
+        state.refresh_succeeded();
+        assert!(matches!(
+            state.observe(sig("a", &["x.rs"])),
+            Decision::Refresh { .. }
+        ));
+        state.refresh_failed();
+        assert_eq!(state.observe(sig("a", &[])), Decision::Wait); // backoff
+        assert_eq!(
+            state.observe(sig("a", &[])),
+            Decision::Refresh { head_moved: true }
+        );
+    }
+
     /// Model check: every observation sequence of length 1..=7 over three
     /// signatures (two sharing a `HEAD`), with every success/failure outcome
     /// for each refresh, for settle values 0..=2. Checks the invariants the
@@ -478,6 +513,7 @@ mod tests {
                     refresh_index += 1;
                     if fail {
                         state.refresh_failed();
+                        refreshed = None;
                         failures += 1;
                         backoff = (1_u32 << (failures - 1).min(31)).min(MAX_BACKOFF_POLLS);
                     } else {
@@ -573,6 +609,21 @@ mod tests {
                 .iter()
                 .all(|e| !e.path.starts_with("store"))
         );
+
+        // An assume-unchanged file is invisible to `git status`, but an edit
+        // to it still changes the signature (PR #602 review).
+        git_in(root, &["commit", "-q", "-am", "store"]);
+        git_in(root, &["update-index", "--assume-unchanged", "lib.rs"]);
+        let hidden = probe_signature(root, &[]).expect("probe");
+        assert!(
+            hidden
+                .dirty
+                .iter()
+                .any(|e| e.path == "lib.rs" && e.status == HIDDEN_STATUS)
+        );
+        std::fs::write(root.join("lib.rs"), "fn hidden_edit() {}\n").expect("write");
+        assert_ne!(probe_signature(root, &[]).expect("probe"), hidden);
+        git_in(root, &["update-index", "--no-assume-unchanged", "lib.rs"]);
 
         // A commit moves HEAD.
         git_in(root, &["commit", "-q", "-am", "two"]);

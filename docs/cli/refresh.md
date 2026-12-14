@@ -163,7 +163,7 @@ frontier). It costs one more copy of the history graph on disk.
 | `skipped_encrypted_store` | An encrypted store keeps no plaintext frontier beside it, so its history is not caught up. |
 | `not_requested` | `--no-history` was passed. |
 | `head_unchanged` | `--watch` only: `HEAD` did not move since the last refresh. |
-| `failed` | The catch-up failed; `message` (one line, at most 400 characters) says where. The tree was still refreshed. `eg refresh` exits 1. |
+| `failed` | The catch-up failed; `message` (one line, at most 400 characters) says where. The tree was still refreshed. The new history tip is written only after every other record, so the next refresh retries. `eg refresh` exits 1. |
 
 History replay reads committed Git objects only; the working tree, the
 index and `HEAD` are never changed.
@@ -186,7 +186,9 @@ reverted before it settles refreshes nothing.
 
 - **What counts.** Tracked files only, as the scanner reads them. Untracked
   and ignored files, the data directory and the cache never trigger a
-  refresh. The probe runs `git status` read-only (`GIT_OPTIONAL_LOCKS=0`).
+  refresh. The probe runs `git status` read-only (`GIT_OPTIONAL_LOCKS=0`),
+  and also stats `assume-unchanged` / `skip-worktree` source files, whose
+  edits `git status` does not report.
 - **History.** A refresh whose settled `HEAD` moved catches history up (see
   [History catch-up](#history-catch-up)); one whose `HEAD` did not reports
   `head_unchanged`.
@@ -198,7 +200,9 @@ reverted before it settles refreshes nothing.
   refresh only, so queries never wait on the watcher. When another writer
   holds the lease, the refresh fails with `store_contended` and is retried
   after 1, 2, 4, … polls, at most 32. A failed history catch-up is retried
-  the same way.
+  the same way. A failed refresh may have written part of its work, so the
+  loop forgets what it last refreshed: whatever state settles next refreshes,
+  even one it had refreshed before.
 - **Stopping.** Ctrl-C (or SIGTERM on Unix) stops the loop after the
   refresh in progress, never in the middle of a write. `--max-refreshes N`
   exits 0 after N refreshes, for scripts and tests.
