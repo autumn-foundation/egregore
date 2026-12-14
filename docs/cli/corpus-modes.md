@@ -92,3 +92,11 @@ It now lists each symbol once, at its latest version, and gains the flag pair
 (`file` stamps rows only over a store that carries commit history); the
 inventory lanes that already offered `--at` keep it as `commit_pinned` and reject
 `--at` combined with either corpus flag.
+
+`head_anchored` is a VERSION filter, not only an ID filter (issue #529). History
+replay re-emits a record at every commit under the same stable ID, so a symbol
+that moved and moved back has several versions whose ID is live at HEAD. The
+anchored corpus keeps only the version stamped at the repository's HEAD commit
+(plus non-temporal records), so `deps`, `transitive-callers`,
+`transitive-callees` and `path` cite the HEAD span, matching `symbol` and `at`,
+and never an older commit's location chosen by record order.

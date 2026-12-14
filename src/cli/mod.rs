@@ -8038,11 +8038,9 @@ pub(crate) fn resolve_current_state_corpus(
         };
     let filtered: Option<Vec<GraphRecord>> =
         if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let non_current = query::non_head_current_record_ids(records, index);
             Some(
-                records
-                    .iter()
-                    .filter(|r| !non_current.contains(r.id()))
+                query::head_current_versions(records, index)
+                    .into_iter()
                     .cloned()
                     .collect(),
             )
