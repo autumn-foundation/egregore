@@ -259,11 +259,19 @@ pub fn hot_paths(
                     });
                 }
             }
-            let mut base_by_key: BTreeMap<String, &SpanResolution<'_>> = resolutions
+            // Two locations inside one function share a key, so each key
+            // keeps every base signature. A HEAD row takes the one at its
+            // own location first, else the first left.
+            let mut base_by_key: BTreeMap<String, Vec<&SpanResolution<'_>>> = BTreeMap::new();
+            for resolution in resolutions
                 .iter()
                 .filter(|resolution| revision_of(resolution) == Some(base))
-                .map(|resolution| (path_key(resolution), resolution))
-                .collect();
+            {
+                base_by_key
+                    .entry(path_key(resolution))
+                    .or_default()
+                    .push(resolution);
+            }
             for resolution in &resolutions {
                 if revision_of(resolution) != Some(head) {
                     continue;
@@ -273,14 +281,17 @@ pub fn hot_paths(
                     continue;
                 }
                 let before = base_by_key
-                    .remove(&path_key(resolution))
+                    .get_mut(&path_key(resolution))
+                    .and_then(|candidates| take_pair(candidates, resolution))
                     .map(|base| (base, lifetime(base.signature.id())));
                 rows.push(row(resolution, &window, before));
             }
             only_in_base = base_by_key
                 .into_values()
+                .flatten()
                 .map(|resolution| resolution.signature.id().to_owned())
                 .collect();
+            only_in_base.sort_unstable();
         }
     }
 
@@ -369,6 +380,24 @@ fn path_key(resolution: &SpanResolution<'_>) -> String {
     })
 }
 
+/// Takes the base signature that `head` pairs with out of `candidates`:
+/// the one at the same code location, else the first. None when no
+/// candidate is left.
+fn take_pair<'a, 'b>(
+    candidates: &mut Vec<&'b SpanResolution<'a>>,
+    head: &SpanResolution<'_>,
+) -> Option<&'b SpanResolution<'a>> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let code = payload(head).and_then(|payload| payload.code.as_ref());
+    let at = candidates
+        .iter()
+        .position(|base| payload(base).and_then(|payload| payload.code.as_ref()) == code)
+        .unwrap_or(0);
+    Some(candidates.remove(at))
+}
+
 fn target(resolution: &SpanResolution<'_>) -> HotPathTarget {
     let (name, mut ids): (&'static str, Vec<String>) = match &resolution.outcome {
         SpanOutcome::NoLocation => ("no_location", Vec::new()),
@@ -444,23 +473,81 @@ fn compare(sort: HotPathsSort, a: &HotPathRow, b: &HotPathRow) -> Ordering {
 }
 
 /// Error rates compare as fractions, by cross products, so no float decides
-/// an order. In a range the change of rate orders the rows.
+/// an order. In a range the change of rate orders the rows. The products
+/// are exact at any count: a change is a sign, a magnitude and a
+/// denominator of up to 128 bits, and the cross products take 256 bits.
 fn compare_rates(a: &HotPathRow, b: &HotPathRow) -> Ordering {
-    // rate = errors / count; change = now - before. Scale both to one
-    // denominator: count_now * count_before.
-    let change = |row: &HotPathRow| -> (i128, i128) {
-        let now = (
-            i128::from(row.stats.errors),
-            i128::from(row.stats.count.max(1)),
-        );
-        let before = row.base.as_ref().map_or((0, 1), |b| {
-            (i128::from(b.errors), i128::from(b.count.max(1)))
-        });
-        (now.0 * before.1 - before.0 * now.1, now.1 * before.1)
-    };
-    let (an, ad) = change(a);
-    let (bn, bd) = change(b);
-    (bn * ad).cmp(&(an * bd))
+    RateChange::of(b).cmp_exact(&RateChange::of(a))
+}
+
+/// A change of error rate, `now - before`, as an exact signed fraction.
+struct RateChange {
+    negative: bool,
+    magnitude: u128,
+    denominator: u128,
+}
+
+impl RateChange {
+    fn of(row: &HotPathRow) -> Self {
+        Self::new(
+            (row.stats.errors, row.stats.count),
+            row.base.as_ref().map(|base| (base.errors, base.count)),
+        )
+    }
+
+    /// `errors_now / count_now - errors_before / count_before`, over the
+    /// denominator `count_now * count_before`. No base is a rate of zero.
+    /// A count of zero counts as one.
+    fn new((errors_now, count_now): (u64, u64), before: Option<(u64, u64)>) -> Self {
+        let (errors_before, count_before) = before.unwrap_or((0, 1));
+        let (errors_now, count_now) = (u128::from(errors_now), u128::from(count_now.max(1)));
+        let (errors_before, count_before) =
+            (u128::from(errors_before), u128::from(count_before.max(1)));
+        // Each factor fits 64 bits, so each product fits 128 bits.
+        let now = errors_now * count_before;
+        let before = errors_before * count_now;
+        Self {
+            negative: now < before,
+            magnitude: now.abs_diff(before),
+            denominator: count_now * count_before,
+        }
+    }
+
+    fn cmp_exact(&self, other: &Self) -> Ordering {
+        let self_negative = self.negative && self.magnitude > 0;
+        let other_negative = other.negative && other.magnitude > 0;
+        match (self_negative, other_negative) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (both_negative, _) => {
+                let ours = wide_mul(self.magnitude, other.denominator);
+                let theirs = wide_mul(other.magnitude, self.denominator);
+                let ordering = ours.cmp(&theirs);
+                if both_negative {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
+        }
+    }
+}
+
+/// The 256-bit product of `a` and `b`, as its high and low 128 bits.
+const fn wide_mul(a: u128, b: u128) -> (u128, u128) {
+    const LOW: u128 = u64::MAX as u128;
+    let (a_hi, a_lo) = (a >> 64, a & LOW);
+    let (b_hi, b_lo) = (b >> 64, b & LOW);
+    let lo_lo = a_lo * b_lo;
+    let hi_lo = a_hi * b_lo;
+    let lo_hi = a_lo * b_hi;
+    let hi_hi = a_hi * b_hi;
+    // The middle column: each term is below 2^128 after the shift, and the
+    // sum of three values below 2^64 each fits.
+    let middle = (lo_lo >> 64) + (hi_lo & LOW) + (lo_hi & LOW);
+    let low = (middle << 64) | (lo_lo & LOW);
+    let high = hi_hi + (hi_lo >> 64) + (lo_hi >> 64) + (middle >> 64);
+    (high, low)
 }
 
 #[cfg(test)]

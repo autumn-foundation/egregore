@@ -16,7 +16,8 @@ const PICK: &str = "acme/app";
 const FIRST: &str = "fn alpha() {\n    let _ = 1;\n}\n\nfn beta() {\n    let _ = 2;\n}\n";
 const SECOND: &str = "fn gamma() {\n    let _ = 3;\n}\n\nfn alpha() {\n    let _ = 1;\n}\n\nfn beta() {\n    let _ = 2;\n}\n";
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
+/// Runs git in `dir` at the commit date `date`.
+fn run_git_at(dir: &Path, date: &str, args: &[&str]) -> String {
     let output = git()
         .args(args)
         .current_dir(dir)
@@ -24,8 +25,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "t@example.com")
         .env("GIT_COMMITTER_NAME", "t")
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env("GIT_AUTHOR_DATE", "2026-12-01T00:00:00Z")
-        .env("GIT_COMMITTER_DATE", "2026-12-01T00:00:00Z")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
         .output()
         .expect("git runs");
     assert!(output.status.success(), "git {args:?} failed");
@@ -33,6 +34,10 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         .expect("utf8")
         .trim()
         .to_owned()
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    run_git_at(dir, "2026-12-01T00:00:00Z", args)
 }
 
 /// A two-commit repository, scanned with its history under `pick`.
@@ -45,7 +50,9 @@ fn history(dir: &Path, pick: &str) -> (Vec<GraphRecord>, String, String) {
     run_git(dir, &["commit", "-q", "-m", "one"]);
     let first = run_git(dir, &["rev-parse", "HEAD"]);
     std::fs::write(dir.join("src/lib.rs"), SECOND).expect("write");
-    run_git(dir, &["commit", "-q", "-am", "two"]);
+    // A later date: two commits of one second tie on time, and the tie
+    // breaks on their ids, which differ between git versions.
+    run_git_at(dir, "2026-12-01T01:00:00Z", &["commit", "-q", "-am", "two"]);
     let second = run_git(dir, &["rev-parse", "HEAD"]);
     let graph = scan_repository_history_with_override(dir, Some(pick)).expect("scan history");
     (graph.records().to_vec(), first, second)

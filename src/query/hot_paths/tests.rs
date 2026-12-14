@@ -276,3 +276,83 @@ fn the_answer_is_byte_identical_across_record_orders() {
         serde_json::to_string(&hot_paths(&records, &options()).expect("answer")).expect("json");
     assert_eq!(one, two);
 }
+
+#[test]
+fn the_wide_product_is_exact() {
+    assert_eq!(wide_mul(0, u128::MAX), (0, 0));
+    assert_eq!(wide_mul(3, 5), (0, 15));
+    assert_eq!(wide_mul(1 << 64, 1 << 64), (1, 0));
+    // (2^128 - 1)^2 = 2^256 - 2^129 + 1.
+    assert_eq!(wide_mul(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
+}
+
+#[test]
+fn rate_changes_order_exactly_at_counts_past_128_bits() {
+    let ten_billion = 10_000_000_000_u64;
+    // No errors before; 10% and 20% now, on 10 billion spans each side.
+    let ten = RateChange::new((ten_billion / 10, ten_billion), Some((0, ten_billion)));
+    let twenty = RateChange::new((ten_billion / 5, ten_billion), Some((0, ten_billion)));
+    assert_eq!(twenty.cmp_exact(&ten), Ordering::Greater);
+    assert_eq!(ten.cmp_exact(&twenty), Ordering::Less);
+    // At the largest counts too.
+    let max = u64::MAX;
+    let all = RateChange::new((max, max), Some((0, max)));
+    let half = RateChange::new((max / 2, max), Some((0, max)));
+    assert_eq!(all.cmp_exact(&half), Ordering::Greater);
+    // A fall orders below no change, and a larger fall lower still.
+    let none = RateChange::new((1, 2), Some((1, 2)));
+    let fall = RateChange::new((1, 4), Some((1, 2)));
+    let big_fall = RateChange::new((0, 4), Some((1, 2)));
+    assert_eq!(fall.cmp_exact(&none), Ordering::Less);
+    assert_eq!(big_fall.cmp_exact(&fall), Ordering::Less);
+    // Equal rates on other counts are equal.
+    let a = RateChange::new((1, 3), None);
+    let b = RateChange::new((2, 6), None);
+    assert_eq!(a.cmp_exact(&b), Ordering::Equal);
+}
+
+#[test]
+fn a_head_row_pairs_with_the_base_signature_at_its_own_location() {
+    let at = |name: &str, revision: &str, line: u32| {
+        format!(
+            "{}\n",
+            json!({
+                "format": "span-rollup/1", "service": "app", "name": name,
+                "revision": revision, "code": {"path": "src/lib.rs", "line": line},
+                "hour": "2026-12-13T10:00:00Z", "count": 1, "p50_us": 1, "p95_us": 1,
+                "max_us": 1, "histogram": {"base_us": 1, "counts": [[0, 1]]},
+            })
+        )
+    };
+    let text = [
+        at("work", BASE, 2),
+        at("work", BASE, 5),
+        at("work", HEAD, 5),
+        at("work", HEAD, 9),
+    ]
+    .concat();
+    let records = import_span_rollups(&text, &pick_repository_id("acme/app"))
+        .expect("valid")
+        .records()
+        .to_vec();
+    let resolutions = resolve_spans(&records);
+    let line_of =
+        |resolution: &SpanResolution<'_>| match payload(resolution).and_then(|p| p.code.as_ref()) {
+            Some(SpanCode::Line { line, .. }) => *line,
+            _ => 0,
+        };
+    let find = |revision: &str, line: u32| {
+        resolutions
+            .iter()
+            .find(|r| revision_of(r) == Some(revision) && line_of(r) == line)
+            .expect("signature")
+    };
+    let mut candidates = vec![find(BASE, 2), find(BASE, 5)];
+    // The HEAD signature at line 5 takes the base one at line 5.
+    let paired = take_pair(&mut candidates, find(HEAD, 5)).expect("a pair");
+    assert_eq!(line_of(paired), 5);
+    // The HEAD signature at line 9 takes the first left.
+    let paired = take_pair(&mut candidates, find(HEAD, 9)).expect("a pair");
+    assert_eq!(line_of(paired), 2);
+    assert!(take_pair(&mut candidates, find(HEAD, 9)).is_none());
+}
