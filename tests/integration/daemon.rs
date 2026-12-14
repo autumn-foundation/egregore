@@ -1712,12 +1712,12 @@ fn daemon_ingest_sends_agent_memory_log_and_mixed_graphs() {
 }
 
 #[test]
-fn batched_daemon_ingest_splits_a_batch_that_spans_domains() {
-    // Issue #559 on the batched path: a batch holding code and log records
-    // goes as one request per domain, keyed `<key>:batch:<n>:<domain>`.
-    // The log nodes alone keep the graph eligible for batching (the log
-    // edges make a graph go whole), and five records a batch puts the last
-    // code nodes and the first log node in one batch.
+fn a_mixed_graph_over_the_batch_bound_goes_whole_per_domain() {
+    // Issue #559 review: the streaming planner keeps neither a project
+    // `Task` with its `ExternalLink` nor an artifact with its producer
+    // session in one batch, so a graph with records outside the code graph
+    // never streams: it goes whole, one request per domain, under
+    // `<key>:<domain>`, even past the batch bound.
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let dir = temp.path();
     let data_dir = dir.join("store");
@@ -1746,8 +1746,10 @@ fn batched_daemon_ingest_splits_a_batch_that_spans_domains() {
     let receipts = fs::read_to_string(runtime_dir_for_data_dir(&data_dir).join("idempotency.json"))
         .expect("daemon receipts should be readable");
     assert!(
-        receipts.contains("batched:batch:") && receipts.contains(":log\""),
-        "a batch spanning domains is sent per domain: {receipts}"
+        receipts.contains("batched:codegraph\"")
+            && receipts.contains("batched:log\"")
+            && !receipts.contains("batched:batch:"),
+        "a mixed graph goes whole, per domain: {receipts}"
     );
     let metadata = read_metadata(&data_dir);
     for id in jsonl_ids(&log_nodes) {

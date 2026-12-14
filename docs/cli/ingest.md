@@ -67,8 +67,10 @@ one request per domain. Before issue #559 it sent every record as
 scan-logs`, and the importers, and any mixed `eg export` dump.
 
 - **Send order.** `codegraph`; then the `Agent` and `AgentSession` nodes
-  of agent memory (their edges go with the rest of agent memory) (domain `agent_memory`, key name
-  `agent_sessions`), because a `PatchArtifact` names its producer session;
+  of agent memory (domain `agent_memory`, key name `agent_sessions`),
+  because a `PatchArtifact` names its producer session (their edges go
+  with the rest of agent memory, since an importer's `SESSION_OF` edge
+  starts at an `AgentRun`);
   then `verification`, `artifact`, `project`, `semantic`, `log`; then the
   rest of `agent_memory`; then `user_context`. Agent memory cites the code
   graph, verification evidence, and artifacts, so it goes after them: an
@@ -79,9 +81,11 @@ scan-logs`, and the importers, and any mixed `eg export` dump.
 - **Idempotency keys.** A graph of one domain is sent under the key of the
   ingest unchanged, so a daemon receipt from before this change still
   answers its retry. A graph of several domains sends each request under
-  `<key>:<group>`, for example `k1:agent_sessions` and `k1:artifact`. On the batched path
-  (below) a batch that spans domains does the same with its batch key,
-  `<key>:batch:<n>:<group>`. A retry with the same key replays every
+  `<key>:<group>`, for example `k1:agent_sessions` and `k1:artifact`. A
+  graph with any record outside the code graph never takes the batched
+  path (below): some domains check fields that name another record of the
+  same request (a project `Task` and its `ExternalLink`), which a batch
+  boundary could split, so it goes whole, one request per domain. A retry with the same key replays every
   request and reports `idempotent: true` only when every one was a replay.
 - **An unknown domain.** A record whose ID names none of these domains is
   refused before anything is sent, with

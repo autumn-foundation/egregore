@@ -454,7 +454,14 @@ fn ingest_daemon_batched(
     // A graph that fits one request goes whole under the caller's key, so
     // a daemon receipt of an earlier whole ingest still answers its retry.
     let fits_one_request = scan.records <= batch_records && scan.bytes <= DAEMON_BATCH_BYTES;
-    if fits_one_request || scan.eligibility != ChunkedEligibility::Eligible || scan.has_tombstones {
+    // A graph with records outside the code graph goes whole, one request
+    // per domain (issue #559): some domains need records of the same
+    // request that the stream would put in another batch.
+    if fits_one_request
+        || scan.eligibility != ChunkedEligibility::Eligible
+        || scan.has_tombstones
+        || scan.has_non_codegraph
+    {
         return Ok(false);
     }
     let idempotency_key =
@@ -469,8 +476,8 @@ fn ingest_daemon_batched(
     };
     let mut index = 0_usize;
     let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
-        // A batch that spans several record-ID domains goes as one request
-        // per domain (issue #559), keyed `<key>:batch:<n>:<group>`.
+        // Only a code-graph-only graph streams, so each batch is one
+        // `codegraph` request under `<key>:batch:<n>`.
         let key = batch_idempotency_key(idempotency_key, index);
         let outcome = client
             .ingest_records_by_domain(

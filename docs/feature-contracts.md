@@ -441,7 +441,9 @@ could reach a daemon-served store from `eg ingest` (the documented remedy for
 request per domain, code graph first, then agent sessions (a `PatchArtifact` names
 its producer session), and the rest of agent memory after the domains it cites. A
 single-domain graph keeps the caller's key; a mixed one keys each request
-`<key>:<group>` (on the batched path `<key>:batch:<n>:<group>`; the group is the domain name, or `agent_sessions`). An unknown prefix is
+`<key>:<group>` (the group is the domain name, or `agent_sessions`); only a
+code-graph-only graph streams in batches, so a mixed graph goes whole, per domain. An
+unknown prefix is
 refused before anything is sent; a refused record stops the domains after it, each
 reported as `not sent`. Daemon-made project edges are left out and counted in
 `skipped_daemon_synthesized_edges`. A mixed graph is no longer one atomic request: the
