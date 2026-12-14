@@ -23,6 +23,7 @@ mod author_attribution_doc;
 mod autoindex;
 mod blast_radius;
 mod brief;
+mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
 mod capture_bench;
@@ -180,6 +181,7 @@ mod query_undocumented;
 mod query_unreferenced;
 mod query_unsafe_sites;
 mod rename_slips;
+mod scan_scope;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
 mod query_suppressions;
 // Appended (issue #265); kept at the end to minimize cross-lane merge conflicts.

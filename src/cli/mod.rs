@@ -4295,6 +4295,11 @@ pub(crate) enum QuerySubcommand {
         /// Limit the number of top most-referenced symbols returned (default: 20).
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Cut the module tree at this many levels (1 = top-level entries
+        /// only). A directory at the cut keeps its symbol count and reports
+        /// `elided_files`. Without it the whole tree is printed.
+        #[arg(long)]
+        depth: Option<usize>,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -7338,6 +7343,7 @@ pub fn run() -> Result<()> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
+    apply_scan_scope()?;
     match cli.command {
         Commands::Scan {
             repo_path,
@@ -11278,12 +11284,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             data_dir,
             repo,
             limit,
+            depth,
             format,
         } => {
             let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
-            query_orient_cmd(&records, selected.as_deref(), limit, format)
+            query_orient_cmd(&records, selected.as_deref(), limit, depth, format)
         }
         QuerySubcommand::Deltas {
             base,

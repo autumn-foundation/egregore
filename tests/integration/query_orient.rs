@@ -256,6 +256,130 @@ fn query_orient_happy_path_text() {
     assert!(stdout.contains("1. helper_fn degree=3 @ src/helper.rs:5 (symbol:helper_fn)"));
 }
 
+/// `--depth` cuts the tree so the map fits an agent's context (dogfooding,
+/// follow-up to #532: the unlimited map of this repository was 264 KB). A cut
+/// directory keeps its symbol count and says how many files it hides.
+#[test]
+fn query_orient_depth_cuts_the_tree_and_counts_what_it_hid() {
+    let (_temp, graph) = fixture_happy_path();
+
+    let json = |depth: &str| -> serde_json::Value {
+        let output = egregore()
+            .args(["query", "orient", "--graph"])
+            .arg(&graph)
+            .args(["--depth", depth])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).expect("valid JSON")
+    };
+
+    // depth 1: only `src/`, its three files hidden, symbols still counted.
+    let top = json("1");
+    let src = &top["result"]["module_tree"][0];
+    assert_eq!(src["name"], "src");
+    assert_eq!(src["symbol_count"], 3);
+    assert_eq!(src["children"].as_array().map(Vec::len), Some(0));
+    assert_eq!(src["elided_files"], 3);
+
+    // depth 2: `src/` shows `bin/` (cut, one file below) and the two files.
+    let two = json("2");
+    let src = &two["result"]["module_tree"][0];
+    assert!(src.get("elided_files").is_none());
+    let children = src["children"].as_array().expect("children");
+    assert_eq!(children.len(), 3);
+    assert_eq!(children[0]["name"], "bin");
+    assert_eq!(children[0]["elided_files"], 1);
+    assert!(
+        children[1].get("elided_files").is_none(),
+        "files are never cut"
+    );
+
+    // depth 0 behaves as 1; a depth past the tree changes nothing.
+    assert_eq!(json("0"), top);
+    let whole = egregore()
+        .args(["query", "orient", "--graph"])
+        .arg(&graph)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let whole: serde_json::Value = serde_json::from_slice(&whole).expect("valid JSON");
+    assert_eq!(json("9"), whole);
+
+    // Text names the hidden count.
+    let text = egregore()
+        .args(["query", "orient", "--graph"])
+        .arg(&graph)
+        .args(["--depth", "1", "--format", "text"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(text).expect("utf8");
+    assert!(
+        text.contains("- src/ [no_span_module_level] (3 symbols, 3 files below)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("    - tool.rs (file:bin) @ src/bin/tool.rs"),
+        "{text}"
+    );
+}
+
+/// Ambiguous call edges never count toward a symbol's inbound degree: an
+/// unproven-receiver `x.as_str()` carries an edge to every same-named method,
+/// which made ten `as_str` methods this repository's "most referenced"
+/// symbols (dogfooding, follow-up to #532).
+#[test]
+fn query_orient_degree_ignores_ambiguous_and_unresolved_calls() {
+    let (_temp, graph) = fixture_happy_path();
+    let mut lines = fs::read_to_string(&graph).expect("graph");
+    for (index, resolution) in ["ambiguous", "ambiguous", "ambiguous", "unresolved"]
+        .iter()
+        .enumerate()
+    {
+        let mut edge = serde_json::to_value(GraphRecord::edge(
+            EdgeLabel::Calls,
+            "symbol:lib_fn".to_owned(),
+            "symbol:bin_fn".to_owned(),
+            None,
+            format!("lib_fn calls bin_fn ({resolution} {index})"),
+        ))
+        .expect("edge json");
+        edge["id"] = serde_json::Value::String(format!("edge:weak:{index}"));
+        edge["resolution"] = serde_json::Value::String((*resolution).to_owned());
+        lines.push_str(&edge.to_string());
+        lines.push('\n');
+    }
+    fs::write(&graph, lines).expect("write graph");
+
+    let output = egregore()
+        .args(["query", "orient", "--graph"])
+        .arg(&graph)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let parsed: serde_json::Value = serde_json::from_slice(&output).expect("valid JSON");
+    let top = parsed["result"]["top_referenced_symbols"]
+        .as_array()
+        .expect("top symbols");
+    assert_eq!(top[0]["name"], "helper_fn");
+    assert_eq!(top[0]["inbound_degree"], 3);
+    let bin_fn = top
+        .iter()
+        .find(|symbol| symbol["name"] == "bin_fn")
+        .expect("bin_fn ranked");
+    // DEFINES only: the four weak calls are not references.
+    assert_eq!(bin_fn["inbound_degree"], 1);
+}
+
 #[test]
 fn query_orient_empty_graph_exits_3() {
     let temp = tempfile::tempdir().unwrap();

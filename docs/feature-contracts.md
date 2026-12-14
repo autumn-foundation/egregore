@@ -1020,6 +1020,19 @@ before interpolating it, which also keeps a newline in a filename from forging a
 Mermaid or DOT line. The `text_line!` lanes sanitize per printed line, so a
 newline inside a value still starts a new line there (honest limit).
 
+### A closed stdout reader exits 141, not a panic
+
+Rust ignores `SIGPIPE`, so before this `eg query … | head` panicked on the next
+`println!` ("failed printing to stdout: Broken pipe") and exited `101`, which
+reads as a crash. Both binaries install `broken_pipe::install()` first thing in
+`main`: that one panic exits `141` (128 + `SIGPIPE`, what a shell reports for a
+process the signal killed) and prints nothing. Every other panic, including a
+stdout failure that is not a closed pipe (a full disk behind a redirect),
+keeps the default hook. The crate forbids `unsafe`, so restoring the default
+signal disposition through `libc` is not an option. Covered by
+`tests/integration/broken_pipe.rs`, which runs both binaries against a pipe
+whose read end is already closed.
+
 ### Derived `trust` field on cross-domain answers (#114)
 
 Every record returned by a CROSS-DOMAIN CONTEXT ANSWER carries a single derived
