@@ -13028,6 +13028,12 @@ pub(crate) const NAME_SUGGESTION_HINT: &str = "no symbol has this exact name; st
      names are module-qualified (`module::name`, `pkg.module.name`). Re-run with a suggested \
      name or record_id";
 
+/// `query context` variant of [`NAME_SUGGESTION_HINT`]: its positional
+/// argument is a name only, so a record ID goes through `--candidate`.
+pub(crate) const CONTEXT_NAME_SUGGESTION_HINT: &str = "no symbol has this exact name; stored \
+     symbol names are module-qualified (`module::name`, `pkg.module.name`). Re-run with a \
+     suggested name, or keep this name and pass --candidate <record_id>";
+
 /// Adds qualified-name suggestions to a `no_match` envelope for a bare handle.
 ///
 /// `envelope` is a `{"ok": false, "error": {...}}` value. When its code is
@@ -13044,6 +13050,26 @@ pub(crate) fn add_name_suggestions(
     handle: &str,
     index: &query::RepositoryIndex,
     repo_scope: Option<&str>,
+) {
+    add_name_suggestions_with_hint(
+        envelope,
+        records,
+        handle,
+        index,
+        repo_scope,
+        NAME_SUGGESTION_HINT,
+    );
+}
+
+/// [`add_name_suggestions`] with a lane-specific `hint`, for a lane whose
+/// re-run syntax differs (`query context` takes a record ID via `--candidate`).
+pub(crate) fn add_name_suggestions_with_hint(
+    envelope: &mut serde_json::Value,
+    records: &[GraphRecord],
+    handle: &str,
+    index: &query::RepositoryIndex,
+    repo_scope: Option<&str>,
+    hint: &str,
 ) {
     let Some(error) = envelope
         .get_mut("error")
@@ -13075,7 +13101,7 @@ pub(crate) fn add_name_suggestions(
         "suggestions_total".to_owned(),
         serde_json::json!(suggestions.total),
     );
-    error.insert("hint".to_owned(), serde_json::json!(NAME_SUGGESTION_HINT));
+    error.insert("hint".to_owned(), serde_json::json!(hint));
 }
 
 /// Prints the `no_match` envelope for a `--candidate` selector that names no

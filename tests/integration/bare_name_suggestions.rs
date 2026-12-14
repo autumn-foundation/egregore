@@ -355,3 +355,32 @@ fn a_tombstoned_same_named_symbol_does_not_hide_suggestions_on_the_index_path() 
     let (_, _, _, cold) = run(&lane_args("context", "leaf", &scanned.graph));
     assert_eq!(envelope, cold, "indexed and cold reads agree");
 }
+
+#[test]
+fn context_hint_names_a_remedy_that_resolves_a_record_id() {
+    // `query context` reads its positional argument as a name only; a record
+    // ID goes through `--candidate`. Its hint must say so, and following it
+    // must answer.
+    let scanned = scan_fixture();
+    let (_, _, _, envelope) = run(&lane_args("context", "leaf", &scanned.graph));
+    let hint = envelope["error"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("--candidate"),
+        "context hint names --candidate: {hint}"
+    );
+    let id = envelope["error"]["suggestions"][0]["record_id"]
+        .as_str()
+        .expect("record id")
+        .to_owned();
+    eg().args([
+        "query",
+        "context",
+        "leaf",
+        "--candidate",
+        &id,
+        "--graph",
+        &scanned.graph,
+    ])
+    .assert()
+    .success();
+}

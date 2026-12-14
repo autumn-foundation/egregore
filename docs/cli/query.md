@@ -475,7 +475,7 @@ live, in-scope symbols are named `<qualifier>::<handle>` or
 |-------|---------|
 | `suggestions` | At most 10 rows of `record_id`, `name`, `repo_relative_path`, `file_span_handle`, ordered by `(name, repo_relative_path, start_line, record_id)`. Each `name` and `record_id` resolves on a re-run. |
 | `suggestions_total` | Every matching live symbol, including rows past the cap. |
-| `hint` | The remedy: names are module-qualified, re-run with a suggested name or `record_id`. |
+| `hint` | The remedy: names are module-qualified, re-run with a suggested name or `record_id`. On `query context`, whose positional argument is a name only, the hint says to keep the name and pass `--candidate <record_id>`. |
 
 The code stays `no_match` and the exit stays `2`; a suggestion is never
 applied for the caller (ADR 0007). A qualified, path, or record-ID handle, a
