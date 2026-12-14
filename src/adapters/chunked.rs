@@ -140,7 +140,7 @@ fn line_class(line: &str) -> Option<u8> {
 fn for_each_record(
     path: &Path,
     only_class: Option<u8>,
-    visit: &mut dyn FnMut(GraphRecord) -> Result<(), ChunkedIngestError>,
+    visit: &mut dyn FnMut(GraphRecord, usize) -> Result<(), ChunkedIngestError>,
 ) -> Result<(), ChunkedIngestError> {
     let read_error = |error: &std::io::Error| ChunkedIngestError::Read {
         path: path.display().to_string(),
@@ -161,7 +161,7 @@ fn for_each_record(
             line: index + 1,
             message: error.to_string(),
         })? {
-            RecordLineRead::Record(record) => visit(*record)?,
+            RecordLineRead::Record(record) => visit(*record, line.len())?,
             RecordLineRead::UnknownSchemaVersion(unknown) => {
                 return Err(AdapterError::UnknownSchemaVersion {
                     line: Some(index + 1),
@@ -187,11 +187,39 @@ fn for_each_record(
 /// not a supported record — before anything is written.
 pub fn scan_jsonl(path: &Path) -> Result<JsonlScan, ChunkedIngestError> {
     let mut estimator = InternEstimator::default();
+    let eligibility = scan_eligibility(path, Some(&mut estimator))?;
+    Ok(JsonlScan {
+        estimate: estimator.finish(),
+        eligibility,
+    })
+}
+
+/// One streaming pass over `path` that validates every line and decides
+/// chunked eligibility, with no capacity estimate.
+///
+/// A daemon ingest needs no estimate: the daemon checks its own store. The
+/// estimate keeps every distinct string, so skipping it keeps this pass at
+/// one record of memory.
+///
+/// # Errors
+///
+/// Returns [`ChunkedIngestError`] when the file cannot be read or a line is
+/// not a supported record.
+pub fn jsonl_eligibility(path: &Path) -> Result<ChunkedEligibility, ChunkedIngestError> {
+    scan_eligibility(path, None)
+}
+
+fn scan_eligibility(
+    path: &Path,
+    mut estimator: Option<&mut InternEstimator>,
+) -> Result<ChunkedEligibility, ChunkedIngestError> {
     let mut last_id: [Option<String>; 3] = [None, None, None];
     let mut out_of_order = false;
     let mut citations = false;
-    for_each_record(path, None, &mut |record| {
-        estimator.add(&record);
+    for_each_record(path, None, &mut |record, _| {
+        if let Some(estimator) = estimator.as_deref_mut() {
+            estimator.add(&record);
+        }
         if !citations && !collect_evidence_citations(std::slice::from_ref(&record)).is_empty() {
             citations = true;
         }
@@ -204,16 +232,12 @@ pub fn scan_jsonl(path: &Path) -> Result<JsonlScan, ChunkedIngestError> {
         }
         Ok(())
     })?;
-    let eligibility = if citations {
+    Ok(if citations {
         ChunkedEligibility::Ineligible(ChunkedIneligibility::CarriesEvidenceCitations)
     } else if out_of_order {
         ChunkedEligibility::Ineligible(ChunkedIneligibility::OutOfOrder)
     } else {
         ChunkedEligibility::Eligible
-    };
-    Ok(JsonlScan {
-        estimate: estimator.finish(),
-        eligibility,
     })
 }
 
@@ -266,7 +290,7 @@ pub fn ingest_jsonl_chunked<S: GraphSink>(
             absorb(total, report);
             stop
         };
-        let mut visit = |record: GraphRecord| -> Result<(), ChunkedIngestError> {
+        let mut visit = |record: GraphRecord, _: usize| -> Result<(), ChunkedIngestError> {
             if stopped || class_of(&record) != class {
                 return Ok(());
             }
@@ -282,6 +306,72 @@ pub fn ingest_jsonl_chunked<S: GraphSink>(
         }
     }
     Ok(total)
+}
+
+/// Why [`for_each_batch`] stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum BatchError<E> {
+    /// The graph file could not be read, or a line did not parse.
+    #[error(transparent)]
+    Read(#[from] ChunkedIngestError),
+    /// The callback refused a batch.
+    #[error("{0}")]
+    Send(E),
+}
+
+/// Streams a graph file that [`jsonl_eligibility`] found eligible, in the
+/// whole-batch write order, and hands `send` one batch at a time.
+///
+/// A batch holds at most `max_records` records and at most `max_bytes`
+/// bytes of JSONL lines, except that a single line longer than `max_bytes`
+/// goes alone, and records of one ID never split across two batches. The memory is one batch, not the graph, and each batch
+/// fits a request limit that `max_bytes` stays under.
+///
+/// # Errors
+///
+/// Returns [`BatchError::Read`] when the file cannot be read or a line does
+/// not parse, and [`BatchError::Send`] with the first error of `send`.
+pub fn for_each_batch<E>(
+    path: &Path,
+    max_records: usize,
+    max_bytes: usize,
+    send: &mut dyn FnMut(Vec<GraphRecord>) -> Result<(), E>,
+) -> Result<(), BatchError<E>> {
+    let max_records = max_records.max(1);
+    let mut failed: Option<E> = None;
+    for class in 0..3_u8 {
+        let mut batch: Vec<GraphRecord> = Vec::new();
+        let mut bytes = 0_usize;
+        let mut visit = |record: GraphRecord, length: usize| -> Result<(), ChunkedIngestError> {
+            if failed.is_some() || class_of(&record) != class {
+                return Ok(());
+            }
+            // Records of one ID stay in one batch, so the daemon judges
+            // them together, as it would in one whole request.
+            let same_id = batch.last().is_some_and(|last| last.id() == record.id());
+            if !batch.is_empty()
+                && !same_id
+                && (batch.len() >= max_records || bytes.saturating_add(length) > max_bytes)
+            {
+                if let Err(error) = send(std::mem::take(&mut batch)) {
+                    failed = Some(error);
+                    return Ok(());
+                }
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(length);
+            batch.push(record);
+            Ok(())
+        };
+        for_each_record(path, Some(class), &mut visit)?;
+        if let Some(error) = failed.take() {
+            return Err(BatchError::Send(error));
+        }
+        if !batch.is_empty() {
+            send(batch).map_err(BatchError::Send)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -556,6 +646,97 @@ mod tests {
             scan_jsonl(&missing),
             Err(ChunkedIngestError::Read { .. })
         ));
+    }
+
+    #[test]
+    fn batches_keep_the_write_order_and_their_bounds() {
+        let graph = history_graph();
+        let jsonl = graph.to_jsonl().expect("serialize");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_graph(dir.path(), &jsonl);
+        let whole: Vec<String> = {
+            let mut lines: Vec<(u8, String)> = jsonl
+                .lines()
+                .map(|line| {
+                    let value: serde_json::Value = serde_json::from_str(line).expect("json");
+                    let id = value["id"].as_str().expect("id").to_owned();
+                    (line_class(line).expect("class"), id)
+                })
+                .collect();
+            lines.sort_by_key(|(class, _)| *class);
+            lines.into_iter().map(|(_, id)| id).collect()
+        };
+        let longest = jsonl.lines().map(str::len).max().unwrap_or(0);
+        for (max_records, max_bytes) in [(1, usize::MAX), (2, usize::MAX), (100, longest), (100, 1)]
+        {
+            let mut batches: Vec<Vec<String>> = Vec::new();
+            for_each_batch::<()>(&path, max_records, max_bytes, &mut |batch| {
+                batches.push(batch.iter().map(|record| record.id().to_owned()).collect());
+                Ok(())
+            })
+            .expect("batches");
+            let flat: Vec<String> = batches.iter().flatten().cloned().collect();
+            assert_eq!(
+                flat, whole,
+                "{max_records}/{max_bytes}: the whole-batch order"
+            );
+            let one_id = |batch: &Vec<String>| batch.iter().all(|id| id == &batch[0]);
+            // Only the run of the last ID may carry a batch past its bound.
+            let within_bound = |batch: &Vec<String>| {
+                let last = batch.last().expect("not empty");
+                let before_last_run = batch.iter().take_while(|id| *id != last).count();
+                before_last_run < max_records
+            };
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| !batch.is_empty() && within_bound(batch)),
+                "{max_records}/{max_bytes}: {batches:?}"
+            );
+            // No ID spans two consecutive batches.
+            assert!(
+                batches
+                    .windows(2)
+                    .all(|pair| pair[0].last() != pair[1].first()),
+                "{max_records}/{max_bytes}: {batches:?}"
+            );
+            if max_bytes == 1 {
+                // A line over the byte bound goes alone, with its own ID.
+                assert!(batches.iter().all(one_id));
+            }
+        }
+    }
+
+    #[test]
+    fn records_of_one_id_stay_in_one_batch() {
+        let jsonl = [symbol(1, 1), symbol(1, 2), symbol(1, 3), symbol(2, 1)]
+            .iter()
+            .map(|record| serde_json::to_string(record).expect("json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_graph(dir.path(), &jsonl);
+        let mut sizes = Vec::new();
+        for_each_batch::<()>(&path, 1, usize::MAX, &mut |batch| {
+            sizes.push(batch.len());
+            Ok(())
+        })
+        .expect("batches");
+        assert_eq!(sizes, vec![3, 1]);
+    }
+
+    #[test]
+    fn a_refused_batch_stops_the_stream() {
+        let jsonl = history_graph().to_jsonl().expect("serialize");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_graph(dir.path(), &jsonl);
+        let mut calls = 0;
+        let outcome = for_each_batch(&path, 1, usize::MAX, &mut |_| {
+            calls += 1;
+            if calls == 2 { Err("refused") } else { Ok(()) }
+        });
+        assert!(matches!(outcome, Err(BatchError::Send("refused"))));
+        assert_eq!(calls, 2, "no batch goes after a refusal");
     }
 
     #[test]

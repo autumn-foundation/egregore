@@ -60,6 +60,11 @@ const DEFAULT_PORT: u16 = 37_383;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// The client wait for `POST /v1/admin/checkpoint` and for one batch of a
+/// batched ingest. Both take longer as the store grows: a checkpoint
+/// rewrites every index, and a batch holds up to 20,000 records. The caller
+/// bounds the whole ingest, as `eg serve` does with `--feed-timeout-secs`.
+const CLIENT_LONG_OPERATION_TIMEOUT: Duration = Duration::from_mins(10);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_LIMIT: usize = 1024 * 1024 * 32;
 const INLINE_PAYLOAD_CEILING: u64 = 16 * 1024;
@@ -684,6 +689,11 @@ struct WriteCommand {
     records: Vec<GraphRecord>,
     /// Dangling-citation policy for this write (issue #241).
     dangling_citation_policy: DanglingCitationPolicy,
+    /// Whether the write persists the store indexes after it commits. A
+    /// batched ingest clears it on every batch but the last: a persist
+    /// rewrites every index of the store, so a persist per batch makes a long
+    /// ingest quadratic. The WAL keeps each batch durable either way.
+    persist_indexes: bool,
     response_tx: mpsc::Sender<WriteResult>,
 }
 
@@ -1632,6 +1642,11 @@ struct IngestPayload {
     /// or `"reject-batch"`. Unknown values are a 400.
     #[serde(default)]
     dangling_citation_policy: Option<String>,
+    /// Optional: `false` defers the index persist of this write to a later
+    /// write or checkpoint. A batched ingest sends `false` on every batch but
+    /// its last. Default `true`.
+    #[serde(default)]
+    persist_indexes: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2272,7 +2287,58 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             dangling_citation_policy,
-            "codegraph",
+            ("codegraph", true),
+        )
+    }
+
+    /// Asks the daemon to persist its store indexes now
+    /// (`POST /v1/admin/checkpoint`). A batched ingest calls it once, after
+    /// its last batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon refuses the checkpoint or cannot be
+    /// reached.
+    pub fn checkpoint(&self) -> Result<()> {
+        let (status, body) = self.request_with_rotation_retry(
+            "POST",
+            "/v1/admin/checkpoint",
+            None,
+            CLIENT_LONG_OPERATION_TIMEOUT,
+            true,
+        )?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "daemon checkpoint failed with HTTP {status}: {body}"
+            ))
+        }
+    }
+
+    /// Sends one batch of a batched codegraph ingest to the daemon.
+    ///
+    /// `persist_indexes` is `false` on every batch but the last, so the
+    /// daemon persists its indexes once per ingest instead of once per batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon rejects the request or cannot be reached.
+    pub fn ingest_record_batch(
+        &self,
+        records: &[GraphRecord],
+        (agent_id, session_id): (&str, &str),
+        idempotency_key: &str,
+        dangling_citation_policy: DanglingCitationPolicy,
+        persist_indexes: bool,
+    ) -> Result<DaemonIngestResponse> {
+        self.ingest_records_in_domain(
+            records,
+            agent_id,
+            session_id,
+            idempotency_key,
+            dangling_citation_policy,
+            ("codegraph", persist_indexes),
         )
     }
 
@@ -2301,7 +2367,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             dangling_citation_policy,
-            "agent_memory",
+            ("agent_memory", true),
         )
     }
 
@@ -2328,7 +2394,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             DanglingCitationPolicy::RejectBatch,
-            domain.as_str(),
+            (domain.as_str(), true),
         )
     }
 
@@ -2349,8 +2415,14 @@ impl DaemonClient {
         session_id: &str,
         idempotency_key: &str,
         dangling_citation_policy: DanglingCitationPolicy,
-        domain: &str,
+        (domain, persist_indexes): (&str, bool),
     ) -> Result<DaemonIngestResponse> {
+        // A batch that defers its persist is one batch of a long ingest.
+        let timeout = if persist_indexes {
+            CLIENT_OPERATION_TIMEOUT
+        } else {
+            CLIENT_LONG_OPERATION_TIMEOUT
+        };
         self.health()
             .context("daemon health validation failed before ingest")?;
         let body = json!({
@@ -2363,13 +2435,14 @@ impl DaemonClient {
             "payload": {
                 "records": records,
                 "dangling_citation_policy": dangling_citation_policy.as_str(),
+                "persist_indexes": persist_indexes,
             },
         });
         let (status, body) = self.request_with_rotation_retry(
             "POST",
             "/v1/records/ingest",
             Some(body),
-            CLIENT_OPERATION_TIMEOUT,
+            timeout,
             true,
         )?;
         if status != 200 {
@@ -2975,7 +3048,7 @@ fn apply_write(
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
         let report =
             ingest_records_with_policy(&all_records, &mut *sink, command.dangling_citation_policy);
-        if report.succeeded > 0 {
+        if report.succeeded > 0 && command.persist_indexes {
             sink.persist_indexes()
                 .map_err(|error| ApiError::internal(error.to_string()))?;
         }
@@ -9368,12 +9441,13 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         Ok(policy) => policy,
         Err(response) => return response,
     };
-    match enqueue_write(
+    match enqueue_write_with_persist(
         state,
         scoped_key,
         payload.records,
         &request_id,
         citation_policy,
+        payload.persist_indexes.unwrap_or(true),
     ) {
         Ok(response) => HttpResponse::success(Some(&request_id), 200, json!(response)),
         Err(error) => HttpResponse::error_with_id(&request_id, error),
@@ -14007,6 +14081,26 @@ fn enqueue_write(
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
 ) -> WriteResult {
+    enqueue_write_with_persist(
+        state,
+        idempotency_key,
+        records,
+        request_id,
+        dangling_citation_policy,
+        true,
+    )
+}
+
+/// Enqueues a write like [`enqueue_write`], and says whether the write
+/// persists the store indexes after it commits.
+fn enqueue_write_with_persist(
+    state: &ServerState,
+    idempotency_key: String,
+    records: Vec<GraphRecord>,
+    request_id: &str,
+    dangling_citation_policy: DanglingCitationPolicy,
+    persist_indexes: bool,
+) -> WriteResult {
     let payload_hash =
         records_hash(&records).map_err(|error| ApiError::internal(error.to_string()))?;
     let (response_tx, response_rx) = mpsc::channel();
@@ -14015,6 +14109,7 @@ fn enqueue_write(
         payload_hash,
         records,
         dangling_citation_policy,
+        persist_indexes,
         response_tx,
     };
     // Count the in-flight write before the worker can observe it, so the
@@ -15656,6 +15751,7 @@ mod tests {
             payload_hash,
             records: vec![record],
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         };
 
@@ -16238,6 +16334,7 @@ mod tests {
                 payload_hash: records_hash(std::slice::from_ref(&record))?,
                 records: vec![record.clone()],
                 dangling_citation_policy: DanglingCitationPolicy::default(),
+                persist_indexes: true,
                 response_tx,
             };
             let response = apply_write(&command, &sink, &idempotency)
@@ -16305,6 +16402,7 @@ mod tests {
                 payload_hash: records_hash(&records)?,
                 records: records.clone(),
                 dangling_citation_policy: DanglingCitationPolicy::default(),
+                persist_indexes: true,
                 response_tx,
             };
             let response = apply_write(&command, &sink, &idempotency)
@@ -16359,6 +16457,21 @@ mod tests {
         Ok((state, write_tx, write_rx))
     }
 
+    #[test]
+    fn an_ingest_payload_persists_its_indexes_unless_it_defers() {
+        let plain: IngestPayload = serde_json::from_value(json!({"records": []})).unwrap();
+        assert_eq!(plain.persist_indexes, None);
+        let deferred: IngestPayload =
+            serde_json::from_value(json!({"records": [], "persist_indexes": false})).unwrap();
+        assert_eq!(deferred.persist_indexes, Some(false));
+        assert!(
+            serde_json::from_value::<IngestPayload>(
+                json!({"records": [], "persist_indexes": "no"})
+            )
+            .is_err()
+        );
+    }
+
     fn dummy_write_command() -> WriteCommand {
         let (response_tx, _response_rx) = mpsc::channel();
         WriteCommand {
@@ -16366,6 +16479,7 @@ mod tests {
             payload_hash: "queue-filler-hash".to_owned(),
             records: Vec::new(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         }
     }
@@ -16984,6 +17098,7 @@ mod tests {
             payload_hash,
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
+            persist_indexes: true,
             response_tx,
         })
     }

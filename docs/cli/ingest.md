@@ -81,10 +81,31 @@ which stays correct for them:
 - a graph that carries checked cross-domain evidence citations, because the
   dangling-citation check below resolves them against the entire batch.
 
-`--embed`, the dry-run adapter, and the daemon adapter also keep the
-whole-batch path: embedding generation and the daemon request need every
-record at once. The price of streaming is time: the file is parsed once per
-pass.
+`--embed` and the dry-run adapter also keep the whole-batch path: embedding
+generation needs every record at once. The price of streaming is time: the
+file is parsed once per pass.
+
+### The daemon adapter sends bounded batches
+
+`eg ingest --adapter daemon` streams an eligible graph the same way. It sends
+the records in the same three passes, as daemon requests of at most 20,000
+records and about 8 MiB of JSONL each, so no request passes the daemon's
+32 MiB request limit (issue #513) and the client holds one batch at a time.
+All records of one ID go in the same batch, because the daemon checks
+duplicate IDs within a request. So a batch can pass its bound only by the
+records of its last ID.
+
+Each batch carries its own idempotency key: the first batch takes the key of
+the ingest, and batch `n` takes `<key>:<n>`. A retry of the whole ingest
+with the same key is answered from the daemon's idempotency record of each
+batch, and reports `idempotent: true` only when every batch was a replay. A
+refused batch ends the ingest with `daemon ingest batch <n> failed`; the
+batches before it stay written, and a retry with the same key replays them.
+The summary adds up the counts of every batch. Each batch asks the daemon
+to defer its index persist, and the ingest asks for one checkpoint after
+the last batch, so the cost of a batch does not grow with every index of
+the store. A batch waits up to 600 s for its answer. An ineligible graph
+(above) still goes in one request.
 
 ## Sidecar index auto-build (issue #447)
 
