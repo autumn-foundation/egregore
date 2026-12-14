@@ -279,6 +279,29 @@ agent `zerg-feed`. The daemon makes the `EXTERNAL_HANDLE`, `OWNED_BY_TASK`
 and `CLOSES_ACCEPTANCE_CRITERION` edges of project records itself, so the
 feed leaves those edges out of the batch.
 
+A domain goes in one daemon request when it can. It is split into several
+requests (issue #515) when it passes 20,000 records or 8 MiB of JSONL
+(the daemon refuses a request over 32 MiB), or when it holds two records
+with one key, such as two revisions of one task in a project file
+(`docs/schema/local-project-jsonl.md`). The split keeps the outcome of one
+whole request:
+
+- Every revision of a record goes in its own request, in file order, so the
+  store keeps each revision at its `valid_time` and the last one is current.
+- Every record that a record names (an edge endpoint, an evidence-link
+  target, the task of a criterion: any field that holds the ID of another
+  record of the domain) goes in the same or an earlier request.
+- A tombstone goes after every write of the record it deletes.
+- A single record over 8 MiB goes alone.
+
+One request keeps the key `<key>:<domain>`; split requests take
+`<key>:<domain>:batch:<n>` from 0, defer their index persist, and the feed
+asks the daemon for one checkpoint after the last. The same split covers
+`POST /feed/github`, whose import has no size bound of its own. A refused
+request ends the batch with `502 feed_failed` (`... in request <n> of <m>`);
+the requests before it stay written, as earlier domains of a batch always
+did, and a batch sent again writes the same records.
+
 A run line and a post line make the same records each time, so a batch
 sent twice writes nothing new. Lines of one batch that share a record,
 such as two runs of one agent or two posts of one author, write it once.

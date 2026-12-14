@@ -2609,7 +2609,10 @@ The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`
 (`board-post/1`), `/feed/project` (local project JSONL) and
 `/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
 one batch each, all or nothing, one daemon call per record domain (the
-daemon `log` ingest domain is new). `eg import littleguy-runs` and `eg
+daemon `log` ingest domain is new). A domain over 20,000 records or 8 MiB,
+or with two revisions of one record, goes in several requests that keep
+revisions in order and named records first (issue #515; "The data feeds"
+in `docs/cli/serve.md`); the GitHub feed shares that split. `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
