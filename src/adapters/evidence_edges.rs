@@ -39,6 +39,32 @@ pub fn evidence_link_edge(
     }
 }
 
+/// The commit of the current observation among `observations`: the newest
+/// by `(valid_time, observed_at, git_commit)`, times compared as UTC instants
+/// (scan-history keeps each commit's offset, so text order can lie). An
+/// unparseable time sorts lowest. This is the one rule the daemon applier
+/// (issue #560) and ingest (issue #550) use to route an evidence edge that
+/// names no commit to a target held at several commits.
+#[must_use]
+pub fn newest_observation_commit<'a>(
+    observations: impl Iterator<Item = &'a TemporalMetadata>,
+) -> Option<&'a str> {
+    let instant = |raw: &str| {
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    };
+    observations
+        .max_by_key(|t| {
+            (
+                instant(&t.valid_time),
+                instant(&t.observed_at),
+                t.git_commit.as_str(),
+            )
+        })
+        .map(|t| t.git_commit.as_str())
+}
+
 /// Routing-only temporal metadata for an evidence edge: only `git_commit`
 /// means anything.
 #[must_use]
@@ -404,7 +430,7 @@ mod tests {
         let as_of = link(Some("codegraph:v1:a"), "OBSERVES", Some("c1"));
         let mut triple = link(Some("codegraph:v1:a"), "OBSERVES", None);
         triple.target_git_commit = Some("c1".to_owned());
-        let obs = node("agent_memory:v1:obs", vec![triple.clone(), as_of]);
+        let obs = node("agent_memory:v1:obs", vec![triple, as_of]);
         let batch = std::slice::from_ref(&obs);
         assert!(inline_link_defects(batch, &|_, c| c == "c1").is_empty());
         let edges = missing_inline_evidence_edges(batch, &|_| false);

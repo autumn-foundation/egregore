@@ -189,8 +189,11 @@ change: a tombstone is an eviction tombstone iff its own ID equals the
 `src/repo_evict.rs`). Current-state serving paths suppress the targets of
 **active** eviction tombstones — including their temporal snapshots — from every
 current-state lane (`query symbol`/`symbols`/`context`/`deps`/`transitive-callers`,
-the `inspect` serving view). Ordinary `forget` tombstones keep the issue #231
-temporal exemption.
+the `inspect` serving view). The union-corpus reads are covered too (issue #561):
+`query subsystem --all-history`, `query complexity` (union by default over a
+history store), `query near-clones --all-history`, and `query file --all-history` drop the evicted
+repository's snapshots, and any edge left pointing at one, before the lane runs.
+Ordinary `forget` tombstones keep the issue #231 temporal exemption.
 
 **History is preserved.** The bytes stay in the store: an explicit historical
 `query symbol --at <commit>` (or `--as-of`) still resolves the evicted

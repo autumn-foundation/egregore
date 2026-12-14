@@ -770,25 +770,10 @@ fn route_to_current_observation<S: GraphSink>(
     if distinct.len() < 2 && sink.temporal_observation_count(target) < 2 {
         return;
     }
-    // Compare instants, not strings: scan-history keeps a commit's UTC
-    // offset, and `+02:00` text can sort after an earlier `Z` instant. The
-    // embedded sink orders its read-back the same way (parsed UTC, then
-    // commit). An unparseable time sorts lowest.
-    let instant = |raw: &str| {
-        chrono::DateTime::parse_from_rfc3339(raw)
-            .ok()
-            .map(|t| t.with_timezone(&chrono::Utc))
-    };
-    let Some(current) = observations.into_iter().max_by_key(|t| {
-        (
-            instant(&t.valid_time),
-            instant(&t.observed_at),
-            t.git_commit.clone(),
-        )
-    }) else {
+    let Some(current) = evidence_edges::newest_observation_commit(observations.into_iter()) else {
         return;
     };
-    let routed = evidence_edges::routing_temporal(current.git_commit.clone());
+    let routed = evidence_edges::routing_temporal(current.to_owned());
     *edge_temporal = Some(routed);
 }
 

@@ -52,3 +52,10 @@ it (see `docs/cli/query.md`).
 
 Ingest the file with `eg ingest decision.jsonl --adapter embedded`, or write
 through the MCP `record_decision` tool, which builds the same batch.
+
+A `Decision` may carry `OBSERVES` (code), `EXPLAINS_CHANGE` (a commit or
+change) and `VALIDATED_BY` (verification) links: `docs/schema/agent-memory.md`
+§6a lists it as a source for all three. The daemon's write gate and
+`eg validate` read that one table, so the batch the CLI writes and the batch
+`record_decision` sends are accepted by both (issue #549; before it, the
+daemon refused every code-cited decision while embedded ingest kept it).
