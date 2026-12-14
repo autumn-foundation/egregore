@@ -23,7 +23,7 @@ pub(crate) fn verify_scan_cmd(
     repo_id_override: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    note_scan_scope();
+    let _scope_note = note_scan_scope();
     // verify-scan writes no artifact into the repo, so there is no output
     // path to exclude — only the in-tree egregore store, as with `eg scan`.
     let exclusions = store_exclusions_including_egregore(repo_path, &[]);

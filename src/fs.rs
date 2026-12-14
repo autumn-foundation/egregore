@@ -166,6 +166,7 @@ fn discover_files_matching_in_scope(
                     continue;
                 }
                 if !scope.admits(&rel) {
+                    crate::scan_scope::record_exclusion();
                     continue;
                 }
                 // The tracked-files walk visits every non-excluded file, so it
@@ -208,8 +209,13 @@ fn discover_files_matching_in_scope(
     if !scope.is_unscoped() && !tally.coverage_complete {
         // The fallback walks enumerate matching files only; drop the
         // out-of-scope ones here (the tracked walk skipped them inline).
-        files
-            .retain(|path| repo_relative_path(repo_root, path).is_ok_and(|rel| scope.admits(&rel)));
+        files.retain(|path| {
+            let admitted = repo_relative_path(repo_root, path).is_ok_and(|rel| scope.admits(&rel));
+            if !admitted {
+                crate::scan_scope::record_exclusion();
+            }
+            admitted
+        });
     }
 
     // `files_indexed` is exactly the count of matched files collected, on both
@@ -325,6 +331,9 @@ fn collect_matching_files(
             // an unreadable or huge excluded tree costs nothing, like `target/`.
             let scoped_out =
                 repo_relative_path(repo_root, &path).is_ok_and(|rel| scope.excludes_dir(&rel));
+            if scoped_out {
+                crate::scan_scope::record_exclusion();
+            }
             if should_descend(&path) && !ignored_dirs.contains(&path) && !scoped_out {
                 collect_matching_files(repo_root, &path, matcher, ignored_dirs, scope, files)?;
             }

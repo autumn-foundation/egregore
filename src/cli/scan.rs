@@ -9,7 +9,7 @@ use crate::error::CodegraphError;
 /// two runs sharing the checked-in config produce byte-for-byte identical
 /// graph JSONL. With no pin the historical wall-clock path runs, unchanged.
 pub(crate) fn scan(repo_path: &Path, out: &Path, args: &ResolvedScanArgs) -> Result<()> {
-    note_scan_scope();
+    let _scope_note = note_scan_scope();
     // Exclude the graph output and any in-tree egregore store from the dirty probe
     // (PR #186 E/FF1): a pre-existing graph.jsonl or .egregore data-dir from a
     // previous workflow must not stamp `dirty = true` on the new scan output.
@@ -118,7 +118,7 @@ pub(crate) fn scan_history(
     args: &ResolvedScanArgs,
     resume_from: Option<&Path>,
 ) -> Result<()> {
-    note_scan_scope();
+    let _scope_note = note_scan_scope();
 
     // Issue #256: validate the commit window before any repository or output
     // work, so a conflicting or unparseable window fails with the single-line
@@ -567,7 +567,7 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     // file, warn on scope pins the refresh does not consume, and let the
     // config pin the redaction behavior and repository identity. The data dir
     // itself was already resolved (flag > config > default) by the dispatcher.
-    note_scan_scope();
+    let _scope_note = note_scan_scope();
     let loaded = cli_project_config();
     let config = loaded.as_ref().map(|loaded| &loaded.config);
     let (raw_literals, _) = crate::project_config::resolve_flag(

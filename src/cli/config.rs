@@ -177,23 +177,37 @@ pub(crate) fn apply_scan_scope() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Says once on stderr that a source-walking command runs under a config scan
-/// scope, so a scoped graph is never mistaken for a full one.
-pub(crate) fn note_scan_scope() {
-    let config = cli_project_config();
-    let Some(loaded) = config.as_ref() else {
-        return;
-    };
-    if crate::scan_scope::current().is_unscoped() {
-        return;
+/// Returns a guard that, when the command ends, says once on stderr that a
+/// config scan scope left paths out, so a scoped graph is never mistaken for
+/// a full one.
+#[must_use = "bind the guard so the note prints when the command ends"]
+pub(crate) const fn note_scan_scope() -> ScanScopeNote {
+    ScanScopeNote
+}
+
+/// Prints the scan-scope note on stderr when dropped, and only if the
+/// operator scope actually left a path out of this command's walk. An
+/// `egregore.toml` whose patterns matched nothing stays silent, so scripts
+/// that expect an empty stderr are unaffected.
+pub(crate) struct ScanScopeNote;
+
+impl Drop for ScanScopeNote {
+    fn drop(&mut self) {
+        if !crate::scan_scope::excluded_any() {
+            return;
+        }
+        let config = cli_project_config();
+        let Some(loaded) = config.as_ref() else {
+            return;
+        };
+        let scan = &loaded.config.scan;
+        eprintln!(
+            "note: scan scope from {} left paths out: include={:?} exclude={:?}",
+            loaded.path.display(),
+            scan.include.as_deref().unwrap_or_default(),
+            scan.exclude.as_deref().unwrap_or_default(),
+        );
     }
-    let scan = &loaded.config.scan;
-    eprintln!(
-        "note: scan scope from {}: include={:?} exclude={:?}",
-        loaded.path.display(),
-        scan.include.as_deref().unwrap_or_default(),
-        scan.exclude.as_deref().unwrap_or_default(),
-    );
 }
 
 /// The config-pinned embedding model, if any.

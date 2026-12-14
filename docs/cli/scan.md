@@ -137,9 +137,11 @@ exclude = ["tests/fixtures/**", "corpus/**"]
   attributes nothing and declares no dependencies.
 * The same scope prunes `eg scan-history`'s replayed trees, `eg refresh`,
   `eg init`, `eg verify-scan` and the incremental cache, so a store built from
-  any of them agrees on the file set. A source-walking command says
-  `note: scan scope from <config>: include=… exclude=…` once on stderr, so a
-  scoped graph is never mistaken for a full one.
+  any of them agrees on the file set. When the scope actually left a path
+  out, a source-walking command says
+  `note: scan scope from <config> left paths out: include=… exclude=…` once on
+  stderr, so a scoped graph is never mistaken for a full one. A scope that
+  matched nothing in the scanned tree stays silent.
 * The scope comes from the `egregore.toml` discovered from the working
   directory, like every other config pin, not from the scanned repository.
 * Honest limits: `Change` records in `scan-history` still describe every path a

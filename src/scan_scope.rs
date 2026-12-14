@@ -24,6 +24,7 @@
 //! unscoped, as before.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
@@ -147,6 +148,21 @@ fn compile(patterns: &[String]) -> Result<GlobSet, ScopePatternError> {
 }
 
 static PROCESS_SCOPE: OnceLock<ScanScope> = OnceLock::new();
+
+/// Whether any source walk in this process has left a path out of scope.
+static EXCLUDED_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Records that a source walk left a path (or a whole directory) out of scope,
+/// so the CLI can say a graph is scoped only when the scope changed it.
+pub fn record_exclusion() {
+    EXCLUDED_ANY.store(true, Ordering::Relaxed);
+}
+
+/// `true` once any source walk in this process excluded a path.
+#[must_use]
+pub fn excluded_any() -> bool {
+    EXCLUDED_ANY.load(Ordering::Relaxed)
+}
 
 /// Sets the scope every source enumeration in this process honors. The first
 /// call wins; later calls are ignored (the CLI resolves config once).
