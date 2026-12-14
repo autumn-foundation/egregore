@@ -147,6 +147,14 @@ the cold scan because they need global topology or the commit timeline):
 - `eg query drift` (unscoped): it reads the drift nodes, then only the closure
   of the top `--limit` rows.
 
+Every indexed load also hydrates every `Repository` node, because corpus-mode
+detection reads the `source_snapshot` they carry: without them a `ByKind`
+closure such as `who-imports`' would see a snapshot-less corpus and disclose
+`single_snapshot` where the cold read says `head_anchored` (issue #538). `query
+symbol` also hydrates every `Diagnostic` node, because each row's
+`extraction_completeness` reads the markers on the symbol's file, which have no
+edge to the symbol.
+
 Every other `--graph` lane is unchanged (it reads the whole file exactly as
 before). The embedded `--data-dir` store has its own indexes and is out of scope
 for this command.

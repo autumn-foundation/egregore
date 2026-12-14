@@ -1738,6 +1738,11 @@ loader then falls back to the cold whole-file scan for the migrated lanes over
 such a store — the #457 HEAD-anchor gate needs global commit topology and every
 record version a targeted closure cannot supply — so the answer stays
 byte-identical, while a plain current-tree `scan` graph keeps the fast path.
+Issue #538: every indexed load also hydrates every `Repository` node (corpus-mode
+detection reads their `source_snapshot`, so `who-imports`' `Import` closure no
+longer discloses `single_snapshot` over a snapshot-bearing graph), and `query
+symbol` also hydrates every `Diagnostic` node (its `extraction_completeness`
+reads the markers on the symbol's file, which have no edge to the symbol).
 See `docs/cli/index.md`.
 
 ## More query lanes

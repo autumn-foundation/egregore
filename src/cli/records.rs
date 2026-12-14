@@ -79,9 +79,31 @@ pub(crate) fn load_records_from_jsonl_selected(
     graph: &Path,
     selector: &crate::graph_index::Selector,
 ) -> Result<Vec<GraphRecord>> {
+    load_records_from_jsonl_selected_many(graph, std::slice::from_ref(selector))
+}
+
+/// [`load_records_from_jsonl_selected`] over the union of several selectors'
+/// closures, for a lane whose answer reads records that no single closure
+/// reaches (issue #538: `query symbol` reads its file's `Diagnostic` markers,
+/// which have no edge to the symbol).
+///
+/// Every indexed load also hydrates every `Repository` node: corpus-mode
+/// detection reads the `source_snapshot` they carry, and owner / display
+/// attribution reads their names. A closure that does not climb to the
+/// repository (`ByKind("Import")` for `who-imports`) would otherwise see a
+/// snapshot-less corpus and disclose `single_snapshot` where the cold read
+/// says `head_anchored` (issue #538). Repository nodes are a handful of lines,
+/// so this keeps the read targeted.
+///
+/// An empty slice, or any [`Selector::Whole`](crate::graph_index::Selector::Whole)
+/// in it, is the cold whole-file scan.
+pub(crate) fn load_records_from_jsonl_selected_many(
+    graph: &Path,
+    selectors: &[crate::graph_index::Selector],
+) -> Result<Vec<GraphRecord>> {
     use crate::graph_index::{LazyGraphIndex, Selector};
 
-    if matches!(selector, Selector::Whole) {
+    if selectors.is_empty() || selectors.iter().any(|s| matches!(s, Selector::Whole)) {
         return load_records_from_jsonl(graph);
     }
     // Try the index; ANY failure (absent, stale, corrupt, version mismatch, or a
@@ -101,7 +123,9 @@ pub(crate) fn load_records_from_jsonl_selected(
     if index.has_temporal_history() {
         return load_records_from_jsonl(graph);
     }
-    match index.hydrate(selector) {
+    let mut all = selectors.to_vec();
+    all.push(Selector::ByKind("Repository".to_owned()));
+    match index.hydrate_many(&all) {
         Ok(Some(records)) => Ok(records),
         Ok(None) | Err(_) => load_records_from_jsonl(graph),
     }
@@ -195,7 +219,7 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
 pub(crate) fn load_records_with_retired_selected(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
-    selector: &crate::graph_index::Selector,
+    selectors: &[crate::graph_index::Selector],
     want_retired: bool,
 ) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
     // Same `egregore.toml` fallback as [`load_records_selected`].
@@ -206,7 +230,7 @@ pub(crate) fn load_records_with_retired_selected(
     };
     match (graph, data_dir) {
         (Some(path), None) => Ok((
-            load_records_from_jsonl_selected(path, selector)?,
+            load_records_from_jsonl_selected_many(path, selectors)?,
             Vec::new(),
         )),
         (None, Some(dir)) => load_records_with_retired_from_db(dir, want_retired),
@@ -590,7 +614,7 @@ mod tests {
 
         let before = read_snapshot_opens_for_test();
         let (records, retired_nodes) =
-            load_records_with_retired_selected(None, Some(&data_dir), &Selector::Whole, true)
+            load_records_with_retired_selected(None, Some(&data_dir), &[Selector::Whole], true)
                 .expect("combined load");
         assert_eq!(
             read_snapshot_opens_for_test() - before,
@@ -612,7 +636,7 @@ mod tests {
         let expected_records = load_records_from_db(&data_dir).expect("records load");
         let before = read_snapshot_opens_for_test();
         let (records, retired_nodes) =
-            load_records_with_retired_selected(None, Some(&data_dir), &Selector::Whole, false)
+            load_records_with_retired_selected(None, Some(&data_dir), &[Selector::Whole], false)
                 .expect("combined load");
         assert_eq!(read_snapshot_opens_for_test() - before, 1);
         assert_eq!(records, expected_records);
@@ -634,7 +658,7 @@ mod tests {
 
         let before = read_snapshot_opens_for_test();
         let (records, retired_nodes) =
-            load_records_with_retired_selected(Some(&graph), None, &Selector::Whole, true)
+            load_records_with_retired_selected(Some(&graph), None, &[Selector::Whole], true)
                 .expect("combined load");
         assert_eq!(read_snapshot_opens_for_test(), before);
         assert_eq!(records, vec![record]);
