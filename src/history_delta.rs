@@ -131,6 +131,8 @@ const fn is_replay_node_kind(kind: NodeKind) -> bool {
         | NodeKind::ErrorSignature
         | NodeKind::LogEvent
         | NodeKind::LogOccurrenceBucket
+        | NodeKind::SpanSignature
+        | NodeKind::SpanBucket
         | NodeKind::Agent
         | NodeKind::AgentSession
         | NodeKind::AgentRun

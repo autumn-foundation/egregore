@@ -44,6 +44,10 @@ use crate::ir::{
 use crate::query::{RepositoryIndex, location_context};
 use crate::schema_version::domain_from_record_id;
 
+mod spans;
+
+pub use spans::{SpanBasis, SpanOutcome, SpanResolution, SpanTarget, resolve_spans, span_frame};
+
 /// Standard-library / compiler crate roots. A frame whose module path begins
 /// with one of these is classified `external` and mints no edge.
 const STDLIB_MODULE_ROOTS: [&str; 6] = ["std", "core", "alloc", "proc_macro", "test", "backtrace"];
@@ -99,6 +103,43 @@ pub struct ResolveFramesResult {
     pub signatures: Vec<SignatureTally>,
     /// Aggregate totals.
     pub totals: ResolveTotals,
+    /// Per-span tallies, ordered by span signature ID.
+    pub spans: Vec<SpanTally>,
+    /// Aggregate span totals.
+    pub span_totals: SpanTotals,
+}
+
+/// The resolution of one span signature, for the CLI envelope.
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize)]
+pub struct SpanTally {
+    /// Stable `SpanSignature` record ID.
+    pub signature_id: String,
+    /// How the view was chosen.
+    pub basis: SpanBasis,
+    /// `resolved`, `ambiguous`, `path_only`, `unresolved`, `external` or
+    /// `no_location`.
+    pub resolution: &'static str,
+}
+
+/// Aggregate totals over the span signatures.
+#[derive(Debug, Clone, Default, Eq, PartialEq, serde::Serialize)]
+pub struct SpanTotals {
+    /// Span signatures that carry a code location.
+    pub signatures_with_code: u64,
+    /// Spans resolved to exactly one symbol.
+    pub resolved: u64,
+    /// Spans resolving to two or more candidate symbols.
+    pub ambiguous: u64,
+    /// Spans bound to a `File` node.
+    pub path_only: u64,
+    /// Spans bound to a `Diagnostic` marker.
+    pub unresolved: u64,
+    /// Spans into the standard library or a dependency (no edge minted).
+    pub external: u64,
+    /// Spans whose view was HEAD-anchored for want of a held revision.
+    pub revision_unpinned: u64,
+    /// Spans that name no repository the store holds.
+    pub repository_absent: u64,
 }
 
 /// One pending edge + its mirror evidence link, before canonical assembly.
@@ -112,6 +153,8 @@ struct PendingEdge {
     target_path: Option<String>,
     target_span: Option<SourceSpan>,
     target_commit: Option<String>,
+    /// The view commit of the mirrored evidence link.
+    as_of_commit: Option<String>,
 }
 
 /// Resolves every backtrace frame on every `ErrorSignature` in `records`
@@ -124,90 +167,8 @@ struct PendingEdge {
 #[allow(clippy::too_many_lines)]
 pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> ResolveFramesResult {
     let index = RepositoryIndex::build(records);
-
-    // Symbol-name → set of live symbol record IDs (for name-only frames).
-    //
-    // The name map MUST honor the same commit/HEAD view selection the file:line
-    // branch gets for free through `location_context` (issue #377): otherwise a
-    // module-only frame under `--at <commit>` could name-match a symbol that did
-    // not exist at that view (added after it, live at HEAD) and be reported as a
-    // confidence-`1.0` `resolved`. This mirrors `location_context`'s selection
-    // (`file_at_point.rs`) exactly — with `at_commit`, only records whose
-    // `temporal.git_commit` equals that commit participate; without it, the
-    // current-state view drops tombstoned ids and history-backed snapshots that
-    // are not at the repository's stamped HEAD, keeping newest-version-per-ID.
-    let mut symbols_by_name: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let tombstoned: BTreeSet<&str> = records
-        .iter()
-        .filter_map(|r| match r {
-            GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.as_str()),
-            _ => None,
-        })
-        .collect();
-
-    // HEAD-commit SHA per repository from the stamped source snapshot (issue
-    // #82), later record winning deterministically — the anchor for the
-    // current-state view of a history graph.
-    let mut repo_heads: BTreeMap<&str, &str> = BTreeMap::new();
-    for record in records {
-        if let GraphRecord::Node {
-            kind: NodeKind::Repository,
-            id,
-            source_snapshot: Some(snapshot),
-            ..
-        } = record
-            && let SnapshotHead::Commit { sha } = &snapshot.head
-        {
-            repo_heads.insert(id.as_str(), sha.as_str());
-        }
-    }
-
-    // Select the viewed Symbol version per stable ID, then key by name.
-    let mut viewed_symbols: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
-    for record in records {
-        let GraphRecord::Node {
-            id,
-            kind: NodeKind::Symbol,
-            temporal,
-            ..
-        } = record
-        else {
-            continue;
-        };
-        if let Some(commit) = at_commit {
-            if temporal.as_ref().map(|t| t.git_commit.as_str()) != Some(commit) {
-                continue;
-            }
-        } else {
-            if tombstoned.contains(id.as_str()) {
-                continue;
-            }
-            // A history-backed record is the current state only at the stamped
-            // HEAD commit. Records without a resolvable owner or stamped head
-            // keep the newest-version-per-ID view.
-            if let Some(t) = temporal
-                && let Some(head) = index.owner_of(id).and_then(|repo| repo_heads.get(repo))
-                && t.git_commit != *head
-            {
-                continue;
-            }
-        }
-        // Newest-version-per-ID, independent of record emission order.
-        let replace = viewed_symbols
-            .get(id.as_str())
-            .is_none_or(|existing| version_recency_key(record) >= version_recency_key(existing));
-        if replace {
-            viewed_symbols.insert(id.as_str(), record);
-        }
-    }
-    for (&id, &record) in &viewed_symbols {
-        if let GraphRecord::Node {
-            name: Some(name), ..
-        } = record
-        {
-            symbols_by_name.entry(name).or_default().insert(id);
-        }
-    }
+    let inputs = ViewInputs::new(records);
+    let view = name_view(records, &index, &inputs, at_commit);
 
     // Collect signatures deterministically by ID.
     let mut signature_ids: Vec<&str> = records
@@ -254,14 +215,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
         };
 
         for frame in frames {
-            match classify_frame(
-                records,
-                &index,
-                &symbols_by_name,
-                &viewed_symbols,
-                frame,
-                at_commit,
-            ) {
+            match classify_frame(records, &index, &view, frame, at_commit, None) {
                 FrameOutcome::External => tally.external += 1,
                 FrameOutcome::Resolved {
                     target,
@@ -280,6 +234,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
                         target_path: path,
                         target_span: span,
                         target_commit: commit,
+                        as_of_commit: at_commit.map(str::to_owned),
                     });
                 }
                 FrameOutcome::PathOnly {
@@ -298,6 +253,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
                         target_path: path,
                         target_span: None,
                         target_commit: commit,
+                        as_of_commit: at_commit.map(str::to_owned),
                     });
                 }
                 FrameOutcome::Ambiguous(candidates) => {
@@ -313,6 +269,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
                             target_path: path,
                             target_span: span,
                             target_commit: commit,
+                            as_of_commit: at_commit.map(str::to_owned),
                         });
                     }
                 }
@@ -331,6 +288,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
                         target_path: frame.file_path.clone(),
                         target_span: None,
                         target_commit: None,
+                        as_of_commit: at_commit.map(str::to_owned),
                     });
                 }
             }
@@ -343,6 +301,8 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
         totals.external += tally.external;
         tallies.push(tally);
     }
+
+    let (spans, span_totals) = span_edges(records, &mut pending, &mut diagnostics);
 
     // ── Assemble output: enriched log nodes + diagnostics + edges ────────────
     // Group evidence links per signature so node and edge agree at write time.
@@ -388,7 +348,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
                 target_domain: p.target_domain.clone(),
                 relation: EdgeLabel::FrameResolvesTo.as_str().to_owned(),
                 confidence: p.confidence.to_owned(),
-                as_of_commit: at_commit.map(str::to_owned),
+                as_of_commit: p.as_of_commit.clone(),
                 target_repo_relative_path: p.target_path.clone(),
                 target_span: p.target_span,
                 target_git_commit: p.target_commit.clone(),
@@ -404,7 +364,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
         }
         match r {
             GraphRecord::Node {
-                kind: NodeKind::ErrorSignature,
+                kind: NodeKind::ErrorSignature | NodeKind::SpanSignature,
                 id,
                 ..
             } => {
@@ -431,6 +391,229 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
         records: out,
         signatures: tallies,
         totals,
+        spans,
+        span_totals,
+    }
+}
+
+/// Adds the `FRAME_RESOLVES_TO` edge of each span signature with a code
+/// location to `pending`, and answers the span tallies.
+fn span_edges(
+    records: &[GraphRecord],
+    pending: &mut Vec<PendingEdge>,
+    diagnostics: &mut BTreeMap<String, GraphRecord>,
+) -> (Vec<SpanTally>, SpanTotals) {
+    let mut tallies = Vec::new();
+    let mut totals = SpanTotals::default();
+    for resolution in resolve_spans(records) {
+        let signature_id = resolution.signature.id().to_owned();
+        let as_of_commit = resolution.at_commit.map(str::to_owned);
+        if resolution.frame.is_some() {
+            totals.signatures_with_code += 1;
+            match resolution.basis {
+                SpanBasis::Pinned => {}
+                SpanBasis::RevisionUnpinned => totals.revision_unpinned += 1,
+                SpanBasis::RepositoryAbsent => totals.repository_absent += 1,
+            }
+        }
+        let mut push = |target: &SpanTarget, frame_resolution: FrameResolution, confidence| {
+            pending.push(PendingEdge {
+                signature_id: signature_id.clone(),
+                target_id: target.target_id.clone(),
+                frame_index: 0,
+                resolution: frame_resolution,
+                confidence,
+                target_domain: domain_of(&target.target_id),
+                target_path: target.path.clone(),
+                target_span: target.span,
+                target_commit: target.commit.clone(),
+                as_of_commit: as_of_commit.clone(),
+            });
+        };
+        let name = match &resolution.outcome {
+            SpanOutcome::NoLocation => "no_location",
+            SpanOutcome::External => {
+                totals.external += 1;
+                "external"
+            }
+            SpanOutcome::Resolved(target) => {
+                totals.resolved += 1;
+                push(target, FrameResolution::Resolved, "1.0");
+                "resolved"
+            }
+            SpanOutcome::PathOnly(target) => {
+                totals.path_only += 1;
+                push(target, FrameResolution::PathOnly, "0.5");
+                "path_only"
+            }
+            SpanOutcome::Ambiguous(targets) => {
+                totals.ambiguous += 1;
+                for target in targets {
+                    push(target, FrameResolution::Ambiguous, "0.5");
+                }
+                "ambiguous"
+            }
+            SpanOutcome::Unresolved => {
+                totals.unresolved += 1;
+                if let Some(frame) = &resolution.frame {
+                    let diag = unresolved_span_diagnostic(frame, resolution.basis);
+                    let diag_id = diag.id().to_owned();
+                    diagnostics.entry(diag_id.clone()).or_insert(diag);
+                    push(
+                        &SpanTarget {
+                            target_id: diag_id,
+                            path: frame.file_path.clone(),
+                            span: None,
+                            commit: None,
+                        },
+                        FrameResolution::Unresolved,
+                        "0.0",
+                    );
+                }
+                "unresolved"
+            }
+        };
+        tallies.push(SpanTally {
+            signature_id,
+            basis: resolution.basis,
+            resolution: name,
+        });
+    }
+    (tallies, totals)
+}
+
+/// Builds the `Diagnostic` node of an unresolved span location. A span of an
+/// absent repository says so, so the marker never reads as a deleted path.
+fn unresolved_span_diagnostic(frame: &StackFrame, basis: SpanBasis) -> GraphRecord {
+    let text = frame_display(frame);
+    let reason = match basis {
+        SpanBasis::RepositoryAbsent => "repository_absent",
+        SpanBasis::Pinned | SpanBasis::RevisionUnpinned => "no_in_repo_definition",
+    };
+    let id = log_stable_id(&["diagnostic", "unresolved-span", reason, &text]);
+    GraphRecord::node(
+        id,
+        NodeKind::Diagnostic,
+        frame.file_path.clone(),
+        None,
+        Some(text.clone()),
+        format!("unresolved span location ({text}): {reason}"),
+    )
+    .with_domain("log", LOG_SCHEMA_VERSION)
+}
+
+/// The tombstones and stamped HEAD commits that every symbol view reads.
+struct ViewInputs<'a> {
+    tombstoned: BTreeSet<&'a str>,
+    repo_heads: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> ViewInputs<'a> {
+    fn new(records: &'a [GraphRecord]) -> Self {
+        let tombstoned: BTreeSet<&str> = records
+            .iter()
+            .filter_map(|r| match r {
+                GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        // HEAD-commit SHA per repository from the stamped source snapshot
+        // (issue #82), later record winning deterministically: the anchor for
+        // the current-state view of a history graph.
+        let mut repo_heads: BTreeMap<&str, &str> = BTreeMap::new();
+        for record in records {
+            if let GraphRecord::Node {
+                kind: NodeKind::Repository,
+                id,
+                source_snapshot: Some(snapshot),
+                ..
+            } = record
+                && let SnapshotHead::Commit { sha } = &snapshot.head
+            {
+                repo_heads.insert(id.as_str(), sha.as_str());
+            }
+        }
+        Self {
+            tombstoned,
+            repo_heads,
+        }
+    }
+}
+
+/// The symbols one view selects, by stable ID and by simple name.
+struct NameView<'a> {
+    viewed_symbols: BTreeMap<&'a str, &'a GraphRecord>,
+    symbols_by_name: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+/// Selects the viewed `Symbol` version per stable ID, then keys it by name.
+///
+/// The name map MUST honor the same commit/HEAD view selection the `file:line`
+/// branch gets for free through `location_context` (issue #377): otherwise a
+/// module-only frame under `--at <commit>` could name-match a symbol that did
+/// not exist at that view (added after it, live at HEAD) and be reported as a
+/// confidence-`1.0` `resolved`. This mirrors `location_context`'s selection
+/// (`file_at_point.rs`) exactly: with `at_commit`, only records whose
+/// `temporal.git_commit` equals that commit participate; without it, the
+/// current-state view drops tombstoned ids and history-backed snapshots that
+/// are not at the repository's stamped HEAD, keeping newest-version-per-ID.
+fn name_view<'a>(
+    records: &'a [GraphRecord],
+    index: &RepositoryIndex,
+    inputs: &ViewInputs<'a>,
+    at_commit: Option<&str>,
+) -> NameView<'a> {
+    let mut viewed_symbols: BTreeMap<&'a str, &'a GraphRecord> = BTreeMap::new();
+    for record in records {
+        let GraphRecord::Node {
+            id,
+            kind: NodeKind::Symbol,
+            temporal,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        if let Some(commit) = at_commit {
+            if temporal.as_ref().map(|t| t.git_commit.as_str()) != Some(commit) {
+                continue;
+            }
+        } else {
+            if inputs.tombstoned.contains(id.as_str()) {
+                continue;
+            }
+            // A history-backed record is the current state only at the stamped
+            // HEAD commit. Records without a resolvable owner or stamped head
+            // keep the newest-version-per-ID view.
+            if let Some(t) = temporal
+                && let Some(head) = index
+                    .owner_of(id)
+                    .and_then(|repo| inputs.repo_heads.get(repo))
+                && t.git_commit != *head
+            {
+                continue;
+            }
+        }
+        // Newest-version-per-ID, independent of record emission order.
+        let replace = viewed_symbols
+            .get(id.as_str())
+            .is_none_or(|existing| version_recency_key(record) >= version_recency_key(existing));
+        if replace {
+            viewed_symbols.insert(id.as_str(), record);
+        }
+    }
+    let mut symbols_by_name: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    for (&id, &record) in &viewed_symbols {
+        if let GraphRecord::Node {
+            name: Some(name), ..
+        } = record
+        {
+            symbols_by_name.entry(name).or_default().insert(id);
+        }
+    }
+    NameView {
+        viewed_symbols,
+        symbols_by_name,
     }
 }
 
@@ -460,13 +643,18 @@ enum FrameOutcome {
     Unresolved,
 }
 
+/// Classifies one frame against `view`.
+///
+/// `repo_scope` keeps the ladder inside one repository: a span names the
+/// repository that ran it, so a path or a name in another repository of the
+/// same store is no match. An error frame passes `None`.
 fn classify_frame(
     records: &[GraphRecord],
     index: &RepositoryIndex,
-    symbols_by_name: &BTreeMap<&str, BTreeSet<&str>>,
-    viewed_symbols: &BTreeMap<&str, &GraphRecord>,
+    view: &NameView<'_>,
     frame: &StackFrame,
     at_commit: Option<&str>,
+    repo_scope: Option<&str>,
 ) -> FrameOutcome {
     if is_external(frame) {
         return FrameOutcome::External;
@@ -474,7 +662,7 @@ fn classify_frame(
 
     // Ladder step 1: usable file:line → smallest enclosing symbol.
     if let (Some(path), Some(line)) = (frame.file_path.as_deref(), frame.line) {
-        let ctx = location_context(records, path, line as usize, at_commit, index, None);
+        let ctx = location_context(records, path, line as usize, at_commit, index, repo_scope);
         if let Some(primary) = ctx.primary {
             let (span, commit) = span_and_commit(primary);
             return FrameOutcome::Resolved {
@@ -498,13 +686,18 @@ fn classify_frame(
 
     // Ladder step 2: module-path name only → exact symbol-name lookup.
     if let Some(simple) = simple_name(frame)
-        && let Some(ids) = symbols_by_name.get(simple)
+        && let Some(ids) = view.symbols_by_name.get(simple)
     {
-        match ids.len() {
-            0 => {}
-            1 => {
-                let target = (*ids.iter().next().expect("len==1")).to_owned();
-                let (path, span, commit) = candidate_handles(viewed_symbols, &target);
+        let ids: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| repo_scope.is_none_or(|scope| index.owner_of(id) == Some(scope)))
+            .collect();
+        match ids.as_slice() {
+            [] => {}
+            [only] => {
+                let target = (*only).to_owned();
+                let (path, span, commit) = candidate_handles(&view.viewed_symbols, &target);
                 return FrameOutcome::Resolved {
                     target,
                     path,
@@ -516,7 +709,7 @@ fn classify_frame(
                 let candidates = ids
                     .iter()
                     .map(|id| {
-                        let (path, span, commit) = candidate_handles(viewed_symbols, id);
+                        let (path, span, commit) = candidate_handles(&view.viewed_symbols, id);
                         ((*id).to_owned(), path, span, commit)
                     })
                     .collect();

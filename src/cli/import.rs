@@ -204,7 +204,7 @@ pub(crate) fn import_codex_cmd(
         .with_context(|| format!("failed to import Codex JSONL from {}", codex_path.display()))?;
     let jsonl = graph
         .to_jsonl()
-        .context("failed to serialize agent-memory JSONL")?;
+        .context("failed to serialize the records as JSONL")?;
     fs::write(out, jsonl).with_context(|| format!("failed to write JSONL to {}", out.display()))?;
     // Now that --out exists, aliases invisible to the pre-write guard (e.g.
     // case-insensitive name folding) are observable; recheck before the
@@ -234,7 +234,7 @@ pub(crate) fn import_claude_code_cmd(transcript_path: &Path, out: &Path) -> Resu
         })?;
     let jsonl = graph
         .to_jsonl()
-        .context("failed to serialize agent-memory JSONL")?;
+        .context("failed to serialize the records as JSONL")?;
     fs::write(out, jsonl).with_context(|| format!("failed to write JSONL to {}", out.display()))?;
     println!(
         "imported {} records from {}",
@@ -255,7 +255,7 @@ pub(crate) fn import_antigravity_cmd(antigravity_path: &Path, out: &Path) -> Res
         })?;
     let jsonl = graph
         .to_jsonl()
-        .context("failed to serialize agent-memory JSONL")?;
+        .context("failed to serialize the records as JSONL")?;
     fs::write(out, jsonl).with_context(|| format!("failed to write JSONL to {}", out.display()))?;
     println!(
         "imported {} records from {}",
@@ -550,7 +550,7 @@ pub(crate) fn import_traj_cmd(
         .with_context(|| format!("failed to import .traj from {}", traj_path.display()))?;
     let jsonl = graph
         .to_jsonl()
-        .context("failed to serialize agent-memory JSONL")?;
+        .context("failed to serialize the records as JSONL")?;
     fs::write(out, jsonl).with_context(|| format!("failed to write JSONL to {}", out.display()))?;
     // Now that --out exists, aliases invisible to the pre-write guard (e.g.
     // case-insensitive name folding) are observable; recheck before the
@@ -656,13 +656,16 @@ mod report_collision_recheck {
     }
 }
 
-/// Which feed format `eg import littleguy-runs` or `eg import board` reads.
-#[derive(Debug, Clone, Copy)]
+/// Which feed format `eg import littleguy-runs`, `eg import board` or
+/// `eg import span-rollups` reads.
+#[derive(Debug, Clone)]
 pub(crate) enum FeedFormat {
     /// `littleguy-run/1`.
     Runs,
     /// `board-post/1`.
     Board,
+    /// `span-rollup/1`, with the pick of its service, if any.
+    Spans(Option<String>),
 }
 
 /// Reads a feed batch file into agent-memory JSONL (ADR 0008).
@@ -675,11 +678,21 @@ pub(crate) fn import_feed_cmd(format: FeedFormat, path: &Path, out: &Path) -> Re
     let graph = match format {
         FeedFormat::Runs => crate::feed_formats::import_littleguy_runs(&text),
         FeedFormat::Board => crate::feed_formats::import_board_posts(&text),
+        FeedFormat::Spans(repo) => {
+            let repository = match repo {
+                Some(repo) if crate::feed_formats::pick_name_ok(&repo) => {
+                    crate::feed_formats::pick_repository_id(&repo)
+                }
+                Some(repo) => anyhow::bail!("--repo {repo} is not owner/name"),
+                None => String::new(),
+            };
+            crate::feed_formats::import_span_rollups(&text, &repository)
+        }
     }
     .with_context(|| format!("{} is not a valid batch", path.display()))?;
     let jsonl = graph
         .to_jsonl()
-        .context("failed to serialize agent-memory JSONL")?;
+        .context("failed to serialize the records as JSONL")?;
     fs::write(out, jsonl).with_context(|| format!("failed to write JSONL to {}", out.display()))?;
     println!(
         "imported {} records from {}",

@@ -755,6 +755,11 @@ pub enum LogPayload {
     LogEvent(LogEventPayload),
     /// An hourly occurrence-count bucket for a signature.
     LogOccurrenceBucket(LogOccurrenceBucketPayload),
+    /// A span signature: one instrumented code path of one service at one
+    /// revision (ADR `spans-in-the-index`).
+    SpanSignature(SpanSignaturePayload),
+    /// One hour of one span signature.
+    SpanBucket(SpanBucketPayload),
 }
 
 impl LogPayload {
@@ -773,8 +778,87 @@ impl LogPayload {
             Self::ErrorSignature(p) => &p.repository_id,
             Self::LogEvent(p) => &p.repository_id,
             Self::LogOccurrenceBucket(p) => &p.repository_id,
+            Self::SpanSignature(p) => &p.repository_id,
+            Self::SpanBucket(p) => &p.repository_id,
         }
     }
+}
+
+/// The code location of a span signature: a file and line, or a function
+/// name alone.
+#[derive(
+    schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(untagged)]
+pub enum SpanCode {
+    /// A repository-relative file and a 1-based line.
+    Line {
+        /// Repository-relative path, as the span names it.
+        path: String,
+        /// 1-based line.
+        line: u32,
+    },
+    /// A function name with no file.
+    Function {
+        /// The function name, as the span names it.
+        function: String,
+    },
+}
+
+/// Payload for a `SpanSignature` node.
+///
+/// Identity inputs: `repository_id`, `service`, `revision`, `name`, `code`.
+/// The rest is non-identity and moves with each bucket.
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpanSignaturePayload {
+    /// Stable `Repository` record ID that the feed names, or empty for a
+    /// service whose repository is not in the store (`repository_absent`).
+    #[serde(default)]
+    pub repository_id: String,
+    /// The `service.name` of the spans.
+    pub service: String,
+    /// The 40-hex commit of the build, or absent when unpinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The templated span name.
+    pub name: String,
+    /// The code location, when the spans carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<SpanCode>,
+}
+
+/// Payload for a `SpanBucket` node: one hour of one span signature.
+///
+/// Identity inputs: `signature_id`, `hour`. A later line for the same key
+/// writes a new version.
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpanBucketPayload {
+    /// Stable `Repository` record ID, as on the signature.
+    #[serde(default)]
+    pub repository_id: String,
+    /// Stable `span:v1:` handle to the owning `SpanSignature`.
+    pub signature_id: String,
+    /// RFC 3339 UTC start of the hour.
+    pub hour: String,
+    /// Spans in the hour.
+    pub count: u64,
+    /// Failed spans in the hour.
+    pub errors: u64,
+    /// Sorted error kinds.
+    pub error_kinds: Vec<String>,
+    /// Exact p50 of the hour, in microseconds.
+    pub p50_us: u64,
+    /// Exact p95 of the hour, in microseconds.
+    pub p95_us: u64,
+    /// Exact max of the hour, in microseconds.
+    pub max_us: u64,
+    /// Sorted `[index, count]` pairs of the log-scale histogram. Index 0
+    /// holds `[0, 2)` microseconds and index `i` holds `[2^i, 2^(i+1))`.
+    pub histogram: Vec<(u8, u64)>,
+    /// Up to three exemplar trace ids.
+    pub exemplars: Vec<String>,
+    /// Up to sixteen sorted agent names.
+    pub agents: Vec<String>,
 }
 
 /// Payload for a `LogSource` node: the captured log artifact identity.
@@ -1134,8 +1218,13 @@ impl UserContextFields {
 /// edges through one field:
 ///
 /// - `resolved` — the call site's name (plus any syntactic path/receiver
-///   narrowing) matched exactly one in-repo definition.
-/// - `ambiguous` — the name matched two or more in-repo definitions; an edge
+///   narrowing) matched exactly one in-repo definition, and the call site
+///   pins its callee to in-repo code: a bare or path call, a `self.m()`
+///   call, or a receiver whose type is provably a unique local type or a
+///   local trait declaring the method (issue #589).
+/// - `ambiguous` — the name matched two or more in-repo definitions, or one
+///   in-repo method behind a receiver of unproven type (`s.as_bytes()`,
+///   which may be a method of a type outside the graph, issue #589); an edge
 ///   is emitted to every candidate, each labeled `ambiguous`.
 /// - `unresolved` — no in-repo definition matched; the edge targets a
 ///   `Diagnostic` node recording the callee, never an invented symbol.
@@ -1155,9 +1244,11 @@ impl UserContextFields {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CallResolution {
-    /// Exactly one in-repo definition matched the call site.
+    /// Exactly one in-repo definition matched a call site that pins its
+    /// callee to in-repo code.
     Resolved,
-    /// Two or more in-repo definitions matched; all candidates carry edges.
+    /// Two or more in-repo definitions matched, or one matched behind a
+    /// receiver of unproven type (issue #589); all candidates carry edges.
     Ambiguous,
     /// No in-repo definition matched; the target is a `Diagnostic` marker.
     Unresolved,
@@ -4160,6 +4251,11 @@ pub enum NodeKind {
     LogEvent,
     /// An hourly occurrence-count bucket aggregating a signature over time.
     LogOccurrenceBucket,
+    // ── Span node kinds (docs/schema/span-rollup.md, ADR spans-in-the-index) ─
+    /// One instrumented code path of one service at one revision.
+    SpanSignature,
+    /// One hour of one span signature: counts, errors and latency.
+    SpanBucket,
 }
 
 impl NodeKind {
@@ -4174,7 +4270,7 @@ impl NodeKind {
     /// macro regenerates from the enum definition itself. Adding a variant
     /// without listing it here fails that test. (A guard that merely iterated
     /// this array would be circular and could not fail.)
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 70] = [
         Self::Repository,
         Self::File,
         Self::Module,
@@ -4243,6 +4339,8 @@ impl NodeKind {
         Self::ErrorSignature,
         Self::LogEvent,
         Self::LogOccurrenceBucket,
+        Self::SpanSignature,
+        Self::SpanBucket,
     ];
 
     /// Returns the serialized node kind.
@@ -4317,6 +4415,8 @@ impl NodeKind {
             Self::ErrorSignature => "ErrorSignature",
             Self::LogEvent => "LogEvent",
             Self::LogOccurrenceBucket => "LogOccurrenceBucket",
+            Self::SpanSignature => "SpanSignature",
+            Self::SpanBucket => "SpanBucket",
         }
     }
 }
@@ -5943,9 +6043,9 @@ mod convergence_form_tests {
 
 #[cfg(test)]
 mod record_id_format_tests {
-    //! ADR 0011 fitness functions: how a codegraph record ID depends on the
+    //! ADR 0013 fitness functions: how a codegraph record ID depends on the
     //! `codegraph:v<N>:` prefix. These characterize trunk as it is; they do
-    //! not decide ADR 0011.
+    //! not decide ADR 0013.
     use super::{parse_codegraph_id, stable_id, versioned_stable_id};
 
     fn suffix(id: &str) -> &str {
@@ -5963,7 +6063,7 @@ mod record_id_format_tests {
             "every codegraph record ID changed. Today the prefix is \
              `codegraph:v{{SCHEMA_VERSION}}:`, so a bump re-keys every record \
              and strands agent-memory evidence links to the old IDs \
-             (docs/adr/0011-codegraph-id-prefix-epoch.md, \
+             (docs/adr/0013-codegraph-id-prefix-epoch.md, \
              docs/cli/store-upgrade.md). Update this golden only as a deliberate re-key."
         );
     }

@@ -1,12 +1,12 @@
-# ADR 0011: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version
+# ADR 0013: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version
 
 ## Status
 
 **Proposed**, 2026-12-14 (Keystone architecture run). Needs Mark's decision:
 it changes what the documented `codegraph:v<N>:` ID prefix means (ADR-0004
 identity, `docs/schema/schema-versioning.md`, the exported JSON Schema `id`
-pattern). Numbered 0011: 0009 is the per-commit history-delta ADR (#581) and
-0010 the xtask CI ADR.
+pattern). First drafted as 0011; renumbered 0013 because 0011 (ephemeral
+sidecar store) and 0012 (auto-refresh) landed on trunk first.
 
 Update, same day: #581 merged while this record was in review and bumped
 `SCHEMA_VERSION` 11 → 12, re-keying every codegraph ID again. The golden ID

@@ -206,12 +206,16 @@ slice contributes these rows:
 |-------|---------------|-------------|-------------|-----------|-------------|----------------------|
 | `PRODUCED_PATCH` | `agent_memory` | `artifact` | `FileEdit`, `AgentTurn` | `PatchArtifact` | many:1; FileEdit at most one | no |
 | `TOUCHED_FILE` | `agent_memory`, `verification` | `codegraph` | `FileEdit`, `ToolCall`, `CommandRun` | `File` | many:many | no |
-| `PRODUCED_EVIDENCE` | `agent_memory` | `verification` | `ToolCall` | `CommandRun`, `TestRun` | many:1 | no |
+| `PRODUCED_EVIDENCE` | `agent_memory` | `verification`, `agent_memory` | `ToolCall` | `CommandRun`, `TestRun`; an `agent_memory` target must be a `CommandRun` | many:1 | no |
 
 `PRODUCED_PATCH` lets a session's file edits or turn cite the patch artifact
 they produced. `TOUCHED_FILE` lets agent actions and command evidence point to
 code-graph files. `PRODUCED_EVIDENCE` lets a tool call cite verification output
-without requiring verification records to back-link to tool calls.
+without requiring verification records to back-link to tool calls. A transcript
+importer's `CommandRun` (`eg import-claude-code`, issue #591) is the agent's own
+report of a shell command, so it is minted under `agent_memory:v1:` and a
+`PRODUCED_EVIDENCE` edge to it stays in that domain: it can never back an agent
+claim through the verification-domain trust gate.
 
 ---
 

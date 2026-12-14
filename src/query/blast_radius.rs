@@ -13,6 +13,10 @@
 //! - `history` — [`failure_history_context`] (#188) over the anchor set.
 //! - `runtime` — error signatures whose backtrace frames resolve into the
 //!   radius (`FRAME_RESOLVES_TO`, #322), `resolved` or `path_only` only.
+//!   Span signatures whose code location resolves into the radius join it,
+//!   with the count, errors and p95 of their last seven days of buckets
+//!   (ADR `spans-in-the-index`). A span resolves when the lane runs, with
+//!   the ladder of `resolve-frames`, so a feed needs no resolution pass.
 //!
 //! The radius is the anchor set plus every live code-graph node the `code`
 //! section reached. Every row is a lead to inspect, never proof of breakage,
@@ -21,6 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::liveness::Liveness;
+use super::span_stats::{SPAN_WINDOW_HOURS, SpanBuckets, SpanWindow};
 use super::{
     ChangeImpactContext, CoveringTestRow, FailureHistoryContext, FailureTargetKind,
     InFlightTaskFootprint, RangeDeltas, RepositoryIndex, ResolvedFailureTarget,
@@ -28,6 +33,7 @@ use super::{
     failure_history_context, in_flight_task_footprints,
 };
 use crate::ir::{EdgeLabel, FrameResolution, GraphRecord, NodeKind};
+use crate::log_resolve::{SpanBasis, SpanOutcome, resolve_spans};
 
 /// Default hop depth of the `code` section.
 pub const BLAST_RADIUS_DEFAULT_DEPTH: usize = 2;
@@ -74,6 +80,23 @@ pub struct BlastSignature<'a> {
     pub frame_resolution: FrameResolution,
 }
 
+/// One span signature whose code location resolves into the radius.
+#[derive(Debug, Clone)]
+pub struct BlastSpan<'a> {
+    /// The `SpanSignature` node.
+    pub signature: &'a GraphRecord,
+    /// The radius record the span resolves to.
+    pub target_id: &'a str,
+    /// The ladder outcome (`resolved` or `path_only`).
+    pub frame_resolution: FrameResolution,
+    /// How the view of the span was chosen.
+    pub basis: SpanBasis,
+    /// The commit of a pinned view.
+    pub at_commit: Option<&'a str>,
+    /// The merged buckets of the window.
+    pub window: SpanWindow,
+}
+
 /// The blast radius of one anchor set.
 #[derive(Debug)]
 pub struct BlastRadius<'a> {
@@ -94,6 +117,14 @@ pub struct BlastRadius<'a> {
     pub failures: FailureHistoryContext<'a>,
     /// The `runtime` section, ordered by (signature ID, target ID, edge ID).
     pub runtime: Vec<BlastSignature<'a>>,
+    /// The span rows of the `runtime` section, ordered by (signature ID,
+    /// target ID).
+    pub runtime_spans: Vec<BlastSpan<'a>>,
+    /// The last hour of the span window: the newest bucket hour in the
+    /// store. `None` when the store holds no span bucket.
+    pub span_window_end: Option<chrono::DateTime<chrono::Utc>>,
+    /// The hours of the span window.
+    pub span_window_hours: u32,
 }
 
 /// Builds the anchor set of a commit range from its symbol deltas.
@@ -232,6 +263,9 @@ pub fn blast_radius<'a>(
     let failures = failure_history_context(records, &failure_target);
 
     let runtime = runtime_signatures(records, &liveness, &live_nodes, &radius_ids);
+    let buckets = SpanBuckets::build(records);
+    let span_window_end = buckets.newest_hour();
+    let runtime_spans = runtime_spans(records, &radius_ids, &buckets);
 
     BlastRadius {
         anchor_ids,
@@ -242,7 +276,52 @@ pub fn blast_radius<'a>(
         tasks,
         failures,
         runtime,
+        runtime_spans,
+        span_window_end,
+        span_window_hours: SPAN_WINDOW_HOURS,
     }
+}
+
+/// Span signatures whose code location resolves into the radius.
+fn runtime_spans<'a>(
+    records: &'a [GraphRecord],
+    radius_ids: &BTreeSet<&'a str>,
+    buckets: &SpanBuckets<'a>,
+) -> Vec<BlastSpan<'a>> {
+    let mut rows = Vec::new();
+    for resolution in resolve_spans(records) {
+        let (target, frame_resolution) = match &resolution.outcome {
+            SpanOutcome::Resolved(target) => (target, FrameResolution::Resolved),
+            SpanOutcome::PathOnly(target) => (target, FrameResolution::PathOnly),
+            SpanOutcome::NoLocation
+            | SpanOutcome::External
+            | SpanOutcome::Ambiguous(_)
+            | SpanOutcome::Unresolved => continue,
+        };
+        let Some(target_id) = radius_ids.get(target.target_id.as_str()).copied() else {
+            continue;
+        };
+        let window = buckets
+            .newest_hour()
+            .map_or_else(SpanWindow::default, |end| {
+                buckets.window(resolution.signature.id(), end, SPAN_WINDOW_HOURS)
+            });
+        rows.push(BlastSpan {
+            signature: resolution.signature,
+            target_id,
+            frame_resolution,
+            basis: resolution.basis,
+            at_commit: resolution.at_commit,
+            window,
+        });
+    }
+    rows.sort_by(|a, b| {
+        a.signature
+            .id()
+            .cmp(b.signature.id())
+            .then_with(|| a.target_id.cmp(b.target_id))
+    });
+    rows
 }
 
 /// The symbols whose covering tests the `tests` section reports: every

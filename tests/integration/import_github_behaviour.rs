@@ -789,6 +789,18 @@ fn fresh_import_emits_tasks_links_reviews_with_source_handles() {
     // One EXTERNAL_HANDLE per Task; one REFERENCES_TASK per Review.
     assert_eq!(edges_of_label(&jsonl, "EXTERNAL_HANDLE"), 3);
     assert_eq!(edges_of_label(&jsonl, "REFERENCES_TASK"), 7);
+    // Issue #578: EXTERNAL_HANDLE is a project edge, like REFERENCES_TASK,
+    // so the daemon takes it (a code-graph ID with an evidence label is
+    // refused) and `project:v1:` readers find it.
+    for edge in edge_values(&jsonl, "EXTERNAL_HANDLE") {
+        assert!(
+            edge["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("project:v1:")),
+            "{edge}"
+        );
+        assert_eq!(edge["schema_version"], 1, "{edge}");
+    }
 
     // AC2: source handles preserved on every work/review record.
     for task in &tasks {

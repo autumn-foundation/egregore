@@ -4,7 +4,8 @@ use crate::log_resolve;
 
 /// Honest-limit disclaimer stamped on every `resolve-frames` envelope.
 pub(crate) const RESOLVE_FRAMES_DISCLAIMER: &str = "A frame binding proves that the backtrace frame NAMES the symbol; it is never proof that \
-     the symbol is at fault, that it caused the error, or that it must change.";
+     the symbol is at fault, that it caused the error, or that it must change. A span binding \
+     proves only that the span names the symbol, never that the symbol is slow.";
 
 /// Handles `eg resolve-frames <log_graph> --graph <code> --out <path>` (or the
 /// `--data-dir` variant).
@@ -93,6 +94,8 @@ pub(crate) fn resolve_frames_cmd(
         "as_of": as_of,
         "totals": result.totals,
         "signatures": result.signatures,
+        "span_totals": result.span_totals,
+        "spans": result.spans,
         "disclaimer": RESOLVE_FRAMES_DISCLAIMER,
     });
     println!("{}", serde_json::to_string(&envelope)?);

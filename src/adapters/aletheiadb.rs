@@ -6422,7 +6422,10 @@ fn log_observation_key(record: &GraphRecord) -> Option<String> {
     match payload {
         crate::ir::LogPayload::ErrorSignature(_)
         | crate::ir::LogPayload::LogOccurrenceBucket(_) => serde_json::to_string(payload).ok(),
-        crate::ir::LogPayload::LogSource(_) | crate::ir::LogPayload::LogEvent(_) => None,
+        crate::ir::LogPayload::LogSource(_)
+        | crate::ir::LogPayload::LogEvent(_)
+        | crate::ir::LogPayload::SpanSignature(_)
+        | crate::ir::LogPayload::SpanBucket(_) => None,
     }
 }
 
@@ -6920,6 +6923,9 @@ fn parse_node_kind(record_id: &str, kind: &str) -> AdapterResult<NodeKind> {
         "ErrorSignature" => Ok(NodeKind::ErrorSignature),
         "LogEvent" => Ok(NodeKind::LogEvent),
         "LogOccurrenceBucket" => Ok(NodeKind::LogOccurrenceBucket),
+        // Span rollups ride the log domain (ADR spans-in-the-index).
+        "SpanSignature" => Ok(NodeKind::SpanSignature),
+        "SpanBucket" => Ok(NodeKind::SpanBucket),
         _ => Err(read_back_error(
             record_id,
             format!("unknown embedded node kind {kind}"),
@@ -7272,7 +7278,9 @@ const fn node_label(kind: NodeKind) -> &'static str {
         | NodeKind::LogSource
         | NodeKind::ErrorSignature
         | NodeKind::LogEvent
-        | NodeKind::LogOccurrenceBucket => kind.as_str(),
+        | NodeKind::LogOccurrenceBucket
+        | NodeKind::SpanSignature
+        | NodeKind::SpanBucket => kind.as_str(),
     }
 }
 
@@ -11535,6 +11543,137 @@ mod tests {
             unreachable!("filtered to edges");
         };
         assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("c2"));
+    }
+
+    /// An `OBSERVES` link to `codegraph:v1:sym`, optionally pinned.
+    fn observes_sym_link(as_of: Option<&str>) -> crate::ir::EvidenceLink {
+        crate::ir::EvidenceLink {
+            target_record_id: Some("codegraph:v1:sym".to_owned()),
+            target_domain: "codegraph".to_owned(),
+            relation: "OBSERVES".to_owned(),
+            confidence: "0.9".to_owned(),
+            as_of_commit: as_of.map(str::to_owned),
+            target_repo_relative_path: None,
+            target_span: None,
+            target_git_commit: None,
+        }
+    }
+
+    /// The agent-memory observation `agent_memory:v1:obs` carrying `links`.
+    fn observation_with_links(links: Vec<crate::ir::EvidenceLink>) -> GraphRecord {
+        let mut obs = GraphRecord::node(
+            "agent_memory:v1:obs".to_owned(),
+            NodeKind::Observation,
+            None,
+            None,
+            None,
+            "observation".to_owned(),
+        );
+        if let GraphRecord::Node {
+            evidence_links,
+            schema_version,
+            ..
+        } = &mut obs
+        {
+            *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
+            *evidence_links = Some(links);
+        }
+        obs
+    }
+
+    /// Issue #580: a citer with one unpinned link and one link pinned to the
+    /// target's current commit (c2) stores one edge routed to c2, as the
+    /// daemon does; pinned to c1 instead, the links disagree and the citer
+    /// is refused under `reject-batch`.
+    #[test]
+    fn unpinned_and_current_pinned_links_agree_on_multi_commit_target() {
+        use crate::adapters::{DanglingCitationPolicy, evidence_edges, ingest_records_with_policy};
+
+        let link = observes_sym_link;
+        let observation = observation_with_links;
+        let symbol = |commit: &str, time: &str| {
+            GraphRecord::node(
+                "codegraph:v1:sym".to_owned(),
+                NodeKind::Symbol,
+                Some("lib.rs".to_owned()),
+                None,
+                Some("sym".to_owned()),
+                format!("sym at {commit}"),
+            )
+            .with_temporal(TemporalMetadata {
+                git_commit: commit.to_owned(),
+                git_parent_commits: Vec::new(),
+                valid_time: time.to_owned(),
+                observed_at: time.to_owned(),
+                author_time: None,
+                valid_time_source: None,
+            })
+        };
+        let seeded_store = |dir: &std::path::Path| {
+            let mut sink = EmbeddedAletheiaSink::open(dir).expect("embedded store should open");
+            let history = vec![
+                symbol("c1", "2026-01-01T00:00:00Z"),
+                symbol("c2", "2026-02-01T00:00:00Z"),
+            ];
+            let report = crate::adapters::ingest_records(&history, &mut sink);
+            assert!(report.is_success(), "{:?}", report.failures);
+            sink
+        };
+        let observes_commits = |sink: &EmbeddedAletheiaSink| -> Vec<Option<String>> {
+            sink.read_all_records()
+                .expect("store should read")
+                .into_iter()
+                .filter_map(|record| match record {
+                    GraphRecord::Edge {
+                        label: EdgeLabel::Observes,
+                        temporal,
+                        ..
+                    } => Some(temporal.map(|t| t.git_commit)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        // Either link order: unpinned + pinned-to-current agree.
+        for (name, links) in [
+            ("unpinned first", vec![link(None), link(Some("c2"))]),
+            ("pinned first", vec![link(Some("c2")), link(None)]),
+        ] {
+            let mut sink = seeded_store(&temp.path().join(name));
+            let obs = observation(links);
+            let report = ingest_records_with_policy(
+                std::slice::from_ref(&obs),
+                &mut sink,
+                DanglingCitationPolicy::RejectBatch,
+            );
+            assert!(report.is_success(), "{name}: {:?}", report.failures);
+            assert_eq!(report.attempted, 2, "{name}");
+            assert_eq!(
+                observes_commits(&sink),
+                vec![Some("c2".to_owned())],
+                "{name}: one edge, routed to the current observation"
+            );
+        }
+
+        // Pinned to the older commit: still a conflict.
+        let mut sink = seeded_store(&temp.path().join("historical"));
+        let obs = observation(vec![link(None), link(Some("c1"))]);
+        let report = ingest_records_with_policy(
+            std::slice::from_ref(&obs),
+            &mut sink,
+            DanglingCitationPolicy::RejectBatch,
+        );
+        assert_eq!(report.failed, 1, "{:?}", report.failures);
+        assert!(
+            report.failures[0]
+                .message
+                .contains(evidence_edges::CONFLICTING_EVIDENCE_LINKS_CODE),
+            "{:?}",
+            report.failures
+        );
+        assert!(sink.read_back("agent_memory:v1:obs").unwrap().is_none());
+        assert!(observes_commits(&sink).is_empty());
     }
 
     /// Reference verdict for edge classification: rebuild EVERY stored

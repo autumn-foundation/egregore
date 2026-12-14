@@ -2222,8 +2222,10 @@ fn scrub_log_node_text(mut record: GraphRecord) -> GraphRecord {
             crate::ir::LogPayload::LogEvent(p) => {
                 p.event_excerpt = blake3::hash(p.event_excerpt.as_bytes()).to_string();
             }
-            crate::ir::LogPayload::LogSource(_) | crate::ir::LogPayload::LogOccurrenceBucket(_) => {
-            }
+            crate::ir::LogPayload::LogSource(_)
+            | crate::ir::LogPayload::LogOccurrenceBucket(_)
+            | crate::ir::LogPayload::SpanSignature(_)
+            | crate::ir::LogPayload::SpanBucket(_) => {}
         },
         GraphRecord::Edge {
             label: crate::ir::EdgeLabel::FrameResolvesTo,
@@ -2594,7 +2596,9 @@ fn coalesce_log_records(records: &[GraphRecord]) -> Vec<GraphRecord> {
                 }
                 crate::ir::LogPayload::LogOccurrenceBucket(_)
                 | crate::ir::LogPayload::LogSource(_)
-                | crate::ir::LogPayload::LogEvent(_) => {
+                | crate::ir::LogPayload::LogEvent(_)
+                | crate::ir::LogPayload::SpanSignature(_)
+                | crate::ir::LogPayload::SpanBucket(_) => {
                     // Dedup by record ID (issue #361): a shared bucket ID is a
                     // genuine rescan of identical bytes (source-aware identity),
                     // so collapse it rather than summing; distinct sources mint

@@ -382,7 +382,9 @@ impl<'a> TrustIndex<'a> {
             NodeKind::LogSource
             | NodeKind::ErrorSignature
             | NodeKind::LogEvent
-            | NodeKind::LogOccurrenceBucket => TrustClass::RuntimeObservation,
+            | NodeKind::LogOccurrenceBucket
+            | NodeKind::SpanSignature
+            | NodeKind::SpanBucket => TrustClass::RuntimeObservation,
 
             // ── no derivation rule applies ───────────────────────────────────
             // Agent-memory scaffolding (an `Agent` is an identity, not a claim),

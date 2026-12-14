@@ -68,6 +68,7 @@ mod failure_hotspots;
 mod file_at_point;
 mod forget;
 mod freshness_cmd;
+mod hot_paths;
 mod implementors;
 mod import;
 mod index;
@@ -103,6 +104,10 @@ mod records;
 mod redaction_audit;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod reembed_cmd;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_history;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_watch_cmd;
 mod rename_slips;
 mod repair_cmd;
 mod repos;
@@ -213,6 +218,7 @@ pub(crate) use file_at_point::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
+pub(crate) use hot_paths::*;
 pub(crate) use implementors::*;
 pub(crate) use import::*;
 pub(crate) use index::*;
@@ -912,6 +918,12 @@ pub(crate) enum Commands {
     ///   `{"code":"no_prior_scan"}` — `--data-dir` does not exist; run step 1 first.
     ///   `{"code":"repository_identity_mismatch"}` — cache was built for a different
     ///     repository; delete `<data-dir>/codegraph-cache.json` and re-run from step 1.
+    ///
+    /// When `HEAD` has moved past the store's history tip, the new commits are
+    /// appended to the history too (`--no-history` turns that off).
+    ///
+    /// `--watch` keeps the store current automatically: it polls the working
+    /// tree and `HEAD` and refreshes once each change settles, until stopped.
     #[cfg(feature = "embedded-aletheiadb")]
     Refresh {
         /// Repository path to scan.
@@ -949,6 +961,27 @@ pub(crate) enum Commands {
         /// Keep source-embedded secrets in raw form instead of redacting them.
         #[arg(long)]
         raw_literals: bool,
+        /// Refresh only the current tree; leave the store's history as it is.
+        #[arg(long)]
+        no_history: bool,
+        /// Keep refreshing until stopped (Ctrl-C).
+        ///
+        /// Polls the working tree and `HEAD`, and refreshes once a change has
+        /// settled. Prints one report line per refresh. See
+        /// `docs/cli/refresh.md#auto-refresh---watch`.
+        #[arg(long)]
+        watch: bool,
+        /// `--watch` poll interval in milliseconds.
+        #[arg(long, default_value_t = 2000, requires = "watch", value_parser = clap::value_parser!(u64).range(50..))]
+        poll_interval_ms: u64,
+        /// `--watch`: polls a change must stay unchanged before it refreshes.
+        ///
+        /// A burst of saves or a checkout then refreshes once.
+        #[arg(long, default_value_t = 1, requires = "watch")]
+        settle_polls: u32,
+        /// `--watch`: exit after this many refreshes (for scripts and tests).
+        #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..))]
+        max_refreshes: Option<u64>,
     },
     /// Re-embed an `--embed` store under a different local embedding model
     /// without re-scanning sources (issue #167).
@@ -1988,6 +2021,23 @@ pub(crate) enum ImportSource {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Import a `span-rollup/1` batch into span JSONL (ADR
+    /// `spans-in-the-index`).
+    ///
+    /// One line per span signature and hour, as zerg writes it. The format
+    /// carries counts, latency and a code location, never span text. See
+    /// `docs/schema/span-rollup.md`.
+    SpanRollups {
+        /// The batch file.
+        path: PathBuf,
+        /// The pick (`owner/name`) whose code the spans ran. Omit it for a
+        /// service whose code is not in the index.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output JSONL path.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Import a `board-post/1` batch into agent-memory JSONL (ADR 0008).
     ///
     /// Each post becomes an `Observation` of its author, with the post as
@@ -2289,6 +2339,20 @@ pub(crate) enum QuerySubcommand {
         /// Match case-insensitively (default is case-sensitive).
         #[arg(long)]
         case_insensitive: bool,
+        /// Corpus selector (issue #585): list each matching symbol's version
+        /// current at each repository's stamped HEAD, once; a matching symbol
+        /// removed before HEAD comes back as a `status: "deleted"` row. This
+        /// is the DEFAULT over a `scan-history` store; the flag makes it
+        /// explicit. Mutually exclusive with --all-history (enforced at
+        /// runtime with an `unsupported_combination` envelope).
+        #[arg(long)]
+        at_head: bool,
+        /// Corpus selector (issue #585): list the UNION of every commit
+        /// snapshot, one row per historical version. Mutually exclusive with
+        /// --at-head (enforced at runtime with an `unsupported_combination`
+        /// envelope).
+        #[arg(long)]
+        all_history: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -4356,6 +4420,47 @@ pub(crate) enum QuerySubcommand {
         /// never read.
         #[arg(long)]
         protected_store: Option<PathBuf>,
+    },
+    /// List span signatures by p95, error rate or count (ADR
+    /// `spans-in-the-index`).
+    ///
+    /// Reads the hourly span rollups that `/feed/spans` and `eg import
+    /// span-rollups` write. A window merges the buckets of the last `--hours`
+    /// hours, ending at the newest bucket hour in the store. `--range
+    /// BASE..HEAD` compares each signature of HEAD with the one of BASE that
+    /// has the same service, name and code location, so the paths that got
+    /// slower or started failing come first. Each row names where the span
+    /// resolves. Percentiles come from merged histograms, within a factor of
+    /// two. Rows are runtime observations, never verification. Documented in
+    /// `docs/cli/hot-paths.md`.
+    HotPaths {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Only spans of one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only spans whose code path starts with this prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// The window, in hours (1..=2160). Ignored with --range.
+        #[arg(long, default_value_t = query::SPAN_WINDOW_HOURS)]
+        hours: u32,
+        /// The order of the rows.
+        #[arg(long, value_enum, default_value_t = query::HotPathsSort::P95)]
+        sort: query::HotPathsSort,
+        /// Compare two releases: `BASE..HEAD`, two 40-hex revisions.
+        #[arg(long)]
+        range: Option<String>,
+        /// Maximum rows (1..=200; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::HOT_PATHS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
     },
     /// Route a runtime error signature to its likely code owners.
     ///
@@ -7675,6 +7780,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 import_feed_cmd(FeedFormat::Runs, &path, &out)
             }
             ImportSource::Board { path, out } => import_feed_cmd(FeedFormat::Board, &path, &out),
+            ImportSource::SpanRollups { path, repo, out } => {
+                import_feed_cmd(FeedFormat::Spans(repo), &path, &out)
+            }
             ImportSource::Docs {
                 repo_root,
                 root,
@@ -7874,17 +7982,37 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             #[cfg(feature = "embeddings")]
             embed_model,
             raw_literals,
-        } => scan_refresh_cmd(
-            &repo_path,
-            &resolve_data_dir(data_dir.as_deref()),
-            cache.as_deref(),
-            format,
-            #[cfg(feature = "embeddings")]
-            embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
-            raw_literals,
-        ),
+            no_history,
+            watch,
+            poll_interval_ms,
+            settle_polls,
+            max_refreshes,
+        } => {
+            let options = RefreshOptions {
+                repo_path,
+                data_dir: resolve_data_dir(data_dir.as_deref()),
+                cache,
+                #[cfg(feature = "embeddings")]
+                embed,
+                #[cfg(feature = "embeddings")]
+                embed_model,
+                raw_literals,
+                history: !no_history,
+            };
+            if watch {
+                refresh_watch_cmd::refresh_watch_cmd(
+                    &options,
+                    format,
+                    &refresh_watch_cmd::WatchSettings {
+                        poll_interval: std::time::Duration::from_millis(poll_interval_ms),
+                        settle_polls,
+                        max_refreshes,
+                    },
+                )
+            } else {
+                scan_refresh_cmd(&options, format)
+            }
+        }
         #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
         Commands::Reembed {
             data_dir,
@@ -9413,10 +9541,10 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // The plain current-state lookup also reads the retired code
             // nodes; they come from the same store snapshot as the records.
             // A `--graph` file's lines already carry every retired node.
-            let (records, retired_nodes) = match (graph.as_deref(), data_dir.as_deref()) {
+            let (records, retired) = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) if fast_path => (
                     load_symbol_records_from_jsonl(graph_path, &name)?,
-                    Vec::new(),
+                    RetiredCode::default(),
                 ),
                 _ => load_records_with_retired_selected(
                     graph.as_deref(),
@@ -9500,7 +9628,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                             query_symbol_all(
                                 recs,
                                 &records,
-                                &retired_nodes,
+                                &retired,
                                 &name,
                                 format,
                                 &index,
@@ -9551,6 +9679,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             repo,
             package,
             case_insensitive,
+            at_head,
+            all_history,
             format,
         } => {
             // An empty pattern would substring-match every symbol in the
@@ -9560,29 +9690,49 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 eprintln!("error: empty pattern; provide a substring or `*` glob");
                 std::process::exit(1);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // The retired code nodes come from the same store snapshot as the
+            // records, so deleted matches stay searchable over `--data-dir`
+            // too (a `--graph` file's lines already carry them).
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[crate::graph_index::Selector::Whole],
+                true,
+            )?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
-            // This lane always loads the whole corpus and offers no corpus
-            // selector, so the whole record set IS its corpus and the catalog is
-            // authoritative with no cold-reload fallback (issue #117). A package
-            // two repositories held at different times is genuinely ambiguous
-            // for a union answer, so the narrowing `query symbol` applies would
-            // be wrong here.
+            // Corpus-mode selection (issue #585, parity with `query symbol`,
+            // issue #456): HEAD-anchored by default over a scan-history store,
+            // so each live symbol is ONE row at its HEAD version and a symbol
+            // removed before HEAD never reads as live; `--all-history` opts
+            // into the union of every commit snapshot.
+            let (corpus_mode, corpus_mode_source, filtered) =
+                resolve_current_state_corpus(&records, &index, false, at_head, all_history)?;
+            // Package validation runs over the corpus the answer is computed
+            // from (same reasoning as `query symbol`): a package whose only
+            // cross-repository collision is historical is answerable at HEAD.
+            // Liveness is judged over the WHOLE record set for both catalogs.
             if let Some(selector_name) = package.as_deref() {
+                let corpus =
+                    package_catalog_corpus(&records, &index, None, None, filtered.as_deref());
                 let catalog = PackageCatalog::build(&records, &index);
-                // No corpus selector on this lane, so the whole record set IS
-                // the answerable corpus: one catalog serves both verdicts.
-                resolve_package_scope(&catalog, &catalog, selector_name, repo.is_some());
+                let deleted = current_deleted_ids(&records);
+                let answerable = PackageCatalog::build_with_liveness(&corpus, &index, &deleted);
+                resolve_package_scope(&catalog, &answerable, selector_name, repo.is_some());
             }
+            let recs: &[GraphRecord] = filtered.as_deref().unwrap_or(&records);
             query_symbols_matching(
+                recs,
                 &records,
+                &retired,
                 &pattern,
                 case_insensitive,
                 format,
                 &index,
                 selected.as_deref(),
                 package.as_deref(),
+                corpus_mode,
+                corpus_mode_source,
             )
         }
         QuerySubcommand::Who {
@@ -11177,6 +11327,41 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
             query_log_deltas_cmd(&records, &base, &head, repo.as_deref(), embedded_source)
+        }
+        QuerySubcommand::HotPaths {
+            graph,
+            data_dir,
+            repo,
+            under,
+            hours,
+            sort,
+            range,
+            limit,
+            format,
+        } => {
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                // A pinned span resolves at its revision, so read every
+                // version of the code beside the span records.
+                (None, Some(dir)) => load_records_from_db_history_log_retained_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_hot_paths_cmd(
+                &records,
+                selected.as_deref(),
+                under.as_deref(),
+                hours,
+                sort,
+                range.as_deref(),
+                limit,
+                format,
+            )
         }
         QuerySubcommand::ErrorOwners {
             handle,
@@ -13329,9 +13514,12 @@ pub(crate) fn trust_class_for(record: &GraphRecord) -> &'static str {
         // Runtime log-signature observations (issues #319 / #320): a program's
         // own claim about its execution, deterministically parsed but never
         // verified — never source truth or verification evidence.
-        "LogSource" | "ErrorSignature" | "LogEvent" | "LogOccurrenceBucket" => {
-            "runtime_observation"
-        }
+        "LogSource"
+        | "ErrorSignature"
+        | "LogEvent"
+        | "LogOccurrenceBucket"
+        | "SpanSignature"
+        | "SpanBucket" => "runtime_observation",
         _ => "other",
     }
 }
