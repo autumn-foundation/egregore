@@ -2054,19 +2054,17 @@ pub fn cross_file_call_records(
                         call,
                         candidates[0],
                         CallResolution::Resolved,
-                        1,
                         emit_same_file,
                         &mut edges,
                     );
                 }
-                n => {
+                _ => {
                     for candidate in &candidates {
                         record_candidate_edge(
                             path,
                             call,
                             candidate,
                             CallResolution::Ambiguous,
-                            n,
                             emit_same_file,
                             &mut edges,
                         );
@@ -3209,7 +3207,6 @@ fn record_candidate_edge(
     call: &CallSiteFact,
     candidate: &DefinitionFact,
     resolution: CallResolution,
-    candidate_count: usize,
     // Emit same-file (caller, candidate) pairs. `false` for ordinary names:
     // the per-file textual pass already covers those and re-emitting would
     // duplicate stable edge IDs. `true` for trait-dispatch call sites (issue
@@ -3233,8 +3230,13 @@ fn record_candidate_edge(
             "{} calls {} (cross-file, resolved)",
             call.caller_name, candidate.qualified_name
         ),
+        // The candidate count stays out of the summary: adding or removing
+        // one same-named definition anywhere would rewrite every ambiguous
+        // edge to that name, and a delta-encoded history (ADR 0009) would
+        // then repeat them all at that commit. The count is the number of
+        // ambiguous edges from the call site, so it is not lost.
         CallResolution::Ambiguous => format!(
-            "{} calls {} (cross-file, ambiguous: {candidate_count} in-repo candidates)",
+            "{} calls {} (cross-file, ambiguous)",
             call.caller_name, candidate.qualified_name
         ),
         CallResolution::Unresolved => unreachable!("unresolved calls never bind a candidate"),

@@ -28,8 +28,11 @@ pub(crate) fn load_query_records(
 pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
     let jsonl = fs::read_to_string(graph)
         .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
-    crate::adapters::records_from_jsonl(&jsonl)
-        .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))
+    let records = crate::adapters::records_from_jsonl(&jsonl)
+        .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))?;
+    // A delta-encoded `scan-history` graph is read back as every commit's
+    // full state, exactly as a full-copy graph file reads.
+    Ok(crate::history_delta::materialize_in_file_order(records))
 }
 
 /// Loads query records for a targeted lane, using the sidecar index (issue #447)

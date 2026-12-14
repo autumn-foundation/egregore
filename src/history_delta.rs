@@ -1,0 +1,1140 @@
+//! Per-commit delta encoding of `scan-history` graphs.
+//!
+//! A full history replay extracts the whole tree at every commit, but most
+//! records are identical from one commit to the next. A delta-encoded graph
+//! writes a record at a commit only when it differs (temporal provenance
+//! aside) from the record of the same ID at the commit replayed just before,
+//! and lists on the commit's `Commit` node the IDs that disappeared
+//! ([`HistoryDeltaPayload`]). On Egregore's own history this turns about
+//! 527k records per commit into a few thousand.
+//!
+//! Readers keep their per-commit view: [`materialize`] rebuilds every
+//! commit's full state from the deltas, stamping each carried record with the
+//! commit's own temporal metadata, so the result is the graph a full-copy
+//! replay would have written. It is idempotent: a graph that already repeats
+//! every record at every commit (a legacy replay, or one already
+//! materialized) comes back with the same records.
+//!
+//! # Encoding rule
+//!
+//! For a commit `C` replayed right after `B` (`base_commit`), with `S(X)` the
+//! set of records stamped with commit `X` in a full-copy replay, grouped by
+//! stable ID:
+//!
+//! * every group of `S(C)` whose content differs from the group of the same
+//!   ID in `S(B)`, or has no group in `S(B)`, is written stamped with `C`;
+//! * every ID with a group in `S(B)` and none in `S(C)` is listed in `C`'s
+//!   `retired`;
+//! * the first commit of a replay has no base and writes all of `S(C)`.
+//!
+//! Content means the record with its `temporal` and `producer` fields
+//! removed; the replay stamps every record of a commit with that commit's
+//! temporal metadata, so nothing else varies between two identical records.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::ir::{EdgeLabel, GraphRecord, HistoryDeltaPayload, NodeKind, TemporalMetadata};
+
+/// Content fingerprint of one record group: a BLAKE3 hash.
+pub type Fingerprint = [u8; 32];
+
+/// Per-ID content fingerprints of one commit's state.
+pub type DeltaState = HashMap<String, Fingerprint>;
+
+/// The temporal metadata a record carries, if any.
+const fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
+    match record {
+        GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
+            temporal.as_ref()
+        }
+        GraphRecord::Tombstone { .. } => None,
+    }
+}
+
+/// The commit SHA a record is stamped with, if any.
+fn record_commit(record: &GraphRecord) -> Option<&str> {
+    record_temporal(record).map(|temporal| temporal.git_commit.as_str())
+}
+
+/// Whether `record` is a fact a `scan-history` replay writes, and so takes
+/// part in delta inheritance.
+///
+/// Only replay-owned code facts are carried from commit to commit. A record
+/// another producer wrote with a commit stamp (a captured `BenchmarkRun`, a
+/// commit-pinned agent-memory evidence edge, a semantic drift measurement)
+/// describes that one commit and is never copied to later ones, even when
+/// its SHA is a delta-chain commit. The matches have no wildcard arm, so a
+/// new kind or label fails to compile until it is classified.
+fn is_replay_owned(record: &GraphRecord) -> bool {
+    match record {
+        GraphRecord::Node { kind, domain, .. } => {
+            domain.as_deref().is_none_or(|domain| domain == "codegraph")
+                && is_replay_node_kind(*kind)
+        }
+        GraphRecord::Edge { label, .. } => is_replay_edge_label(*label),
+        GraphRecord::Tombstone { .. } => false,
+    }
+}
+
+/// Node kinds a `scan-history` replay writes.
+const fn is_replay_node_kind(kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Repository
+        | NodeKind::File
+        | NodeKind::Module
+        | NodeKind::Symbol
+        | NodeKind::Import
+        | NodeKind::Diagnostic
+        | NodeKind::PanicRiskSite
+        | NodeKind::DebtMarker
+        | NodeKind::UnsafeSite
+        | NodeKind::LintSuppression
+        | NodeKind::DependencyDeclaration
+        | NodeKind::ScanCoverage
+        | NodeKind::HistoryReplayWindow
+        | NodeKind::HistoryReplayTip
+        | NodeKind::Commit
+        | NodeKind::Change => true,
+        NodeKind::SemanticDrift
+        | NodeKind::EmbeddingModel
+        | NodeKind::EmbeddingVector
+        | NodeKind::Observation
+        | NodeKind::Decision
+        | NodeKind::Failure
+        | NodeKind::Verification
+        | NodeKind::CommandEvidence
+        | NodeKind::CommandRun
+        | NodeKind::TestRun
+        | NodeKind::CIStatus
+        | NodeKind::BenchmarkRun
+        | NodeKind::CoverageReport
+        | NodeKind::ProofResult
+        | NodeKind::Task
+        | NodeKind::AcceptanceCriterion
+        | NodeKind::ExternalLink
+        | NodeKind::Product
+        | NodeKind::Project
+        | NodeKind::Plan
+        | NodeKind::GitHubIssue
+        | NodeKind::PR
+        | NodeKind::Review
+        | NodeKind::ExternalIdentity
+        | NodeKind::ReviewStateTransition
+        | NodeKind::LocalTask
+        | NodeKind::Artifact
+        | NodeKind::PatchArtifact
+        | NodeKind::Adr
+        | NodeKind::Prd
+        | NodeKind::PlanDoc
+        | NodeKind::FileEdit
+        | NodeKind::LogSource
+        | NodeKind::ErrorSignature
+        | NodeKind::LogEvent
+        | NodeKind::LogOccurrenceBucket
+        | NodeKind::Agent
+        | NodeKind::AgentSession
+        | NodeKind::AgentRun
+        | NodeKind::AgentTurn
+        | NodeKind::ToolCall
+        | NodeKind::CostUsage
+        | NodeKind::Retraction
+        | NodeKind::PromoteCandidate
+        | NodeKind::PromotionPrompt
+        | NodeKind::PromotionDecision
+        | NodeKind::Preference
+        | NodeKind::WorkflowRule
+        | NodeKind::NamingDecision
+        | NodeKind::Constraint
+        | NodeKind::RetirementReceipt
+        | NodeKind::ReinstatementReceipt => false,
+    }
+}
+
+/// Edge labels a `scan-history` replay writes.
+const fn is_replay_edge_label(label: EdgeLabel) -> bool {
+    match label {
+        EdgeLabel::Contains
+        | EdgeLabel::Defines
+        | EdgeLabel::Imports
+        | EdgeLabel::References
+        | EdgeLabel::Calls
+        | EdgeLabel::Implements
+        | EdgeLabel::Mentions
+        | EdgeLabel::ChangedIn
+        | EdgeLabel::ParentOf
+        | EdgeLabel::Constructs
+        | EdgeLabel::RegistersRoute => true,
+        EdgeLabel::DriftsFrom
+        | EdgeLabel::DriftsPrior
+        | EdgeLabel::MeasuredBy
+        | EdgeLabel::SessionOf
+        | EdgeLabel::AuthoredBy
+        | EdgeLabel::HasEvidence
+        | EdgeLabel::Observes
+        | EdgeLabel::MentionsSymbol
+        | EdgeLabel::TouchedFile
+        | EdgeLabel::ProducedPatch
+        | EdgeLabel::ProducedEvidence
+        | EdgeLabel::ValidatedBy
+        | EdgeLabel::ClosesAcceptanceCriterion
+        | EdgeLabel::OwnedByTask
+        | EdgeLabel::ExternalHandle
+        | EdgeLabel::DependsOn
+        | EdgeLabel::TouchesFile
+        | EdgeLabel::MergedAs
+        | EdgeLabel::ReviewsCommit
+        | EdgeLabel::ReviewedBy
+        | EdgeLabel::RequestedReviewFrom
+        | EdgeLabel::TransitionsReview
+        | EdgeLabel::FailedOn
+        | EdgeLabel::ExplainsChange
+        | EdgeLabel::ReferencesTask
+        | EdgeLabel::Contradicts
+        | EdgeLabel::Supersedes
+        | EdgeLabel::ProposedBy
+        | EdgeLabel::PromptedFor
+        | EdgeLabel::DecidedOn
+        | EdgeLabel::MaterializedAs
+        | EdgeLabel::RevokedBy
+        | EdgeLabel::ScopedToRepo
+        | EdgeLabel::RelatesTo
+        | EdgeLabel::FingerprintedAs
+        | EdgeLabel::CapturedFrom
+        | EdgeLabel::Aggregates
+        | EdgeLabel::FrameResolvesTo
+        | EdgeLabel::EmittedDuring => false,
+    }
+}
+
+/// Serialized content of a record: the record without its `temporal` and
+/// `producer` fields.
+fn content_json(record: &GraphRecord) -> String {
+    let mut stripped = record.clone();
+    match &mut stripped {
+        GraphRecord::Node {
+            temporal, producer, ..
+        }
+        | GraphRecord::Edge {
+            temporal, producer, ..
+        } => {
+            *temporal = None;
+            *producer = None;
+        }
+        GraphRecord::Tombstone { producer, .. } => *producer = None,
+    }
+    // Serializing a `GraphRecord` cannot fail: every field is a plain
+    // string, number, or nested struct of them, with no non-string map keys.
+    serde_json::to_string(&stripped).unwrap_or_default()
+}
+
+/// Fingerprint of a group of records that share one stable ID. Independent
+/// of the order the group's records arrive in.
+fn group_fingerprint<'a>(records: impl Iterator<Item = &'a GraphRecord>) -> Fingerprint {
+    let mut lines: Vec<String> = records.map(content_json).collect();
+    lines.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    for line in &lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Encodes a replay commit by commit (see the module docs for the rule).
+///
+/// Feed it each commit's records in replay order. It keeps one fingerprint
+/// per stable ID of the previous commit, so its memory tracks one tree, not
+/// the history.
+#[derive(Debug, Default)]
+pub struct DeltaEncoder {
+    previous: Option<(String, DeltaState)>,
+}
+
+impl DeltaEncoder {
+    /// An encoder for a replay's first commit, which has no base.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An encoder that continues a replay whose last commit was `base_sha`
+    /// with state `state` (a resumed replay).
+    #[must_use]
+    pub const fn resume(base_sha: String, state: DeltaState) -> Self {
+        Self {
+            previous: Some((base_sha, state)),
+        }
+    }
+
+    /// Encodes one commit. `records` holds everything the replay produced
+    /// for the commit; records not stamped with `sha` pass through untouched
+    /// and are not part of the delta. The commit's `Commit` node gets the
+    /// [`HistoryDeltaPayload`]. Output order is input order, minus the
+    /// records the delta leaves out.
+    ///
+    /// A batch with no `Commit` node stamped with `sha` cannot carry a
+    /// delta marker, so it is passed through whole and the next commit
+    /// starts a new chain with no base.
+    pub fn encode_commit(&mut self, sha: &str, records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+        let commit_index = records.iter().position(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::Commit,
+                    ..
+                }
+            ) && record_commit(record) == Some(sha)
+        });
+        let Some(commit_index) = commit_index else {
+            self.previous = None;
+            return records;
+        };
+
+        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, record) in records.iter().enumerate() {
+            if record_commit(record) == Some(sha) {
+                groups.entry(record.id()).or_default().push(index);
+            }
+        }
+        let mut state: DeltaState = HashMap::with_capacity(groups.len());
+        let mut keep = vec![true; records.len()];
+        let (base_commit, previous_state) = match self.previous.take() {
+            Some((base, state)) => (Some(base), state),
+            None => (None, DeltaState::new()),
+        };
+        for (id, indices) in &groups {
+            let fingerprint = group_fingerprint(indices.iter().map(|&index| &records[index]));
+            if previous_state.get(*id) == Some(&fingerprint) {
+                for &index in indices {
+                    keep[index] = false;
+                }
+            }
+            state.insert((*id).to_owned(), fingerprint);
+        }
+        let mut retired: Vec<String> = previous_state
+            .into_keys()
+            .filter(|id| !state.contains_key(id))
+            .collect();
+        retired.sort_unstable();
+        // The commit node's ID names its SHA, so it is never unchanged; keep
+        // it unconditionally anyway, since it carries the marker.
+        keep[commit_index] = true;
+
+        let payload = HistoryDeltaPayload {
+            base_commit,
+            retired,
+        };
+        let encoded = records
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| keep[*index])
+            .map(|(index, record)| {
+                if index == commit_index {
+                    record.with_history_delta(payload.clone())
+                } else {
+                    record
+                }
+            })
+            .collect();
+        self.previous = Some((sha.to_owned(), state));
+        encoded
+    }
+}
+
+/// One delta-encoded commit found in a graph.
+#[derive(Debug)]
+struct ChainNode {
+    repository: String,
+    sha: String,
+    base: Option<String>,
+    retired: Vec<String>,
+    temporal: TemporalMetadata,
+}
+
+/// The delta chains of a graph: every delta-marked `Commit` node, its base
+/// link, and the records stamped with it.
+#[derive(Debug)]
+struct Chains {
+    nodes: Vec<ChainNode>,
+    /// Parent chain node (the base commit's node) of each node.
+    parent: Vec<Option<usize>>,
+    /// Records routed to each node, by index into the graph.
+    routed: Vec<Vec<usize>>,
+    /// Whether each record of the graph was routed to some node.
+    is_routed: Vec<bool>,
+}
+
+impl Chains {
+    /// Finds the delta chains of `records`; `None` when no `Commit` node
+    /// carries a delta marker.
+    fn build(records: &[GraphRecord]) -> Option<Self> {
+        if !records
+            .iter()
+            .any(|record| record.history_delta().is_some())
+        {
+            return None;
+        }
+        // Commit node ID → owning repository, from `Repository CONTAINS
+        // Commit` edges.
+        let commit_ids: HashSet<&str> = records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    GraphRecord::Node {
+                        kind: NodeKind::Commit,
+                        ..
+                    }
+                )
+            })
+            .map(GraphRecord::id)
+            .collect();
+        let mut repository_of_commit: HashMap<&str, &str> = HashMap::new();
+        for record in records {
+            if let GraphRecord::Edge {
+                label: EdgeLabel::Contains,
+                source,
+                target,
+                ..
+            } = record
+                && commit_ids.contains(target.as_str())
+            {
+                repository_of_commit.insert(target.as_str(), source.as_str());
+            }
+        }
+
+        // One node per (repository, sha); a later marker wins, as a later
+        // write does in a store.
+        let mut by_key: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut nodes: Vec<ChainNode> = Vec::new();
+        for record in records {
+            let (Some(delta), Some(temporal)) = (record.history_delta(), record_temporal(record))
+            else {
+                continue;
+            };
+            let repository = repository_of_commit
+                .get(record.id())
+                .copied()
+                .unwrap_or_default()
+                .to_owned();
+            let node = ChainNode {
+                repository: repository.clone(),
+                sha: temporal.git_commit.clone(),
+                base: delta.base_commit.clone(),
+                retired: delta.retired.clone(),
+                temporal: temporal.clone(),
+            };
+            match by_key.entry((repository, temporal.git_commit.clone())) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(nodes.len());
+                    nodes.push(node);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    nodes[*entry.get()] = node;
+                }
+            }
+        }
+        let parent: Vec<Option<usize>> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                node.base
+                    .as_ref()
+                    .and_then(|base| by_key.get(&(node.repository.clone(), base.clone())))
+                    .copied()
+                    .filter(|&parent| parent != index)
+            })
+            .collect();
+
+        let (routed, is_routed) = route_records(records, &nodes);
+        Some(Self {
+            nodes,
+            parent,
+            routed,
+            is_routed,
+        })
+    }
+
+    /// Applies node `node`'s delta to `state` (ID → record indices).
+    fn apply<'a>(
+        &self,
+        node: usize,
+        records: &'a [GraphRecord],
+        state: &mut HashMap<&'a str, Vec<usize>>,
+    ) {
+        for id in &self.nodes[node].retired {
+            state.remove(id.as_str());
+        }
+        let mut upserts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for &index in &self.routed[node] {
+            upserts.entry(records[index].id()).or_default().push(index);
+        }
+        state.extend(upserts);
+    }
+
+    /// Children of every node, in node order.
+    fn children(&self) -> Vec<Vec<usize>> {
+        let mut children = vec![Vec::new(); self.nodes.len()];
+        for (node, parent) in self.parent.iter().enumerate() {
+            if let Some(parent) = parent {
+                children[*parent].push(node);
+            }
+        }
+        children
+    }
+
+    /// The path from a root to `node`, root first; `None` when the base
+    /// links loop.
+    fn path_to(&self, node: usize) -> Option<Vec<usize>> {
+        let mut path = vec![node];
+        let mut seen = HashSet::from([node]);
+        let mut current = node;
+        while let Some(parent) = self.parent[current] {
+            if !seen.insert(parent) {
+                return None;
+            }
+            path.push(parent);
+            current = parent;
+        }
+        path.reverse();
+        Some(path)
+    }
+}
+
+/// Routes each replay-owned record stamped with a chain SHA to that SHA's
+/// node(s); returns the records of each node and whether each record was
+/// routed.
+///
+/// When another repository in the graph has a `Commit` node at a chain SHA
+/// (a second delta chain, or a legacy full-copy replay with no marker), a
+/// record goes only to the chain of the repository that owns it; a record
+/// owned by a repository with no chain node at that SHA is left as stored.
+fn route_records(records: &[GraphRecord], nodes: &[ChainNode]) -> (Vec<Vec<usize>>, Vec<bool>) {
+    let mut nodes_by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        nodes_by_sha
+            .entry(node.sha.as_str())
+            .or_default()
+            .push(index);
+    }
+    let shared = nodes_by_sha.values().any(|nodes| nodes.len() > 1)
+        || shares_sha_with_unmarked_commit(records, &nodes_by_sha);
+    let owners = if shared {
+        record_owners(records)
+    } else {
+        HashMap::new()
+    };
+    let mut routed = vec![Vec::new(); nodes.len()];
+    let mut is_routed = vec![false; records.len()];
+    for (index, record) in records.iter().enumerate() {
+        let Some(sha) = record_commit(record) else {
+            continue;
+        };
+        let Some(candidates) = nodes_by_sha.get(sha) else {
+            continue;
+        };
+        if !is_replay_owned(record) {
+            continue;
+        }
+        // Owned by a known repository: only that repository's chain node,
+        // and none when it has no chain node at this SHA. No single owner
+        // (or ownership not needed): every candidate.
+        let targets: Vec<usize> = owners.get(record.id()).map_or_else(
+            || candidates.clone(),
+            |owner| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|&node| nodes[node].repository == *owner)
+                    .collect()
+            },
+        );
+        if targets.is_empty() {
+            continue;
+        }
+        is_routed[index] = true;
+        for node in targets {
+            routed[node].push(index);
+        }
+    }
+    (routed, is_routed)
+}
+
+/// Whether some `Commit` node at a chain SHA carries no delta marker: a
+/// repository whose replay of that commit is not part of any chain.
+fn shares_sha_with_unmarked_commit(
+    records: &[GraphRecord],
+    nodes_by_sha: &HashMap<&str, Vec<usize>>,
+) -> bool {
+    let marked: HashSet<&str> = records
+        .iter()
+        .filter(|record| record.history_delta().is_some())
+        .map(GraphRecord::id)
+        .collect();
+    records.iter().any(|record| {
+        matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Commit,
+                ..
+            }
+        ) && !marked.contains(record.id())
+            && record_commit(record).is_some_and(|sha| nodes_by_sha.contains_key(sha))
+    })
+}
+
+/// Owning repository of each record, by undirected reachability over edges
+/// from each `Repository` node. Only needed when two repositories in one
+/// graph share a commit SHA; a record reachable from several repositories
+/// (or none) gets no owner and is routed to every candidate.
+fn record_owners(records: &[GraphRecord]) -> HashMap<String, String> {
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for record in records {
+        match record {
+            GraphRecord::Node {
+                id,
+                kind: NodeKind::Repository,
+                ..
+            } => roots.push(id.as_str()),
+            GraphRecord::Edge {
+                id, source, target, ..
+            } => {
+                for (from, to) in [
+                    (id.as_str(), source.as_str()),
+                    (id.as_str(), target.as_str()),
+                    (source.as_str(), id.as_str()),
+                    (target.as_str(), id.as_str()),
+                ] {
+                    adjacency.entry(from).or_default().push(to);
+                }
+            }
+            GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => {}
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    let root_set: HashSet<&str> = roots.iter().copied().collect();
+    let mut owner: HashMap<String, String> = HashMap::new();
+    let mut contested: HashSet<String> = HashSet::new();
+    for root in roots {
+        let mut seen: HashSet<&str> = HashSet::from([root]);
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match owner.get(id) {
+                Some(existing) if existing != root => {
+                    contested.insert(id.to_owned());
+                }
+                Some(_) => {}
+                None => {
+                    owner.insert(id.to_owned(), root.to_owned());
+                }
+            }
+            if let Some(neighbors) = adjacency.get(id) {
+                for &next in neighbors {
+                    // Another repository's node bounds this one's walk.
+                    if !root_set.contains(next) && seen.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+    }
+    for id in contested {
+        owner.remove(&id);
+    }
+    owner
+}
+
+/// Rebuilds every commit's full state from a delta-encoded graph.
+///
+/// Each record routed to a delta chain is emitted once per commit it is
+/// part of, stamped with that commit's temporal metadata, in place of the
+/// one stored copy; every other record passes through unchanged. A graph
+/// with no delta-marked `Commit` node is returned as is.
+#[must_use]
+pub fn materialize(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    let Some(chains) = Chains::build(&records) else {
+        return records;
+    };
+    let children = chains.children();
+    // Commits each routed record is part of, in visit order.
+    let mut copies: Vec<Vec<u32>> = vec![Vec::new(); records.len()];
+    let mut visited = vec![false; chains.nodes.len()];
+    let roots: Vec<usize> = (0..chains.nodes.len())
+        .filter(|&node| chains.parent[node].is_none())
+        .collect();
+    for root in roots {
+        // Depth-first; a node with several children hands each a copy of
+        // its state (only after a rewritten history shares a prefix).
+        let mut stack: Vec<(usize, HashMap<&str, Vec<usize>>)> = vec![(root, HashMap::new())];
+        while let Some((node, mut state)) = stack.pop() {
+            visited[node] = true;
+            chains.apply(node, &records, &mut state);
+            let node_tag = u32::try_from(node).unwrap_or(u32::MAX);
+            for indices in state.values() {
+                for &index in indices {
+                    copies[index].push(node_tag);
+                }
+            }
+            let kids = &children[node];
+            if let Some((last, rest)) = kids.split_last() {
+                for &kid in rest {
+                    stack.push((kid, state.clone()));
+                }
+                stack.push((*last, state));
+            }
+        }
+    }
+    // Records of nodes no root reaches (a base loop) stay as stored.
+    let mut output = Vec::with_capacity(records.len());
+    for (index, record) in records.into_iter().enumerate() {
+        let tags = &copies[index];
+        if !chains.is_routed[index] || tags.is_empty() {
+            output.push(record);
+            continue;
+        }
+        if tags
+            .iter()
+            .any(|&tag| !visited.get(tag as usize).copied().unwrap_or(false))
+        {
+            output.push(record);
+            continue;
+        }
+        let (last, rest) = tags.split_last().unwrap_or((&tags[0], &[]));
+        for &tag in rest {
+            output.push(
+                record
+                    .clone()
+                    .with_temporal(chains.nodes[tag as usize].temporal.clone()),
+            );
+        }
+        output.push(record.with_temporal(chains.nodes[*last as usize].temporal.clone()));
+    }
+    output
+}
+
+/// [`materialize`], in canonical graph-file order.
+///
+/// When anything was rebuilt, the records are sorted by their serialized
+/// line: the order a full-copy `scan-history` file read back in. A graph
+/// with no delta marker is returned as is, in its own order.
+#[must_use]
+pub fn materialize_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    if !records
+        .iter()
+        .any(|record| record.history_delta().is_some())
+    {
+        return records;
+    }
+    let mut keyed: Vec<(String, GraphRecord)> = materialize(records)
+        .into_iter()
+        .map(|record| (serde_json::to_string(&record).unwrap_or_default(), record))
+        .collect();
+    keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    keyed.into_iter().map(|(_, record)| record).collect()
+}
+
+/// [`materialize`] for a store read.
+///
+/// Every rebuilt chain record is put in canonical graph-file order (sorted
+/// by serialized line), nodes where the first chain node stood and edges
+/// where the first chain edge stood, while every other record keeps its
+/// place. A lane that breaks ties by input
+/// order therefore picks among a commit's copies exactly as it does over the
+/// `--graph` file, so the two transports agree. A graph with no delta marker
+/// is returned as is.
+#[must_use]
+pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    let chain_shas: HashSet<String> = records
+        .iter()
+        .filter(|record| record.history_delta().is_some())
+        .filter_map(|record| record_commit(record).map(str::to_owned))
+        .collect();
+    if chain_shas.is_empty() {
+        return records;
+    }
+    let materialized = materialize(records);
+    let is_chain =
+        |record: &GraphRecord| record_commit(record).is_some_and(|sha| chain_shas.contains(sha));
+    let sorted = |records: Vec<GraphRecord>| {
+        let mut keyed: Vec<(String, GraphRecord)> = records
+            .into_iter()
+            .map(|record| (serde_json::to_string(&record).unwrap_or_default(), record))
+            .collect();
+        keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        keyed.into_iter().map(|(_, record)| record)
+    };
+    let mut chain_nodes = Vec::new();
+    let mut chain_edges = Vec::new();
+    // Slot markers: where the sorted chain nodes / edges go.
+    let mut layout: Vec<Option<GraphRecord>> = Vec::with_capacity(materialized.len());
+    let (mut node_slot, mut edge_slot) = (None, None);
+    for record in materialized {
+        if is_chain(&record) {
+            if matches!(record, GraphRecord::Edge { .. }) {
+                edge_slot.get_or_insert(layout.len());
+                if edge_slot == Some(layout.len()) {
+                    layout.push(None);
+                }
+                chain_edges.push(record);
+            } else {
+                node_slot.get_or_insert(layout.len());
+                if node_slot == Some(layout.len()) {
+                    layout.push(None);
+                }
+                chain_nodes.push(record);
+            }
+        } else {
+            layout.push(Some(record));
+        }
+    }
+    let mut chain_nodes = Some(sorted(chain_nodes));
+    let mut chain_edges = Some(sorted(chain_edges));
+    let mut output = Vec::with_capacity(layout.len());
+    for (slot, record) in layout.into_iter().enumerate() {
+        match record {
+            Some(record) => output.push(record),
+            None if Some(slot) == node_slot => {
+                output.extend(chain_nodes.take().into_iter().flatten());
+            }
+            None => output.extend(chain_edges.take().into_iter().flatten()),
+        }
+    }
+    output
+}
+
+/// The encoder state at `tip_sha` of `repository_id`'s delta chain.
+///
+/// For resuming a replay: the content fingerprint of every record group the
+/// commit's full state holds. `None` when the graph has no delta chain
+/// node for that commit (a legacy full-copy graph): a resume then starts a
+/// new chain.
+#[must_use]
+pub fn chain_state_at(
+    records: &[GraphRecord],
+    repository_id: &str,
+    tip_sha: &str,
+) -> Option<DeltaState> {
+    let chains = Chains::build(records)?;
+    let node = chains
+        .nodes
+        .iter()
+        .position(|node| node.sha == tip_sha && node.repository == repository_id)?;
+    let path = chains.path_to(node)?;
+    let mut state: HashMap<&str, Vec<usize>> = HashMap::new();
+    for node in path {
+        chains.apply(node, records, &mut state);
+    }
+    Some(
+        state
+            .into_iter()
+            .map(|(id, indices)| {
+                (
+                    id.to_owned(),
+                    group_fingerprint(indices.iter().map(|&index| &records[index])),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Delta-encodes the commits `new_commits` (in replay order) of a resumed
+/// replay whose prior part ends at `tip_sha`.
+///
+/// `records` holds the prior graph plus every record of the new commits as a
+/// full-copy replay wrote them. When the prior graph is delta-encoded the
+/// first new commit is encoded against the tip's state; otherwise (a legacy
+/// full-copy frontier) the new commits start a chain of their own.
+#[must_use]
+pub fn encode_resumed(
+    records: Vec<GraphRecord>,
+    repository_id: &str,
+    tip_sha: &str,
+    new_commits: &[String],
+) -> Vec<GraphRecord> {
+    if new_commits.is_empty() {
+        return records;
+    }
+    let mut encoder = chain_state_at(&records, repository_id, tip_sha)
+        .map_or_else(DeltaEncoder::new, |state| {
+            DeltaEncoder::resume(tip_sha.to_owned(), state)
+        });
+    let new: HashSet<&str> = new_commits.iter().map(String::as_str).collect();
+    let mut kept: Vec<GraphRecord> = Vec::with_capacity(records.len());
+    let mut by_commit: HashMap<String, Vec<GraphRecord>> = HashMap::new();
+    for record in records {
+        match record_commit(&record) {
+            Some(sha) if new.contains(sha) => {
+                by_commit.entry(sha.to_owned()).or_default().push(record);
+            }
+            _ => kept.push(record),
+        }
+    }
+    for sha in new_commits {
+        let batch = by_commit.remove(sha).unwrap_or_default();
+        kept.extend(encoder.encode_commit(sha, batch));
+    }
+    kept
+}
+
+/// One chain node of a [`DeltaChainIndex`] (a commit SHA with the base it
+/// was encoded against): its parent, root, and depth.
+#[derive(Debug, Clone)]
+struct IndexNode {
+    parent: Option<usize>,
+    root: usize,
+    depth: usize,
+}
+
+/// The chain structure of a [`DeltaChainIndex`], rebuilt after a
+/// registration.
+#[derive(Debug, Default)]
+struct IndexGraph {
+    nodes: Vec<IndexNode>,
+    by_sha: HashMap<String, Vec<usize>>,
+    /// Record ID → chain nodes whose marker retired it.
+    retired_at: HashMap<String, Vec<usize>>,
+    /// Whether any node is the parent of two others.
+    branched: bool,
+}
+
+impl IndexGraph {
+    /// Builds the chain nodes from every registered marker.
+    ///
+    /// Markers are grouped by `(sha, base_commit)`. Two repositories that
+    /// replayed the same SHA against the same base share one chain node;
+    /// their retirement lists are unioned, which is safe because record IDs
+    /// are minted per repository, so neither list can name the other's
+    /// records. Two repositories that replayed one SHA against different
+    /// bases (different replay windows) get one node each. A node's parent
+    /// is the node at its base SHA with the longest ancestry: every shorter
+    /// window's chain is a suffix of it.
+    fn build(markers: &HashMap<String, (String, HistoryDeltaPayload)>) -> Self {
+        let mut groups: BTreeMap<(&str, Option<&str>), Vec<&HistoryDeltaPayload>> = BTreeMap::new();
+        for (sha, payload) in markers.values() {
+            groups
+                .entry((sha.as_str(), payload.base_commit.as_deref()))
+                .or_default()
+                .push(payload);
+        }
+        let mut graph = Self::default();
+        let mut bases: Vec<Option<&str>> = Vec::with_capacity(groups.len());
+        for (index, ((sha, base), payloads)) in groups.iter().enumerate() {
+            graph.nodes.push(IndexNode {
+                parent: None,
+                root: index,
+                depth: 0,
+            });
+            bases.push(*base);
+            graph
+                .by_sha
+                .entry((*sha).to_owned())
+                .or_default()
+                .push(index);
+            for payload in payloads {
+                for id in &payload.retired {
+                    let at = graph.retired_at.entry(id.clone()).or_default();
+                    if !at.contains(&index) {
+                        at.push(index);
+                    }
+                }
+            }
+        }
+        graph.link_parents(&bases);
+        graph
+    }
+
+    /// Picks every node's parent and computes depths and roots, without
+    /// recursion (a chain can be thousands of commits long). A base link
+    /// that loops back onto the walk is ignored, so the loop entry becomes
+    /// a root.
+    fn link_parents(&mut self, bases: &[Option<&str>]) {
+        const UNSEEN: u8 = 0;
+        const ACTIVE: u8 = 1;
+        const DONE: u8 = 2;
+        let count = self.nodes.len();
+        let mut state = vec![UNSEEN; count];
+        let candidates = |node: usize| -> Vec<usize> {
+            bases[node]
+                .and_then(|base| self.by_sha.get(base))
+                .map(|nodes| nodes.iter().copied().filter(|&n| n != node).collect())
+                .unwrap_or_default()
+        };
+        let mut parents: Vec<Option<usize>> = vec![None; count];
+        let mut depths = vec![0usize; count];
+        for start in 0..count {
+            if state[start] != UNSEEN {
+                continue;
+            }
+            let mut stack = vec![start];
+            state[start] = ACTIVE;
+            while let Some(&node) = stack.last() {
+                let options = candidates(node);
+                if let Some(&next) = options.iter().find(|&&n| state[n] == UNSEEN) {
+                    state[next] = ACTIVE;
+                    stack.push(next);
+                    continue;
+                }
+                // Deepest finished candidate; ties go to the lower index,
+                // which is the BTreeMap order of `(sha, base)`.
+                let parent = options
+                    .iter()
+                    .copied()
+                    .filter(|&n| state[n] == DONE)
+                    .max_by(|&a, &b| depths[a].cmp(&depths[b]).then(b.cmp(&a)));
+                parents[node] = parent;
+                depths[node] = parent.map_or(0, |p| depths[p] + 1);
+                state[node] = DONE;
+                stack.pop();
+            }
+        }
+        // Parents are strictly shallower, so a pass in depth order sees
+        // every parent's root before its children.
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|&node| depths[node]);
+        let mut children = vec![0usize; count];
+        for node in order {
+            let root = parents[node].map_or(node, |parent| self.nodes[parent].root);
+            if let Some(parent) = parents[node] {
+                children[parent] += 1;
+            }
+            let entry = &mut self.nodes[node];
+            entry.parent = parents[node];
+            entry.depth = depths[node];
+            entry.root = root;
+        }
+        self.branched = children.iter().any(|&count| count > 1);
+    }
+
+    /// Whether `ancestor` is `node` or one of its parents.
+    fn is_ancestor(&self, ancestor: usize, node: usize) -> bool {
+        let (ancestor_node, at) = (&self.nodes[ancestor], &self.nodes[node]);
+        if ancestor_node.root != at.root || ancestor_node.depth > at.depth {
+            return false;
+        }
+        if !self.branched {
+            return true;
+        }
+        let mut current = node;
+        while self.nodes[current].depth > ancestor_node.depth {
+            match self.nodes[current].parent {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        current == ancestor
+    }
+
+    /// The version live at chain node `at`, among `versions`.
+    fn live_at<'a>(&self, record_id: &str, at: usize, versions: &[&'a str]) -> Option<&'a str> {
+        let (live, live_depth) = versions
+            .iter()
+            .filter_map(|&sha| {
+                self.by_sha.get(sha).and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .copied()
+                        .filter(|&node| self.is_ancestor(node, at))
+                        .map(|node| self.nodes[node].depth)
+                        .max()
+                        .map(|depth| (sha, depth))
+                })
+            })
+            .max_by_key(|(_, depth)| *depth)?;
+        let retired_since = self.retired_at.get(record_id).is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|&node| self.nodes[node].depth > live_depth && self.is_ancestor(node, at))
+        });
+        (!retired_since).then_some(live)
+    }
+}
+
+/// Delta-chain lookups for a store that ingests a delta-encoded graph.
+///
+/// An edge stamped with commit `C` links to its endpoints' versions live at
+/// `C`. In a delta-encoded graph an endpoint that did not change at `C` has
+/// no version stamped `C`; its live version is the one written at the
+/// nearest earlier commit of the chain, unless the endpoint was retired in
+/// between. [`Self::live_version_at`] finds it.
+///
+/// Markers are registered per `Commit` node, so two repositories that share
+/// a SHA (a fork and its upstream) keep their own markers; see
+/// [`IndexGraph::build`] for how their chains are combined.
+#[derive(Debug, Default)]
+pub struct DeltaChainIndex {
+    /// Each registered `Commit` node's SHA and marker, by node record ID.
+    markers: HashMap<String, (String, HistoryDeltaPayload)>,
+    /// Chain structure, rebuilt after a registration.
+    graph: std::sync::Mutex<Option<IndexGraph>>,
+}
+
+impl DeltaChainIndex {
+    /// Registers the marker of `Commit` node `commit_id` (stamped with
+    /// `sha`), replacing an earlier marker of the same node.
+    pub fn register(&mut self, commit_id: &str, sha: &str, payload: &HistoryDeltaPayload) {
+        self.markers
+            .insert(commit_id.to_owned(), (sha.to_owned(), payload.clone()));
+        *self
+            .graph
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Whether no commit is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.markers.is_empty()
+    }
+
+    /// The commit, among `version_shas` (the commits `record_id` has a
+    /// stored version at), whose version is live at `commit`: the nearest
+    /// one at or before `commit` on its chain, with no retirement of
+    /// `record_id` in between. `None` when `commit` is not a registered
+    /// chain commit, no version is live there, or two chains through
+    /// `commit` disagree on the live version.
+    pub fn live_version_at<'a>(
+        &self,
+        record_id: &str,
+        commit: &str,
+        version_shas: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        let versions: Vec<&'a str> = version_shas.into_iter().collect();
+        let mut cache = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let graph = cache.get_or_insert_with(|| IndexGraph::build(&self.markers));
+        let mut live: Option<&'a str> = None;
+        for &at in graph.by_sha.get(commit)? {
+            if let Some(found) = graph.live_at(record_id, at, &versions) {
+                if live.is_some_and(|existing| existing != found) {
+                    return None;
+                }
+                live = Some(found);
+            }
+        }
+        drop(cache);
+        live
+    }
+}
+
+/// The IDs `materialize` would list as present at each delta-chain commit,
+/// keyed by commit SHA. Test and diagnostic helper.
+#[cfg(test)]
+fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut by_commit: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for record in records {
+        if let Some(sha) = record_commit(record) {
+            by_commit
+                .entry(sha.to_owned())
+                .or_default()
+                .insert(record.id().to_owned());
+        }
+    }
+    by_commit
+}
+
+#[cfg(test)]
+mod tests;

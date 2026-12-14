@@ -200,6 +200,7 @@ impl InternEstimator {
                 scan_coverage,
                 history_replay_window,
                 history_replay_tip,
+                history_delta,
                 embedding_model,
                 text,
                 decision_text,
@@ -415,6 +416,7 @@ impl InternEstimator {
                 insert_json(values, scan_coverage.as_deref());
                 insert_json(values, history_replay_window.as_deref());
                 insert_json(values, history_replay_tip.as_ref());
+                insert_json(values, history_delta.as_ref());
                 insert_json(values, embedding_model.as_deref());
                 insert_json(values, body_handle.as_deref());
                 insert_json(values, route.as_ref());
