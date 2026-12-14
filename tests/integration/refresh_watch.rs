@@ -231,6 +231,94 @@ fn init_on_a_dirty_tree_answers_the_working_tree() {
     assert_live_beta_on_line(&repo, &data_dir, 4);
 }
 
+#[test]
+fn a_symbol_committed_then_deleted_uncommitted_is_not_live_after_refresh() {
+    // Regression (PR #602 review, round 4): a commit adds `beta`, then an
+    // uncommitted edit removes it again, all between two refreshes. The
+    // catch-up stores `beta` stamped at HEAD and the file cache never held
+    // it, so nothing retired it and it answered as live.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    refresh_json(&repo, &data_dir, &[]);
+    commit_file(
+        &repo,
+        "lib.rs",
+        "pub fn alpha() {}\npub fn beta() {}\n",
+        "two",
+    );
+    commit_file(&repo, "extra.rs", "pub fn gamma() {}\n", "three");
+    std::fs::write(repo.join("lib.rs"), "pub fn alpha() {}\n").expect("edit");
+    std::fs::remove_file(repo.join("extra.rs")).expect("remove");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "advanced", "{report}");
+    assert_no_live_symbol(&repo, &data_dir, "beta");
+    assert_no_live_symbol(&repo, &data_dir, "gamma");
+
+    // Restoring the committed state brings both back as live rows.
+    git(&repo, &["checkout", "--", "."]);
+    refresh_json(&repo, &data_dir, &[]);
+    assert_live_beta_on_line(&repo, &data_dir, 2);
+    assert!(
+        !live_symbol_rows(&repo, &data_dir, "gamma").is_empty(),
+        "gamma is back in the working tree"
+    );
+}
+
+#[test]
+fn init_on_a_tree_that_deleted_a_committed_symbol_keeps_it_deleted() {
+    // The same gap in `eg init`: history stamps `beta` at HEAD, the working
+    // tree no longer has it.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    commit_file(
+        &repo,
+        "lib.rs",
+        "pub fn alpha() {}\npub fn beta() {}\n",
+        "two",
+    );
+    std::fs::write(repo.join("lib.rs"), "pub fn alpha() {}\n").expect("edit");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    assert_no_live_symbol(&repo, &data_dir, "beta");
+    assert!(
+        !live_symbol_rows(&repo, &data_dir, "alpha").is_empty(),
+        "alpha is still live"
+    );
+}
+
+fn symbol_rows(repo: &Path, data_dir: &Path, name: &str) -> Vec<Value> {
+    let output = eg()
+        .current_dir(repo)
+        .args(["query", "symbol", name, "--format", "json", "--data-dir"])
+        .arg(data_dir)
+        .output()
+        .expect("query runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn live_symbol_rows(repo: &Path, data_dir: &Path, name: &str) -> Vec<Value> {
+    symbol_rows(repo, data_dir, name)
+        .into_iter()
+        .filter(|row| row["status"] != "deleted" && row.get("name").is_some())
+        .collect()
+}
+
+fn assert_no_live_symbol(repo: &Path, data_dir: &Path, name: &str) {
+    let rows = symbol_rows(repo, data_dir, name);
+    let live = live_symbol_rows(repo, data_dir, name);
+    assert!(live.is_empty(), "{name} must not answer as live: {rows:?}");
+    assert!(
+        rows.iter().any(|row| row["status"] == "deleted"),
+        "{name} stays searchable as a deleted row: {rows:?}"
+    );
+}
+
 fn assert_live_beta_on_line(repo: &Path, data_dir: &Path, start_line: u64) {
     let output = eg()
         .current_dir(repo)

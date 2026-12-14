@@ -489,7 +489,17 @@ fn run_tree_ingest_stage(
     // default — the in-process equivalent of
     // `eg ingest <tree> --adapter embedded --data-dir <dir> --embed`.
     eprintln!("init: ingesting repository tree…");
-    match ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan) {
+    let history_ingested = stages
+        .iter()
+        .any(|stage| stage.name == "ingest_history" && stage.status == StageStatus::Completed);
+    let retired = if history_ingested {
+        retire_head_stale_into_tree(tree_jsonl, data_dir)
+    } else {
+        Ok(0)
+    };
+    let ingested =
+        retired.and_then(|_| ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan));
+    match ingested {
         Ok(outcome) => {
             stages.push(StageReport::completed_ingest(
                 "ingest_tree",
@@ -520,6 +530,63 @@ fn run_tree_ingest_stage(
         }
     }
     Ok(())
+}
+
+/// Appends to the tree batch a tombstone for every record the history batch
+/// stamped at HEAD that the scanned working tree no longer has (a symbol or
+/// file a commit added and an uncommitted edit removed), so the HEAD-anchored
+/// view answers the working tree. See
+/// [`crate::incremental::head_stale_tombstones`]; `eg refresh` applies the
+/// same rule. A clean tree equals HEAD, so only a dirty one is checked (and
+/// pays the store read). Answers how many tombstones were appended.
+#[cfg(feature = "embedded-aletheiadb")]
+fn retire_head_stale_into_tree(tree_jsonl: &Path, data_dir: &Path) -> Result<usize> {
+    use std::io::Write as _;
+    let jsonl = fs::read_to_string(tree_jsonl)
+        .with_context(|| format!("failed to read graph JSONL from {}", tree_jsonl.display()))?;
+    let tree_records = records_from_jsonl(&jsonl).context("failed to parse graph JSONL")?;
+    let Some((repository_id, head_sha)) = tree_records.iter().find_map(|record| match record {
+        GraphRecord::Node {
+            id,
+            kind: NodeKind::Repository,
+            source_snapshot: Some(snapshot),
+            ..
+        } if snapshot.dirty => match &snapshot.head {
+            crate::ir::SnapshotHead::Commit { sha } => Some((id.clone(), sha.clone())),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return Ok(0);
+    };
+    let store = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
+        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+    let store_records = store
+        .read_all_records()
+        .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
+    drop(store);
+    let tombstones = crate::incremental::head_stale_tombstones(
+        &store_records,
+        &tree_records,
+        &repository_id,
+        &head_sha,
+        &chrono::Utc::now().to_rfc3339(),
+    );
+    if tombstones.is_empty() {
+        return Ok(0);
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(tree_jsonl)
+        .with_context(|| format!("failed to open {}", tree_jsonl.display()))?;
+    if !jsonl.is_empty() && !jsonl.ends_with('\n') {
+        writeln!(file).context("failed to extend the tree batch")?;
+    }
+    for tombstone in &tombstones {
+        let line = serde_json::to_string(tombstone).context("failed to serialize tombstone")?;
+        writeln!(file, "{line}").context("failed to extend the tree batch")?;
+    }
+    Ok(tombstones.len())
 }
 
 /// Converges to a no-op when the store already reflects this working tree,
