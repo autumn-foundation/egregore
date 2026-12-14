@@ -99,6 +99,10 @@ that moved and moved back has several versions whose ID is live at HEAD. The
 anchored corpus keeps only the version stamped at the repository's HEAD commit
 (plus non-temporal records), and of those only the last write per ID, so a
 working-tree `eg refresh` write supersedes the HEAD replay version (issue #558).
+Over `--data-dir` the store returns code nodes and edges in write
+(`egregore_seq`) order, so "last write" means the same thing on both transports:
+a plain `eg scan` ingested before a `scan-history` replay is superseded by the
+replay's HEAD version, exactly as in the concatenated JSONL.
 `deps`, `transitive-callers`, `transitive-callees` and `path` therefore cite the
 HEAD span, matching `symbol` and `at`, and never an older commit's location
 chosen by record order; `context` and `subsystem` list each live record once.

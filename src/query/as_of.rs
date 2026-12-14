@@ -205,8 +205,7 @@ pub fn head_current_versions<'records>(
 /// — a working-tree `eg refresh` writes unstamped records), then keeps the
 /// LAST write of each node ID and, separately, of each edge ID, so a refresh
 /// written after the replay speaks for the ID. Tombstones are all kept, in
-/// write order, so the
-/// downstream liveness gate still sees every retirement.
+/// write order, so the downstream liveness gate still sees every retirement.
 ///
 /// A store with no stamped repository head is returned whole (fallback b of
 /// [`non_head_current_record_ids`]: its keep-last view is the lane's own job).
