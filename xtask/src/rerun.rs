@@ -32,11 +32,17 @@ pub const UNSTABLE_LIBTEST_ENV: &str = "RUSTC_BOOTSTRAP";
 
 /// `cargo test --no-run` for one config: builds every test binary once, so
 /// the timed runs that follow measure tests, not compilation.
+///
+/// `--color never` because [`executables`] reads cargo's stderr, and under
+/// `CARGO_TERM_COLOR=always` (CI's setting) cargo wraps `Executable` in ANSI
+/// escapes even when stderr is a pipe.
 pub fn build_args(config: TestConfig) -> Vec<String> {
     let mut args = vec![
         "test".to_owned(),
         "--all-targets".to_owned(),
         "--no-run".to_owned(),
+        "--color".to_owned(),
+        "never".to_owned(),
     ];
     args.extend(config.flags().iter().map(|flag| (*flag).to_owned()));
     args
@@ -255,11 +261,11 @@ mod tests {
     fn build_args_compile_every_test_binary_without_running() {
         assert_eq!(
             build_args(TestConfig::AllFeatures).join(" "),
-            "test --all-targets --no-run --all-features"
+            "test --all-targets --no-run --color never --all-features"
         );
         assert_eq!(
             build_args(TestConfig::Default).join(" "),
-            "test --all-targets --no-run"
+            "test --all-targets --no-run --color never"
         );
     }
 
