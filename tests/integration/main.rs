@@ -21,6 +21,7 @@ mod antigravity;
 mod asof_file_symbols;
 mod author_attribution_doc;
 mod autoindex;
+mod bare_name_suggestions;
 mod blast_radius;
 mod brief;
 mod bulk_ingest;
