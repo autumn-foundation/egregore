@@ -9056,7 +9056,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 eprintln!("{diag}");
                 std::process::exit(1);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Issue #561: no `--at`/`--as-of` selector here, so an active
+            // repository eviction drops the evicted repo's temporal snapshots
+            // from the loaded corpus before the lane reads it.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_complexity_cmd(&records, selected.as_deref(), limit, format)
@@ -9755,7 +9761,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             } else {
                 crate::graph_index::Selector::Whole
             };
-            let records = load_records_selected(graph.as_deref(), data_dir.as_deref(), &selector)?;
+            // Issue #561: this is the current-state path (the `--at`/`--as-of`
+            // pin returned above), so an active repository eviction drops the
+            // evicted repo's temporal snapshots before `--all-history` sees them.
+            let records = crate::repo_evict::without_evicted_records(load_records_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &selector,
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let freshness_code = query_freshness_code_with_hint(
@@ -9847,7 +9860,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             all_history,
             format,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Issue #561: no `--at`/`--as-of` selector here, so an active
+            // repository eviction drops the evicted repo's temporal snapshots
+            // from the loaded corpus before the lane reads it.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let options = query::NearClonesOptions {
@@ -10394,7 +10413,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 println!("{}", serde_json::to_string(&envelope)?);
                 std::process::exit(1);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Issue #561: no `--at`/`--as-of` selector here, so an active
+            // repository eviction drops the evicted repo's temporal snapshots
+            // from the loaded corpus before the lane reads it.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             query_subsystem_cmd(
                 &records,
                 &prefix,

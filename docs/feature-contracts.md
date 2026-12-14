@@ -1828,6 +1828,10 @@ Residual: on a `scan-history` store, commit-anchored temporal code snapshots are
 current-state read regardless of tombstones (the same wall #231's `--at` honesty relies on), so
 they are a DOCUMENTED residual gap disclosed in the report's `temporal_snapshots_retained` section
 (present in dry-run and `--confirm`), not silently suppressed; follow-up #472 tracks the full fix.
+#472 then suppressed active eviction targets (snapshots included) from `symbol`/`symbols`/`context`/
+`deps`/`transitive-callers`/`inspect`, and #561 extended that to the union-corpus lanes
+(`subsystem --all-history`, `complexity`, `near-clones --all-history`, `file --all-history`) via
+`repo_evict::without_evicted_records`; the snapshots stay readable only through `--at`/`--as-of`.
 See `docs/cli/forget-repo.md`.
 
 ## Inventory and triage lanes
