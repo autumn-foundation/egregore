@@ -180,6 +180,51 @@ fn refresh_appends_new_commits_and_converges_with_init() {
     assert_eq!(again["history"]["processed_commits"], 0);
 }
 
+#[test]
+fn working_tree_edits_win_over_caught_up_history() {
+    // Regression (PR #602 review): HEAD moved AND the file has uncommitted
+    // edits on top. The current-state answer must be the working tree's.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    commit_file(
+        &repo,
+        "lib.rs",
+        "pub fn alpha() {}\npub fn beta() {}\n",
+        "two",
+    );
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn alpha() {}\n\n\npub fn beta() {}\n",
+    )
+    .expect("edit");
+
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "advanced", "{report}");
+    assert_eq!(report["freshness_after_refresh"], "stale_dirty");
+
+    let output = eg()
+        .current_dir(&repo)
+        .args(["query", "symbol", "beta", "--format", "json", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("query runs");
+    let rows: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let live: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["status"] != "deleted")
+        .collect();
+    assert!(!live.is_empty(), "beta should be live: {rows:?}");
+    assert!(
+        live.iter().all(|row| row["span"]["start_line"] == 4),
+        "the working tree puts beta on line 4: {live:?}"
+    );
+}
+
 // ── H2 ────────────────────────────────────────────────────────────────────
 
 #[test]

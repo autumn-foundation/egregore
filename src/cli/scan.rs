@@ -635,6 +635,27 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
 
     let mut records = scan.graph.records().to_vec();
 
+    // History catch-up (auto-refresh), BEFORE the tree ingest: replay only
+    // the commits that landed since the store's history tip, and give their
+    // Repository record the tree's snapshot, exactly as `eg init` aligns its
+    // history batch. Running it first keeps the working tree's records the
+    // newest write, so a current-state read of a file with uncommitted edits
+    // answers the edits, not the commit (PR #602 review). The catch-up opens
+    // and closes the store on its own, structurally.
+    let history = if options.history {
+        let tree_identity = identity::compute_repository_identity(repo_path, repo_id_override);
+        let tree_snapshot = freshness::stored_snapshot(&records, &tree_identity.id).cloned();
+        crate::cli::refresh_history::catch_up_history(
+            repo_path,
+            data_dir,
+            repo_id_override,
+            raw_literals,
+            tree_snapshot.as_ref(),
+        )
+    } else {
+        crate::cli::refresh_history::HistoryCatchUpReport::not_requested()
+    };
+
     // Open the embedded store and ingest the incremental graph.
     #[cfg(feature = "embeddings")]
     let mut sink = if embed {
@@ -734,25 +755,6 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
         })
         .code()
         .to_owned();
-
-    // History catch-up (auto-refresh): after the tree is current, replay
-    // only the commits that landed since the store's history tip, and give
-    // their Repository record the tree's snapshot, exactly as `eg init`
-    // aligns its history batch. The tree sink is dropped first so the
-    // catch-up opens the store on its own, structurally.
-    drop(sink);
-    let history = if options.history {
-        let tree_snapshot = freshness::stored_snapshot(&records, &refresh_identity.id).cloned();
-        crate::cli::refresh_history::catch_up_history(
-            repo_path,
-            data_dir,
-            repo_id_override,
-            raw_literals,
-            tree_snapshot.as_ref(),
-        )
-    } else {
-        crate::cli::refresh_history::HistoryCatchUpReport::not_requested()
-    };
 
     Ok(RefreshReport {
         rebuilt_files,
