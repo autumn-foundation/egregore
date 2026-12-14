@@ -1,0 +1,4 @@
+regex {'absent': (0.288, 2024), 'ambiguous': (0.055, 61840), 'resolved': (0.961, 3569)}
+http {'absent': (0.181, 415), 'ambiguous': (0.089, 2429), 'resolved': (0.867, 503)}
+bytes {'absent': (0.052, 324), 'ambiguous': (0.169, 1483), 'resolved': (0.912, 489)}
+clap {'absent': (0.222, 731), 'ambiguous': (0.229, 15417), 'resolved': (0.79, 5162)}

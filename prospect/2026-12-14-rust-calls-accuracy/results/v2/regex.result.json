@@ -1,0 +1,48 @@
+{
+ "control_name_match": {
+  "edges": 223864,
+  "precision": 0.04090429903870207,
+  "recall": 0.9998908058528063,
+  "tp": 9157
+ },
+ "egregore_all_symbol_calls": {
+  "edges": 67433,
+  "precision": 0.11036139575578723,
+  "recall": 0.8126228434155929,
+  "tp": 7442
+ },
+ "egregore_by_resolution": {
+  "absent": {
+   "edges": 2024,
+   "precision": 0.28804347826086957,
+   "recall": 0.06366018781393318,
+   "tp": 583
+  },
+  "ambiguous": {
+   "edges": 61840,
+   "precision": 0.05546571798188875,
+   "recall": 0.3745359248744267,
+   "tp": 3430
+  },
+  "resolved": {
+   "edges": 3569,
+   "precision": 0.9607733258615859,
+   "recall": 0.37442673072723304,
+   "tp": 3429
+  }
+ },
+ "egregore_resolved": {
+  "edges": 3569,
+  "precision": 0.9607733258615859,
+  "recall": 0.37442673072723304,
+  "tp": 3429
+ },
+ "egregore_resolved_scored_rate": 0.8334890238206446,
+ "egregore_resolved_total": 4282,
+ "fn_symbols": 4420,
+ "judged_fns": 4145,
+ "oracle_call_occurrences": 16421,
+ "oracle_calls_judged": 16018,
+ "oracle_edges": 9158,
+ "oracle_judged_rate": 0.9754582546738931
+}

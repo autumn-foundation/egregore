@@ -1,0 +1,4 @@
+regex {'x.method (non-self receiver)': 118, 'bare/other': 3, 'self.method': 4, 'path call': 15} total 140
+http {'self.method': 8, 'x.method (non-self receiver)': 59} total 67
+bytes {'x.method (non-self receiver)': 40, 'self.method': 3} total 43
+clap {'x.method (non-self receiver)': 1079, 'self.method': 1, 'bare/other': 1, 'path call': 1} total 1082
