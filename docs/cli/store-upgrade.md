@@ -203,8 +203,8 @@ retracts it.
 ## Upgrading a store across a codegraph `SCHEMA_VERSION` bump
 
 Separate from the `AletheiaDB` substrate upgrade above: when Egregore's own
-codegraph `SCHEMA_VERSION` bumps (most recently `10 → 11` for issue #224's
-history replay tip), **every `codegraph:v<N>:` record ID changes**. `stable_id`
+codegraph `SCHEMA_VERSION` bumps (most recently `11 → 12` for per-commit
+history deltas, ADR 0009), **every `codegraph:v<N>:` record ID changes**. `stable_id`
 formats the version into the ID, so the same symbol in the same file mints a
 different ID before and after the bump. The change is not confined to the
 prefix: a record whose identity preimage holds another record's ID (an edge's

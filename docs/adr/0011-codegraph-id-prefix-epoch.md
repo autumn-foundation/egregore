@@ -5,8 +5,13 @@
 **Proposed**, 2026-12-14 (Keystone architecture run). Needs Mark's decision:
 it changes what the documented `codegraph:v<N>:` ID prefix means (ADR-0004
 identity, `docs/schema/schema-versioning.md`, the exported JSON Schema `id`
-pattern). Numbered 0011 because 0009 is held by the per-commit history-delta
-ADR in PR #581 and 0010 is taken.
+pattern). Numbered 0011: 0009 is the per-commit history-delta ADR (#581) and
+0010 the xtask CI ADR.
+
+Update, same day: #581 merged while this record was in review and bumped
+`SCHEMA_VERSION` 11 → 12, re-keying every codegraph ID again. The golden ID
+test shipped here caught it in this PR's CI, as designed. The proposal now
+freezes the epoch at **12**.
 
 Shipped with this record, decision-neutral: two fitness tests in
 `src/ir.rs` (`record_id_format_tests`) and the honest-limit fix in
@@ -42,12 +47,11 @@ The cost is paid by every store at every bump, and it is not recoverable:
 | 8 → 9 | 2026-08-14 | #117 | no (additive, "never an identity input") |
 | 9 → 10 | 2026-09-16 | #256 | no (additive) |
 | 10 → 11 | 2026-09-22 | #224 | no (new `NodeKind`, field additive) |
-| 11 → 12 | open, PR #581 | per-commit deltas | no |
+| 11 → 12 | 2026-12-14 | #581 per-commit deltas | no |
 
-Six of the nine merged bumps (67%), and all six since July, changed no identity
+Seven of the ten bumps (70%), and all seven since July, changed no identity
 input, per `docs/schema/schema-versioning.md`. Each re-keyed every codegraph
-record. The rate since 2026-07-15 is six merged bumps in 152 days, with a
-seventh open.
+record. The rate since 2026-07-15 is seven bumps in 152 days.
 
 The coupling already costs code. #100's PR needed three follow-up fixes for
 multi-version IDs ("make repository identity validation version-aware",
@@ -78,8 +82,8 @@ which encodes this coupling.
 
 ## Do nothing / decide later
 
-`SCHEMA_VERSION` keeps bumping at the measured rate. That is the open #581,
-then about 9 to 14 more over the next 12 months: the August to December pace
+`SCHEMA_VERSION` keeps bumping at the measured rate: about 9 to 14 more over
+the next 12 months: the August to December pace
 is about 9 a year, the July to December pace about 14. At each bump, every
 store, including the shared memory store, must be rebuilt from source in a
 fresh `--data-dir`. Every agent-memory and verification evidence link into code
@@ -96,7 +100,7 @@ compounds with agent-memory volume.
 ## Decision (proposed)
 
 Add `CODEGRAPH_ID_EPOCH` in `src/ir.rs`, set to the current
-`SCHEMA_VERSION` (11), and mint `stable_id` from it. `SCHEMA_VERSION` keeps its
+`SCHEMA_VERSION` (12), and mint `stable_id` from it. `SCHEMA_VERSION` keeps its
 job as the record-shape version in the `schema_version` field and the reader
 gate. The epoch is bumped only when an ADR-0004 identity preimage changes, as
 #7, #33 and #100 did. A bump like #581's then leaves every ID in place.
@@ -112,20 +116,20 @@ here: each bump strands links irreversibly.
 - **Do nothing.** The baseline above.
 - **Drop the version from the prefix (`codegraph:<hash>`).** Re-keys every store once, now. It is strictly worse than freezing the current value, which re-keys nothing.
 - **Ship an old → new ID migration at each bump.** Not possible without re-extraction, because suffixes cascade (1 / 32,605 survive). Rewriting the targets of agent-authored claims would also edit agent memory.
-- **Defer until after #581.** Allowed, since freezing at 12 later is just as cheap in code. But #581's bump then re-keys every existing store one more time.
+- **Defer.** Freezing later is just as cheap in code, but every bump before the decision re-keys every store once more. #581 has already paid one such re-key.
 
 ## Path
 
-1. **Abort point.** Add `CODEGRAPH_ID_EPOCH = 11`, use it in `stable_id` and in the exported `id` pattern, and re-point the corpus coupling test at it. Output stays byte-identical today, because the epoch equals `SCHEMA_VERSION`. If nothing else happens, nothing has changed.
-2. #581 (or the next bump) moves `SCHEMA_VERSION` to 12 and leaves the epoch at 11. This is the first divergence, and nothing is re-keyed.
+1. **Abort point.** Add `CODEGRAPH_ID_EPOCH = 12`, use it in `stable_id` and in the exported `id` pattern, and re-point the corpus coupling test at it. Output stays byte-identical today, because the epoch equals `SCHEMA_VERSION`. If nothing else happens, nothing has changed.
+2. The next bump moves `SCHEMA_VERSION` to 13 and leaves the epoch at 12. This is the first divergence, and nothing is re-keyed.
 3. `schema-versioning.md` gains the epoch rule. `store-upgrade.md` says an additive bump no longer needs a fresh `--data-dir`.
-4. Keep the suffix-matching compensations: stores written before step 1 still mix v1 to v11 prefixes.
+4. Keep the suffix-matching compensations: stores written before step 1 still mix v1 to v12 prefixes.
 
 Failure scenarios walked:
 
 - **A reader infers record shape from the ID prefix.** Callers of `parse_codegraph_id` use it to recompute repository IDs or to pick the newest generation. Spike C passes those tests. The reader gate keys on the `schema_version` field, not the prefix.
 - **A preimage change ships without an epoch bump,** so two different facts would collide on one ID. The pinned-golden fitness test fails on any change to the ID of a fixed preimage, and the epoch rule is part of review.
-- **An old binary meets a v12 record with a v11 prefix.** It rejects the record on the `schema_version` field with `unknown_schema_version`, the same as today.
+- **An old binary meets a v13 record with a v12 prefix.** It rejects the record on the `schema_version` field with `unknown_schema_version`, the same as today.
 
 ## Success metric
 

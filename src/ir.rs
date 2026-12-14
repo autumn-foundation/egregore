@@ -5959,7 +5959,7 @@ mod record_id_format_tests {
     fn codegraph_record_id_format_is_pinned() {
         assert_eq!(
             stable_id(&["node", "symbol", "adr-0011-fixture"]),
-            "codegraph:v11:15c78718de04a48f815c3fc329330474d649d54bc6171aa8e81bf225444e03ab",
+            "codegraph:v12:15c78718de04a48f815c3fc329330474d649d54bc6171aa8e81bf225444e03ab",
             "every codegraph record ID changed. Today the prefix is \
              `codegraph:v{{SCHEMA_VERSION}}:`, so a bump re-keys every record \
              and strands agent-memory evidence links to the old IDs \
