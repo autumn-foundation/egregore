@@ -160,6 +160,14 @@ A run:
 3. Sends only the lines that are new since the last output to the daemon,
    with `eg ingest --adapter daemon` as agent `zerg-feed`. Lines are sorted
    and deterministic, so the set difference is exactly the new records.
+   The difference streams from disk: the run keeps a 32-byte digest of each
+   line of the last output, never the text, and writes the new lines to a
+   delta file. The ingest sends that file in bounded batches (see
+   [`ingest.md`](ingest.md)), so the memory of a step grows with its line
+   count, not with the size of the history. When a force push restarts the
+   steps, the last output is kept as `<repo>.history.old.jsonl` until the
+   first new step has used it as its base, so that step sends only lines
+   that are new.
 
 `git_authorization` reaches git through `GIT_CONFIG_*` environment
 variables only. It is never on a command line, in a file, or in a status

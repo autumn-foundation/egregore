@@ -1302,6 +1302,11 @@ pub(crate) enum Commands {
         /// the graph sidecar, not the embedded store's own indexes.
         #[arg(long)]
         no_index: bool,
+        /// The most records per daemon request on the batched
+        /// `--adapter daemon` path. For tests.
+        #[cfg(feature = "embedded-aletheiadb")]
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
+        daemon_batch_records: Option<u32>,
     },
     /// Export every persisted record from an embedded store as canonical JSONL.
     ///
@@ -7519,6 +7524,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             passphrase_env,
             dangling_citation_policy,
             no_index,
+            #[cfg(feature = "embedded-aletheiadb")]
+            daemon_batch_records,
         } => ingest(
             &graph,
             adapter,
@@ -7542,6 +7549,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             key_file.as_deref(),
             #[cfg(feature = "embedded-aletheiadb")]
             passphrase_env.as_deref(),
+            #[cfg(feature = "embedded-aletheiadb")]
+            daemon_batch_records.map_or(DAEMON_BATCH_RECORDS, |n| n as usize),
             dangling_citation_policy,
             no_index,
         ),

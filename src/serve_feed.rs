@@ -37,7 +37,7 @@
 //! so `search_code` reports `semantic_index_absent` on a fed store.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashSet},
     io::Read as _,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -251,10 +251,57 @@ pub fn check_api_base(api_base: &str, allow_local: bool) -> Result<(), FeedReque
 /// producer start time takes no part in the comparison.
 #[must_use]
 pub fn new_lines<'a>(previous: &str, next: &'a str) -> Vec<&'a str> {
-    let seen: BTreeSet<String> = previous.lines().map(comparable).collect();
+    let seen: HashSet<[u8; 32]> = previous.lines().map(line_digest).collect();
     next.lines()
-        .filter(|line| !line.is_empty() && !seen.contains(&comparable(line)))
+        .filter(|line| !line.is_empty() && !seen.contains(&line_digest(line)))
         .collect()
+}
+
+/// The digest of a line without its producer start time. A set of digests
+/// costs 32 bytes a line, so the feed never holds a whole output.
+fn line_digest(line: &str) -> [u8; 32] {
+    *blake3::hash(comparable(line).as_bytes()).as_bytes()
+}
+
+/// Writes the lines of the file `next` that the file `previous` does not
+/// hold to `delta`, in order, as [`new_lines`] picks them. A missing
+/// `previous` holds nothing. Answers the lines written and a digest of
+/// them.
+///
+/// Both files stream from disk. The memory is one digest per line of
+/// `previous`, not the text of either file.
+fn write_new_lines(previous: &Path, next: &Path, delta: &Path) -> Result<(usize, String), String> {
+    use std::io::{BufRead as _, Write as _};
+    let open = |path: &Path| {
+        std::fs::File::open(path)
+            .map(std::io::BufReader::new)
+            .map_err(|error| format!("read {}: {error}", path.display()))
+    };
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    if previous.is_file() {
+        for line in open(previous)?.lines() {
+            let line = line.map_err(|error| format!("read: {error}"))?;
+            seen.insert(line_digest(&line));
+        }
+    }
+    let file = std::fs::File::create(delta).map_err(|error| format!("write: {error}"))?;
+    let mut out = std::io::BufWriter::new(file);
+    let mut hasher = blake3::Hasher::new();
+    let mut count = 0;
+    for line in open(next)?.lines() {
+        let line = line.map_err(|error| format!("read: {error}"))?;
+        if line.is_empty() || seen.contains(&line_digest(&line)) {
+            continue;
+        }
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+        out.write_all(line.as_bytes())
+            .and_then(|()| out.write_all(b"\n"))
+            .map_err(|error| format!("write: {error}"))?;
+        count += 1;
+    }
+    out.flush().map_err(|error| format!("write: {error}"))?;
+    Ok((count, hasher.finalize().to_hex().to_string()))
 }
 
 /// A line without its producer start time.
@@ -1021,8 +1068,7 @@ fn run_code_feed(
             &paths.next,
             Replay::Newest(bounded.max_commits),
         )?;
-        let previous = std::fs::read_to_string(&paths.frontier).unwrap_or_default();
-        let sent = send_step(config, slug, &paths, &previous)?;
+        let sent = send_step(config, slug, &paths, &paths.frontier)?;
         return Ok(FeedOutcome {
             head,
             sent,
@@ -1075,6 +1121,8 @@ struct FeedPaths {
     next: PathBuf,
     /// The lines that a step sends.
     delta: PathBuf,
+    /// The frontier of a rewritten history, kept for the first step only.
+    old: PathBuf,
 }
 
 impl FeedPaths {
@@ -1085,6 +1133,7 @@ impl FeedPaths {
             tip: dir.join(format!("{slug}.history.tip")),
             next: dir.join(format!("{slug}.history.next.jsonl")),
             delta: dir.join(format!("{slug}.delta.jsonl")),
+            old: dir.join(format!("{slug}.history.old.jsonl")),
         }
     }
 }
@@ -1156,7 +1205,7 @@ fn replay_in_steps(
 ) -> Result<(usize, Option<HistoryProgress>), FeedFailure> {
     let clone = &paths.clone;
     // The lines that the store holds, as the last frontier wrote them.
-    let mut previous = std::fs::read_to_string(&paths.frontier).unwrap_or_default();
+    let mut previous = paths.frontier.clone();
     let mut tip = std::fs::read_to_string(&paths.tip)
         .ok()
         .map(|tip| tip.trim().to_owned())
@@ -1174,8 +1223,10 @@ fn replay_in_steps(
         // A rewritten history cannot resume. The steps start again from
         // the root, and the first one still sends only lines that the old
         // frontier lacks.
-        let _ = std::fs::remove_file(&paths.frontier);
+        let _ = std::fs::remove_file(&paths.old);
+        std::fs::rename(&paths.frontier, &paths.old).map_err(|error| format!("rename: {error}"))?;
         let _ = std::fs::remove_file(&paths.tip);
+        previous.clone_from(&paths.old);
         tip = None;
     }
     let range = tip
@@ -1217,6 +1268,8 @@ fn replay_in_steps(
         )?;
         sent += resume_or_replay(config, request, slug, paths, &previous)?;
         write_tip(paths, target)?;
+        // The old frontier of a rewritten history served its one step.
+        let _ = std::fs::remove_file(&paths.old);
         covered = commit_count_at(request, clone, target)?;
         steps += 1;
         if index + 1 == chain.len() {
@@ -1233,7 +1286,7 @@ fn replay_in_steps(
                 }),
             ));
         }
-        previous = std::fs::read_to_string(&paths.frontier).unwrap_or_default();
+        previous.clone_from(&paths.frontier);
         from = index + 1;
     }
 }
@@ -1253,7 +1306,7 @@ fn resume_or_replay(
     request: &CodeFeedRequest,
     slug: &str,
     paths: &FeedPaths,
-    previous: &str,
+    previous: &Path,
 ) -> Result<usize, FeedFailure> {
     let clone = &paths.clone;
     let _ = std::fs::remove_file(&paths.next);
@@ -1291,23 +1344,16 @@ fn send_step(
     config: &FeedConfig,
     slug: &str,
     paths: &FeedPaths,
-    previous: &str,
+    previous: &Path,
 ) -> Result<usize, FeedFailure> {
     // One feed runs at a time, so the time in nanoseconds names the step.
     let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
-    let fresh = std::fs::read_to_string(&paths.next).map_err(|error| format!("read: {error}"))?;
-    let lines = new_lines(previous, &fresh);
-    if !lines.is_empty() {
-        let mut body = lines.join("\n");
-        body.push('\n');
-        std::fs::write(&paths.delta, &body).map_err(|error| format!("write: {error}"))?;
+    let (sent, digest) = write_new_lines(previous, &paths.next, &paths.delta)?;
+    if sent > 0 {
         // A key names this step, not only its delta. A history that goes
         // back and returns makes the same delta again, and a key the
         // daemon has seen answers from its cache without a write.
-        let key = format!(
-            "code-feed:{slug}:{run_id}:{}",
-            blake3::hash(body.as_bytes()).to_hex()
-        );
+        let key = format!("code-feed:{slug}:{run_id}:{digest}");
         run_bounded(
             Command::new(&config.eg)
                 .arg("ingest")
@@ -1321,10 +1367,10 @@ fn send_step(
             "eg ingest",
             &config.limits,
         )?;
-        let _ = std::fs::remove_file(&paths.delta);
     }
+    let _ = std::fs::remove_file(&paths.delta);
     std::fs::rename(&paths.next, &paths.frontier).map_err(|error| format!("rename: {error}"))?;
-    Ok(lines.len())
+    Ok(sent)
 }
 
 /// One GitHub feed run. Answers an empty head and the records sent.
@@ -1499,6 +1545,27 @@ mod tests {
         assert_eq!(new_lines("", "a\nb\n"), vec!["a", "b"]);
         assert!(new_lines("a\nb\n", "a\nb\n").is_empty());
         assert_eq!(new_lines("a\nb\n", "b\nd\n"), vec!["d"]);
+    }
+
+    #[test]
+    fn the_file_delta_matches_new_lines_and_streams_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let previous = dir.path().join("previous.jsonl");
+        let next = dir.path().join("next.jsonl");
+        let delta = dir.path().join("delta.jsonl");
+        std::fs::write(&previous, "a\nb\n").expect("write");
+        std::fs::write(&next, "a\nb\nc\n\nd\n").expect("write");
+        let (count, digest) = write_new_lines(&previous, &next, &delta).expect("delta");
+        assert_eq!(count, 2);
+        assert_eq!(std::fs::read_to_string(&delta).expect("read"), "c\nd\n");
+        assert_eq!(digest, blake3::hash(b"c\nd\n").to_hex().to_string());
+        // A missing previous holds nothing.
+        let (count, _) = write_new_lines(&dir.path().join("none"), &next, &delta).expect("delta");
+        assert_eq!(count, 4);
+        assert_eq!(
+            std::fs::read_to_string(&delta).expect("read"),
+            new_lines("", "a\nb\nc\n\nd\n").join("\n") + "\n"
+        );
     }
 
     #[test]
