@@ -238,6 +238,7 @@ fn a_store_without_spans_exits_2_and_a_bad_range_exits_1() {
 /// The MCP tool reads a store as its daemon returns it: a delta-encoded
 /// replay holds `work` only at the commit that added it. A span pinned to a
 /// later commit that left `work` alone still resolves to it.
+#[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn the_mcp_tool_resolves_a_span_over_delta_encoded_history() {
     use aletheia_egregore::GraphRecord;
