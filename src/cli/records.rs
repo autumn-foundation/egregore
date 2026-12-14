@@ -132,7 +132,8 @@ pub(crate) fn load_records_from_jsonl_selected_many(
 
 /// True when a [`ByName`](crate::graph_index::Selector::ByName) selector holds
 /// a bare symbol name (`leaf`, no qualifier) that no hydrated `Symbol` node
-/// carries. A same-named `Repository`, `File` or `Module` node does not count:
+/// carries live. A same-named `Repository`, `File` or `Module` node, or a
+/// tombstoned symbol (the closure pulls its tombstone), does not count:
 /// the symbol lookup still misses and its closure lacks the qualified symbols.
 ///
 /// That lane is about to answer `no_match`, and its envelope lists the
@@ -142,17 +143,20 @@ pub(crate) fn load_records_from_jsonl_selected_many(
 fn misses_bare_name(selectors: &[crate::graph_index::Selector], records: &[GraphRecord]) -> bool {
     selectors.iter().any(|selector| match selector {
         crate::graph_index::Selector::ByName(name) => {
-            crate::query::is_bare_symbol_name(name)
-                && !records.iter().any(|record| {
+            crate::query::is_bare_symbol_name(name) && {
+                let liveness = crate::query::liveness::Liveness::new(records);
+                !records.iter().any(|record| {
                     matches!(
                         record,
                         GraphRecord::Node {
+                            id,
                             kind: crate::NodeKind::Symbol,
                             name: Some(n),
                             ..
-                        } if n == name
+                        } if n == name && !liveness.deleted(id)
                     )
                 })
+            }
         }
         _ => false,
     })

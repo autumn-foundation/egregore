@@ -15,7 +15,7 @@
 //! the envelope it had.
 #![allow(missing_docs)]
 
-use std::{fs, path::Path};
+use std::{fmt::Write as _, fs, path::Path};
 
 use assert_cmd::Command;
 use serde_json::Value;
@@ -324,4 +324,34 @@ fn a_same_named_repository_does_not_hide_suggestions_on_the_index_path() {
             "{lane}: a same-named non-symbol node keeps the suggestions: {envelope}"
         );
     }
+}
+
+#[test]
+fn a_tombstoned_same_named_symbol_does_not_hide_suggestions_on_the_index_path() {
+    // Append a live `leaf` symbol in another file plus its tombstone: the
+    // by-name closure hits the deleted `leaf`, yet the lanes treat it as gone.
+    let scanned = scan_fixture();
+    let dead_id = "codegraph:v11:".to_owned() + &"d".repeat(64);
+    let dead = serde_json::json!({
+        "record_type": "node", "id": dead_id, "kind": "Symbol", "schema_version": 11,
+        "repo_relative_path": "src/gone.rs", "name": "leaf", "summary": "fn leaf in src/gone.rs",
+    });
+    let tomb = serde_json::json!({
+        "record_type": "tombstone", "id": "codegraph:v11:".to_owned() + &"e".repeat(64),
+        "schema_version": 11, "deleted_id": dead_id, "summary": "deleted",
+    });
+    let mut text = fs::read_to_string(&scanned.graph).expect("graph");
+    writeln!(text, "{dead}\n{tomb}").expect("append records");
+    fs::write(&scanned.graph, text).expect("rewrite graph");
+    eg().args(["index", &scanned.graph]).assert().success();
+    let (code, _, _, envelope) = run(&lane_args("context", "leaf", &scanned.graph));
+    assert_eq!(code, 2, "{envelope}");
+    assert_eq!(
+        suggestion_names(&envelope),
+        vec!["a::leaf".to_owned()],
+        "a deleted same-named symbol keeps the suggestions: {envelope}"
+    );
+    fs::remove_file(format!("{}.idx", scanned.graph)).expect("remove idx");
+    let (_, _, _, cold) = run(&lane_args("context", "leaf", &scanned.graph));
+    assert_eq!(envelope, cold, "indexed and cold reads agree");
 }
