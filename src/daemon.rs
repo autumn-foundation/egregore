@@ -2411,7 +2411,9 @@ impl DaemonClient {
     ///
     /// Every record of `records` must carry the ID prefix of `domain`; the
     /// daemon refuses the batch otherwise. A feed sends each domain of its
-    /// batch in its own call.
+    /// batch in its own call, or in several when the domain does not fit one
+    /// request (issue #515). Such a call passes `persist_indexes: false` and
+    /// the feed checkpoints once after its last request.
     ///
     /// # Errors
     ///
@@ -2422,6 +2424,7 @@ impl DaemonClient {
         domain: FeedDomain,
         session_id: &str,
         idempotency_key: &str,
+        persist_indexes: bool,
     ) -> Result<DaemonIngestResponse> {
         self.ingest_records_in_domain(
             records,
@@ -2429,7 +2432,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             DanglingCitationPolicy::RejectBatch,
-            (domain.as_str(), true),
+            (domain.as_str(), persist_indexes),
         )
     }
 
@@ -8558,7 +8561,10 @@ fn has_ambiguous_recovery_keys(records: &[GraphRecord]) -> bool {
     false
 }
 
-fn recovery_key(record: &GraphRecord) -> String {
+/// The key under which the daemon refuses two records of one request
+/// (`validate_unique_recovery_keys`). A feed that splits a batch into
+/// requests keeps every key once per request.
+pub(crate) fn recovery_key(record: &GraphRecord) -> String {
     match record {
         GraphRecord::Node {
             id,
