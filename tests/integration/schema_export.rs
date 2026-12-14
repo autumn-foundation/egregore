@@ -25,11 +25,11 @@ use std::path::{Path, PathBuf};
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 /// Current codegraph schema version. Must track `SCHEMA_VERSION` in
-/// `src/ir.rs` (bumped 10 -> 11 by issue #224, which added the
-/// `HistoryReplayTip` node kind). Tests that assert current-version behavior
-/// (e.g. the producer-envelope requirement) address this version; v10 is now
-/// legacy and stays legacy per `docs/schema/producer-version.md` §6.
-const CODEGRAPH_CURRENT_VERSION: u32 = 11;
+/// `src/ir.rs` (bumped 11 -> 12 by per-commit history deltas, ADR 0009).
+/// Tests that assert current-version behavior (e.g. the producer-envelope
+/// requirement) address this version; v11 is now legacy and stays legacy per
+/// `docs/schema/producer-version.md` §6.
+const CODEGRAPH_CURRENT_VERSION: u32 = 12;
 
 fn eg() -> Command {
     Command::cargo_bin("egregore").expect("binary should be built")

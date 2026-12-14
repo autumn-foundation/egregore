@@ -8,7 +8,7 @@ $ eg query uses std::collections::HashMap --all-history
 exit: Some(0)
 --- stdout
 {"ok":true,"handle":"std::collections::HashMap","direction":"outbound","edge_label":"CALLS","total_usage_sites":1,"corpus_mode":"union","corpus_mode_source":"explicit_flag","corpus_disclaimer":"Corpus: the union of all commit snapshots; an edge or target removed at a later commit still appears in the corpus.","disclaimer":"Rows are usage sites of the queried dependency symbol, resolved through the file's `use` declarations against AST-derived unresolved CALLS edges. Alias-aware (`use a::b::c as d; d(...)` resolves against `a::b::c`); comments and string literals can never produce rows. `external: false` rows name paths inside the repository's own crate namespace — use `eg query transitive-callers` for those. Rows are usage-site LEADS, never proof the call still exists at current source."}
-{"record_id":"codegraph:v11:12ec57d49422e58970fc02e30f3769abd1266e1e7776499723ebd7dd08f47018","schema_version":11,"repo_relative_path":"src/lib.rs","span":{"start_byte":259,"end_byte":273,"start_line":21,"end_line":21,"start_column":4,"end_column":18},"callee":"HashMap::new","import_path":"std::collections::HashMap::new","external":true,"trust":"source_fact"}
+{"record_id":"codegraph:v12:b4e7fb69b388d897d9fa6c3ec091b3753f36c7bb13ddb636ec0d8438c8ab1a6b","schema_version":12,"repo_relative_path":"src/lib.rs","span":{"start_byte":259,"end_byte":273,"start_line":21,"end_line":21,"start_column":4,"end_column":18},"callee":"HashMap::new","import_path":"std::collections::HashMap::new","external":true,"trust":"source_fact"}
 --- stderr
 
 $ eg query uses std::collections::HashMap --at-head
@@ -27,14 +27,14 @@ $ eg query uses std::collections::HashMap --at cf6040db9afc538672178078d59d7d711
 exit: Some(0)
 --- stdout
 {"ok":true,"handle":"std::collections::HashMap","direction":"outbound","edge_label":"CALLS","at_commit":"cf6040db9afc538672178078d59d7d711a62cee3","total_usage_sites":1,"corpus_mode":"commit_pinned","corpus_mode_source":"selector","corpus_disclaimer":"Corpus: the single-commit snapshot selected by --at/--as-of.","disclaimer":"Rows are usage sites of the queried dependency symbol, resolved through the file's `use` declarations against AST-derived unresolved CALLS edges. Alias-aware (`use a::b::c as d; d(...)` resolves against `a::b::c`); comments and string literals can never produce rows. `external: false` rows name paths inside the repository's own crate namespace — use `eg query transitive-callers` for those. Rows are usage-site LEADS, never proof the call still exists at current source."}
-{"record_id":"codegraph:v11:12ec57d49422e58970fc02e30f3769abd1266e1e7776499723ebd7dd08f47018","schema_version":11,"repo_relative_path":"src/lib.rs","span":{"start_byte":259,"end_byte":273,"start_line":21,"end_line":21,"start_column":4,"end_column":18},"callee":"HashMap::new","import_path":"std::collections::HashMap::new","external":true,"trust":"source_fact"}
+{"record_id":"codegraph:v12:b4e7fb69b388d897d9fa6c3ec091b3753f36c7bb13ddb636ec0d8438c8ab1a6b","schema_version":12,"repo_relative_path":"src/lib.rs","span":{"start_byte":259,"end_byte":273,"start_line":21,"end_line":21,"start_column":4,"end_column":18},"callee":"HashMap::new","import_path":"std::collections::HashMap::new","external":true,"trust":"source_fact"}
 --- stderr
 
 $ eg query uses std::collections::HashMap --as-of 2026-03-15T00:00:00Z
 exit: Some(0)
 --- stdout
 {"ok":true,"handle":"std::collections::HashMap","direction":"outbound","edge_label":"CALLS","at_commit":"cf6040db9afc538672178078d59d7d711a62cee3","as_of":"2026-03-15T00:00:00Z","total_usage_sites":1,"corpus_mode":"commit_pinned","corpus_mode_source":"selector","corpus_disclaimer":"Corpus: the single-commit snapshot selected by --at/--as-of.","disclaimer":"Rows are usage sites of the queried dependency symbol, resolved through the file's `use` declarations against AST-derived unresolved CALLS edges. Alias-aware (`use a::b::c as d; d(...)` resolves against `a::b::c`); comments and string literals can never produce rows. `external: false` rows name paths inside the repository's own crate namespace — use `eg query transitive-callers` for those. Rows are usage-site LEADS, never proof the call still exists at current source."}
-{"record_id":"codegraph:v11:12ec57d49422e58970fc02e30f3769abd1266e1e7776499723ebd7dd08f47018","schema_version":11,"repo_relative_path":"src/lib.rs","span":{"start_byte":259,"end_byte":273,"start_line":21,"end_line":21,"start_column":4,"end_column":18},"callee":"HashMap::new","import_path":"std::collections::HashMap::new","external":true,"trust":"source_fact"}
+{"record_id":"codegraph:v12:b4e7fb69b388d897d9fa6c3ec091b3753f36c7bb13ddb636ec0d8438c8ab1a6b","schema_version":12,"repo_relative_path":"src/lib.rs","span":{"start_byte":259,"end_byte":273,"start_line":21,"end_line":21,"start_column":4,"end_column":18},"callee":"HashMap::new","import_path":"std::collections::HashMap::new","external":true,"trust":"source_fact"}
 --- stderr
 
 $ eg query uses std::collections::HashMap --at ffffffffffff

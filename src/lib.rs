@@ -70,6 +70,7 @@ pub mod github;
 pub mod graph_index;
 /// Git history replay.
 pub mod history;
+pub mod history_delta;
 /// Repository identity computation.
 pub mod identity;
 /// Incremental scan cache.
@@ -170,6 +171,8 @@ pub mod symbol_latency;
 pub mod temporal_status;
 /// Capture `cargo test` / libtest JSON runs as citable `TestRun` records (issue #165).
 pub mod test_capture;
+/// The test-command classifier every transcript importer shares.
+pub mod test_command;
 /// Query-answer token-cost measurement against the ripgrep baseline (issue #84).
 pub mod token_cost;
 /// `rust-swe-agent` `.traj` importer (M2 agent-memory source).

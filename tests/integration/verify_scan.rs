@@ -141,18 +141,34 @@ fn compare_detects_injected_field_mutation() {
     assert_eq!(difference.field.as_deref(), Some("name"));
 }
 
+/// Index of the first line, from the fourth on, whose record ID occurs on no
+/// other line.
+fn unique_id_line(lines: &[String]) -> usize {
+    let id_of = |line: &str| -> String {
+        let record: serde_json::Value = serde_json::from_str(line).expect("record line");
+        record["id"].as_str().expect("string id").to_owned()
+    };
+    let ids: Vec<String> = lines.iter().map(|line| id_of(line)).collect();
+    (3..lines.len())
+        .find(|&index| ids.iter().filter(|id| **id == ids[index]).count() == 1)
+        .expect("a record with a unique id")
+}
+
 #[test]
 fn compare_detects_dropped_record() {
     let first = scan_fixture_jsonl();
     let mut lines: Vec<String> = first.lines().map(str::to_owned).collect();
+    // Drop a record whose ID occurs once, so its handle is the bare ID (a
+    // repeated ID is reported per occurrence).
+    let index = unique_id_line(&lines);
     let dropped: serde_json::Value =
-        serde_json::from_str(&lines[3]).expect("record line should parse");
+        serde_json::from_str(&lines[index]).expect("record line should parse");
     let handle = dropped
         .get("id")
         .and_then(|id| id.as_str())
         .expect("record should carry a string id")
         .to_owned();
-    lines.remove(3);
+    lines.remove(index);
     let second = format!("{}\n", lines.join("\n"));
 
     let comparison = compare_scan_outputs(&first, &second);

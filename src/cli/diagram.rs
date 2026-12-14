@@ -65,27 +65,38 @@ fn escape_dot_label(label: &str) -> String {
 }
 
 /// Display label for a node: its symbol/file name, else its record ID.
-fn node_label(record: &GraphRecord) -> &str {
-    match record {
+///
+/// The name is read back from the store (a hostile filename becomes a module
+/// name), so control characters are neutralized here, before any renderer
+/// (text, Mermaid, DOT) puts it on a terminal or into a comment line.
+fn node_label(record: &GraphRecord) -> String {
+    let label = match record {
         GraphRecord::Node {
             name: Some(name), ..
         } if !name.is_empty() => name.as_str(),
         _ => record.id(),
-    }
+    };
+    crate::embeddings::sanitized_handle(label)
 }
 
 /// Citable location string: `path:start-end`, with markers when absent.
+/// The path is control-sanitized like [`node_label`].
 fn node_location(record: &GraphRecord) -> String {
     match record {
         GraphRecord::Node {
             repo_relative_path: Some(path),
             span: Some(span),
             ..
-        } => format!("{}:{}-{}", path, span.start_line, span.end_line),
+        } => format!(
+            "{}:{}-{}",
+            crate::embeddings::sanitized_handle(path),
+            span.start_line,
+            span.end_line
+        ),
         GraphRecord::Node {
             repo_relative_path: Some(path),
             ..
-        } => path.clone(),
+        } => crate::embeddings::sanitized_handle(path),
         _ => "(unknown location)".to_owned(),
     }
 }
@@ -105,7 +116,7 @@ fn legend_line(key: &str, record: &GraphRecord, escape_name: fn(&str) -> String)
         record.id(),
         node_location(record),
         node_kind_str(record),
-        escape_name(node_label(record)),
+        escape_name(&node_label(record)),
     )
 }
 
@@ -161,7 +172,7 @@ pub(crate) fn render_diagram_mermaid(hood: &query::Neighborhood<'_>) -> String {
         let _ = writeln!(
             out,
             "    n{index}[\"{}\"]",
-            escape_mermaid_label(node_label(node.record))
+            escape_mermaid_label(&node_label(node.record))
         );
     }
     let _ = writeln!(out, "    classDef anchor stroke-width:3px");
@@ -228,7 +239,7 @@ pub(crate) fn render_diagram_dot(hood: &query::Neighborhood<'_>) -> String {
     out.push_str("digraph \"neighborhood\" {\n");
     out.push_str("    rankdir=LR;\n");
     for (index, node) in hood.nodes.iter().enumerate() {
-        let label = escape_dot_label(node_label(node.record));
+        let label = escape_dot_label(&node_label(node.record));
         if node.record.id() == anchor_id {
             let _ = writeln!(
                 out,
@@ -374,7 +385,13 @@ fn render_diagram_text(
     for d in diagnostics {
         let _ = writeln!(out, "diagnostic {}: {}", d.code, d.source_record_id);
     }
-    let _ = writeln!(out, "handle: {handle}");
+    // The handle is what an operator copied from an earlier answer, so it can
+    // carry the same hostile bytes as the stored name it names.
+    let _ = writeln!(
+        out,
+        "handle: {}",
+        crate::embeddings::sanitized_handle(handle)
+    );
     let _ = writeln!(out, "{DIAGRAM_DISCLAIMER}");
     out
 }
