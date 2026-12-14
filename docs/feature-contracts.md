@@ -2631,8 +2631,16 @@ that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
 `no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
 `watch_requires_repository_root` (a subdirectory scan walks untracked files
 the tracked-only probe cannot see).
-Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`. See
-`docs/cli/refresh.md` and ADR 0012.
+On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
+and `eg init`, replay the HEAD commit alone (`incremental::replay_head_state`,
+bounded to one commit) and tombstone every HEAD record of a tree-shaped
+kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
+tree no longer produces: a symbol a commit added and an uncommitted edit
+removed answers `status: deleted`, not live (`head_stale_retired_records`;
+`incremental::head_stale_tombstones`). History-only records and the
+`Repository` node are never retired; commit-pinned reads are unchanged.
+Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
+`tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
 ### Rescan and refresh convergence (#553)
 

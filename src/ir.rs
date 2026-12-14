@@ -4278,6 +4278,91 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
+    /// Whether a working-tree `eg scan` / `eg refresh` emits nodes of this
+    /// kind: the tree-shaped code facts a history replay ALSO stamps at each
+    /// commit. History-only kinds (`Commit`, `Change`, the replay tip and
+    /// window) and every non-code domain answer `false`.
+    ///
+    /// A refresh retires a HEAD-stamped record of a `true` kind that the
+    /// working tree no longer produces (`incremental::head_stale_tombstones`);
+    /// it never retires a history-only record. Exhaustive (#247): a new kind
+    /// fails to compile until classified.
+    #[must_use]
+    pub const fn is_working_tree_scan_kind(self) -> bool {
+        match self {
+            Self::Repository
+            | Self::File
+            | Self::Module
+            | Self::Symbol
+            | Self::Import
+            | Self::Diagnostic
+            | Self::PanicRiskSite
+            | Self::DebtMarker
+            | Self::UnsafeSite
+            | Self::LintSuppression
+            | Self::DependencyDeclaration
+            | Self::ScanCoverage => true,
+            Self::HistoryReplayWindow
+            | Self::HistoryReplayTip
+            | Self::Commit
+            | Self::Change
+            | Self::SemanticDrift
+            | Self::EmbeddingModel
+            | Self::EmbeddingVector
+            | Self::Agent
+            | Self::AgentSession
+            | Self::Observation
+            | Self::Task
+            | Self::AcceptanceCriterion
+            | Self::ExternalLink
+            | Self::Product
+            | Self::Project
+            | Self::Plan
+            | Self::GitHubIssue
+            | Self::PR
+            | Self::Review
+            | Self::ExternalIdentity
+            | Self::ReviewStateTransition
+            | Self::LocalTask
+            | Self::Artifact
+            | Self::Verification
+            | Self::CommandEvidence
+            | Self::AgentRun
+            | Self::AgentTurn
+            | Self::ToolCall
+            | Self::CommandRun
+            | Self::FileEdit
+            | Self::PatchArtifact
+            | Self::Adr
+            | Self::Prd
+            | Self::PlanDoc
+            | Self::Failure
+            | Self::Decision
+            | Self::TestRun
+            | Self::CIStatus
+            | Self::BenchmarkRun
+            | Self::CoverageReport
+            | Self::ProofResult
+            | Self::PromoteCandidate
+            | Self::PromotionPrompt
+            | Self::PromotionDecision
+            | Self::Preference
+            | Self::WorkflowRule
+            | Self::NamingDecision
+            | Self::Constraint
+            | Self::CostUsage
+            | Self::Retraction
+            | Self::RetirementReceipt
+            | Self::ReinstatementReceipt
+            | Self::LogSource
+            | Self::ErrorSignature
+            | Self::LogEvent
+            | Self::LogOccurrenceBucket
+            | Self::SpanSignature
+            | Self::SpanBucket => false,
+        }
+    }
+
     /// Every node kind, in declaration order.
     ///
     /// The embedded adapter writes one store-side node label per kind

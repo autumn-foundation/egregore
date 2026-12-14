@@ -799,13 +799,33 @@ fn query_graph_flag_wins_over_config_data_dir() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scan_with_unconsumed_scope_keys_warns_once_on_stderr() {
+fn scan_with_scope_keys_notes_the_scope_once_on_stderr() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
-    write_config(temp.path(), "[scan]\ninclude = [\"src/**\"]\n");
+    write_config(temp.path(), "[scan]\nexclude = [\"**/*.test.ts\"]\n");
+    let graph_path = temp.path().join("graph.jsonl");
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript_basic");
+
+    // A scoped scan that left a file out must never pass for a full one: it
+    // says so on stderr. (The scope behavior itself is pinned in
+    // `tests/integration/scan_scope.rs`.)
+    eg_in(temp.path())
+        .arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph_path)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("note: scan scope from").count(1));
+}
+
+#[test]
+fn scan_with_a_scope_that_excludes_nothing_keeps_stderr_empty() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    write_config(temp.path(), "[scan]\nexclude = [\"no-such-dir/**\"]\n");
     let graph_path = temp.path().join("graph.jsonl");
 
-    // include/exclude are reserved for the issue #99 scoping engine; until it
-    // lands, scan must not silently ignore them.
+    // A scope that left nothing out changed nothing, so it says nothing:
+    // scripts that expect an empty stderr keep working under a repo config.
     eg_in(temp.path())
         .arg("scan")
         .arg(fixture_repo())
@@ -813,7 +833,7 @@ fn scan_with_unconsumed_scope_keys_warns_once_on_stderr() {
         .arg(&graph_path)
         .assert()
         .success()
-        .stderr(predicate::str::contains("not yet consumed"));
+        .stderr(predicate::str::is_empty());
 }
 
 // ---------------------------------------------------------------------------

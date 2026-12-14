@@ -118,6 +118,17 @@ fn discover_files_matching(
     repo_root: &Path,
     matcher: &dyn Fn(&Path) -> bool,
 ) -> Result<(Vec<SourceFile>, ScanCoverageTally)> {
+    discover_files_matching_in_scope(repo_root, matcher, crate::scan_scope::current())
+}
+
+/// [`discover_files_matching`] under an explicit [`ScanScope`]: an out-of-scope
+/// path is never walked, exactly like a path under `target/` or `.git/`, so it
+/// stays out of the coverage tally as well as the result.
+fn discover_files_matching_in_scope(
+    repo_root: &Path,
+    matcher: &dyn Fn(&Path) -> bool,
+    scope: &crate::scan_scope::ScanScope,
+) -> Result<(Vec<SourceFile>, ScanCoverageTally)> {
     let mut files = Vec::new();
     let mut tally = ScanCoverageTally::default();
 
@@ -154,6 +165,10 @@ fn discover_files_matching(
                 if is_under_nested_git(repo_root, &path, &mut nested_git_cache) {
                     continue;
                 }
+                if !scope.admits(&rel) {
+                    crate::scan_scope::record_exclusion();
+                    continue;
+                }
                 // The tracked-files walk visits every non-excluded file, so it
                 // yields a complete indexed-vs-skipped accounting (AC4).
                 tally.files_walked += 1;
@@ -169,13 +184,38 @@ fn discover_files_matching(
         } else {
             // Git command failed, fallback
             let ignored_dirs = git_ignored_dir_prefixes(repo_root);
-            collect_matching_files(repo_root, matcher, &ignored_dirs, &mut files)?;
+            collect_matching_files(
+                repo_root,
+                repo_root,
+                matcher,
+                &ignored_dirs,
+                scope,
+                &mut files,
+            )?;
             filter_git_ignored(repo_root, &mut files);
         }
     } else {
         // Fallback to pure filesystem walk for non-Git trees
         let ignored_dirs = HashSet::new();
-        collect_matching_files(repo_root, matcher, &ignored_dirs, &mut files)?;
+        collect_matching_files(
+            repo_root,
+            repo_root,
+            matcher,
+            &ignored_dirs,
+            scope,
+            &mut files,
+        )?;
+    }
+    if !scope.is_unscoped() && !tally.coverage_complete {
+        // The fallback walks enumerate matching files only; drop the
+        // out-of-scope ones here (the tracked walk skipped them inline).
+        files.retain(|path| {
+            let admitted = repo_relative_path(repo_root, path).is_ok_and(|rel| scope.admits(&rel));
+            if !admitted {
+                crate::scan_scope::record_exclusion();
+            }
+            admitted
+        });
     }
 
     // `files_indexed` is exactly the count of matched files collected, on both
@@ -261,9 +301,11 @@ fn git_tracked_files(repo_root: &Path) -> Option<Vec<PathBuf>> {
 }
 
 fn collect_matching_files(
+    repo_root: &Path,
     directory: &Path,
     matcher: &dyn Fn(&Path) -> bool,
     ignored_dirs: &HashSet<PathBuf>,
+    scope: &crate::scan_scope::ScanScope,
     files: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let entries = std::fs::read_dir(directory).map_err(|source| CodegraphError::ReadDirectory {
@@ -285,8 +327,15 @@ fn collect_matching_files(
             })?;
 
         if file_type.is_dir() {
-            if should_descend(&path) && !ignored_dirs.contains(&path) {
-                collect_matching_files(&path, matcher, ignored_dirs, files)?;
+            // A directory the scan scope excludes wholesale is never read, so
+            // an unreadable or huge excluded tree costs nothing, like `target/`.
+            let scoped_out =
+                repo_relative_path(repo_root, &path).is_ok_and(|rel| scope.excludes_dir(&rel));
+            if scoped_out {
+                crate::scan_scope::record_exclusion();
+            }
+            if should_descend(&path) && !ignored_dirs.contains(&path) && !scoped_out {
+                collect_matching_files(repo_root, &path, matcher, ignored_dirs, scope, files)?;
             }
         } else if file_type.is_file() && matcher(&path) {
             files.push(path);
