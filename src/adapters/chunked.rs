@@ -211,6 +211,13 @@ pub struct DaemonBatchScan {
     pub records: usize,
     /// The bytes of its JSONL lines.
     pub bytes: usize,
+    /// Whether the graph holds a record outside the code graph. The daemon
+    /// checks some domains against fields that name other records of the
+    /// same request or the store (a project `Task` and its
+    /// `ExternalLink`, a `PatchArtifact` and its producer session), and the
+    /// streaming planner does not keep those together, so such a graph goes
+    /// whole, one request per domain (issue #559).
+    pub has_non_codegraph: bool,
 }
 
 /// One streaming pass over `path` that validates every line and plans a
@@ -229,8 +236,10 @@ pub fn scan_for_daemon_batches(path: &Path) -> Result<DaemonBatchScan, ChunkedIn
     let mut repositories = Vec::new();
     let mut records = 0_usize;
     let mut bytes = 0_usize;
+    let mut has_non_codegraph = false;
     let eligibility = scan_records(path, None, &mut |record, length| {
         records += 1;
+        has_non_codegraph |= !record.id().starts_with("codegraph:");
         bytes = bytes.saturating_add(length);
         match record {
             GraphRecord::Tombstone { .. } => has_tombstones = true,
@@ -247,6 +256,7 @@ pub fn scan_for_daemon_batches(path: &Path) -> Result<DaemonBatchScan, ChunkedIn
         repositories,
         records,
         bytes,
+        has_non_codegraph,
     })
 }
 

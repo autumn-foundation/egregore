@@ -1521,6 +1521,390 @@ fn daemon_ingest_streams_a_graph_in_bounded_batches() {
     daemon.stop();
 }
 
+/// Runs one `eg` command and asserts it succeeds.
+fn run_eg_ok(args: &[&std::ffi::OsStr]) {
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args(args)
+        .assert()
+        .success();
+}
+
+/// The count on the `<name>: <n>` line of an ingest summary.
+fn summary_count(stdout: &str, name: &str) -> usize {
+    let prefix = format!("{name}: ");
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} line in {stdout}"))
+}
+
+/// The ID of the first `Symbol` node of `graph`.
+fn first_symbol_id(graph: &Path) -> String {
+    fs::read_to_string(graph)
+        .expect("graph should be readable")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["kind"] == "Symbol")
+        .and_then(|value| value["id"].as_str().map(str::to_owned))
+        .expect("the fixture graph has a Symbol node")
+}
+
+/// Asserts that the daemon serves record `id` back.
+fn assert_daemon_serves(metadata: &DaemonMetadata, id: &str) {
+    let response = http_request(
+        &metadata.address,
+        &format!(
+            "GET /v1/records/{id} HTTP/1.1\r\nHost: egregore\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            metadata.token
+        ),
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{id}: {response}");
+}
+
+/// The record IDs of a JSONL graph text, in file order.
+fn jsonl_ids(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).expect("record should parse");
+            value["id"].as_str().expect("record id").to_owned()
+        })
+        .collect()
+}
+
+/// The graphs of the issue #559 repro, written under `dir`: a code graph
+/// with a stable repository identity, an observation that cites one of its
+/// symbols, and a log graph.
+struct DomainGraphs {
+    obs: PathBuf,
+    log: PathBuf,
+    code_text: String,
+    obs_text: String,
+    log_text: String,
+}
+
+fn write_domain_graphs(dir: &Path) -> DomainGraphs {
+    use std::ffi::OsStr;
+    let code = dir.join("code.jsonl");
+    let obs = dir.join("obs.jsonl");
+    let log = dir.join("log.jsonl");
+    let app_log = dir.join("app.log");
+    let log_repo = dir.join("repo");
+    fs::create_dir_all(&log_repo).expect("log repo dir");
+    fs::write(&app_log, "2026-03-01T00:00:00Z ERROR request failed\n").expect("app log");
+    run_eg_ok(&[
+        OsStr::new("scan"),
+        fixture_repo().as_os_str(),
+        OsStr::new("--repo-id-override"),
+        OsStr::new("fixture-559"),
+        OsStr::new("--out"),
+        code.as_os_str(),
+    ]);
+    let symbol = first_symbol_id(&code);
+    let observation_args = [
+        "write",
+        "observation",
+        "--agent-id",
+        "a1",
+        "--session-id",
+        "s1",
+        "--observed-at",
+        "2026-03-01T00:00:00Z",
+        "--source-handle",
+        "notes.md",
+        "--text",
+        "an observation",
+        "--confidence",
+        "0.9",
+        "--evidence-target",
+        &symbol,
+        "--out",
+    ];
+    let mut args: Vec<&OsStr> = observation_args.iter().map(OsStr::new).collect();
+    args.push(obs.as_os_str());
+    run_eg_ok(&args);
+    run_eg_ok(&[
+        OsStr::new("scan-logs"),
+        app_log.as_os_str(),
+        OsStr::new("--repo-path"),
+        log_repo.as_os_str(),
+        OsStr::new("--out"),
+        log.as_os_str(),
+    ]);
+    let read = |path: &Path| fs::read_to_string(path).expect("graph should be readable");
+    let graphs = DomainGraphs {
+        code_text: read(&code),
+        obs_text: read(&obs),
+        log_text: read(&log),
+        obs,
+        log,
+    };
+    assert!(
+        jsonl_ids(&graphs.obs_text)
+            .iter()
+            .all(|id| id.starts_with("agent_memory:v1:"))
+    );
+    assert!(
+        jsonl_ids(&graphs.log_text)
+            .iter()
+            .all(|id| id.starts_with("log:v"))
+    );
+    graphs
+}
+
+#[test]
+fn daemon_ingest_sends_agent_memory_log_and_mixed_graphs() {
+    // Issue #559: `eg ingest --adapter daemon` sent every record under the
+    // `codegraph` domain, so the daemon refused all agent-memory and log
+    // records. Each record-ID domain now goes in its own request.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let dir = temp.path();
+    let data_dir = dir.join("store");
+    let graphs = write_domain_graphs(dir);
+    let (code_text, obs_text, log_text) = (&graphs.code_text, &graphs.obs_text, &graphs.log_text);
+
+    // One file holding the code graph, the observation that cites it, and
+    // the log graph: an `eg export`-style mixed dump. The observation comes
+    // first in the file; the code graph still goes first, so its citation
+    // resolves.
+    let mixed = dir.join("mixed.jsonl");
+    fs::write(&mixed, format!("{obs_text}{code_text}{log_text}")).expect("mixed graph");
+    let total = jsonl_ids(obs_text).len() + jsonl_ids(code_text).len() + jsonl_ids(log_text).len();
+
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&mixed, &data_dir, "mixed", &[]);
+    // The daemon may add records of its own (the observation's OBSERVES
+    // edge), so every line of the file is attempted, and all are new.
+    let attempted = summary_count(&stdout, "attempted");
+    assert!(attempted >= total, "{stdout}");
+    assert_eq!(summary_count(&stdout, "inserted"), attempted, "{stdout}");
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    assert!(stdout.contains("idempotent: false\n"), "{stdout}");
+
+    // A retry under the same key replays every domain request.
+    let retry = daemon_ingest_stdout(&mixed, &data_dir, "mixed", &[]);
+    assert!(retry.contains("idempotent: true\n"), "{retry}");
+    assert!(retry.contains("failed: 0\n"), "{retry}");
+
+    let metadata = read_metadata(&data_dir);
+    for id in jsonl_ids(obs_text)
+        .into_iter()
+        .chain(jsonl_ids(log_text))
+        .chain(jsonl_ids(code_text).into_iter().take(1))
+    {
+        assert_daemon_serves(&metadata, &id);
+    }
+
+    // The single-domain files of the issue's repro go through on their own
+    // too, under the caller's key unchanged.
+    let obs_only = daemon_ingest_stdout(&graphs.obs, &data_dir, "k1", &[]);
+    assert!(obs_only.contains("failed: 0\n"), "{obs_only}");
+    assert!(obs_only.contains("inserted: 0\n"), "{obs_only}");
+    let log_only = daemon_ingest_stdout(&graphs.log, &data_dir, "k2", &[]);
+    assert!(log_only.contains("failed: 0\n"), "{log_only}");
+    daemon.stop();
+}
+
+#[test]
+fn a_mixed_graph_over_the_batch_bound_goes_whole_per_domain() {
+    // Issue #559 review: the streaming planner keeps neither a project
+    // `Task` with its `ExternalLink` nor an artifact with its producer
+    // session in one batch, so a graph with records outside the code graph
+    // never streams: it goes whole, one request per domain, under
+    // `<key>:<domain>`, even past the batch bound.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let dir = temp.path();
+    let data_dir = dir.join("store");
+    let graphs = write_domain_graphs(dir);
+    let mut log_nodes = String::new();
+    for line in graphs
+        .log_text
+        .lines()
+        .filter(|line| line.starts_with(r#"{"record_type":"node""#))
+    {
+        log_nodes.push_str(line);
+        log_nodes.push('\n');
+    }
+    let code_and_log = dir.join("code_and_log.jsonl");
+    fs::write(&code_and_log, format!("{}{log_nodes}", graphs.code_text))
+        .expect("code and log graph");
+    let both = jsonl_ids(&graphs.code_text).len() + jsonl_ids(&log_nodes).len();
+    let batched = ["--daemon-batch-records", "5"];
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&code_and_log, &data_dir, "batched", &batched);
+    assert!(stdout.contains(&format!("attempted: {both}\n")), "{stdout}");
+    assert!(stdout.contains(&format!("inserted: {both}\n")), "{stdout}");
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    let retry = daemon_ingest_stdout(&code_and_log, &data_dir, "batched", &batched);
+    assert!(retry.contains("idempotent: true\n"), "{retry}");
+    let receipts = fs::read_to_string(runtime_dir_for_data_dir(&data_dir).join("idempotency.json"))
+        .expect("daemon receipts should be readable");
+    assert!(
+        receipts.contains("batched:codegraph\"")
+            && receipts.contains("batched:log\"")
+            && !receipts.contains("batched:batch:"),
+        "a mixed graph goes whole, per domain: {receipts}"
+    );
+    let metadata = read_metadata(&data_dir);
+    for id in jsonl_ids(&log_nodes) {
+        assert_daemon_serves(&metadata, &id);
+    }
+    daemon.stop();
+}
+
+#[test]
+fn daemon_ingest_sends_a_patch_artifact_after_its_producer_session() {
+    // Issue #559 review: `eg write artifact` writes the producer
+    // `AgentSession` and the `PatchArtifact` that names it in one file. The
+    // daemon resolves `producer_session_id` against the request or the
+    // store, so the agent sessions go before the artifact domain.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let dir = temp.path();
+    let data_dir = dir.join("store");
+    let patch = dir.join("fix.diff");
+    fs::write(
+        &patch,
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n",
+    )
+    .expect("patch file");
+    let artifact = dir.join("artifact.jsonl");
+    let patch_arg = patch.to_str().expect("utf8 path");
+    let artifact_arg = artifact.to_str().expect("utf8 path");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args([
+            "write",
+            "artifact",
+            "--agent-id",
+            "a1",
+            "--agent-kind",
+            "other",
+            "--session-id",
+            "s1",
+            "--observed-at",
+            "2026-03-01T00:00:00Z",
+            "--patch-file",
+            patch_arg,
+            "--source-artifact-path",
+            patch_arg,
+            "--source-artifact-hash",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--validation-summary",
+            "fixture patch",
+            "--target-file",
+            "src/lib.rs",
+            "--out",
+            artifact_arg,
+        ])
+        .assert()
+        .success();
+    let text = fs::read_to_string(&artifact).expect("artifact graph");
+    let ids = jsonl_ids(&text);
+    assert!(
+        ids.iter().any(|id| id.starts_with("artifact:v1:")),
+        "{text}"
+    );
+    assert!(
+        ids.iter().any(|id| id.starts_with("agent_memory:v1:")),
+        "{text}"
+    );
+
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&artifact, &data_dir, "artifact", &[]);
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    let metadata = read_metadata(&data_dir);
+    for id in &ids {
+        assert_daemon_serves(&metadata, id);
+    }
+    daemon.stop();
+}
+
+#[test]
+fn daemon_ingest_sends_an_imported_trajectory_with_run_to_session_edges() {
+    // Issue #559 review: an importer writes the legacy
+    // `AgentRun -SESSION_OF-> AgentSession` edge. Only the agent and session
+    // nodes go in the early request, so the edge waits for its run.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let traj = temp.path().join("traj.jsonl");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/agent_memory/link_evidence_basic/trajectory.traj");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("import-traj")
+        .arg(&fixture)
+        .arg("--out")
+        .arg(&traj)
+        .assert()
+        .success();
+    let text = fs::read_to_string(&traj).expect("trajectory graph");
+    assert!(text.contains(r#""kind":"AgentRun""#), "{text}");
+    assert!(text.contains(r#""label":"SESSION_OF""#), "{text}");
+
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&traj, &data_dir, "traj", &[]);
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    let metadata = read_metadata(&data_dir);
+    for id in jsonl_ids(&text) {
+        assert_daemon_serves(&metadata, &id);
+    }
+    daemon.stop();
+}
+
+#[test]
+fn daemon_ingest_refuses_an_unknown_record_domain_before_sending() {
+    // Issue #559: a record whose ID names no daemon domain is refused by the
+    // client, naming the record, and nothing of the graph is written.
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let code = temp.path().join("code.jsonl");
+    run_eg_ok(&[
+        OsStr::new("scan"),
+        fixture_repo().as_os_str(),
+        OsStr::new("--repo-id-override"),
+        OsStr::new("fixture-559"),
+        OsStr::new("--out"),
+        code.as_os_str(),
+    ]);
+    let code_text = fs::read_to_string(&code).expect("graph should be readable");
+    let first = code_text.lines().next().expect("a record").to_owned();
+    let mut value: serde_json::Value = serde_json::from_str(&first).expect("record");
+    value["id"] = serde_json::Value::from("mystery:v1:unknown");
+    let bad = temp.path().join("bad.jsonl");
+    fs::write(&bad, format!("{code_text}{value}\n")).expect("bad graph");
+
+    let mut daemon = start_daemon(&data_dir);
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("ingest")
+        .arg(&bad)
+        .args(["--adapter", "daemon", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--idempotency-key", "bad"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "record 'mystery:v1:unknown' has an ID that names no domain the daemon ingests",
+        ));
+    let metadata = read_metadata(&data_dir);
+    let response = http_request(
+        &metadata.address,
+        &format!(
+            "GET /v1/records/{} HTTP/1.1\r\nHost: egregore\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            first_record_id(&code),
+            metadata.token
+        ),
+    );
+    assert!(
+        response.contains(r#""record":null"#),
+        "nothing of a refused graph is written: {response}"
+    );
+    daemon.stop();
+}
+
 #[test]
 fn a_batched_ingest_that_the_store_identity_refuses_writes_nothing() {
     // The Repository nodes go in the first request, so a graph that the

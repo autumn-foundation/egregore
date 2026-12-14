@@ -2220,6 +2220,239 @@ impl DaemonIngestRefused {
     }
 }
 
+/// The ingest request group of a record that `eg ingest --adapter daemon`
+/// sends, named by the prefix of its record ID (issue #559).
+///
+/// The daemon checks every record of an ingest request against the one
+/// domain the request names, so the CLI sends each domain of a graph in its
+/// own request. The variants are declared in send order, which the derived
+/// `Ord` follows: the code graph first; then the agents and sessions of
+/// agent memory, which a `PatchArtifact` names as its producer; then the
+/// domains that agent memory cites (verification, artifact, project,
+/// semantic, log); then the rest of agent memory; then user context. A
+/// record that cites a record of an earlier group in the same graph then
+/// finds its target already written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IngestDomain {
+    /// `codegraph:` records.
+    Codegraph,
+    /// The `Agent` and `AgentSession` nodes of agent memory
+    /// (`agent_memory:v1:`), sent under domain `agent_memory` ahead of the
+    /// domains that name a producer session. Their edges go with the rest
+    /// of agent memory.
+    AgentSessions,
+    /// `verification:v1:` records.
+    Verification,
+    /// `artifact:v1:` records.
+    Artifact,
+    /// `project:v1:` records.
+    Project,
+    /// `semantic:v1:` records.
+    Semantic,
+    /// `log:v<N>:` records.
+    Log,
+    /// The other `agent_memory:v1:` records.
+    AgentMemory,
+    /// `user_context:v1:` records.
+    UserContext,
+}
+
+impl IngestDomain {
+    /// Every group, in send order.
+    pub const ALL: [Self; 9] = [
+        Self::Codegraph,
+        Self::AgentSessions,
+        Self::Verification,
+        Self::Artifact,
+        Self::Project,
+        Self::Semantic,
+        Self::Log,
+        Self::AgentMemory,
+        Self::UserContext,
+    ];
+
+    /// The domain whose ID prefix `id` carries, if the daemon ingests it.
+    /// An `agent_memory:v1:` ID answers [`Self::AgentMemory`]; only
+    /// [`Self::of_record`] tells the agents and sessions apart.
+    #[must_use]
+    pub fn of_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|domain| *domain != Self::AgentSessions)
+            .find(|domain| record_id_matches_domain(id, domain.as_str()))
+    }
+
+    /// The request group `record` goes in, if the daemon ingests its domain.
+    #[must_use]
+    pub fn of_record(record: &GraphRecord) -> Option<Self> {
+        let domain = Self::of_id(record.id())?;
+        // Only the nodes go early: an edge can start at a node of the late
+        // group (an importer's `AgentRun -SESSION_OF-> AgentSession`), and
+        // the daemon refuses an edge whose endpoint is not yet written.
+        let is_session_record = matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Agent | NodeKind::AgentSession,
+                ..
+            }
+        );
+        Some(if domain == Self::AgentMemory && is_session_record {
+            Self::AgentSessions
+        } else {
+            domain
+        })
+    }
+
+    /// The domain name the daemon takes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codegraph => "codegraph",
+            Self::Verification => "verification",
+            Self::Artifact => "artifact",
+            Self::Project => "project",
+            Self::Semantic => "semantic",
+            Self::Log => "log",
+            // The agent sessions are agent memory, sent in an early request.
+            Self::AgentSessions | Self::AgentMemory => "agent_memory",
+            Self::UserContext => "user_context",
+        }
+    }
+
+    /// The name of the group in its idempotency key and in diagnostics:
+    /// the domain name, except `agent_sessions` for [`Self::AgentSessions`].
+    #[must_use]
+    pub const fn group_name(self) -> &'static str {
+        match self {
+            Self::AgentSessions => "agent_sessions",
+            other => other.as_str(),
+        }
+    }
+}
+
+/// The records of one graph split by [`IngestDomain`], in send order.
+#[derive(Debug, Default)]
+pub struct DomainGroups<'a> {
+    /// Each domain with its records, in send order and in file order within
+    /// a domain. Never holds an empty group.
+    pub groups: Vec<(IngestDomain, Vec<&'a GraphRecord>)>,
+}
+
+/// A record whose ID names no domain the daemon ingests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownIngestDomain {
+    /// The record ID, control-sanitized and length-capped.
+    pub record_id: String,
+}
+
+impl std::fmt::Display for UnknownIngestDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "record '{}' has an ID that names no domain the daemon ingests",
+            self.record_id
+        )
+    }
+}
+
+impl std::error::Error for UnknownIngestDomain {}
+
+/// Splits `records` by the domain each record ID names (issue #559).
+///
+/// Every record is kept: an edge the daemon would make itself is still
+/// sent, and the daemon refuses it loudly, rather than the client dropping
+/// a record whose node fields might not regenerate it.
+///
+/// # Errors
+///
+/// Returns [`UnknownIngestDomain`] for the first record whose ID names no
+/// domain the daemon ingests, before anything is sent.
+pub fn group_records_by_domain(
+    records: &[GraphRecord],
+) -> Result<DomainGroups<'_>, UnknownIngestDomain> {
+    let mut groups: BTreeMap<IngestDomain, Vec<&GraphRecord>> = BTreeMap::new();
+    for record in records {
+        let domain = IngestDomain::of_record(record).ok_or_else(|| UnknownIngestDomain {
+            record_id: sanitize_record_id_for_message(record.id()),
+        })?;
+        groups.entry(domain).or_default().push(record);
+    }
+    Ok(DomainGroups {
+        groups: groups.into_iter().collect(),
+    })
+}
+
+/// A record ID from an operator file, safe to echo in one diagnostic line.
+fn sanitize_record_id_for_message(id: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let mut out: String = id
+        .chars()
+        .take(MAX_CHARS)
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect();
+    if id.chars().count() > MAX_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The idempotency key of the `domain` request of one ingest keyed `key`.
+///
+/// A graph of one domain keeps the key unchanged, so a daemon receipt
+/// of an ingest from before issue #559 still answers its retry; a graph of
+/// several domains gives each request `<key>:<domain>`.
+#[must_use]
+pub fn domain_idempotency_key(key: &str, domain: IngestDomain, domains: usize) -> String {
+    if domains > 1 {
+        format!("{key}:{}", domain.group_name())
+    } else {
+        key.to_owned()
+    }
+}
+
+/// The outcome of [`DaemonClient::ingest_records_by_domain`].
+#[derive(Debug)]
+pub struct DomainIngestOutcome {
+    /// The counts of every request sent, added up.
+    pub response: DaemonIngestResponse,
+    /// The domains sent, in order.
+    pub sent: Vec<IngestDomain>,
+    /// The domains not sent, with their record counts, because an earlier
+    /// domain had a refused record.
+    pub unsent: Vec<(IngestDomain, usize)>,
+}
+
+impl DaemonIngestResponse {
+    /// An empty response, to add request responses into.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            attempted: 0,
+            succeeded: 0,
+            failed: 0,
+            failures: Vec::new(),
+            record_ids: Vec::new(),
+            idempotent: true,
+            inserted: 0,
+            unchanged: 0,
+        }
+    }
+
+    /// Adds the counts and failures of `other` into `self`. `idempotent`
+    /// stays true only while every added response was a replay. The record
+    /// IDs of `other` are dropped: a streamed ingest adds up one response
+    /// per batch, and keeping every ID would grow with the whole graph.
+    pub fn absorb(&mut self, other: Self) {
+        self.attempted += other.attempted;
+        self.succeeded += other.succeeded;
+        self.failed += other.failed;
+        self.inserted += other.inserted;
+        self.unchanged += other.unchanged;
+        self.idempotent &= other.idempotent;
+        self.failures.extend(other.failures);
+    }
+}
+
 /// Client for the local Egregore daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -2351,30 +2584,80 @@ impl DaemonClient {
         }
     }
 
-    /// Sends one batch of a batched codegraph ingest to the daemon.
+    /// Sends graph records of any mix of domains to the daemon, one request
+    /// per [`IngestDomain`] in send order (issue #559).
     ///
-    /// `persist_indexes` is `false` on every batch but the last, so the
-    /// daemon persists its indexes once per ingest instead of once per batch.
+    /// This is the client of `eg ingest --adapter daemon`, whose input can
+    /// be the output of any producer: `eg scan`, `eg write …`, `eg
+    /// scan-logs`, an importer, or an `eg export` dump. Each request carries
+    /// the key [`domain_idempotency_key`] gives. A domain with a refused
+    /// record ends the ingest; the domains after it are reported in
+    /// `unsent` and not sent, and the domains before it stay written. An
+    /// empty `records` sends one empty `codegraph` request, as before.
+    ///
+    /// `persist_indexes` is passed to every request: `false` on every batch
+    /// of a batched ingest but the last checkpoint.
     ///
     /// # Errors
     ///
-    /// Returns an error if the daemon rejects the request or cannot be reached.
-    pub fn ingest_record_batch(
+    /// Returns an error before sending anything if a record ID names no
+    /// domain the daemon ingests, and an error naming the domain and the
+    /// domains already written if the daemon cannot be reached or refuses a
+    /// request.
+    pub fn ingest_records_by_domain(
         &self,
         records: &[GraphRecord],
         (agent_id, session_id): (&str, &str),
         idempotency_key: &str,
         dangling_citation_policy: DanglingCitationPolicy,
         persist_indexes: bool,
-    ) -> Result<DaemonIngestResponse> {
-        self.ingest_records_in_domain(
-            records,
-            agent_id,
-            session_id,
-            idempotency_key,
-            dangling_citation_policy,
-            ("codegraph", persist_indexes),
-        )
+    ) -> Result<DomainIngestOutcome> {
+        let DomainGroups { mut groups } = group_records_by_domain(records)?;
+        if groups.is_empty() {
+            groups.push((IngestDomain::Codegraph, Vec::new()));
+        }
+        let domains = groups.len();
+        let mut outcome = DomainIngestOutcome {
+            response: DaemonIngestResponse::empty(),
+            sent: Vec::new(),
+            unsent: Vec::new(),
+        };
+        let mut groups = groups.into_iter();
+        for (domain, group) in groups.by_ref() {
+            let key = domain_idempotency_key(idempotency_key, domain, domains);
+            let response = self
+                .ingest_records_in_domain(
+                    &group,
+                    agent_id,
+                    session_id,
+                    &key,
+                    dangling_citation_policy,
+                    (domain.as_str(), persist_indexes),
+                )
+                .with_context(|| {
+                    let written: Vec<&str> =
+                        outcome.sent.iter().map(|sent| sent.group_name()).collect();
+                    if written.is_empty() {
+                        format!("daemon ingest of {} records failed", domain.group_name())
+                    } else {
+                        format!(
+                            "daemon ingest of {} records failed; already written: {}",
+                            domain.group_name(),
+                            written.join(", ")
+                        )
+                    }
+                })?;
+            let refused = response.failed > 0;
+            outcome.response.absorb(response);
+            outcome.sent.push(domain);
+            if refused {
+                break;
+            }
+        }
+        outcome.unsent = groups
+            .map(|(domain, group)| (domain, group.len()))
+            .collect();
+        Ok(outcome)
     }
 
     /// Sends agent-memory records to the daemon.
@@ -2439,16 +2722,17 @@ impl DaemonClient {
     /// Sends graph records to the daemon under an explicit ingest domain.
     ///
     /// Private: domain selection is a per-caller-type decision, so each
-    /// caller type gets its own hardcoded-domain wrapper (`ingest_records`
-    /// for `codegraph`, `ingest_agent_memory_records` for `agent_memory`,
-    /// `ingest_feed_records` for a domain that a feed record ID names).
+    /// caller type gets its own wrapper (`ingest_records` for `codegraph`,
+    /// `ingest_agent_memory_records` for `agent_memory`,
+    /// `ingest_feed_records` for a domain that a feed record ID names,
+    /// `ingest_records_by_domain` for the domain each record ID names).
     ///
     /// # Errors
     ///
     /// Returns an error if the daemon rejects the request or cannot be reached.
-    fn ingest_records_in_domain(
+    fn ingest_records_in_domain<R: Serialize>(
         &self,
-        records: &[GraphRecord],
+        records: &[R],
         agent_id: &str,
         session_id: &str,
         idempotency_key: &str,
@@ -19152,5 +19436,238 @@ mod tests {
             None
         );
         assert_eq!(current_temporal_commit(MULTI_COMMIT_ID, [].iter()), None);
+    }
+
+    // Issue #559: `eg ingest --adapter daemon` splits a graph by the domain
+    // each record ID names, so the daemon's per-request domain check passes.
+    fn domain_probe_node(id: &str) -> GraphRecord {
+        receipt_node(id, "domain probe")
+    }
+
+    #[test]
+    fn ingest_domain_of_id_names_every_daemon_domain() {
+        let cases = [
+            ("codegraph:v12:aa", IngestDomain::Codegraph),
+            ("verification:v1:aa", IngestDomain::Verification),
+            ("artifact:v1:aa", IngestDomain::Artifact),
+            ("project:v1:aa", IngestDomain::Project),
+            ("semantic:v1:aa", IngestDomain::Semantic),
+            ("log:v1:aa", IngestDomain::Log),
+            ("agent_memory:v1:aa", IngestDomain::AgentMemory),
+            ("user_context:v1:aa", IngestDomain::UserContext),
+        ];
+        for (id, domain) in cases {
+            assert_eq!(IngestDomain::of_id(id), Some(domain), "{id}");
+            // The name is one the daemon's ingest handler accepts, and the
+            // daemon's own prefix check agrees with the split.
+            assert!(record_id_matches_domain(id, domain.as_str()), "{id}");
+        }
+        assert_eq!(IngestDomain::of_id("mystery:v1:aa"), None);
+        assert_eq!(IngestDomain::of_id(""), None);
+        // Every domain once, plus the agent-session group of agent memory.
+        assert_eq!(IngestDomain::ALL.len(), cases.len() + 1);
+    }
+
+    #[test]
+    fn agent_sessions_go_before_the_artifacts_that_name_them() {
+        // A `PatchArtifact` names its producer `AgentSession`, which the
+        // daemon looks up in the request or the store, so `eg write
+        // artifact` output (session + artifact in one file) needs the
+        // sessions sent first; the rest of agent memory still goes late.
+        let mut session = domain_probe_node("agent_memory:v1:session");
+        if let GraphRecord::Node { kind, .. } = &mut session {
+            *kind = NodeKind::AgentSession;
+        }
+        let mut agent = domain_probe_node("agent_memory:v1:agent");
+        if let GraphRecord::Node { kind, .. } = &mut agent {
+            *kind = NodeKind::Agent;
+        }
+        let mut session_of = GraphRecord::edge(
+            EdgeLabel::SessionOf,
+            "agent_memory:v1:session".to_owned(),
+            "agent_memory:v1:agent".to_owned(),
+            None,
+            "session of".to_owned(),
+        );
+        if let GraphRecord::Edge { id, .. } = &mut session_of {
+            *id = "agent_memory:v1:session-of".to_owned();
+        }
+        let mut run = domain_probe_node("agent_memory:v1:run");
+        if let GraphRecord::Node { kind, .. } = &mut run {
+            *kind = NodeKind::AgentRun;
+        }
+        let records = vec![
+            domain_probe_node("artifact:v1:patch"),
+            domain_probe_node("agent_memory:v1:obs"),
+            session_of,
+            agent,
+            session,
+            run,
+        ];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        let order: Vec<(IngestDomain, usize)> = groups
+            .groups
+            .iter()
+            .map(|(domain, group)| (*domain, group.len()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Agent and session nodes early; every edge (a
+                // `SESSION_OF` can start at a late `AgentRun`) and the run
+                // go with the rest of agent memory.
+                (IngestDomain::AgentSessions, 2),
+                (IngestDomain::Artifact, 1),
+                (IngestDomain::AgentMemory, 3),
+            ]
+        );
+        assert_eq!(IngestDomain::AgentSessions.as_str(), "agent_memory");
+        assert_eq!(IngestDomain::AgentSessions.group_name(), "agent_sessions");
+        assert_eq!(
+            domain_idempotency_key("k", IngestDomain::AgentSessions, 2),
+            "k:agent_sessions"
+        );
+        assert_eq!(
+            IngestDomain::of_id("agent_memory:v1:session"),
+            Some(IngestDomain::AgentMemory)
+        );
+    }
+
+    #[test]
+    fn group_records_by_domain_sends_code_first_and_agent_memory_late() {
+        let records = vec![
+            domain_probe_node("agent_memory:v1:obs"),
+            domain_probe_node("log:v1:line"),
+            domain_probe_node("codegraph:v12:b"),
+            domain_probe_node("verification:v1:run"),
+            domain_probe_node("codegraph:v12:a"),
+        ];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        let order: Vec<(IngestDomain, Vec<&str>)> = groups
+            .groups
+            .iter()
+            .map(|(domain, group)| (*domain, group.iter().map(|r| r.id()).collect()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // File order is kept within a domain.
+                (
+                    IngestDomain::Codegraph,
+                    vec!["codegraph:v12:b", "codegraph:v12:a"]
+                ),
+                (IngestDomain::Verification, vec!["verification:v1:run"]),
+                (IngestDomain::Log, vec!["log:v1:line"]),
+                (IngestDomain::AgentMemory, vec!["agent_memory:v1:obs"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_records_by_domain_keeps_edges_the_daemon_could_make_itself() {
+        // Review of #559: dropping such an edge client-side lost the
+        // criterion `EXTERNAL_HANDLE` edges that no node field regenerates,
+        // so every record is sent and the daemon decides, loudly.
+        let mut handle = GraphRecord::edge(
+            EdgeLabel::ExternalHandle,
+            "project:v1:criterion".to_owned(),
+            "project:v1:link".to_owned(),
+            None,
+            "external handle".to_owned(),
+        );
+        if let GraphRecord::Edge { id, .. } = &mut handle {
+            *id = "project:v1:handle".to_owned();
+        }
+        assert!(is_daemon_synthesized_project_edge(&handle));
+        let records = vec![domain_probe_node("project:v1:criterion"), handle];
+        let groups = group_records_by_domain(&records).expect("every ID names a domain");
+        assert_eq!(groups.groups.len(), 1);
+        assert_eq!(groups.groups[0].0, IngestDomain::Project);
+        assert_eq!(groups.groups[0].1.len(), 2);
+    }
+
+    #[test]
+    fn group_records_by_domain_refuses_an_unknown_prefix_with_a_safe_id() {
+        let records = vec![
+            domain_probe_node("codegraph:v12:a"),
+            domain_probe_node("mystery:v1:\u{1b}[31mred"),
+        ];
+        let error = group_records_by_domain(&records).expect_err("unknown prefix");
+        assert_eq!(error.record_id, "mystery:v1:?[31mred");
+        assert!(
+            error
+                .to_string()
+                .contains("names no domain the daemon ingests")
+        );
+
+        let long = format!("mystery:{}", "x".repeat(500));
+        let error = group_records_by_domain(&[domain_probe_node(&long)]).expect_err("unknown");
+        assert!(error.record_id.ends_with("..."));
+        assert_eq!(error.record_id.chars().count(), 203);
+    }
+
+    #[test]
+    fn group_records_by_domain_of_nothing_is_empty() {
+        let groups = group_records_by_domain(&[]).expect("empty graph");
+        assert!(groups.groups.is_empty());
+    }
+
+    #[test]
+    fn domain_idempotency_key_keeps_a_single_domain_key_unchanged() {
+        assert_eq!(
+            domain_idempotency_key("k1", IngestDomain::AgentMemory, 1),
+            "k1"
+        );
+        assert_eq!(
+            domain_idempotency_key("k1", IngestDomain::AgentMemory, 2),
+            "k1:agent_memory"
+        );
+        assert_eq!(
+            domain_idempotency_key("k1:batch:3", IngestDomain::Log, 3),
+            "k1:batch:3:log"
+        );
+    }
+
+    #[test]
+    fn daemon_ingest_response_absorb_adds_counts_and_ands_idempotent() {
+        let mut total = DaemonIngestResponse::empty();
+        assert!(total.idempotent);
+        total.absorb(DaemonIngestResponse {
+            attempted: 2,
+            succeeded: 2,
+            failed: 0,
+            failures: Vec::new(),
+            record_ids: vec!["a".to_owned(), "b".to_owned()],
+            idempotent: true,
+            inserted: 1,
+            unchanged: 1,
+        });
+        total.absorb(DaemonIngestResponse {
+            attempted: 1,
+            succeeded: 0,
+            failed: 1,
+            failures: vec![DaemonIngestFailure {
+                record_id: "c".to_owned(),
+                message: "refused".to_owned(),
+            }],
+            record_ids: vec!["c".to_owned()],
+            idempotent: false,
+            inserted: 0,
+            unchanged: 0,
+        });
+        assert_eq!(
+            (
+                total.attempted,
+                total.succeeded,
+                total.failed,
+                total.inserted,
+                total.unchanged
+            ),
+            (3, 2, 1, 1, 1)
+        );
+        assert!(!total.idempotent);
+        // Bounded memory on the streamed path: no ID is kept.
+        assert!(total.record_ids.is_empty());
+        assert_eq!(total.failures.len(), 1);
     }
 }

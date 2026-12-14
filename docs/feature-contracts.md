@@ -431,6 +431,25 @@ step holds neither the history text nor a request over the daemon's 32 MiB limit
 still replays full history (`docs/cli/init.md`). The embedded store itself still holds
 every commit's records; per-commit delta emission is the follow-up that would shrink it.
 
+### `eg ingest --adapter daemon` sends every record domain (#559)
+
+The daemon refuses a request whose records do not all carry the ID prefix of the
+domain it names, and the CLI used to send every record as `codegraph`, so no
+agent-memory, log, verification, artifact, project, semantic, or user-context record
+could reach a daemon-served store from `eg ingest` (the documented remedy for
+`store_contended`). The client now splits the graph by record-ID prefix and sends one
+request per domain, code graph first, then agent sessions (a `PatchArtifact` names
+its producer session), and the rest of agent memory after the domains it cites. A
+single-domain graph keeps the caller's key; a mixed one keys each request
+`<key>:<group>` (the group is the domain name, or `agent_sessions`); only a
+code-graph-only graph streams in batches, so a mixed graph goes whole, per domain. An
+unknown prefix is
+refused before anything is sent; a refused record stops the domains after it, each
+reported as `not sent`. Every record is sent: the daemon still refuses, loudly, the project and
+evidence edges it makes itself, which importer output and `eg export` dumps carry. A mixed graph is no longer one atomic request: the
+domains before a refusal stay written, and a same-key retry replays them. See
+`docs/cli/ingest.md`.
+
 ### `eg export` JSONL dump
 
 `eg export --data-dir <dir> --out <file.jsonl>` dumps every persisted record of
