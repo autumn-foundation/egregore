@@ -56,6 +56,50 @@ prepared node write carries the record's embedding vector exactly as the
 per-record write does, and matched-node embedding backfill runs in both
 paths.
 
+## The daemon adapter sends each record domain on its own (issue #559)
+
+The daemon checks every record of an ingest request against the one domain
+the request names (`codegraph`, `verification`, `artifact`, `project`,
+`semantic`, `log`, `agent_memory`, `user_context`). `eg ingest --adapter
+daemon` therefore splits its graph by the prefix of each record ID and sends
+one request per domain. Before issue #559 it sent every record as
+`codegraph`, so the daemon refused all output of `eg write …`, `eg
+scan-logs`, and the importers, and any mixed `eg export` dump.
+
+- **Send order.** `codegraph`, then `verification`, `artifact`, `project`,
+  `semantic`, `log`, then `agent_memory`, then `user_context`. Agent memory
+  cites the code graph and verification evidence, so it goes after them: an
+  observation that cites a record of the same file finds its target already
+  written, wherever the two lines sit in the file. File order is kept
+  within a domain.
+- **Idempotency keys.** A graph of one domain is sent under the key of the
+  ingest unchanged, so a daemon receipt from before this change still
+  answers its retry. A graph of several domains sends each request under
+  `<key>:<domain>`, for example `k1:agent_memory`. On the batched path
+  (below) a batch that spans domains does the same with its batch key,
+  `<key>:batch:<n>:<domain>`. A retry with the same key replays every
+  request and reports `idempotent: true` only when every one was a replay.
+- **An unknown domain.** A record whose ID names none of these domains is
+  refused before anything is sent, with
+  `record '<id>' has an ID that names no domain the daemon ingests` (the ID
+  control-sanitized and capped at 200 characters), exit 1.
+- **A refused record.** The domain whose request has a refused record ends
+  the ingest. Each refused record is printed, then one line
+  `not sent: <n> <domain> records, after a refused record` for each domain
+  after it, and the ingest exits 1. The domains before it stay written; a
+  retry with the same key replays them. A request the daemon refuses whole
+  (HTTP error) fails with `daemon ingest of <domain> records failed;
+  already written: <domains>`.
+- **Daemon-made project edges.** The `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and
+  `CLOSES_ACCEPTANCE_CRITERION` edges from a project node, which the
+  importers write for an embedded store, are left out: the daemon makes each
+  of them itself from a field of the node and refuses a request that carries
+  one (as `eg serve` does for a feed batch). The summary then adds the line
+  `skipped_daemon_synthesized_edges: <n>` after the six count lines; the line
+  is absent when there were none.
+
+The summary adds up the counts of every request.
+
 ## Chunked ingest: the graph streams from disk (issue #519)
 
 An embedded ingest without `--embed` no longer reads the whole graph into

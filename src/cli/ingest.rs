@@ -390,29 +390,16 @@ pub(crate) fn ingest(
                 idempotency_key.context("--idempotency-key is required for --adapter daemon")?;
             let client = DaemonClient::from_data_dir(&data_dir)
                 .with_context(|| format!("failed to load daemon for {}", data_dir.display()))?;
-            let response = client.ingest_records(
+            // Issue #559: one request per record-ID domain, so agent
+            // memory, log, and other non-code records reach the daemon too.
+            let outcome = client.ingest_records_by_domain(
                 &records,
-                agent_id,
-                session_id,
+                (agent_id, session_id),
                 idempotency_key,
                 dangling_citation_policy,
+                true,
             )?;
-            println!("attempted: {}", response.attempted);
-            println!("inserted: {}", response.inserted);
-            println!("unchanged: {}", response.unchanged);
-            println!("succeeded: {}", response.succeeded);
-            println!("failed: {}", response.failed);
-            println!("idempotent: {}", response.idempotent);
-            if response.failed == 0 {
-                // Producer-side sidecar build (issue #447) for the input
-                // graph, as on the fall-through path below.
-                auto_build_sidecar_index_unless(graph, no_index);
-                return Ok(());
-            }
-            for failure in &response.failures {
-                eprintln!("{}: {}", failure.record_id, failure.message);
-            }
-            anyhow::bail!("ingest failed for {} records", response.failed);
+            return finish_daemon_ingest(&outcome, graph, no_index, true);
         }
     };
 
@@ -474,21 +461,19 @@ fn ingest_daemon_batched(
         idempotency_key.context("--idempotency-key is required for --adapter daemon")?;
     let client = DaemonClient::from_data_dir(data_dir)
         .with_context(|| format!("failed to load daemon for {}", data_dir.display()))?;
-    let mut total = crate::daemon::DaemonIngestResponse {
-        attempted: 0,
-        succeeded: 0,
-        failed: 0,
-        failures: Vec::new(),
-        record_ids: Vec::new(),
-        idempotent: true,
-        inserted: 0,
-        unchanged: 0,
+    let mut total = crate::daemon::DomainIngestOutcome {
+        response: crate::daemon::DaemonIngestResponse::empty(),
+        sent: Vec::new(),
+        unsent: Vec::new(),
+        synthesized_project_edges: 0,
     };
     let mut index = 0_usize;
     let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
+        // A batch that spans several record-ID domains goes as one request
+        // per domain (issue #559), keyed `<key>:batch:<n>:<domain>`.
         let key = batch_idempotency_key(idempotency_key, index);
-        let response = client
-            .ingest_record_batch(
+        let outcome = client
+            .ingest_records_by_domain(
                 &batch,
                 (agent_id, session_id),
                 &key,
@@ -497,13 +482,14 @@ fn ingest_daemon_batched(
             )
             .with_context(|| format!("daemon ingest batch {index} failed"))?;
         index += 1;
-        total.attempted += response.attempted;
-        total.succeeded += response.succeeded;
-        total.failed += response.failed;
-        total.inserted += response.inserted;
-        total.unchanged += response.unchanged;
-        total.idempotent &= response.idempotent;
-        total.failures.extend(response.failures);
+        total.response.absorb(outcome.response);
+        total.synthesized_project_edges += outcome.synthesized_project_edges;
+        for domain in outcome.sent {
+            if !total.sent.contains(&domain) {
+                total.sent.push(domain);
+            }
+        }
+        total.unsent.extend(outcome.unsent);
         Ok(())
     };
     // The Repository nodes go first, so the daemon judges the identity of
@@ -522,23 +508,54 @@ fn ingest_daemon_batched(
         Err(BatchError::Send(error)) => return Err(error),
     }
     // Each batch defers its index persist, so one persist covers the ingest.
-    if total.succeeded > 0 {
+    if total.response.succeeded > 0 {
         client
             .checkpoint()
             .context("daemon ingest wrote every batch, but the checkpoint failed")?;
     }
+    finish_daemon_ingest(&total, graph, no_index, index > 0)?;
+    Ok(true)
+}
+
+/// Prints the summary of a daemon ingest and ends it (issue #559).
+///
+/// The six count lines are as before issue #559. A line
+/// `skipped_daemon_synthesized_edges: <n>` follows only when the graph held
+/// project edges the daemon makes itself. Fails, after printing each
+/// refused record and each domain left unsent, when any record was refused.
+#[cfg(feature = "embedded-aletheiadb")]
+fn finish_daemon_ingest(
+    outcome: &crate::daemon::DomainIngestOutcome,
+    graph: &Path,
+    no_index: bool,
+    sent_any: bool,
+) -> Result<()> {
+    let total = &outcome.response;
     println!("attempted: {}", total.attempted);
     println!("inserted: {}", total.inserted);
     println!("unchanged: {}", total.unchanged);
     println!("succeeded: {}", total.succeeded);
     println!("failed: {}", total.failed);
-    println!("idempotent: {}", total.idempotent && index > 0);
+    println!("idempotent: {}", total.idempotent && sent_any);
+    if outcome.synthesized_project_edges > 0 {
+        println!(
+            "skipped_daemon_synthesized_edges: {}",
+            outcome.synthesized_project_edges
+        );
+    }
     if total.failed == 0 {
+        // Producer-side sidecar build (issue #447) for the input graph.
         auto_build_sidecar_index_unless(graph, no_index);
-        return Ok(true);
+        return Ok(());
     }
     for failure in &total.failures {
         eprintln!("{}: {}", failure.record_id, failure.message);
+    }
+    for (domain, records) in &outcome.unsent {
+        eprintln!(
+            "not sent: {records} {} records, after a refused record",
+            domain.as_str()
+        );
     }
     anyhow::bail!("ingest failed for {} records", total.failed);
 }
