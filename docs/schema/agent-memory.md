@@ -457,7 +457,7 @@ removing a label is a schema version bump.
 | `SESSION_OF` | `agent_memory` | `agent_memory` | `AgentSession` | `Agent` | many:1 | no |
 | `AUTHORED_BY` | any | `agent_memory` | any | `AgentSession` | many:1 | no |
 | `HAS_EVIDENCE` | any | `agent_memory` | any | `Verification`, `CommandEvidence` | many:many | no |
-| `OBSERVES` | `agent_memory` | `codegraph` | `Observation` | any | many:many | yes |
+| `OBSERVES` | `agent_memory` | `codegraph` | `Observation`, `Decision` | any | many:many | yes |
 | `MENTIONS_SYMBOL` | `agent_memory`, `verification` | `codegraph` | any | `Symbol` | many:many | yes |
 | `MENTIONS_SYMBOL` | `project` | `codegraph` | `Task` | `Symbol` | many:many | yes |
 | `TOUCHED_FILE` | `agent_memory`, `verification` | `codegraph` | `FileEdit`, `ToolCall`, `CommandRun`, `TestRun`, `CIStatus` | `File` | many:many | no |

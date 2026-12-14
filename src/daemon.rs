@@ -7321,6 +7321,33 @@ fn lookup_node_source_kind(
     }
 }
 
+// The bad-request message for an inline evidence link whose source node kind
+// the relation does not allow, or `None` when the kind is allowed. The allowed
+// kinds come from `EdgeLabel::evidence_link_source_kinds` (issue #549).
+fn evidence_link_source_kind_violation(label: EdgeLabel, source_kind: NodeKind) -> Option<String> {
+    let allowed = label.evidence_link_source_kinds()?;
+    if allowed.contains(&source_kind) {
+        return None;
+    }
+    let names: Vec<&str> = allowed.iter().map(|kind| kind.as_str()).collect();
+    let list = match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} or {second}"),
+        [head @ .., last] => format!("{}, or {last}", head.join(", ")),
+    };
+    let article = if list.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        "an"
+    } else {
+        "a"
+    };
+    Some(format!(
+        "evidence link relation '{}' requires {article} {list} source node, not {}",
+        label.as_str(),
+        source_kind.as_str()
+    ))
+}
+
 // Validates source-kind and target-kind constraints per evidence-link relation.
 // `source_kind` is None when the source node cannot be resolved (e.g. a directly
 // submitted edge whose source is not in the current batch or store); source-side
@@ -7332,94 +7359,12 @@ fn validate_evidence_endpoint_constraints(
     target_kind: Option<NodeKind>,
     target_id: &str,
 ) -> WriteResult<()> {
-    // Source-side constraints.
-    match label {
-        EdgeLabel::Observes | EdgeLabel::ExplainsChange => {
-            if let Some(sk) = source_kind
-                && sk != NodeKind::Observation
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires an Observation source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ValidatedBy => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::Observation | NodeKind::Decision | NodeKind::AgentRun
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires an Observation, Decision, or legacy AgentRun source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ProducedPatch => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::FileEdit | NodeKind::AgentTurn | NodeKind::AgentRun
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a FileEdit, AgentTurn, or legacy AgentRun source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::ProducedEvidence => {
-            if let Some(sk) = source_kind
-                && sk != NodeKind::ToolCall
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a ToolCall source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        EdgeLabel::TouchedFile => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::FileEdit
-                        | NodeKind::ToolCall
-                        | NodeKind::CommandRun
-                        | NodeKind::TestRun
-                        | NodeKind::CIStatus
-                        | NodeKind::PatchArtifact
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation '{}' requires a FileEdit, ToolCall, CommandRun, TestRun, CIStatus, or PatchArtifact source node, not {}",
-                    label.as_str(),
-                    sk.as_str()
-                )));
-            }
-        }
-        // FAILED_ON: supported from TestRun, CIStatus (verification), and Failure (agent_memory).
-        EdgeLabel::FailedOn => {
-            if let Some(sk) = source_kind
-                && !matches!(
-                    sk,
-                    NodeKind::TestRun | NodeKind::CIStatus | NodeKind::Failure
-                )
-            {
-                return Err(ApiError::bad_request(format!(
-                    "evidence link relation 'FAILED_ON' requires a TestRun, CIStatus, or \
-                     Failure source node; got source kind {}",
-                    sk.as_str()
-                )));
-            }
-        }
-        // TouchedFile, MentionsSymbol, and all other labels: any agent-memory source kind is permitted.
-        _ => {}
+    // Source-side constraints, read from the one table `eg validate` also
+    // reads (issue #549), so the offline gate and this one cannot drift.
+    if let Some(sk) = source_kind
+        && let Some(message) = evidence_link_source_kind_violation(label, sk)
+    {
+        return Err(ApiError::bad_request(message));
     }
     // Target-side constraints.
     let target_kind_str =
@@ -15157,6 +15102,63 @@ fn unix_ms() -> u128 {
 mod tests {
     use super::*;
     use crate::adapters::ingest_records;
+
+    // ── Inline evidence-link source kinds (issue #549) ──────────────────────
+
+    #[test]
+    fn decision_may_carry_observes_and_explains_change() {
+        for label in [EdgeLabel::Observes, EdgeLabel::ExplainsChange] {
+            assert_eq!(
+                evidence_link_source_kind_violation(label, NodeKind::Decision),
+                None,
+                "{} must accept a Decision source",
+                label.as_str()
+            );
+            let target = if label == EdgeLabel::Observes {
+                Some(NodeKind::Symbol)
+            } else {
+                Some(NodeKind::Commit)
+            };
+            assert!(
+                validate_evidence_endpoint_constraints(
+                    Some(NodeKind::Decision),
+                    label,
+                    target,
+                    "t"
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn observes_from_a_wrong_source_names_every_allowed_kind() {
+        assert_eq!(
+            evidence_link_source_kind_violation(EdgeLabel::Observes, NodeKind::AgentTurn)
+                .as_deref(),
+            Some(
+                "evidence link relation 'OBSERVES' requires an Observation or Decision \
+                 source node, not AgentTurn"
+            )
+        );
+        assert_eq!(
+            evidence_link_source_kind_violation(EdgeLabel::ProducedEvidence, NodeKind::Decision)
+                .as_deref(),
+            Some(
+                "evidence link relation 'PRODUCED_EVIDENCE' requires a ToolCall source node, \
+                 not Decision"
+            )
+        );
+        assert!(
+            validate_evidence_endpoint_constraints(
+                Some(NodeKind::AgentTurn),
+                EdgeLabel::Observes,
+                Some(NodeKind::Symbol),
+                "t"
+            )
+            .is_err()
+        );
+    }
 
     /// Builds a same-id (`n:task`) Task record batch from a forward sequence of
     /// per-record importer attributions: `Some(kind)` mints a Task carrying that
