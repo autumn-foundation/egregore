@@ -236,6 +236,32 @@ impl VersionProbeError {
     }
 }
 
+/// Spawn attempts made while the kernel reports the binary busy (ETXTBSY).
+const BUSY_SPAWN_ATTEMPTS: u32 = 8;
+
+/// Runs `attempt`, retrying with a short backoff (1, 2, 4 … ms, capped at
+/// 50 ms) while it fails with [`std::io::ErrorKind::ExecutableFileBusy`].
+///
+/// `execve` refuses a file some process still holds open for writing. A
+/// verifier binary that was just written or copied can stay open briefly
+/// after its writer closed it: another thread's `fork` inherits the write
+/// descriptor until that child reaches its own `exec`. The condition clears
+/// on its own, so the spawn is retried a bounded number of times; every other
+/// error, and a binary still busy after the last attempt, is returned as is.
+fn retry_while_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delay = Duration::from_millis(1);
+    for _ in 1..BUSY_SPAWN_ATTEMPTS {
+        match attempt() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            outcome => return outcome,
+        }
+    }
+    attempt()
+}
+
 /// Runs `<verus> --version` and extracts a `major.minor[.patch]` token.
 ///
 /// Anything unrecognizable is `Unrecognized`: the capture must not claim a
@@ -412,7 +438,7 @@ pub fn run_verifier(bin: &Path, args: &[String], timeout: Duration) -> std::io::
         // on timeout then reaches the verifier and everything it spawned.
         command.process_group(0);
     }
-    let mut child = command.spawn()?;
+    let mut child = retry_while_busy(|| command.spawn())?;
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -1282,6 +1308,48 @@ fn tree_kill_command(pid: u32) -> (&'static str, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busy() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy)
+    }
+
+    #[test]
+    fn a_spawn_retries_while_the_binary_is_busy() {
+        let mut calls = 0;
+        let outcome = retry_while_busy(|| {
+            calls += 1;
+            if calls < 3 { Err(busy()) } else { Ok(calls) }
+        });
+        assert_eq!(outcome.expect("third attempt succeeds"), 3);
+    }
+
+    #[test]
+    fn a_binary_still_busy_after_the_last_attempt_is_an_error() {
+        let mut calls = 0;
+        let outcome: std::io::Result<()> = retry_while_busy(|| {
+            calls += 1;
+            Err(busy())
+        });
+        assert_eq!(
+            outcome.expect_err("never stops being busy").kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(calls, BUSY_SPAWN_ATTEMPTS);
+    }
+
+    #[test]
+    fn other_spawn_errors_are_not_retried() {
+        let mut calls = 0;
+        let outcome: std::io::Result<()> = retry_while_busy(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(
+            outcome.expect_err("not found").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn tree_kill_command_targets_pid_with_tree_and_force_flags() {
