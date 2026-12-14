@@ -160,6 +160,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["blind-spots", "--graph", graph_s],
         vec!["churn", "--graph", history_s],
         vec!["recency", "--graph", history_s],
+        vec!["hotspots", "--graph", history_s],
         vec!["ownership", "--graph", history_s],
         vec![
             "public-api-deltas",

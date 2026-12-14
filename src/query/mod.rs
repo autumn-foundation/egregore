@@ -38,6 +38,7 @@ mod evidence_path;
 mod failure_history;
 mod failure_hotspots;
 mod file_at_point;
+mod hotspots;
 mod implementors;
 mod lifeline;
 pub(crate) mod liveness;
@@ -217,6 +218,7 @@ pub use neighborhood::*;
 pub use memory_collapse::*;
 // Appended (issue #162); kept at the end to minimize cross-lane merge conflicts.
 pub use complexity::*;
+pub use hotspots::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
 pub use task_ready::*;
 // Appended (issue #150); kept at the end to minimize cross-lane merge conflicts.

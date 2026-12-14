@@ -76,6 +76,8 @@ eg query clones           --graph <PATH>    [--repo <SELECTOR>] [--min-size N] [
 eg query clones           --data-dir <DIR>  [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
 eg query complexity       --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query complexity       --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
+eg query hotspots         --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
+eg query hotspots         --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query conflicts <SCOPE> --data-dir <DIR> [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query producer-drift   --graph <PATH>   [--repo <SELECTOR>] [--format json|text]
@@ -260,6 +262,11 @@ Evidence-backed audit subcommands have their own pages:
   highest first, for hotspot triage. A source-derived code fact, never agent
   confidence; the complexity half of the CodeScene-style hotspot pair whose
   other half is churn ([complexity.md](complexity.md), issue #162).
+- `eg query hotspots` — the **churn x complexity fusion** at symbol
+  granularity: over a `scan-history` store, each live Rust callable scores
+  the commits that changed its body times its complexity at the newest
+  indexed commit, with the complexity it was introduced at and the growth
+  since. Unchanged and deleted code never ranks ([hotspots.md](hotspots.md)).
 - `eg query conflicts` — surface **recorded contradicting observations on a
   shared code target**: the pairs of agent claims, verification executions,
   and user-context records joined by `CONTRADICTS` edges within a symbol /

@@ -68,6 +68,7 @@ mod failure_hotspots;
 mod file_at_point;
 mod forget;
 mod freshness_cmd;
+mod hotspots;
 mod implementors;
 mod import;
 mod index;
@@ -213,6 +214,7 @@ pub(crate) use file_at_point::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
+pub(crate) use hotspots::*;
 pub(crate) use implementors::*;
 pub(crate) use import::*;
 pub(crate) use index::*;
@@ -5492,6 +5494,47 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// Rank live callables by body changes x structural complexity.
+    ///
+    /// The churn x complexity hotspot fusion that `eg query churn` (#128) and
+    /// `eg query complexity` (#162) left out of scope, at symbol granularity.
+    /// Over a temporal store produced by `eg scan-history`, each live Rust
+    /// callable scores `change_count x complexity`: the commits whose
+    /// recorded body differs from every parent snapshot (introductions are
+    /// not changes; a merge that keeps one side's body is not a second
+    /// change), times its complexity at the newest indexed commit. Rows also
+    /// carry the complexity the symbol was introduced with and the growth
+    /// since. Unchanged code and code deleted before the newest indexed
+    /// commit never rank. Answers are leads, not proof.
+    ///
+    /// Ordering is byte-stable: score descending, then change count, then
+    /// complexity (both descending), then path and record ID ascending.
+    ///
+    /// Exit codes:
+    ///   0 — ranking returned.
+    ///   1 — load error, invalid --limit, unknown/ambiguous --repo selector.
+    ///   2 — no commit history in scope (`no_history`) or nothing scores
+    ///       above zero (`no_match`).
+    ///
+    /// Documented in `docs/cli/hotspots.md`.
+    Hotspots {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict the ranking to one repository (see `eg query symbol --help`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Maximum ranked symbols returned (default 20, max 500). Values
+        /// outside 1..=500 are rejected with an `invalid_limit` diagnostic.
+        #[arg(long, default_value_t = query::HOTSPOTS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
     /// Trace a directed shortest call path between two symbols (issue #225).
     ///
     /// Answers the reachability question between two *named* endpoints: does
@@ -9246,6 +9289,38 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_recency_cmd(&records, selected.as_deref(), limit, format)
+        }
+        QuerySubcommand::Hotspots {
+            graph,
+            data_dir,
+            repo,
+            limit,
+            format,
+        } => {
+            if limit == 0 || limit > query::HOTSPOTS_MAX_LIMIT {
+                let diag = serde_json::json!({
+                    "code": "invalid_limit",
+                    "limit": limit,
+                    "min": 1,
+                    "max": query::HOTSPOTS_MAX_LIMIT,
+                    "message": format!(
+                        "--limit must be between 1 and {} (default {})",
+                        query::HOTSPOTS_MAX_LIMIT,
+                        query::HOTSPOTS_DEFAULT_LIMIT
+                    ),
+                });
+                eprintln!("{diag}");
+                std::process::exit(1);
+            }
+            // No `--at`/`--as-of` selector: an evicted repository's temporal
+            // snapshots leave the corpus before the lane reads it (#561).
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_hotspots_cmd(&records, selected.as_deref(), limit, format)
         }
         QuerySubcommand::Symbol {
             name,

@@ -7,9 +7,9 @@ source-derived integer `complexity`: **1 plus one per decision point in the
 item's own body**. The score is a code fact — never agent confidence — and it
 is the complexity half of the CodeScene-style hotspot pair whose other half is
 [`eg query churn`](churn.md): churn says *where* change happens, complexity
-says *where* the risk concentrates. Multiplying the two into one fused
-hotspot score is out of scope for this slice; the multiplicands are both
-available, the fusion is not.
+says *where* the risk concentrates. The fused
+change-count x complexity score, per symbol, is
+[`eg query hotspots`](hotspots.md).
 
 ## Synopsis
 
