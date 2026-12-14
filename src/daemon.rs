@@ -2301,9 +2301,6 @@ pub struct DomainGroups<'a> {
     /// Each domain with its records, in send order and in file order within
     /// a domain. Never holds an empty group.
     pub groups: Vec<(IngestDomain, Vec<&'a GraphRecord>)>,
-    /// Project edges left out because the daemon makes them itself on
-    /// ingest (see [`is_daemon_synthesized_project_edge`]).
-    pub synthesized_project_edges: usize,
 }
 
 /// A record whose ID names no domain the daemon ingests.
@@ -2327,8 +2324,9 @@ impl std::error::Error for UnknownIngestDomain {}
 
 /// Splits `records` by the domain each record ID names (issue #559).
 ///
-/// Leaves out the project edges the daemon makes itself, which it refuses
-/// in a request, as `eg serve` does for a feed batch.
+/// Every record is kept: an edge the daemon would make itself is still
+/// sent, and the daemon refuses it loudly, rather than the client dropping
+/// a record whose node fields might not regenerate it.
 ///
 /// # Errors
 ///
@@ -2338,12 +2336,7 @@ pub fn group_records_by_domain(
     records: &[GraphRecord],
 ) -> Result<DomainGroups<'_>, UnknownIngestDomain> {
     let mut groups: BTreeMap<IngestDomain, Vec<&GraphRecord>> = BTreeMap::new();
-    let mut synthesized_project_edges = 0;
     for record in records {
-        if is_daemon_synthesized_project_edge(record) {
-            synthesized_project_edges += 1;
-            continue;
-        }
         let domain = IngestDomain::of_record(record).ok_or_else(|| UnknownIngestDomain {
             record_id: sanitize_record_id_for_message(record.id()),
         })?;
@@ -2351,7 +2344,6 @@ pub fn group_records_by_domain(
     }
     Ok(DomainGroups {
         groups: groups.into_iter().collect(),
-        synthesized_project_edges,
     })
 }
 
@@ -2393,8 +2385,6 @@ pub struct DomainIngestOutcome {
     /// The domains not sent, with their record counts, because an earlier
     /// domain had a refused record.
     pub unsent: Vec<(IngestDomain, usize)>,
-    /// Project edges left out because the daemon makes them itself.
-    pub synthesized_project_edges: usize,
 }
 
 impl DaemonIngestResponse {
@@ -2587,10 +2577,7 @@ impl DaemonClient {
         dangling_citation_policy: DanglingCitationPolicy,
         persist_indexes: bool,
     ) -> Result<DomainIngestOutcome> {
-        let DomainGroups {
-            mut groups,
-            synthesized_project_edges,
-        } = group_records_by_domain(records)?;
+        let DomainGroups { mut groups } = group_records_by_domain(records)?;
         if groups.is_empty() {
             groups.push((IngestDomain::Codegraph, Vec::new()));
         }
@@ -2599,7 +2586,6 @@ impl DaemonClient {
             response: DaemonIngestResponse::empty(),
             sent: Vec::new(),
             unsent: Vec::new(),
-            synthesized_project_edges,
         };
         let mut groups = groups.into_iter();
         for (domain, group) in groups.by_ref() {
@@ -19432,25 +19418,29 @@ mod tests {
                 (IngestDomain::AgentMemory, vec!["agent_memory:v1:obs"]),
             ]
         );
-        assert_eq!(groups.synthesized_project_edges, 0);
     }
 
     #[test]
-    fn group_records_by_domain_leaves_out_daemon_synthesized_project_edges() {
-        let synthesized = GraphRecord::edge(
-            EdgeLabel::OwnedByTask,
-            "project:v1:task".to_owned(),
-            "project:v1:owner".to_owned(),
+    fn group_records_by_domain_keeps_edges_the_daemon_could_make_itself() {
+        // Review of #559: dropping such an edge client-side lost the
+        // criterion `EXTERNAL_HANDLE` edges that no node field regenerates,
+        // so every record is sent and the daemon decides, loudly.
+        let mut handle = GraphRecord::edge(
+            EdgeLabel::ExternalHandle,
+            "project:v1:criterion".to_owned(),
+            "project:v1:link".to_owned(),
             None,
-            "owned by".to_owned(),
+            "external handle".to_owned(),
         );
-        assert!(is_daemon_synthesized_project_edge(&synthesized));
-        let records = vec![domain_probe_node("project:v1:task"), synthesized];
+        if let GraphRecord::Edge { id, .. } = &mut handle {
+            *id = "project:v1:handle".to_owned();
+        }
+        assert!(is_daemon_synthesized_project_edge(&handle));
+        let records = vec![domain_probe_node("project:v1:criterion"), handle];
         let groups = group_records_by_domain(&records).expect("every ID names a domain");
-        assert_eq!(groups.synthesized_project_edges, 1);
         assert_eq!(groups.groups.len(), 1);
         assert_eq!(groups.groups[0].0, IngestDomain::Project);
-        assert_eq!(groups.groups[0].1.len(), 1);
+        assert_eq!(groups.groups[0].1.len(), 2);
     }
 
     #[test]
@@ -19477,7 +19467,6 @@ mod tests {
     fn group_records_by_domain_of_nothing_is_empty() {
         let groups = group_records_by_domain(&[]).expect("empty graph");
         assert!(groups.groups.is_empty());
-        assert_eq!(groups.synthesized_project_edges, 0);
     }
 
     #[test]

@@ -98,13 +98,13 @@ scan-logs`, and the importers, and any mixed `eg export` dump.
   retry with the same key replays them. A request the daemon refuses whole
   (HTTP error) fails with `daemon ingest of <domain> records failed;
   already written: <domains>`.
-- **Daemon-made project edges.** The `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and
-  `CLOSES_ACCEPTANCE_CRITERION` edges from a project node, which the
-  importers write for an embedded store, are left out: the daemon makes each
-  of them itself from a field of the node and refuses a request that carries
-  one (as `eg serve` does for a feed batch). The summary then adds the line
-  `skipped_daemon_synthesized_edges: <n>` after the six count lines; the line
-  is absent when there were none.
+- **Edges the daemon makes itself.** Every record of the file is sent. The
+  `EXTERNAL_HANDLE`, `OWNED_BY_TASK` and `CLOSES_ACCEPTANCE_CRITERION`
+  edges that the importers write for an embedded store, and the evidence
+  edges an `eg export` dump carries next to their observation, collide with
+  the edges the daemon makes from node fields, so the daemon refuses such a
+  request (exit 1, nothing silently dropped). Routing those files through
+  the daemon is a follow-up.
 
 The summary adds up the counts of every request.
 

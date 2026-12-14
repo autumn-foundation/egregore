@@ -1682,10 +1682,6 @@ fn daemon_ingest_sends_agent_memory_log_and_mixed_graphs() {
     assert_eq!(summary_count(&stdout, "inserted"), attempted, "{stdout}");
     assert!(stdout.contains("failed: 0\n"), "{stdout}");
     assert!(stdout.contains("idempotent: false\n"), "{stdout}");
-    assert!(
-        !stdout.contains("skipped_daemon_synthesized_edges"),
-        "{stdout}"
-    );
 
     // A retry under the same key replays every domain request.
     let retry = daemon_ingest_stdout(&mixed, &data_dir, "mixed", &[]);

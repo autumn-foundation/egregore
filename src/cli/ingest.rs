@@ -472,7 +472,6 @@ fn ingest_daemon_batched(
         response: crate::daemon::DaemonIngestResponse::empty(),
         sent: Vec::new(),
         unsent: Vec::new(),
-        synthesized_project_edges: 0,
     };
     let mut index = 0_usize;
     let mut send = |batch: Vec<GraphRecord>| -> Result<()> {
@@ -490,7 +489,6 @@ fn ingest_daemon_batched(
             .with_context(|| format!("daemon ingest batch {index} failed"))?;
         index += 1;
         total.response.absorb(outcome.response);
-        total.synthesized_project_edges += outcome.synthesized_project_edges;
         for domain in outcome.sent {
             if !total.sent.contains(&domain) {
                 total.sent.push(domain);
@@ -526,10 +524,9 @@ fn ingest_daemon_batched(
 
 /// Prints the summary of a daemon ingest and ends it (issue #559).
 ///
-/// The six count lines are as before issue #559. A line
-/// `skipped_daemon_synthesized_edges: <n>` follows only when the graph held
-/// project edges the daemon makes itself. Fails, after printing each
-/// refused record and each domain left unsent, when any record was refused.
+/// The six count lines are as before issue #559. Fails, after printing
+/// each refused record and each domain left unsent, when any record was
+/// refused.
 #[cfg(feature = "embedded-aletheiadb")]
 fn finish_daemon_ingest(
     outcome: &crate::daemon::DomainIngestOutcome,
@@ -544,12 +541,6 @@ fn finish_daemon_ingest(
     println!("succeeded: {}", total.succeeded);
     println!("failed: {}", total.failed);
     println!("idempotent: {}", total.idempotent && sent_any);
-    if outcome.synthesized_project_edges > 0 {
-        println!(
-            "skipped_daemon_synthesized_edges: {}",
-            outcome.synthesized_project_edges
-        );
-    }
     if total.failed == 0 {
         // Producer-side sidecar build (issue #447) for the input graph.
         auto_build_sidecar_index_unless(graph, no_index);
