@@ -473,8 +473,11 @@ single-domain graph keeps the caller's key; a mixed one keys each request
 code-graph-only graph streams in batches, so a mixed graph goes whole, per domain. An
 unknown prefix is
 refused before anything is sent; a refused record stops the domains after it, each
-reported as `not sent`. Every record is sent: the daemon still refuses, loudly, the project and
-evidence edges it makes itself, which importer output and `eg export` dumps carry. A mixed graph is no longer one atomic request: the
+reported as `not sent`. Every record is sent. The project, evidence, and user-context edges the
+daemon makes itself, which importer output and `eg export` dumps carry, are restatements when they
+match the daemon's edge on every field but `summary` and `producer`: the daemon writes the submitted edge
+and drops its own copy (#578). A record that reuses such an ID for anything else refuses the request. The
+`eg serve` feed sends those edges too, so a criterion's `EXTERNAL_HANDLE` is no longer lost. A mixed graph is no longer one atomic request: the
 domains before a refusal stay written, and a same-key retry replays them. See
 `docs/cli/ingest.md`.
 
@@ -555,6 +558,23 @@ Honest limit: a `filter.<driver>.clean` program that a tracked
 or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those two
 commands on a working tree whose `.git/config` you have not read.
+
+### Receiver method calls with an unproven type are `ambiguous` (#589)
+
+A `CALLS` edge is labeled `resolved` (confidence `1.0`, with call-site spans)
+only when exactly one in-repo definition matches AND the call site pins its
+callee to in-repo code: a bare or path call, a `self.method()` call narrowed to
+its owner, or a method call whose receiver is provably trait-typed (#267),
+provably a unique local type (#441), or typed as a unique local trait whose own
+method is the match (`d: &crate::Device` calling `Device::read`). A method call on any other receiver
+(`s.as_bytes()` where `s: String`) may reach a method of a type outside the
+graph, so a single in-repo name match is labeled `ambiguous`: no asserted
+confidence, no `call_site_spans`. Measured against rust-analyzer on regex, http
+and bytes, `resolved` was 87–96% precise and 97% of its false positives were
+this shape. The change is extractor precision, not a record-shape change, so
+`SCHEMA_VERSION` is unchanged; a re-scan re-labels every edge. Tests:
+`tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
+in `src/languages/cross_file.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -988,6 +1008,17 @@ stop. Covered with tests that drive the real binary: the code lanes in
 funnel) over a mock `import github` in
 `tests/integration/task_render_control_chars.rs`. JSON output needs no change:
 `serde_json` escapes control characters.
+
+The follow-up for `query orient`, `query since`, `query symbol --tx-as-of`,
+`query belief-timeline`, `query diagram` (all
+three renderers: `text`, the default `mermaid`, and `dot`, which also print to
+the terminal), `eg repos` and `eg inspect` adds a remote URL in the fixture's
+own `.git/config` (it becomes the repository's identity summary and selector)
+and an unindexed file extension (it becomes a scan-coverage label). The diagram
+and belief-timeline renderers build a string, so they sanitize each stored value
+before interpolating it, which also keeps a newline in a filename from forging a
+Mermaid or DOT line. The `text_line!` lanes sanitize per printed line, so a
+newline inside a value still starts a new line there (honest limit).
 
 ### Derived `trust` field on cross-domain answers (#114)
 
@@ -1600,6 +1631,17 @@ store snapshot as the records: one store copy and one engine open per answer
 (Ledger, `docs/perf/query-symbol-baselines.md`). `eg query lifeline` now
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
+
+### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
+
+`eg query symbols <PATTERN>` used to list every commit version of every
+matching symbol over a `scan-history` store, deleted ones as if live, so the
+first row could cite a stale span. It now follows `eg query symbol`: HEAD-anchored
+by default (one HEAD row per live symbol), each removed match once after the live
+rows as a `status: "deleted"` row with the same `deletion` object, `--all-history`
+for the every-version union, `--at-head` to make the default explicit, and
+`corpus_mode` disclosed on every row. Identical on `--graph` and `--data-dir`.
+See `docs/cli/query.md` § `eg query symbols`.
 
 ### `eg query lifeline` (#96, #215)
 
@@ -2415,8 +2457,10 @@ similarity, or any `agent_memory:v<N>:` record whatever its kind (notably the
 verification evidence, NOT that its outcome was independently observed:
 `eg write verification --status pass` mints a `verification:v1:` `Verification`
 whose status comes straight from its caller, and the Claude Code / Antigravity
-transcript importers mint verification-domain records from what a transcript SAID
-a command did; only `eg capture-tests` parses an independent libtest artifact.
+transcript importers mint verification-domain `Verification` records from what a
+transcript SAID a test command did (their per-command `CommandRun`s are
+`agent_memory:v1:` since #591, so a transcript's `echo hello` can never close a
+criterion or back a claim); only `eg capture-tests` parses an independent libtest artifact.
 Rather than silently rank writers, every closing link discloses the
 `producer_kind` that wrote it (which does NOT fully discriminate —
 `eg capture-tests` and `eg write verification` both record `observation_writer`),
@@ -2491,6 +2535,23 @@ domain, node kind, edge vocabulary, importer, trust model, or schema version. Se
 `docs/cli/criteria-coverage.md`.
 
 ## Importers, daemon, store
+
+### `eg import-claude-code` command runs are agent memory (#591)
+
+`eg import-claude-code` mints one `CommandRun` per `Bash` tool call that has a
+result, under an `agent_memory:v1:` id (like the Codex, traj and Antigravity
+importers), never `verification:v1:`. A transcript `CommandRun` is the agent's
+own report that some command exited: before #591 it lived in the verification
+domain, so a zero exit from `echo hello` passed the trust gate's domain check and
+could certify the agent's own claim (`eg query memory --verified-only`,
+`agent_verified`, `eg query session` `verification_status: verified`). The
+`ToolCall` keeps its `PRODUCED_EVIDENCE` edge and `produced_evidence_id`; the
+daemon and ingest validators accept an `agent_memory:v1:` target for that label
+only when it is a `CommandRun`. A transcript test command (`cargo test`, …) still
+earns a pass only through the importer's separate verification-domain
+`Verification` record. The `CommandRun` ID changed, so a store holding an earlier
+import keeps the old verification-domain record until that session is forgotten
+(`eg forget`) or the store is rebuilt; re-import into a fresh store.
 
 ### `eg import github` review-state history (#336)
 

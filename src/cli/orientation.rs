@@ -19,7 +19,7 @@ pub(crate) fn query_orient_cmd(
                 OutputFormat::Text => {
                     println!("Entry Points:");
                     for ep in &map.entry_points {
-                        println!("- {} ({})", ep.repo_relative_path, ep.record_id);
+                        text_line!("- {} ({})", ep.repo_relative_path, ep.record_id);
                     }
                     println!("\nModule/File Tree:");
                     for node in &map.module_tree {
@@ -34,7 +34,7 @@ pub(crate) fn query_orient_cmd(
                                 format!(" @ {path}:{}", span.start_line)
                             },
                         );
-                        println!(
+                        text_line!(
                             "{}. {} degree={}{} ({})",
                             i + 1,
                             sym.name,
@@ -113,9 +113,13 @@ pub(crate) fn print_tree_node_text(node: &query::ModuleTreeNode, indent: usize) 
             format!("[{reason_str}]")
         },
     );
-    println!(
+    text_line!(
         "{}- {}{} {} ({} symbols)",
-        indent_str, node.name, suffix, citation, node.symbol_count
+        indent_str,
+        node.name,
+        suffix,
+        citation,
+        node.symbol_count
     );
     for child in &node.children {
         print_tree_node_text(child, indent + 1);

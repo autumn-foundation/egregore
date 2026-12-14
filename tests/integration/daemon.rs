@@ -1853,6 +1853,169 @@ fn daemon_ingest_sends_an_imported_trajectory_with_run_to_session_edges() {
     daemon.stop();
 }
 
+/// Ingests `graph` through a daemon on `data_dir` under `key` and answers
+/// the summary; asserts nothing failed.
+fn daemon_ingest_without_failures(graph: &Path, data_dir: &Path, key: &str) -> String {
+    let mut daemon = start_daemon(data_dir);
+    let stdout = daemon_ingest_stdout(graph, data_dir, key, &[]);
+    daemon.stop();
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    stdout
+}
+
+#[test]
+fn daemon_ingest_keeps_importer_project_edges_and_criterion_links() {
+    // Issue #578: the local-project importer writes EXTERNAL_HANDLE and
+    // OWNED_BY_TASK edges that the daemon also makes from node fields, and
+    // the daemon refused the request. A criterion's link is made by no node
+    // field, so dropping the edges client-side would lose it.
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let dir = temp.path();
+    let tasks = dir.join("p578.jsonl");
+    fs::write(
+        &tasks,
+        concat!(
+            "{\"kind\":\"header\",\"schema_version\":1,\"project_slug\":\"p578\",\"created_at\":\"2026-05-18T00:00:00Z\"}\n",
+            "{\"kind\":\"task\",\"local_id\":\"t1\",\"title\":\"Keep criterion links\",\"status\":\"open\",\"priority\":\"normal\",\"assignees\":[],\"labels\":[],\"created_at\":\"2026-05-18T00:00:00Z\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+            "{\"kind\":\"acceptance_criterion\",\"local_id\":\"t1-ac-1\",\"parent_task_local_id\":\"t1\",\"ordinal\":1,\"text\":\"The link survives.\",\"status\":\"unverified\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+            "{\"kind\":\"external_link\",\"local_id\":\"t1-ac-1-gh\",\"parent_local_id\":\"t1-ac-1\",\"system\":\"github\",\"url\":\"https://github.com/acme/widget/issues/7\",\"system_native_id\":\"acme/widget#7\",\"discovered_at\":\"2026-05-18T00:00:00Z\",\"updated_at\":\"2026-05-18T00:00:00Z\"}\n",
+        ),
+    )
+    .expect("task file");
+    let project = dir.join("project.jsonl");
+    run_eg_ok(&[
+        OsStr::new("import-local-tasks"),
+        tasks.as_os_str(),
+        OsStr::new("--repo-root"),
+        dir.as_os_str(),
+        OsStr::new("--transaction-time"),
+        OsStr::new("2026-05-18T00:00:00Z"),
+        OsStr::new("--out"),
+        project.as_os_str(),
+    ]);
+    let text = fs::read_to_string(&project).expect("project graph");
+    assert_eq!(
+        text.matches(r#""label":"EXTERNAL_HANDLE""#).count(),
+        2,
+        "{text}"
+    );
+    assert!(text.contains(r#""label":"OWNED_BY_TASK""#), "{text}");
+
+    let data_dir = dir.join("store");
+    let stdout = daemon_ingest_without_failures(&project, &data_dir, "project");
+    // A restated edge is written once, as the daemon's own edge.
+    assert_eq!(
+        summary_count(&stdout, "attempted"),
+        jsonl_ids(&text).len(),
+        "{stdout}"
+    );
+    let mut daemon = start_daemon(&data_dir);
+    let metadata = read_metadata(&data_dir);
+    for id in jsonl_ids(&text) {
+        assert_daemon_serves(&metadata, &id);
+    }
+    let retry = daemon_ingest_stdout(&project, &data_dir, "project", &[]);
+    assert!(retry.contains("idempotent: true\n"), "{retry}");
+    let again = daemon_ingest_stdout(&project, &data_dir, "project-again", &[]);
+    assert!(again.contains("failed: 0\n"), "{again}");
+    assert!(again.contains("inserted: 0\n"), "{again}");
+    daemon.stop();
+}
+
+#[test]
+fn an_export_with_evidence_and_user_context_round_trips_through_the_daemon() {
+    // Issue #578: an `eg export` dump carries each observation with its
+    // evidence edge and each user-context candidate with its PROPOSED_BY
+    // edges. The daemon makes those edges again from the nodes and refused
+    // the dump with `synthesized evidence-edge ID ... conflicts`.
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let dir = temp.path();
+    let data_dir = dir.join("store");
+    let graphs = write_domain_graphs(dir);
+    let mixed = dir.join("mixed.jsonl");
+    fs::write(
+        &mixed,
+        format!("{}{}{}", graphs.code_text, graphs.obs_text, graphs.log_text),
+    )
+    .expect("mixed graph");
+    seed_agent_memory_nodes(
+        &data_dir,
+        &[
+            (
+                "agent_memory:v1:turn-578-a",
+                NodeKind::AgentTurn,
+                "session-a",
+                "Use thiserror for library errors.",
+            ),
+            (
+                "agent_memory:v1:turn-578-b",
+                NodeKind::AgentTurn,
+                "session-b",
+                "Use thiserror for library errors here too.",
+            ),
+            (
+                "agent_memory:v1:decision-578",
+                NodeKind::Decision,
+                "session-c",
+                "Library errors use thiserror.",
+            ),
+        ],
+    );
+    let mut daemon = start_daemon(&data_dir);
+    let stdout = daemon_ingest_stdout(&mixed, &data_dir, "mixed", &[]);
+    assert!(stdout.contains("failed: 0\n"), "{stdout}");
+    let metadata = read_metadata(&data_dir);
+    let response = http_json(
+        &metadata,
+        "POST",
+        "/v1/records/ingest",
+        &serde_json::json!({
+            "request_id": "issue-578-candidate",
+            "agent_id": "test-agent",
+            "session_id": "test-session",
+            "idempotency_key": "issue-578-candidate",
+            "domain": "user_context",
+            "created_at": "2026-05-24T00:00:00Z",
+            "payload": {
+                "records": [promote_candidate_json(
+                    "user_context:v1:candidate-578",
+                    "Use thiserror for library errors.",
+                    &[
+                        "agent_memory:v1:turn-578-a",
+                        "agent_memory:v1:turn-578-b",
+                        "agent_memory:v1:decision-578",
+                    ],
+                    None
+                )]
+            }
+        }),
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    daemon.stop();
+
+    let dump = dir.join("dump.jsonl");
+    run_eg_ok(&[
+        OsStr::new("export"),
+        OsStr::new("--data-dir"),
+        data_dir.as_os_str(),
+        OsStr::new("--out"),
+        dump.as_os_str(),
+    ]);
+    let dump_text = fs::read_to_string(&dump).expect("export dump");
+    assert!(dump_text.contains(r#""label":"OBSERVES""#), "{dump_text}");
+    assert!(
+        dump_text.contains(r#""label":"PROPOSED_BY""#),
+        "{dump_text}"
+    );
+
+    // Back into the store it came from, and into a fresh one.
+    let again = daemon_ingest_without_failures(&dump, &data_dir, "dump");
+    assert!(again.contains("inserted: 0\n"), "{again}");
+    daemon_ingest_without_failures(&dump, &dir.join("fresh"), "dump");
+}
+
 #[test]
 fn daemon_ingest_refuses_an_unknown_record_domain_before_sending() {
     // Issue #559: a record whose ID names no daemon domain is refused by the
@@ -8730,7 +8893,7 @@ fn agent_actions_edge_registry_rows_are_documented_with_endpoint_rules() {
     for needle in [
         "| `PRODUCED_PATCH` | `agent_memory` | `artifact` | `FileEdit`, `AgentTurn` | `PatchArtifact` | many:1; FileEdit at most one | no |",
         "| `TOUCHED_FILE` | `agent_memory`, `verification` | `codegraph` | `FileEdit`, `ToolCall`, `CommandRun`, `TestRun`, `CIStatus` | `File` | many:many | no |",
-        "| `PRODUCED_EVIDENCE` | `agent_memory` | `verification` | `ToolCall` | `CommandRun`, `TestRun` | many:1 | no |",
+        "| `PRODUCED_EVIDENCE` | `agent_memory` | `verification`, `agent_memory` | `ToolCall` | `CommandRun`, `TestRun`; an `agent_memory` target must be a `CommandRun` | many:1 | no |",
     ] {
         assert!(
             registry.contains(needle),

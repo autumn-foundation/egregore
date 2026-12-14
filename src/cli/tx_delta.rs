@@ -113,7 +113,7 @@ pub(crate) fn query_since_cmd(
         }
         OutputFormat::Text => {
             if envelope.up_to_date {
-                println!("Up to date: no records with transaction_time after {tx_after}.");
+                text_line!("Up to date: no records with transaction_time after {tx_after}.");
             }
             for row in &envelope.records {
                 let name = row.name.unwrap_or("(unnamed)");
@@ -124,7 +124,7 @@ pub(crate) fn query_since_cmd(
                 let via = row
                     .superseded_by
                     .map_or(String::new(), |s| format!(" superseded_by={s}"));
-                println!(
+                text_line!(
                     "{} {} {} {} {} {name} @ {path}{line}{via}",
                     row.transaction_time,
                     row.domain,
@@ -134,16 +134,16 @@ pub(crate) fn query_since_cmd(
                 );
             }
             if envelope.truncated {
-                println!(
+                text_line!(
                     "# truncated: showing {} of {} (raise --limit, max {})",
                     envelope.returned,
                     envelope.total_matching,
                     query::SINCE_MAX_LIMIT
                 );
             }
-            println!("# next_cursor: {}", envelope.next_cursor);
+            text_line!("# next_cursor: {}", envelope.next_cursor);
             for diag in &envelope.diagnostics {
-                println!("# {}: {}", diag.code, diag.message);
+                text_line!("# {}: {}", diag.code, diag.message);
             }
         }
     }

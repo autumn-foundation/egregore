@@ -120,6 +120,22 @@ pub fn deleted_symbols_named<'r>(
     index: &RepositoryIndex,
     committed: bool,
 ) -> Vec<DeletedSymbol<'r>> {
+    deleted_symbols_matching(records, retired_nodes, |n| n == name, index, committed)
+}
+
+/// Every deleted symbol whose name satisfies `matches`, one per record ID.
+///
+/// The predicate form of [`deleted_symbols_named`], used by the partial-name
+/// `eg query symbols` lane (issue #585): same sort order and the same
+/// `records` / `retired_nodes` / `committed` contract.
+#[must_use]
+pub fn deleted_symbols_matching<'r>(
+    records: &'r [GraphRecord],
+    retired_nodes: &'r [GraphRecord],
+    matches: impl Fn(&str) -> bool,
+    index: &RepositoryIndex,
+    committed: bool,
+) -> Vec<DeletedSymbol<'r>> {
     let evicted = crate::repo_evict::active_eviction_tombstoned_ids(records);
     let retired = super::as_of::worktree_retired_code_ids(records);
     let off_head: HashSet<String> = if committed {
@@ -159,7 +175,7 @@ pub fn deleted_symbols_named<'r>(
         else {
             continue;
         };
-        if node_name.as_deref() != Some(name) || evicted.contains(id.as_str()) {
+        if !node_name.as_deref().is_some_and(&matches) || evicted.contains(id.as_str()) {
             continue;
         }
         if !retired.contains(id.as_str()) && !off_head.contains(id.as_str()) {

@@ -91,11 +91,17 @@ fn render_belief_timeline_text(timeline: &query::BeliefTimeline) -> String {
         query::BeliefTargetKind::Symbol => "symbol",
         query::BeliefTargetKind::File => "file",
     };
+    // Every interpolated value is read back from the store (a hostile
+    // filename, a symbol name, an agent-authored handle), so each one is
+    // neutralized here, per value: a control character inside one can neither
+    // drive the terminal nor forge a line.
+    let clean = crate::embeddings::sanitized_handle;
     let mut out = String::new();
     let _ = writeln!(
         out,
         "belief timeline for {} ({kind}:{})",
-        target.target_handle, target.record_id
+        clean(&target.target_handle),
+        clean(&target.record_id)
     );
     let _ = writeln!(
         out,
@@ -106,14 +112,14 @@ fn render_belief_timeline_text(timeline: &query::BeliefTimeline) -> String {
         } else {
             "ies"
         },
-        timeline.ordering
+        clean(&timeline.ordering)
     );
     for entry in &timeline.entries {
         let when = entry
             .observed_at
             .as_deref()
             .or(entry.ingested_at.as_deref())
-            .unwrap_or("no-timestamp");
+            .map_or_else(|| "no-timestamp".to_owned(), clean);
         let relation = entry.relation.map_or("-", |r| match r {
             query::BeliefRelation::Supersedes => "SUPERSEDES",
             query::BeliefRelation::Contradicts => "CONTRADICTS",
@@ -128,13 +134,14 @@ fn render_belief_timeline_text(timeline: &query::BeliefTimeline) -> String {
             .as_deref()
             .map(|id| {
                 let handle = entry.forward_handle.as_deref().unwrap_or("?");
-                format!(" -> {id} ({handle})")
+                format!(" -> {} ({})", clean(id), clean(handle))
             })
             .unwrap_or_default();
         let _ = writeln!(
             out,
             "{when}  {}  {}  {status}{forward}  [{relation}]",
-            entry.handle, entry.kind
+            clean(&entry.handle),
+            clean(&entry.kind)
         );
     }
     for diagnostic in &timeline.diagnostics {
@@ -149,8 +156,10 @@ fn render_belief_timeline_text(timeline: &query::BeliefTimeline) -> String {
         };
         let _ = writeln!(
             out,
-            "diagnostic {}: {members} — {}",
-            diagnostic.code, diagnostic.message
+            "diagnostic {}: {} — {}",
+            clean(&diagnostic.code),
+            clean(&members),
+            clean(&diagnostic.message)
         );
     }
     out

@@ -172,6 +172,12 @@ pub fn symbol_recency(
             }
         })
         .collect();
+    // History replay emits no `Tombstone` for a between-commit deletion: a
+    // removed symbol just has no snapshot at its repository's newest indexed
+    // commit. On a replayed (snapshot-stamped) store that absence means the
+    // symbol is gone, not dormant. The anchor, not the stamped checkout HEAD,
+    // is the reference, so a `scan-history --to <rev>` window still ranks.
+    let replayed_history = !super::as_of::collect_repo_heads(records).is_empty();
 
     // Commit SHA → valid time, parent SHAs, and per-owner commit sets.
     let mut commit_valid_times: BTreeMap<&str, &str> = BTreeMap::new();
@@ -295,6 +301,9 @@ pub fn symbol_recency(
             // The symbol's owner has no indexed commit to anchor against.
             continue;
         };
+        if replayed_history && !snaps.contains_key(anchor_sha) {
+            continue;
+        }
         let Some(anchor_vt) = commit_valid_times
             .get(anchor_sha)
             .and_then(|vt| DateTime::parse_from_rfc3339(vt).ok())

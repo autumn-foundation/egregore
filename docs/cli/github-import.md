@@ -24,6 +24,12 @@ This CLI is also reachable as `egregore import github`.
 | PR timeline `review_dismissed` (issue #336) | one `ReviewStateTransition` (`transition_kind: review_dismissed`) | `TRANSITIONS_REVIEW` Transition→Review |
 | PR timeline `review_requested` / `review_request_removed` (issue #336) | one standalone `ReviewStateTransition` | none |
 
+Every edge above is a project-domain edge: its ID carries the `project:v1:`
+prefix and `PROJECT_SCHEMA_VERSION`. Before issue #578 the `EXTERNAL_HANDLE`
+edge carried a code-graph ID, which `project:v1:` readers skip and the daemon
+refuses (an evidence label on a code-graph edge); an import from before then
+still holds that edge, and a new import writes the project edge next to it.
+
 \* `TOUCHES_FILE` is emitted only when the comment's file resolves
 **unambiguously** against a seeded code-graph store (see `--code-graph`).
 Missing, renamed, or ambiguous files produce a project `Diagnostic` record

@@ -392,7 +392,7 @@ producer.
 |------|-------------|
 | `Task` | Work item tracked by an agent; first-class project-domain shape is defined in [`docs/schema/project-graph.md`](project-graph.md). |
 | `Artifact` | File, patch, report, or generated output linked to work. |
-| `Verification` | Evidence for a claim, test, or check (emitted by traj importer for test commands). |
+| `Verification` | Evidence for a claim, test, or check (emitted by the transcript importers for a successful test command). Only a single known test command counts (`crate::test_command`): a pipeline, list, background job, redirection or substitution such as `cargo test \| tail` reports another command's exit status, so it yields a `CommandRun` but never a `Verification`. |
 | `CommandEvidence` | Command output or terminal evidence. |
 
 Adding a new reserved kind requires updating this table and the compile-time
@@ -486,7 +486,7 @@ removing a label is a schema version bump.
 | `MENTIONS_SYMBOL` | `project` | `codegraph` | `Task` | `Symbol` | many:many | yes |
 | `TOUCHED_FILE` | `agent_memory`, `verification` | `codegraph` | `FileEdit`, `ToolCall`, `CommandRun`, `TestRun`, `CIStatus` | `File` | many:many | no |
 | `PRODUCED_PATCH` | `agent_memory` | `artifact` | `FileEdit`, `AgentTurn` | `PatchArtifact` | many:1; FileEdit at most one | no |
-| `PRODUCED_EVIDENCE` | `agent_memory` | `verification` | `ToolCall` | `CommandRun`, `TestRun` | many:1 | no |
+| `PRODUCED_EVIDENCE` | `agent_memory` | `verification`, `agent_memory` | `ToolCall` | `CommandRun`, `TestRun`; an `agent_memory` target must be a `CommandRun` | many:1 | no |
 | `VALIDATED_BY` | `agent_memory` | `verification` | `Observation`, `Decision` | any verification | many:many | no |
 | `FAILED_ON` | `agent_memory`, `verification` | `codegraph`, `artifact` | `Failure`, `TestRun`, `CIStatus` | `Symbol`, `File`, `Artifact` | many:many | no |
 | `EXPLAINS_CHANGE` | `agent_memory` | `codegraph` | `Observation`, `Decision` | `Commit`, `Change` | many:many | yes |

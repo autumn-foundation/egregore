@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-14. (Numbered 0012 because PR #600 takes 0011 for the sidecar store.)
+Proposed, 2026-12-14.
 
 ## Context
 

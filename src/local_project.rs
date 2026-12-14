@@ -2120,8 +2120,8 @@ fn emit_task_records(
     //
     // The EXTERNAL_HANDLE edge is emitted here so that embedded-adapter stores
     // (the primary documented workflow) are fully traversable. The daemon write
-    // path synthesizes this edge from source_external_link_id and rejects it if
-    // submitted; pre-filter it before daemon ingest if the daemon adapter is used.
+    // path synthesizes the same edge from source_external_link_id and takes this
+    // one as a restatement of it (issue #578), so the output ingests unfiltered.
     if emitted_src_links.insert(src_link_id.clone()) {
         // Refinement wins for valid_time (updated_at) and discovered_at
         let src_link_valid_time =
@@ -2204,7 +2204,8 @@ fn emit_task_records(
 /// criterion is preserved but not treated as proven (AC7).
 ///
 /// The edge is included for embedded-adapter completeness. The daemon write
-/// path synthesizes it from `parent_task_id`; pre-filter before daemon ingest.
+/// path synthesizes the same edge from `parent_task_id` and takes this one as
+/// a restatement of it (issue #578).
 #[allow(clippy::too_many_arguments)]
 fn emit_ac_record(
     graph: &mut Graph,
