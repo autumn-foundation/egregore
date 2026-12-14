@@ -556,6 +556,23 @@ or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those two
 commands on a working tree whose `.git/config` you have not read.
 
+### Receiver method calls with an unproven type are `ambiguous` (#589)
+
+A `CALLS` edge is labeled `resolved` (confidence `1.0`, with call-site spans)
+only when exactly one in-repo definition matches AND the call site pins its
+callee to in-repo code: a bare or path call, a `self.method()` call narrowed to
+its owner, or a method call whose receiver is provably trait-typed (#267),
+provably a unique local type (#441), or typed as a unique local trait whose own
+method is the match (`d: &crate::Device` calling `Device::read`). A method call on any other receiver
+(`s.as_bytes()` where `s: String`) may reach a method of a type outside the
+graph, so a single in-repo name match is labeled `ambiguous`: no asserted
+confidence, no `call_site_spans`. Measured against rust-analyzer on regex, http
+and bytes, `resolved` was 87–96% precise and 97% of its false positives were
+this shape. The change is extractor precision, not a record-shape change, so
+`SCHEMA_VERSION` is unchanged; a re-scan re-labels every edge. Tests:
+`tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
+in `src/languages/cross_file.rs`.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue
