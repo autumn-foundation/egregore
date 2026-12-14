@@ -297,13 +297,17 @@ fn resolve_symbol_or_candidate<'a>(
         std::process::exit(1);
     }
     if ctx.is_no_match() {
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "ok": false,
             "error": {
                 "code": "no_match",
                 "symbol_name": symbol_name
             }
         });
+        // `records` is already the repository-scoped view the lane answers
+        // over, so the suggestions need no further scope.
+        let index = query::RepositoryIndex::build(records);
+        add_name_suggestions(&mut envelope, records, symbol_name, &index, None);
         println!("{}", serde_json::to_string(&envelope)?);
         std::process::exit(2);
     }

@@ -29,13 +29,14 @@ pub(crate) fn query_belief_timeline_cmd(
                         "error": { "code": "unsupported_handle", "handle": handle, "message": message },
                     }),
                 ),
-                query::BeliefTargetError::Unknown { handle } => (
-                    2,
-                    serde_json::json!({
+                query::BeliefTargetError::Unknown { handle } => {
+                    let mut envelope = serde_json::json!({
                         "ok": false,
                         "error": { "code": "no_match", "handle": handle },
-                    }),
-                ),
+                    });
+                    add_name_suggestions(&mut envelope, records, &handle, index, repo_scope);
+                    (2, envelope)
+                }
                 query::BeliefTargetError::Stale { handle } => (
                     2,
                     serde_json::json!({

@@ -961,6 +961,18 @@ funnel) over a mock `import github` in
 `tests/integration/task_render_control_chars.rs`. JSON output needs no change:
 `serde_json` escapes control characters.
 
+### Bare-name suggestions on symbol-handle `no_match` (Wayfinder)
+
+A bare handle (`leaf`) that names no symbol exactly, while live symbols are
+named `<qualifier>::leaf` or `<qualifier>.leaf`, answers `no_match` / exit `2`
+as before, plus additive `suggestions` (bounded to 10, canonically ordered,
+citable), `suggestions_total` and `hint` fields. Never auto-applied (ADR 0007);
+qualified, path and record-ID handles and names nothing ends in keep the old
+envelope. Pure core: `src/query/name_suggestions.rs`; CLI funnel:
+`add_name_suggestions` in `src/cli/mod.rs`; `.idx` misses on a bare name fall
+back to the cold read (`src/cli/records.rs`). Tests:
+`tests/integration/bare_name_suggestions.rs`. Contract: `docs/cli/query.md`.
+
 ### Derived `trust` field on cross-domain answers (#114)
 
 Every record returned by a CROSS-DOMAIN CONTEXT ANSWER carries a single derived

@@ -302,10 +302,11 @@ pub(crate) fn query_transitive_callees_cmd(
         } else {
             "no_match"
         };
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "ok": false,
             "error": { "code": code, "handle": handle },
         });
+        add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
         println!("{}", serde_json::to_string(&envelope)?);
         std::process::exit(2);
     }

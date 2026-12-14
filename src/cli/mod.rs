@@ -12837,6 +12837,62 @@ pub(crate) fn exit_ambiguous_symbol(name: &str, rows: &[impl query::IdentityRow]
     std::process::exit(1);
 }
 
+/// Remedy text carried by a `no_match` envelope that lists qualified-name
+/// suggestions for a bare handle.
+pub(crate) const NAME_SUGGESTION_HINT: &str = "no symbol has this exact name; stored symbol \
+     names are module-qualified (`module::name`, `pkg.module.name`). Re-run with a suggested \
+     name or record_id";
+
+/// Adds qualified-name suggestions to a `no_match` envelope for a bare handle.
+///
+/// `envelope` is a `{"ok": false, "error": {...}}` value. When its code is
+/// `no_match`, `handle` is a bare name (no `::`, `.`, `/` or `:`), and live
+/// in-scope symbols are named `<qualifier>::<handle>` or `<qualifier>.<handle>`,
+/// the error object gains `suggestions` (at most
+/// [`query::MAX_NAME_SUGGESTIONS`] rows of `record_id`, `name`,
+/// `repo_relative_path`, `file_span_handle`), `suggestions_total`, and `hint`.
+/// Otherwise the envelope is left byte-for-byte unchanged. The code and exit
+/// status never change and no suggestion is ever applied (ADR 0007).
+pub(crate) fn add_name_suggestions(
+    envelope: &mut serde_json::Value,
+    records: &[GraphRecord],
+    handle: &str,
+    index: &query::RepositoryIndex,
+    repo_scope: Option<&str>,
+) {
+    let Some(error) = envelope
+        .get_mut("error")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if error.get("code").and_then(serde_json::Value::as_str) != Some("no_match") {
+        return;
+    }
+    let suggestions = query::qualified_name_suggestions(records, handle, index, repo_scope);
+    if suggestions.is_empty() {
+        return;
+    }
+    let rows: Vec<serde_json::Value> = suggestions
+        .rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "record_id": row.record_id,
+                "name": row.name,
+                "repo_relative_path": row.repo_relative_path,
+                "file_span_handle": row.file_span_handle(),
+            })
+        })
+        .collect();
+    error.insert("suggestions".to_owned(), serde_json::Value::Array(rows));
+    error.insert(
+        "suggestions_total".to_owned(),
+        serde_json::json!(suggestions.total),
+    );
+    error.insert("hint".to_owned(), serde_json::json!(NAME_SUGGESTION_HINT));
+}
+
 /// Prints the `no_match` envelope for a `--candidate` selector that names no
 /// symbol in the selected view, and exits `2` (never a guess).
 pub(crate) fn exit_candidate_no_match(name: &str, candidate: &str) -> ! {

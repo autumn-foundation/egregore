@@ -455,6 +455,39 @@ ingested store, no project config. See [query-lanes.md](query-lanes.md).
 | `1` | An error occurred (missing file, malformed JSONL, ambiguous commit prefix, unknown/ambiguous repository selector, ambiguous unscoped repository collision). A single-line message is written to stderr. No partial JSON appears on stdout. |
 | `2` | No match found. A single-line message is written to stderr. Stdout is empty. (Exception: `eg query resolve` reports a dangling handle as a structured `dangling_handle` JSON envelope on stdout — see the read-back citation contract below.) |
 
+### Bare-name suggestions on `no_match` (Wayfinder)
+
+Stored symbol names are qualified: Rust symbols carry their module path
+(`a::leaf`), Python / TypeScript / Go symbols their dotted module path
+(`pkg.mod.baz`). The name an agent reads in source (`fn leaf`) is therefore
+not an exact symbol name, and the symbol-handle lanes answer `no_match`.
+
+When the handle is a **bare** name (no `::`, `.`, `/`, `:` or whitespace) and
+live, in-scope symbols are named `<qualifier>::<handle>` or
+`<qualifier>.<handle>`, the `no_match` error object also carries:
+
+| Field | Meaning |
+|-------|---------|
+| `suggestions` | At most 10 rows of `record_id`, `name`, `repo_relative_path`, `file_span_handle`, ordered by `(name, repo_relative_path, start_line, record_id)`. Each `name` and `record_id` resolves on a re-run. |
+| `suggestions_total` | Every matching live symbol, including rows past the cap. |
+| `hint` | The remedy: names are module-qualified, re-run with a suggested name or `record_id`. |
+
+The code stays `no_match` and the exit stays `2`; a suggestion is never
+applied for the caller (ADR 0007). A qualified, path, or record-ID handle, a
+name nothing ends in, and a `stale_handle` keep the envelope they had, so
+"exists under a qualified name" and "exists nowhere" are now distinguishable.
+Lanes: `context`, `change-impact`, `blast-radius` (CLI and the MCP tool),
+`transitive-callers`, `transitive-callees`, `deps`, `tests`, `diagram`,
+`failures`, `belief-timeline`, `path` (per endpoint) and `who-constructs`.
+Over `--graph`, a bare-name miss on the `.idx` fast path re-reads the whole
+graph so the suggestions match the cold read.
+
+```text
+$ eg query change-impact leaf --graph graph.jsonl ; echo $?
+{"error":{"code":"no_match","handle":"leaf","hint":"…","suggestions":[{"file_span_handle":"src/a.rs:2-2","name":"a::leaf","record_id":"codegraph:v11:…","repo_relative_path":"src/a.rs"}],"suggestions_total":1},"ok":false}
+2
+```
+
 ## Read-back citation contract (`eg query resolve`, issue #160)
 
 Query lanes that emit `record_id` handles (`query symbol`, `query file`,

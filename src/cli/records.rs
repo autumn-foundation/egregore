@@ -125,9 +125,28 @@ pub(crate) fn load_records_from_jsonl_selected_many(
     let mut all = selectors.to_vec();
     all.push(Selector::ByKind("Repository".to_owned()));
     match index.hydrate_many(&all) {
-        Ok(Some(records)) => Ok(records),
-        Ok(None) | Err(_) => load_records_from_jsonl(graph),
+        Ok(Some(records)) if !misses_bare_name(selectors, &records) => Ok(records),
+        Ok(_) | Err(_) => load_records_from_jsonl(graph),
     }
+}
+
+/// True when a [`ByName`](crate::graph_index::Selector::ByName) selector holds
+/// a bare symbol name (`leaf`, no qualifier) that no hydrated node carries.
+///
+/// That lane is about to answer `no_match`, and its envelope lists the
+/// qualified names ending in the bare name (`a::leaf`), which a by-name
+/// closure cannot reach. The caller then reads the whole graph, on that miss
+/// only; a hit keeps the targeted read.
+fn misses_bare_name(selectors: &[crate::graph_index::Selector], records: &[GraphRecord]) -> bool {
+    selectors.iter().any(|selector| match selector {
+        crate::graph_index::Selector::ByName(name) => {
+            crate::query::is_bare_symbol_name(name)
+                && !records.iter().any(
+                    |record| matches!(record, GraphRecord::Node { name: Some(n), .. } if n == name),
+                )
+        }
+        _ => false,
+    })
 }
 
 /// Loads the records `eg query symbol <handle> --graph` needs on the plain

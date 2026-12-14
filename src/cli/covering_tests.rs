@@ -273,10 +273,11 @@ pub(crate) fn covering_tests_response_value(
         } else {
             "no_match"
         };
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "ok": false,
             "error": { "code": code, "handle": handle },
         });
+        add_name_suggestions(&mut payload, records, handle, index, repo_scope);
         return Err(ct_failure(payload, 2, true));
     }
 
