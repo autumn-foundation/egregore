@@ -629,7 +629,12 @@ pub fn ingest_records_with_policy<S: GraphSink>(
             .any(|t| t.git_commit == commit)
             || sink.has_observation_at_commit(id, commit)
     };
-    for (citer, diagnostic) in evidence_edges::inline_link_defects(records, &has_commit) {
+    // Issue #580: a link that names no commit routes to the target's current
+    // observation, so it agrees with a link pinned to that commit.
+    let current_commit = |id: &str| current_observation_commit(id, &batch_observations, sink);
+    for (citer, diagnostic) in
+        evidence_edges::inline_link_defects(records, &has_commit, &current_commit)
+    {
         if resolution.quarantined.insert(citer) {
             diagnostics.insert(citer, diagnostic);
         }
@@ -738,13 +743,40 @@ impl<'a> BatchObservations<'a> {
     }
 }
 
+/// The commit of `target`'s current observation when the batch and the
+/// store together hold several, else `None` (a target with zero or one
+/// observation needs no routing commit). "Current" follows the daemon's
+/// read-back rule: the newest by `(valid_time, observed_at, git_commit)`,
+/// times compared as UTC instants, among the batch's observations and the
+/// store's read-back. Ingest routes a no-commit evidence edge here (issue
+/// #550) and compares a no-commit link with a pinned one through it (issue
+/// #580), as the daemon's `resolve_evidence_target` does.
+fn current_observation_commit<S: GraphSink>(
+    target: &str,
+    batch: &BatchObservations<'_>,
+    sink: &S,
+) -> Option<String> {
+    let mut observations: Vec<&crate::ir::TemporalMetadata> = batch.of(target).to_vec();
+    let stored = sink.read_back(target).ok().flatten();
+    if let Some(GraphRecord::Node {
+        temporal: Some(t), ..
+    }) = &stored
+    {
+        observations.push(t);
+    }
+    let distinct: BTreeSet<&str> = observations.iter().map(|t| t.git_commit.as_str()).collect();
+    if distinct.len() < 2 && sink.temporal_observation_count(target) < 2 {
+        return None;
+    }
+    evidence_edges::newest_observation_commit(observations.into_iter()).map(str::to_owned)
+}
+
 /// Routes a synthesized evidence edge that names no commit to the target's
 /// current observation when the batch and the store together hold several
-/// (issue #550). Without a routing commit the sink cannot pick an endpoint
-/// and the edge write fails after its citer is written. "Current" follows
-/// the daemon's read-back rule: the newest by `(valid_time, observed_at,
-/// git_commit)`, times compared as UTC instants, among the batch's observations and the store's read-back.
-/// The edge ID never changes; a target with one observation is left alone.
+/// (issue #550), per [`current_observation_commit`]. Without a routing
+/// commit the sink cannot pick an endpoint and the edge write fails after
+/// its citer is written. The edge ID never changes; a target with one
+/// observation is left alone.
 fn route_to_current_observation<S: GraphSink>(
     edge: &mut GraphRecord,
     batch: &BatchObservations<'_>,
@@ -758,23 +790,9 @@ fn route_to_current_observation<S: GraphSink>(
     else {
         return;
     };
-    let mut observations: Vec<&crate::ir::TemporalMetadata> = batch.of(target).to_vec();
-    let stored = sink.read_back(target).ok().flatten();
-    if let Some(GraphRecord::Node {
-        temporal: Some(t), ..
-    }) = &stored
-    {
-        observations.push(t);
+    if let Some(current) = current_observation_commit(target, batch, sink) {
+        *edge_temporal = Some(evidence_edges::routing_temporal(current));
     }
-    let distinct: BTreeSet<&str> = observations.iter().map(|t| t.git_commit.as_str()).collect();
-    if distinct.len() < 2 && sink.temporal_observation_count(target) < 2 {
-        return;
-    }
-    let Some(current) = evidence_edges::newest_observation_commit(observations.into_iter()) else {
-        return;
-    };
-    let routed = evidence_edges::routing_temporal(current.to_owned());
-    *edge_temporal = Some(routed);
 }
 
 /// Writes the ordered records through the sink and tallies the ingest

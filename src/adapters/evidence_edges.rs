@@ -185,14 +185,22 @@ pub const UNRESOLVED_EVIDENCE_COMMIT_CODE: &str = "unresolved_evidence_commit";
 ///
 /// Two defects are checked, both over the links that get an edge (see
 /// [`missing_inline_evidence_edges`]): two links to one edge whose confidence
-/// or `as_of_commit` differ, and an `as_of_commit` for which `has_commit`
-/// finds no observation of the target. Diagnostics carry only IDs, the
-/// relation and the commit, never record text.
+/// or effective routing commit differ, and an `as_of_commit` for which
+/// `has_commit` finds no observation of the target. A link that names no
+/// commit routes to `current_commit(target)`, the target's current
+/// observation when it has several, as the edge itself is routed; so a
+/// no-commit link and one pinned to the current commit agree (issue #580).
+/// Diagnostics carry only IDs, the relation and the commit, never record
+/// text.
 #[must_use]
 pub fn inline_link_defects<'a>(
     records: &'a [GraphRecord],
     has_commit: &dyn Fn(&str, &str) -> bool,
+    current_commit: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(&'a str, String)> {
+    let effective_commit = |link: &EvidenceLink, target: &str| -> Option<String> {
+        routing_commit(link).map_or_else(|| current_commit(target), |c| Some(c.to_owned()))
+    };
     let mut defects: std::collections::BTreeMap<&'a str, String> =
         std::collections::BTreeMap::new();
     for record in records {
@@ -218,7 +226,7 @@ pub fn inline_link_defects<'a>(
             let target = link.target_record_id.as_deref().unwrap_or_default();
             if let Some(first) = seen.get(edge.id()) {
                 if first.confidence != link.confidence
-                    || routing_commit(first) != routing_commit(link)
+                    || effective_commit(first, target) != effective_commit(link, target)
                 {
                     defects.insert(
                         id.as_str(),
@@ -401,7 +409,7 @@ mod tests {
         let obs = node("agent_memory:v1:obs", vec![conf_a.clone(), conf_b]);
         let same = node("agent_memory:v1:same", vec![conf_a.clone(), conf_a]);
         let batch = vec![obs, same];
-        let defects = inline_link_defects(&batch, &|_, _| true);
+        let defects = inline_link_defects(&batch, &|_, _| true, &|_| None);
         assert_eq!(defects.len(), 1, "{defects:?}");
         assert_eq!(defects[0].0, "agent_memory:v1:obs");
         assert!(defects[0].1.contains(CONFLICTING_EVIDENCE_LINKS_CODE));
@@ -414,13 +422,43 @@ mod tests {
             vec![link(Some("codegraph:v1:a"), "OBSERVES", Some("c2"))],
         );
         let batch = std::slice::from_ref(&obs);
-        let defects = inline_link_defects(batch, &|id, commit| {
-            id == "codegraph:v1:a" && commit == "c1"
-        });
+        let defects = inline_link_defects(
+            batch,
+            &|id, commit| id == "codegraph:v1:a" && commit == "c1",
+            &|_| None,
+        );
         assert_eq!(defects.len(), 1);
         assert!(defects[0].1.contains(UNRESOLVED_EVIDENCE_COMMIT_CODE));
         assert!(defects[0].1.contains("\"as_of_commit\":\"c2\""));
-        assert!(inline_link_defects(batch, &|_, commit| commit == "c2").is_empty());
+        assert!(inline_link_defects(batch, &|_, commit| commit == "c2", &|_| None).is_empty());
+    }
+
+    // Issue #580: a no-commit link routes to the target's current commit, so
+    // it agrees with a link pinned there and disagrees with an older pin. A
+    // target with one observation (no current routing commit) keeps the
+    // daemon's rule: unpinned and pinned differ.
+    #[test]
+    fn an_unpinned_link_agrees_with_a_pin_at_the_current_commit() {
+        let unpinned = link(Some("codegraph:v1:a"), "OBSERVES", None);
+        let at = |commit: &str| link(Some("codegraph:v1:a"), "OBSERVES", Some(commit));
+        let current_c2 = |_: &str| Some("c2".to_owned());
+        for links in [
+            vec![unpinned.clone(), at("c2")],
+            vec![at("c2"), unpinned.clone()],
+        ] {
+            let obs = node("agent_memory:v1:obs", links);
+            let batch = std::slice::from_ref(&obs);
+            assert!(inline_link_defects(batch, &|_, _| true, &current_c2).is_empty());
+        }
+        let obs = node("agent_memory:v1:obs", vec![unpinned.clone(), at("c1")]);
+        let batch = std::slice::from_ref(&obs);
+        let defects = inline_link_defects(batch, &|_, _| true, &current_c2);
+        assert_eq!(defects.len(), 1, "{defects:?}");
+        assert!(defects[0].1.contains(CONFLICTING_EVIDENCE_LINKS_CODE));
+
+        let obs = node("agent_memory:v1:obs", vec![unpinned, at("c1")]);
+        let batch = std::slice::from_ref(&obs);
+        assert_eq!(inline_link_defects(batch, &|_, _| true, &|_| None).len(), 1);
     }
 
     // Codex round 5: a canonicalized triple link (record ID + triple commit C)
@@ -432,7 +470,7 @@ mod tests {
         triple.target_git_commit = Some("c1".to_owned());
         let obs = node("agent_memory:v1:obs", vec![triple, as_of]);
         let batch = std::slice::from_ref(&obs);
-        assert!(inline_link_defects(batch, &|_, c| c == "c1").is_empty());
+        assert!(inline_link_defects(batch, &|_, c| c == "c1", &|_| None).is_empty());
         let edges = missing_inline_evidence_edges(batch, &|_| false);
         assert_eq!(edges.len(), 1);
         let GraphRecord::Edge { temporal, .. } = &edges[0] else {

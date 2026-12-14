@@ -413,7 +413,10 @@ same observation therefore stores the same graph whether it went through
   written, so the node and its edges land together or not at all:
   `unresolved_evidence_commit` when `as_of_commit` names no observation of
   the target in the batch or store, and `conflicting_evidence_links` when two
-  links map to one edge but disagree on confidence or `as_of_commit`. Both
+  links map to one edge but disagree on confidence or routing commit. A link
+  with no commit counts as routed to the target's current commit (below), so
+  it agrees with a link pinned to that commit and the two store one edge,
+  while a pin to an older commit still conflicts (issue #580). Both
   diagnostics are JSON carrying only IDs, the relation and the commit, and
   `--dangling-citation-policy reject-batch` fails the whole batch on either.
 - A link with no `as_of_commit` to a target held at several commits (a
