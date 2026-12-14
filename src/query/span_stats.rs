@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 
+use super::liveness::Liveness;
 use crate::ir::{GraphRecord, LogPayload, SpanBucketPayload};
 
 /// The hours of the default window: seven days.
@@ -81,12 +82,20 @@ pub struct SpanBuckets<'a> {
 }
 
 impl<'a> SpanBuckets<'a> {
-    /// Indexes every `SpanBucket` in `records`. A later write of one bucket
-    /// replaces an earlier one, as a resend replaces the hour.
+    /// Indexes the latest live write of every `SpanBucket` in `records`. A
+    /// later write of one bucket replaces an earlier one, as a resend
+    /// replaces the hour, and a tombstoned bucket counts nowhere, not even
+    /// in the window end.
     #[must_use]
     pub fn build(records: &'a [GraphRecord]) -> Self {
+        let liveness = Liveness::new(records);
         let mut out = Self::default();
-        for record in records {
+        for (position, record) in records.iter().enumerate() {
+            if liveness.deleted(record.id())
+                || !liveness.is_latest_node_version(record.id(), position)
+            {
+                continue;
+            }
             if let Some(LogPayload::SpanBucket(bucket)) = record.log_payload() {
                 out.by_signature
                     .entry(bucket.signature_id.as_str())

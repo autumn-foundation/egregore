@@ -280,3 +280,41 @@ fn resolution_is_byte_identical_across_runs() {
     assert_eq!(one, two);
     assert!(one.contains("unresolved span location (src/gone.rs:1): no_in_repo_definition"));
 }
+
+#[test]
+fn a_signature_written_after_its_tombstone_is_live_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut records, _, _) = history(dir.path(), PICK);
+    let batch = spans(
+        &line(None, &json!({"path": "src/lib.rs", "line": 2})),
+        Some(PICK),
+    );
+    let signature = batch
+        .iter()
+        .find(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::SpanSignature,
+                    ..
+                }
+            )
+        })
+        .expect("a signature")
+        .clone();
+    records.extend(batch);
+    records.push(tombstone(signature.id().to_owned()));
+    assert!(resolve_spans(&records).is_empty(), "a tombstone hides it");
+    records.push(signature);
+    assert_eq!(resolve_spans(&records).len(), 1, "a later write revives it");
+}
+
+fn tombstone(deleted_id: String) -> GraphRecord {
+    GraphRecord::Tombstone {
+        id: format!("tomb:{deleted_id}"),
+        schema_version: crate::ir::LOG_SCHEMA_VERSION,
+        deleted_id,
+        summary: "forgotten".to_owned(),
+        producer: None,
+    }
+}

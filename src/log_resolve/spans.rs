@@ -12,9 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{FrameOutcome, NameView, ViewInputs, classify_frame, name_view, version_recency_key};
+use super::{FrameOutcome, NameView, ViewInputs, classify_frame, name_view};
 use crate::ir::{GraphRecord, LogPayload, NodeKind, SourceSpan, SpanCode, StackFrame};
 use crate::query::RepositoryIndex;
+use crate::query::liveness::Liveness;
 
 /// How the view of one span signature was chosen.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
@@ -125,22 +126,21 @@ pub fn resolve_spans(records: &[GraphRecord]) -> Vec<SpanResolution<'_>> {
     let index = RepositoryIndex::build(records);
     let inputs = ViewInputs::new(records);
 
-    // The newest live version of each span signature.
+    // The latest live write of each span signature. Latest-write-wins, so a
+    // signature written again after its tombstone is live again, as the
+    // embedded read answers.
+    let liveness = Liveness::new(records);
     let mut signatures: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
-    for record in records {
+    for (position, record) in records.iter().enumerate() {
         if let GraphRecord::Node {
             id,
             kind: NodeKind::SpanSignature,
             ..
         } = record
-            && !inputs.tombstoned.contains(id.as_str())
+            && !liveness.deleted(id)
+            && liveness.is_latest_node_version(id, position)
         {
-            let replace = signatures.get(id.as_str()).is_none_or(|existing| {
-                version_recency_key(record) >= version_recency_key(existing)
-            });
-            if replace {
-                signatures.insert(id.as_str(), record);
-            }
+            signatures.insert(id.as_str(), record);
         }
     }
 

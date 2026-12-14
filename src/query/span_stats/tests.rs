@@ -129,3 +129,35 @@ fn a_resent_hour_replaces_its_bucket() {
     let window = buckets.window(signature(&records), at("2026-12-13T22:00:00Z"), 1);
     assert_eq!((window.buckets, window.count, window.errors), (1, 12, 2));
 }
+
+#[test]
+fn a_tombstoned_bucket_counts_nowhere() {
+    let mut records = records(&[
+        bucket_line("2026-12-13T22:00:00Z", 10, 1, 900, &json!([[3, 9], [9, 1]])),
+        bucket_line("2026-12-13T23:00:00Z", 4, 0, 50, &json!([[3, 4]])),
+    ]);
+    let late = records
+        .iter()
+        .find_map(|record| match record.log_payload() {
+            Some(LogPayload::SpanBucket(bucket)) if bucket.hour == "2026-12-13T23:00:00Z" => {
+                Some(record.id().to_owned())
+            }
+            _ => None,
+        })
+        .expect("the late bucket");
+    records.push(tombstone(late));
+    let buckets = SpanBuckets::build(&records);
+    assert_eq!(buckets.newest_hour(), Some(at("2026-12-13T22:00:00Z")));
+    let window = buckets.window(signature(&records), at("2026-12-13T23:00:00Z"), 2);
+    assert_eq!((window.buckets, window.count), (1, 10));
+}
+
+fn tombstone(deleted_id: String) -> GraphRecord {
+    GraphRecord::Tombstone {
+        id: format!("tomb:{deleted_id}"),
+        schema_version: crate::ir::LOG_SCHEMA_VERSION,
+        deleted_id,
+        summary: "forgotten".to_owned(),
+        producer: None,
+    }
+}
