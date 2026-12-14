@@ -5878,3 +5878,55 @@ mod convergence_form_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod record_id_format_tests {
+    //! ADR 0011 fitness functions: how a codegraph record ID depends on the
+    //! `codegraph:v<N>:` prefix. These characterize trunk as it is; they do
+    //! not decide ADR 0011.
+    use super::{parse_codegraph_id, stable_id, versioned_stable_id};
+
+    fn suffix(id: &str) -> &str {
+        parse_codegraph_id(id).map_or(id, |(_, suffix)| suffix)
+    }
+
+    /// The ID of a fixed preimage is pinned, so a change to the prefix or the
+    /// hash shows up in review as an edited golden, never as a silent re-key
+    /// of every record in every store.
+    #[test]
+    fn codegraph_record_id_format_is_pinned() {
+        assert_eq!(
+            stable_id(&["node", "symbol", "adr-0011-fixture"]),
+            "codegraph:v11:15c78718de04a48f815c3fc329330474d649d54bc6171aa8e81bf225444e03ab",
+            "every codegraph record ID changed. Today the prefix is \
+             `codegraph:v{{SCHEMA_VERSION}}:`, so a bump re-keys every record \
+             and strands agent-memory evidence links to the old IDs \
+             (docs/adr/0011-codegraph-id-prefix-epoch.md, \
+             docs/cli/store-upgrade.md). Update this golden only as a deliberate re-key."
+        );
+    }
+
+    /// A prefix change re-keys more than the prefix: a record whose preimage
+    /// holds another record's ID (an edge's endpoints, a symbol's repository)
+    /// gets a different hash suffix too. Matching IDs across versions by
+    /// suffix, as `query::repo` does, works for root records only.
+    #[test]
+    fn a_prefix_change_rekeys_the_suffix_of_every_dependent_id() {
+        let root_old = versioned_stable_id(11, &["node", "repository", "r"]);
+        let root_new = versioned_stable_id(12, &["node", "repository", "r"]);
+        assert_ne!(root_old, root_new);
+        assert_eq!(
+            suffix(&root_old),
+            suffix(&root_new),
+            "a root keeps its suffix"
+        );
+
+        let child_old = versioned_stable_id(11, &["node", "symbol", &root_old, "f"]);
+        let child_new = versioned_stable_id(12, &["node", "symbol", &root_new, "f"]);
+        assert_ne!(
+            suffix(&child_old),
+            suffix(&child_new),
+            "a dependent record's suffix changes with its parent's prefix"
+        );
+    }
+}

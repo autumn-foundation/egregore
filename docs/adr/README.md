@@ -10,3 +10,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0008: A Served Index for a Fleet of Agents](0008-a-served-index.md)
 - [Spans in the Index](spans-in-the-index.md)
 - [0010: Every CI Job Is a `cargo xtask` Task Written with smop](0010-ci-runs-cargo-xtask.md)
+- [0011: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version](0011-codegraph-id-prefix-epoch.md) (Proposed)

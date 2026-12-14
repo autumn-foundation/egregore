@@ -203,10 +203,14 @@ retracts it.
 ## Upgrading a store across a codegraph `SCHEMA_VERSION` bump
 
 Separate from the `AletheiaDB` substrate upgrade above: when Egregore's own
-codegraph `SCHEMA_VERSION` bumps (most recently `8 → 9` for issue #117's
-owning-package attribution), **every `codegraph:v<N>:` record ID prefix
-changes**. `stable_id` formats the version into the ID, so the same symbol in
-the same file mints a different ID before and after the bump.
+codegraph `SCHEMA_VERSION` bumps (most recently `10 → 11` for issue #224's
+history replay tip), **every `codegraph:v<N>:` record ID changes**. `stable_id`
+formats the version into the ID, so the same symbol in the same file mints a
+different ID before and after the bump. The change is not confined to the
+prefix: a record whose identity preimage holds another record's ID (an edge's
+endpoints, a symbol's repository) gets a different hash suffix too, so only
+root records such as `Repository` can be matched across a bump by suffix
+(ADR 0011 measured 1 of 32,605 records).
 
 That has one operator-visible consequence:
 
@@ -226,8 +230,13 @@ That has one operator-visible consequence:
   Re-extraction from source regenerates every code-graph record deterministically
   under the current version, so nothing is lost that a re-scan cannot rebuild.
   Agent-memory, verification, project, artifact, and log records are versioned
-  per-domain and are **not** affected by a codegraph bump; `eg export` from the
-  old store and re-ingest into the new one carries them across.
+  per-domain and keep their own IDs across a codegraph bump; `eg export` from the
+  old store and re-ingest into the new one carries them across. **Their evidence
+  links into code do not survive:** a link targets a `codegraph:v<N>:` ID that
+  the rebuilt store no longer holds, and `eg audit evidence-links` reports it
+  broken. Nothing maps the old target to the new one without re-extraction. See
+  [ADR 0011](../adr/0011-codegraph-id-prefix-epoch.md) (Proposed) for the
+  measured cost and the proposed identity epoch.
 
 - **The incremental cache invalidates itself.** `CACHE_SCHEMA_VERSION` bumps in
   lockstep, so the next `eg refresh` rebuilds from source rather than replaying
