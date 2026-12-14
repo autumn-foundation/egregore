@@ -418,6 +418,14 @@ The daemon write applier is the enforcement point. When a node with
   is missing.
 - Emit a corresponding graph edge for each link.
 
+Every other ingest emits the same edge (issue #550): `eg ingest` with the
+dry-run, embedded or chunked adapter builds the edge for each inline link
+that names a `target_record_id` and resolves, unless the batch already
+carries it, so a record written by `eg write … --out` + `eg ingest` and the
+same record written through the daemon store the same graph. Missing targets
+are handled by the ingest dangling-citation policy (issue #241). See
+`docs/cli/ingest.md`.
+
 ### EvidenceLink fields
 
 | Field | Type | Required | Notes |

@@ -868,3 +868,167 @@ fn cli_provenance_builder_parity() {
         "the citable handle lives in the agent_memory domain"
     );
 }
+
+// ── Issue #550: CLI write + embedded ingest stores the MCP graph ─────────────
+
+/// The transport-independent shape of every agent-memory record in an
+/// exported store: kind or label, ID, edge endpoints and confidence. The
+/// producer envelope is left out on purpose: it names the transport (CLI vs
+/// MCP, issue #183) and is the one field the two paths must differ on.
+fn agent_memory_shape(export: &Path) -> Vec<String> {
+    let jsonl = fs::read_to_string(export).expect("export should be readable");
+    let mut shape: Vec<String> = jsonl
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("export line is JSON"))
+        .filter(|record| {
+            record["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("agent_memory:"))
+        })
+        .map(|record| {
+            format!(
+                "{} {} {} {} {} {}",
+                record["record_type"],
+                record["kind"]
+                    .as_str()
+                    .or_else(|| record["label"].as_str())
+                    .unwrap_or(""),
+                record["id"],
+                record["source"],
+                record["target"],
+                record["confidence"],
+            )
+        })
+        .collect();
+    shape.sort_unstable();
+    shape
+}
+
+fn export_store(data_dir: &Path, out: &Path) {
+    assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args(["export", "--data-dir"])
+        .arg(data_dir)
+        .arg("--out")
+        .arg(out)
+        .assert()
+        .success();
+}
+
+fn ingest_embedded(graph: &Path, data_dir: &Path) {
+    assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("ingest")
+        .arg(graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(data_dir)
+        .assert()
+        .success();
+}
+
+/// An observation written with `eg write observation --out` and ingested
+/// embedded stores the same graph as the same observation recorded over MCP
+/// through the daemon, `OBSERVES` edge included, so `evidence-path` finds the
+/// grounding chain on both (issue #550).
+#[test]
+fn cli_written_observation_stores_the_same_graph_as_mcp() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+
+    // MCP transport: daemon store, seed, record_observation.
+    let mcp_dir = temp.path().join("mcp").join("store");
+    let daemon = start_daemon(&mcp_dir);
+    let widget_id = seed_widget_symbol(&mcp_dir);
+    let server = EgregoreMcpServer::new(mcp_dir.clone());
+    let raw = server.record_observation(
+        Parameters(valid_args(&mcp_dir, &widget_id, "codegraph")),
+        Extensions::default(),
+    );
+    let payload: Value = serde_json::from_str(&raw).expect("JSON payload");
+    assert_eq!(payload["ok"], Value::from(true), "MCP write: {payload}");
+    let mcp_record_id = payload["record_id"].as_str().expect("record_id").to_owned();
+    drop(daemon);
+
+    // CLI transport: the same scan, embedded ingest, `eg write` then ingest.
+    let cli_dir = temp.path().join("cli").join("store");
+    let graph = temp.path().join("mcp").join("graph.jsonl");
+    ingest_embedded(&graph, &cli_dir);
+    let obs = temp.path().join("obs.jsonl");
+    let args = valid_args(&cli_dir, &widget_id, "codegraph");
+    let output = assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args(["write", "observation"])
+        .args(["--agent-id", args.agent_id.as_deref().expect("agent")])
+        .args(["--agent-kind", args.agent_kind.as_deref().expect("kind")])
+        .args(["--session-id", args.session_id.as_deref().expect("session")])
+        .args(["--observed-at", args.observed_at.as_deref().expect("time")])
+        .args([
+            "--source-handle",
+            args.source_handle.as_deref().expect("src"),
+        ])
+        .args(["--confidence", "0.85"])
+        .args(["--evidence-target", &widget_id])
+        .args(["--text", args.text.as_deref().expect("text")])
+        .arg("--out")
+        .arg(&obs)
+        .output()
+        .expect("eg write should run");
+    assert!(output.status.success(), "eg write observation must succeed");
+    let written: Value = serde_json::from_slice(&output.stdout).expect("write summary is JSON");
+    assert_eq!(
+        written["evidence_handle"].as_str(),
+        Some(mcp_record_id.as_str()),
+        "both transports mint the same record ID"
+    );
+    ingest_embedded(&obs, &cli_dir);
+
+    // Both stores hold the same agent-memory graph, OBSERVES edge included.
+    let mcp_export = temp.path().join("mcp.export.jsonl");
+    let cli_export = temp.path().join("cli.export.jsonl");
+    export_store(&mcp_dir, &mcp_export);
+    export_store(&cli_dir, &cli_export);
+    let cli_shape = agent_memory_shape(&cli_export);
+    assert_eq!(cli_shape, agent_memory_shape(&mcp_export));
+    assert!(
+        cli_shape
+            .iter()
+            .any(|row| row.contains("OBSERVES") && row.contains(&mcp_record_id)),
+        "the CLI store must carry the OBSERVES edge: {cli_shape:#?}"
+    );
+
+    // evidence-path finds the one-hop grounding chain on the CLI store.
+    let path = assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args([
+            "query",
+            "evidence-path",
+            &mcp_record_id,
+            &widget_id,
+            "--data-dir",
+        ])
+        .arg(&cli_dir)
+        .args(["--format", "json"])
+        .output()
+        .expect("evidence-path should run");
+    assert!(
+        path.status.success(),
+        "evidence-path must find the grounding chain: {}",
+        String::from_utf8_lossy(&path.stdout)
+    );
+
+    // Re-ingesting the observation is a no-op: the edge is not written twice.
+    let again = assert_cmd::Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("ingest")
+        .arg(&obs)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&cli_dir)
+        .output()
+        .expect("re-ingest should run");
+    assert!(again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("inserted: 0"),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+}

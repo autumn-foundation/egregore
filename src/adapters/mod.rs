@@ -17,6 +17,8 @@ mod aletheiadb;
 
 /// Chunked JSONL ingest that streams a graph file instead of loading it (issue #519).
 pub mod chunked;
+/// The traversal edge behind each inline evidence link (issue #550).
+pub(crate) mod evidence_edges;
 pub mod preflight;
 
 #[cfg(feature = "embedded-aletheiadb")]
@@ -644,7 +646,20 @@ pub fn ingest_records_with_policy<S: GraphSink>(
         return report;
     }
 
-    let ordered = ordered_records(records);
+    // Issue #550: every inline evidence link is also stored as its §5
+    // traversal edge (`docs/schema/agent-memory.md`), whatever the transport.
+    // The daemon applier submits those edges with the batch; a batch written
+    // by `eg write … --out` carries only the inline links, so the edges are
+    // built here. Quarantined citers get none, and an edge whose target does
+    // not resolve is left out, as the daemon leaves out an unresolved link.
+    let mut synthesized = evidence_edges::missing_inline_evidence_edges(records, &|id| {
+        resolution.quarantined.contains(id)
+    });
+    synthesized.retain(|edge| match edge {
+        GraphRecord::Edge { target, .. } => resolution.target_is_live(sink, target),
+        GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => false,
+    });
+    let ordered = ordered_records(records.iter().chain(&synthesized));
     write_and_tally(&ordered, sink, &resolution, &diagnostic_for)
 }
 
@@ -848,8 +863,8 @@ pub(crate) fn validate_adapter_record_version(record: &GraphRecord) -> AdapterRe
     })
 }
 
-fn ordered_records(records: &[GraphRecord]) -> Vec<&GraphRecord> {
-    let mut ordered = records.iter().collect::<Vec<_>>();
+fn ordered_records<'a>(records: impl IntoIterator<Item = &'a GraphRecord>) -> Vec<&'a GraphRecord> {
+    let mut ordered = records.into_iter().collect::<Vec<_>>();
     ordered.sort_by_key(|record| match record {
         GraphRecord::Node { .. } => (0_u8, record.id()),
         GraphRecord::Edge { .. } => (1_u8, record.id()),
