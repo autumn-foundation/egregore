@@ -147,7 +147,7 @@ pub(crate) fn print_daemon_symbol_record(
 pub(crate) fn query_symbol_all<'a>(
     records: &'a [GraphRecord],
     all_records: &'a [GraphRecord],
-    retired_nodes: &'a [GraphRecord],
+    retired: &'a RetiredCode,
     name: &str,
     format: OutputFormat,
     index: &'a query::RepositoryIndex,
@@ -207,14 +207,7 @@ pub(crate) fn query_symbol_all<'a>(
         })
         .filter_map(|(_, r)| symbol_result(r, name, index, records, &deleted))
         .collect();
-    push_deleted_symbol_rows(
-        &mut results,
-        all_records,
-        retired_nodes,
-        name,
-        index,
-        corpus_mode,
-    );
+    push_deleted_symbol_rows(&mut results, all_records, retired, name, index, corpus_mode);
     if let Some(repo) = selected_repo {
         results.retain(|r| r.repository_id == Some(repo));
     }
@@ -308,7 +301,7 @@ fn latest_symbol_version_by_id<'a>(
 fn push_deleted_symbol_rows<'a>(
     results: &mut Vec<SymbolResult<'a>>,
     all_records: &'a [GraphRecord],
-    retired_nodes: &'a [GraphRecord],
+    retired: &'a RetiredCode,
     name: &str,
     index: &'a query::RepositoryIndex,
     corpus_mode: query::CorpusMode,
@@ -316,7 +309,7 @@ fn push_deleted_symbol_rows<'a>(
     push_deleted_symbol_rows_matching(
         results,
         all_records,
-        retired_nodes,
+        retired,
         |n| n == name,
         index,
         corpus_mode,
@@ -328,7 +321,7 @@ fn push_deleted_symbol_rows<'a>(
 fn push_deleted_symbol_rows_matching<'a>(
     results: &mut Vec<SymbolResult<'a>>,
     all_records: &'a [GraphRecord],
-    retired_nodes: &'a [GraphRecord],
+    retired: &'a RetiredCode,
     matches: impl Fn(&str) -> bool,
     index: &'a query::RepositoryIndex,
     corpus_mode: query::CorpusMode,
@@ -339,18 +332,75 @@ fn push_deleted_symbol_rows_matching<'a>(
     let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);
     let live: std::collections::HashSet<&str> = results.iter().map(|r| r.record_id).collect();
     let deleted_ids = current_deleted_ids(all_records);
+    let parents = retired_attribution_parents(all_records, &retired.parents);
     for deleted in
-        query::deleted_symbols_matching(all_records, retired_nodes, &matches, index, committed)
+        query::deleted_symbols_matching(all_records, &retired.nodes, &matches, index, committed)
     {
         if live.contains(deleted.record.id()) {
             continue;
         }
         if let Some(mut row) = symbol_row(deleted.record, index, all_records, &deleted_ids) {
+            if row.repository_id.is_none() {
+                // A refresh tombstones the containment edges along with the
+                // symbol, so the live index no longer owns it; chase its
+                // recorded parents to the repository instead (issue #585), so
+                // `--repo` scoping keeps a deleted match it really owns.
+                row.repository_id = owner_through_parents(index, row.record_id, &parents);
+                row.repository = row.repository_id.and_then(|repo| index.display_of(repo));
+            }
             row.status = Some("deleted");
             row.deletion = Some(deleted.deletion);
             results.push(row);
         }
     }
+}
+
+/// Attribution parents of records the live repository index no longer owns:
+/// each containment edge's (`CONTAINS`/`DEFINES`/`IMPORTS`) target maps to
+/// its source. A `--graph` file keeps its tombstoned containment edges on
+/// their own lines; an embedded store's serving read drops them, so
+/// `store_parents` (`EmbeddedAletheiaSink::tombstoned_record_parents`)
+/// supplies those. Every version of a stable edge ID shares its endpoints,
+/// so the map is the same whichever version is read.
+fn retired_attribution_parents<'a>(
+    all_records: &'a [GraphRecord],
+    store_parents: &'a std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<&'a str, &'a str> {
+    let mut parents: std::collections::BTreeMap<&str, &str> = store_parents
+        .iter()
+        .map(|(id, parent)| (id.as_str(), parent.as_str()))
+        .collect();
+    for record in all_records {
+        if let GraphRecord::Edge {
+            label: EdgeLabel::Contains | EdgeLabel::Defines | EdgeLabel::Imports,
+            source,
+            target,
+            ..
+        } = record
+        {
+            parents.entry(target.as_str()).or_insert(source.as_str());
+        }
+    }
+    parents
+}
+
+/// The repository owning `record_id`, found by chasing `parents` until a
+/// record the live index owns. Containment chains are short (symbol, file,
+/// module, repository); the hop bound only guards a malformed store's cycle.
+fn owner_through_parents<'a>(
+    index: &'a query::RepositoryIndex,
+    record_id: &str,
+    parents: &std::collections::BTreeMap<&str, &str>,
+) -> Option<&'a str> {
+    const MAX_PARENT_HOPS: usize = 64;
+    let mut anchor = record_id;
+    for _ in 0..=MAX_PARENT_HOPS {
+        if let Some(owner) = index.owner_of(anchor) {
+            return Some(owner);
+        }
+        anchor = parents.get(anchor)?;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -585,13 +635,13 @@ pub(crate) fn symbol_row<'a>(
 /// has is never listed as live: it comes back once, after the live rows, as a
 /// `status: "deleted"` row with a `deletion` basis. `all_records` is the whole
 /// store (the corpus slice is exactly what drops a deleted symbol) and
-/// `retired_nodes` the retired code nodes an embedded store's serving read
-/// drops.
+/// `retired` what an embedded store's serving read drops: retired code nodes
+/// and their attribution parents.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_symbols_matching<'a>(
     records: &'a [GraphRecord],
     all_records: &'a [GraphRecord],
-    retired_nodes: &'a [GraphRecord],
+    retired: &'a RetiredCode,
     pattern: &str,
     case_insensitive: bool,
     format: OutputFormat,
@@ -643,7 +693,7 @@ pub(crate) fn query_symbols_matching<'a>(
     push_deleted_symbol_rows_matching(
         &mut results,
         all_records,
-        retired_nodes,
+        retired,
         |name| query::symbol_name_matches(pattern, name, case_insensitive),
         index,
         corpus_mode,

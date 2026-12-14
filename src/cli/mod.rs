@@ -9427,10 +9427,10 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // The plain current-state lookup also reads the retired code
             // nodes; they come from the same store snapshot as the records.
             // A `--graph` file's lines already carry every retired node.
-            let (records, retired_nodes) = match (graph.as_deref(), data_dir.as_deref()) {
+            let (records, retired) = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) if fast_path => (
                     load_symbol_records_from_jsonl(graph_path, &name)?,
-                    Vec::new(),
+                    RetiredCode::default(),
                 ),
                 _ => load_records_with_retired_selected(
                     graph.as_deref(),
@@ -9514,7 +9514,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                             query_symbol_all(
                                 recs,
                                 &records,
-                                &retired_nodes,
+                                &retired,
                                 &name,
                                 format,
                                 &index,
@@ -9579,7 +9579,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // The retired code nodes come from the same store snapshot as the
             // records, so deleted matches stay searchable over `--data-dir`
             // too (a `--graph` file's lines already carry them).
-            let (records, retired_nodes) = load_records_with_retired_selected(
+            let (records, retired) = load_records_with_retired_selected(
                 graph.as_deref(),
                 data_dir.as_deref(),
                 &[crate::graph_index::Selector::Whole],
@@ -9610,7 +9610,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             query_symbols_matching(
                 recs,
                 &records,
-                &retired_nodes,
+                &retired,
                 &pattern,
                 case_insensitive,
                 format,

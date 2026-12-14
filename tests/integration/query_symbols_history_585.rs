@@ -264,3 +264,180 @@ fn symbols_data_dir_matches_graph() {
     assert_head_anchored(&fx, &store_rows);
     assert_eq!(store_text, rows("--graph", &fx.graph, &[]).1);
 }
+
+/// Initializes `dir` as a one-crate git repo (package `util`) whose single
+/// function is `fn_name`, committed at c1.
+fn util_repo(dir: &Path, fn_name: &str) {
+    fs::create_dir_all(dir.join("src")).expect("src dir");
+    git(dir, &["init", "-q", "-b", "main"], None);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"util\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(dir.join("src/lib.rs"), format!("pub fn {fn_name}() {{}}\n")).expect("write lib");
+    git(dir, &["add", "-A"], None);
+    git(dir, &["commit", "-qm", "c1"], Some("2026-01-01T00:00:00Z"));
+}
+
+fn scan_history(repo: &Path, out: &Path) {
+    egregore()
+        .arg("scan-history")
+        .arg(repo)
+        .arg("--out")
+        .arg(out)
+        .assert()
+        .success();
+}
+
+/// Repository A held package `util` and deleted it; repository B still
+/// holds `util`. A deleted row is not a second LIVE owner (the contract
+/// `crate_attribution::a_tombstoned_record_does_not_make_a_package_ambiguous`
+/// pins for `query symbol`), so `--package util` answers: B's live row, then
+/// A's deleted row, each naming its own repository so nothing merges
+/// silently. `--repo` narrows to one repository.
+#[test]
+fn symbols_package_keeps_deleted_rows_attributed_to_their_repository() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    util_repo(&a, "a_fn");
+    util_repo(&b, "b_fn");
+    git(&a, &["rm", "-q", "-r", "src", "Cargo.toml"], None);
+    fs::write(a.join("README"), "x\n").expect("write README");
+    git(&a, &["add", "-A"], None);
+    git(&a, &["commit", "-qm", "c2"], Some("2026-01-02T00:00:00Z"));
+    let (ga, gb) = (temp.path().join("a.jsonl"), temp.path().join("b.jsonl"));
+    scan_history(&a, &ga);
+    scan_history(&b, &gb);
+    let graph = temp.path().join("g.jsonl");
+    let mut joined = fs::read(&ga).expect("read a");
+    joined.extend(fs::read(&gb).expect("read b"));
+    fs::write(&graph, joined).expect("write joined graph");
+
+    let query = |extra: &[&str]| -> Vec<Value> {
+        let out = egregore()
+            .args(["query", "symbols", "_fn", "--package", "util"])
+            .args(extra)
+            .arg("--graph")
+            .arg(&graph)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("JSON row"))
+            .collect()
+    };
+    let unscoped = query(&[]);
+    let got: Vec<(&str, &str)> = unscoped
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().expect("name"),
+                r["status"].as_str().unwrap_or("live"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![("b_fn", "live"), ("a_fn", "deleted")],
+        "{unscoped:#?}"
+    );
+    let repo_of = |row: &Value| row["repository"].as_str().expect("repository").to_owned();
+    let (b_repo, a_repo) = (repo_of(&unscoped[0]), repo_of(&unscoped[1]));
+    assert_ne!(a_repo, b_repo, "each row names its own repository");
+
+    let only_b = query(&["--repo", &b_repo]);
+    assert_eq!(only_b.len(), 1, "{only_b:#?}");
+    assert_eq!(only_b[0]["name"], "b_fn");
+    let only_a = query(&["--repo", &a_repo]);
+    assert_eq!(only_a.len(), 1, "{only_a:#?}");
+    assert_eq!(only_a[0]["name"], "a_fn");
+    assert_eq!(only_a[0]["status"], "deleted");
+}
+
+/// Codex review on #599: a refresh tombstones a removed symbol's containment
+/// edges along with it, so the live repository index no longer owns the
+/// deleted row. `--repo` with the symbol's real repository must still find
+/// it (both lanes), over `--data-dir`, where the serving read drops those
+/// edges entirely.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn refresh_deleted_rows_keep_their_repository_for_repo_scope() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn f() {}\npub fn gone_fn() {}\n",
+    )
+    .expect("write");
+    let graph = temp.path().join("g.jsonl");
+    let store = temp.path().join("store");
+    egregore()
+        .arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    egregore()
+        .arg("ingest")
+        .arg(&graph)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(&store)
+        .assert()
+        .success();
+    let refresh = || {
+        egregore()
+            .arg("refresh")
+            .arg(&repo)
+            .arg("--data-dir")
+            .arg(&store)
+            .assert()
+            .success();
+    };
+    refresh();
+    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").expect("rewrite");
+    refresh();
+
+    let unscoped = egregore()
+        .args(["query", "symbols", "gone", "--data-dir"])
+        .arg(&store)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let row: Value =
+        serde_json::from_slice(unscoped.split(|b| *b == b'\n').next().expect("one row"))
+            .expect("JSON row");
+    assert_eq!(row["status"], "deleted", "{row}");
+    assert_eq!(row["deletion"]["basis"], "refresh", "{row}");
+    let repo_sel = row["repository"]
+        .as_str()
+        .expect("deleted row names its repository")
+        .to_owned();
+
+    for lane in [&["symbols", "gone"][..], &["symbol", "gone_fn"][..]] {
+        let out = egregore()
+            .arg("query")
+            .args(lane)
+            .args(["--repo", &repo_sel, "--data-dir"])
+            .arg(&store)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let scoped: Value =
+            serde_json::from_slice(out.split(|b| *b == b'\n').next().expect("one row"))
+                .expect("JSON row");
+        assert_eq!(scoped["name"], "gone_fn", "{lane:?}: {scoped}");
+        assert_eq!(scoped["status"], "deleted", "{lane:?}: {scoped}");
+    }
+}

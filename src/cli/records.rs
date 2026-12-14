@@ -257,21 +257,32 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
     }
 }
 
-/// [`load_records_selected`] plus, when `want_retired`, the retired code-graph
-/// nodes of the same store (see `EmbeddedAletheiaSink::read_retired_code_nodes`):
-/// the last version of each code record a working-tree refresh deleted, which
-/// the serving read drops.
+/// What a working-tree refresh retired from an embedded store, which the
+/// serving read drops: the last version of each retired code node, and the
+/// attribution parents of tombstoned records (issue #585), so a deleted row
+/// can still be attributed to its repository for `--repo` scoping.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RetiredCode {
+    /// See `EmbeddedAletheiaSink::read_retired_code_nodes`.
+    pub nodes: Vec<GraphRecord>,
+    /// See `EmbeddedAletheiaSink::tombstoned_record_parents`.
+    pub parents: BTreeMap<String, String>,
+}
+
+/// [`load_records_selected`] plus, when `want_retired`, the [`RetiredCode`]
+/// of the same store.
 ///
 /// Over `--data-dir` both reads come from ONE private store snapshot, so the
 /// answer costs one store copy and one engine open, and the two halves can
 /// never disagree about which store state they describe. A `--graph` file's
-/// lines already carry every retired node, so it returns none.
+/// lines already carry every retired node and tombstoned edge, so it returns
+/// none.
 pub(crate) fn load_records_with_retired_selected(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
     selectors: &[crate::graph_index::Selector],
     want_retired: bool,
-) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
+) -> Result<(Vec<GraphRecord>, RetiredCode)> {
     // Same `egregore.toml` fallback as [`load_records_selected`].
     let config_dir = config_data_dir();
     let data_dir = match (graph, data_dir) {
@@ -281,7 +292,7 @@ pub(crate) fn load_records_with_retired_selected(
     match (graph, data_dir) {
         (Some(path), None) => Ok((
             load_records_from_jsonl_selected_many(path, selectors)?,
-            Vec::new(),
+            RetiredCode::default(),
         )),
         (None, Some(dir)) => load_records_with_retired_from_db(dir, want_retired),
         (Some(_), Some(_)) => {
@@ -295,7 +306,7 @@ pub(crate) fn load_records_with_retired_selected(
 fn load_records_with_retired_from_db(
     data_dir: &Path,
     want_retired: bool,
-) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
+) -> Result<(Vec<GraphRecord>, RetiredCode)> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
         validate_existing_embedded_store(data_dir)?;
@@ -305,10 +316,13 @@ fn load_records_with_retired_from_db(
             .read_all_records()
             .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
         let retired = if want_retired {
-            sink.read_retired_code_nodes()
-                .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?
+            let read_err = |e| anyhow::anyhow!("failed to read from embedded store: {e}");
+            RetiredCode {
+                nodes: sink.read_retired_code_nodes().map_err(read_err)?,
+                parents: sink.tombstoned_record_parents().map_err(read_err)?,
+            }
         } else {
-            Vec::new()
+            RetiredCode::default()
         };
         Ok((records, retired))
     }
@@ -659,6 +673,10 @@ mod tests {
             .expect("snapshot opens")
             .read_retired_code_nodes()
             .expect("retired nodes read");
+        let expected_parents = EmbeddedAletheiaSink::open_read_snapshot(&data_dir)
+            .expect("snapshot opens")
+            .tombstoned_record_parents()
+            .expect("parents read");
         assert!(expected_records.iter().any(|r| r.id() == live));
         assert!(expected_retired.iter().any(|r| r.id() == retired));
 
@@ -672,7 +690,10 @@ mod tests {
             "one snapshot per answer"
         );
         assert_eq!(records, expected_records);
-        assert_eq!(retired_nodes, expected_retired);
+        assert_eq!(retired_nodes.nodes, expected_retired);
+        // The tombstoned-record parents (issue #585 `--repo` attribution of
+        // deleted rows) come from the same snapshot read.
+        assert_eq!(retired_nodes.parents, expected_parents);
     }
 
     /// Lanes that never read retired nodes (`--at`, `--as-of`) skip that
@@ -690,7 +711,7 @@ mod tests {
                 .expect("combined load");
         assert_eq!(read_snapshot_opens_for_test() - before, 1);
         assert_eq!(records, expected_records);
-        assert!(retired_nodes.is_empty());
+        assert_eq!(retired_nodes, RetiredCode::default());
     }
 
     /// A `--graph` file already carries every retired node on its own
@@ -712,6 +733,6 @@ mod tests {
                 .expect("combined load");
         assert_eq!(read_snapshot_opens_for_test(), before);
         assert_eq!(records, vec![record]);
-        assert!(retired_nodes.is_empty());
+        assert_eq!(retired_nodes, RetiredCode::default());
     }
 }

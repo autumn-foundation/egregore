@@ -1636,6 +1636,13 @@ there are no commits, so the only deletions are the ones `eg refresh`
 tombstoned from the working tree: those come back as `deleted` rows with
 `basis: refresh`, never as live rows.
 
+A deleted row keeps its repository even after `eg refresh` tombstoned the
+containment edges that tied it to one: its owner is recovered from those
+recorded edges (over `--data-dir`, from the store's tombstoned-edge parents),
+so `--repo` keeps a deleted match its repository really owns, in both
+`query symbol` and `query symbols`. A deleted row is never a second live
+owner of a `--package`; it names its own repository instead.
+
 ### Arguments
 
 | Argument | Required | Description |
