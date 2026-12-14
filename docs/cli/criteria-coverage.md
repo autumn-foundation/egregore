@@ -81,7 +81,7 @@ A criterion is **never** counted proven from:
   row as `criterion_status` for citation, but never read for bucketing;
 - a commit message, prose, or semantic similarity;
 - an `agent_memory:v<N>:` record whatever its kind — notably the
-  `NodeKind::CommandEvidence` that `eg command-evidence` mints from an
+  `NodeKind::CommandEvidence` that `eg write command-evidence` mints from an
   agent-supplied `--exit-code`.
 
 ## What the gate does NOT establish
@@ -95,7 +95,7 @@ prove the outcome was independently observed. Concretely, on trunk today:
 | `eg capture-tests` | `verification:v1:` `TestRun` | a parsed libtest artifact — an independent observation |
 | `eg write verification --status pass` | `verification:v1:` `Verification` | **its caller**, verbatim |
 | Claude Code / Antigravity transcript importers | `verification:v1:` `Verification` / `CommandRun` | what an agent transcript *said* a command did |
-| `eg command-evidence` | `agent_memory:v1:` `CommandEvidence` | an agent-supplied `--exit-code` — correctly **excluded** |
+| `eg write command-evidence` | `agent_memory:v1:` `CommandEvidence` | an agent-supplied `--exit-code` — correctly **excluded** |
 
 Rather than silently rank writers, every closing link discloses the
 `producer_kind` that wrote it, so a reader can see whether a `proven` rests on a

@@ -408,8 +408,7 @@ write time:
 
 1. **Denormalized array** on the source node (`evidence_links` field) — for
    fast single-record reads without traversal.
-2. **Graph edge** — for traversal queries (e.g. `eg query observations
-   --symbol X`).
+2. **Graph edge** — for traversal queries (e.g. `eg query context X`).
 
 The daemon write applier is the enforcement point. When a node with
 `evidence_links` is ingested, the applier MUST:

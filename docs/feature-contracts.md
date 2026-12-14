@@ -601,7 +601,7 @@ collapsing the two would turn an unknown into a fabricated "proven ownerless"
 claim, the same distinction `embedding_identity_unrecorded` exists to draw.
 Absence has TWO causes and the field alone does not separate them: the record
 predates #117, OR it was minted by a producer other than the three stamping
-paths (`eg capture-tests`, `eg resolve-frames`, and `eg import local` each mint
+paths (`eg capture-tests`, `eg resolve-frames`, and `eg import-local-tasks` each mint
 path-bearing `Diagnostic` records without attribution), so one store written by
 one current binary can hold both — read `producer_kind` (#234) to tell them
 apart. What presence being a TOTAL function over node kind (an exhaustive
@@ -1004,7 +1004,7 @@ whose outcome is PASSING (`status` ∈ {`pass`,`passed`,`success`} trimmed +
 case-insensitive; when `status` is absent, `exit_code == 0`; anything else fails
 CLOSED to unverified rather than overclaiming) AND which provably lives in the
 VERIFICATION DOMAIN by its record-ID prefix, not merely by carrying a
-verification-shaped kind — `eg command-evidence` mints `CommandEvidence` with an
+verification-shaped kind — `eg write command-evidence` mints `CommandEvidence` with an
 `agent_memory:v1:` id and a status derived purely from the agent-supplied
 `--exit-code`, so without the domain gate an agent could write its own proof and
 have Egregore certify it, violating the standing "an agent-authored claim is
@@ -2382,7 +2382,7 @@ Never proven from `Task.status`, never from the criterion's own
 `AcceptanceCriterion.status: verified` (echoed as `criterion_status` for citation,
 never read for bucketing), never from a commit message, prose, semantic
 similarity, or any `agent_memory:v<N>:` record whatever its kind (notably the
-`CommandEvidence` `eg command-evidence` mints from an agent-supplied
+`CommandEvidence` `eg write command-evidence` mints from an agent-supplied
 `--exit-code`). HONEST LIMIT — the gate proves the closing record was MINTED as
 verification evidence, NOT that its outcome was independently observed:
 `eg write verification --status pass` mints a `verification:v1:` `Verification`

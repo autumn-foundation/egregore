@@ -133,7 +133,7 @@ from the field alone:
 1. The record predates issue #117.
 2. The record was minted by a producer **other than** `eg scan`, `eg refresh`,
    or `eg scan-history` — the only three that stamp attribution. `eg
-   capture-tests`, `eg resolve-frames`, and `eg import local` each mint
+   capture-tests`, `eg resolve-frames`, and `eg import-local-tasks` each mint
    path-bearing `Diagnostic` records without it, because those diagnostics
    describe an artifact outside the code-graph extraction pipeline.
 

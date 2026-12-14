@@ -588,7 +588,7 @@ pub fn brief_working_set<'a>(
     // Prior failures, aggregated across every anchor with one
     // `ResolvedFailureTarget` so runtime vs agent-authored splits and
     // read-time resolution statuses come from the same traversal as
-    // `eg failure-history`.
+    // `eg query failures`.
     let failure_target = ResolvedFailureTarget {
         handle: "working-set".to_owned(),
         kind: FailureTargetKind::WorkingSet,
