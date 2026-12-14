@@ -4640,6 +4640,91 @@ impl EdgeLabel {
             Self::RegistersRoute => "REGISTERS_ROUTE",
         }
     }
+
+    /// The node kinds that may carry this relation as an inline
+    /// `evidence_links` entry, or `None` when the relation puts no limit on
+    /// its source kind (issue #549).
+    ///
+    /// This is the one table both the daemon write gate
+    /// (`validate_evidence_endpoint_constraints`) and the offline `eg validate`
+    /// evidence-link gate read, so the two can never disagree about which
+    /// source kinds a relation allows. It follows the FROM-kind column of
+    /// `docs/schema/agent-memory.md` §6a; `ValidatedBy`, `ProducedPatch` and
+    /// `TouchedFile` also admit the legacy and verification kinds the daemon
+    /// has always accepted. The match has no wildcard arm, so a new label
+    /// fails to compile until it is classified (#247).
+    #[must_use]
+    pub const fn evidence_link_source_kinds(self) -> Option<&'static [NodeKind]> {
+        match self {
+            // A Decision cites the code it is about with OBSERVES and the
+            // commit it explains with EXPLAINS_CHANGE, exactly as an
+            // Observation does (issue #549).
+            Self::Observes | Self::ExplainsChange => {
+                Some(&[NodeKind::Observation, NodeKind::Decision])
+            }
+            Self::ValidatedBy => Some(&[
+                NodeKind::Observation,
+                NodeKind::Decision,
+                NodeKind::AgentRun,
+            ]),
+            Self::ProducedPatch => {
+                Some(&[NodeKind::FileEdit, NodeKind::AgentTurn, NodeKind::AgentRun])
+            }
+            Self::ProducedEvidence => Some(&[NodeKind::ToolCall]),
+            Self::TouchedFile => Some(&[
+                NodeKind::FileEdit,
+                NodeKind::ToolCall,
+                NodeKind::CommandRun,
+                NodeKind::TestRun,
+                NodeKind::CIStatus,
+                NodeKind::PatchArtifact,
+            ]),
+            Self::FailedOn => Some(&[NodeKind::TestRun, NodeKind::CIStatus, NodeKind::Failure]),
+            Self::Contains
+            | Self::Defines
+            | Self::Imports
+            | Self::References
+            | Self::Calls
+            | Self::Implements
+            | Self::Mentions
+            | Self::ChangedIn
+            | Self::ParentOf
+            | Self::DriftsFrom
+            | Self::DriftsPrior
+            | Self::MeasuredBy
+            | Self::SessionOf
+            | Self::AuthoredBy
+            | Self::HasEvidence
+            | Self::MentionsSymbol
+            | Self::ClosesAcceptanceCriterion
+            | Self::OwnedByTask
+            | Self::ExternalHandle
+            | Self::DependsOn
+            | Self::TouchesFile
+            | Self::MergedAs
+            | Self::ReviewsCommit
+            | Self::ReviewedBy
+            | Self::RequestedReviewFrom
+            | Self::TransitionsReview
+            | Self::ReferencesTask
+            | Self::Contradicts
+            | Self::Supersedes
+            | Self::ProposedBy
+            | Self::PromptedFor
+            | Self::DecidedOn
+            | Self::MaterializedAs
+            | Self::RevokedBy
+            | Self::ScopedToRepo
+            | Self::RelatesTo
+            | Self::FingerprintedAs
+            | Self::CapturedFrom
+            | Self::Aggregates
+            | Self::FrameResolvesTo
+            | Self::EmittedDuring
+            | Self::Constructs
+            | Self::RegistersRoute => None,
+        }
+    }
 }
 
 /// One routing-attribute fact captured on a handler `Symbol` node (issue #445).
