@@ -203,8 +203,9 @@ pub fn head_current_versions<'records>(
 /// could pick a stale one (issue #529). This view keeps only the versions
 /// [`head_current_versions`] calls current (HEAD-commit stamped, or unstamped
 /// — a working-tree `eg refresh` writes unstamped records), then keeps the
-/// LAST write of each node or edge ID, so a refresh written after the replay
-/// speaks for the ID. Tombstones are all kept, in write order, so the
+/// LAST write of each node ID and, separately, of each edge ID, so a refresh
+/// written after the replay speaks for the ID. Tombstones are all kept, in
+/// write order, so the
 /// downstream liveness gate still sees every retirement.
 ///
 /// A store with no stamped repository head is returned whole (fallback b of
@@ -218,12 +219,17 @@ pub fn head_anchored_view<'records>(
         return records.iter().collect();
     }
     let current = head_current_versions(records, index);
-    let mut seen: HashSet<&str> = HashSet::with_capacity(current.len());
+    // Nodes and edges are versioned separately: the graph lets a node and an
+    // edge share one stable id (issue #391), and a later write of one kind
+    // must never supersede the other (`liveness` keeps separate maps too).
+    let mut seen_nodes: HashSet<&str> = HashSet::with_capacity(current.len());
+    let mut seen_edges: HashSet<&str> = HashSet::new();
     let mut kept: Vec<&GraphRecord> = current
         .into_iter()
         .rev()
         .filter(|record| match record {
-            GraphRecord::Node { id, .. } | GraphRecord::Edge { id, .. } => seen.insert(id),
+            GraphRecord::Node { id, .. } => seen_nodes.insert(id),
+            GraphRecord::Edge { id, .. } => seen_edges.insert(id),
             GraphRecord::Tombstone { .. } => true,
         })
         .collect();
@@ -1250,6 +1256,32 @@ mod corpus_tests {
                 "codegraph:kept",
                 "codegraph:tomb:codegraph:gone"
             ]
+        );
+    }
+
+    /// A node and an edge sharing one stable id are versioned separately: a
+    /// later node write must not drop the edge (issue #391 shadowing case).
+    #[test]
+    fn head_anchored_view_keeps_node_and_edge_sharing_an_id() {
+        let edge = GraphRecord::edge(
+            EdgeLabel::Calls,
+            "codegraph:a".to_owned(),
+            "codegraph:b".to_owned(),
+            None,
+            "call".to_owned(),
+        );
+        let shared = edge.id().to_owned();
+        let shadow = sym(&shared, "shadow", C2, T2);
+        let records = vec![repo_node("codegraph:repo", Some(C2)), edge, shadow];
+        let index = RepositoryIndex::build(&records);
+        let view = head_anchored_view(&records, &index);
+        assert!(
+            view.iter()
+                .any(|r| matches!(r, GraphRecord::Edge { id, .. } if *id == shared))
+        );
+        assert!(
+            view.iter()
+                .any(|r| matches!(r, GraphRecord::Node { id, .. } if *id == shared))
         );
     }
 
