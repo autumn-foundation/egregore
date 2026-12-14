@@ -364,6 +364,11 @@ same observation therefore stores the same graph whether it went through
   links map to one edge but disagree on confidence or `as_of_commit`. Both
   diagnostics are JSON carrying only IDs, the relation and the commit, and
   `--dangling-citation-policy reject-batch` fails the whole batch on either.
+- A link with no `as_of_commit` to a target held at several commits (a
+  scan-history store) is routed to the target's current observation, the
+  newest by `(valid_time, observed_at, git_commit)`, as the daemon routes it.
+  `eg write` has no commit flag, so this is how a CLI observation about a
+  symbol with history gets its edge.
 - Triple-only links (no `target_record_id`) get no edge at ingest: they name
   no record, and only the daemon resolves the triple against the store.
 - Only `agent_memory:v1:` and `verification:v1:` nodes carry evidence links;

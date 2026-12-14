@@ -246,6 +246,20 @@ pub trait GraphSink {
         )
     }
 
+    /// How many temporal observations of node `record_id` the sink holds
+    /// (issue #550: an evidence edge to a target with several needs a routing
+    /// commit). The default counts the current read-back; sinks that keep
+    /// every temporal observation override it.
+    fn temporal_observation_count(&self, record_id: &str) -> usize {
+        usize::from(matches!(
+            self.read_back(record_id),
+            Ok(Some(GraphRecord::Node {
+                temporal: Some(_),
+                ..
+            }))
+        ))
+    }
+
     /// Verifies that a just-written graph record can be reconstructed.
     ///
     /// # Errors
@@ -687,8 +701,71 @@ pub fn ingest_records_with_policy<S: GraphSink>(
         GraphRecord::Edge { target, .. } => resolution.target_is_live(sink, target),
         GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => false,
     });
+    for edge in &mut synthesized {
+        route_to_current_observation(edge, records, sink);
+    }
     let ordered = ordered_records(records.iter().chain(&synthesized));
     write_and_tally(&ordered, sink, &resolution, &diagnostic_for)
+}
+
+/// Routes a synthesized evidence edge that names no commit to the target's
+/// current observation when the batch and the store together hold several
+/// (issue #550). Without a routing commit the sink cannot pick an endpoint
+/// and the edge write fails after its citer is written. "Current" follows
+/// the daemon's read-back rule: the newest by `(valid_time, observed_at,
+/// git_commit)` among the batch's observations and the store's read-back.
+/// The edge ID never changes; a target with one observation is left alone.
+fn route_to_current_observation<S: GraphSink>(
+    edge: &mut GraphRecord,
+    records: &[GraphRecord],
+    sink: &S,
+) {
+    let GraphRecord::Edge {
+        target,
+        temporal: edge_temporal @ None,
+        ..
+    } = edge
+    else {
+        return;
+    };
+    let mut observations: Vec<&crate::ir::TemporalMetadata> = records
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Node {
+                id,
+                temporal: Some(t),
+                ..
+            } if id == target.as_str() => Some(t),
+            _ => None,
+        })
+        .collect();
+    let stored = sink.read_back(target).ok().flatten();
+    if let Some(GraphRecord::Node {
+        temporal: Some(t), ..
+    }) = &stored
+    {
+        observations.push(t);
+    }
+    let distinct: BTreeSet<&str> = observations.iter().map(|t| t.git_commit.as_str()).collect();
+    if distinct.len() < 2 && sink.temporal_observation_count(target) < 2 {
+        return;
+    }
+    let Some(current) = observations.into_iter().max_by(|a, b| {
+        (
+            a.valid_time.as_str(),
+            a.observed_at.as_str(),
+            a.git_commit.as_str(),
+        )
+            .cmp(&(
+                b.valid_time.as_str(),
+                b.observed_at.as_str(),
+                b.git_commit.as_str(),
+            ))
+    }) else {
+        return;
+    };
+    let routed = evidence_edges::routing_temporal(current.git_commit.clone());
+    *edge_temporal = Some(routed);
 }
 
 /// Writes the ordered records through the sink and tallies the ingest

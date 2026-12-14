@@ -34,15 +34,22 @@ pub fn evidence_link_edge(
     let summary = format!("{source} {} (from evidence link)", label.as_str());
     let edge = GraphRecord::agent_memory_edge(label, source, target, confidence, summary);
     match routing_commit {
-        Some(git_commit) => edge.with_temporal(TemporalMetadata {
-            git_commit,
-            git_parent_commits: Vec::new(),
-            valid_time: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
-            observed_at: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
-            author_time: None,
-            valid_time_source: None,
-        }),
+        Some(git_commit) => edge.with_temporal(routing_temporal(git_commit)),
         None => edge,
+    }
+}
+
+/// Routing-only temporal metadata for an evidence edge: only `git_commit`
+/// means anything.
+#[must_use]
+pub fn routing_temporal(git_commit: String) -> TemporalMetadata {
+    TemporalMetadata {
+        git_commit,
+        git_parent_commits: Vec::new(),
+        valid_time: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
+        observed_at: EVIDENCE_EDGE_ROUTING_TIMESTAMP.to_owned(),
+        author_time: None,
+        valid_time_source: None,
     }
 }
 
