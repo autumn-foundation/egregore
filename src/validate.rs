@@ -267,11 +267,13 @@ const fn allowed_source_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         // `LogOccurrenceBucket —AGGREGATES→ ErrorSignature`: only an hourly
         // bucket aggregates a signature (docs/schema/log-graph.md).
         EdgeLabel::Aggregates => Some(&[NodeKind::LogOccurrenceBucket, NodeKind::SpanBucket]),
-        // `ErrorSignature —FRAME_RESOLVES_TO→ …` (#322) and
-        // `ErrorSignature —EMITTED_DURING→ …` (reserved #323) both originate at a
-        // signature only (docs/schema/log-graph.md). Combined because the source
-        // set is identical (clippy `match_same_arms`).
-        EdgeLabel::FrameResolvesTo | EdgeLabel::EmittedDuring => Some(&[NodeKind::ErrorSignature]),
+        // `ErrorSignature —FRAME_RESOLVES_TO→ …` (#322): a backtrace frame. A
+        // `SpanSignature` takes the same ladder for its code location, as
+        // frame 0 (ADR spans-in-the-index).
+        EdgeLabel::FrameResolvesTo => Some(&[NodeKind::ErrorSignature, NodeKind::SpanSignature]),
+        // `ErrorSignature —EMITTED_DURING→ …` (reserved #323) originates at an
+        // error signature only (docs/schema/log-graph.md).
+        EdgeLabel::EmittedDuring => Some(&[NodeKind::ErrorSignature]),
         // ── Reviewer-identity (issue #335) & commit-anchor (issues #333/#334)
         //    project edges ─────────────────────────────────────────────────
         // Review-source edges: `Review —REVIEWED_BY→ ExternalIdentity` (only a

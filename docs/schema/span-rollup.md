@@ -1,7 +1,7 @@
 # span-rollup JSONL, version 1
 
-**Status:** Accepted. Import and `/feed/spans` are built; symbol
-resolution and the lanes come next. ADR [spans-in-the-index](../adr/spans-in-the-index.md)
+**Status:** Accepted. Import, `/feed/spans`, symbol resolution and the
+`blast_radius` rows are built. `query hot-paths` comes next. ADR [spans-in-the-index](../adr/spans-in-the-index.md)
 names this format. zerg writes it from the spans that its OTLP relay
 takes for each owner. `eg import span-rollups` and `POST /feed/spans` of
 `eg serve` read it.
@@ -65,8 +65,9 @@ and resolution reports `repository_absent`. zerg names the pick from the
 service map of the owner.
 
 `resolve-frames` reads each `SpanSignature` with a `code` as a frame at
-index 0 and writes `SPAN_RESOLVES_TO` edges. Both kinds have trust class
-`runtime_observation`.
+index 0 and writes `FRAME_RESOLVES_TO` edges (`docs/cli/resolve-frames.md`).
+`blast_radius` runs the same ladder when it answers. Both kinds have trust
+class `runtime_observation`.
 
 ## Percentiles over many hours
 

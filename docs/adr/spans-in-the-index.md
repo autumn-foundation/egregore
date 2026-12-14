@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed, 2026-12-13. Mark asked: "what if we collected it in egregore?"
+Accepted, 2026-12-13. Built from 2026-12-14; see "As built" at the end.
+Mark asked: "what if we collected it in egregore?"
 "It" is the OpenTelemetry of the littleguy fleet. zerg ADR
 `runtime-in-the-index` (wheelhorsedev/zerg) is the fleet half. The new
 feed format is [`docs/schema/span-rollup.md`](../schema/span-rollup.md).
@@ -154,3 +155,27 @@ tests and its history.
   builds must stamp the commit (zerg ADR `runtime-in-the-index`).
 - The raw traces of the fleet stay outside the index: in zerg memory for
   the newest 300, and in the backend of the owner.
+
+## As built
+
+Two choices of the build differ from the text above. Both keep fewer moving
+parts, and neither changes what a lane answers.
+
+- **The log domain, not a new `span:v1:` domain.** `SpanSignature` and
+  `SpanBucket` live in the `log` domain at `LOG_SCHEMA_VERSION`, with `log:v3:`
+  ids and their payload in the `log` field (`log_kind` `span_signature` and
+  `span_bucket`). A new domain would have needed its own feed slot, daemon
+  ingest domain, version gates and forget path. The log domain already has
+  them, and it already holds runtime observations of the same trust class.
+- **`FRAME_RESOLVES_TO`, not a new `SPAN_RESOLVES_TO`.** The code location of
+  a span is frame 0, so the edge is the frame edge, with its closed
+  `frame_resolution` set. The validator accepts a `SpanSignature` as its
+  source. `revision_unpinned` and `repository_absent` are the `basis` of a
+  span in the `resolve-frames` envelope and in `blast_radius` rows; a
+  `repository_absent` span points at a `Diagnostic` that says so.
+- **Signature totals come from buckets.** A `SpanSignature` holds identity
+  only. Its first hour is its valid time. Counts and percentiles are read
+  from its buckets, so a resent hour never double-counts.
+- **`blast_radius` resolves spans when it runs.** The feed writes no edge.
+  The lane runs the same ladder over the store it reads, so a fed store needs
+  no resolution pass, and a span follows the code when it moves.

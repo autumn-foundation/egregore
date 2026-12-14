@@ -2616,6 +2616,15 @@ log-scale latency histogram so percentiles merge across hours. The
 repository id is the one the code feed writes for the same pick. A bad
 line fails the whole batch. Trust class `runtime_observation`. See
 `docs/schema/span-rollup.md`.
+`resolve-frames` runs the frame ladder for each `SpanSignature` code location
+as frame 0, inside the repository of the span, at its revision when the store
+holds it (`pinned`), else HEAD-anchored (`revision_unpinned`); a span of an
+absent repository is `unresolved` (`repository_absent`). `blast_radius` runs
+the same ladder when it answers and adds span rows to `runtime`, each with a
+168-hour window that ends at the newest bucket hour in the store: count,
+errors, a fixed-point `error_rate` and `p95_us_at_most` from merged
+histograms (within a factor of two). See `docs/cli/resolve-frames.md` and
+`docs/cli/blast-radius.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds
