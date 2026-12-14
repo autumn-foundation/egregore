@@ -1741,8 +1741,10 @@ byte-identical, while a plain current-tree `scan` graph keeps the fast path.
 Issue #538: every indexed load also hydrates every `Repository` node (corpus-mode
 detection reads their `source_snapshot`, so `who-imports`' `Import` closure no
 longer discloses `single_snapshot` over a snapshot-bearing graph), and `query
-symbol` also hydrates every `Diagnostic` node (its `extraction_completeness`
-reads the markers on the symbol's file, which have no edge to the symbol).
+symbol` also hydrates each matched symbol's file as a `ByPath` closure (its
+`extraction_completeness` reads the `Diagnostic` markers on that file, which
+have no edge to the symbol), so the read grows with the matched files, not the
+graph.
 See `docs/cli/index.md`.
 
 ## More query lanes

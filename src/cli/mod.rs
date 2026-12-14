@@ -9346,29 +9346,28 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // freshness stamping (`--repo-path`) need global topology or the
             // commit timeline and stay cold. Every row's
             // `extraction_completeness` reads the `Diagnostic` markers on the
-            // symbol's file, which have no edge to the symbol, so the closure
-            // also hydrates every Diagnostic node (issue #538).
-            let selectors = if repo.is_none()
+            // symbol's file, which have no edge to the symbol, so the fast path
+            // also hydrates each matched symbol's file (issue #538).
+            let fast_path = repo.is_none()
                 && package.is_none()
                 && at.is_none()
                 && as_of.is_none()
-                && repo_path.is_none()
-            {
-                vec![
-                    symbol_handle_selector(&name),
-                    crate::graph_index::Selector::ByKind("Diagnostic".to_owned()),
-                ]
-            } else {
-                vec![crate::graph_index::Selector::Whole]
-            };
+                && repo_path.is_none();
             // The plain current-state lookup also reads the retired code
             // nodes; they come from the same store snapshot as the records.
-            let (records, retired_nodes) = load_records_with_retired_selected(
-                graph.as_deref(),
-                data_dir.as_deref(),
-                &selectors,
-                at.is_none() && as_of.is_none(),
-            )?;
+            // A `--graph` file's lines already carry every retired node.
+            let (records, retired_nodes) = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) if fast_path => (
+                    load_symbol_records_from_jsonl(graph_path, &name)?,
+                    Vec::new(),
+                ),
+                _ => load_records_with_retired_selected(
+                    graph.as_deref(),
+                    data_dir.as_deref(),
+                    &[crate::graph_index::Selector::Whole],
+                    at.is_none() && as_of.is_none(),
+                )?,
+            };
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let selected = selected.as_deref();

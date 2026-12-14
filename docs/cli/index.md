@@ -151,9 +151,10 @@ Every indexed load also hydrates every `Repository` node, because corpus-mode
 detection reads the `source_snapshot` they carry: without them a `ByKind`
 closure such as `who-imports`' would see a snapshot-less corpus and disclose
 `single_snapshot` where the cold read says `head_anchored` (issue #538). `query
-symbol` also hydrates every `Diagnostic` node, because each row's
-`extraction_completeness` reads the markers on the symbol's file, which have no
-edge to the symbol.
+symbol` also hydrates the file of each matched symbol (a `ByPath` closure),
+because each row's `extraction_completeness` reads the `Diagnostic` markers on
+that file, which have no edge to the symbol. The read grows with the matched
+files, not with the graph.
 
 Every other `--graph` lane is unchanged (it reads the whole file exactly as
 before). The embedded `--data-dir` store has its own indexes and is out of scope

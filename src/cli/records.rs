@@ -84,8 +84,7 @@ pub(crate) fn load_records_from_jsonl_selected(
 
 /// [`load_records_from_jsonl_selected`] over the union of several selectors'
 /// closures, for a lane whose answer reads records that no single closure
-/// reaches (issue #538: `query symbol` reads its file's `Diagnostic` markers,
-/// which have no edge to the symbol).
+/// reaches.
 ///
 /// Every indexed load also hydrates every `Repository` node: corpus-mode
 /// detection reads the `source_snapshot` they carry, and owner / display
@@ -129,6 +128,54 @@ pub(crate) fn load_records_from_jsonl_selected_many(
         Ok(Some(records)) => Ok(records),
         Ok(None) | Err(_) => load_records_from_jsonl(graph),
     }
+}
+
+/// Loads the records `eg query symbol <handle> --graph` needs on the plain
+/// current-state fast path (issues #447, #538).
+///
+/// Each row's `extraction_completeness` reads the `Diagnostic` markers on the
+/// symbol's file, and those markers have no edge to the symbol, so the symbol's
+/// own closure never reaches them. Through a valid sidecar index this hydrates
+/// the symbol closure first, then adds a [`ByPath`](crate::graph_index::Selector::ByPath)
+/// closure for every file a matched symbol lives in. The read grows with the
+/// matched files, not with the graph (hydrating every `Diagnostic` node would
+/// grow with the graph and break the `query-budget` scaling gate). Without a
+/// usable index, or over a history store, it cold-scans the whole file.
+pub(crate) fn load_symbol_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::{LazyGraphIndex, Selector};
+
+    let indexed = || -> Option<Vec<GraphRecord>> {
+        let index = LazyGraphIndex::open(graph).ok()?;
+        if index.has_temporal_history() {
+            return None;
+        }
+        let symbol = super::symbol_handle_selector(handle);
+        let closure = index.hydrate(&symbol).ok()??;
+        let paths: std::collections::BTreeSet<&str> = closure
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    id,
+                    kind: crate::NodeKind::Symbol,
+                    name,
+                    repo_relative_path: Some(path),
+                    ..
+                } if id == handle || name.as_deref() == Some(handle) => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut selectors = vec![symbol, Selector::ByKind("Repository".to_owned())];
+        selectors.extend(
+            paths
+                .into_iter()
+                .map(|path| Selector::ByPath(path.to_owned())),
+        );
+        index.hydrate_many(&selectors).ok()?
+    };
+    indexed().map_or_else(|| load_records_from_jsonl(graph), Ok)
 }
 
 /// Loads the records `eg query drift --graph` needs (issue #120).
