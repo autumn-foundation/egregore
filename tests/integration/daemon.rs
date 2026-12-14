@@ -8730,7 +8730,7 @@ fn agent_actions_edge_registry_rows_are_documented_with_endpoint_rules() {
     for needle in [
         "| `PRODUCED_PATCH` | `agent_memory` | `artifact` | `FileEdit`, `AgentTurn` | `PatchArtifact` | many:1; FileEdit at most one | no |",
         "| `TOUCHED_FILE` | `agent_memory`, `verification` | `codegraph` | `FileEdit`, `ToolCall`, `CommandRun`, `TestRun`, `CIStatus` | `File` | many:many | no |",
-        "| `PRODUCED_EVIDENCE` | `agent_memory` | `verification` | `ToolCall` | `CommandRun`, `TestRun` | many:1 | no |",
+        "| `PRODUCED_EVIDENCE` | `agent_memory` | `verification`, `agent_memory` | `ToolCall` | `CommandRun`, `TestRun`; an `agent_memory` target must be a `CommandRun` | many:1 | no |",
     ] {
         assert!(
             registry.contains(needle),

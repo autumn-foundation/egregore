@@ -5692,9 +5692,11 @@ pub fn validate_agent_memory_record_for_cli(
                         link.target_domain
                     );
                 }
-                EdgeLabel::ProducedEvidence if link.target_domain != "verification" => {
+                EdgeLabel::ProducedEvidence
+                    if !PRODUCED_EVIDENCE_TARGET_DOMAINS.contains(&link.target_domain.as_str()) =>
+                {
                     anyhow::bail!(
-                        "evidence link relation '{}' requires target_domain 'verification'; got '{}'",
+                        "evidence link relation '{}' requires target_domain 'verification' or 'agent_memory'; got '{}'",
                         edge_label.as_str(),
                         link.target_domain
                     );
@@ -7043,12 +7045,24 @@ fn validate_tool_call_record(
     if let Some(produced_evidence_id) = produced_evidence_id {
         let produced_evidence_id =
             required_str(Some(produced_evidence_id), "produced_evidence_id")?;
-        validate_verification_evidence_ref(
-            "ToolCall.produced_evidence_id",
-            produced_evidence_id,
-            records,
-            sink,
-        )?;
+        if produced_evidence_target_is_agent_memory(produced_evidence_id) {
+            validate_record_kind_ref(
+                "ToolCall.produced_evidence_id",
+                produced_evidence_id,
+                "agent_memory:v1:",
+                "CommandRun",
+                &[NodeKind::CommandRun],
+                records,
+                sink,
+            )?;
+        } else {
+            validate_verification_evidence_ref(
+                "ToolCall.produced_evidence_id",
+                produced_evidence_id,
+                records,
+                sink,
+            )?;
+        }
     }
     let linked_turn_id = required_str(
         linked_turn_id,
@@ -7267,6 +7281,18 @@ fn validate_agent_session_ref(
         records,
         sink,
     )
+}
+
+/// Target domains a `PRODUCED_EVIDENCE` link may name: `verification` for
+/// captured runs, and `agent_memory` for a transcript importer's `CommandRun`
+/// (issue #591), which records what an agent's own command did and is never
+/// verification evidence.
+const PRODUCED_EVIDENCE_TARGET_DOMAINS: &[&str] = &["verification", "agent_memory"];
+
+/// Returns `true` when a `PRODUCED_EVIDENCE` target is an `agent_memory:v1:`
+/// record, which must then be a `CommandRun` (issue #591).
+fn produced_evidence_target_is_agent_memory(target_id: &str) -> bool {
+    target_id.starts_with("agent_memory:v1:")
 }
 
 fn validate_verification_evidence_ref(
@@ -7818,6 +7844,19 @@ fn validate_evidence_endpoint_constraints(
                 target_kind_str()
             )));
         }
+        // An agent_memory:v1: target is a transcript importer's CommandRun;
+        // nothing else in that domain is evidence a tool call produced.
+        EdgeLabel::ProducedEvidence
+            if produced_evidence_target_is_agent_memory(target_id)
+                && !matches!(target_kind, Some(NodeKind::CommandRun)) =>
+        {
+            return Err(ApiError::bad_request(format!(
+                "evidence link relation '{}' to an agent_memory:v1: target requires a CommandRun; target '{}' has kind {}",
+                label.as_str(),
+                target_id,
+                target_kind_str()
+            )));
+        }
         EdgeLabel::ProducedEvidence
             if !matches!(target_kind, Some(NodeKind::CommandRun | NodeKind::TestRun)) =>
         {
@@ -8115,9 +8154,14 @@ fn validate_agent_memory_edge_endpoints(
                 label.as_str()
             )));
         }
-        EdgeLabel::ProducedEvidence if !target.starts_with("verification:v1:") => {
+        // An agent_memory:v1: target is a transcript importer's CommandRun
+        // (issue #591); validate_evidence_endpoint_constraints pins that kind.
+        EdgeLabel::ProducedEvidence
+            if !target.starts_with("verification:v1:")
+                && !target.starts_with("agent_memory:v1:") =>
+        {
             return Err(ApiError::bad_request(format!(
-                "agent-memory edge '{edge_id}' label '{}' requires a verification:v1: target; got target '{target}'",
+                "agent-memory edge '{edge_id}' label '{}' requires a verification:v1: or agent_memory:v1: target; got target '{target}'",
                 label.as_str()
             )));
         }
@@ -8600,9 +8644,12 @@ fn validate_and_synthesize_evidence_edges(
                                 link.target_domain
                             )));
                         }
-                        EdgeLabel::ProducedEvidence if link.target_domain != "verification" => {
+                        EdgeLabel::ProducedEvidence
+                            if !PRODUCED_EVIDENCE_TARGET_DOMAINS
+                                .contains(&link.target_domain.as_str()) =>
+                        {
                             return Err(ApiError::bad_request(format!(
-                                "evidence link relation '{}' requires target_domain 'verification'; got '{}'",
+                                "evidence link relation '{}' requires target_domain 'verification' or 'agent_memory'; got '{}'",
                                 edge_label.as_str(),
                                 link.target_domain
                             )));
@@ -15497,6 +15544,59 @@ mod tests {
                 EdgeLabel::Observes,
                 Some(NodeKind::Symbol),
                 "t"
+            )
+            .is_err()
+        );
+    }
+
+    /// Issue #591: a transcript importer's `CommandRun` is `agent_memory:v1:`,
+    /// so `PRODUCED_EVIDENCE` accepts that domain, but only for a `CommandRun`.
+    #[test]
+    fn produced_evidence_accepts_only_an_agent_memory_command_run() {
+        let am = "agent_memory:v1:node:command_run";
+        let ok = |kind| {
+            validate_evidence_endpoint_constraints(
+                Some(NodeKind::ToolCall),
+                EdgeLabel::ProducedEvidence,
+                Some(kind),
+                am,
+            )
+        };
+        assert!(ok(NodeKind::CommandRun).is_ok());
+        for kind in [
+            NodeKind::TestRun,
+            NodeKind::Observation,
+            NodeKind::Verification,
+        ] {
+            assert!(
+                ok(kind).is_err(),
+                "{kind:?} must be refused under agent_memory"
+            );
+        }
+        assert!(
+            validate_evidence_endpoint_constraints(
+                Some(NodeKind::ToolCall),
+                EdgeLabel::ProducedEvidence,
+                Some(NodeKind::TestRun),
+                "verification:v1:node:test_run",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_agent_memory_edge_endpoints(
+                "e",
+                EdgeLabel::ProducedEvidence,
+                "agent_memory:v1:tool_call",
+                am,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_agent_memory_edge_endpoints(
+                "e",
+                EdgeLabel::ProducedEvidence,
+                "agent_memory:v1:tool_call",
+                "artifact:v1:patch",
             )
             .is_err()
         );
