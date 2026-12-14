@@ -278,6 +278,7 @@ fn scanned_with_index() -> Scanned {
     scanned
 }
 
+#[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn mcp_blast_radius_tool_carries_the_same_suggestions() {
     let scanned = scan_fixture();
