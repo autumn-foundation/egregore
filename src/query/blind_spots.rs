@@ -160,7 +160,9 @@ const fn domain_of_kind(kind: NodeKind) -> Domain {
         NodeKind::LogSource
         | NodeKind::ErrorSignature
         | NodeKind::LogEvent
-        | NodeKind::LogOccurrenceBucket => Domain::Log,
+        | NodeKind::LogOccurrenceBucket
+        | NodeKind::SpanSignature
+        | NodeKind::SpanBucket => Domain::Log,
     }
 }
 

@@ -87,14 +87,19 @@ pub struct StreamedHistoryStats {
 /// Replays Git history straight to canonical JSONL at `out` with bounded
 /// memory (issue #519).
 ///
-/// Produces the same bytes as [`scan_repository_history_with_window`] followed
-/// by [`redact_code_graph`](crate::redaction::redact_code_graph) and
-/// [`Graph::to_jsonl`], but never holds more than one commit's records plus
-/// one sort run in memory:
+/// Writes the per-commit DELTA encoding of the replay (see
+/// [`crate::history_delta`]): a commit carries only the records that differ
+/// from the commit replayed before it, and its `Commit` node lists the IDs
+/// that disappeared. [`crate::history_delta::materialize`] over the output
+/// gives the same records as [`scan_repository_history_with_window`]
+/// followed by [`redact_code_graph`](crate::redaction::redact_code_graph)
+/// (pinned by test). It never holds more than one commit's records plus one
+/// sort run in memory:
 ///
-/// 1. each commit is replayed into its own graph, redacted, and appended to an
-///    unstamped spill file (the producer envelope names every language seen
-///    across the whole replay, so it is not known until the last commit);
+/// 1. each commit is replayed into its own graph, redacted, delta-encoded
+///    against the previous commit, and appended to an unstamped spill file
+///    (the producer envelope names every language seen across the whole
+///    replay, so it is not known until the last commit);
 /// 2. the spill is re-read line by line, producer-stamped, re-serialized, and
 ///    fed to an [`ExternalLineSorter`](crate::jsonl_sort::ExternalLineSorter)
 ///    that spills sorted runs of at most `run_budget_bytes`;
@@ -146,6 +151,9 @@ pub fn write_repository_history_jsonl(
     .0;
     let mut language_tags = BTreeSet::new();
     let mut commits = 0usize;
+    // Per-commit delta encoding: a commit writes only the records that
+    // differ from the commit replayed before it (see `history_delta`).
+    let mut encoder = crate::history_delta::DeltaEncoder::new();
     // Records that cannot be redacted inside their own commit batch: the
     // non-commit Repository batches, plus any record whose temporal metadata
     // is not its batch's commit. Redaction groups by temporal metadata, so a
@@ -189,6 +197,9 @@ pub fn write_repository_history_jsonl(
                     .partition(|record| record_temporal(record) == Some(&temporal));
                 residual.append(Graph::from_records(foreign));
                 redact_code_graph_memoized(&mut own, raw_literals, &repository_id, &mut memo);
+                // Encode after redaction: the delta compares the records
+                // exactly as they are written.
+                let own = encoder.encode_commit(&temporal.git_commit, own);
                 spill_records(own, &mut spill)
             }
         },
@@ -759,6 +770,13 @@ pub struct HistoryResumeOutcome {
     pub skipped: usize,
     /// Full SHA of the new tip commit (`HEAD` after the replay).
     pub new_tip_sha: String,
+    /// Full SHA of the prior replay's tip, the commit the first new commit
+    /// is delta-encoded against.
+    pub prior_tip_sha: String,
+    /// Full SHAs of the replayed new commits, in replay order. Their records
+    /// in `graph` are full copies; the caller delta-encodes them after
+    /// redaction with [`crate::history_delta::encode_resumed`].
+    pub new_commit_shas: Vec<String>,
 }
 
 /// Returns the repository identities of all history-replay tips in `records`.
@@ -1011,6 +1029,11 @@ pub fn scan_repository_history_resumed(
         processed: new_commits.len(),
         skipped: resume.covered_commit_count,
         new_tip_sha: new_head.sha,
+        prior_tip_sha: resume.tip_sha,
+        new_commit_shas: new_commits
+            .iter()
+            .map(|commit| commit.sha.clone())
+            .collect(),
     })
 }
 
@@ -1186,6 +1209,13 @@ fn replay_commit(
         memo,
         graph,
     )?;
+    push_cross_file_records(
+        repository_id,
+        commit,
+        &facts_by_file,
+        &mut memo.cross_file,
+        graph,
+    );
     replay_commit_cross_file_passes(
         repository_id,
         commit,
@@ -1346,10 +1376,18 @@ fn replay_commit_sources(
     // Entries for paths this tree no longer has are dropped as the memo
     // advances, so it holds at most one tree's extractions.
     let mut previous = std::mem::take(&mut memo.sources);
+    // Whether this tree's `(path, blob OID)` set equals the previous tree's:
+    // every source reused from the memo and none left over. Facts are a pure
+    // function of those pairs, so the tree-wide cross-file passes may reuse
+    // the previous commit's output (see `ReplayMemo::cross_file`).
+    let mut sources_unchanged = true;
     for (path, oid) in &commit_tree.sources {
         let extraction = match previous.remove(path) {
             Some((memo_oid, extraction)) if memo_oid == *oid => extraction,
-            _ => extract_committed_blob(repo_root, repository_id, commit, path)?,
+            _ => {
+                sources_unchanged = false;
+                extract_committed_blob(repo_root, repository_id, commit, path)?
+            }
         };
         let entry = memo
             .sources
@@ -1413,6 +1451,9 @@ fn replay_commit_sources(
             }
         }
     }
+    if !(sources_unchanged && previous.is_empty()) {
+        memo.cross_file = None;
+    }
     Ok((facts_by_file, attribution, commit_records_start))
 }
 
@@ -1448,6 +1489,16 @@ struct ReplayMemo {
     manifests: BTreeMap<String, ManifestParseOutcome>,
     /// The previous tree's source extractions: path -> (blob OID, outcome).
     sources: BTreeMap<String, (String, BlobExtraction)>,
+    /// The previous tree's tree-wide cross-file records (CALLS, IMPLEMENTS
+    /// and macro passes), not yet temporally stamped.
+    ///
+    /// Those passes read only the repository ID and the per-file facts, and
+    /// the facts are a pure function of the tree's `(path, blob OID)` pairs.
+    /// [`replay_commit_sources`] clears this whenever the tree's source set
+    /// differs from the previous tree's in any path or OID, so a value here
+    /// is always exactly what the passes would compute for the current tree.
+    /// Commits that touch no source file (docs, CI, lockfiles) reuse it.
+    cross_file: Option<Vec<GraphRecord>>,
 }
 
 /// Reads one committed source blob and extracts it, mapping the skip classes
@@ -1556,12 +1607,60 @@ fn replay_skip_diagnostic(
     );
 }
 
+/// Pushes this commit's tree-wide cross-file records (CALLS, IMPLEMENTS and
+/// macro passes), stamped with the commit's temporal provenance. They are the
+/// first records of the cross-file phase; [`replay_commit_cross_file_passes`]
+/// runs the rest.
+fn push_cross_file_records(
+    repository_id: &str,
+    commit: &GitCommit,
+    facts_by_file: &BTreeMap<String, crate::languages::cross_file::FileFacts>,
+    cross_file_memo: &mut Option<Vec<GraphRecord>>,
+    graph: &mut Graph,
+) {
+    // Repo-wide cross-file call resolution for this commit's tree
+    // (issue #152), stamped with the commit's temporal provenance like
+    // every other syntax-backed record replayed at this commit.
+    //
+    // Repo-wide cross-file trait resolution (issue #344) for this commit's
+    // tree: an out-of-line impl whose trait lives in another file
+    // edge-backs here, stamped with the commit's temporal provenance.
+    //
+    // Repo-wide macro-invocation resolution (issue #148) for this commit's
+    // tree: a `macro_invocation` naming the commit's unique repo-defined
+    // macro edge-backs here; external/ambiguous names keep their
+    // Diagnostics. Stamped with the commit's temporal provenance like the
+    // CALLS/IMPLEMENTS passes above.
+    //
+    // All three read only `repository_id` and `facts_by_file`, so a commit
+    // whose source tree equals the previous commit's reuses that output.
+    let cross_file = cross_file_memo.get_or_insert_with(|| {
+        let mut records =
+            crate::languages::cross_file::cross_file_call_records(repository_id, facts_by_file);
+        records.extend(crate::languages::cross_file::cross_file_implements_records(
+            repository_id,
+            facts_by_file,
+        ));
+        records.extend(crate::languages::cross_file::cross_file_macro_records(
+            repository_id,
+            facts_by_file,
+        ));
+        // Held for the next commit: drop the growth slack from `extend`.
+        records.shrink_to_fit();
+        records
+    });
+    for record in cross_file.iter() {
+        graph.push(record.clone().with_temporal(commit.temporal()));
+    }
+}
+
 /// Runs the repo-wide cross-file passes over this commit's replayed tree and
 /// the slice-scoped labeling passes, then applies owning-Cargo-package
 /// attribution (issue #224).
 ///
-/// The CALLS (issue #152), IMPLEMENTS (issue #344), and IMPORTS-target
-/// (issue #444) passes are stamped with the commit's temporal provenance
+/// The CALLS (issue #152), IMPLEMENTS (issue #344) and macro records come
+/// first, from [`push_cross_file_records`]. The IMPORTS-target
+/// (issue #444) pass here is stamped with the commit's temporal provenance
 /// like every other syntax-backed record replayed at this commit. The
 /// resolution-labeling (issue #134), test-scope (issue #223), and test-role
 /// (issue #238) passes are scoped to `commit_records_start..` — they must
@@ -1580,32 +1679,6 @@ fn replay_commit_cross_file_passes(
     commit_records_start: usize,
     graph: &mut Graph,
 ) {
-    // Repo-wide cross-file call resolution for this commit's tree
-    // (issue #152), stamped with the commit's temporal provenance like
-    // every other syntax-backed record replayed at this commit.
-    for record in
-        crate::languages::cross_file::cross_file_call_records(repository_id, facts_by_file)
-    {
-        graph.push(record.with_temporal(commit.temporal()));
-    }
-    // Repo-wide cross-file trait resolution (issue #344) for this commit's
-    // tree: an out-of-line impl whose trait lives in another file
-    // edge-backs here, stamped with the commit's temporal provenance.
-    for record in
-        crate::languages::cross_file::cross_file_implements_records(repository_id, facts_by_file)
-    {
-        graph.push(record.with_temporal(commit.temporal()));
-    }
-    // Repo-wide macro-invocation resolution (issue #148) for this commit's
-    // tree: a `macro_invocation` naming the commit's unique repo-defined
-    // macro edge-backs here; external/ambiguous names keep their
-    // Diagnostics. Stamped with the commit's temporal provenance like the
-    // CALLS/IMPLEMENTS passes above.
-    for record in
-        crate::languages::cross_file::cross_file_macro_records(repository_id, facts_by_file)
-    {
-        graph.push(record.with_temporal(commit.temporal()));
-    }
     // Inbound IMPORTS edges to imported Module/File targets (issue #444)
     // for this commit's tree: each resolvable Rust `use` mints
     // `File —IMPORTS→ Module|File`, stamped with the commit's temporal

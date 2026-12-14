@@ -75,25 +75,25 @@ fn print_repos_text(catalog: &[query::RepositoryCatalogEntry]) {
         return;
     }
     for entry in catalog {
-        println!("repository: {}", entry.repository_id);
-        println!(
+        text_line!("repository: {}", entry.repository_id);
+        text_line!(
             "  identity_source: {}",
             entry
                 .identity_source
                 .as_ref()
                 .map_or("unknown", crate::ir::IdentitySource::as_str)
         );
-        println!("  selector: {}", entry.selector);
+        text_line!("  selector: {}", entry.selector);
         if entry.selector_collision {
-            println!(
+            text_line!(
                 "  selector_collision: true (human selector '{}' is shared; use the stable repository ID to scope queries)",
                 entry.colliding_selector.as_deref().unwrap_or("?")
             );
         }
-        println!("  nodes: {}", entry.node_count);
+        text_line!("  nodes: {}", entry.node_count);
         match (&entry.recency_kind, &entry.recency_handle) {
             (Some(kind), Some(handle)) => {
-                println!("  recency: {} {handle}", kind.as_str());
+                text_line!("  recency: {} {handle}", kind.as_str());
             }
             _ => println!("  recency: none"),
         }

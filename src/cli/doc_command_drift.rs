@@ -47,18 +47,11 @@ fn with_built_cli<T: Send + 'static>(f: impl FnOnce(&clap::Command) -> T + Send 
 /// Mentions of surfaces that do not exist yet, each with the reason it is
 /// allowed. Every entry must still be mentioned and must still fail to
 /// resolve, so a shipped command or a deleted mention retires its entry.
-const ALLOWED_UNRESOLVED: &[(&str, &str, &str)] = &[
-    (
-        "docs/schema/span-rollup.md",
-        "import span-rollups",
-        "Status: Proposed with ADR spans-in-the-index; the importer is not merged yet",
-    ),
-    (
-        "docs/schema/local-project-jsonl.md",
-        "inspect-tasks",
-        "explicitly described as a future command",
-    ),
-];
+const ALLOWED_UNRESOLVED: &[(&str, &str, &str)] = &[(
+    "docs/schema/local-project-jsonl.md",
+    "inspect-tasks",
+    "explicitly described as a future command",
+)];
 
 /// Directories and files of the reference corpus, relative to the crate root.
 const CORPUS_ROOTS: &[&str] = &[

@@ -220,7 +220,10 @@ const fn allowed_target_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         // fingerprinted as one signature) and `LogOccurrenceBucket —AGGREGATES→
         // ErrorSignature` (an hourly bucket aggregates one signature) both
         // target `ErrorSignature` only (docs/schema/log-graph.md).
-        EdgeLabel::FingerprintedAs | EdgeLabel::Aggregates => Some(&[NodeKind::ErrorSignature]),
+        EdgeLabel::FingerprintedAs => Some(&[NodeKind::ErrorSignature]),
+        // `SpanBucket —AGGREGATES→ SpanSignature` (ADR spans-in-the-index): an
+        // hour of a span signature aggregates that signature.
+        EdgeLabel::Aggregates => Some(&[NodeKind::ErrorSignature, NodeKind::SpanSignature]),
         // `ErrorSignature`/`LogEvent`/`LogOccurrenceBucket —CAPTURED_FROM→
         // LogSource`: log-domain records are captured from one source.
         EdgeLabel::CapturedFrom => Some(&[NodeKind::LogSource]),
@@ -273,12 +276,14 @@ const fn allowed_source_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         EdgeLabel::CapturedFrom => Some(&[NodeKind::ErrorSignature, NodeKind::LogEvent]),
         // `LogOccurrenceBucket —AGGREGATES→ ErrorSignature`: only an hourly
         // bucket aggregates a signature (docs/schema/log-graph.md).
-        EdgeLabel::Aggregates => Some(&[NodeKind::LogOccurrenceBucket]),
-        // `ErrorSignature —FRAME_RESOLVES_TO→ …` (#322) and
-        // `ErrorSignature —EMITTED_DURING→ …` (reserved #323) both originate at a
-        // signature only (docs/schema/log-graph.md). Combined because the source
-        // set is identical (clippy `match_same_arms`).
-        EdgeLabel::FrameResolvesTo | EdgeLabel::EmittedDuring => Some(&[NodeKind::ErrorSignature]),
+        EdgeLabel::Aggregates => Some(&[NodeKind::LogOccurrenceBucket, NodeKind::SpanBucket]),
+        // `ErrorSignature —FRAME_RESOLVES_TO→ …` (#322): a backtrace frame. A
+        // `SpanSignature` takes the same ladder for its code location, as
+        // frame 0 (ADR spans-in-the-index).
+        EdgeLabel::FrameResolvesTo => Some(&[NodeKind::ErrorSignature, NodeKind::SpanSignature]),
+        // `ErrorSignature —EMITTED_DURING→ …` (reserved #323) originates at an
+        // error signature only (docs/schema/log-graph.md).
+        EdgeLabel::EmittedDuring => Some(&[NodeKind::ErrorSignature]),
         // ── Reviewer-identity (issue #335) & commit-anchor (issues #333/#334)
         //    project edges ─────────────────────────────────────────────────
         // Review-source edges: `Review —REVIEWED_BY→ ExternalIdentity` (only a
@@ -1215,7 +1220,9 @@ fn check_log_completeness(
                 (EdgeLabel::CapturedFrom, AtLeastOne),
             ],
             NodeKind::ErrorSignature => &[(EdgeLabel::CapturedFrom, AtLeastOne)],
-            NodeKind::LogOccurrenceBucket => &[(EdgeLabel::Aggregates, ExactlyOne)],
+            NodeKind::LogOccurrenceBucket | NodeKind::SpanBucket => {
+                &[(EdgeLabel::Aggregates, ExactlyOne)]
+            }
             _ => &[],
         }
     }
@@ -1927,7 +1934,7 @@ mod tests {
         assert_eq!(diagnostic.kind, Some("LogEvent"));
         assert_eq!(
             diagnostic.allowed_kinds.as_deref(),
-            Some(&["LogOccurrenceBucket"][..])
+            Some(&["LogOccurrenceBucket", "SpanBucket"][..])
         );
     }
 

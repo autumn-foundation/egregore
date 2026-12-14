@@ -123,7 +123,7 @@ pub enum Gate {
     /// index.
     Feed,
     /// A data feed with the right token: `/feed/runs`, `/feed/board`,
-    /// `/feed/project` or `/feed/logs`.
+    /// `/feed/project`, `/feed/logs` or `/feed/spans`.
     Data(DataFeed),
 }
 
@@ -528,6 +528,7 @@ mod tests {
             ("/feed/board", DataFeed::Board),
             ("/feed/project", DataFeed::Project),
             ("/feed/logs", DataFeed::Logs),
+            ("/feed/spans", DataFeed::Spans),
         ] {
             assert_eq!(gate(path, None, TOKEN), Gate::Unauthorized, "{path}");
             assert_eq!(gate(path, Some(b"wrong"), TOKEN), Gate::Unauthorized);

@@ -48,7 +48,7 @@ jobs:
         with:
           path: ~/.cache/huggingface
           key: hf-all-MiniLM-L6-v2-v1
-      # `cargo xtask test` runs with two test threads; the reason is on
+      # `cargo xtask test` runs with four test threads; the reason is on
       # `DEFAULT_TEST_THREADS` in xtask/src/plan.rs.
       - name: test
         run: cargo xtask test --config ${{ matrix.name }}

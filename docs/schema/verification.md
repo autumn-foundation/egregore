@@ -233,7 +233,7 @@ records to records in other domains.
 | `CONTRADICTS` | `verification` | any | any verification | any | A later run contradicts an earlier claim. |
 | `MENTIONS_SYMBOL` | `verification` | `codegraph` | any verification | `Symbol` | A verification record references a specific symbol. |
 | `TOUCHED_FILE` | `verification` | `codegraph` | any verification | `File` | A verification run exercised a specific file. |
-| `PRODUCED_EVIDENCE` | `agent_memory` | `verification` | `ToolCall` | `CommandRun`, `TestRun` | A tool call produced verification evidence. |
+| `PRODUCED_EVIDENCE` | `agent_memory` | `verification`, `agent_memory` | `ToolCall` | `CommandRun`, `TestRun` | A tool call produced verification evidence. A transcript importer's `CommandRun` is `agent_memory:v1:` (issue #591), never verification evidence. |
 
 ### TO verification
 

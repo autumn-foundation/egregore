@@ -452,3 +452,123 @@ fn shared_name_in_one_repository_anchors_on_both() {
     );
     assert!(ids(&payload["tests"]["untested_symbols"]).contains(&"sym:anchor2".to_owned()));
 }
+
+// ── Span rows in the runtime section (ADR spans-in-the-index) ──────────────
+
+fn span_line(hour: &str, line: u32, count: u64, errors: u64, histogram: &Value) -> String {
+    json!({
+        "format": "span-rollup/1",
+        "service": "app",
+        "name": format!("work {line}"),
+        "code": {"path": "src/lib.rs", "line": line},
+        "hour": hour,
+        "count": count,
+        "errors": errors,
+        "p50_us": 4,
+        "p95_us": 40,
+        "max_us": 900,
+        "histogram": {"base_us": 1, "counts": histogram},
+    })
+    .to_string()
+}
+
+#[test]
+fn a_span_that_ran_the_anchor_joins_the_runtime_section() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    git(&repo, ["init", "-q"]);
+    git(&repo, ["config", "user.email", "blast@example.invalid"]);
+    git(&repo, ["config", "user.name", "Blast Test"]);
+    git(&repo, ["config", "commit.gpgsign", "false"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn leaf() -> u32 {\n    1\n}\n\npub fn user() -> u32 {\n    leaf() + 1\n}\n",
+    )
+    .expect("write lib");
+    commit(&repo, "seed");
+
+    let code = dir.path().join("code.jsonl");
+    eg().args([
+        "scan",
+        repo.to_str().expect("utf-8"),
+        "--repo-id-override",
+        "acme/app",
+        "--out",
+        code.to_str().expect("utf-8"),
+        "--no-index",
+    ])
+    .assert()
+    .success();
+
+    // Line 2 runs `leaf`, line 6 runs `user`. The second hour of line 2 is
+    // eight days before the newest hour, so it is outside the window.
+    let batch = dir.path().join("spans.jsonl");
+    let lines = [
+        span_line("2026-12-13T22:00:00Z", 2, 10, 1, &json!([[2, 9], [9, 1]])),
+        span_line("2026-12-13T23:00:00Z", 2, 10, 0, &json!([[2, 10]])),
+        span_line("2026-12-05T22:00:00Z", 2, 50, 50, &json!([[20, 50]])),
+        span_line("2026-12-13T23:00:00Z", 6, 3, 0, &json!([[1, 3]])),
+    ];
+    fs::write(&batch, lines.join("\n") + "\n").expect("write batch");
+    let spans = dir.path().join("spans.graph.jsonl");
+    eg().args([
+        "import",
+        "span-rollups",
+        batch.to_str().expect("utf-8"),
+        "--repo",
+        "acme/app",
+        "--out",
+        spans.to_str().expect("utf-8"),
+    ])
+    .assert()
+    .success();
+
+    let graph = dir.path().join("graph.jsonl");
+    let joined =
+        fs::read_to_string(&code).expect("code") + &fs::read_to_string(&spans).expect("spans");
+    fs::write(&graph, joined).expect("write graph");
+
+    let (payload, status, first) = run(&[
+        "query",
+        "blast-radius",
+        "leaf",
+        "--graph",
+        graph.to_str().expect("utf-8"),
+    ]);
+    assert_eq!(status, Some(0), "{payload}");
+    let spans: Vec<&Value> = payload["runtime"]
+        .as_array()
+        .expect("runtime")
+        .iter()
+        .filter(|row| row["source"] == "span")
+        .collect();
+    // `user` calls `leaf`, so both spans land in the radius.
+    assert_eq!(spans.len(), 2, "{}", payload["runtime"]);
+    assert_eq!(payload["counts"]["runtime_spans"], 2);
+    let leaf = spans
+        .iter()
+        .find(|row| row["name"] == "work 2")
+        .expect("the span of leaf");
+    assert_eq!(leaf["frame_resolution"], "resolved");
+    assert_eq!(leaf["basis"], "revision_unpinned");
+    assert_eq!(leaf["trust_class"], "runtime_observation");
+    let window = &leaf["window"];
+    assert_eq!(window["end_hour"], "2026-12-13T23:00:00Z");
+    assert_eq!(window["hours"], 168);
+    assert_eq!(window["buckets"], 2);
+    assert_eq!(window["count"], 20);
+    assert_eq!(window["errors"], 1);
+    assert_eq!(window["error_rate"], "0.0500");
+    // Rank 19 of 20: index 2 holds 19, so the p95 is under 8 us.
+    assert_eq!(window["p95_us_at_most"], 8);
+
+    let (_, _, second) = run(&[
+        "query",
+        "blast-radius",
+        "leaf",
+        "--graph",
+        graph.to_str().expect("utf-8"),
+    ]);
+    assert_eq!(first, second, "byte-identical across runs");
+}

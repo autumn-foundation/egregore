@@ -17,6 +17,7 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
+- `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.
 - `README.md` — user-facing getting started.
 
 ## Primary commands
@@ -31,6 +32,7 @@ cargo run -- validate graph.jsonl
 cargo run -- ingest graph.jsonl --adapter dry-run
 cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
 cargo run -- inspect --data-dir .egregore
+cargo run -- refresh . --data-dir .egregore --watch
 cargo run -- query context <symbol> --graph graph.jsonl
 cargo run -- query deps <symbol> --graph graph.jsonl
 cargo run -- query semantic "request timeout handling" --data-dir .egregore --under src/daemon
@@ -49,7 +51,7 @@ Example invocations with exit codes for every query lane are in `docs/feature-co
 | History queries | `deltas`, `public-api-deltas`, `lifeline`, `coupling`, `churn`, `recency`, `ownership` | `docs/cli/deltas.md`, `public-api-deltas.md`, `lifeline.md`, `coupling.md`, `churn.md`, `recency.md`, `ownership.md` |
 | Inventory queries | `public-api`, `undocumented`, `unreferenced`, `unsafe-sites`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `producer-drift`, `clones`, `near-clones`, `rename-slips` | matching `docs/cli/<name>.md` |
 | Semantic | `query semantic`, `semantic-memory`, `semantic-context`, `drift-reach` | `docs/cli/semantic-index-identity.md`, `semantic-search-guidance.md`, `semantic-memory-recall.md`, `drift-reach.md` |
-| Runtime logs | `query log-deltas`, `query error-context` | `docs/cli/log-deltas.md`, `error-context.md`, `docs/schema/log-graph.md` |
+| Runtime logs and spans | `query log-deltas`, `query error-context`, `query hot-paths`, `import span-rollups` | `docs/cli/log-deltas.md`, `error-context.md`, `hot-paths.md`, `docs/schema/log-graph.md`, `docs/schema/span-rollup.md` |
 | Agent memory / project | `query sessions`, `query task`, `import github`, `import littleguy-runs`, `import board`, `write …` (incl. `write decision`) | `docs/cli/agent-sessions.md`, `task-queries.md`, `github-import.md`, `write-decision.md`, `docs/schema/agent-memory.md`, `littleguy-run.md`, `board-post.md` |
 | Served index | `serve` (`/mcp`, `/feed/code`, `/feed/github`, `/feed/runs`, `/feed/board`, `/feed/project`, `/feed/logs`, `/feed/status`) | `docs/cli/serve.md`, `docs/adr/0008-a-served-index.md` |
 | Verification | `query verification-coverage`, `query verification-freshness`, `capture-tests` | `docs/cli/verification-coverage.md`, `verification-freshness.md`, `capture-tests.md` |
@@ -101,6 +103,7 @@ cargo xtask fmt --fix        # cargo fmt --all
 cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
 cargo xtask test             # cargo test --all-targets for all four feature configs
 cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
+cargo xtask rerun --config nova    # same-commit rerun protocol + shuffle canary (20 runs); docs/ci/test-health.md
 ```
 
 Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
