@@ -298,3 +298,30 @@ fn mcp_blast_radius_tool_carries_the_same_suggestions() {
     assert_eq!(payload["error"]["code"], "no_match", "{payload}");
     assert_eq!(suggestion_names(&payload), vec!["a::leaf".to_owned()]);
 }
+
+#[test]
+fn a_same_named_repository_does_not_hide_suggestions_on_the_index_path() {
+    // A repository directory named `leaf` mints a `Repository` node named
+    // `leaf`; the by-name closure hits it, yet no symbol is named `leaf`.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("leaf");
+    write_fixture(&repo);
+    let graph = temp.path().join("graph.jsonl");
+    eg().arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    let graph = graph.to_string_lossy().into_owned();
+    eg().args(["index", &graph]).assert().success();
+    for lane in ["context", "deps"] {
+        let (code, _, _, envelope) = run(&lane_args(lane, "leaf", &graph));
+        assert_eq!(code, 2, "{lane}");
+        assert_eq!(
+            suggestion_names(&envelope),
+            vec!["a::leaf".to_owned()],
+            "{lane}: a same-named non-symbol node keeps the suggestions: {envelope}"
+        );
+    }
+}
