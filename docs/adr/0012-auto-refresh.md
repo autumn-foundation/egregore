@@ -1,8 +1,8 @@
-# ADR 0011: Auto-Refresh Is a Polling `eg refresh --watch`
+# ADR 0012: Auto-Refresh Is a Polling `eg refresh --watch`
 
 ## Status
 
-Proposed, 2026-12-14.
+Proposed, 2026-12-14. (Numbered 0012 because PR #600 takes 0011 for the sidecar store.)
 
 ## Context
 

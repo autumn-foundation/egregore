@@ -2529,7 +2529,7 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
 
-### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0011)
+### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
 
 `eg refresh` appends the commits since the store's `HistoryReplayTip` to the
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
@@ -2552,7 +2552,7 @@ observation sequence of length 1..=7. Each refresh takes the write lease for
 that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
 `no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`.
 Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`. See
-`docs/cli/refresh.md` and ADR 0011.
+`docs/cli/refresh.md` and ADR 0012.
 
 ### Rescan and refresh convergence (#553)
 

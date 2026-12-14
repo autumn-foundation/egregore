@@ -11,4 +11,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0009: Per-Commit History Deltas](0009-per-commit-history-deltas.md)
 - [Spans in the Index](spans-in-the-index.md)
 - [0010: Every CI Job Is a `cargo xtask` Task Written with smop](0010-ci-runs-cargo-xtask.md)
-- [0011: Auto-Refresh Is a Polling `eg refresh --watch`](0011-auto-refresh.md)
+- [0012: Auto-Refresh Is a Polling `eg refresh --watch`](0012-auto-refresh.md)
