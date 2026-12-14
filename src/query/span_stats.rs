@@ -64,6 +64,24 @@ impl SpanWindow {
     }
 }
 
+/// `numerator / denominator` as a decimal string with four places, rounded
+/// half up in integers, so the answer is byte-identical across platforms.
+/// `None` for a zero denominator.
+#[must_use]
+pub fn rate_string(numerator: u64, denominator: u64) -> Option<String> {
+    if denominator == 0 {
+        return None;
+    }
+    let numerator = u128::from(numerator);
+    let denominator = u128::from(denominator);
+    let basis_points = (numerator * 20_000 + denominator) / (denominator * 2);
+    Some(format!(
+        "{}.{:04}",
+        basis_points / 10_000,
+        basis_points % 10_000
+    ))
+}
+
 /// The exclusive upper edge of histogram bucket `index`: index 0 holds
 /// `[0, 2)` and index `i` of 1 or more holds `[2^i, 2^(i+1))`.
 #[must_use]

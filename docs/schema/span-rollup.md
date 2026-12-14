@@ -1,7 +1,7 @@
 # span-rollup JSONL, version 1
 
 **Status:** Accepted. Import, `/feed/spans`, symbol resolution and the
-`blast_radius` rows are built. `query hot-paths` comes next. ADR [spans-in-the-index](../adr/spans-in-the-index.md)
+`blast_radius` rows and `query hot-paths` are built. ADR [spans-in-the-index](../adr/spans-in-the-index.md)
 names this format. zerg writes it from the spans that its OTLP relay
 takes for each owner. `eg import span-rollups` and `POST /feed/spans` of
 `eg serve` read it.

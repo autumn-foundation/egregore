@@ -83,6 +83,7 @@ mod history_safety;
 mod history_source_memo;
 mod history_streaming;
 mod history_window;
+mod hot_paths;
 mod identity;
 mod import_github;
 mod import_github_behaviour;

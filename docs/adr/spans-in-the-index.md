@@ -176,6 +176,11 @@ parts, and neither changes what a lane answers.
 - **Signature totals come from buckets.** A `SpanSignature` holds identity
   only. Its first hour is its valid time. Counts and percentiles are read
   from its buckets, so a resent hour never double-counts.
+- **`hot-paths` matches releases by symbol.** A range pairs a HEAD
+  signature with the BASE one that resolved to the same symbol, so a
+  function that moved still meets itself. A span that does not resolve
+  matches by location. The typed absences are `no_spans` and
+  `unknown_revision` (errors) and `no_resolved_spans` (a diagnostic).
 - **`blast_radius` resolves spans when it runs.** The feed writes no edge.
   The lane runs the same ladder over the store it reads, so a fed store needs
   no resolution pass, and a span follows the code when it moves.

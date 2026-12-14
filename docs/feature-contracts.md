@@ -2625,6 +2625,12 @@ the same ladder when it answers and adds span rows to `runtime`, each with a
 errors, a fixed-point `error_rate` and `p95_us_at_most` from merged
 histograms (within a factor of two). See `docs/cli/resolve-frames.md` and
 `docs/cli/blast-radius.md`.
+`eg query hot-paths` lists span signatures by merged-histogram p95, error
+rate (compared as fractions) or count over a window that ends at the newest
+bucket hour, or compares two releases (`--range BASE..HEAD`), matching a
+HEAD signature to the BASE one that ran the same symbol. Typed absence:
+`no_spans` and `unknown_revision` exit 2; `no_resolved_spans` and
+`no_rows_in_window` are diagnostics. See `docs/cli/hot-paths.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds

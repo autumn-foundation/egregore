@@ -427,7 +427,7 @@ fn span_row(radius: &query::BlastRadius<'_>, hit: &query::BlastSpan<'_>) -> Valu
         "buckets": window.buckets,
         "count": window.count,
         "errors": window.errors,
-        "error_rate": error_rate(window.errors, window.count),
+        "error_rate": query::rate_string(window.errors, window.count),
         "p95_us_at_most": window.p95_at_most_us(),
         "max_us": window.max_us,
         "note": query::SPAN_PERCENTILE_NOTE,
@@ -435,33 +435,9 @@ fn span_row(radius: &query::BlastRadius<'_>, hit: &query::BlastSpan<'_>) -> Valu
     row
 }
 
-/// The error rate as a decimal string with four places, so the answer is
-/// byte-identical across platforms. `None` for an empty window.
-fn error_rate(errors: u64, count: u64) -> Option<String> {
-    if count == 0 {
-        return None;
-    }
-    // Basis points, rounded half up, in integers only.
-    let basis_points = (errors * 10_000 * 2 + count) / (count * 2);
-    Some(format!(
-        "{}.{:04}",
-        basis_points / 10_000,
-        basis_points % 10_000
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{error_rate, parse_range};
-
-    #[test]
-    fn error_rates_are_fixed_point_strings() {
-        assert_eq!(error_rate(0, 0), None);
-        assert_eq!(error_rate(0, 7), Some("0.0000".to_owned()));
-        assert_eq!(error_rate(1, 3), Some("0.3333".to_owned()));
-        assert_eq!(error_rate(2, 3), Some("0.6667".to_owned()));
-        assert_eq!(error_rate(5, 5), Some("1.0000".to_owned()));
-    }
+    use super::parse_range;
 
     #[test]
     fn parse_range_accepts_two_endpoints() {

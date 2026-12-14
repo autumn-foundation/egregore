@@ -161,3 +161,13 @@ fn tombstone(deleted_id: String) -> GraphRecord {
         producer: None,
     }
 }
+
+#[test]
+fn rates_are_fixed_point_strings() {
+    assert_eq!(rate_string(0, 0), None);
+    assert_eq!(rate_string(0, 7), Some("0.0000".to_owned()));
+    assert_eq!(rate_string(1, 3), Some("0.3333".to_owned()));
+    assert_eq!(rate_string(2, 3), Some("0.6667".to_owned()));
+    assert_eq!(rate_string(5, 5), Some("1.0000".to_owned()));
+    assert_eq!(rate_string(u64::MAX, u64::MAX), Some("1.0000".to_owned()));
+}
