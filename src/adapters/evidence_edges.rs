@@ -73,6 +73,15 @@ const fn synthesizes_edge(label: EdgeLabel) -> bool {
         )
 }
 
+/// The commit an inline link routes its edge to: its `as_of_commit`, else
+/// the `target_git_commit` of a triple the daemon canonicalized (it fills
+/// `target_record_id` and keeps the triple's commit as the route).
+fn routing_commit(link: &EvidenceLink) -> Option<&str> {
+    link.as_of_commit
+        .as_deref()
+        .or(link.target_git_commit.as_deref())
+}
+
 /// The edge for one inline link of `source`, or `None` when the link has no
 /// edge twin: an unknown or non-evidence relation, or a triple-only link
 /// (no `target_record_id`). A triple-only link names no record, so only the
@@ -88,7 +97,7 @@ fn inline_link_edge(source: &str, link: &EvidenceLink) -> Option<GraphRecord> {
         source.to_owned(),
         target.to_owned(),
         Some(link.confidence.clone()),
-        link.as_of_commit.clone(),
+        routing_commit(link).map(str::to_owned),
     ))
 }
 
@@ -182,7 +191,9 @@ pub fn inline_link_defects<'a>(
             };
             let target = link.target_record_id.as_deref().unwrap_or_default();
             if let Some(first) = seen.get(edge.id()) {
-                if first.confidence != link.confidence || first.as_of_commit != link.as_of_commit {
+                if first.confidence != link.confidence
+                    || routing_commit(first) != routing_commit(link)
+                {
                     defects.insert(
                         id.as_str(),
                         serde_json::json!({
@@ -198,7 +209,7 @@ pub fn inline_link_defects<'a>(
                 }
                 continue;
             }
-            if let Some(commit) = link.as_of_commit.as_deref()
+            if let Some(commit) = routing_commit(link)
                 && !has_commit(target, commit)
             {
                 defects.insert(
@@ -384,5 +395,23 @@ mod tests {
         assert!(defects[0].1.contains(UNRESOLVED_EVIDENCE_COMMIT_CODE));
         assert!(defects[0].1.contains("\"as_of_commit\":\"c2\""));
         assert!(inline_link_defects(batch, &|_, commit| commit == "c2").is_empty());
+    }
+
+    // Codex round 5: a canonicalized triple link (record ID + triple commit C)
+    // and a record-ID link with as_of_commit C route to one edge at C.
+    #[test]
+    fn a_canonicalized_triple_and_an_as_of_link_at_one_commit_agree() {
+        let as_of = link(Some("codegraph:v1:a"), "OBSERVES", Some("c1"));
+        let mut triple = link(Some("codegraph:v1:a"), "OBSERVES", None);
+        triple.target_git_commit = Some("c1".to_owned());
+        let obs = node("agent_memory:v1:obs", vec![triple.clone(), as_of]);
+        let batch = std::slice::from_ref(&obs);
+        assert!(inline_link_defects(batch, &|_, c| c == "c1").is_empty());
+        let edges = missing_inline_evidence_edges(batch, &|_| false);
+        assert_eq!(edges.len(), 1);
+        let GraphRecord::Edge { temporal, .. } = &edges[0] else {
+            panic!("expected an edge");
+        };
+        assert_eq!(temporal.as_ref().map(|t| t.git_commit.as_str()), Some("c1"));
     }
 }
