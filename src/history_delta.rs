@@ -846,6 +846,11 @@ pub fn chain_state_at(
 /// full-copy replay wrote them. When the prior graph is delta-encoded the
 /// first new commit is encoded against the tip's state; otherwise (a legacy
 /// full-copy frontier) the new commits start a chain of their own.
+///
+/// Only `repository_id`'s records are encoded. In a shared multi-repository
+/// frontier another repository may already hold records (its own `Commit`
+/// node and marker included) at a SHA this replay adds; a record reachable
+/// from another repository's `Repository` node passes through untouched.
 #[must_use]
 pub fn encode_resumed(
     records: Vec<GraphRecord>,
@@ -861,11 +866,35 @@ pub fn encode_resumed(
             DeltaEncoder::resume(tip_sha.to_owned(), state)
         });
     let new: HashSet<&str> = new_commits.iter().map(String::as_str).collect();
+    let repositories = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::Repository,
+                    ..
+                }
+            )
+        })
+        .count();
+    let owners = if repositories > 1 {
+        record_owners(&records)
+    } else {
+        HashMap::new()
+    };
+    // Unattributed records count as the resumed repository's own, as the
+    // producer re-stamp of a resumed replay treats them.
+    let foreign = |record: &GraphRecord| {
+        owners
+            .get(record.id())
+            .is_some_and(|owner| owner != repository_id)
+    };
     let mut kept: Vec<GraphRecord> = Vec::with_capacity(records.len());
     let mut by_commit: HashMap<String, Vec<GraphRecord>> = HashMap::new();
     for record in records {
         match record_commit(&record) {
-            Some(sha) if new.contains(sha) => {
+            Some(sha) if new.contains(sha) && !foreign(&record) => {
                 by_commit.entry(sha.to_owned()).or_default().push(record);
             }
             _ => kept.push(record),

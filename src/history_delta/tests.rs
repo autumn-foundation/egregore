@@ -678,3 +678,96 @@ fn live_version_survives_a_second_repository_window_at_a_shared_sha() {
     assert_eq!(index.live_version_at("fork:gone", "d", ["c"]), None);
     assert_eq!(index.live_version_at("fork:gone", "c", ["c"]), Some("c"));
 }
+
+/// Codex review on upstream PR 581 (P2): resuming one repository in a
+/// shared frontier where another repository already replayed the new SHA
+/// leaves that repository's records, and its marker, untouched.
+#[test]
+fn a_resume_leaves_another_repositorys_records_at_the_new_sha_alone() {
+    let repository = |repo: &str| {
+        GraphRecord::node(
+            repo.to_owned(),
+            NodeKind::Repository,
+            None,
+            None,
+            None,
+            repo.to_owned(),
+        )
+    };
+    let owned_symbol = |repo: &str, name: &str, t: &TemporalMetadata| {
+        let id = format!("{repo}:{name}");
+        vec![
+            GraphRecord::node(
+                id.clone(),
+                NodeKind::Symbol,
+                None,
+                None,
+                Some(name.to_owned()),
+                "v1".to_owned(),
+            )
+            .with_temporal(t.clone()),
+            GraphRecord::edge(
+                EdgeLabel::Contains,
+                repo.to_owned(),
+                id,
+                None,
+                "contains".to_owned(),
+            )
+            .with_temporal(t.clone()),
+        ]
+    };
+    let (tip, next) = ("r-c0", "r-c1");
+    let t0 = temporal(tip, None, 0);
+    let t1 = temporal(next, Some(tip), 1);
+    let mut records = vec![repository("repo:up"), repository("repo:fork")];
+    // Prior frontier: upstream replayed only `tip`; the fork is ahead and
+    // already replayed both commits as its own delta chain.
+    let mut up_tip = vec![
+        commit_node("repo:up", tip, &t0),
+        repo_contains_commit("repo:up", tip),
+    ];
+    up_tip.extend(owned_symbol("repo:up", "s", &t0));
+    records.extend(DeltaEncoder::new().encode_commit(tip, up_tip));
+    let mut fork_encoder = DeltaEncoder::new();
+    for (sha, t) in [(tip, &t0), (next, &t1)] {
+        let mut batch = vec![
+            commit_node("repo:fork", sha, t),
+            repo_contains_commit("repo:fork", sha),
+        ];
+        batch.extend(owned_symbol("repo:fork", "f", t));
+        records.extend(fork_encoder.encode_commit(sha, batch));
+    }
+    let fork_next_commit = records
+        .iter()
+        .find(|record| record.id() == format!("commit:repo:fork:{next}"))
+        .cloned()
+        .expect("fork commit node");
+    // The resumed upstream replay of `next`, as a full copy.
+    records.push(commit_node("repo:up", next, &t1));
+    records.push(repo_contains_commit("repo:up", next));
+    records.extend(owned_symbol("repo:up", "s", &t1));
+
+    let out = encode_resumed(records, "repo:up", tip, &[next.to_owned()]);
+    let find =
+        |id: &str| -> Vec<&GraphRecord> { out.iter().filter(|record| record.id() == id).collect() };
+    assert_eq!(
+        find(&format!("commit:repo:fork:{next}")),
+        vec![&fork_next_commit],
+        "the fork's commit node and marker are untouched"
+    );
+    let up_next = find(&format!("commit:repo:up:{next}"));
+    assert_eq!(up_next.len(), 1);
+    assert_eq!(
+        up_next[0]
+            .history_delta()
+            .and_then(|delta| delta.base_commit.as_deref()),
+        Some(tip),
+        "the resumed commit carries its own marker"
+    );
+    // Upstream's unchanged symbol is left out of the delta at `next`.
+    assert!(
+        find("repo:up:s")
+            .iter()
+            .all(|record| record_commit(record) == Some(tip))
+    );
+}
