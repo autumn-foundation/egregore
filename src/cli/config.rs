@@ -155,21 +155,44 @@ pub(crate) fn resolve_scan_args(
     }
 }
 
-/// Warn once when the config pins `[scan] include`/`exclude`: the issue #99
-/// scoping engine does not exist yet, so the values are version-controlled and
-/// reported but not consumed — a loud warning, never a silent ignore.
-pub(crate) fn warn_on_unconsumed_scope_pins() {
+/// Applies the config's `[scan] include`/`exclude` pins as the process-wide
+/// scan scope ([`crate::scan_scope`]) before any source is enumerated. Runs
+/// once at CLI dispatch, so every command that walks source (scan, history
+/// replay, refresh, init, the freshness probe, the serve code feed) agrees.
+///
+/// The patterns were validated when the config loaded, so compiling them here
+/// cannot fail; if it somehow did, the CLI refuses rather than scan unscoped.
+pub(crate) fn apply_scan_scope() -> anyhow::Result<()> {
+    let config = cli_project_config();
+    let Some(loaded) = config.as_ref() else {
+        return Ok(());
+    };
+    let scan = &loaded.config.scan;
+    if scan.include.is_none() && scan.exclude.is_none() {
+        return Ok(());
+    }
+    let scope = crate::scan_scope::ScanScope::new(scan.include.as_deref(), scan.exclude.as_deref())
+        .map_err(|error| anyhow::anyhow!("[scan] scope in {}: {error}", loaded.path.display()))?;
+    crate::scan_scope::set_process_scope(scope);
+    Ok(())
+}
+
+/// Says once on stderr that a source-walking command runs under a config scan
+/// scope, so a scoped graph is never mistaken for a full one.
+pub(crate) fn note_scan_scope() {
     let config = cli_project_config();
     let Some(loaded) = config.as_ref() else {
         return;
     };
-    if loaded.config.scan.include.is_none() && loaded.config.scan.exclude.is_none() {
+    if crate::scan_scope::current().is_unscoped() {
         return;
     }
+    let scan = &loaded.config.scan;
     eprintln!(
-        "warning: [scan] include/exclude pinned in {} are not yet consumed by the \
-         issue #99 scoping engine; the scan runs unscoped",
-        loaded.path.display()
+        "note: scan scope from {}: include={:?} exclude={:?}",
+        loaded.path.display(),
+        scan.include.as_deref().unwrap_or_default(),
+        scan.exclude.as_deref().unwrap_or_default(),
     );
 }
 

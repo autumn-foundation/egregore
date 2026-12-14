@@ -46,10 +46,12 @@ repo_id_override = "my-org/my-repo"
 model = "sentence-transformers/all-MiniLM-L6-v2"
 
 [scan]
-# Scan-scope include/exclude patterns. RESERVED for the issue #99 scoping
-# engine: pinned here so the values are version-controlled and reported by
-# `eg config show`, but not yet consumed by `eg scan`, which warns when they
-# are set rather than silently ignoring them.
+# Scan scope: globs over repo-relative `/` paths (`*`/`?` stay inside one
+# directory, `**` crosses any number). A path is scanned when it matches some
+# `include` (or no `include` is set) and no `exclude`; exclude wins. Applies to
+# every source walk: scan, scan-history, refresh, init, verify-scan, and the
+# serve code feed. An invalid glob fails the config. See docs/cli/scan.md,
+# "Operator scan scope".
 include = ["src/**"]
 exclude = ["vendor/**", "third-party/**"]
 

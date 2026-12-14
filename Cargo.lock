@@ -86,6 +86,7 @@ dependencies = [
  "blake3",
  "chrono",
  "clap",
+ "globset",
  "http",
  "http-body-util",
  "hyper",

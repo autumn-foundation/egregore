@@ -799,13 +799,13 @@ fn query_graph_flag_wins_over_config_data_dir() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scan_with_unconsumed_scope_keys_warns_once_on_stderr() {
+fn scan_with_scope_keys_notes_the_scope_once_on_stderr() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     write_config(temp.path(), "[scan]\ninclude = [\"src/**\"]\n");
     let graph_path = temp.path().join("graph.jsonl");
 
-    // include/exclude are reserved for the issue #99 scoping engine; until it
-    // lands, scan must not silently ignore them.
+    // A scoped scan must never pass for a full one: it says so on stderr.
+    // (The scope behavior itself is pinned in `tests/integration/scan_scope.rs`.)
     eg_in(temp.path())
         .arg("scan")
         .arg(fixture_repo())
@@ -813,7 +813,7 @@ fn scan_with_unconsumed_scope_keys_warns_once_on_stderr() {
         .arg(&graph_path)
         .assert()
         .success()
-        .stderr(predicate::str::contains("not yet consumed"));
+        .stderr(predicate::str::contains("note: scan scope from").count(1));
 }
 
 // ---------------------------------------------------------------------------

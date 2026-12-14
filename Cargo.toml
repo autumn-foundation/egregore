@@ -83,6 +83,7 @@ thiserror = "2.0.18"
 # TOML parsing for Cargo manifest/lockfile dependency extraction (issue #180).
 # Already present transitively in Cargo.lock, so this pins no new crate
 # version; parse-only (no `display`) keeps the serializer out of the tree.
+globset = "0.4"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 # Cargo-semantics version-requirement matching for lockfile resolution of
 # `package = "…"` rename pairs (issue #180 / PR #314 review). Already present

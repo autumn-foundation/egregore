@@ -2188,6 +2188,11 @@ fn list_commit_tree(repo_root: &Path, sha: &str) -> Result<CommitTree> {
         // since a NUL-delimited entry carries no trailing newline and a path
         // may legitimately begin or end with whitespace.
         let path = normalize_git_path(path);
+        // The operator scan scope (`[scan] include`/`exclude`) prunes the
+        // replayed tree exactly as it prunes working-tree discovery.
+        if !crate::scan_scope::current().admits(&path) {
+            continue;
+        }
         let as_path = Path::new(path.as_str());
         if is_indexed_source(as_path) {
             tree.sources.push((path, oid.to_owned()));

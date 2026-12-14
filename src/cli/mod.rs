@@ -7247,6 +7247,7 @@ pub fn run() -> Result<()> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
+    apply_scan_scope()?;
     match cli.command {
         Commands::Scan {
             repo_path,

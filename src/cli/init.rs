@@ -571,7 +571,7 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
             args.repo_path.display()
         );
     }
-    warn_on_unconsumed_scope_pins();
+    note_scan_scope();
 
     let data_dir = resolve_data_dir(args.data_dir.as_deref());
     let mut scan_args = resolve_scan_args(args.repo_id_override.clone(), args.raw_literals);
