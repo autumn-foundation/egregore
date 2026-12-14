@@ -17,6 +17,7 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
+- `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.
 - `README.md` — user-facing getting started.
 
 ## Primary commands
@@ -102,6 +103,7 @@ cargo xtask fmt --fix        # cargo fmt --all
 cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
 cargo xtask test             # cargo test --all-targets for all four feature configs
 cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
+cargo xtask rerun --config nova    # same-commit rerun protocol + shuffle canary (20 runs); docs/ci/test-health.md
 ```
 
 Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
