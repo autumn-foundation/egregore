@@ -46,7 +46,7 @@ pub const MCP_CONTRACT_VERSION: u32 = 1;
 /// Tool names covered by the frozen contract, in `tool_router` registration
 /// order. Any new MCP tool (e.g. #181, #182) must extend this
 /// list and register its schema here before it ships.
-pub const MCP_CONTRACT_TOOLS: [&str; 11] = [
+pub const MCP_CONTRACT_TOOLS: [&str; 13] = [
     "inspect_store",
     "symbol_context",
     "task_evidence",
@@ -56,6 +56,8 @@ pub const MCP_CONTRACT_TOOLS: [&str; 11] = [
     "search_code",
     "symbol_at",
     "blast_radius",
+    "browse_nodes",
+    "node_neighbors",
     "record_failure",
     "record_decision",
 ];
@@ -84,6 +86,8 @@ pub fn response_schema(tool_name: &str) -> Option<Value> {
         "search_code" => Some(search_code_schema()),
         "symbol_at" => Some(symbol_at_schema()),
         "blast_radius" => Some(blast_radius_schema()),
+        "browse_nodes" => Some(browse_nodes_schema()),
+        "node_neighbors" => Some(node_neighbors_schema()),
         "record_failure" => Some(agent_write_schema(
             "record_failure",
             "Live-authored agent failure recorded into the agent_memory domain (ADR 0008).",
@@ -904,6 +908,111 @@ fn failure_history_schema() -> Value {
             "patch_artifacts": { "type": "array", "items": audit_item_schema() },
             "diagnostics": { "type": "array", "items": failure_diagnostic_schema() },
             "safety_note": { "type": "string" },
+            "freshness": freshness_schema()
+        }
+    });
+    merge_objects(schema, body)
+}
+
+/// One node row of `browse_nodes` and `node_neighbors`.
+fn explore_row_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["id", "kind", "domain", "summary", "versions", "blast_radius"],
+        "properties": {
+            "id": { "type": "string" },
+            "kind": { "type": "string" },
+            "domain": { "type": "string" },
+            "name": { "type": ["string", "null"] },
+            "path": { "type": ["string", "null"] },
+            "repo": { "type": ["string", "null"] },
+            "repo_display": { "type": ["string", "null"] },
+            "summary": { "type": "string" },
+            "versions": { "type": "integer", "minimum": 1 },
+            "blast_radius": { "type": "boolean" }
+        }
+    })
+}
+
+fn browse_nodes_schema() -> Value {
+    let schema = schema_head(
+        "browse_nodes",
+        "One page of the live nodes of the store that match a text, kind, domain and repository, with facet counts (the zerg index explorer).",
+    );
+    let counts = json!({ "type": "object", "additionalProperties": { "type": "integer" } });
+    let body = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+            "ok", "outcome", "query", "total", "nodes", "next_after", "kinds",
+            "domains", "repositories", "disclaimer", "freshness"
+        ],
+        "properties": {
+            "ok": { "const": true },
+            "outcome": { "type": "string", "enum": ["matched", "no_match"] },
+            "query": { "type": "object" },
+            "total": { "type": "integer", "minimum": 0 },
+            "nodes": { "type": "array", "items": explore_row_schema() },
+            "next_after": { "type": ["string", "null"] },
+            "kinds": counts,
+            "domains": counts,
+            "repositories": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["id"],
+                    "properties": { "id": { "type": "string" } }
+                }
+            },
+            "disclaimer": { "type": "string" },
+            "freshness": freshness_schema()
+        }
+    });
+    merge_objects(schema, body)
+}
+
+fn node_neighbors_schema() -> Value {
+    let schema = schema_head(
+        "node_neighbors",
+        "One node of the store, its fields, and the edges in and out of it (the zerg index explorer).",
+    );
+    let edges = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["edge_id", "label", "node"],
+            "properties": {
+                "edge_id": { "type": "string" },
+                "label": { "type": "string" },
+                "node": { "type": "object" }
+            }
+        }
+    });
+    let pair = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["outgoing", "incoming"]
+    });
+    let body = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+            "ok", "node", "fields", "outgoing", "incoming", "counts", "labels",
+            "limit", "disclaimer", "freshness"
+        ],
+        "properties": {
+            "ok": { "const": true },
+            "node": explore_row_schema(),
+            "fields": { "type": "object" },
+            "outgoing": edges,
+            "incoming": edges,
+            "counts": pair,
+            "labels": pair,
+            "limit": { "type": "integer", "minimum": 1 },
+            "disclaimer": { "type": "string" },
             "freshness": freshness_schema()
         }
     });

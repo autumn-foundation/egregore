@@ -2,7 +2,7 @@
 
 `eg mcp` is the **primary way a coding agent talks to Egregore**: a stdio
 [Model Context Protocol](https://modelcontextprotocol.io/) server exposing
-eight **read-only**, citation-bearing tools backed by the running local
+ten **read-only**, citation-bearing tools backed by the running local
 daemon. Register it once in your agent host; the agent then calls Egregore's
 evidence tools over MCP instead of shelling out to `eg query …` per question —
 which keeps tool discovery, the structured-output contract, and the citation
@@ -28,7 +28,7 @@ envelope intact.
    eg daemon status --data-dir /abs/path/to/.egregore   # confirm it is up
    ```
 
-   All eight read tools fail closed when no daemon answers for `--data-dir`
+   All ten read tools fail closed when no daemon answers for `--data-dir`
    (see [Error envelope](#error-envelope) — gate on it, don't retry blindly).
 
 3. **Register the server** in your agent host with one of the copy-paste
@@ -47,8 +47,8 @@ envelope intact.
    The first line must contain `"serverInfo":{"name":"egregore",…}` and the
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
    `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
-   `blast_radius`, `record_observation`, `record_failure`,
-   `record_decision`.
+   `blast_radius`, `browse_nodes`, `node_neighbors`, `record_observation`,
+   `record_failure`, `record_decision`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -357,6 +357,19 @@ prior failures, and runtime error signatures that resolve into the radius.
 
 Arguments: `{ "handle"?: string, "range"?: string, "depth"?: integer,
 "repo"?: string, "data_dir"?: string, "repo_path"?: string }`
+
+### `browse_nodes` and `node_neighbors`
+
+The read side of the zerg index explorer (`src/explore.rs`). `browse_nodes`
+lists one page of the live nodes that match `text`, `kind`, `domain` and
+`repo`, sorted by record ID, with `next_after` for the next page and the
+counts of each kind and domain. `node_neighbors` returns one node by `id`,
+its stored fields, and the edges in and out of it with a row for the node at
+the other end. See `docs/schema/mcp.md` §4.12 and §4.13.
+
+Arguments: `{ "text"?: string, "kind"?: string, "domain"?: string,
+"repo"?: string, "after"?: string, "limit"?: integer }` and `{ "id": string,
+"limit"?: integer }`, each with `data_dir` and `repo_path`.
 
 ### `record_failure` and `record_decision`
 

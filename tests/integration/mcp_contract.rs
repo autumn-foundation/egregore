@@ -279,6 +279,8 @@ fn every_shipped_tool_has_a_published_schema() {
             "search_code",
             "symbol_at",
             "blast_radius",
+            "browse_nodes",
+            "node_neighbors",
             "record_failure",
             "record_decision"
         ],
@@ -330,6 +332,31 @@ fn inspect_store_success_conforms_to_published_schema() {
     stamp_freshness_on_payload(&mut payload, &records, Path::new("."), None);
     let schema = response_schema("inspect_store").expect("schema must exist");
     assert_valid(&schema, &payload, "inspect_store success");
+}
+
+#[test]
+fn browse_nodes_success_conforms_to_published_schema() {
+    let records = fixture_records();
+    let mut payload = aletheia_egregore::explore::browse_nodes(
+        &records,
+        &aletheia_egregore::explore::BrowseQuery::default(),
+    );
+    assert_eq!(payload["ok"], Value::from(true));
+    stamp_freshness_on_payload(&mut payload, &records, Path::new("."), None);
+    let schema = response_schema("browse_nodes").expect("schema must exist");
+    assert_valid(&schema, &payload, "browse_nodes success");
+}
+
+#[test]
+fn node_neighbors_success_conforms_to_published_schema() {
+    let records = fixture_records();
+    let mut payload = aletheia_egregore::explore::node_neighbors(&records, "sym-1", None);
+    assert_eq!(payload["ok"], Value::from(true));
+    stamp_freshness_on_payload(&mut payload, &records, Path::new("."), None);
+    let schema = response_schema("node_neighbors").expect("schema must exist");
+    assert_valid(&schema, &payload, "node_neighbors success");
+    let missing = aletheia_egregore::explore::node_neighbors(&records, "no-such-id", None);
+    assert_valid(&error_schema(), &missing, "node_neighbors no_match");
 }
 
 #[test]
