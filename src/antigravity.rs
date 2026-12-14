@@ -6,6 +6,7 @@
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::test_command::is_test_command;
 use crate::{
     error::Result,
     ir::{
@@ -112,26 +113,6 @@ struct TurnData {
 }
 
 // ── Command classification ────────────────────────────────────────────────────
-
-const TEST_COMMAND_PATTERNS: &[&str] = &[
-    "pytest",
-    "python -m pytest",
-    "python3 -m pytest",
-    "cargo test",
-    "npm test",
-    "npm run test",
-    "go test",
-    "make test",
-    "./gradlew test",
-    "mvn test",
-];
-
-fn is_test_command(cmd: &str) -> bool {
-    let cmd = cmd.trim();
-    TEST_COMMAND_PATTERNS
-        .iter()
-        .any(|pat| cmd == *pat || cmd.starts_with(&format!("{pat} ")))
-}
 
 // ── Importer core ─────────────────────────────────────────────────────────────
 
@@ -314,6 +295,7 @@ fn make_node(
         scan_coverage: None,
         history_replay_window: None,
         history_replay_tip: None,
+        history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
         producer: None,

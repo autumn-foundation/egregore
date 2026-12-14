@@ -58,6 +58,31 @@ symbol.
 `{resolved, ambiguous, path_only, unresolved}`. `external` is a tally class, not
 an edge label.
 
+## Span signatures
+
+A `SpanSignature` with a code location takes the same ladder as one frame at
+`frame_index` 0 (ADR `spans-in-the-index`), and gets a `FRAME_RESOLVES_TO`
+edge and a mirrored evidence link like an error signature.
+
+- The ladder stays inside the repository that the span names: a path or a
+  name in another repository of the store is no match.
+- A span with a `revision` that the store holds for that repository resolves
+  at that commit (`basis: pinned`), so a span of an older release finds the
+  symbol it ran. Its evidence link carries that commit as `as_of_commit`.
+- A span with no revision, or with one the store does not hold, resolves
+  HEAD-anchored (`basis: revision_unpinned`).
+- A span of a repository the store does not hold, or of none, is
+  `unresolved` (`basis: repository_absent`). Its `Diagnostic` says
+  `repository_absent`, so it never reads as a deleted path.
+- A span with no code location is `no_location` and mints nothing.
+- `--at` / `--as-of` pin the error frames only. A span keeps its own
+  revision.
+
+The envelope adds `span_totals` (`signatures_with_code`, `resolved`,
+`ambiguous`, `path_only`, `unresolved`, `external`, `revision_unpinned`,
+`repository_absent`) and `spans` (one row per span signature:
+`signature_id`, `basis`, `resolution`).
+
 ## Output
 
 `--out` receives the enriched **log-domain** records only (updated

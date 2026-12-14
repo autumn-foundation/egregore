@@ -792,6 +792,29 @@ fn an_inbox_project_becomes_tasks() {
 }
 
 #[test]
+fn a_project_batch_keeps_the_external_link_of_a_criterion() {
+    // Issue #578: the feed left every EXTERNAL_HANDLE edge to the daemon,
+    // which makes only a task's source link from node fields, so the
+    // criterion's link was lost.
+    let index = start();
+    let project = concat!(
+        r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"open","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"acceptance_criterion","local_id":"proposal-7-ac-1","parent_task_local_id":"proposal-7","ordinal":1,"text":"Empty input answers an error.","status":"unverified","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"external_link","local_id":"proposal-7-ac-1-gh","parent_local_id":"proposal-7-ac-1","system":"github","url":"https://github.com/acme/widget/issues/7","system_native_id":"acme/widget#7","discovered_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+    );
+    let (status, reply) = post_data(&index, "/feed/project", project);
+    assert_eq!(status, 200, "{reply}");
+    // The task's source link and the criterion's link.
+    assert_eq!(count(&index, "EXTERNAL_HANDLE"), 2);
+    assert_eq!(count(&index, "OWNED_BY_TASK"), 1);
+}
+
+#[test]
 fn a_project_batch_with_two_revisions_of_one_task_keeps_both() {
     // Issue #515: two revisions of one task make two Task nodes with one
     // ID. One daemon request refuses that, so the feed sends them in order.

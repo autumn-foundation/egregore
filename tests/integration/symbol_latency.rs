@@ -29,6 +29,29 @@ use serde_json::Value;
 /// and fail with "No space left on device".
 static GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Takes [`GATE_LOCK`], even after another gate test panicked while holding
+/// it. The lock only serializes; it guards no data a panic could leave
+/// half-written, so a poisoned lock is still a valid lock. Unwrapping the
+/// poison instead turned one gate failure into three, and buried the real
+/// signature under two `PoisonError`s.
+fn gate_guard() -> std::sync::MutexGuard<'static, ()> {
+    GATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The budget the mechanics test runs under: one hour, so the test's verdict
+/// never depends on how busy the machine is.
+///
+/// This suite runs several tests at once, so a gate run here shares the CPU
+/// with whatever else is running: the same debug build that answers
+/// `symbol-at-commit` in ~0.6 s alone measured 2.1 s and 3.2 s with three
+/// other tests beside it. A 2 s wall-clock assertion here measured the
+/// neighbours, not the product. The real 2 s budget (the manifest's) is
+/// enforced by `cargo xtask query-budget`, which runs this gate alone on the
+/// CI runner; see `docs/cli/symbol-latency.md`.
+const MECHANICS_BUDGET_MS: &str = "3600000";
+
 fn egregore() -> Command {
     Command::cargo_bin("egregore").expect("binary should run")
 }
@@ -107,22 +130,23 @@ fn assert_cell_ok(report: &Value, class: &str) {
 }
 
 // The gate passes on a small fixture (cheap profile: 2 warm samples,
-// 2 history commits, at-commit-index 0): every query class meets the hard
-// with a correctness-checked, deterministic, citable answer; setup phases
-// are reported separately; the substitutes are timed with comparability
-// notes. This exercises gate mechanics, not the full 25-commit reference
-// fixture — the full manifest-default run is the dedicated CI job's
-// responsibility, and it currently fails symbol-at-commit (16s p95 on the
-// 264k-record history; see docs/cli/symbol-latency.md).
+// 2 history commits, at-commit-index 0): every query class meets the
+// budget with a correctness-checked, deterministic, citable answer; setup
+// phases are reported separately; the substitutes are timed with
+// comparability notes. This exercises gate mechanics under a budget no
+// machine load can miss (`MECHANICS_BUDGET_MS`). The 2s budget on this same
+// profile is enforced alone on the CI runner by `cargo xtask query-budget`;
+// the full 25-commit manifest default currently fails symbol-at-commit (16s
+// p95 on the 264k-record history; see docs/cli/symbol-latency.md).
 #[test]
 fn gate_passes_on_reference_corpus() {
-    let _gate_guard = GATE_LOCK.lock().unwrap();
-    let (code, report, stderr) = run_gate(CHEAP_PROFILE, &[]);
+    let _gate_guard = gate_guard();
+    let (code, report, stderr) = run_gate(CHEAP_PROFILE, &["--budget-p95-ms", MECHANICS_BUDGET_MS]);
     assert_eq!(code, 0, "gate should pass: {report}\nstderr: {stderr}");
     assert_eq!(report["ok"], true);
     assert_eq!(report["corpus_name"], "symbol-latency-reference");
     assert_eq!(report["warm_samples"], 2);
-    assert_eq!(report["budget_p95_ms"], 2000.0);
+    assert_eq!(report["budget_p95_ms"], 3_600_000.0);
 
     // Fixture scale: >= 25k LOC, >= 500 symbols, 25 commits on the manifest
     // default (the cheap profile overrides the history depth, which is why
@@ -135,7 +159,7 @@ fn gate_passes_on_reference_corpus() {
         "fixture unexpectedly small: {record_count} records"
     );
 
-    // Every query class reports p50/p95, met the hard budget, returned a
+    // Every query class reports p50/p95, met the (mechanics) budget, returned a
     // deterministic answer, and cited a record ID for every row.
     for class in ["symbol", "file", "symbol-at-commit", "drift"] {
         assert_cell_ok(&report, class);
@@ -204,13 +228,25 @@ fn gate_passes_on_reference_corpus() {
     }
 }
 
+// The product contract itself: the manifest's hard warm-p95 budget is 2s.
+// `cargo xtask query-budget` runs the gate with this default, alone on the CI
+// runner; this pins the number it enforces.
+#[test]
+fn manifest_budget_is_the_two_second_product_contract() {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(manifest_path()).expect("manifest should be readable"),
+    )
+    .expect("manifest should be JSON");
+    assert_eq!(manifest["budget_p95_ms"], 2000.0);
+}
+
 // The gate must actually bite: an unmeetable --budget-p95-ms proves the
 // hard budget fails the gate (exit 1, ok=false) with the stable
 // `symbol_latency_budget_exceeded` diagnostic naming the query class and
 // the observed p95 — not a rubber stamp.
 #[test]
 fn unmeetable_budget_fails_with_stable_diagnostic() {
-    let _gate_guard = GATE_LOCK.lock().unwrap();
+    let _gate_guard = gate_guard();
     let (code, report, stderr) = run_gate(CHEAP_PROFILE, &["--budget-p95-ms", "1"]);
     assert_eq!(
         code, 1,
@@ -239,7 +275,7 @@ fn unmeetable_budget_fails_with_stable_diagnostic() {
 // violated budget (exit 1) still prints the full report.
 #[test]
 fn report_schema_is_complete() {
-    let _gate_guard = GATE_LOCK.lock().unwrap();
+    let _gate_guard = gate_guard();
     let (code, report, _) = run_gate(CHEAP_PROFILE, &["--budget-p95-ms", "1"]);
     assert_eq!(code, 1, "expected the unmeetable budget to fail: {report}");
     for key in [

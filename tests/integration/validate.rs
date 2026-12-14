@@ -742,7 +742,7 @@ fn validate_detects_aggregates_to_wrong_kind() {
     assert_eq!(agg[0]["target_kind"], "Symbol");
     assert_eq!(
         agg[0]["allowed_kinds"],
-        serde_json::json!(["ErrorSignature"])
+        serde_json::json!(["ErrorSignature", "SpanSignature"])
     );
 }
 

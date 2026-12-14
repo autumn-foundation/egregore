@@ -546,6 +546,8 @@ fn scanned_repository_ids(records: &[GraphRecord]) -> Vec<String> {
                 LogPayload::ErrorSignature(p) => p.repository_id.clone(),
                 LogPayload::LogEvent(p) => p.repository_id.clone(),
                 LogPayload::LogOccurrenceBucket(p) => p.repository_id.clone(),
+                LogPayload::SpanSignature(p) => p.repository_id.clone(),
+                LogPayload::SpanBucket(p) => p.repository_id.clone(),
             }),
             _ => None,
         })

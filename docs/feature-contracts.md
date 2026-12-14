@@ -415,10 +415,9 @@ the store, so `eg inspect --data-dir` never reports stale
 
 ### Bounded-memory history: streamed replay and chunked ingest (#519)
 
-`scan-history` re-emits the whole tree at every commit, so its output grows with
-commits × tree size. Neither producing nor ingesting it loads it whole any more:
-replay streams commit by commit through a disk-backed external sort (byte-identical
-output; `docs/cli/scan-history.md`), and an embedded ingest without `--embed`
+`scan-history` re-extracts the whole tree at every commit. Neither producing nor
+ingesting its output loads it whole any more: replay streams commit by commit through
+a disk-backed external sort (`docs/cli/scan-history.md`), and an embedded ingest without `--embed`
 (including `eg init`'s history batch) streams the file in 20,000-record chunks with the
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
@@ -428,8 +427,37 @@ of one ID share a batch, a graph with a tombstone goes whole, and `eg serve`'s c
 step holds neither the history text nor a request over the daemon's 32 MiB limit (#513).
 `eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
 `--from`/`--to`), refused before anything is written when invalid; with none given it
-still replays full history (`docs/cli/init.md`). The embedded store itself still holds
-every commit's records; per-commit delta emission is the follow-up that would shrink it.
+still replays full history (`docs/cli/init.md`).
+
+### Per-commit history deltas (ADR 0009)
+
+`scan-history` writes only what changed at each commit: a record equal (temporal
+provenance and producer aside) to the same ID's record at the previously replayed
+commit is left out, and the commit's `Commit` node carries a `history_delta` marker
+(`base_commit`, sorted `retired` IDs). The JSONL file and the embedded store hold only
+the deltas, so they grow with what changes rather than commits × tree size.
+
+Contract for readers: every `--graph` read (`load_records_from_jsonl`) and every
+embedded read (`read_all_records` and the reads built on it) rebuilds each commit's
+full state (`history_delta::materialize`), with each carried record stamped with the
+commit it is carried to. Every lane therefore answers exactly as over a full-copy
+replay: `--at`/`--as-of`, HEAD-anchored corpora, `lifeline`, deleted-symbol rows,
+`deltas`. Pinned by `tests/integration/history_streaming.rs` (rebuilt streamed output
+is byte-identical to the in-memory full-copy replay for every window form) and
+`tests/integration/history_deltas.rs` (`--graph` and `--data-dir` answers agree at
+every commit; resume continues the chain). The rebuild is idempotent, so legacy
+full-copy graphs read unchanged. Only replay-owned code facts are carried: a record
+another producer stamped with a chain commit (a captured `BenchmarkRun`, a
+commit-pinned evidence edge) stays at its own commit, so `query bench --at` and
+evidence routing keep their per-commit meaning. A repository whose replay of a shared
+SHA has no marker (a legacy full-copy history beside a delta one) keeps its records as
+stored. `query similar` resolves a carried copy to the stored vector of the version
+live at its commit. `eg export` dumps the stored deltas. Ingest resolves
+an edge whose endpoint did not change at the edge's commit to the endpoint's version
+live at that commit. `SCHEMA_VERSION` is 12 so older readers refuse delta graphs.
+Honest limits: the rebuilt view is held in memory by readers (interval-based lanes
+are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
+routing limit.
 
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 
@@ -445,8 +473,11 @@ single-domain graph keeps the caller's key; a mixed one keys each request
 code-graph-only graph streams in batches, so a mixed graph goes whole, per domain. An
 unknown prefix is
 refused before anything is sent; a refused record stops the domains after it, each
-reported as `not sent`. Every record is sent: the daemon still refuses, loudly, the project and
-evidence edges it makes itself, which importer output and `eg export` dumps carry. A mixed graph is no longer one atomic request: the
+reported as `not sent`. Every record is sent. The project, evidence, and user-context edges the
+daemon makes itself, which importer output and `eg export` dumps carry, are restatements when they
+match the daemon's edge on every field but `summary` and `producer`: the daemon writes the submitted edge
+and drops its own copy (#578). A record that reuses such an ID for anything else refuses the request. The
+`eg serve` feed sends those edges too, so a criterion's `EXTERNAL_HANDLE` is no longer lost. A mixed graph is no longer one atomic request: the
 domains before a refusal stay written, and a same-key retry replays them. See
 `docs/cli/ingest.md`.
 
@@ -527,6 +558,23 @@ Honest limit: a `filter.<driver>.clean` program that a tracked
 or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those two
 commands on a working tree whose `.git/config` you have not read.
+
+### Receiver method calls with an unproven type are `ambiguous` (#589)
+
+A `CALLS` edge is labeled `resolved` (confidence `1.0`, with call-site spans)
+only when exactly one in-repo definition matches AND the call site pins its
+callee to in-repo code: a bare or path call, a `self.method()` call narrowed to
+its owner, or a method call whose receiver is provably trait-typed (#267),
+provably a unique local type (#441), or typed as a unique local trait whose own
+method is the match (`d: &crate::Device` calling `Device::read`). A method call on any other receiver
+(`s.as_bytes()` where `s: String`) may reach a method of a type outside the
+graph, so a single in-repo name match is labeled `ambiguous`: no asserted
+confidence, no `call_site_spans`. Measured against rust-analyzer on regex, http
+and bytes, `resolved` was 87–96% precise and 97% of its false positives were
+this shape. The change is extractor precision, not a record-shape change, so
+`SCHEMA_VERSION` is unchanged; a re-scan re-labels every edge. Tests:
+`tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
+in `src/languages/cross_file.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -960,6 +1008,17 @@ stop. Covered with tests that drive the real binary: the code lanes in
 funnel) over a mock `import github` in
 `tests/integration/task_render_control_chars.rs`. JSON output needs no change:
 `serde_json` escapes control characters.
+
+The follow-up for `query orient`, `query since`, `query symbol --tx-as-of`,
+`query belief-timeline`, `query diagram` (all
+three renderers: `text`, the default `mermaid`, and `dot`, which also print to
+the terminal), `eg repos` and `eg inspect` adds a remote URL in the fixture's
+own `.git/config` (it becomes the repository's identity summary and selector)
+and an unindexed file extension (it becomes a scan-coverage label). The diagram
+and belief-timeline renderers build a string, so they sanitize each stored value
+before interpolating it, which also keeps a newline in a filename from forging a
+Mermaid or DOT line. The `text_line!` lanes sanitize per printed line, so a
+newline inside a value still starts a new line there (honest limit).
 
 ### Bare-name suggestions on symbol-handle `no_match` (Wayfinder)
 
@@ -1584,6 +1643,17 @@ store snapshot as the records: one store copy and one engine open per answer
 (Ledger, `docs/perf/query-symbol-baselines.md`). `eg query lifeline` now
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
+
+### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
+
+`eg query symbols <PATTERN>` used to list every commit version of every
+matching symbol over a `scan-history` store, deleted ones as if live, so the
+first row could cite a stale span. It now follows `eg query symbol`: HEAD-anchored
+by default (one HEAD row per live symbol), each removed match once after the live
+rows as a `status: "deleted"` row with the same `deletion` object, `--all-history`
+for the every-version union, `--at-head` to make the default explicit, and
+`corpus_mode` disclosed on every row. Identical on `--graph` and `--data-dir`.
+See `docs/cli/query.md` § `eg query symbols`.
 
 ### `eg query lifeline` (#96, #215)
 
@@ -2399,8 +2469,10 @@ similarity, or any `agent_memory:v<N>:` record whatever its kind (notably the
 verification evidence, NOT that its outcome was independently observed:
 `eg write verification --status pass` mints a `verification:v1:` `Verification`
 whose status comes straight from its caller, and the Claude Code / Antigravity
-transcript importers mint verification-domain records from what a transcript SAID
-a command did; only `eg capture-tests` parses an independent libtest artifact.
+transcript importers mint verification-domain `Verification` records from what a
+transcript SAID a test command did (their per-command `CommandRun`s are
+`agent_memory:v1:` since #591, so a transcript's `echo hello` can never close a
+criterion or back a claim); only `eg capture-tests` parses an independent libtest artifact.
 Rather than silently rank writers, every closing link discloses the
 `producer_kind` that wrote it (which does NOT fully discriminate —
 `eg capture-tests` and `eg write verification` both record `observation_writer`),
@@ -2476,6 +2548,23 @@ domain, node kind, edge vocabulary, importer, trust model, or schema version. Se
 
 ## Importers, daemon, store
 
+### `eg import-claude-code` command runs are agent memory (#591)
+
+`eg import-claude-code` mints one `CommandRun` per `Bash` tool call that has a
+result, under an `agent_memory:v1:` id (like the Codex, traj and Antigravity
+importers), never `verification:v1:`. A transcript `CommandRun` is the agent's
+own report that some command exited: before #591 it lived in the verification
+domain, so a zero exit from `echo hello` passed the trust gate's domain check and
+could certify the agent's own claim (`eg query memory --verified-only`,
+`agent_verified`, `eg query session` `verification_status: verified`). The
+`ToolCall` keeps its `PRODUCED_EVIDENCE` edge and `produced_evidence_id`; the
+daemon and ingest validators accept an `agent_memory:v1:` target for that label
+only when it is a `CommandRun`. A transcript test command (`cargo test`, …) still
+earns a pass only through the importer's separate verification-domain
+`Verification` record. The `CommandRun` ID changed, so a store holding an earlier
+import keeps the old verification-domain record until that session is forgotten
+(`eg forget`) or the store is rebuilt; re-import into a fresh store.
+
 ### `eg import github` review-state history (#336)
 
 `eg import github <owner>/<repo>` preserves review-state HISTORY so a dismissal
@@ -2512,6 +2601,37 @@ ETag entries), migrate-not-discard from v2/v3/v4. Deterministic, byte-stable,
 pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
+
+### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
+
+`eg refresh` appends the commits since the store's `HistoryReplayTip` to the
+history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
+(kept by a full-history `eg init` and by each catch-up) and ingesting only the
+lines the frontier lacks. The report's `history.status` is a stable code:
+`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
+caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
+A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
+replay. `--no-history` keeps the tree-only refresh. `failed` exits 1 after the
+tree refresh is written.
+
+`eg refresh --watch` polls `HEAD` plus the changed tracked files' status, size
+and mtime (read-only `git status`, untracked/ignored/store paths excluded) and
+runs one refresh once a change has settled for `--settle-polls` polls. A
+settled signature equal to the last refreshed one never refreshes again; a
+failed refresh forgets that baseline (it may have written) and retries after
+1, 2, 4, … polls, at most 32. Index-hidden (`assume-unchanged` /
+`skip-worktree`) source files are stat'ed too. The catch-up writes the new
+`HistoryReplayTip` last, so a partial failure is retried, never answered
+`current`. These rules are a
+pure state machine (`src/refresh_watch.rs`) model checked over every
+observation sequence of length 1..=7. Each refresh takes the write lease for
+that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
+`no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
+`watch_requires_repository_root` (a subdirectory scan walks untracked files
+the tracked-only probe cannot see).
+Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`. See
+`docs/cli/refresh.md` and ADR 0012.
 
 ### Rescan and refresh convergence (#553)
 
@@ -2664,6 +2784,29 @@ revisions in order and named records first (issue #515; "The data feeds"
 in `docs/cli/serve.md`); the GitHub feed shares that split. `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
+`POST /feed/spans?repo=<owner>/<name>` and `eg import span-rollups
+--repo` read `span-rollup/1` hourly span rollups (ADR
+spans-in-the-index): one `SpanSignature` per signature and one
+`SpanBucket` per signature and hour, in the `log` domain, with a
+log-scale latency histogram so percentiles merge across hours. The
+repository id is the one the code feed writes for the same pick. A bad
+line fails the whole batch. Trust class `runtime_observation`. See
+`docs/schema/span-rollup.md`.
+`resolve-frames` runs the frame ladder for each `SpanSignature` code location
+as frame 0, inside the repository of the span, at its revision when the store
+holds it (`pinned`), else HEAD-anchored (`revision_unpinned`); a span of an
+absent repository is `unresolved` (`repository_absent`). `blast_radius` runs
+the same ladder when it answers and adds span rows to `runtime`, each with a
+168-hour window that ends at the newest bucket hour in the store: count,
+errors, a fixed-point `error_rate` and `p95_us_at_most` from merged
+histograms (within a factor of two). See `docs/cli/resolve-frames.md` and
+`docs/cli/blast-radius.md`.
+`eg query hot-paths` lists span signatures by merged-histogram p95, error
+rate (compared as fractions) or count over a window that ends at the newest
+bucket hour, or compares two releases (`--range BASE..HEAD`), matching a
+HEAD signature to the BASE one that ran the same symbol. Typed absence:
+`no_spans` and `unknown_revision` exit 2; `no_resolved_spans` and
+`no_rows_in_window` are diagnostics. See `docs/cli/hot-paths.md`.
 On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds

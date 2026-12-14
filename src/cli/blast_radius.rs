@@ -312,11 +312,12 @@ fn render(records: &[GraphRecord], radius: &query::BlastRadius<'_>, depth: usize
     let task_count = radius.tasks.as_ref().map_or(0, Vec::len);
 
     let failures = &radius.failures;
-    let runtime: Vec<Value> = radius
+    let mut runtime: Vec<Value> = radius
         .runtime
         .iter()
         .map(|hit| {
             let mut row = node_handle(hit.signature);
+            row["source"] = json!("log");
             row["target_record_id"] = json!(hit.target_id);
             row["frame_resolution"] = json!(hit.frame_resolution.as_str());
             if let Some(frame_index) = hit.edge.frame_index() {
@@ -327,6 +328,7 @@ fn render(records: &[GraphRecord], radius: &query::BlastRadius<'_>, depth: usize
             row
         })
         .collect();
+    runtime.extend(radius.runtime_spans.iter().map(|hit| span_row(radius, hit)));
 
     let mut diagnostics: Vec<Value> = code
         .diagnostics
@@ -378,7 +380,8 @@ fn render(records: &[GraphRecord], radius: &query::BlastRadius<'_>, depth: usize
             "tasks": task_count,
             "runtime_failures": failures.runtime_failures.len(),
             "agent_failures": failures.agent_failures.len(),
-            "runtime": radius.runtime.len(),
+            "runtime": radius.runtime.len() + radius.runtime_spans.len(),
+            "runtime_spans": radius.runtime_spans.len(),
         },
         "code": {
             "direct_callers": leads(&code.direct_callers),
@@ -401,6 +404,34 @@ fn render(records: &[GraphRecord], radius: &query::BlastRadius<'_>, depth: usize
         "runtime": runtime,
         "diagnostics": diagnostics,
     })
+}
+
+/// One span row of the `runtime` section: the signature, where it resolves,
+/// and its window. Error rates and the p95 come from merged buckets.
+fn span_row(radius: &query::BlastRadius<'_>, hit: &query::BlastSpan<'_>) -> Value {
+    let mut row = node_handle(hit.signature);
+    row["source"] = json!("span");
+    row["target_record_id"] = json!(hit.target_id);
+    row["frame_resolution"] = json!(hit.frame_resolution.as_str());
+    row["frame_index"] = json!(0);
+    row["basis"] = json!(hit.basis.as_str());
+    row["at_commit"] = json!(hit.at_commit);
+    row["trust_class"] = json!("runtime_observation");
+    let window = &hit.window;
+    row["window"] = json!({
+        "end_hour": radius
+            .span_window_end
+            .map(|end| end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "hours": radius.span_window_hours,
+        "buckets": window.buckets,
+        "count": window.count,
+        "errors": window.errors,
+        "error_rate": query::rate_string(window.errors, window.count),
+        "p95_us_at_most": window.p95_at_most_us(),
+        "max_us": window.max_us,
+        "note": query::SPAN_PERCENTILE_NOTE,
+    });
+    row
 }
 
 #[cfg(test)]

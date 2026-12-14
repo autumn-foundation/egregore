@@ -13,7 +13,12 @@ so refresh cost tracks the edit, not the whole repository.
 
 ```
 eg refresh <repo_path> --data-dir <dir> [--cache <path>] [--format json|text] [--embed]
+           [--no-history]
+           [--watch [--poll-interval-ms N] [--settle-polls N] [--max-refreshes N]]
 ```
+
+`--watch` keeps the store current automatically until stopped; see
+[Auto-refresh (`--watch`)](#auto-refresh---watch).
 
 ---
 
@@ -101,7 +106,13 @@ and will not fix broken runtime state.
   "ingest_succeeded": 15,
   "ingest_failed": 0,
   "embed_status": "not_requested",
-  "freshness_after_refresh": "fresh"
+  "freshness_after_refresh": "fresh",
+  "history": {
+    "status": "advanced",
+    "tip": "<HEAD sha>",
+    "processed_commits": 2,
+    "records_written": 29
+  }
 }
 ```
 
@@ -123,6 +134,86 @@ touched. With a cache present this is always `0` (the per-file diff covers it).
 Before this, the first refresh after a bootstrap retired nothing: a file
 deleted, or a function renamed, before that refresh stayed live in every
 query forever.
+
+---
+
+## History catch-up
+
+When `HEAD` has moved past the commit the store's history was replayed to
+(its `HistoryReplayTip`), a refresh appends the new commits to the history
+as well, after the tree. It replays only `tip..HEAD` and ingests only the
+records the store does not already hold, so the cost tracks the new
+commits. A store caught up this way converges with a fresh `eg init` of the
+same tree (`eg init` then answers `already_current`, exit 3).
+
+To resume, the store keeps the last replay as a frontier at
+`<data-dir>/history-frontier.jsonl`. `eg init` writes it for a full-history
+replay (a windowed `--max-commits`/`--since`/`--from`/`--to` replay is not a
+frontier). It costs one more copy of the history graph on disk.
+
+`history.status` in the report says what happened:
+
+| Status | Meaning |
+|---|---|
+| `advanced` | New commits replayed from the frontier and ingested. |
+| `bootstrapped` | No usable frontier (an older store, or a deleted file): the full history replayed once and a frontier was kept. |
+| `current` | The store's history tip already is `HEAD`. |
+| `no_history` | The store holds no history for this repository (built by `scan` + `ingest`, or an unborn `HEAD`). Nothing is replayed. |
+| `diverged` | The tip is not an ancestor of `HEAD`: a branch switch, rebase or force push. Nothing is replayed; the store keeps the history it has, and returning to that line resumes. To replay the new line instead, delete the frontier and refresh. |
+| `skipped_encrypted_store` | An encrypted store keeps no plaintext frontier beside it, so its history is not caught up. |
+| `not_requested` | `--no-history` was passed. |
+| `head_unchanged` | `--watch` only: `HEAD` did not move since the last refresh. |
+| `failed` | The catch-up failed; `message` (one line, at most 400 characters) says where. The tree was still refreshed. The new history tip is written only after every other record, so the next refresh retries. `eg refresh` exits 1. |
+
+History replay reads committed Git objects only; the working tree, the
+index and `HEAD` are never changed.
+
+---
+
+## Auto-refresh (`--watch`)
+
+```sh
+eg refresh . --data-dir .egregore --watch
+```
+
+`--watch` keeps the store current until stopped. Every `--poll-interval-ms`
+(default 2000, at least 50) it reads a cheap signature of the repository:
+`HEAD`, plus the status, size and modification time of every changed
+tracked file. When the signature changes and then stays the same for
+`--settle-polls` polls (default 1), it runs one ordinary refresh. So a burst
+of saves, a checkout or a rebase refreshes once, at the end, and an edit
+reverted before it settles refreshes nothing.
+
+- **What counts.** Tracked files only, as the scanner reads them. Untracked
+  and ignored files, the data directory and the cache never trigger a
+  refresh. The probe runs `git status` read-only (`GIT_OPTIONAL_LOCKS=0`),
+  and also stats `assume-unchanged` / `skip-worktree` source files, whose
+  edits `git status` does not report.
+- **History.** A refresh whose settled `HEAD` moved catches history up (see
+  [History catch-up](#history-catch-up)); one whose `HEAD` did not reports
+  `head_unchanged`.
+- **Output.** One line per refresh on stdout: the compact JSON report with
+  `--format json`, or a one-line summary with `--format text`. A failed
+  probe or refresh prints `{"event":"probe_failed"|"refresh_failed","message":"…"}`
+  on the same stream, and the loop goes on.
+- **The write lease.** Each refresh takes the store's write lease for that
+  refresh only, so queries never wait on the watcher. When another writer
+  holds the lease, the refresh fails with `store_contended` and is retried
+  after 1, 2, 4, … polls, at most 32. A failed history catch-up is retried
+  the same way. A failed refresh may have written part of its work, so the
+  loop forgets what it last refreshed: whatever state settles next refreshes,
+  even one it had refreshed before.
+- **Stopping.** Ctrl-C (or SIGTERM on Unix) stops the loop after the
+  refresh in progress, never in the middle of a write. `--max-refreshes N`
+  exits 0 after N refreshes, for scripts and tests.
+- **Exit 2** before the loop starts, as one JSON line on stderr:
+  `no_prior_scan`, `repository_identity_mismatch` (also if it appears
+  later), `not_a_git_repository` (`--watch` needs a Git working tree) and
+  `watch_requires_repository_root`: a subdirectory scan walks untracked and
+  ignored files the probe cannot see, so `--watch` takes the repository root
+  only.
+
+`--embed` reloads the embedding model for each refresh.
 
 ---
 

@@ -12,7 +12,13 @@ use crate::error::Result;
 /// 8→9: issue #117 adds the optional `crate_attribution` field (owning Cargo
 /// package name + the repo-relative path of the owning `Cargo.toml`) on every
 /// path-bearing code-graph node. Additive and never an identity input.
-pub const SCHEMA_VERSION: u32 = 11;
+/// 11→12: `scan-history` writes per-commit deltas: a commit repeats only the
+/// records that changed since the commit replayed before it, and its `Commit`
+/// node carries a `history_delta` marker (base commit + retired IDs). A v11
+/// reader would read a delta graph as sparse snapshots and answer HEAD-anchored
+/// queries without the unchanged records, so the version gate makes it refuse
+/// instead.
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// `valid_time_source` of a current-tree node whose `valid_time` is the scan's
 /// own wall-clock instant (`docs/schema/temporal-selectors.md`).
@@ -698,6 +704,33 @@ pub struct HistoryReplayTipPayload {
     pub tip_committed_at: String,
 }
 
+/// Per-commit delta marker stamped on every `Commit` node a delta-encoded
+/// `eg scan-history` emits (issue #519 follow-up).
+///
+/// A delta-encoded history graph does not repeat a record at a commit when
+/// it is byte-identical (temporal provenance aside) to the record of the
+/// same ID at the commit replayed just before. The commit's state is
+/// rebuilt by applying the deltas in replay order: start from the state at
+/// `base_commit` (empty when `None`), drop every ID in `retired`, then put
+/// every record stamped with this commit in place of the records of the
+/// same ID. [`crate::history_delta::materialize`] does exactly that.
+///
+/// The fields carry only commit SHAs and stable record IDs, so the payload
+/// is redaction-exempt deterministic code-graph data, like
+/// [`HistoryReplayTipPayload`].
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HistoryDeltaPayload {
+    /// Full SHA of the commit replayed just before this one, whose state
+    /// this commit's delta applies to; `None` on the first replayed commit,
+    /// whose delta is its whole state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// Stable IDs present at `base_commit` and absent at this commit,
+    /// sorted and unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<String>,
+}
+
 /// Per-kind payload stamped on the four log-signature node kinds (issues
 /// #319 / #320).
 ///
@@ -722,6 +755,11 @@ pub enum LogPayload {
     LogEvent(LogEventPayload),
     /// An hourly occurrence-count bucket for a signature.
     LogOccurrenceBucket(LogOccurrenceBucketPayload),
+    /// A span signature: one instrumented code path of one service at one
+    /// revision (ADR `spans-in-the-index`).
+    SpanSignature(SpanSignaturePayload),
+    /// One hour of one span signature.
+    SpanBucket(SpanBucketPayload),
 }
 
 impl LogPayload {
@@ -740,8 +778,87 @@ impl LogPayload {
             Self::ErrorSignature(p) => &p.repository_id,
             Self::LogEvent(p) => &p.repository_id,
             Self::LogOccurrenceBucket(p) => &p.repository_id,
+            Self::SpanSignature(p) => &p.repository_id,
+            Self::SpanBucket(p) => &p.repository_id,
         }
     }
+}
+
+/// The code location of a span signature: a file and line, or a function
+/// name alone.
+#[derive(
+    schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(untagged)]
+pub enum SpanCode {
+    /// A repository-relative file and a 1-based line.
+    Line {
+        /// Repository-relative path, as the span names it.
+        path: String,
+        /// 1-based line.
+        line: u32,
+    },
+    /// A function name with no file.
+    Function {
+        /// The function name, as the span names it.
+        function: String,
+    },
+}
+
+/// Payload for a `SpanSignature` node.
+///
+/// Identity inputs: `repository_id`, `service`, `revision`, `name`, `code`.
+/// The rest is non-identity and moves with each bucket.
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpanSignaturePayload {
+    /// Stable `Repository` record ID that the feed names, or empty for a
+    /// service whose repository is not in the store (`repository_absent`).
+    #[serde(default)]
+    pub repository_id: String,
+    /// The `service.name` of the spans.
+    pub service: String,
+    /// The 40-hex commit of the build, or absent when unpinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The templated span name.
+    pub name: String,
+    /// The code location, when the spans carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<SpanCode>,
+}
+
+/// Payload for a `SpanBucket` node: one hour of one span signature.
+///
+/// Identity inputs: `signature_id`, `hour`. A later line for the same key
+/// writes a new version.
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpanBucketPayload {
+    /// Stable `Repository` record ID, as on the signature.
+    #[serde(default)]
+    pub repository_id: String,
+    /// Stable `span:v1:` handle to the owning `SpanSignature`.
+    pub signature_id: String,
+    /// RFC 3339 UTC start of the hour.
+    pub hour: String,
+    /// Spans in the hour.
+    pub count: u64,
+    /// Failed spans in the hour.
+    pub errors: u64,
+    /// Sorted error kinds.
+    pub error_kinds: Vec<String>,
+    /// Exact p50 of the hour, in microseconds.
+    pub p50_us: u64,
+    /// Exact p95 of the hour, in microseconds.
+    pub p95_us: u64,
+    /// Exact max of the hour, in microseconds.
+    pub max_us: u64,
+    /// Sorted `[index, count]` pairs of the log-scale histogram. Index 0
+    /// holds `[0, 2)` microseconds and index `i` holds `[2^i, 2^(i+1))`.
+    pub histogram: Vec<(u8, u64)>,
+    /// Up to three exemplar trace ids.
+    pub exemplars: Vec<String>,
+    /// Up to sixteen sorted agent names.
+    pub agents: Vec<String>,
 }
 
 /// Payload for a `LogSource` node: the captured log artifact identity.
@@ -1101,8 +1218,13 @@ impl UserContextFields {
 /// edges through one field:
 ///
 /// - `resolved` — the call site's name (plus any syntactic path/receiver
-///   narrowing) matched exactly one in-repo definition.
-/// - `ambiguous` — the name matched two or more in-repo definitions; an edge
+///   narrowing) matched exactly one in-repo definition, and the call site
+///   pins its callee to in-repo code: a bare or path call, a `self.m()`
+///   call, or a receiver whose type is provably a unique local type or a
+///   local trait declaring the method (issue #589).
+/// - `ambiguous` — the name matched two or more in-repo definitions, or one
+///   in-repo method behind a receiver of unproven type (`s.as_bytes()`,
+///   which may be a method of a type outside the graph, issue #589); an edge
 ///   is emitted to every candidate, each labeled `ambiguous`.
 /// - `unresolved` — no in-repo definition matched; the edge targets a
 ///   `Diagnostic` node recording the callee, never an invented symbol.
@@ -1122,9 +1244,11 @@ impl UserContextFields {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CallResolution {
-    /// Exactly one in-repo definition matched the call site.
+    /// Exactly one in-repo definition matched a call site that pins its
+    /// callee to in-repo code.
     Resolved,
-    /// Two or more in-repo definitions matched; all candidates carry edges.
+    /// Two or more in-repo definitions matched, or one matched behind a
+    /// receiver of unproven type (issue #589); all candidates carry edges.
     Ambiguous,
     /// No in-repo definition matched; the target is a `Diagnostic` marker.
     Unresolved,
@@ -1536,6 +1660,11 @@ pub enum GraphRecord {
         /// resume bases.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history_replay_tip: Option<Box<HistoryReplayTipPayload>>,
+        /// Per-commit delta marker on the `Commit` nodes of a delta-encoded
+        /// `scan-history` graph; absent on all other kinds and on graphs
+        /// that repeat the whole tree at every commit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_delta: Option<Box<HistoryDeltaPayload>>,
         /// Embedding-model identity for the semantic `EmbeddingModel` node that
         /// records which model produced a store's queryable vector index (issue
         /// #104); absent on all other kinds and on stores embedded before
@@ -2171,6 +2300,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -2310,6 +2440,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -2448,6 +2579,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -2591,6 +2723,7 @@ impl GraphRecord {
             scan_coverage: None,
             history_replay_window: None,
             history_replay_tip: None,
+            history_delta: None,
             embedding_model: None,
             user_context: UserContextFields::empty(),
             producer: None,
@@ -3443,6 +3576,26 @@ impl GraphRecord {
         }
     }
 
+    /// Stamps a [`HistoryDeltaPayload`] on a `Commit` node. No-op on
+    /// non-node records.
+    #[must_use]
+    pub fn with_history_delta(mut self, payload: HistoryDeltaPayload) -> Self {
+        if let Self::Node { history_delta, .. } = &mut self {
+            *history_delta = Some(Box::new(payload));
+        }
+        self
+    }
+
+    /// Returns the per-commit delta marker when this record is a `Commit`
+    /// node of a delta-encoded history graph; `None` otherwise.
+    #[must_use]
+    pub fn history_delta(&self) -> Option<&HistoryDeltaPayload> {
+        match self {
+            Self::Node { history_delta, .. } => history_delta.as_deref(),
+            Self::Edge { .. } | Self::Tombstone { .. } => None,
+        }
+    }
+
     /// Stamps the queryable vector index's [`EmbeddingModel`] identity on an
     /// `EmbeddingModel` node (issue #104). No-op on non-node records.
     #[must_use]
@@ -4098,6 +4251,11 @@ pub enum NodeKind {
     LogEvent,
     /// An hourly occurrence-count bucket aggregating a signature over time.
     LogOccurrenceBucket,
+    // ── Span node kinds (docs/schema/span-rollup.md, ADR spans-in-the-index) ─
+    /// One instrumented code path of one service at one revision.
+    SpanSignature,
+    /// One hour of one span signature: counts, errors and latency.
+    SpanBucket,
 }
 
 impl NodeKind {
@@ -4112,7 +4270,7 @@ impl NodeKind {
     /// macro regenerates from the enum definition itself. Adding a variant
     /// without listing it here fails that test. (A guard that merely iterated
     /// this array would be circular and could not fail.)
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 70] = [
         Self::Repository,
         Self::File,
         Self::Module,
@@ -4181,6 +4339,8 @@ impl NodeKind {
         Self::ErrorSignature,
         Self::LogEvent,
         Self::LogOccurrenceBucket,
+        Self::SpanSignature,
+        Self::SpanBucket,
     ];
 
     /// Returns the serialized node kind.
@@ -4255,6 +4415,8 @@ impl NodeKind {
             Self::ErrorSignature => "ErrorSignature",
             Self::LogEvent => "LogEvent",
             Self::LogOccurrenceBucket => "LogOccurrenceBucket",
+            Self::SpanSignature => "SpanSignature",
+            Self::SpanBucket => "SpanBucket",
         }
     }
 }
