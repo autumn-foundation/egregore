@@ -418,6 +418,10 @@ pub(crate) struct RefreshReport {
     /// `eg init` or `eg scan` + `eg ingest`, or a deleted cache). Always 0
     /// when a cache was present: the per-file diff covers those.
     cold_cache_retired_records: usize,
+    /// HEAD-stamped history records retired because the working tree no
+    /// longer has them: a commit the history catch-up (or a cold refresh)
+    /// found added them, and an uncommitted edit removed them again.
+    head_stale_retired_records: usize,
     /// Total records submitted to the ingest adapter.
     ingest_attempted: usize,
     /// Records successfully written.
@@ -686,29 +690,87 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
+    // Retire what the working tree no longer has. A cold cache has no
+    // previous per-file record sets to diff against, so the store supplies
+    // that diff (`cold_refresh_stale_tombstones`).
     let mut cold_cache_retired_records = 0;
-    if cold_cache {
-        let repository_id = records.iter().find_map(|record| match record {
+    let mut cold_store_ids: Option<std::collections::HashSet<String>> = None;
+    let repository_id = records.iter().find_map(|record| match record {
+        GraphRecord::Node {
+            id,
+            kind: NodeKind::Repository,
+            ..
+        } => Some(id.clone()),
+        _ => None,
+    });
+    let transaction_time = chrono::Utc::now().to_rfc3339();
+    if cold_cache && let Some(repository_id) = &repository_id {
+        let store_records = sink
+            .read_all_records()
+            .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
+        let retired = crate::incremental::cold_refresh_stale_tombstones(
+            &store_records,
+            &records,
+            repository_id,
+            &transaction_time,
+        );
+        cold_cache_retired_records = retired.len();
+        records.extend(retired);
+        cold_store_ids = Some(
+            store_records
+                .iter()
+                .map(|record| record.id().to_owned())
+                .collect(),
+        );
+    }
+
+    // A history record stamped at HEAD that an uncommitted edit removed was
+    // in no file cache, so nothing above retires it, and the HEAD-anchored
+    // view would answer it live (`head_stale_tombstones`). Only a dirty tree
+    // can lack a HEAD record, and only a catch-up that wrote history (or a
+    // cold refresh, over what the store holds) can have just stamped one.
+    let tree_dirty = records.iter().any(|record| {
+        matches!(
+            record,
             GraphRecord::Node {
-                id,
                 kind: NodeKind::Repository,
+                source_snapshot: Some(snapshot),
                 ..
-            } => Some(id.clone()),
-            _ => None,
-        });
-        if let Some(repository_id) = repository_id {
-            let store_records = sink
-                .read_all_records()
-                .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
-            let retired = crate::incremental::cold_refresh_stale_tombstones(
-                &store_records,
-                &records,
-                &repository_id,
-                &chrono::Utc::now().to_rfc3339(),
-            );
-            cold_cache_retired_records = retired.len();
-            records.extend(retired);
-        }
+            } if snapshot.dirty
+        )
+    });
+    let history_wrote = matches!(
+        history.status,
+        crate::cli::refresh_history::HISTORY_ADVANCED
+            | crate::cli::refresh_history::HISTORY_BOOTSTRAPPED
+    );
+    let mut head_stale_retired_records = 0;
+    if tree_dirty && (history_wrote || cold_store_ids.is_some()) {
+        let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
+            .context("failed to replay the HEAD commit")?;
+        let already: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let retired_at_head: Vec<GraphRecord> =
+            crate::incremental::head_stale_tombstones(&head_state, &records, &transaction_time)
+                .into_iter()
+                .filter(|record| match record {
+                    GraphRecord::Tombstone { deleted_id, .. } => {
+                        !already.contains(deleted_id)
+                            && (history_wrote
+                                || cold_store_ids
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(deleted_id)))
+                    }
+                    _ => true,
+                })
+                .collect();
+        head_stale_retired_records = retired_at_head.len();
+        records.extend(retired_at_head);
     }
 
     let ingest_report = ingest_records(&records, &mut sink);
@@ -764,6 +826,7 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
         tombstoned_files,
         tombstoned_count,
         cold_cache_retired_records,
+        head_stale_retired_records,
         ingest_attempted: ingest_report.attempted,
         ingest_succeeded: ingest_report.succeeded,
         ingest_failed: ingest_report.failed,
@@ -796,6 +859,10 @@ pub(crate) fn print_refresh_report(
             println!(
                 "cold_cache_retired_records: {}",
                 refresh_report.cold_cache_retired_records
+            );
+            println!(
+                "head_stale_retired_records: {}",
+                refresh_report.head_stale_retired_records
             );
             println!("attempted: {}", refresh_report.ingest_attempted);
             println!("succeeded: {}", refresh_report.ingest_succeeded);

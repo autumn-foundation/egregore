@@ -489,7 +489,21 @@ fn run_tree_ingest_stage(
     // default — the in-process equivalent of
     // `eg ingest <tree> --adapter embedded --data-dir <dir> --embed`.
     eprintln!("init: ingesting repository tree…");
-    match ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan) {
+    let history_ingested = stages
+        .iter()
+        .any(|stage| stage.name == "ingest_history" && stage.status == StageStatus::Completed);
+    let retired = if history_ingested {
+        retire_head_stale_into_tree(
+            tree_jsonl,
+            &args.repo_path,
+            args.repo_id_override.as_deref(),
+        )
+    } else {
+        Ok(0)
+    };
+    let ingested =
+        retired.and_then(|_| ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan));
+    match ingested {
         Ok(outcome) => {
             stages.push(StageReport::completed_ingest(
                 "ingest_tree",
@@ -520,6 +534,61 @@ fn run_tree_ingest_stage(
         }
     }
     Ok(())
+}
+
+/// Appends to the tree batch a tombstone for every record the history batch
+/// stamped at HEAD that the scanned working tree no longer has (a symbol or
+/// file a commit added and an uncommitted edit removed), so the HEAD-anchored
+/// view answers the working tree. See
+/// [`crate::incremental::head_stale_tombstones`]; `eg refresh` applies the
+/// same rule. A clean tree equals HEAD, so only a dirty one is checked (and
+/// pays a one-commit replay of HEAD; never a read of the stored history).
+/// Answers how many tombstones were appended.
+#[cfg(feature = "embedded-aletheiadb")]
+fn retire_head_stale_into_tree(
+    tree_jsonl: &Path,
+    repo_path: &Path,
+    repo_id_override: Option<&str>,
+) -> Result<usize> {
+    use std::io::Write as _;
+    let jsonl = fs::read_to_string(tree_jsonl)
+        .with_context(|| format!("failed to read graph JSONL from {}", tree_jsonl.display()))?;
+    let tree_records = records_from_jsonl(&jsonl).context("failed to parse graph JSONL")?;
+    let tree_dirty = tree_records.iter().any(|record| {
+        matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Repository,
+                source_snapshot: Some(snapshot),
+                ..
+            } if snapshot.dirty
+        )
+    });
+    if !tree_dirty {
+        return Ok(0);
+    }
+    let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
+        .context("failed to replay the HEAD commit")?;
+    let tombstones = crate::incremental::head_stale_tombstones(
+        &head_state,
+        &tree_records,
+        &chrono::Utc::now().to_rfc3339(),
+    );
+    if tombstones.is_empty() {
+        return Ok(0);
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(tree_jsonl)
+        .with_context(|| format!("failed to open {}", tree_jsonl.display()))?;
+    if !jsonl.is_empty() && !jsonl.ends_with('\n') {
+        writeln!(file).context("failed to extend the tree batch")?;
+    }
+    for tombstone in &tombstones {
+        let line = serde_json::to_string(tombstone).context("failed to serialize tombstone")?;
+        writeln!(file, "{line}").context("failed to extend the tree batch")?;
+    }
+    Ok(tombstones.len())
 }
 
 /// Converges to a no-op when the store already reflects this working tree,
