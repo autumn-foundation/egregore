@@ -2534,8 +2534,17 @@ pub fn cross_file_implements_records(
 /// that belong to different crate roots in one package (`src/lib.rs` +
 /// `src/bin/tool.rs`), so a lib impl of a root `T` resolves to the LIBRARY `T`
 /// and never pools with a binary crate's same-named `T`.
+/// One [`ImplTargetIndex`] entry: its `(crate_root, qualified)` key and facts.
+type ImplTargetEntry<'index, 'facts> =
+    ((&'facts str, &'facts str), &'index [&'facts ImplTargetFact]);
+
 struct ImplTargetIndex<'facts> {
     by_qualified: BTreeMap<(&'facts str, &'facts str), Vec<&'facts ImplTargetFact>>,
+    /// The `by_qualified` keys grouped by the qualified name's trailing
+    /// segment, each list in `by_qualified` order. Leaf lookups
+    /// ([`Self::with_leaf`]) run once per call site, so a scan of the whole
+    /// index there made cross-file resolution quadratic in repository size.
+    by_leaf: BTreeMap<&'facts str, Vec<(&'facts str, &'facts str)>>,
 }
 
 impl<'facts> ImplTargetIndex<'facts> {
@@ -2553,7 +2562,37 @@ impl<'facts> ImplTargetIndex<'facts> {
             candidates.sort_by(|a, b| a.id.cmp(&b.id));
             candidates.dedup_by(|a, b| a.id == b.id);
         }
-        Self { by_qualified }
+        let mut by_leaf: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for &(root, qualified) in by_qualified.keys() {
+            by_leaf
+                .entry(qualified_leaf(qualified))
+                .or_default()
+                .push((root, qualified));
+        }
+        Self {
+            by_qualified,
+            by_leaf,
+        }
+    }
+
+    /// Every `((crate_root, qualified), facts)` entry whose qualified name's
+    /// trailing segment is exactly `leaf`, in `by_qualified` iteration order.
+    ///
+    /// Equivalent to filtering `by_qualified` on
+    /// `qualified_leaf(qualified) == leaf`, without visiting the other entries.
+    fn with_leaf<'index>(
+        &'index self,
+        leaf: &str,
+    ) -> impl Iterator<Item = ImplTargetEntry<'index, 'facts>> + 'index {
+        self.by_leaf
+            .get(leaf)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| {
+                self.by_qualified
+                    .get(key)
+                    .map(|facts| (*key, facts.as_slice()))
+            })
     }
 
     /// Resolves a pending impl's trait path to a UNIQUE target, or `None` when
@@ -2773,9 +2812,20 @@ impl<'facts> ImplTargetIndex<'facts> {
         segments: &[String],
     ) -> Option<&'facts ImplTargetFact> {
         let mut matched: Vec<&ImplTargetFact> = Vec::new();
-        for ((root, qualified), facts) in &self.by_qualified {
+        // A non-empty suffix pins the trailing segment, so only that leaf's
+        // entries can match; an empty suffix matches every entry.
+        let entries: Box<dyn Iterator<Item = ImplTargetEntry<'_, 'facts>> + '_> =
+            match segments.last() {
+                Some(leaf) => Box::new(self.with_leaf(leaf)),
+                None => Box::new(
+                    self.by_qualified
+                        .iter()
+                        .map(|(key, facts)| (*key, facts.as_slice())),
+                ),
+            };
+        for ((root, qualified), facts) in entries {
             if let Some(want) = target_root
-                && *root != want
+                && root != want
             {
                 continue;
             }
@@ -2808,6 +2858,12 @@ fn is_constructible_kind(symbol_kind: &str) -> bool {
 /// `true` when `qualified`'s `::`-separated segments end with `suffix`
 /// (segment-aware suffix match), so a bare `Deal` matches `Deal` and
 /// `m::Deal`, and `m::Deal` matches `a::m::Deal` but never `mm::Deal`.
+/// The trailing `::` segment of a qualified name (the whole name when it has
+/// no `::`).
+fn qualified_leaf(qualified: &str) -> &str {
+    qualified.rsplit("::").next().unwrap_or(qualified)
+}
+
 fn qualified_ends_with(qualified: &str, suffix: &[String]) -> bool {
     let full: Vec<&str> = qualified.split("::").collect();
     if suffix.len() > full.len() {
@@ -3631,12 +3687,8 @@ impl<'facts> DefinitionIndex<'facts> {
         }
         // (qualified name) -> whether that name is a non-trait impl-target type.
         let mut matched: BTreeMap<&str, bool> = BTreeMap::new();
-        for ((root, qualified), facts) in &self.impl_index.by_qualified {
-            if *root != crate_root {
-                continue;
-            }
-            let def_leaf = qualified.rsplit("::").next().unwrap_or(qualified);
-            if def_leaf != leaf {
+        for ((root, qualified), facts) in self.impl_index.with_leaf(leaf) {
+            if root != crate_root {
                 continue;
             }
             if !facts
@@ -3682,12 +3734,8 @@ impl<'facts> DefinitionIndex<'facts> {
             return None;
         }
         let mut matched: Option<&str> = None;
-        for ((root, qualified), facts) in &self.impl_index.by_qualified {
-            if *root != crate_root {
-                continue;
-            }
-            let def_leaf = qualified.rsplit("::").next().unwrap_or(qualified);
-            if def_leaf != leaf {
+        for ((root, qualified), facts) in self.impl_index.with_leaf(leaf) {
+            if root != crate_root {
                 continue;
             }
             if !facts.iter().any(|fact| fact.symbol_kind == "trait") {
@@ -5349,6 +5397,46 @@ mod tests {
             module_path: module.iter().map(|s| (*s).to_owned()).collect(),
             symbol_kind: kind.to_owned(),
         }
+    }
+
+    /// The leaf index is a pure accelerator: for every leaf it must yield
+    /// exactly the `by_qualified` entries a full filtered scan would, in the
+    /// same order (resolution picks by uniqueness and iteration order).
+    #[test]
+    fn impl_target_leaf_index_matches_a_full_filtered_scan() {
+        let mut facts_by_file = BTreeMap::new();
+        facts_by_file.insert(
+            "src/lib.rs".to_owned(),
+            FileFacts {
+                impl_targets: vec![
+                    impl_target("t1", "Store", &[], "struct"),
+                    impl_target("t2", "a::Store", &["a"], "trait"),
+                    impl_target("t3", "a::b::Store", &["a", "b"], "enum"),
+                    impl_target("t4", "a::Other", &["a"], "struct"),
+                    impl_target_in("t5", "Store", &[], "struct", "bin/tool"),
+                    // Same qualified name twice: one entry, deduped facts.
+                    impl_target("t1", "Store", &[], "struct"),
+                ],
+                ..FileFacts::default()
+            },
+        );
+        let index = ImplTargetIndex::build(&facts_by_file);
+        for leaf in ["Store", "Other", "Missing", ""] {
+            let fast: Vec<_> = index
+                .with_leaf(leaf)
+                .map(|(key, facts)| (key, facts.iter().map(|f| f.id.clone()).collect::<Vec<_>>()))
+                .collect();
+            let slow: Vec<_> = index
+                .by_qualified
+                .iter()
+                .filter(|((_, qualified), _)| qualified_leaf(qualified) == leaf)
+                .map(|(key, facts)| (*key, facts.iter().map(|f| f.id.clone()).collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(fast, slow, "leaf {leaf:?}");
+        }
+        assert_eq!(index.with_leaf("Store").count(), 4);
+        assert_eq!(qualified_leaf("a::b::Store"), "Store");
+        assert_eq!(qualified_leaf("Store"), "Store");
     }
 
     fn pending_impl(source_id: &str, trait_path: &str, module: &[&str]) -> PendingImplFact {
