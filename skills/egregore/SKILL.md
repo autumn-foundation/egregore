@@ -111,7 +111,7 @@ daemon::check_query_budget score=0.2522 @ src/daemon.rs:1469
 | See what changed most between commits | `query drift` |
 | Pin a query to a specific commit | Add `--at <sha>` to any structural query |
 
-**Structural queries** are best when you know the name. Use fully-qualified Rust paths (`module::Type::method`), not just the short name.
+**Structural queries** are best when you know the name. Use fully-qualified Rust paths (`module::Type::method`), not just the short name. If you pass a short name, a `no_match` answer lists the qualified names it could mean under `error.suggestions`; re-run with one of them.
 
 **Semantic queries** are best when you know the concept but not the name, or when you're exploring an unfamiliar codebase. Phrase queries as descriptions of what the code *does*, not what it *is*.
 

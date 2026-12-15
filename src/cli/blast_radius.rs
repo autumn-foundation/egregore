@@ -140,14 +140,13 @@ fn handle_payload(
         } else {
             "no_match"
         };
-        return (
-            error(
-                code,
-                "handle resolves to no live record",
-                &json!({ "handle": handle }),
-            ),
-            2,
+        let mut envelope = error(
+            code,
+            "handle resolves to no live record",
+            &json!({ "handle": handle }),
         );
+        super::add_name_suggestions(&mut envelope, records, handle, index, options.repo_scope);
+        return (envelope, 2);
     }
     let radius = query::blast_radius(records, &target, options.depth, index, options.repo_scope);
     let mut payload = render(records, &radius, options.depth);

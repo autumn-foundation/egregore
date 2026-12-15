@@ -196,10 +196,11 @@ fn resolve_path_endpoint(
         } else {
             "no_match"
         };
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "ok": false,
             "error": { "code": code, "endpoint": endpoint, "handle": handle },
         });
+        add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
         println!(
             "{}",
             serde_json::to_string(&envelope).expect("envelope serializes")

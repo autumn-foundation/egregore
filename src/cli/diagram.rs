@@ -456,10 +456,11 @@ fn resolve_diagram_anchor_id(
         } else {
             "no_match"
         };
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "ok": false,
             "error": { "code": code, "handle": handle },
         });
+        add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
         println!("{envelope}");
         std::process::exit(2);
     }
