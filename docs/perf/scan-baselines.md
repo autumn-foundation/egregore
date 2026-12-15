@@ -327,3 +327,26 @@ DHAT on ripgrep ×10: allocs 18,453,090 → 17,239,755 (−6.58%), bytes
 696,391,838 (+17.9%): the memo holds one tree's cross-file records (about
 28k CALLS edges at ripgrep HEAD) next to the commit being replayed. It is
 still bounded by one tree, as #519 requires.
+
+## `eg scan`: baseline before gating secret detection on one anchor pass
+
+Trunk `b474492`, same harness (plain `eg scan`), fresh container. Every
+code-graph text field (`summary`, `signature`, `doc`) goes through
+`redaction::detect_secret_span`, which runs eight detectors in priority order.
+Between them they make about 30 full-text substring searches (5 SSH markers,
+7 database schemes, 2 cloud prefixes, `whsec_`, `eyJ` and 4 cookie prefixes,
+9 token prefixes and `bearer `) and two whole-text ASCII-lowercase copies, on
+every field, although almost no source text contains any of those anchors.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep | 47,427 | 8,815,119,170 | 4,085,267 | 1,904,021,085 | 445,522,864 | `eb2a7daf…b937` |
+| serde_json | 11,864 | 3,182,740,760 | | | | `48f5b000…bfc2` |
+
+Where the cost goes (ripgrep, inclusive Ir): Rust extraction walk 90.5%
+(Tree-sitter parse 22.8%, `collect_call_sites` 23.3%, `scan_body_binders`
+15.1%, `emit_reference_edges` 7.6%, `reference_text` 4.4%,
+`syntax_depth_exceeds` 3.4%), `redact_code_graph` 6.82% of which
+`detect_secret_span` 6.79% (14,411 calls; 80% of it inlined `str::find`
+searching), `Graph::to_jsonl` 6.8%, `cross_file_call_records` 6.5%.
+serde_json: `detect_secret_span` 8.26%.
