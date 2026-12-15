@@ -1318,6 +1318,8 @@ mod tests {
             "error: API_KEY=envSecretValue01 then GET /v1?api_key=querySecretValue02",
             "error: API_KEY=envSecretValue01 then ghp_abcdefghijklmnopqrstuvwxyz0123",
             "error: mail ops@example.com then x-api-key: querySecretValue02",
+            "error: x-api-key: envSecretValue01 then ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "error: sid=envSecretValue01 then eyJhbGciOiJIUzI1NiJ9querySecretValue02",
         ] {
             let (out, count) = redact_verifier_output(text);
             for secret in [

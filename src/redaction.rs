@@ -1363,33 +1363,57 @@ fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Detects the span (class, start byte offset, and length) of the first secret in `value`.
+/// Detects the span (class, start byte offset, and length) of the EARLIEST secret
+/// in `value`.
+///
+/// Every detector runs and the match with the smallest start offset wins; a tie
+/// goes to the higher-priority class (the order below). Returning the earliest
+/// match, not the first class's match, is what makes a forward-only caller safe:
+/// `proof_capture::redact_verifier_output` copies everything before the returned
+/// span verbatim, so a class-priority pick that lay after an earlier secret let
+/// that earlier secret through (Codex review on #620).
 #[must_use]
 pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
-    find_ssh_private_key_span(value)
-        .map(|(start, len)| (SecretClass::SshPrivateKey, start, len))
-        .or_else(|| {
-            find_database_url_span(value).map(|(start, len)| (SecretClass::DatabaseUrl, start, len))
-        })
-        .or_else(|| {
-            find_cloud_credential_span(value)
-                .map(|(start, len)| (SecretClass::CloudCredential, start, len))
-        })
-        .or_else(|| {
-            find_webhook_secret_span(value)
-                .map(|(start, len)| (SecretClass::WebhookSecret, start, len))
-        })
-        .or_else(|| {
-            find_session_cookie_span(value)
-                .map(|(start, len)| (SecretClass::SessionCookie, start, len))
-        })
-        .or_else(|| {
-            find_api_token_span(value).map(|(start, len)| (SecretClass::ApiToken, start, len))
-        })
-        .or_else(|| find_email_span(value).map(|(start, len)| (SecretClass::Email, start, len)))
-        .or_else(|| {
-            find_env_secret_span(value).map(|(start, len)| (SecretClass::EnvSecret, start, len))
-        })
+    // `min_by_key` keeps the FIRST of equal keys, so a tie stays with the
+    // higher-priority class listed earlier.
+    let earliest_per_detector = |text: &str| {
+        detector_matches(text)
+            .into_iter()
+            .flatten()
+            .min_by_key(|(_, start, _)| *start)
+    };
+    let mut best = earliest_per_detector(value)?;
+    // A detector with several patterns returns its first PATTERN's match, which
+    // can lie after another of its own matches (`ghp_…` found before an earlier
+    // `x-api-key: …`). Re-scan the text before the pick until nothing precedes
+    // it; the start strictly decreases, so this terminates.
+    while let Some(prior) = earliest_per_detector(&value[..best.1]) {
+        best = prior;
+    }
+    // The prefix scan may have cut a match that runs past the old pick; widen it
+    // to its full extent in the whole text.
+    if let Some((class, 0, len)) = earliest_per_detector(&value[best.1..]) {
+        best = (class, best.1, len);
+    }
+    Some(best)
+}
+
+/// Each detector's own first match in `value`, in class-priority order.
+fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
+    [
+        find_ssh_private_key_span(value)
+            .map(|(start, len)| (SecretClass::SshPrivateKey, start, len)),
+        find_database_url_span(value).map(|(start, len)| (SecretClass::DatabaseUrl, start, len)),
+        find_cloud_credential_span(value)
+            .map(|(start, len)| (SecretClass::CloudCredential, start, len)),
+        find_webhook_secret_span(value)
+            .map(|(start, len)| (SecretClass::WebhookSecret, start, len)),
+        find_session_cookie_span(value)
+            .map(|(start, len)| (SecretClass::SessionCookie, start, len)),
+        find_api_token_span(value).map(|(start, len)| (SecretClass::ApiToken, start, len)),
+        find_email_span(value).map(|(start, len)| (SecretClass::Email, start, len)),
+        find_env_secret_span(value).map(|(start, len)| (SecretClass::EnvSecret, start, len)),
+    ]
 }
 
 /// Redacts all secrets in `value` by replacing them with `placeholder`.
