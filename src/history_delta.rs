@@ -31,7 +31,10 @@
 //! removed; the replay stamps every record of a commit with that commit's
 //! temporal metadata, so nothing else varies between two identical records.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use crate::ir::{EdgeLabel, GraphRecord, HistoryDeltaPayload, NodeKind, TemporalMetadata};
 
@@ -810,6 +813,246 @@ fn materialize_indexed(records: Vec<GraphRecord>) -> Vec<(usize, GraphRecord)> {
     output
 }
 
+/// The `git_commit` of the placeholder [`TemporalMetadata`] a record is
+/// serialized with to find where its `temporal` field sits in its line. The
+/// NUL bytes are escaped as `\u0000` in JSON, so a commit SHA (hex) or any
+/// other structural text never spells the placeholder's serialization.
+const SPLICE_COMMIT: &str = "\u{0}egregore-line-splice\u{0}";
+
+/// The placeholder temporal metadata [`SPLICE_COMMIT`] names.
+fn splice_temporal() -> TemporalMetadata {
+    TemporalMetadata {
+        git_commit: SPLICE_COMMIT.to_owned(),
+        git_parent_commits: Vec::new(),
+        valid_time: String::new(),
+        author_time: None,
+        observed_at: String::new(),
+        valid_time_source: None,
+    }
+}
+
+/// A stored record's serialized line, cut around its `temporal` value.
+enum LineSplit {
+    /// `prefix + json(temporal) + suffix` is the line of every copy rebuilt
+    /// from the record, whatever temporal metadata the copy carries.
+    Around { prefix: String, suffix: String },
+    /// The record has no temporal slot (a tombstone), or the placeholder
+    /// did not occur exactly once: each copy is serialized whole.
+    Whole,
+}
+
+/// The sort key of one materialized record: exactly its serialized line,
+/// built from shared pieces where it can be.
+enum LineKey {
+    /// The line is `prefix + temporal + suffix` of the stored record at
+    /// `origin` and the serialized temporal metadata numbered `temporal`.
+    Spliced { origin: usize, temporal: usize },
+    /// The full serialized line.
+    Whole(String),
+}
+
+/// Builds [`LineKey`]s for materialized records without serializing every
+/// rebuilt copy.
+///
+/// `materialize_indexed` emits each routed record once per commit as a clone
+/// of the stored record with only its `temporal` field replaced. The
+/// compact JSON serializer writes each field independently of the others, so
+/// a copy's line is the stored record's line with the temporal value
+/// swapped: this serializes each stored record once (with a placeholder
+/// temporal value, cut out again) and each distinct temporal value once,
+/// instead of serializing every copy. The keys compare exactly as the
+/// serialized lines do ([`LineKeys::compare`]).
+#[derive(Default)]
+struct LineKeys {
+    /// The cut line of each stored record, by origin index, once computed.
+    splits: Vec<Option<LineSplit>>,
+    /// Serialized temporal metadata, numbered.
+    temporals: Vec<String>,
+    /// Temporal values already numbered, grouped by commit SHA.
+    temporal_ids: HashMap<String, Vec<(TemporalMetadata, usize)>>,
+    /// The placeholder temporal value's serialization.
+    splice_json: String,
+}
+
+impl LineKeys {
+    fn new(stored: usize) -> Self {
+        let mut splits = Vec::new();
+        splits.resize_with(stored, || None);
+        Self {
+            splits,
+            splice_json: serde_json::to_string(&splice_temporal()).unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// The key of `record`, a copy rebuilt from the stored record at
+    /// `origin` (equal to it in every field but `temporal`).
+    fn key(&mut self, origin: usize, record: &mut GraphRecord) -> LineKey {
+        if record_temporal(record).is_none() {
+            return LineKey::Whole(serialized_line(record));
+        }
+        if self.splits.len() <= origin {
+            self.splits.resize_with(origin + 1, || None);
+        }
+        if self.splits[origin].is_none() {
+            self.splits[origin] = Some(self.split(record));
+        }
+        if matches!(self.splits[origin], Some(LineSplit::Whole)) {
+            return LineKey::Whole(serialized_line(record));
+        }
+        record_temporal(record).map_or_else(
+            || LineKey::Whole(serialized_line(record)),
+            |temporal| LineKey::Spliced {
+                origin,
+                temporal: self.temporal_id(temporal),
+            },
+        )
+    }
+
+    /// Cuts `record`'s line around its temporal value.
+    fn split(&self, record: &mut GraphRecord) -> LineSplit {
+        let slot = match record {
+            GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => temporal,
+            GraphRecord::Tombstone { .. } => return LineSplit::Whole,
+        };
+        let saved = slot.replace(splice_temporal());
+        let line = serialized_line(record);
+        if let GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } = record {
+            *temporal = saved;
+        }
+        let mut found = line.match_indices(self.splice_json.as_str());
+        match (found.next(), found.next()) {
+            (Some((at, _)), None) => LineSplit::Around {
+                prefix: line[..at].to_owned(),
+                suffix: line[at + self.splice_json.len()..].to_owned(),
+            },
+            _ => LineSplit::Whole,
+        }
+    }
+
+    /// The number of `temporal`'s serialization, serializing it on first
+    /// sight.
+    fn temporal_id(&mut self, temporal: &TemporalMetadata) -> usize {
+        if let Some((_, id)) = self
+            .temporal_ids
+            .get(temporal.git_commit.as_str())
+            .and_then(|same_commit| same_commit.iter().find(|(seen, _)| seen == temporal))
+        {
+            return *id;
+        }
+        let id = self.temporals.len();
+        self.temporals
+            .push(serde_json::to_string(temporal).unwrap_or_default());
+        self.temporal_ids
+            .entry(temporal.git_commit.clone())
+            .or_default()
+            .push((temporal.clone(), id));
+        id
+    }
+
+    /// The pieces whose concatenation is `key`'s line.
+    fn pieces<'a>(&'a self, key: &'a LineKey) -> [&'a [u8]; 3] {
+        match key {
+            LineKey::Whole(line) => [line.as_bytes(), &[], &[]],
+            LineKey::Spliced { origin, temporal } => match &self.splits[*origin] {
+                Some(LineSplit::Around { prefix, suffix }) => [
+                    prefix.as_bytes(),
+                    self.temporals[*temporal].as_bytes(),
+                    suffix.as_bytes(),
+                ],
+                // `key` only builds `Spliced` over an `Around` split.
+                Some(LineSplit::Whole) | None => [&[], &[], &[]],
+            },
+        }
+    }
+
+    /// Orders two keys exactly as their serialized lines compare.
+    fn compare(&self, left: &LineKey, right: &LineKey) -> Ordering {
+        compare_concatenated(self.pieces(left), self.pieces(right))
+    }
+}
+
+/// A record's serialized graph-file line.
+fn serialized_line(record: &GraphRecord) -> String {
+    serde_json::to_string(record).unwrap_or_default()
+}
+
+/// Compares the concatenation of `left`'s pieces with the concatenation of
+/// `right`'s, bytewise, as `str::cmp` compares the joined strings.
+fn compare_concatenated(left: [&[u8]; 3], right: [&[u8]; 3]) -> Ordering {
+    let (mut left_piece, mut left_at, mut right_piece, mut right_at) = (0, 0, 0, 0);
+    loop {
+        while left_piece < left.len() && left_at == left[left_piece].len() {
+            left_piece += 1;
+            left_at = 0;
+        }
+        while right_piece < right.len() && right_at == right[right_piece].len() {
+            right_piece += 1;
+            right_at = 0;
+        }
+        let (left_rest, right_rest) = match (left.get(left_piece), right.get(right_piece)) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(l), Some(r)) => (&l[left_at..], &r[right_at..]),
+        };
+        let common = left_rest.len().min(right_rest.len());
+        match left_rest[..common].cmp(&right_rest[..common]) {
+            Ordering::Equal => {
+                left_at += common;
+                right_at += common;
+            }
+            unequal => return unequal,
+        }
+    }
+}
+
+/// Sorts materialized records, each paired with the index of the stored
+/// record it was rebuilt from, by their serialized lines.
+///
+/// The same order as sorting the records by `serde_json::to_string` of each:
+/// the keys compare exactly as the lines do. Only the small keys move while
+/// sorting; the records are then permuted in place, each moved once. Records
+/// whose lines tie are equal (a `GraphRecord` serializes every field it has,
+/// with no skipped fields and no unordered maps), so how ties land cannot
+/// show.
+fn sort_by_line(records: Vec<(usize, GraphRecord)>, stored: usize) -> Vec<GraphRecord> {
+    let mut keys = LineKeys::new(stored);
+    let mut sorted: Vec<GraphRecord> = Vec::with_capacity(records.len());
+    let mut order: Vec<(LineKey, usize)> = Vec::with_capacity(records.len());
+    for (origin, mut record) in records {
+        order.push((keys.key(origin, &mut record), sorted.len()));
+        sorted.push(record);
+    }
+    order.sort_unstable_by(|left, right| keys.compare(&left.0, &right.0));
+    let source: Vec<usize> = order.into_iter().map(|(_, slot)| slot).collect();
+    drop(keys);
+    permute_in_place(&mut sorted, &source);
+    sorted
+}
+
+/// Rearranges `items` so position `i` holds the item that was at
+/// `source[i]`. `source` is a permutation of `0..items.len()`; each cycle
+/// is walked once with swaps.
+fn permute_in_place<T>(items: &mut [T], source: &[usize]) {
+    let mut placed = vec![false; items.len()];
+    for start in 0..items.len() {
+        if placed[start] {
+            continue;
+        }
+        let mut current = start;
+        loop {
+            placed[current] = true;
+            let next = source[current];
+            if next == start {
+                break;
+            }
+            items.swap(current, next);
+            current = next;
+        }
+    }
+}
+
 /// [`materialize`], in canonical graph-file order.
 ///
 /// When anything was rebuilt, the records are sorted by their serialized
@@ -823,12 +1066,8 @@ pub fn materialize_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> 
     {
         return records;
     }
-    let mut keyed: Vec<(String, GraphRecord)> = materialize(records)
-        .into_iter()
-        .map(|record| (serde_json::to_string(&record).unwrap_or_default(), record))
-        .collect();
-    keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    keyed.into_iter().map(|(_, record)| record).collect()
+    let stored = records.len();
+    sort_by_line(materialize_indexed(records), stored)
 }
 
 /// [`materialize`] for a store read.
@@ -899,9 +1138,10 @@ pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord>
         }
     }
 
+    let stored = records.len();
     let materialized = materialize_indexed(records);
     // Where each run goes: the place of its first stored record.
-    let mut runs: Vec<Vec<GraphRecord>> = vec![Vec::new(); run_count];
+    let mut runs: Vec<Vec<(usize, GraphRecord)>> = vec![Vec::new(); run_count];
     let mut layout: Vec<Result<GraphRecord, usize>> = Vec::with_capacity(materialized.len());
     let mut placed = vec![false; run_count];
     for (origin, record) in materialized {
@@ -917,20 +1157,13 @@ pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord>
             .and_then(|sha| commit_run.get(&(is_edge(&record), sha.to_owned())))
             .copied()
             .unwrap_or(origin_run);
-        runs[run].push(record);
+        runs[run].push((origin, record));
     }
     let mut output = Vec::with_capacity(layout.len());
     for slot in layout {
         match slot {
             Ok(record) => output.push(record),
-            Err(run) => {
-                let mut keyed: Vec<(String, GraphRecord)> = std::mem::take(&mut runs[run])
-                    .into_iter()
-                    .map(|record| (serde_json::to_string(&record).unwrap_or_default(), record))
-                    .collect();
-                keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-                output.extend(keyed.into_iter().map(|(_, record)| record));
-            }
+            Err(run) => output.extend(sort_by_line(std::mem::take(&mut runs[run]), stored)),
         }
     }
     output

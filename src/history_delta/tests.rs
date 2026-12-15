@@ -844,6 +844,191 @@ fn store_order_keeps_a_later_replay_after_an_intervening_scan() {
     }
 }
 
+/// The order `materialize_in_file_order` produced before the sort was keyed
+/// on shared line pieces: every materialized record serialized whole, sorted by
+/// the line. The oracle the line keys must reproduce exactly.
+fn sorted_by_serialized_line(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    let mut keyed: Vec<(String, GraphRecord)> = records
+        .into_iter()
+        .map(|record| (serde_json::to_string(&record).expect("serialize"), record))
+        .collect();
+    keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    keyed.into_iter().map(|(_, record)| record).collect()
+}
+
+fn tombstone(deleted_id: &str) -> GraphRecord {
+    GraphRecord::Tombstone {
+        id: format!("tombstone:{deleted_id}"),
+        schema_version: 1,
+        deleted_id: deleted_id.to_owned(),
+        summary: "deleted".to_owned(),
+        producer: None,
+    }
+}
+
+/// A random delta-encoded history plus records the chains do not own: a
+/// tombstone, an unstamped project node, an unstamped edge, and a symbol
+/// whose text spells the line-splice placeholder.
+fn mixed_random_graph(next: &mut impl FnMut(usize) -> usize) -> Vec<GraphRecord> {
+    let names = ["a", "b", "c", "d"];
+    let bodies = ["v1", "v2", "v3"];
+    let commit_count = 1 + next(6);
+    let mut trees = Vec::new();
+    for _ in 0..commit_count {
+        let mut symbols: Vec<(&str, &str)> = Vec::new();
+        for name in names {
+            if next(3) > 0 {
+                symbols.push((name, bodies[next(3)]));
+            }
+        }
+        let mut edges = Vec::new();
+        for (from, _) in &symbols {
+            for (to, _) in &symbols {
+                if from != to && next(4) == 0 {
+                    edges.push((*from, *to));
+                }
+            }
+        }
+        trees.push((symbols, edges));
+    }
+    let mut records = encoded(&history(REPO, &trees));
+    let placeholder = serde_json::to_string(&splice_temporal()).expect("serialize");
+    let t = temporal("other-sha", None, 59);
+    records.push(symbol("spoof", &placeholder, &t));
+    records.push(tombstone("sym:gone"));
+    records.push(GraphRecord::node(
+        "project:v1:task".to_owned(),
+        NodeKind::Task,
+        None,
+        None,
+        None,
+        "task".to_owned(),
+    ));
+    records.push(repo_contains_commit(REPO, "unstamped"));
+    // Shuffle so origins and copies interleave in every order.
+    for index in (1..records.len()).rev() {
+        records.swap(index, next(index + 1));
+    }
+    records
+}
+
+#[test]
+fn line_keys_concatenate_to_the_serialized_line() {
+    let commits = history(REPO, &sample_trees());
+    let records = materialize_indexed(encoded(&commits));
+    let mut keys = LineKeys::new(records.len());
+    let mut spliced = 0;
+    for (origin, mut record) in records {
+        let key = keys.key(origin, &mut record);
+        spliced += usize::from(matches!(key, LineKey::Spliced { .. }));
+        let joined: Vec<u8> = keys.pieces(&key).concat();
+        assert_eq!(
+            String::from_utf8(joined).expect("utf-8"),
+            serde_json::to_string(&record).expect("serialize")
+        );
+    }
+    assert!(spliced > 0, "chain copies take the spliced key");
+}
+
+#[test]
+fn a_record_spelling_the_placeholder_is_keyed_whole() {
+    let placeholder = serde_json::to_string(&splice_temporal()).expect("serialize");
+    // The placeholder's text inside a string value is escaped, so the
+    // record still splits exactly once at its own temporal slot.
+    let mut record = symbol("spoof", &placeholder, &temporal("s", None, 1));
+    let mut keys = LineKeys::new(1);
+    let key = keys.key(0, &mut record);
+    assert_eq!(
+        keys.pieces(&key).concat(),
+        serde_json::to_string(&record)
+            .expect("serialize")
+            .into_bytes()
+    );
+    assert!(matches!(
+        keys.key(0, &mut tombstone("x")),
+        LineKey::Whole(_)
+    ));
+}
+
+#[test]
+fn concatenated_comparison_matches_string_order() {
+    let words = ["", "a", "ab", "abc", "b", "ba", "{\"", "\"}", "aa"];
+    let mut cuts = Vec::new();
+    for x in words {
+        for y in words {
+            for z in words {
+                cuts.push([x, y, z]);
+            }
+        }
+    }
+    for left in &cuts {
+        for right in cuts.iter().step_by(7) {
+            let expected = left.concat().cmp(&right.concat());
+            let got = compare_concatenated(left.map(str::as_bytes), right.map(str::as_bytes));
+            assert_eq!(got, expected, "{left:?} vs {right:?}");
+        }
+    }
+}
+
+#[test]
+fn file_order_equals_sorting_by_serialized_line() {
+    let mut seed: u64 = 0x001e_d6e5;
+    let mut next = move |bound: usize| -> usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap_or(0) % bound
+    };
+    for _ in 0..200 {
+        let records = mixed_random_graph(&mut next);
+        let expected = sorted_by_serialized_line(materialize(records.clone()));
+        assert_eq!(materialize_in_file_order(records), expected);
+    }
+}
+
+#[test]
+fn store_order_runs_equal_sorting_by_serialized_line() {
+    let mut seed: u64 = 0x0005_701e;
+    let mut next = move |bound: usize| -> usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap_or(0) % bound
+    };
+    for _ in 0..200 {
+        let records = mixed_random_graph(&mut next);
+        let materialized = materialize_indexed(records.clone());
+        let stored = records.len();
+        // Any subset of copies, in materialized order, sorts like the lines.
+        let run: Vec<(usize, GraphRecord)> =
+            materialized.into_iter().filter(|_| next(3) > 0).collect();
+        let expected =
+            sorted_by_serialized_line(run.iter().map(|(_, record)| record.clone()).collect());
+        assert_eq!(sort_by_line(run, stored), expected);
+    }
+}
+
+#[test]
+fn permute_in_place_follows_every_cycle() {
+    let mut seed: u64 = 0x00be_e5ed;
+    let mut next = move |bound: usize| -> usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap_or(0) % bound
+    };
+    for len in 0..40 {
+        let mut source: Vec<usize> = (0..len).collect();
+        for index in (1..len).rev() {
+            source.swap(index, next(index + 1));
+        }
+        let mut items: Vec<usize> = (100..100 + len).collect();
+        let expected: Vec<usize> = source.iter().map(|&from| 100 + from).collect();
+        permute_in_place(&mut items, &source);
+        assert_eq!(items, expected);
+    }
+}
+
 /// The in-place fingerprint the encoder uses must hash exactly what
 /// [`group_fingerprint`] hashes (resume reads the store with the latter), and
 /// must hand every record back with its temporal and producer intact.
