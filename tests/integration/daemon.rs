@@ -2537,6 +2537,30 @@ fn daemon_pending_recovery_rejects_stale_same_id_replay() {
     restarted.stop();
 }
 
+/// Posts `records` to the daemon as one ingest request of the CLI agent, and
+/// asserts that the daemon refuses the repeated recovery key with HTTP 409.
+/// `eg ingest --adapter daemon` splits such a request into parts, so a test
+/// of the daemon's own guard sends the request itself.
+fn post_duplicate_ingest(data_dir: &Path, key: &str, records: &[GraphRecord]) {
+    let metadata = read_metadata(data_dir);
+    let response = http_json(
+        &metadata,
+        "POST",
+        "/v1/records/ingest",
+        &serde_json::json!({
+            "request_id": format!("dup-{key}"),
+            "agent_id": "egregore-cli",
+            "session_id": "test-session",
+            "idempotency_key": key,
+            "domain": "codegraph",
+            "created_at": "2026-05-18T00:00:00Z",
+            "payload": {"records": records}
+        }),
+    );
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("duplicate record IDs"), "{response}");
+}
+
 #[test]
 fn daemon_pending_recovery_rejects_duplicate_id_batches() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
@@ -2599,19 +2623,9 @@ fn daemon_pending_recovery_rejects_duplicate_id_batches() {
     .expect("pending idempotency file should write");
 
     let mut daemon = start_daemon(&data_dir);
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("duplicate-pending")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    // One request with both records reaches the pending receipt. The CLI
+    // splits a repeated key into parts, so the test posts the request itself.
+    post_duplicate_ingest(&data_dir, "duplicate-pending", &records);
 
     daemon.stop();
 }
@@ -2637,22 +2651,11 @@ fn daemon_rejects_fresh_duplicate_current_record_ids_before_commit() {
         Some("repo".to_owned()),
         "second".to_owned(),
     );
-    write_graph(&graph_path, &[first, second]);
+    let records = [first, second];
+    write_graph(&graph_path, &records);
     let mut daemon = start_daemon(&data_dir);
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("duplicate-fresh")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    post_duplicate_ingest(&data_dir, "duplicate-fresh", &records);
 
     let metadata = read_metadata(&data_dir);
     let read_response = http_request(
@@ -2683,22 +2686,11 @@ fn daemon_rejects_identical_fresh_duplicate_current_record_ids_before_commit() {
         Some("repo".to_owned()),
         "same".to_owned(),
     );
-    write_graph(&graph_path, &[record.clone(), record]);
+    let records = [record.clone(), record];
+    write_graph(&graph_path, &records);
     let mut daemon = start_daemon(&data_dir);
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("identical-duplicate-fresh")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    post_duplicate_ingest(&data_dir, "identical-duplicate-fresh", &records);
 
     let metadata = read_metadata(&data_dir);
     let read_response = http_request(
@@ -2746,22 +2738,11 @@ fn daemon_rejects_identical_duplicate_edge_observations_before_commit() {
         Some("1.0".to_owned()),
         "file defines symbol".to_owned(),
     );
-    write_graph(&graph_path, &[file, symbol, edge.clone(), edge]);
+    let records = [file, symbol, edge.clone(), edge];
+    write_graph(&graph_path, &records);
     let mut daemon = start_daemon(&data_dir);
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("duplicate-edge-fresh")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    post_duplicate_ingest(&data_dir, "duplicate-edge-fresh", &records);
 
     daemon.stop();
 }
