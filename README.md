@@ -244,10 +244,12 @@ This downloads the model to `~/.cache/huggingface/hub/`, where Rust's `hf-hub` w
 
 ### 7. Wire the MCP server into your agent
 
-`eg mcp` is the agent integration path: a stdio MCP server exposing three
-read-only, citation-bearing tools (`inspect_store`, `symbol_context`,
-`task_evidence`) against a running daemon. Start the daemon, register the
-server in your agent host, and run the handshake smoke test:
+`eg mcp` is the agent integration path: a stdio MCP server exposing
+citation-bearing evidence tools (`symbol_context`, `search_code`,
+`blast_radius`, `store_freshness`, and more; `tools/list` names them all)
+against a running daemon. Start the daemon, register the server in your
+agent host with absolute `--data-dir` and `--repo-path` paths, and run the
+handshake smoke test:
 
 ```powershell
 egregore daemon start --data-dir .egregore
@@ -346,7 +348,7 @@ Implemented surfaces:
 - `ingest` — dry-run, embedded AletheiaDB, and daemon adapters
 - `import-codex` — Codex session/rollout JSONL → agent-memory graph records (M3)
 - `query symbol / file / drift / semantic` — structural and semantic agent queries
-- `mcp` — stdio MCP server exposing read-only agent tools (`inspect_store`, `symbol_context`, `task_evidence`) against a running daemon; see [docs/cli/mcp.md](docs/cli/mcp.md)
+- `mcp` — stdio MCP server exposing agent tools (`symbol_context`, `search_code`, `blast_radius`, … ; `tools/list` names them all) against a running daemon; see [docs/cli/mcp.md](docs/cli/mcp.md)
 - Incremental file-cache planning with tombstones
 - AletheiaDB embedding re-export through the optional `embeddings` feature
 - Semantic drift records and query helpers for symbol-at-commit and largest-drift workflows

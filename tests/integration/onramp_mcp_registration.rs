@@ -36,7 +36,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
@@ -48,7 +48,7 @@ use assert_cmd::cargo::cargo_bin;
 use serde_json::{Value, json};
 
 const MCP_DOC: &str = include_str!("../../docs/cli/mcp.md");
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const RESPONSE_TIMEOUT: Duration = Duration::from_mins(1);
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn git(repo: &Path, args: &[&str]) {

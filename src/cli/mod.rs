@@ -1785,19 +1785,26 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: RepairCliAction,
     },
-    /// Start an MCP stdio server exposing read-only evidence-query tools.
+    /// Start an MCP stdio server exposing Egregore's agent tools.
     ///
     /// Processes JSON-RPC 2.0 messages from stdin (one per line) and writes
-    /// responses to stdout.  Tools: `inspect_store`, `symbol_context`,
-    /// `task_evidence`.  Requires a running `eg daemon`.
+    /// responses to stdout. `tools/list` names every tool: evidence reads,
+    /// search, blast radius, and the `record_*` write tools. Requires a
+    /// running `eg daemon`. Documented in `docs/cli/mcp.md`.
     ///
-    /// Configure as an MCP server in Claude Code:
-    ///   `eg mcp --data-dir .egregore`
+    /// Agent hosts start the server from their own directory, so register it
+    /// with absolute paths:
+    ///   `eg mcp --data-dir /abs/repo/.egregore --repo-path /abs/repo`
     #[cfg(feature = "embedded-aletheiadb")]
     Mcp {
         /// `AletheiaDB` data directory (default: `.egregore`).
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
+        /// Working tree freshness verdicts read when a call names no
+        /// `repo_path` (default: the current directory, which under an agent
+        /// host is the host's, not the repository's).
+        #[arg(long)]
+        repo_path: Option<PathBuf>,
     },
     /// Serve the MCP tools over streamable HTTP for a fleet of agents
     /// (ADR 0008).
@@ -7981,7 +7988,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Repair { action } => repair_cmd(action),
         #[cfg(feature = "embedded-aletheiadb")]
-        Commands::Mcp { data_dir } => crate::mcp::run_stdio(&data_dir),
+        Commands::Mcp {
+            data_dir,
+            repo_path,
+        } => crate::mcp::run_stdio_with_repo_path(&data_dir, repo_path.as_deref()),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Serve {
             data_dir,
