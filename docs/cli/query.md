@@ -2635,6 +2635,13 @@ runs (rows are sorted by `trait_record_id`, then impl `record_id`, then
 files, the `--data-dir` path reads a throwaway copy of the store; the live
 store stays byte-for-byte untouched. Both handle forms — trait name and
 canonical record ID — work with and without the temporal selectors.
+Without `--at`/`--as-of`, a `scan-history` graph or store is read at its
+stamped HEAD: an impl or trait deleted before HEAD is gone (a deleted trait
+answers `stale_handle`, exit `2`), matching a plain `eg scan` of HEAD and the
+`status: deleted` marker of `eg query symbol`. History replay writes no
+tombstone for such a deletion, so the lane checks each record's HEAD snapshot
+rather than tombstones alone. `--at`/`--as-of` still answer the set at that
+point in history.
 Implementing-type resolution never crosses the repository boundary: a
 same-named type in another repository is never cited, and the row falls back
 to `parsed_only` instead.

@@ -60,6 +60,22 @@ The default policy must redact at least these named classes before persistence:
 | `env_secret` | `.env`-style `KEY=VALUE` assignments whose key matches the documented secret-name allowlist. |
 | `email` | Email addresses (PII), including the Git author email on exported `Commit` records. |
 
+The `api_token` class also covers credentials carried in HTTP form, matched
+case-insensitively wherever they appear in a redacted field (a log line, a
+`curl -H` argument, a header map, a string literal). Only the credential value
+is replaced; the header name, scheme and query key stay as context. A value
+shorter than 8 bytes, or one that already is a marker, is left alone.
+
+| Form | Names |
+|------|-------|
+| `<header>: <value>` (also `"<header>": "<value>"`) | `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `private-token`, `x-goog-api-key` |
+| `<header>: <scheme> <value>` | `authorization`, `proxy-authorization`, with scheme `basic`, `bearer` or `token` |
+| `?<key>=<value>` or `&<key>=<value>` | `api_key`, `apikey`, `api-key`, `access_token`, `refresh_token`, `id_token`, `client_secret`, `password`, `token` |
+
+Lower-case `key=value` pairs outside a URL query (`password=…` in a logfmt
+line) are not matched: the same shape is an ordinary keyword argument in
+source code. The upper-case `.env` form below still applies.
+
 The initial secret-name allowlist includes keys containing:
 
 `TOKEN`, `SECRET`, `PASSWORD`, `PASS`, `PWD`, `PRIVATE_KEY`, `ACCESS_KEY`,

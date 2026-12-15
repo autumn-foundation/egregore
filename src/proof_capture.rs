@@ -1309,6 +1309,31 @@ fn tree_kill_command(pid: u32) -> (&'static str, Vec<String>) {
 mod tests {
     use super::*;
 
+    /// Review finding on #620: the forward-only scan copied everything before the
+    /// returned span verbatim, so a secret that sat BEFORE a higher-priority
+    /// class's match survived into the persisted verifier output.
+    #[test]
+    fn redact_verifier_output_masks_a_secret_before_a_higher_priority_match() {
+        for text in [
+            "error: API_KEY=envSecretValue01 then GET /v1?api_key=querySecretValue02",
+            "error: API_KEY=envSecretValue01 then ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "error: mail ops@example.com then x-api-key: querySecretValue02",
+            "error: x-api-key: envSecretValue01 then ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "error: sid=envSecretValue01 then eyJhbGciOiJIUzI1NiJ9querySecretValue02",
+        ] {
+            let (out, count) = redact_verifier_output(text);
+            for secret in [
+                "envSecretValue01",
+                "querySecretValue02",
+                "ops@example.com",
+                "ghp_abc",
+            ] {
+                assert!(!out.contains(secret), "{text:?} -> {out:?}");
+            }
+            assert_eq!(count, 2, "{text:?} -> {out:?}");
+        }
+    }
+
     fn busy() -> std::io::Error {
         std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy)
     }

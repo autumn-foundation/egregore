@@ -396,3 +396,27 @@ enforcement of this contract.
 
 See [`docs/cli/schema-constraints.md`](../cli/schema-constraints.md) for the
 full Phase 1 findings, the profile definitions, and the output contract.
+
+## 11 - Codegraph Identity Epoch (ADR 0014)
+
+A codegraph record ID is `codegraph:v<E>:<blake3(preimage)>`, where `E` is the
+**identity epoch** `CODEGRAPH_ID_EPOCH` in `src/ir.rs`, not `SCHEMA_VERSION`.
+Bumps 1 → 12 coupled the two, so every one of them re-keyed every record in
+every store, including the six that changed no identity input. `E` is frozen at
+12, the last coupled version.
+
+| change | bump `SCHEMA_VERSION`? | bump `CODEGRAPH_ID_EPOCH`? |
+|---|---|---|
+| additive field, new `NodeKind` / `EdgeLabel`, changed record shape | yes, per §2 | **no**, every ID stays the same |
+| an ADR-0004 identity preimage changes (what `stable_id` hashes) | yes | **yes**, which re-keys every record and strands evidence links into code |
+
+A bump of the epoch must also extend `codegraph_id_epoch_for` (the
+shape-version → epoch map that the exported JSON Schema `id` pattern uses),
+re-pin the golden in `ir::record_id_format_tests`, re-pin
+`corpus/token_cost_corpus.json`, and follow the fresh-store procedure in
+[`store-upgrade.md`](../cli/store-upgrade.md). A shape-only bump does none of
+these.
+
+Records written at versions 1..=12 keep the prefix they were minted with, so a
+mixed store still holds v1..v12 prefixes. The suffix-matching compensations in
+`query::repo` and `query::unreferenced` stay for those stores.

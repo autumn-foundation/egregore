@@ -71,7 +71,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 - **Corpus scope.** Over a `scan-history` store, current-state lanes default to HEAD-anchored and disclose `corpus_mode`; `--all-history` / `--at-head` opt in or out. See `docs/cli/corpus-modes.md`.
 - **Deleted code stays searchable.** A symbol the current code no longer has is never hidden or answered as live: `query symbol` returns it as a `status: deleted` row with a `deletion` basis (commit / refresh / absent_at_head), and HEAD-anchored lanes treat it as absent. See "Deleted symbols stay searchable" in `docs/feature-contracts.md` and `docs/cli/query.md`.
 - **Read-only reads.** Read commands never take the write lease; `--data-dir` reads go through a private copy (`open_read_snapshot` / `readonly_audit_store`, never `open_unleased` on the live dir: an open rewrites index files and races a live writer); see `docs/cli/embedded-concurrency.md`. Every embedded write takes the exclusive store lease (`store_contended` on conflict).
-- **Schema bumps.** Changing extracted facts bumps the domain `SCHEMA_VERSION` (and `CACHE_SCHEMA_VERSION` when cache contents change); follow `docs/schema/schema-versioning.md`.
+- **Schema bumps.** Changing extracted facts bumps the domain `SCHEMA_VERSION` (and `CACHE_SCHEMA_VERSION` when cache contents change); follow `docs/schema/schema-versioning.md`. A codegraph ID's `codegraph:vN:` prefix is the identity epoch `CODEGRAPH_ID_EPOCH`, not `SCHEMA_VERSION` (ADR 0014): a shape-only bump leaves every ID unchanged, and only an identity-preimage change bumps the epoch.
 
 ## Dependency pins to respect
 

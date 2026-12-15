@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::ir::{
     AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, EdgeLabel, GraphRecord,
     LOG_SCHEMA_VERSION, NodeKind, PROJECT_SCHEMA_VERSION, SCHEMA_VERSION, SEMANTIC_SCHEMA_VERSION,
-    USER_CONTEXT_SCHEMA_VERSION, VERIFICATION_SCHEMA_VERSION,
+    USER_CONTEXT_SCHEMA_VERSION, VERIFICATION_SCHEMA_VERSION, codegraph_id_epoch_for,
 };
 use crate::schema_version::{domain_for_edge_label, domain_for_node_kind};
 
@@ -102,6 +102,17 @@ impl SchemaRef {
             self.kind,
             self.version
         )
+    }
+}
+
+/// The `N` of the `<domain>:vN:` ID prefix a record of this schema carries.
+/// Codegraph IDs carry the identity epoch (ADR 0014); every other domain's
+/// prefix is still its shape version.
+fn id_prefix_version(spec: &SchemaRef) -> u32 {
+    if spec.domain == "codegraph" {
+        codegraph_id_epoch_for(spec.version)
+    } else {
+        spec.version
     }
 }
 
@@ -642,7 +653,7 @@ fn specialize(base: &Value, spec: &SchemaRef) -> Option<Value> {
         "id".to_owned(),
         json!({
             "type": "string",
-            "pattern": format!("^{}:v{}:", spec.domain, spec.version),
+            "pattern": format!("^{}:v{}:", spec.domain, id_prefix_version(spec)),
         }),
     );
     for (name, value) in property_consts(spec.domain, spec.kind) {
@@ -733,4 +744,36 @@ fn specialize(base: &Value, spec: &SchemaRef) -> Option<Value> {
     }
 
     Some(doc)
+}
+
+#[cfg(test)]
+mod id_pattern_tests {
+    //! ADR 0014: the exported `id` pattern names the identity epoch a record
+    //! was minted under, not its shape version.
+    use super::schema_document;
+    use crate::ir::{SCHEMA_VERSION, codegraph_id_epoch_for};
+
+    fn id_pattern(domain: &str, kind: &str, version: u32) -> String {
+        let doc = schema_document(domain, kind, version).expect("known schema");
+        doc["properties"]["id"]["pattern"]
+            .as_str()
+            .expect("id pattern")
+            .to_owned()
+    }
+
+    #[test]
+    fn codegraph_id_pattern_follows_the_identity_epoch() {
+        for v in 1..=SCHEMA_VERSION {
+            assert_eq!(
+                id_pattern("codegraph", "Symbol", v),
+                format!("^codegraph:v{}:", codegraph_id_epoch_for(v)),
+                "codegraph Symbol v{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_domains_keep_their_version_prefix() {
+        assert_eq!(id_pattern("log", "ErrorSignature", 3), "^log:v3:");
+    }
 }

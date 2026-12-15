@@ -6696,3 +6696,146 @@ fn real_scan_cross_file_external_rename_import_is_not_misresolved() {
          IMPLEMENTS edge: {records:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Deleted code over a real scan-history graph. History replay writes no
+// Tombstone for a between-commit deletion: a removed impl or trait just has no
+// snapshot at HEAD. The unpinned (current-state) view must still treat it as
+// gone, in agreement with a plain `eg scan` of HEAD and with `eg query symbol`
+// (which marks the same records `status: deleted`).
+// ---------------------------------------------------------------------------
+
+fn history_git(repo: &std::path::Path, args: &[&str], date: Option<&str>) {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(repo).args(args);
+    command.env("GIT_AUTHOR_NAME", "Codegraph Test");
+    command.env("GIT_AUTHOR_EMAIL", "codegraph@example.invalid");
+    command.env("GIT_COMMITTER_NAME", "Codegraph Test");
+    command.env("GIT_COMMITTER_EMAIL", "codegraph@example.invalid");
+    if let Some(date) = date {
+        command.env("GIT_AUTHOR_DATE", date);
+        command.env("GIT_COMMITTER_DATE", date);
+    }
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("git should execute");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Two commits: c1 defines `Shape`, `Gone` and impls of both; c2 deletes `Sq`
+/// with its impl and the whole `Gone` trait, keeping `Shape` and `Circle`.
+fn deleted_impl_history() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    history_git(&repo, &["init", "-q"], None);
+    history_git(&repo, &["config", "core.autocrlf", "false"], None);
+    history_git(&repo, &["config", "commit.gpgsign", "false"], None);
+    fs::write(
+        repo.join("lib.rs"),
+        concat!(
+            "pub trait Shape {}\n",
+            "pub trait Gone {}\n",
+            "pub struct Sq;\n",
+            "pub struct Circle;\n",
+            "impl Shape for Sq {}\n",
+            "impl Shape for Circle {}\n",
+            "impl Gone for Circle {}\n",
+        ),
+    )
+    .expect("write c1");
+    history_git(&repo, &["add", "-A"], None);
+    history_git(
+        &repo,
+        &["commit", "-q", "-m", "c1"],
+        Some("2026-01-01T00:00:00Z"),
+    );
+    fs::write(
+        repo.join("lib.rs"),
+        "pub trait Shape {}\npub struct Circle;\nimpl Shape for Circle {}\n",
+    )
+    .expect("write c2");
+    history_git(&repo, &["add", "-A"], None);
+    history_git(
+        &repo,
+        &["commit", "-q", "-m", "c2 delete Sq and Gone"],
+        Some("2026-01-02T00:00:00Z"),
+    );
+    let graph = temp.path().join("history.graph.jsonl");
+    egregore()
+        .arg("scan-history")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    (temp, graph)
+}
+
+#[test]
+fn history_graph_omits_implementor_deleted_before_head() {
+    let (_temp, graph) = deleted_impl_history();
+    let rows = run_rows(&graph, "Shape");
+    let types: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r["implementing_type"].as_str())
+        .collect();
+    assert_eq!(
+        types,
+        ["Circle"],
+        "only the HEAD-live impl is listed: {rows:?}"
+    );
+}
+
+#[test]
+fn history_graph_trait_deleted_before_head_is_stale_handle() {
+    let (_temp, graph) = deleted_impl_history();
+    let stdout = egregore()
+        .args(["query", "implementors", "Gone", "--graph"])
+        .arg(&graph)
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value =
+        serde_json::from_str(String::from_utf8(stdout).expect("utf8").trim()).expect("valid JSON");
+    assert_eq!(v["error"]["code"], "stale_handle", "got: {v}");
+}
+
+#[test]
+fn history_graph_at_first_commit_still_lists_the_deleted_implementor() {
+    let (temp, graph) = deleted_impl_history();
+    let first = std::process::Command::new("git")
+        .arg("-C")
+        .arg(temp.path().join("repo"))
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .output()
+        .expect("git rev-list");
+    let first = String::from_utf8(first.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    let stdout = egregore()
+        .args(["query", "implementors", "Shape", "--graph"])
+        .arg(&graph)
+        .args(["--at", &first])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(stdout).expect("utf8");
+    let mut types: Vec<String> = out
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid JSON"))
+        .filter_map(|r| r["implementing_type"].as_str().map(str::to_owned))
+        .collect();
+    types.sort();
+    assert_eq!(types, ["Circle", "Sq"], "--at pins the c1 set: {out}");
+}

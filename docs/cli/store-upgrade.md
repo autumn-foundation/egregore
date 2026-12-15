@@ -202,15 +202,24 @@ retracts it.
 
 ## Upgrading a store across a codegraph `SCHEMA_VERSION` bump
 
-Separate from the `AletheiaDB` substrate upgrade above: when Egregore's own
-codegraph `SCHEMA_VERSION` bumps (most recently `11 → 12` for per-commit
-history deltas, ADR 0009), **every `codegraph:v<N>:` record ID changes**. `stable_id`
-formats the version into the ID, so the same symbol in the same file mints a
-different ID before and after the bump. The change is not confined to the
-prefix: a record whose identity preimage holds another record's ID (an edge's
-endpoints, a symbol's repository) gets a different hash suffix too, so only
-root records such as `Repository` can be matched across a bump by suffix
-(ADR 0014 measured 1 of 32,605 records).
+Separate from the `AletheiaDB` substrate upgrade above. Since ADR 0014, a
+codegraph record ID carries the **identity epoch** (`CODEGRAPH_ID_EPOCH`, frozen
+at 12), not `SCHEMA_VERSION`. There are now two kinds of bump:
+
+- **A `SCHEMA_VERSION` bump after 12 (record shape only).** Every
+  `codegraph:v12:` ID stays the same, so re-ingesting the re-scanned graph
+  supersedes the old records by ID, as an ordinary refresh does. Agent-memory
+  and verification evidence links into code keep resolving. No fresh
+  `--data-dir` is needed for identity's sake.
+- **An identity-epoch bump (an ADR-0004 preimage change), and every bump up to
+  and including `11 → 12`.** **Every `codegraph:v<N>:` record ID changes.** The
+  rest of this section describes that case.
+
+On such a bump, the same symbol in the same file mints a different ID before
+and after. The change is not confined to the prefix: a record whose identity
+preimage holds another record's ID (an edge's endpoints, a symbol's repository)
+gets a different hash suffix too, so only root records such as `Repository`
+can be matched across a bump by suffix (ADR 0014 measured 1 of 32,605 records).
 
 That has one operator-visible consequence:
 
@@ -235,8 +244,8 @@ That has one operator-visible consequence:
   links into code do not survive:** a link targets a `codegraph:v<N>:` ID that
   the rebuilt store no longer holds, and `eg audit evidence-links` reports it
   broken. Nothing maps the old target to the new one without re-extraction. See
-  [ADR 0014](../adr/0014-codegraph-id-prefix-epoch.md) (Proposed) for the
-  measured cost and the proposed identity epoch.
+  [ADR 0014](../adr/0014-codegraph-id-prefix-epoch.md) for the measured cost
+  and the identity epoch that keeps shape-only bumps from re-keying.
 
 - **The incremental cache invalidates itself.** `CACHE_SCHEMA_VERSION` bumps in
   lockstep, so the next `eg refresh` rebuilds from source rather than replaying

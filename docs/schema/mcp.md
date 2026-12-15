@@ -95,8 +95,9 @@ The tier of every response field is recorded in the per-tool tables below.
 Ten tools are read-only. Three are write tools: `record_observation`
 (§4.6), `record_failure` (§4.10) and `record_decision` (§4.11). All tool *inputs* are JSON objects; every tool accepts `data_dir`
 (default `.egregore`) to locate the store. The read tools additionally accept
-`repo_path` (default: the server's current directory) for the working tree the
-freshness verdict is computed against.
+`repo_path` for the working tree the freshness verdict is computed against
+(default: the server's `--repo-path`, else its current directory; under
+`eg serve` the pinned tree, and the argument is ignored).
 
 ### 4.1 `inspect_store`
 
