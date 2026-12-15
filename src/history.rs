@@ -1977,7 +1977,7 @@ pub(crate) enum ReplayBatch {
         /// The commit's records.
         graph: Graph,
     },
-    /// One commit replayed by the unit-cached replay (ADR 0013): already
+    /// One commit replayed by the unit-cached replay (ADR 0014): already
     /// redacted and delta-encoded.
     Encoded(native::EncodedCommit),
 }
@@ -1998,7 +1998,7 @@ impl ReplayBatch {
 /// How [`write_repository_history_jsonl_with_mode`] replays each commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayMode {
-    /// Rebuild only what changed since the previous commit (ADR 0013). The
+    /// Rebuild only what changed since the previous commit (ADR 0014). The
     /// default; writes exactly what [`ReplayMode::Full`] writes.
     UnitCached,
     /// Rebuild, redact and delta-encode the whole tree at every commit (the

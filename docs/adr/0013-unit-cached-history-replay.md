@@ -1,4 +1,4 @@
-# ADR 0013: Unit-Cached History Replay
+# ADR 0014: Unit-Cached History Replay
 
 ## Status
 

@@ -8,12 +8,12 @@ Mark asked: "what if we collected it in egregore?"
 `runtime-in-the-index` (wheelhorsedev/zerg) is the fleet half. The new
 feed format is [`docs/schema/span-rollup.md`](../schema/span-rollup.md).
 
-Amended 2026-12-14 by [ADR 0011](0011-an-ephemeral-sidecar-store.md):
+Amended 2026-12-14 by [ADR 0014](0011-an-ephemeral-sidecar-store.md):
 raw spans are kept for a rolling window in an unversioned Parquet
 sidecar store beside the graph, read with DuckDB, not only in an OTLP
 backend. The rollup design below is
 unchanged; the statements here that raw traces stay outside the index are
-superseded by ADR 0011.
+superseded by ADR 0014.
 
 ## Context
 

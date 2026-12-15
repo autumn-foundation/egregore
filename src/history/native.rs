@@ -1,4 +1,4 @@
-//! Unit-cached history replay (ADR 0013).
+//! Unit-cached history replay (ADR 0014).
 //!
 //! The full pipeline ([`super::replay_commit`] followed by redaction and
 //! [`DeltaEncoder`]) rebuilds, stamps, redacts and fingerprints every record of
@@ -7,7 +7,7 @@
 //! per-commit pass, serialized without `temporal` and `producer`) from one
 //! commit to the next, rebuilds only units whose inputs changed, and derives
 //! the commit's delta from the rebuilt units. The written records are exactly
-//! the full pipeline's (ADR 0013, invariant I1); `tests` replays fixture
+//! the full pipeline's (ADR 0014, invariant I1); `tests` replays fixture
 //! histories both ways and compares the bytes.
 //!
 //! A unit's content is a pure function of its raw records and a context: the
@@ -359,7 +359,7 @@ impl NativeReplay {
 
     /// The unit-cached replay of one commit, or `None` when it cannot be
     /// exact for this tree (two files' call results share a caller ID, so
-    /// per-file emission would differ from merged emission — ADR 0013, I4).
+    /// per-file emission would differ from merged emission — ADR 0014, I4).
     #[allow(clippy::too_many_lines)]
     fn replay_cached(
         &mut self,
