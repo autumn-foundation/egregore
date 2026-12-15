@@ -410,3 +410,89 @@ fn head_view_reads_delta_markers_however_the_key_is_spelled() {
         }
     }
 }
+
+/// A function trunk still has when a branch deletes it: the merge that
+/// brings the deletion into trunk is where the lifeline last sees it removed
+/// (it is present at trunk, one Git parent of the merge), so `query symbol`
+/// names the merge as the deleting commit. Replay visits trunk's commits
+/// first, then the branch's, so trunk's tip version is superseded only by
+/// order, not by a retirement; the head view keeps it at that merge parent
+/// and answers exactly as the full rebuild (Codex review of PR 614).
+#[test]
+fn head_view_names_the_same_deleting_commit_across_a_merge() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().to_path_buf();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    let write = |path: &str, text: Option<&str>| {
+        let full = repo.join(path);
+        match text {
+            Some(text) => fs::write(full, text).expect("write"),
+            None => fs::remove_file(full).expect("remove"),
+        }
+    };
+    let commit = |date: &str, message: &str| {
+        git(&repo, &["add", "-A"], date);
+        git(&repo, &["commit", "-q", "-m", message], date);
+    };
+    let day = "2026-03-01T00:00:00Z";
+    git(&repo, &["init", "-q", "-b", "trunk"], day);
+    git(&repo, &["config", "commit.gpgsign", "false"], day);
+    write("Cargo.toml", Some(MANIFEST_V1));
+    write(
+        "src/lib.rs",
+        Some("pub mod doomed;\npub fn keep() -> u32 {\n    1\n}\n"),
+    );
+    write(
+        "src/doomed.rs",
+        Some("pub fn doomed() -> u32 {\n    2\n}\n"),
+    );
+    commit(day, "a");
+    git(&repo, &["checkout", "-q", "-b", "side"], day);
+    write("src/side.rs", Some("pub fn side() -> u32 {\n    3\n}\n"));
+    commit("2026-03-02T00:00:00Z", "b1");
+    write("src/doomed.rs", None);
+    write("src/lib.rs", Some("pub fn keep() -> u32 {\n    1\n}\n"));
+    commit("2026-03-03T00:00:00Z", "b2");
+    git(&repo, &["checkout", "-q", "trunk"], day);
+    write("src/other.rs", Some("pub fn other() -> u32 {\n    4\n}\n"));
+    commit("2026-03-04T00:00:00Z", "c");
+    write("src/more.rs", Some("pub fn more() -> u32 {\n    5\n}\n"));
+    commit("2026-03-05T00:00:00Z", "d");
+    git(
+        &repo,
+        &["merge", "-q", "--no-ff", "-m", "e", "side"],
+        "2026-03-06T00:00:00Z",
+    );
+
+    let graph = root.join("history.jsonl");
+    CargoCommand::cargo_bin("egregore")
+        .expect("binary builds")
+        .args([
+            "scan-history",
+            repo.to_str().expect("utf-8"),
+            "--out",
+            graph.to_str().expect("utf-8"),
+            "--no-index",
+        ])
+        .assert()
+        .success();
+    let fx = Fixture {
+        _dir: dir,
+        root,
+        graph,
+    };
+    for lane in [
+        &["symbol", "doomed"][..],
+        &["symbol", "doomed::doomed"],
+        &["symbols", "*doomed*"],
+        &["file", "src/doomed.rs"],
+    ] {
+        assert_eq!(
+            run(&fx, lane, false),
+            run(&fx, lane, true),
+            "eg query {} differs between views",
+            lane.join(" ")
+        );
+    }
+}

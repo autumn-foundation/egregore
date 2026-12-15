@@ -642,6 +642,34 @@ impl Chains {
     }
 
     /// Children of every node, in node order.
+    /// Each node's merge parents other than its base: chain nodes of the same
+    /// repository whose SHA is a Git parent of the node's commit.
+    fn side_parents(&self) -> Vec<Vec<usize>> {
+        let by_sha: HashMap<(&str, &str), usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| ((node.repository.as_str(), node.sha.as_str()), index))
+            .collect();
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let mut parents: Vec<usize> = node
+                    .temporal
+                    .git_parent_commits
+                    .iter()
+                    .filter_map(|sha| by_sha.get(&(node.repository.as_str(), sha.as_str())))
+                    .copied()
+                    .filter(|&parent| Some(parent) != self.parent[index] && parent != index)
+                    .collect();
+                parents.sort_unstable();
+                parents.dedup();
+                parents
+            })
+            .collect()
+    }
+
     fn children(&self) -> Vec<Vec<usize>> {
         let mut children = vec![Vec::new(); self.nodes.len()];
         for (node, parent) in self.parent.iter().enumerate() {
@@ -857,6 +885,85 @@ enum Placement {
     Dropped,
 }
 
+/// The head view's merge bookkeeping. The lifeline reads an ID present at
+/// any Git parent of a merge and absent at the merge as removed there, so
+/// the head view keeps each non-base merge parent's version of such IDs (a
+/// base parent already keeps them as retired by the merge).
+struct MergeParents<'records> {
+    /// Each node's non-base merge parents (empty outside the head view).
+    side_parents: Vec<Vec<usize>>,
+    /// Merges still to visit, per side parent.
+    pending: HashMap<usize, usize>,
+    /// Kept-when-retired state of each side parent, held until its merges.
+    states: HashMap<usize, Vec<(&'records str, Vec<usize>)>>,
+}
+
+impl<'records> MergeParents<'records> {
+    fn new(chains: &Chains, view: HistoryView) -> Self {
+        let side_parents = match view {
+            HistoryView::Head => chains.side_parents(),
+            HistoryView::EveryCommit => vec![Vec::new(); chains.nodes.len()],
+        };
+        let mut pending: HashMap<usize, usize> = HashMap::new();
+        for &parent in side_parents.iter().flatten() {
+            *pending.entry(parent).or_default() += 1;
+        }
+        Self {
+            side_parents,
+            pending,
+            states: HashMap::new(),
+        }
+    }
+
+    /// At `node` (its `state` applied): remember the state if a later merge
+    /// names `node` as a side parent, and tag at each of `node`'s own side
+    /// parents the kept records of IDs that `node` no longer has.
+    fn visit<R: ChainRecord>(
+        &mut self,
+        node: usize,
+        records: &[R],
+        state: &HashMap<&'records str, Vec<usize>>,
+        copies: &mut [Vec<u32>],
+    ) {
+        if self.pending.contains_key(&node) {
+            let kept = state
+                .iter()
+                .filter_map(|(&id, indices)| {
+                    let kept: Vec<usize> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| records[index].kept_when_retired())
+                        .collect();
+                    (!kept.is_empty()).then_some((id, kept))
+                })
+                .collect();
+            self.states.insert(node, kept);
+        }
+        for &parent in &self.side_parents[node] {
+            if let Some(parent_state) = self.states.get(&parent) {
+                let parent_tag = u32::try_from(parent).unwrap_or(u32::MAX);
+                for (id, indices) in parent_state {
+                    if state.contains_key(id) {
+                        continue;
+                    }
+                    for &index in indices {
+                        if !copies[index].contains(&parent_tag) {
+                            copies[index].push(parent_tag);
+                        }
+                    }
+                }
+            }
+            if let Some(count) = self.pending.get_mut(&parent) {
+                *count -= 1;
+                if *count == 0 {
+                    self.pending.remove(&parent);
+                    self.states.remove(&parent);
+                }
+            }
+        }
+    }
+}
+
 /// Plans a rebuild of `records` under `view`.
 fn plan_placements<R: ChainRecord>(
     records: &[R],
@@ -866,6 +973,7 @@ fn plan_placements<R: ChainRecord>(
     let children = chains.children();
     // Commits each routed record is emitted at, in visit order.
     let mut copies: Vec<Vec<u32>> = vec![Vec::new(); records.len()];
+    let mut merges = MergeParents::new(chains, view);
     let mut visited = vec![false; chains.nodes.len()];
     let roots: Vec<usize> = (0..chains.nodes.len())
         .filter(|&node| chains.parent[node].is_none())
@@ -877,6 +985,7 @@ fn plan_placements<R: ChainRecord>(
         while let Some((node, mut state)) = stack.pop() {
             visited[node] = true;
             chains.apply(node, records, &mut state);
+            merges.visit(node, records, &state, &mut copies);
             let node_tag = u32::try_from(node).unwrap_or(u32::MAX);
             let kids = &children[node];
             let mut tag = |indices: &Vec<usize>| {
