@@ -65,6 +65,13 @@ when the store holds no repository for it.
 Each error is one JSON envelope on stdout:
 `{"ok":false,"error":{"code":"no_spans"},"message":"..."}`.
 
+## Over MCP
+
+The MCP read tool `hot_paths` (`eg mcp`, `eg serve`) gives the same answer
+with `ok: true` and a `freshness` stamp. An error is the stable envelope with
+the same codes, plus `invalid_sort`. zerg reads it for the Runtime tab of the
+Index page. See `docs/cli/mcp.md`.
+
 ## Store
 
 `--data-dir` reads every version of the code beside the span records, so a

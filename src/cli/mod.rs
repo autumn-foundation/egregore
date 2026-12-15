@@ -53,6 +53,8 @@ mod dep_usage;
 mod deprecated_symbols;
 mod deps;
 mod diagnostics;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_command_drift;
 mod doctor;
 mod drift;
 mod drift_reach;
@@ -104,6 +106,10 @@ mod records;
 mod redaction_audit;
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
 mod reembed_cmd;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_history;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_watch_cmd;
 mod rename_slips;
 mod repair_cmd;
 mod repos;
@@ -914,6 +920,12 @@ pub(crate) enum Commands {
     ///   `{"code":"no_prior_scan"}` — `--data-dir` does not exist; run step 1 first.
     ///   `{"code":"repository_identity_mismatch"}` — cache was built for a different
     ///     repository; delete `<data-dir>/codegraph-cache.json` and re-run from step 1.
+    ///
+    /// When `HEAD` has moved past the store's history tip, the new commits are
+    /// appended to the history too (`--no-history` turns that off).
+    ///
+    /// `--watch` keeps the store current automatically: it polls the working
+    /// tree and `HEAD` and refreshes once each change settles, until stopped.
     #[cfg(feature = "embedded-aletheiadb")]
     Refresh {
         /// Repository path to scan.
@@ -951,6 +963,27 @@ pub(crate) enum Commands {
         /// Keep source-embedded secrets in raw form instead of redacting them.
         #[arg(long)]
         raw_literals: bool,
+        /// Refresh only the current tree; leave the store's history as it is.
+        #[arg(long)]
+        no_history: bool,
+        /// Keep refreshing until stopped (Ctrl-C).
+        ///
+        /// Polls the working tree and `HEAD`, and refreshes once a change has
+        /// settled. Prints one report line per refresh. See
+        /// `docs/cli/refresh.md#auto-refresh---watch`.
+        #[arg(long)]
+        watch: bool,
+        /// `--watch` poll interval in milliseconds.
+        #[arg(long, default_value_t = 2000, requires = "watch", value_parser = clap::value_parser!(u64).range(50..))]
+        poll_interval_ms: u64,
+        /// `--watch`: polls a change must stay unchanged before it refreshes.
+        ///
+        /// A burst of saves or a checkout then refreshes once.
+        #[arg(long, default_value_t = 1, requires = "watch")]
+        settle_polls: u32,
+        /// `--watch`: exit after this many refreshes (for scripts and tests).
+        #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..))]
+        max_refreshes: Option<u64>,
     },
     /// Re-embed an `--embed` store under a different local embedding model
     /// without re-scanning sources (issue #167).
@@ -2211,8 +2244,9 @@ pub(crate) enum QuerySubcommand {
         /// `ambiguous_symbol` error. Only valid with `--at` / `--as-of`.
         #[arg(long)]
         candidate: Option<String>,
-        /// Transaction-time selector (reserved, not yet implemented).
-        /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
+        /// Transaction-time selector: list every symbol of this name as the
+        /// store knew it at this RFC 3339 instant (issue #66). With `--candidate`
+        /// or `--package` exits 1 `unsupported_combination`.
         #[arg(long)]
         tx_as_of: Option<String>,
         /// Restrict results to one repository. Accepts the stable Repository
@@ -2348,8 +2382,8 @@ pub(crate) enum QuerySubcommand {
         /// RFC 3339 instant (valid-time axis). Mutually exclusive with --at.
         #[arg(long, conflicts_with = "at")]
         as_of: Option<String>,
-        /// Transaction-time selector (reserved, not yet implemented).
-        /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
+        /// Transaction-time selector (reserved for query who, not implemented).
+        /// Exits 1 with an error rather than silently ignoring the flag.
         #[arg(long)]
         tx_as_of: Option<String>,
         /// Restrict results to one repository.
@@ -4264,6 +4298,11 @@ pub(crate) enum QuerySubcommand {
         /// Limit the number of top most-referenced symbols returned (default: 20).
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Cut the module tree at this many levels (1 = top-level entries
+        /// only). A directory at the cut keeps its symbol count and reports
+        /// `elided_files`. Without it the whole tree is printed.
+        #[arg(long)]
+        depth: Option<usize>,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -7307,6 +7346,7 @@ pub fn run() -> Result<()> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
+    apply_scan_scope()?;
     match cli.command {
         Commands::Scan {
             repo_path,
@@ -7951,17 +7991,37 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             #[cfg(feature = "embeddings")]
             embed_model,
             raw_literals,
-        } => scan_refresh_cmd(
-            &repo_path,
-            &resolve_data_dir(data_dir.as_deref()),
-            cache.as_deref(),
-            format,
-            #[cfg(feature = "embeddings")]
-            embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
-            raw_literals,
-        ),
+            no_history,
+            watch,
+            poll_interval_ms,
+            settle_polls,
+            max_refreshes,
+        } => {
+            let options = RefreshOptions {
+                repo_path,
+                data_dir: resolve_data_dir(data_dir.as_deref()),
+                cache,
+                #[cfg(feature = "embeddings")]
+                embed,
+                #[cfg(feature = "embeddings")]
+                embed_model,
+                raw_literals,
+                history: !no_history,
+            };
+            if watch {
+                refresh_watch_cmd::refresh_watch_cmd(
+                    &options,
+                    format,
+                    &refresh_watch_cmd::WatchSettings {
+                        poll_interval: std::time::Duration::from_millis(poll_interval_ms),
+                        settle_polls,
+                        max_refreshes,
+                    },
+                )
+            } else {
+                scan_refresh_cmd(&options, format)
+            }
+        }
         #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
         Commands::Reembed {
             data_dir,
@@ -11227,12 +11287,13 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             data_dir,
             repo,
             limit,
+            depth,
             format,
         } => {
             let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
-            query_orient_cmd(&records, selected.as_deref(), limit, format)
+            query_orient_cmd(&records, selected.as_deref(), limit, depth, format)
         }
         QuerySubcommand::Deltas {
             base,

@@ -649,7 +649,7 @@ collapsing the two would turn an unknown into a fabricated "proven ownerless"
 claim, the same distinction `embedding_identity_unrecorded` exists to draw.
 Absence has TWO causes and the field alone does not separate them: the record
 predates #117, OR it was minted by a producer other than the three stamping
-paths (`eg capture-tests`, `eg resolve-frames`, and `eg import local` each mint
+paths (`eg capture-tests`, `eg resolve-frames`, and `eg import-local-tasks` each mint
 path-bearing `Diagnostic` records without attribution), so one store written by
 one current binary can hold both — read `producer_kind` (#234) to tell them
 apart. What presence being a TOTAL function over node kind (an exhaustive
@@ -1020,6 +1020,19 @@ before interpolating it, which also keeps a newline in a filename from forging a
 Mermaid or DOT line. The `text_line!` lanes sanitize per printed line, so a
 newline inside a value still starts a new line there (honest limit).
 
+### A closed stdout reader exits 141, not a panic
+
+Rust ignores `SIGPIPE`, so before this `eg query … | head` panicked on the next
+`println!` ("failed printing to stdout: Broken pipe") and exited `101`, which
+reads as a crash. Both binaries install `broken_pipe::install()` first thing in
+`main`: that one panic exits `141` (128 + `SIGPIPE`, what a shell reports for a
+process the signal killed) and prints nothing. Every other panic, including a
+stdout failure that is not a closed pipe (a full disk behind a redirect),
+keeps the default hook. The crate forbids `unsafe`, so restoring the default
+signal disposition through `libc` is not an option. Covered by
+`tests/integration/broken_pipe.rs`, which runs both binaries against a pipe
+whose read end is already closed.
+
 ### Derived `trust` field on cross-domain answers (#114)
 
 Every record returned by a CROSS-DOMAIN CONTEXT ANSWER carries a single derived
@@ -1063,7 +1076,7 @@ whose outcome is PASSING (`status` ∈ {`pass`,`passed`,`success`} trimmed +
 case-insensitive; when `status` is absent, `exit_code == 0`; anything else fails
 CLOSED to unverified rather than overclaiming) AND which provably lives in the
 VERIFICATION DOMAIN by its record-ID prefix, not merely by carrying a
-verification-shaped kind — `eg command-evidence` mints `CommandEvidence` with an
+verification-shaped kind — `eg write command-evidence` mints `CommandEvidence` with an
 `agent_memory:v1:` id and a status derived purely from the agent-supplied
 `--exit-code`, so without the domain gate an agent could write its own proof and
 have Egregore certify it, violating the standing "an agent-authored claim is
@@ -2452,7 +2465,7 @@ Never proven from `Task.status`, never from the criterion's own
 `AcceptanceCriterion.status: verified` (echoed as `criterion_status` for citation,
 never read for bucketing), never from a commit message, prose, semantic
 similarity, or any `agent_memory:v<N>:` record whatever its kind (notably the
-`CommandEvidence` `eg command-evidence` mints from an agent-supplied
+`CommandEvidence` `eg write command-evidence` mints from an agent-supplied
 `--exit-code`). HONEST LIMIT — the gate proves the closing record was MINTED as
 verification evidence, NOT that its outcome was independently observed:
 `eg write verification --status pass` mints a `verification:v1:` `Verification`
@@ -2589,6 +2602,45 @@ ETag entries), migrate-not-discard from v2/v3/v4. Deterministic, byte-stable,
 pull-only, per-named-repo — no polling, no webhooks. See
 `docs/cli/github-import.md`, `docs/schema/import-github.md` §1/§6/§8/§9, and
 `docs/schema/project-graph.md`.
+
+### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
+
+`eg refresh` appends the commits since the store's `HistoryReplayTip` to the
+history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
+(kept by a full-history `eg init` and by each catch-up) and ingesting only the
+lines the frontier lacks. The report's `history.status` is a stable code:
+`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
+caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
+A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
+replay. `--no-history` keeps the tree-only refresh. `failed` exits 1 after the
+tree refresh is written.
+
+`eg refresh --watch` polls `HEAD` plus the changed tracked files' status, size
+and mtime (read-only `git status`, untracked/ignored/store paths excluded) and
+runs one refresh once a change has settled for `--settle-polls` polls. A
+settled signature equal to the last refreshed one never refreshes again; a
+failed refresh forgets that baseline (it may have written) and retries after
+1, 2, 4, … polls, at most 32. Index-hidden (`assume-unchanged` /
+`skip-worktree`) source files are stat'ed too. The catch-up writes the new
+`HistoryReplayTip` last, so a partial failure is retried, never answered
+`current`. These rules are a
+pure state machine (`src/refresh_watch.rs`) model checked over every
+observation sequence of length 1..=7. Each refresh takes the write lease for
+that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
+`no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
+`watch_requires_repository_root` (a subdirectory scan walks untracked files
+the tracked-only probe cannot see).
+On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
+and `eg init`, replay the HEAD commit alone (`incremental::replay_head_state`,
+bounded to one commit) and tombstone every HEAD record of a tree-shaped
+kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
+tree no longer produces: a symbol a commit added and an uncommitted edit
+removed answers `status: deleted`, not live (`head_stale_retired_records`;
+`incremental::head_stale_tombstones`). History-only records and the
+`Repository` node are never retired; commit-pinned reads are unchanged.
+Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
+`tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
 ### Rescan and refresh convergence (#553)
 

@@ -9,7 +9,7 @@ use crate::error::CodegraphError;
 /// two runs sharing the checked-in config produce byte-for-byte identical
 /// graph JSONL. With no pin the historical wall-clock path runs, unchanged.
 pub(crate) fn scan(repo_path: &Path, out: &Path, args: &ResolvedScanArgs) -> Result<()> {
-    warn_on_unconsumed_scope_pins();
+    let _scope_note = note_scan_scope();
     // Exclude the graph output and any in-tree egregore store from the dirty probe
     // (PR #186 E/FF1): a pre-existing graph.jsonl or .egregore data-dir from a
     // previous workflow must not stamp `dirty = true` on the new scan output.
@@ -118,7 +118,7 @@ pub(crate) fn scan_history(
     args: &ResolvedScanArgs,
     resume_from: Option<&Path>,
 ) -> Result<()> {
-    warn_on_unconsumed_scope_pins();
+    let _scope_note = note_scan_scope();
 
     // Issue #256: validate the commit window before any repository or output
     // work, so a conflicting or unparseable window fails with the single-line
@@ -341,21 +341,9 @@ fn scan_history_resumed(
             });
         }
     };
-
-    // Redact the merged record set exactly as the full path does: the prior
-    // records were already redacted when the frontier was written (redaction
-    // is idempotent over them), and the new commits' records need it now.
-    let mut records = outcome.graph.into_records();
-    crate::redaction::redact_code_graph(&mut records, args.raw_literals, &repository_id);
-    // Delta-encode the new commits against the frontier's tip, after
-    // redaction, exactly as a full replay encodes each commit.
-    let records = crate::history_delta::encode_resumed(
-        records,
-        &repository_id,
-        &outcome.prior_tip_sha,
-        &outcome.new_commit_shas,
-    );
-    let graph = Graph::from_records(records);
+    let processed = outcome.processed;
+    let skipped = outcome.skipped;
+    let graph = resumed_history_graph(outcome, &repository_id, args.raw_literals);
 
     let jsonl = graph
         .to_jsonl()
@@ -364,7 +352,7 @@ fn scan_history_resumed(
     // converged record set, so `--out` is left untouched — never truncated or
     // rewritten, preserving its mtime — while the processed/skipped report
     // below still prints.
-    if outcome.processed > 0 {
+    if processed > 0 {
         fs::write(out, jsonl)
             .with_context(|| format!("failed to write history graph JSONL to {}", out.display()))?;
         // The graph was rewritten, so refresh its sidecar too (issue
@@ -375,11 +363,34 @@ fn scan_history_resumed(
     }
 
     let report = serde_json::json!({
-        "processed": outcome.processed,
-        "skipped": outcome.skipped,
+        "processed": processed,
+        "skipped": skipped,
     });
     eprintln!("{}", serde_json::to_string(&report).unwrap_or_default());
     Ok(())
+}
+
+/// Redacts and delta-encodes a resumed replay's merged records, exactly as a
+/// full replay treats each commit: redaction first (idempotent over the prior
+/// records, which were redacted when the frontier was written), then the new
+/// commits are delta-encoded against the frontier's tip (ADR 0009).
+///
+/// Shared by `eg scan-history --resume-from` and the history catch-up of
+/// `eg refresh`, so both write the same bytes for the same resume.
+pub(crate) fn resumed_history_graph(
+    outcome: crate::history::HistoryResumeOutcome,
+    repository_id: &str,
+    raw_literals: bool,
+) -> Graph {
+    let mut records = outcome.graph.into_records();
+    crate::redaction::redact_code_graph(&mut records, raw_literals, repository_id);
+    let records = crate::history_delta::encode_resumed(
+        records,
+        repository_id,
+        &outcome.prior_tip_sha,
+        &outcome.new_commit_shas,
+    );
+    Graph::from_records(records)
 }
 
 /// Machine-readable report emitted by `eg refresh`.
@@ -407,6 +418,10 @@ pub(crate) struct RefreshReport {
     /// `eg init` or `eg scan` + `eg ingest`, or a deleted cache). Always 0
     /// when a cache was present: the per-file diff covers those.
     cold_cache_retired_records: usize,
+    /// HEAD-stamped history records retired because the working tree no
+    /// longer has them: a commit the history catch-up (or a cold refresh)
+    /// found added them, and an uncommitted edit removed them again.
+    head_stale_retired_records: usize,
     /// Total records submitted to the ingest adapter.
     ingest_attempted: usize,
     /// Records successfully written.
@@ -430,45 +445,147 @@ pub(crate) struct RefreshReport {
     /// state). This is the write counterpart to the read-only staleness signal
     /// (issue #82) and stays consistent with a follow-up freshness check (OO1).
     freshness_after_refresh: String,
+    /// What the history catch-up did (auto-refresh): see
+    /// `docs/cli/refresh.md#history-catch-up`.
+    pub(crate) history: crate::cli::refresh_history::HistoryCatchUpReport,
+}
+
+/// A refresh refused before anything was written (exit 2).
+///
+/// The store does not exist yet, or the cache belongs to another repository.
+/// Retrying cannot fix either, so `eg refresh --watch` stops on them too.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RefreshPrecondition {
+    /// `--data-dir` does not exist.
+    #[error("embedded store not found at {}", data_dir.display())]
+    NoPriorScan {
+        /// The missing data directory.
+        data_dir: PathBuf,
+    },
+    /// The incremental cache was built for a different repository.
+    #[error("cache at {} was built for a different repository", cache_path.display())]
+    RepositoryIdentityMismatch {
+        /// Repository ID recorded in the cache.
+        cached_id: String,
+        /// Repository ID of the tree being refreshed.
+        current_id: String,
+        /// The cache file.
+        cache_path: PathBuf,
+    },
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+impl RefreshPrecondition {
+    /// The single-line machine-readable diagnostic `eg refresh` prints on
+    /// stderr before exiting 2.
+    pub(crate) fn diagnostic(&self) -> String {
+        match self {
+            Self::NoPriorScan { data_dir } => format!(
+                r#"{{"code":"no_prior_scan","message":"embedded store not found at {}; run `eg scan <repo> --out g.jsonl && eg ingest g.jsonl --adapter embedded --data-dir {}` first"}}"#,
+                data_dir.display(),
+                data_dir.display()
+            ),
+            Self::RepositoryIdentityMismatch {
+                cached_id,
+                current_id,
+                cache_path,
+            } => format!(
+                r#"{{"code":"repository_identity_mismatch","cached_id":"{}","current_id":"{}","message":"cache at {} was built for a different repository; delete it and re-run from `eg scan`"}}"#,
+                cached_id,
+                current_id,
+                cache_path.display()
+            ),
+        }
+    }
+}
+
+/// Everything one refresh needs; shared by `eg refresh` and every cycle of
+/// `eg refresh --watch`.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Debug, Clone)]
+pub(crate) struct RefreshOptions {
+    /// Repository path to scan.
+    pub(crate) repo_path: PathBuf,
+    /// Embedded store to refresh.
+    pub(crate) data_dir: PathBuf,
+    /// Incremental cache path; `<data-dir>/codegraph-cache.json` when `None`.
+    pub(crate) cache: Option<PathBuf>,
+    /// Refresh semantic embeddings for changed nodes.
+    #[cfg(feature = "embeddings")]
+    pub(crate) embed: bool,
+    /// Embedding model for `embed`.
+    #[cfg(feature = "embeddings")]
+    pub(crate) embed_model: Option<String>,
+    /// Keep string literals unredacted (`--raw-literals`).
+    pub(crate) raw_literals: bool,
+    /// Catch the store's history up to `HEAD` (off with `--no-history`).
+    pub(crate) history: bool,
 }
 
 /// Handles `eg refresh <repo_path> --data-dir <dir> [--cache <path>] [--format json|text]`.
 ///
 /// Performs an incremental scan (BLAKE3 file-hash cache) and ingests only the
-/// changed/added/removed records into the embedded store.  Non-codegraph records
+/// changed/added/removed records into the embedded store, then catches the
+/// store's history up to `HEAD` when it holds one.  Non-codegraph records
 /// (agent-memory, project, artifact, verification) are never touched.
 #[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn scan_refresh_cmd(options: &RefreshOptions, format: OutputFormat) -> Result<()> {
+    let report = match refresh_once(options) {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(precondition) = error.downcast_ref::<RefreshPrecondition>() {
+                eprintln!("{}", precondition.diagnostic());
+                process::exit(2);
+            }
+            return Err(error);
+        }
+    };
+    print_refresh_report(&report, format)?;
+    if report.history.status == crate::cli::refresh_history::HISTORY_FAILED {
+        anyhow::bail!(
+            "history catch-up failed: {}",
+            report.history.message.as_deref().unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}
+
+/// Runs one refresh and returns its report without printing it.
+///
+/// # Errors
+///
+/// A [`RefreshPrecondition`] (inside the `anyhow` error) when the refresh was
+/// refused before writing; any other error when the scan or the tree ingest
+/// failed. A failed history catch-up is not an error here: it is reported in
+/// [`RefreshReport::history`] so the tree refresh it follows still counts.
+#[cfg(feature = "embedded-aletheiadb")]
 #[allow(clippy::too_many_lines)]
-pub(crate) fn scan_refresh_cmd(
-    repo_path: &Path,
-    data_dir: &Path,
-    cache: Option<&Path>,
-    format: OutputFormat,
-    #[cfg(feature = "embeddings")] embed: bool,
-    #[cfg(feature = "embeddings")] embed_model: Option<String>,
-    raw_literals: bool,
-) -> Result<()> {
+pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
+    let repo_path = options.repo_path.as_path();
+    let data_dir = options.data_dir.as_path();
+    let cache = options.cache.as_deref();
+    #[cfg(feature = "embeddings")]
+    let embed = options.embed;
     // Resolve the checked-in config (issue #261): fail fast on a malformed
     // file, warn on scope pins the refresh does not consume, and let the
     // config pin the redaction behavior and repository identity. The data dir
     // itself was already resolved (flag > config > default) by the dispatcher.
-    warn_on_unconsumed_scope_pins();
+    let _scope_note = note_scan_scope();
     let loaded = cli_project_config();
     let config = loaded.as_ref().map(|loaded| &loaded.config);
     let (raw_literals, _) = crate::project_config::resolve_flag(
-        raw_literals,
+        options.raw_literals,
         config.and_then(|c| c.redaction.raw_literals),
     );
     let repo_id_override = config.and_then(|c| c.repo_id_override.as_deref());
 
     // AC9: The embedded store must already exist before we can refresh it.
     if !data_dir.exists() {
-        eprintln!(
-            r#"{{"code":"no_prior_scan","message":"embedded store not found at {}; run `eg scan <repo> --out g.jsonl && eg ingest g.jsonl --adapter embedded --data-dir {}` first"}}"#,
-            data_dir.display(),
-            data_dir.display()
-        );
-        process::exit(2);
+        return Err(RefreshPrecondition::NoPriorScan {
+            data_dir: data_dir.to_path_buf(),
+        }
+        .into());
     }
 
     // Derive effective cache path: defaults to <data_dir>/codegraph-cache.json.
@@ -490,13 +607,12 @@ pub(crate) fn scan_refresh_cmd(
             let current_identity =
                 crate::identity::compute_repository_identity(repo_path, repo_id_override);
             if current_identity.id != cached_repo_id {
-                eprintln!(
-                    r#"{{"code":"repository_identity_mismatch","cached_id":"{}","current_id":"{}","message":"cache at {} was built for a different repository; delete it and re-run from `eg scan`"}}"#,
-                    cached_repo_id,
-                    current_identity.id,
-                    cache_path.display()
-                );
-                process::exit(2);
+                return Err(RefreshPrecondition::RepositoryIdentityMismatch {
+                    cached_id: cached_repo_id.to_owned(),
+                    current_id: current_identity.id,
+                    cache_path: cache_path.to_path_buf(),
+                }
+                .into());
             }
         }
     }
@@ -523,6 +639,27 @@ pub(crate) fn scan_refresh_cmd(
 
     let mut records = scan.graph.records().to_vec();
 
+    // History catch-up (auto-refresh), BEFORE the tree ingest: replay only
+    // the commits that landed since the store's history tip, and give their
+    // Repository record the tree's snapshot, exactly as `eg init` aligns its
+    // history batch. Running it first keeps the working tree's records the
+    // newest write, so a current-state read of a file with uncommitted edits
+    // answers the edits, not the commit (PR #602 review). The catch-up opens
+    // and closes the store on its own, structurally.
+    let history = if options.history {
+        let tree_identity = identity::compute_repository_identity(repo_path, repo_id_override);
+        let tree_snapshot = freshness::stored_snapshot(&records, &tree_identity.id).cloned();
+        crate::cli::refresh_history::catch_up_history(
+            repo_path,
+            data_dir,
+            repo_id_override,
+            raw_literals,
+            tree_snapshot.as_ref(),
+        )
+    } else {
+        crate::cli::refresh_history::HistoryCatchUpReport::not_requested()
+    };
+
     // Open the embedded store and ingest the incremental graph.
     #[cfg(feature = "embeddings")]
     let mut sink = if embed {
@@ -531,7 +668,7 @@ pub(crate) fn scan_refresh_cmd(
         // the embedder loads AND what the refreshed identity records; the
         // write-time conflict refusal below still prevents blending two
         // vector spaces when the resolved model differs from the index's.
-        let (embed_model, _) = resolve_embed_model(embed_model);
+        let (embed_model, _) = resolve_embed_model(options.embed_model.clone());
         let (vectors, dimensions, model) =
             generate_embeddings(&records, &embed_model).map_err(refuse_unavailable_embed_model)?;
         let sink = EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, dimensions)
@@ -553,29 +690,87 @@ pub(crate) fn scan_refresh_cmd(
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
+    // Retire what the working tree no longer has. A cold cache has no
+    // previous per-file record sets to diff against, so the store supplies
+    // that diff (`cold_refresh_stale_tombstones`).
     let mut cold_cache_retired_records = 0;
-    if cold_cache {
-        let repository_id = records.iter().find_map(|record| match record {
+    let mut cold_store_ids: Option<std::collections::HashSet<String>> = None;
+    let repository_id = records.iter().find_map(|record| match record {
+        GraphRecord::Node {
+            id,
+            kind: NodeKind::Repository,
+            ..
+        } => Some(id.clone()),
+        _ => None,
+    });
+    let transaction_time = chrono::Utc::now().to_rfc3339();
+    if cold_cache && let Some(repository_id) = &repository_id {
+        let store_records = sink
+            .read_all_records()
+            .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
+        let retired = crate::incremental::cold_refresh_stale_tombstones(
+            &store_records,
+            &records,
+            repository_id,
+            &transaction_time,
+        );
+        cold_cache_retired_records = retired.len();
+        records.extend(retired);
+        cold_store_ids = Some(
+            store_records
+                .iter()
+                .map(|record| record.id().to_owned())
+                .collect(),
+        );
+    }
+
+    // A history record stamped at HEAD that an uncommitted edit removed was
+    // in no file cache, so nothing above retires it, and the HEAD-anchored
+    // view would answer it live (`head_stale_tombstones`). Only a dirty tree
+    // can lack a HEAD record, and only a catch-up that wrote history (or a
+    // cold refresh, over what the store holds) can have just stamped one.
+    let tree_dirty = records.iter().any(|record| {
+        matches!(
+            record,
             GraphRecord::Node {
-                id,
                 kind: NodeKind::Repository,
+                source_snapshot: Some(snapshot),
                 ..
-            } => Some(id.clone()),
-            _ => None,
-        });
-        if let Some(repository_id) = repository_id {
-            let store_records = sink
-                .read_all_records()
-                .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
-            let retired = crate::incremental::cold_refresh_stale_tombstones(
-                &store_records,
-                &records,
-                &repository_id,
-                &chrono::Utc::now().to_rfc3339(),
-            );
-            cold_cache_retired_records = retired.len();
-            records.extend(retired);
-        }
+            } if snapshot.dirty
+        )
+    });
+    let history_wrote = matches!(
+        history.status,
+        crate::cli::refresh_history::HISTORY_ADVANCED
+            | crate::cli::refresh_history::HISTORY_BOOTSTRAPPED
+    );
+    let mut head_stale_retired_records = 0;
+    if tree_dirty && (history_wrote || cold_store_ids.is_some()) {
+        let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
+            .context("failed to replay the HEAD commit")?;
+        let already: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let retired_at_head: Vec<GraphRecord> =
+            crate::incremental::head_stale_tombstones(&head_state, &records, &transaction_time)
+                .into_iter()
+                .filter(|record| match record {
+                    GraphRecord::Tombstone { deleted_id, .. } => {
+                        !already.contains(deleted_id)
+                            && (history_wrote
+                                || cold_store_ids
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(deleted_id)))
+                    }
+                    _ => true,
+                })
+                .collect();
+        head_stale_retired_records = retired_at_head.len();
+        records.extend(retired_at_head);
     }
 
     let ingest_report = ingest_records(&records, &mut sink);
@@ -623,7 +818,7 @@ pub(crate) fn scan_refresh_cmd(
         .code()
         .to_owned();
 
-    let refresh_report = RefreshReport {
+    Ok(RefreshReport {
         rebuilt_files,
         rebuilt_count,
         reused_files,
@@ -631,13 +826,24 @@ pub(crate) fn scan_refresh_cmd(
         tombstoned_files,
         tombstoned_count,
         cold_cache_retired_records,
+        head_stale_retired_records,
         ingest_attempted: ingest_report.attempted,
         ingest_succeeded: ingest_report.succeeded,
         ingest_failed: ingest_report.failed,
         embed_status,
         freshness_after_refresh,
-    };
+        history,
+    })
+}
 
+/// Prints a refresh report in the requested format. `json` is the pretty
+/// object of `eg refresh`; [`print_refresh_report_line`] is the one-line form
+/// of `eg refresh --watch`.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn print_refresh_report(
+    refresh_report: &RefreshReport,
+    format: OutputFormat,
+) -> Result<()> {
     match format {
         OutputFormat::Json => {
             println!(
@@ -653,6 +859,10 @@ pub(crate) fn scan_refresh_cmd(
             println!(
                 "cold_cache_retired_records: {}",
                 refresh_report.cold_cache_retired_records
+            );
+            println!(
+                "head_stale_retired_records: {}",
+                refresh_report.head_stale_retired_records
             );
             println!("attempted: {}", refresh_report.ingest_attempted);
             println!("succeeded: {}", refresh_report.ingest_succeeded);
@@ -671,6 +881,7 @@ pub(crate) fn scan_refresh_cmd(
             for f in &refresh_report.tombstoned_files {
                 println!("tombstoned_file: {f}");
             }
+            println!("history: {}", refresh_report.history.status);
         }
     }
 

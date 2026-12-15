@@ -9,8 +9,10 @@
 
 mod plan;
 mod release;
+mod rerun;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use smop::cli::{Parser, Subcommand, clap};
 use smop::{Context, Result, fs, path, script, sh};
@@ -49,19 +51,54 @@ enum Task {
         /// A feature config to test; repeat for several.
         #[arg(long = "config", value_enum)]
         configs: Vec<TestConfig>,
-        /// Test threads per binary. CI uses 2; see `plan::DEFAULT_TEST_THREADS`.
+        /// Test threads per binary. CI uses 4; see `plan::DEFAULT_TEST_THREADS`.
         #[arg(long, default_value_t = plan::DEFAULT_TEST_THREADS)]
         test_threads: u32,
         /// Extra arguments for the test binaries.
         #[arg(last = true)]
         extra: Vec<String>,
     },
+    /// Same-commit rerun protocol: run one config's tests N times, each in a
+    /// different shuffled order, and report every test whose verdict ever
+    /// failed, with its fail rate and the seeds that replay it.
+    ///
+    /// Fails if any run failed. See `docs/ci/test-health.md`.
+    Rerun {
+        /// The feature config to rerun.
+        #[arg(long = "config", value_enum, default_value_t = TestConfig::Default)]
+        config: TestConfig,
+        /// Number of runs.
+        #[arg(long, default_value_t = rerun::DEFAULT_RUNS)]
+        runs: u32,
+        /// Test threads per binary. CI uses 4; see `plan::DEFAULT_TEST_THREADS`.
+        #[arg(long, default_value_t = plan::DEFAULT_TEST_THREADS)]
+        test_threads: u32,
+        /// The shuffle seed of the first run; run i uses `first_seed + i`.
+        #[arg(long, default_value_t = 1)]
+        first_seed: u64,
+        /// Extra arguments for the test binaries (a filter, say).
+        #[arg(last = true)]
+        extra: Vec<String>,
+    },
     /// CI's cold query-latency budget gate (issue #255), on a release build.
     QueryLatency,
-    /// CI's structural query budget + scaling gate (issue #120).
+    /// CI's structural query budget + scaling gate (issue #120), then the
+    /// time-to-first-citable-answer gate (issue #57) on its own.
     QueryBudget,
     /// Everything the CI workflow runs on a pull request, one job after another.
     Ci,
+    /// Orient in this repository with eg: scan it and print the orientation map.
+    ///
+    /// Builds the release `eg` (unless `--eg` names one), scans the repository
+    /// root into `target/egregore/self.graph.jsonl` (honoring `egregore.toml`),
+    /// and prints `eg query orient --depth 2`. Query the graph afterwards with
+    /// `--graph target/egregore/self.graph.jsonl`; see CLAUDE.md.
+    Orient {
+        /// An `eg` binary to use instead of building one (an `edge` release,
+        /// say).
+        #[arg(long)]
+        eg: Option<PathBuf>,
+    },
     /// Build the release `eg` into `dist/` with its SHA-256 file.
     Dist {
         /// The asset name. Defaults to `eg-<host triple>`.
@@ -110,6 +147,13 @@ fn run(task: Task, root: &Path) -> Result<()> {
             test_threads,
             extra,
         } => test(root, &configs, test_threads, &extra),
+        Task::Rerun {
+            config,
+            runs,
+            test_threads,
+            first_seed,
+            extra,
+        } => rerun_protocol(root, config, runs, test_threads, first_seed, &extra),
         Task::QueryLatency => query_latency(root),
         Task::QueryBudget => query_budget(root),
         Task::Ci => {
@@ -118,6 +162,7 @@ fn run(task: Task, root: &Path) -> Result<()> {
             query_latency(root)?;
             query_budget(root)
         }
+        Task::Orient { eg } => orient(root, eg),
         Task::Dist { asset } => dist(root, asset),
         Task::Publish { target } => publish(root, target),
     }
@@ -146,6 +191,55 @@ fn test(root: &Path, configs: &[TestConfig], threads: u32, extra: &[String]) -> 
         script::timed(&format!("test ({})", config.name()), || {
             cargo(root, &plan::test_args(config, threads, extra))
         })?;
+    }
+    Ok(())
+}
+
+fn rerun_protocol(
+    root: &Path,
+    config: TestConfig,
+    runs: u32,
+    threads: u32,
+    first_seed: u64,
+    extra: &[String],
+) -> Result<()> {
+    let built = sh::cargo()
+        .args(rerun::build_args(config))
+        .dir(root)
+        .echo()
+        .capture()?;
+    let binaries = rerun::executables(built.stderr());
+    if binaries.is_empty() {
+        smop::anyhow::bail!("`cargo test --no-run` reported no test binary");
+    }
+    let mut tally = rerun::Tally::default();
+    for run in 0..runs {
+        let seed = first_seed + u64::from(run);
+        let start = Instant::now();
+        let mut succeeded = true;
+        let mut stdout = String::new();
+        for binary in &binaries {
+            let output = sh::cmd(root.join(binary))
+                .args(rerun::libtest_args(threads, seed, extra))
+                .env(rerun::UNSTABLE_LIBTEST_ENV, "1")
+                .env("CARGO_MANIFEST_DIR", root)
+                .dir(root)
+                .output_raw()?;
+            succeeded &= output.status.success();
+            stdout.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
+        tally.record(seed, &stdout, succeeded);
+        eprintln!(
+            "rerun {}/{runs} ({}) seed={seed}: {} in {:.0}s",
+            run + 1,
+            config.name(),
+            if succeeded { "ok" } else { "FAILED" },
+            start.elapsed().as_secs_f64()
+        );
+    }
+    print!("{}", tally.report());
+    if tally.any_failure() {
+        smop::anyhow::bail!("the rerun protocol saw failures; see the report above");
     }
     Ok(())
 }
@@ -194,7 +288,50 @@ fn query_budget(root: &Path) -> Result<()> {
         .args(["audit", "query-budget"])
         .dir(root)
         .echo()
+        .run()?;
+    // The time-to-first-citable-answer gate (issue #57) on the same debug
+    // binary: the manifest's 2s warm-p95 budget, measured with nothing else
+    // running. See `plan::symbol_latency_args`.
+    sh::cmd(egregore_bin(root, "debug"))
+        .args(plan::symbol_latency_args())
+        .dir(root)
+        .echo()
         .run()
+}
+
+fn orient(root: &Path, eg: Option<PathBuf>) -> Result<()> {
+    let eg = if let Some(eg) = eg {
+        eg
+    } else {
+        cargo(root, &plan::orient_build_args())?;
+        target_dir(root)
+            .join("release")
+            .join(format!("eg{}", std::env::consts::EXE_SUFFIX))
+    };
+    let graph = target_dir(root).join(plan::ORIENT_GRAPH);
+    if let Some(parent) = graph.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let graph = graph
+        .to_str()
+        .context("the target directory path is not UTF-8")?
+        .to_owned();
+    script::timed("eg scan", || {
+        sh::cmd(&eg)
+            .args(plan::orient_scan_args(&graph))
+            .dir(root)
+            .echo()
+            .run()
+    })?;
+    sh::cmd(&eg)
+        .args(plan::orient_map_args(&graph))
+        .dir(root)
+        .run()?;
+    println!("\ngraph: {graph}");
+    println!(
+        "next: eg query <lane> ... --graph {graph} (lanes: eg query --help; CLAUDE.md lists the common ones)"
+    );
+    Ok(())
 }
 
 fn dist(root: &Path, asset: Option<String>) -> Result<()> {

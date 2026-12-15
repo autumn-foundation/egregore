@@ -232,6 +232,76 @@ fn content_json(record: &GraphRecord) -> String {
     serde_json::to_string(&stripped).unwrap_or_default()
 }
 
+/// Runs `view` on `record` with its `temporal` and `producer` fields
+/// removed, then puts them back: the in-place equivalent of serializing
+/// [`content_json`]'s clone, without cloning the record.
+fn with_content_view<R>(record: &mut GraphRecord, view: impl FnOnce(&GraphRecord) -> R) -> R {
+    let (temporal, producer) = match record {
+        GraphRecord::Node {
+            temporal, producer, ..
+        }
+        | GraphRecord::Edge {
+            temporal, producer, ..
+        } => (temporal.take(), producer.take()),
+        GraphRecord::Tombstone { producer, .. } => (None, producer.take()),
+    };
+    let result = view(record);
+    match record {
+        GraphRecord::Node {
+            temporal: slot_temporal,
+            producer: slot_producer,
+            ..
+        }
+        | GraphRecord::Edge {
+            temporal: slot_temporal,
+            producer: slot_producer,
+            ..
+        } => {
+            *slot_temporal = temporal;
+            *slot_producer = producer;
+        }
+        GraphRecord::Tombstone {
+            producer: slot_producer,
+            ..
+        } => *slot_producer = producer,
+    }
+    result
+}
+
+/// [`group_fingerprint`] over records the caller owns, computed in place.
+///
+/// Byte-for-byte the same hash: a one-record group hashes its content JSON
+/// and a newline, streamed straight into the hasher; a larger group sorts its
+/// content lines first, exactly as [`group_fingerprint`] does. Encoding a
+/// commit fingerprints every record of the tree, so skipping the per-record
+/// clone and `String` matters.
+fn owned_group_fingerprint(records: &mut [GraphRecord], indices: &[usize]) -> Fingerprint {
+    let mut hasher = blake3::Hasher::new();
+    if let [index] = indices {
+        with_content_view(&mut records[*index], |record| {
+            // Writing into a hasher cannot fail, and serializing a
+            // `GraphRecord` cannot either (see `content_json`).
+            let _ = serde_json::to_writer(&mut hasher, record);
+        });
+        hasher.update(b"\n");
+        return *hasher.finalize().as_bytes();
+    }
+    let mut lines: Vec<String> = indices
+        .iter()
+        .map(|&index| {
+            with_content_view(&mut records[index], |record| {
+                serde_json::to_string(record).unwrap_or_default()
+            })
+        })
+        .collect();
+    lines.sort_unstable();
+    for line in &lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// Fingerprint of a group of records that share one stable ID. Independent
 /// of the order the group's records arrive in.
 fn group_fingerprint<'a>(records: impl Iterator<Item = &'a GraphRecord>) -> Fingerprint {
@@ -280,7 +350,7 @@ impl DeltaEncoder {
     /// A batch with no `Commit` node stamped with `sha` cannot carry a
     /// delta marker, so it is passed through whole and the next commit
     /// starts a new chain with no base.
-    pub fn encode_commit(&mut self, sha: &str, records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    pub fn encode_commit(&mut self, sha: &str, mut records: Vec<GraphRecord>) -> Vec<GraphRecord> {
         let commit_index = records.iter().position(|record| {
             matches!(
                 record,
@@ -295,26 +365,42 @@ impl DeltaEncoder {
             return records;
         };
 
-        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (index, record) in records.iter().enumerate() {
-            if record_commit(record) == Some(sha) {
-                groups.entry(record.id()).or_default().push(index);
-            }
-        }
-        let mut state: DeltaState = HashMap::with_capacity(groups.len());
+        // The commit's records grouped by stable ID: indices sorted by
+        // (ID, input position), so each group is a run that keeps input order.
+        // Sorting `(ID, index)` keys, not indices that dereference the
+        // (multi-kilobyte) records on every comparison, keeps the sort in cache.
+        let mut keyed: Vec<(&str, usize)> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record_commit(record) == Some(sha))
+            .map(|(index, record)| (record.id(), index))
+            .collect();
+        keyed.sort_unstable();
+        let stamped: Vec<usize> = keyed.into_iter().map(|(_, index)| index).collect();
+        let mut state: DeltaState = HashMap::with_capacity(stamped.len());
         let mut keep = vec![true; records.len()];
         let (base_commit, previous_state) = match self.previous.take() {
             Some((base, state)) => (Some(base), state),
             None => (None, DeltaState::new()),
         };
-        for (id, indices) in &groups {
-            let fingerprint = group_fingerprint(indices.iter().map(|&index| &records[index]));
-            if previous_state.get(*id) == Some(&fingerprint) {
+        let mut start = 0;
+        while start < stamped.len() {
+            let id = records[stamped[start]].id();
+            let end = start
+                + stamped[start..]
+                    .iter()
+                    .take_while(|&&index| records[index].id() == id)
+                    .count();
+            let indices = &stamped[start..end];
+            let fingerprint = owned_group_fingerprint(&mut records, indices);
+            let id = records[indices[0]].id();
+            if previous_state.get(id) == Some(&fingerprint) {
                 for &index in indices {
                     keep[index] = false;
                 }
             }
-            state.insert((*id).to_owned(), fingerprint);
+            state.insert(id.to_owned(), fingerprint);
+            start = end;
         }
         let mut retired: Vec<String> = previous_state
             .into_keys()
@@ -329,20 +415,15 @@ impl DeltaEncoder {
             base_commit,
             retired,
         };
-        let encoded = records
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| keep[*index])
-            .map(|(index, record)| {
-                if index == commit_index {
-                    record.with_history_delta(payload.clone())
-                } else {
-                    record
-                }
-            })
-            .collect();
+        if let GraphRecord::Node { history_delta, .. } = &mut records[commit_index] {
+            *history_delta = Some(Box::new(payload));
+        }
+        // In place: records are several kilobytes inline, so rebuilding the
+        // vector would copy every kept one.
+        let mut keep = keep.into_iter();
+        records.retain(|_| keep.next().unwrap_or(true));
         self.previous = Some((sha.to_owned(), state));
-        encoded
+        records
     }
 }
 

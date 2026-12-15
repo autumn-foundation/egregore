@@ -18,6 +18,8 @@
 //!   vector index (issue #182). Reuses the daemon's `semantic_search` verb and
 //!   the issue #104 embedding-compatibility gate, so per-match fields and the
 //!   ranked order are identical to `eg query semantic`.
+//! - **`hot_paths`** — the span signatures by p95, error rate or count,
+//!   for the Runtime tab of zerg.
 //! - **`browse_nodes`** and **`node_neighbors`** — browse the nodes of the
 //!   store and the edges of one node, for the index explorer of zerg
 //!   (`crate::explore`).
@@ -327,6 +329,29 @@ pub struct NodeNeighborsArgs {
     #[serde(default)]
     pub id: String,
     /// Edges per direction; default 100, clamped to 1..=500.
+    pub limit: Option<u64>,
+    /// `AletheiaDB` data directory (default: the server's configured store).
+    pub data_dir: Option<String>,
+    /// Working-tree path the store freshness verdict is computed against
+    /// (default: the MCP server's current directory).
+    pub repo_path: Option<String>,
+}
+
+/// Arguments for the `hot_paths` tool (the Runtime tab of zerg).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct HotPathsArgs {
+    /// Restrict to one repository (record ID or display handle).
+    pub repo: Option<String>,
+    /// Only spans whose code path starts with this prefix.
+    pub under: Option<String>,
+    /// The window in hours, ending at the newest bucket hour; default 168,
+    /// at most 2160. Ignored with `range`.
+    pub hours: Option<u64>,
+    /// `p95` (default), `error_rate` or `count`.
+    pub sort: Option<String>,
+    /// `BASE..HEAD`, two 40-hex revisions: compare two releases.
+    pub range: Option<String>,
+    /// Row cap; default 20, at most 200.
     pub limit: Option<u64>,
     /// `AletheiaDB` data directory (default: the server's configured store).
     pub data_dir: Option<String>,
@@ -1330,6 +1355,37 @@ impl EgregoreMcpServer {
         };
         let mut payload = crate::explore::node_neighbors(&records, &args.id, args.limit);
         stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
+        serde_json::to_string(&payload).unwrap_or_default()
+    }
+
+    /// The span signatures of the store by p95, error rate or count, over a
+    /// window or between two releases. The read side of the zerg Runtime
+    /// tab, and the same answer as `eg query hot-paths`.
+    #[tool(description = "Hot paths: the span signatures of the store \
+            (hourly rollups of the fleet's spans) ranked by `sort` \
+            (`p95` default, `error_rate`, `count`) over the last `hours` \
+            (default 168) before the newest bucket hour, or between two \
+            releases with `range` = BASE..HEAD (40-hex revisions; rows \
+            carry the BASE numbers and the change). Each row names its \
+            service, span name, code location and the symbol it resolves \
+            to (`target`). Filter with `repo` and `under` (a path prefix). \
+            `limit` caps rows (default 20, at most 200). A p95 is the upper \
+            edge of its log-scale bucket (`p95_us_at_most`). Errors use the \
+            stable envelope (no_spans, unknown_revision, invalid_limit, \
+            invalid_hours, malformed_range, invalid_sort). Runtime \
+            observations are leads, never verification.")]
+    #[must_use]
+    pub fn hot_paths(&self, Parameters(args): Parameters<HotPathsArgs>) -> String {
+        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
+        let records = match Self::read_records(&data_dir) {
+            Ok(records) => records,
+            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
+        };
+        let mut payload = tool_hot_paths_from_records(&records, &args);
+        if payload.get("ok") == Some(&Value::Bool(true)) {
+            stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
+        }
         serde_json::to_string(&payload).unwrap_or_default()
     }
 
@@ -3338,6 +3394,94 @@ fn unresolved_to_json(u: &query::UnresolvedRef) -> Value {
         "target_domain": u.target_domain,
         "verification_status": "unresolved",
     })
+}
+
+/// The `hot_paths` answer over `records`: the `eg query hot-paths` answer
+/// with `ok: true`, or a stable error envelope. Pure: performs no I/O.
+#[must_use]
+pub fn tool_hot_paths_from_records(records: &[GraphRecord], args: &HotPathsArgs) -> Value {
+    let sort = match args.sort.as_deref().filter(|sort| !sort.is_empty()) {
+        None | Some("p95") => query::HotPathsSort::P95,
+        Some("error_rate") => query::HotPathsSort::ErrorRate,
+        Some("count") => query::HotPathsSort::Count,
+        Some(other) => {
+            return json!({
+                "ok": false,
+                "error": {
+                    "code": "invalid_sort",
+                    "message": format!("sort takes p95, error_rate or count, not {other}"),
+                },
+            });
+        }
+    };
+    let range = match args.range.as_deref().filter(|range| !range.is_empty()) {
+        None => None,
+        Some(text) => match text.split_once("..") {
+            Some(pair) => Some(pair),
+            None => return hot_paths_error(&query::HotPathsError::MalformedRange),
+        },
+    };
+    // A pinned span resolves among the records of its own revision. A
+    // delta-encoded `scan-history` store holds only what changed at each
+    // commit, so rebuild every commit's full state first, as the CLI
+    // history loader does.
+    let records: std::borrow::Cow<'_, [GraphRecord]> = if records
+        .iter()
+        .any(|record| record.history_delta().is_some())
+    {
+        std::borrow::Cow::Owned(crate::history_delta::materialize_in_store_order(
+            records.to_vec(),
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(records)
+    };
+    let records = records.as_ref();
+    let index = query::RepositoryIndex::build(records);
+    let scope = match args.repo.as_deref().filter(|repo| !repo.is_empty()) {
+        None => None,
+        Some(selector) => match index.resolve_selector(selector) {
+            Ok(id) => Some(id.to_owned()),
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "error": { "code": err.code(), "selector": selector },
+                });
+            }
+        },
+    };
+    // Out-of-range numbers stay out of range, so the lane refuses them.
+    let hours = args.hours.map_or(query::SPAN_WINDOW_HOURS, |hours| {
+        u32::try_from(hours).unwrap_or(u32::MAX)
+    });
+    let limit = args.limit.map_or(query::HOT_PATHS_DEFAULT_LIMIT, |limit| {
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    });
+    let options = query::HotPathsOptions {
+        repo_scope: scope.as_deref(),
+        under: args.under.as_deref().filter(|under| !under.is_empty()),
+        hours,
+        sort,
+        limit,
+        range,
+    };
+    match query::hot_paths(records, &options) {
+        Ok(answer) => {
+            let mut payload = serde_json::to_value(&answer).unwrap_or_else(|_| json!({}));
+            if let Value::Object(map) = &mut payload {
+                map.insert(String::from("ok"), Value::Bool(true));
+            }
+            payload
+        }
+        Err(error) => hot_paths_error(&error),
+    }
+}
+
+fn hot_paths_error(error: &query::HotPathsError) -> Value {
+    let mut detail = serde_json::to_value(error).unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut detail {
+        map.insert(String::from("message"), Value::String(error.to_string()));
+    }
+    json!({ "ok": false, "error": detail })
 }
 
 // ── Error helpers ─────────────────────────────────────────────────────────────

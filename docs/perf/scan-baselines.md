@@ -279,3 +279,51 @@ DHAT bytes on ripgrep 16,482,717,278 → 16,462,945,232 (−0.12%); peak heap
 `redact_code_graph` falls from 16.5% to 3.7% of ripgrep Ir; what remains is
 mostly SipHash over the memo keys plus the detectors on the commit's changed
 texts.
+
+## `eg scan-history`: baseline before reusing cross-file records on source-free commits
+
+Trunk `deb46ea`, same harness (`--history 10`), fresh container. Every
+replayed commit reruns the tree-wide cross-file passes (CALLS, IMPLEMENTS,
+macros) over the whole tree's facts, even when the commit touched no source
+file at all (docs, CI, `Cargo.lock`). In the last 200 commits, 87 of
+ripgrep's, 79 of serde_json's and 92 of egregore's change no indexed source
+file; in the ripgrep ×10 window it is 6 of 10, in serde_json ×10 2 of 10.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep ×10 | 475,221 | 31,652,631,417 | 18,453,090 | 16,462,984,865 | 590,476,406 | `9f34f77e…179d` |
+| serde_json ×10 | 122,914 | 12,616,830,713 | | | | `5ae6843b…6fc8` |
+
+Where the cost goes (ripgrep ×10, inclusive Ir): `replay_commit` 59.6%
+(Tree-sitter extraction 26.7%), `GraphRecord::serialize` 20.1%,
+`cross_file_call_records` 16.9% (`DefinitionIndex::candidates` 6.1%,
+`record_candidate_edge` 3.9%, `DefinitionIndex::build` 3.4%,
+`cross_file_construct_records` 2.7%), `label_same_file_call_resolutions`
+5.0%, `redact_code_graph` 3.3%.
+
+## `eg scan-history`: after: reuse cross-file records on source-free commits
+
+Same harness, machine and session. The CALLS, IMPLEMENTS and macro passes
+read only the repository ID and the per-file facts, and the facts are a pure
+function of the tree's `(path, blob OID)` pairs, which `ReplayMemo` already
+tracks. `ReplayMemo::cross_file` keeps the previous tree's unstamped
+cross-file records; `replay_commit_sources` clears it whenever any source
+path or OID differs from the previous tree (a changed or added blob, or a
+path left over, i.e. a deletion), so a commit that touches no source file
+re-stamps the kept records with its own temporal provenance instead of
+re-resolving every call. A test
+(`source_free_commits_restamp_cross_file_calls_and_deletions_recompute_them`)
+pins docs-only commits, a pure deletion and a restore; it fails if the
+leftover-path check is dropped.
+
+| Workload | Source-free commits | Ir before | Ir after | Δ Ir | graph |
+|---|---|---|---|---|---|
+| ripgrep ×10 | 6 / 10 | 31,652,631,417 | 28,614,888,753 | −9.60% | masked sha identical, masked file byte-identical |
+| ripgrep ×30 | 15 / 30 | 80,811,319,275 | 73,419,569,066 | −9.15% | masked sha identical, masked file byte-identical |
+| serde_json ×10 | 2 / 10 | 12,616,830,713 | 12,179,871,793 | −3.46% | masked sha identical, masked file byte-identical |
+
+DHAT on ripgrep ×10: allocs 18,453,090 → 17,239,755 (−6.58%), bytes
+16,462,984,865 → 15,094,138,799 (−8.31%), peak heap 590,476,406 →
+696,391,838 (+17.9%): the memo holds one tree's cross-file records (about
+28k CALLS edges at ripgrep HEAD) next to the commit being replayed. It is
+still bounded by one tree, as #519 requires.

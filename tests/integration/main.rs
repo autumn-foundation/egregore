@@ -23,6 +23,7 @@ mod author_attribution_doc;
 mod autoindex;
 mod blast_radius;
 mod brief;
+mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
 mod capture_bench;
@@ -91,6 +92,7 @@ mod history_reappearing_edge;
 mod history_safety;
 mod history_source_memo;
 mod history_streaming;
+mod history_unit_cache;
 mod history_window;
 mod hot_paths;
 mod identity;
@@ -180,6 +182,7 @@ mod query_undocumented;
 mod query_unreferenced;
 mod query_unsafe_sites;
 mod rename_slips;
+mod scan_scope;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
 mod query_suppressions;
 // Appended (issue #265); kept at the end to minimize cross-lane merge conflicts.
@@ -199,6 +202,8 @@ mod redaction;
 mod redaction_report;
 mod reembed;
 mod refresh;
+#[cfg(feature = "embedded-aletheiadb")]
+mod refresh_watch;
 mod reingest_noop;
 mod repair;
 mod repo_catalog;

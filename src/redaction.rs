@@ -1418,6 +1418,132 @@ pub fn redact_code_graph_memoized(
     memo.advance();
 }
 
+/// The redaction evidence of one temporal group: secrets masked per detector
+/// class, and how many nodes had any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedactionTally {
+    /// Masked literals per detector class.
+    pub counts: std::collections::HashMap<SecretClass, usize>,
+    /// Nodes with at least one masked literal.
+    pub masked_nodes: usize,
+}
+
+impl RedactionTally {
+    /// Adds `other`'s evidence to this tally.
+    pub fn add(&mut self, other: &Self) {
+        for (class, count) in &other.counts {
+            *self.counts.entry(*class).or_insert(0) += count;
+        }
+        self.masked_nodes += other.masked_nodes;
+    }
+}
+
+/// Redacts the code-graph node texts of `records` in place, exactly as
+/// [`redact_code_graph`] does, and returns the evidence.
+///
+/// No diagnostic is appended: the caller folds tallies from several record sets of one
+/// temporal group into one [`redaction_evidence_diagnostic`].
+pub fn redact_code_graph_nodes(records: &mut [GraphRecord]) -> RedactionTally {
+    let mut tally = RedactionTally::default();
+    for record in records.iter_mut() {
+        if let GraphRecord::Node {
+            kind,
+            summary,
+            signature,
+            doc,
+            ..
+        } = record
+            && is_code_graph_kind(*kind)
+        {
+            let counts = redact_node_text_fields(summary, signature, doc, REDACTION_MARKER);
+            if !counts.is_empty() {
+                tally.masked_nodes += 1;
+                for (class, count) in counts {
+                    *tally.counts.entry(class).or_insert(0) += count;
+                }
+            }
+        }
+    }
+    tally
+}
+
+/// The `redaction_evidence` diagnostic for one temporal group's tally, as
+/// [`redact_code_graph`] appends it.
+///
+/// `fallback_valid_time` (time, source)
+/// stamps a group with no temporal metadata; `producer` is the batch's.
+#[must_use]
+pub fn redaction_evidence_diagnostic(
+    repository_id: &str,
+    temporal: Option<crate::ir::TemporalMetadata>,
+    tally: &RedactionTally,
+    fallback_valid_time: (&Option<String>, &Option<String>),
+    producer: Option<&crate::ir::Producer>,
+) -> GraphRecord {
+    let total_literals: usize = tally.counts.values().sum();
+    let total_nodes = tally.masked_nodes;
+
+    let mut class_details = tally
+        .counts
+        .iter()
+        .map(|(class, count)| format!("{}: {}", class.as_str(), count))
+        .collect::<Vec<_>>();
+    class_details.sort();
+    let class_details_str = class_details.join(", ");
+
+    let summary = format!(
+        "Redacted {total_literals} literals across {total_nodes} nodes. Detector classes: {class_details_str}"
+    );
+
+    let commit_sha = temporal.as_ref().map(|t| t.git_commit.as_str());
+    let diag_id = commit_sha.map_or_else(
+        || crate::stable_id(&["node", "diagnostic", "redaction_evidence", repository_id]),
+        |sha| {
+            crate::stable_id(&[
+                "node",
+                "diagnostic",
+                "redaction_evidence",
+                repository_id,
+                sha,
+            ])
+        },
+    );
+
+    let mut diag = GraphRecord::node(
+        diag_id,
+        NodeKind::Diagnostic,
+        None,
+        None,
+        Some("redaction_evidence".to_owned()),
+        summary,
+    );
+
+    if let GraphRecord::Node {
+        redaction_policy_version,
+        ..
+    } = &mut diag
+    {
+        *redaction_policy_version = Some(crate::redaction::REDACTION_POLICY_VERSION.to_owned());
+    }
+
+    if let Some(t) = temporal {
+        diag = diag.with_temporal(t);
+    } else if let GraphRecord::Node {
+        valid_time,
+        valid_time_source,
+        ..
+    } = &mut diag
+    {
+        valid_time.clone_from(fallback_valid_time.0);
+        valid_time_source.clone_from(fallback_valid_time.1);
+    }
+
+    if let Some(prod) = producer {
+        diag = diag.with_producer(prod.clone());
+    }
+    diag
+}
+
 #[allow(clippy::too_many_lines)]
 fn redact_code_graph_inner(
     records: &mut Vec<GraphRecord>,
@@ -1501,68 +1627,17 @@ fn redact_code_graph_inner(
         if counts.is_empty() {
             continue;
         }
-        let total_nodes = group_masked_nodes.get(&temporal).copied().unwrap_or(0);
-        let total_literals: usize = counts.values().sum();
-
-        let mut class_details = counts
-            .iter()
-            .map(|(class, count)| format!("{}: {}", class.as_str(), count))
-            .collect::<Vec<_>>();
-        class_details.sort();
-        let class_details_str = class_details.join(", ");
-
-        let summary = format!(
-            "Redacted {total_literals} literals across {total_nodes} nodes. Detector classes: {class_details_str}"
-        );
-
-        let commit_sha = temporal.as_ref().map(|t| t.git_commit.as_str());
-        let diag_id = commit_sha.map_or_else(
-            || crate::stable_id(&["node", "diagnostic", "redaction_evidence", repository_id]),
-            |sha| {
-                crate::stable_id(&[
-                    "node",
-                    "diagnostic",
-                    "redaction_evidence",
-                    repository_id,
-                    sha,
-                ])
-            },
-        );
-
-        let mut diag = GraphRecord::node(
-            diag_id,
-            NodeKind::Diagnostic,
-            None,
-            None,
-            Some("redaction_evidence".to_owned()),
-            summary,
-        );
-
-        if let GraphRecord::Node {
-            redaction_policy_version,
-            ..
-        } = &mut diag
-        {
-            *redaction_policy_version = Some(crate::redaction::REDACTION_POLICY_VERSION.to_owned());
-        }
-
-        if let Some(t) = temporal {
-            diag = diag.with_temporal(t);
-        } else if let GraphRecord::Node {
-            valid_time,
-            valid_time_source,
-            ..
-        } = &mut diag
-        {
-            valid_time.clone_from(&existing_valid_time);
-            valid_time_source.clone_from(&existing_valid_time_source);
-        }
-
-        if let Some(ref prod) = existing_producer {
-            diag = diag.with_producer(prod.clone());
-        }
-
-        diags.push(diag);
+        let tally = RedactionTally {
+            masked_nodes: group_masked_nodes.get(&temporal).copied().unwrap_or(0),
+            counts,
+        };
+        diags.push(redaction_evidence_diagnostic(
+            repository_id,
+            temporal,
+            &tally,
+            (&existing_valid_time, &existing_valid_time_source),
+            existing_producer.as_ref(),
+        ));
     }
 
     diags.sort_by(|a, b| a.id().cmp(b.id()));

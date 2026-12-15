@@ -4,10 +4,14 @@ pub(crate) fn query_orient_cmd(
     records: &[GraphRecord],
     repo_id: Option<&str>,
     limit: usize,
+    depth: Option<usize>,
     format: OutputFormat,
 ) -> Result<()> {
     match query::orientation_map(records, repo_id, limit) {
-        Ok(map) => {
+        Ok(mut map) => {
+            if let Some(depth) = depth {
+                query::truncate_module_tree(&mut map.module_tree, depth);
+            }
             match format {
                 OutputFormat::Json => {
                     let envelope = serde_json::json!({
@@ -113,13 +117,17 @@ pub(crate) fn print_tree_node_text(node: &query::ModuleTreeNode, indent: usize) 
             format!("[{reason_str}]")
         },
     );
+    let elided = node
+        .elided_files
+        .map_or_else(String::new, |files| format!(", {files} files below"));
     text_line!(
-        "{}- {}{} {} ({} symbols)",
+        "{}- {}{} {} ({} symbols{})",
         indent_str,
         node.name,
         suffix,
         citation,
-        node.symbol_count
+        node.symbol_count,
+        elided
     );
     for child in &node.children {
         print_tree_node_text(child, indent + 1);

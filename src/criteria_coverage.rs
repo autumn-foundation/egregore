@@ -27,7 +27,7 @@
 //!   citation but never read for bucketing;
 //! * a commit message, prose, or semantic similarity;
 //! * an `agent_memory:v<N>:` record, whatever its kind — notably the
-//!   `NodeKind::CommandEvidence` that `eg command-evidence` mints from an
+//!   `NodeKind::CommandEvidence` that `eg write command-evidence` mints from an
 //!   agent-supplied `--exit-code`. Such a link lands in
 //!   `non_verification_evidence` — reported, never counted.
 //!
@@ -1400,7 +1400,7 @@ mod tests {
     }
 
     /// A verification-SHAPED node minted in the agent-memory domain (what
-    /// `eg command-evidence` writes) — an agent's own claim about itself.
+    /// `eg write command-evidence` writes) — an agent's own claim about itself.
     fn agent_minted_evidence(id: &str) -> GraphRecord {
         let mut r = GraphRecord::node(
             id.to_owned(),

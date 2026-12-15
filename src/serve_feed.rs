@@ -270,7 +270,11 @@ fn line_digest(line: &str) -> [u8; 32] {
 ///
 /// Both files stream from disk. The memory is one digest per line of
 /// `previous`, not the text of either file.
-fn write_new_lines(previous: &Path, next: &Path, delta: &Path) -> Result<(usize, String), String> {
+pub(crate) fn write_new_lines(
+    previous: &Path,
+    next: &Path,
+    delta: &Path,
+) -> Result<(usize, String), String> {
     use std::io::{BufRead as _, Write as _};
     let open = |path: &Path| {
         std::fs::File::open(path)

@@ -1028,3 +1028,42 @@ fn permute_in_place_follows_every_cycle() {
         assert_eq!(items, expected);
     }
 }
+
+/// The in-place fingerprint the encoder uses must hash exactly what
+/// [`group_fingerprint`] hashes (resume reads the store with the latter), and
+/// must hand every record back with its temporal and producer intact.
+#[test]
+fn owned_group_fingerprint_matches_group_fingerprint_and_restores_records() {
+    let t1 = temporal("c1", None, 1);
+    let t2 = temporal("c2", Some("c1"), 2);
+    let mut records = vec![
+        symbol("a", "v1", &t1),
+        calls("a", "b", &t1),
+        // Same ID as the record above, different content and temporal: a
+        // multi-record group whose lines must be sorted before hashing.
+        GraphRecord::edge(
+            EdgeLabel::Calls,
+            "sym:a".to_owned(),
+            "sym:b".to_owned(),
+            None,
+            "a calls b (ambiguous)".to_owned(),
+        )
+        .with_temporal(t2),
+        commit_node(REPO, "c1", &t1),
+        repo_contains_commit(REPO, "c1"),
+    ];
+    let original = records.clone();
+    let groups: Vec<Vec<usize>> = vec![vec![0], vec![1, 2], vec![2, 1], vec![3], vec![4]];
+    for indices in &groups {
+        let want = group_fingerprint(indices.iter().map(|&index| &original[index]));
+        let got = owned_group_fingerprint(&mut records, indices);
+        assert_eq!(got, want, "group {indices:?}");
+        assert_eq!(records, original, "records restored after {indices:?}");
+    }
+    // Temporal provenance never enters the fingerprint.
+    let mut restamped = vec![symbol("a", "v1", &temporal("c9", None, 9))];
+    assert_eq!(
+        owned_group_fingerprint(&mut restamped, &[0]),
+        owned_group_fingerprint(&mut records, &[0])
+    );
+}

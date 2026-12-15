@@ -46,7 +46,7 @@ pub const MCP_CONTRACT_VERSION: u32 = 1;
 /// Tool names covered by the frozen contract, in `tool_router` registration
 /// order. Any new MCP tool (e.g. #181, #182) must extend this
 /// list and register its schema here before it ships.
-pub const MCP_CONTRACT_TOOLS: [&str; 13] = [
+pub const MCP_CONTRACT_TOOLS: [&str; 14] = [
     "inspect_store",
     "symbol_context",
     "task_evidence",
@@ -58,6 +58,7 @@ pub const MCP_CONTRACT_TOOLS: [&str; 13] = [
     "blast_radius",
     "browse_nodes",
     "node_neighbors",
+    "hot_paths",
     "record_failure",
     "record_decision",
 ];
@@ -88,6 +89,7 @@ pub fn response_schema(tool_name: &str) -> Option<Value> {
         "blast_radius" => Some(blast_radius_schema()),
         "browse_nodes" => Some(browse_nodes_schema()),
         "node_neighbors" => Some(node_neighbors_schema()),
+        "hot_paths" => Some(hot_paths_schema()),
         "record_failure" => Some(agent_write_schema(
             "record_failure",
             "Live-authored agent failure recorded into the agent_memory domain (ADR 0008).",
@@ -966,6 +968,52 @@ fn browse_nodes_schema() -> Value {
                     "properties": { "id": { "type": "string" } }
                 }
             },
+            "disclaimer": { "type": "string" },
+            "freshness": freshness_schema()
+        }
+    });
+    merge_objects(schema, body)
+}
+
+fn hot_paths_schema() -> Value {
+    let schema = schema_head(
+        "hot_paths",
+        "Span signatures ranked by p95, error rate or count over a window or between two releases (the zerg Runtime tab).",
+    );
+    let row = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["signature_id", "service", "name", "target", "stats"],
+        "properties": {
+            "signature_id": { "type": "string" },
+            "service": { "type": "string" },
+            "name": { "type": "string" },
+            "target": { "type": "object" },
+            "stats": { "type": "object" },
+            "base": { "type": ["object", "null"] }
+        }
+    });
+    let body = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+            "ok", "mode", "sort", "rows", "total_rows", "truncated", "only_in_base",
+            "diagnostics", "percentile_note", "disclaimer", "freshness"
+        ],
+        "properties": {
+            "ok": { "const": true },
+            "mode": { "type": "string", "enum": ["window", "range"] },
+            "window_end_hour": { "type": ["string", "null"] },
+            "window_hours": { "type": ["integer", "null"] },
+            "base_revision": { "type": ["string", "null"] },
+            "head_revision": { "type": ["string", "null"] },
+            "sort": { "type": "string", "enum": ["p95", "error_rate", "count"] },
+            "rows": { "type": "array", "items": row },
+            "total_rows": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "only_in_base": { "type": "array", "items": { "type": "string" } },
+            "diagnostics": { "type": "array", "items": { "type": "string" } },
+            "percentile_note": { "type": "string" },
             "disclaimer": { "type": "string" },
             "freshness": freshness_schema()
         }

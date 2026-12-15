@@ -1,0 +1,9 @@
+# Egregore's own project config (dogfooding, issue #532 follow-up).
+#
+# tests/fixtures holds toy crates and corpus/ holds evaluation corpora that
+# copy real modules; both are outside the Cargo workspace. Indexed, they
+# double symbol hits and add fake entry points, so scans of this repository
+# leave them out. Scans of a fixture itself (repo root = the fixture) are
+# unaffected: these globs match paths relative to the scanned root.
+[scan]
+exclude = ["tests/fixtures/**", "corpus/**"]
