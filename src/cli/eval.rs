@@ -42,7 +42,8 @@ pub(crate) fn eval_semantic_cmd(
         .map(|r| r.len())
         .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
 
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    let rt =
+        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
 
     let mut results = Vec::new();
     for query in &corpus.queries {
@@ -226,7 +227,7 @@ fn build_embedded_relevance_report(
     // hit-rate@10 requires keeping at least 10 code hits per query.
     let keep = top_k.max(10);
 
-    let rt = tokio::runtime::Runtime::new()
+    let rt = crate::runtime_bridge::BlockingRuntime::new()
         .unwrap_or_else(|error| semantic_relevance_exit("runtime_error", &error.to_string()));
 
     let mut results = Vec::new();
@@ -325,7 +326,8 @@ pub(crate) fn eval_memory_recall_cmd(
     let by_id: BTreeMap<&str, &GraphRecord> = records.iter().map(|r| (r.id(), r)).collect();
     let (edges_from, tombstoned) = query::verification_support_indexes(&records);
 
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    let rt =
+        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
 
     let mut results = Vec::new();
     for question in &corpus.questions {
@@ -466,7 +468,8 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    let rt =
+        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
 
     let mut scanned_scenarios = Vec::new();
 

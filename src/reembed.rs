@@ -622,10 +622,11 @@ pub fn embed_texts(
     texts: &[&str],
 ) -> Result<Vec<Vec<f32>>, ReembedError> {
     use crate::embeddings::aletheia_embeddings;
-    let runtime =
-        tokio::runtime::Runtime::new().map_err(|error| ReembedError::EmbeddingFailed {
+    let runtime = crate::runtime_bridge::BlockingRuntime::new().map_err(|error| {
+        ReembedError::EmbeddingFailed {
             message: format!("failed to create tokio runtime: {error}"),
-        })?;
+        }
+    })?;
     let embed_data = runtime
         .block_on(aletheia_embeddings::embed_query(texts, embedder, None))
         .map_err(|error| ReembedError::EmbeddingFailed {

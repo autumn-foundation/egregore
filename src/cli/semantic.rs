@@ -20,7 +20,8 @@ pub(crate) fn embed_query_text(query: &str) -> Result<Vec<f32>> {
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    let rt =
+        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
     let embed_data = rt
         .block_on(aletheia_embeddings::embed_query(&[query], &embedder, None))
         .context("failed to embed query")?;
@@ -42,7 +43,8 @@ fn embed_query_text_with(
 ) -> Result<Vec<f32>> {
     use crate::embeddings::aletheia_embeddings;
 
-    let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+    let rt =
+        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
     let embed_data = rt
         .block_on(aletheia_embeddings::embed_query(&[query], embedder, None))
         .context("failed to embed query")?;

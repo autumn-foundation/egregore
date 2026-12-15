@@ -149,6 +149,9 @@ pub mod repair;
 pub mod repo_evict;
 /// Standing citable review-coverage gate over merged PRs (issue #339).
 pub mod review_coverage;
+/// A Tokio runtime that sync code may use inside or outside another runtime.
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod runtime_bridge;
 /// Operator scan scope from `egregore.toml` `[scan] include`/`exclude`.
 pub mod scan_scope;
 /// Commit-time schema-constraint evaluation and declaration (issue #486).
