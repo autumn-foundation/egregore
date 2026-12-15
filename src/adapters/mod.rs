@@ -863,20 +863,29 @@ pub fn records_from_jsonl(jsonl: &str) -> AdapterResult<Vec<GraphRecord>> {
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
     {
-        match read_record_line(line).map_err(|error| AdapterError::Parse {
-            line: index + 1,
-            message: error.to_string(),
-        })? {
-            RecordLineRead::Record(record) => records.push(*record),
-            RecordLineRead::UnknownSchemaVersion(unknown) => {
-                return Err(AdapterError::UnknownSchemaVersion {
-                    line: Some(index + 1),
-                    version: unknown.version,
-                });
-            }
-        }
+        records.push(record_from_jsonl_line(line, index + 1)?);
     }
     Ok(records)
+}
+
+/// Parses one non-empty graph JSONL line, `line_number` counting from 1,
+/// exactly as [`records_from_jsonl`] parses each of its lines (same errors).
+///
+/// # Errors
+///
+/// Returns an error when the line is not valid graph-record JSON or carries
+/// an unknown future schema version.
+pub fn record_from_jsonl_line(line: &str, line_number: usize) -> AdapterResult<GraphRecord> {
+    match read_record_line(line).map_err(|error| AdapterError::Parse {
+        line: line_number,
+        message: error.to_string(),
+    })? {
+        RecordLineRead::Record(record) => Ok(*record),
+        RecordLineRead::UnknownSchemaVersion(unknown) => Err(AdapterError::UnknownSchemaVersion {
+            line: Some(line_number),
+            version: unknown.version,
+        }),
+    }
 }
 
 /// Parses graph records from JSON Lines while preserving unknown-version counts.

@@ -8394,6 +8394,19 @@ pub(crate) fn resolve_current_state_corpus(
     Ok((corpus_mode, corpus_mode_source, filtered))
 }
 
+/// The HEAD-anchored corpus of a `scan-history` store (one version per live
+/// ID, [`query::head_anchored_view`]); any other store as is.
+pub(crate) fn head_anchor_snapshot_store(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    if !query::store_has_source_snapshot(&records) {
+        return records;
+    }
+    let index = query::RepositoryIndex::build(&records);
+    query::head_anchored_view(&records, &index)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
 /// Resolves the corpus-disclosure triple for a lane that HEAD-anchors its
 /// current-state view by default (issue #427): `commit_pinned` + `selector`
 /// when a temporal selector (`--at`/`--as-of`) is active, otherwise the
@@ -9334,6 +9347,107 @@ impl PrintText for ConflictsResponse<'_> {
 // query_cmd — dispatch
 // ---------------------------------------------------------------------------
 
+/// Whether `subcommand` answers from the head view of a history graph
+/// (ADR 0015): a current-state lane with no `--at` / `--as-of` /
+/// `--tx-as-of` pin and no `--all-history`. Those lanes read the state at
+/// `HEAD` and the last version of deleted code, never the per-commit copies
+/// in between, so the view answers them as a full rebuild does while holding
+/// about one tree. Every other lane (history lanes, pinned or union reads)
+/// keeps the full rebuild. An allow-list: a new lane reads every commit
+/// until it is added here with an equivalence test
+/// (`tests/integration/history_head_view.rs`).
+fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
+    use QuerySubcommand as Q;
+    match subcommand {
+        Q::Symbol {
+            at,
+            as_of,
+            tx_as_of,
+            all_history,
+            ..
+        }
+        | Q::File {
+            at,
+            as_of,
+            tx_as_of,
+            all_history,
+            ..
+        } => at.is_none() && as_of.is_none() && tx_as_of.is_none() && !all_history,
+        Q::TransitiveCallers {
+            at,
+            as_of,
+            all_history,
+            ..
+        }
+        | Q::TransitiveCallees {
+            at,
+            as_of,
+            all_history,
+            ..
+        }
+        | Q::Deps {
+            at,
+            as_of,
+            all_history,
+            ..
+        }
+        | Q::Path {
+            at,
+            as_of,
+            all_history,
+            ..
+        }
+        | Q::WhoConstructs {
+            at,
+            as_of,
+            all_history,
+            ..
+        }
+        | Q::Uses {
+            at,
+            as_of,
+            all_history,
+            ..
+        } => at.is_none() && as_of.is_none() && !all_history,
+        Q::UnwrapExpect {
+            at, all_history, ..
+        }
+        | Q::DebtMarkers {
+            at, all_history, ..
+        }
+        | Q::RiskMarkers {
+            at, all_history, ..
+        }
+        | Q::UnsafeSites {
+            at, all_history, ..
+        }
+        | Q::Suppressions {
+            at, all_history, ..
+        } => at.is_none() && !all_history,
+        Q::Tests { at, as_of, .. }
+        | Q::Implementors { at, as_of, .. }
+        | Q::Locate { at, as_of, .. }
+        | Q::Resolve { at, as_of, .. } => at.is_none() && as_of.is_none(),
+        Q::At { at, .. } => at.is_none(),
+        Q::Symbols { all_history, .. }
+        | Q::LoadBearing { all_history, .. }
+        | Q::Context { all_history, .. }
+        | Q::Subsystem { all_history, .. }
+        | Q::Cycles { all_history, .. }
+        | Q::WhoImports { all_history, .. }
+        | Q::Diagnostics { all_history, .. } => !all_history,
+        Q::PublicApi { .. }
+        | Q::Unreferenced { .. }
+        | Q::ManifestDeps { .. }
+        | Q::Undocumented { .. }
+        | Q::DeadCode { .. }
+        | Q::Orient { .. }
+        | Q::DeprecatedSymbols { .. }
+        | Q::BlindSpots { .. } => true,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
     // Fail fast on a malformed `egregore.toml` even for lanes that never read
@@ -9344,6 +9458,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
     if !matches!(subcommand, QuerySubcommand::Lanes { .. }) {
         let _ = cli_project_config();
     }
+    select_history_view(head_view_eligible(&subcommand));
     match subcommand {
         QuerySubcommand::Churn {
             graph,
@@ -11518,7 +11633,10 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             depth,
             format,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let records = head_anchor_snapshot_store(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_orient_cmd(&records, selected.as_deref(), limit, depth, format)
@@ -12299,6 +12417,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            // HEAD-anchored by default (it discloses `head_anchored`): one
+            // version per live ID, as `context` reads (issue #558). A pinned
+            // read keeps every version for the pin to choose from.
+            let records = if at.is_none() && as_of.is_none() {
+                head_anchor_snapshot_store(records)
+            } else {
+                records
             };
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());

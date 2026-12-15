@@ -110,3 +110,16 @@ replay's HEAD version, exactly as in the concatenated JSONL.
 `deps`, `transitive-callers`, `transitive-callees` and `path` therefore cite the
 HEAD span, matching `symbol` and `at`, and never an older commit's location
 chosen by record order; `context` and `subsystem` list each live record once.
+
+## Head view (ADR 0015)
+
+Over a delta-encoded `scan-history` graph or store, a lane reading the
+default `head_anchored` corpus loads only the *head view*: the full state at
+`HEAD` plus the last version of every deleted node and the containment edges
+that place it. It answers byte-identically to a full rebuild of every commit
+(`tests/integration/history_head_view.rs`) in about one tree's memory.
+`--all-history`, `--at`, `--as-of` and the history lanes still rebuild every
+commit. `EGREGORE_HISTORY_VIEW=every` forces the full rebuild for any read.
+`orient` and `locate` read the HEAD-anchored corpus over a history graph (one
+version per live ID); before ADR 0015 they listed every commit's copy.
+

@@ -88,6 +88,7 @@ mod head_anchor_versions_558;
 mod head_anchored_span_529;
 mod history;
 mod history_deltas;
+mod history_head_view;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;

@@ -211,12 +211,16 @@ The first replayed commit has no `base_commit` and writes its whole tree. A
 commit's full state is the base commit's state, minus `retired`, with the
 commit's own records put in place of the records of the same ID.
 
-Every reader rebuilds that state before it answers: a `--graph` read of a
-delta graph and a `--data-dir` read of a store it was ingested into both
-return every commit's full state, each carried record stamped with the commit
-it is carried to, which is exactly what a full-copy replay wrote. So `--at`,
-`--as-of`, HEAD-anchored lanes, `lifeline`, and deleted-symbol rows answer as
-before. The rebuild is idempotent, so a full-copy graph from an older replay
+Readers rebuild that state before they answer. A history lane, a pinned
+read (`--at`, `--as-of`) or an `--all-history` read gets every commit's full
+state, each carried record stamped with the commit it is carried to, which is
+exactly what a full-copy replay wrote. A current-state lane with none of those
+flags reads the *head view* instead ([ADR 0015](../adr/0015-head-view-history-reads.md)):
+the full state at `HEAD` plus the last version of every deleted node, which
+answers it identically in about one tree's memory, streamed from a `--graph`
+file without holding it. `EGREGORE_HISTORY_VIEW=every` forces the full
+rebuild. So `--at`, `--as-of`, HEAD-anchored lanes, `lifeline`, and
+deleted-symbol rows answer as before. The rebuild is idempotent, so a full-copy graph from an older replay
 still reads unchanged, and `eg export` writes the stored deltas back out.
 
 Ingest writes only the deltas. An edge stamped with a commit at which one of

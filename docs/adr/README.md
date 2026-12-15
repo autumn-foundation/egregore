@@ -15,3 +15,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0012: Auto-Refresh Is a Polling `eg refresh --watch`](0012-auto-refresh.md)
 - [0013: Unit-Cached History Replay](0013-unit-cached-history-replay.md)
 - [0014: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version](0014-codegraph-id-prefix-epoch.md)
+- [0015: Current-State Lanes Read the Head View of History](0015-head-view-history-reads.md)

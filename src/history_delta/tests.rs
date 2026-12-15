@@ -456,11 +456,9 @@ fn store_order_keeps_other_records_in_place_and_sorts_chain_copies() {
     assert_eq!(materialize_in_store_order(full.clone()), full);
 }
 
-#[test]
-fn repositories_sharing_commit_shas_route_by_owner() {
-    // A fork and its upstream ingested together: both replays stamp the
-    // same commit SHAs, and each symbol is reachable from its own
-    // repository through a `CONTAINS` edge.
+/// A fork and its upstream ingested together: both replays stamp the same
+/// commit SHAs; returns the delta graph and the full-copy graph.
+fn shared_sha_graphs() -> (Vec<GraphRecord>, Vec<GraphRecord>) {
     let shas = ["shared-c0", "shared-c1", "shared-c2"];
     let trees: [(&str, Vec<Symbols<'_>>); 2] = [
         (
@@ -536,6 +534,15 @@ fn repositories_sharing_commit_shas_route_by_owner() {
             repo.to_owned(),
         ));
     }
+    (delta, full)
+}
+
+#[test]
+fn repositories_sharing_commit_shas_route_by_owner() {
+    // A fork and its upstream ingested together: both replays stamp the
+    // same commit SHAs, and each symbol is reachable from its own
+    // repository through a `CONTAINS` edge.
+    let (delta, full) = shared_sha_graphs();
     assert_eq!(canonical(&materialize(delta)), canonical(&full));
 }
 
@@ -1066,4 +1073,198 @@ fn owned_group_fingerprint_matches_group_fingerprint_and_restores_records() {
         owned_group_fingerprint(&mut restamped, &[0]),
         owned_group_fingerprint(&mut records, &[0])
     );
+}
+
+/// Random linear histories over a few symbols and calls.
+fn random_trees(next: &mut impl FnMut(usize) -> usize) -> Vec<Tree<'static>> {
+    const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    const BODIES: [&str; 3] = ["v1", "v2", "v3"];
+    let commit_count = 1 + next(8);
+    let mut trees = Vec::new();
+    for _ in 0..commit_count {
+        let symbols: Vec<(&str, &str)> = NAMES
+            .iter()
+            .filter(|_| next(3) > 0)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|name| (name, BODIES[next(3)]))
+            .collect();
+        let mut edges = Vec::new();
+        for (from, _) in &symbols {
+            for (to, _) in &symbols {
+                if from != to && next(5) == 0 {
+                    edges.push((*from, *to));
+                }
+            }
+        }
+        trees.push((symbols, edges));
+    }
+    trees
+}
+
+fn lcg(seed: u64) -> impl FnMut(usize) -> usize {
+    let mut seed = seed;
+    move |bound: usize| -> usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap_or(0) % bound
+    }
+}
+
+/// The head view by its definition, from the full-copy commits: the tip
+/// commit's records, plus every record of an earlier commit whose ID the
+/// next commit no longer has (the last version before a retirement), when it
+/// is a node or a containment edge.
+fn head_view_oracle(commits: &[Commit]) -> Vec<GraphRecord> {
+    let mut out = Vec::new();
+    for (index, commit) in commits.iter().enumerate() {
+        let Some(next) = commits.get(index + 1) else {
+            out.extend(commit.records.iter().cloned());
+            continue;
+        };
+        let next_ids: HashSet<&str> = next.records.iter().map(GraphRecord::id).collect();
+        out.extend(
+            commit
+                .records
+                .iter()
+                .filter(|record| !next_ids.contains(record.id()))
+                .filter(|record| match record {
+                    GraphRecord::Edge { label, .. } => {
+                        matches!(label, EdgeLabel::Contains | EdgeLabel::Defines)
+                    }
+                    _ => true,
+                })
+                .cloned(),
+        );
+    }
+    out
+}
+
+#[test]
+fn head_view_is_the_tip_state_plus_the_last_version_of_each_retired_id() {
+    let mut next = lcg(0x4ead);
+    for _ in 0..300 {
+        let commits = history(REPO, &random_trees(&mut next));
+        let view = materialize_head_view_in_file_order(encoded(&commits));
+        // The non-temporal `CONTAINS` edges are kept as stored, once each:
+        // the oracle's full copies carry one per commit, so compare the
+        // stamped records and the edge set separately.
+        let stamped = |records: &[GraphRecord]| -> Vec<String> {
+            canonical(
+                &records
+                    .iter()
+                    .filter(|record| record_temporal(record).is_some())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(stamped(&view), stamped(&head_view_oracle(&commits)));
+        let mut unstamped: Vec<String> = canonical(
+            &view
+                .iter()
+                .filter(|record| record_temporal(record).is_none())
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        unstamped.dedup();
+        let mut expected: Vec<String> = canonical(
+            &full_copy(&commits)
+                .into_iter()
+                .filter(|record| record_temporal(record).is_none())
+                .collect::<Vec<_>>(),
+        );
+        expected.dedup();
+        assert_eq!(unstamped, expected);
+    }
+}
+
+#[test]
+fn head_view_drops_superseded_versions_and_keeps_deleted_ones() {
+    let commits = history(REPO, &sample_trees());
+    let view = materialize_head_view_in_file_order(encoded(&commits));
+    let symbols: Vec<(String, String)> = view
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Node {
+                kind: NodeKind::Symbol,
+                name,
+                temporal: Some(t),
+                ..
+            } => Some((name.clone().unwrap_or_default(), t.git_commit.clone())),
+            _ => None,
+        })
+        .collect();
+    // `a` and `c` are live at the tip; `b` is live at the tip again (it came
+    // back), and its version deleted at c3 is kept at c2, where it was last
+    // live; nothing else from c0..c2 survives.
+    let mut sorted = symbols;
+    sorted.sort();
+    let sha = |n: usize| format!("{REPO}-c{n}");
+    assert_eq!(
+        sorted,
+        vec![
+            ("a".to_owned(), sha(4)),
+            ("b".to_owned(), sha(2)),
+            ("b".to_owned(), sha(4)),
+            ("c".to_owned(), sha(4)),
+        ]
+    );
+}
+
+/// [`HeadViewPlanner`] over `records`, as the streaming loader runs it.
+fn planned(records: &[GraphRecord]) -> Option<Vec<GraphRecord>> {
+    let mut planner = HeadViewPlanner::default();
+    for record in records {
+        planner.push(record);
+    }
+    let plan = planner.plan()?;
+    let mut placed = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if plan.keeps(index) {
+            plan.place(index, record.clone(), &mut placed);
+        }
+    }
+    Some(HeadViewPlan::into_file_order(placed, records.len()))
+}
+
+#[test]
+fn the_streaming_plan_equals_the_in_memory_head_view() {
+    let mut next = lcg(0x57ea);
+    let mut planned_count = 0;
+    for round in 0..300 {
+        let records = if round % 3 == 0 {
+            mixed_random_graph(&mut next)
+        } else {
+            encoded(&history(REPO, &random_trees(&mut next)))
+        };
+        let expected = materialize_head_view_in_file_order(records.clone());
+        if let Some(streamed) = planned(&records) {
+            planned_count += 1;
+            assert_eq!(
+                streamed
+                    .iter()
+                    .map(|record| serde_json::to_string(record).expect("serialize"))
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|record| serde_json::to_string(record).expect("serialize"))
+                    .collect::<Vec<_>>(),
+                "round {round}"
+            );
+        }
+    }
+    assert!(planned_count > 200, "most graphs take the streaming plan");
+}
+
+#[test]
+fn the_streaming_plan_defers_to_the_whole_read_when_repositories_share_shas() {
+    // Two repositories with chain nodes at the same SHAs need ownership
+    // routing over every edge, which the plan's stubs do not keep.
+    let (delta, _) = shared_sha_graphs();
+    assert!(planned(&delta).is_none());
+    // The in-memory head view still routes them by owner.
+    let view = materialize_head_view_in_file_order(delta);
+    assert!(view.iter().any(|record| record.id() == "repo:fork:y"));
 }
