@@ -53,6 +53,8 @@ mod dep_usage;
 mod deprecated_symbols;
 mod deps;
 mod diagnostics;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_command_drift;
 mod doctor;
 mod drift;
 mod drift_reach;
@@ -2242,8 +2244,9 @@ pub(crate) enum QuerySubcommand {
         /// `ambiguous_symbol` error. Only valid with `--at` / `--as-of`.
         #[arg(long)]
         candidate: Option<String>,
-        /// Transaction-time selector (reserved, not yet implemented).
-        /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
+        /// Transaction-time selector: list every symbol of this name as the
+        /// store knew it at this RFC 3339 instant (issue #66). With `--candidate`
+        /// or `--package` exits 1 `unsupported_combination`.
         #[arg(long)]
         tx_as_of: Option<String>,
         /// Restrict results to one repository. Accepts the stable Repository
@@ -2379,8 +2382,8 @@ pub(crate) enum QuerySubcommand {
         /// RFC 3339 instant (valid-time axis). Mutually exclusive with --at.
         #[arg(long, conflicts_with = "at")]
         as_of: Option<String>,
-        /// Transaction-time selector (reserved, not yet implemented).
-        /// Returns a `not_implemented` error envelope rather than silently ignoring the flag.
+        /// Transaction-time selector (reserved for query who, not implemented).
+        /// Exits 1 with an error rather than silently ignoring the flag.
         #[arg(long)]
         tx_as_of: Option<String>,
         /// Restrict results to one repository.

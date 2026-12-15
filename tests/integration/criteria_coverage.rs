@@ -60,7 +60,7 @@ fn verification_line_without_handle(id: &str, status: &str) -> String {
 }
 
 /// A verification-SHAPED node minted under an `agent_memory:v1:` id — what
-/// `eg command-evidence` writes from an agent-supplied exit code.
+/// `eg write command-evidence` writes from an agent-supplied exit code.
 fn agent_minted_line(id: &str) -> String {
     format!(
         r#"{{"record_type":"node","id":"{id}","kind":"CommandEvidence","domain":"agent_memory","schema_version":1,"status":"pass","exit_code":0,"summary":"self-signed"}}"#

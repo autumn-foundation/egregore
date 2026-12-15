@@ -19102,11 +19102,14 @@ mod tests {
     fn superseded_token_accepted_inside_cutover_window() -> Result<()> {
         let temp = tempfile::tempdir().context("temp dir should be created")?;
         let data_dir = temp.path().join("store");
-        let (handle, metadata) = spawn_foreground_daemon(&data_dir, Some(1_500))?;
+        // The window (grace = ttl / 2) must outlast the poll that sees the
+        // rotation plus one request on a loaded runner. A 1.5 s TTL left
+        // 750 ms, which CI's 4-thread test run exceeded (401 instead of 200).
+        let (handle, metadata) = spawn_foreground_daemon(&data_dir, Some(6_000))?;
         let old_token = metadata.token;
         wait_for_token_change(&data_dir, &old_token)?;
         // Immediately after rotation the old token is inside the cutover
-        // window (grace = ttl / 2) and must still authenticate.
+        // window and must still authenticate.
         let stale = DaemonClient::new(DaemonMetadata {
             token: old_token,
             ..read_metadata(&data_dir)?

@@ -40,7 +40,7 @@ The `<handle>` positional accepts, in this precedence order:
    path must name a known code path (a live `File` or `Symbol` node carrying
    that repo-relative path); the target is the smallest enclosing `Symbol` at
    that line (narrowest span wins: line width, then byte width, then record
-   ID — the same rule as `eg query file-at-point`). A line outside every
+   ID — the same rule as `eg query at`). A line outside every
    symbol span does not resolve.
 3. **Repo-relative file path** — names a live `File` node.
 4. **Exact symbol name** — the existing symbol identity rule shared with

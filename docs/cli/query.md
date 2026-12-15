@@ -887,7 +887,7 @@ shipped lanes and is deliberately out of scope here.
 ### Relationship to the older `trust_class` field
 
 Some lanes (`eg query memory`, `eg query sessions`, `eg query
-transaction-time`, `eg query error-context`, and the subsystem `log_signatures`
+symbol --tx-as-of`, `eg query error-context`, and the subsystem `log_signatures`
 rows) already emit a `trust_class` field. That one is a **static, kind-only** bucket and is
 unchanged. `trust` is the **derived** per-row class described above; where the
 two overlap they agree, modulo two deliberate refinements:
