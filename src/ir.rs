@@ -20,6 +20,35 @@ use crate::error::Result;
 /// instead.
 pub const SCHEMA_VERSION: u32 = 12;
 
+/// The identity epoch every codegraph record ID is minted under: the `N` in
+/// `codegraph:vN:` (ADR 0014).
+///
+/// Frozen at 12, the last `SCHEMA_VERSION` that was coupled to the prefix.
+/// `SCHEMA_VERSION` versions the record shape; this versions identity. Bump it
+/// only when an ADR-0004 identity preimage changes, never for an additive
+/// shape change, because a bump re-keys every record in every store and
+/// strands every evidence link into code. A bump must also extend
+/// [`codegraph_id_epoch_for`] and re-pin the golden in `record_id_format_tests`.
+pub const CODEGRAPH_ID_EPOCH: u32 = 12;
+
+// The epoch is frozen at a past or current shape version, never ahead of it.
+const _: () = assert!(CODEGRAPH_ID_EPOCH <= SCHEMA_VERSION);
+
+/// The identity epoch a codegraph record of shape version `schema_version` is
+/// minted under (the `N` of its `codegraph:vN:` ID).
+///
+/// Versions 1..=12 coupled the prefix to the shape version, so a record of
+/// those versions carries its own version. Every later shape version shares
+/// [`CODEGRAPH_ID_EPOCH`].
+#[must_use]
+pub const fn codegraph_id_epoch_for(schema_version: u32) -> u32 {
+    if schema_version < CODEGRAPH_ID_EPOCH {
+        schema_version
+    } else {
+        CODEGRAPH_ID_EPOCH
+    }
+}
+
 /// `valid_time_source` of a current-tree node whose `valid_time` is the scan's
 /// own wall-clock instant (`docs/schema/temporal-selectors.md`).
 pub const VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME: &str = "inferred_from_transaction_time";
@@ -2804,7 +2833,7 @@ impl GraphRecord {
 
     /// Creates a project-domain graph edge record.
     ///
-    /// Unlike [`GraphRecord::edge`], which stamps a `codegraph:v{SCHEMA_VERSION}`
+    /// Unlike [`GraphRecord::edge`], which stamps a `codegraph:v{CODEGRAPH_ID_EPOCH}`
     /// ID and the code-graph schema version, this mints a `project:v1:` ID and
     /// [`PROJECT_SCHEMA_VERSION`] so the edge serializes under the project domain.
     /// Project-graph consumers (which filter on the `project:v1:` prefix) and the
@@ -5491,6 +5520,9 @@ pub struct SourceSpan {
 }
 
 /// Builds a stable code-graph ID from semantic, repo-relative inputs.
+///
+/// The prefix is [`CODEGRAPH_ID_EPOCH`], not [`SCHEMA_VERSION`]: an additive
+/// shape bump leaves every ID unchanged (ADR 0014).
 #[must_use]
 pub fn stable_id(parts: &[&str]) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -5498,7 +5530,10 @@ pub fn stable_id(parts: &[&str]) -> String {
         hasher.update(part.as_bytes());
         hasher.update(b"\0");
     }
-    format!("codegraph:v{SCHEMA_VERSION}:{}", hasher.finalize().to_hex())
+    format!(
+        "codegraph:v{CODEGRAPH_ID_EPOCH}:{}",
+        hasher.finalize().to_hex()
+    )
 }
 
 /// Builds a code-graph ID using an explicit schema version rather than the current one.
@@ -6147,10 +6182,41 @@ mod convergence_form_tests {
 
 #[cfg(test)]
 mod record_id_format_tests {
-    //! ADR 0014 fitness functions: how a codegraph record ID depends on the
-    //! `codegraph:v<N>:` prefix. These characterize trunk as it is; they do
-    //! not decide ADR 0014.
-    use super::{parse_codegraph_id, stable_id, versioned_stable_id};
+    //! ADR 0014 fitness functions: a codegraph record ID carries the identity
+    //! epoch, never the record-shape `SCHEMA_VERSION`.
+    use super::{
+        CODEGRAPH_ID_EPOCH, SCHEMA_VERSION, codegraph_id_epoch_for, parse_codegraph_id, stable_id,
+        versioned_stable_id,
+    };
+
+    /// `stable_id` mints from the epoch, and the epoch never runs ahead of the
+    /// record shape it was frozen at.
+    #[test]
+    fn stable_id_is_minted_from_the_identity_epoch() {
+        let parts = ["node", "symbol", "adr-0014"];
+        assert_eq!(
+            stable_id(&parts),
+            versioned_stable_id(CODEGRAPH_ID_EPOCH, &parts)
+        );
+        assert_eq!(
+            parse_codegraph_id(&stable_id(&parts)).map(|(v, _)| v),
+            Some(CODEGRAPH_ID_EPOCH)
+        );
+        assert_eq!(codegraph_id_epoch_for(SCHEMA_VERSION), CODEGRAPH_ID_EPOCH);
+    }
+
+    /// Records written before the epoch froze carry their own schema version
+    /// as the prefix (v1..=v12 were coupled); every later shape version shares
+    /// the frozen epoch.
+    #[test]
+    fn epoch_for_a_schema_version_is_coupled_before_the_freeze_and_frozen_after() {
+        for v in 1..=12 {
+            assert_eq!(codegraph_id_epoch_for(v), v, "v{v} predates the freeze");
+        }
+        for v in 13..=20 {
+            assert_eq!(codegraph_id_epoch_for(v), 12, "v{v} shares epoch 12");
+        }
+    }
 
     fn suffix(id: &str) -> &str {
         parse_codegraph_id(id).map_or(id, |(_, suffix)| suffix)
@@ -6164,9 +6230,9 @@ mod record_id_format_tests {
         assert_eq!(
             stable_id(&["node", "symbol", "adr-0011-fixture"]),
             "codegraph:v12:15c78718de04a48f815c3fc329330474d649d54bc6171aa8e81bf225444e03ab",
-            "every codegraph record ID changed. Today the prefix is \
-             `codegraph:v{{SCHEMA_VERSION}}:`, so a bump re-keys every record \
-             and strands agent-memory evidence links to the old IDs \
+            "every codegraph record ID changed. The prefix is the identity \
+             epoch (`CODEGRAPH_ID_EPOCH`); changing it or the hash re-keys every \
+             record and strands agent-memory evidence links to the old IDs \
              (docs/adr/0014-codegraph-id-prefix-epoch.md, \
              docs/cli/store-upgrade.md). Update this golden only as a deliberate re-key."
         );

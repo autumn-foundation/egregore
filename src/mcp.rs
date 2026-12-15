@@ -431,6 +431,9 @@ pub struct RecordDecisionArgs {
 #[derive(Clone)]
 pub struct EgregoreMcpServer {
     default_data_dir: PathBuf,
+    /// Working tree freshness verdicts read when a stdio call names none
+    /// (`eg mcp --repo-path`). `None` keeps the server's current directory.
+    default_repo_path: Option<PathBuf>,
     /// Set under `eg serve` (ADR 0008). The store and the working tree are
     /// pinned, and a write needs the trusted author header.
     served: Option<ServedPins>,
@@ -470,12 +473,30 @@ impl EgregoreMcpServer {
             .map_err(|error| daemon_error(&error.to_string()))
     }
 
-    /// The working tree a freshness verdict reads: the argument over stdio,
-    /// the pinned tree under `eg serve`.
+    /// Sets the working tree freshness verdicts read when a call names no
+    /// `repo_path` (`eg mcp --repo-path`).
+    ///
+    /// Agent hosts spawn MCP servers from their own working directory, which
+    /// is rarely the scanned repository, so a server registered without this
+    /// compares the store against the wrong tree. A call's own `repo_path`
+    /// still wins; under `eg serve` the pinned tree wins over both.
+    #[must_use]
+    pub fn with_repo_path(mut self, repo_path: PathBuf) -> Self {
+        self.default_repo_path = Some(repo_path);
+        self
+    }
+
+    /// The working tree a freshness verdict reads: under `eg serve` the
+    /// pinned tree; over stdio the call's argument, then the server's
+    /// `--repo-path`, then its current directory.
     fn repo_path_for(&self, requested: Option<&str>) -> PathBuf {
-        self.served
-            .as_ref()
-            .map_or_else(|| opt_repo_path(requested), |pins| pins.repo_path.clone())
+        if let Some(pins) = &self.served {
+            return pins.repo_path.clone();
+        }
+        match (requested, &self.default_repo_path) {
+            (None, Some(default)) => default.clone(),
+            (requested, _) => opt_repo_path(requested),
+        }
     }
 
     /// The author of a write under `eg serve`, read from the trusted
@@ -737,6 +758,7 @@ impl EgregoreMcpServer {
     pub fn new(default_data_dir: PathBuf) -> Self {
         Self {
             default_data_dir,
+            default_repo_path: None,
             served: None,
         }
     }
@@ -748,6 +770,7 @@ impl EgregoreMcpServer {
     pub fn served(data_dir: PathBuf, pins: ServedPins) -> Self {
         Self {
             default_data_dir: data_dir,
+            default_repo_path: None,
             served: Some(pins),
         }
     }
@@ -1589,7 +1612,26 @@ pub fn tool_blast_radius_from_records(
 /// Returns an error if the tokio runtime cannot be created or if the
 /// transport encounters an unrecoverable IO error.
 pub fn run_stdio(default_data_dir: &Path) -> anyhow::Result<()> {
+    run_stdio_with_repo_path(default_data_dir, None)
+}
+
+/// Starts the MCP stdio server with freshness verdicts read against
+/// `default_repo_path` when a call names no `repo_path` (`eg mcp
+/// --repo-path`). With `None` this is [`run_stdio`].
+///
+/// # Errors
+///
+/// Returns an error if the tokio runtime cannot be created or if the
+/// transport encounters an unrecoverable IO error.
+pub fn run_stdio_with_repo_path(
+    default_data_dir: &Path,
+    default_repo_path: Option<&Path>,
+) -> anyhow::Result<()> {
     let server = EgregoreMcpServer::new(default_data_dir.to_path_buf());
+    let server = match default_repo_path {
+        Some(repo_path) => server.with_repo_path(repo_path.to_path_buf()),
+        None => server,
+    };
     let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
     rt.block_on(async move {
         server
@@ -3883,6 +3925,39 @@ fn domain_category(domain: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_path_for_prefers_call_argument_then_server_flag_then_cwd() {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let plain = EgregoreMcpServer::new(PathBuf::from(".egregore"));
+        assert_eq!(
+            plain.repo_path_for(None),
+            cwd,
+            "no flag keeps the cwd default"
+        );
+        assert_eq!(plain.repo_path_for(Some("/call")), PathBuf::from("/call"));
+
+        let pinned = plain.with_repo_path(PathBuf::from("/flag"));
+        assert_eq!(pinned.repo_path_for(None), PathBuf::from("/flag"));
+        assert_eq!(
+            pinned.repo_path_for(Some("/call")),
+            PathBuf::from("/call"),
+            "a call's own repo_path still wins over --repo-path"
+        );
+
+        let served = EgregoreMcpServer::served(
+            PathBuf::from(".egregore"),
+            ServedPins {
+                repo_path: PathBuf::from("/served"),
+            },
+        )
+        .with_repo_path(PathBuf::from("/flag"));
+        assert_eq!(
+            served.repo_path_for(Some("/call")),
+            PathBuf::from("/served"),
+            "eg serve's pinned tree wins over both"
+        );
+    }
 
     #[test]
     fn daemon_refusal_maps_to_write_rejected_with_the_daemon_message() {

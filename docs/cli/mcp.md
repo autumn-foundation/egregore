@@ -41,7 +41,7 @@ envelope intact.
      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
      '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-   | eg mcp --data-dir /abs/path/to/.egregore | head -3
+   | eg mcp --data-dir /abs/path/to/.egregore --repo-path /abs/path/to/repo | head -3
    ```
 
    The first line must contain `"serverInfo":{"name":"egregore",…}` and the
@@ -72,6 +72,16 @@ Use absolute paths: agent hosts spawn the server with their own working
 directory, so a relative binary path or `--data-dir` will resolve somewhere
 unexpected. `eg` and `egregore` are the same binary; either works.
 
+Pass `--repo-path` with the repository the store was built from. Every answer
+carries a [freshness verdict](#freshness-stamping) that compares the store
+with a working tree, and without the flag that tree is the server's working
+directory, which under an agent host is the host's, not your repository's.
+A server registered without it answers `fresh: false` for a store you just
+built: `unknown` when the host starts in a folder outside Git, and
+`stale_head` ("re-scan before citing them") when it starts in another
+checkout, where re-scanning cannot help. A call's own `repo_path` argument
+still wins over the flag.
+
 ### Claude Code
 
 Add to `.mcp.json` (project) or `~/.claude.json` (global), under `mcpServers`:
@@ -81,7 +91,8 @@ Add to `.mcp.json` (project) or `~/.claude.json` (global), under `mcpServers`:
   "mcpServers": {
     "egregore": {
       "command": "/abs/path/to/eg",
-      "args": ["mcp", "--data-dir", "/abs/path/to/.egregore"]
+      "args": ["mcp", "--data-dir", "/abs/path/to/.egregore",
+               "--repo-path", "/abs/path/to/repo"]
     }
   }
 }
@@ -97,7 +108,8 @@ Add to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.egregore]
 command = "/abs/path/to/eg"
-args = ["mcp", "--data-dir", "/abs/path/to/.egregore"]
+args = ["mcp", "--data-dir", "/abs/path/to/.egregore",
+        "--repo-path", "/abs/path/to/repo"]
 ```
 
 ### Cursor
@@ -109,7 +121,8 @@ Add to `~/.cursor/mcp.json`:
   "mcpServers": {
     "egregore": {
       "command": "/abs/path/to/eg",
-      "args": ["mcp", "--data-dir", "/abs/path/to/.egregore"]
+      "args": ["mcp", "--data-dir", "/abs/path/to/.egregore",
+               "--repo-path", "/abs/path/to/repo"]
     }
   }
 }
