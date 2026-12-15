@@ -113,6 +113,10 @@ pub fn implementors_resolve_trait<'r>(
     // matching the embedded current-state read so `--graph` and `--data-dir`
     // agree.
     let liveness = Liveness::new(records);
+    // History replay writes no tombstone for a between-commit deletion: a
+    // trait removed before HEAD just has no HEAD snapshot. Treat it like a
+    // tombstoned one (stale_handle), as `eg query symbol` marks it deleted.
+    let off_head = super::non_head_current_record_ids(records, index);
     let mut best: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     // A current embedded read emits active tombstones but FILTERS OUT the
     // deleted node itself, so a saved record-ID handle used after deletion
@@ -142,7 +146,7 @@ pub fn implementors_resolve_trait<'r>(
         {
             continue;
         }
-        if liveness.deleted(id.as_str()) {
+        if liveness.deleted(id.as_str()) || off_head.contains(id.as_str()) {
             saw_deleted = true;
             continue;
         }
@@ -519,6 +523,13 @@ pub fn implementors_rows_for<'r>(
     // (source/target), not version-varying edge metadata, so node/edge liveness
     // (`deleted`) is sufficient — no `is_latest_edge_version` needed.
     let liveness = Liveness::new(records);
+    // The unpinned view is HEAD-anchored: an impl deleted before HEAD has no
+    // tombstone in a replayed history, only a missing HEAD snapshot.
+    let off_head = if pin_commit.is_none() {
+        super::non_head_current_record_ids(records, index)
+    } else {
+        std::collections::HashSet::new()
+    };
 
     // One Symbol record per stable ID for impl lookup and type resolution.
     // When pinned, a record at exactly the pinned commit wins. `pinned_nodes`
@@ -611,7 +622,11 @@ pub fn implementors_rows_for<'r>(
             // when a relationship disappears from a rebuilt file, so the
             // current view must drop a tombstoned edge even when its source
             // symbol is still live — never resurface a stale implementor.
-            if liveness.deleted(id.as_str()) || liveness.deleted(source.as_str()) {
+            if liveness.deleted(id.as_str())
+                || liveness.deleted(source.as_str())
+                || off_head.contains(id.as_str())
+                || off_head.contains(source.as_str())
+            {
                 continue;
             }
             let replace = edge_view
