@@ -46,7 +46,7 @@ Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Ro
 | Biggest / most depended-on files | `eg query load-bearing --limit 10 --graph G --format text` | ~12 s |
 | Declared dependency versions | `eg query manifest-deps --name <crate> --graph G --format text` | ~6 s |
 
-Limits: run the lanes over this tree graph, not a `scan-history` graph or an `eg init` store. Loading history currently rebuilds every commit in memory and runs out of memory on this repository. `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
+Limits: prefer this tree graph. A `scan-history` graph works for the lanes above (they read its head view, ADR 0015) but takes about 50 s and 6.6 GB for this repository's full history; history lanes and `--all-history` still rebuild every commit and run out of memory here. An `eg init` store still loads every stored record. `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
 
 ## Working Rules
 

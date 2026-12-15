@@ -217,10 +217,10 @@ pub(crate) fn covering_tests_response_value(
             at_commit = Some(sha);
             Some(view)
         } else if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            let non_current = query::non_head_current_record_ids(records, index);
-            let view: Vec<GraphRecord> = records
-                .iter()
-                .filter(|r| !non_current.contains(r.id()))
+            // One version per live ID (#558): keeping every stored version of a
+            // live ID let resolution cite a stale commit's span and test row.
+            let view: Vec<GraphRecord> = query::head_anchored_view(records, index)
+                .into_iter()
                 .cloned()
                 .collect();
             Some(view)

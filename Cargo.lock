@@ -93,6 +93,7 @@ dependencies = [
  "hyper-util",
  "jsonschema",
  "libc",
+ "memchr",
  "predicates",
  "protobuf",
  "rand 0.8.6",

@@ -1,0 +1,379 @@
+//! Head-view reads of a `scan-history` graph (ADR 0015).
+//!
+//! A current-state lane with no `--at` / `--as-of` / `--all-history` reads
+//! the head view of a delta-encoded history graph: the full state at `HEAD`
+//! plus the last live version of every deleted ID, instead of every commit's
+//! full state. These tests replay a fixture history that edits, renames,
+//! deletes and re-adds code, then run every lane on the head-view allow-list
+//! (`head_view_eligible` in `src/cli/mod.rs`) twice: once as shipped and once
+//! with `EGREGORE_HISTORY_VIEW=every`, which forces the full rebuild. Exit
+//! code, stdout and stderr must be byte-identical.
+#![allow(missing_docs, clippy::doc_markdown)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use assert_cmd::Command as CargoCommand;
+
+fn git(repo: &Path, args: &[&str], date: &str) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .env("GIT_AUTHOR_NAME", "Head Fixture")
+        .env("GIT_AUTHOR_EMAIL", "head@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Head Fixture")
+        .env("GIT_COMMITTER_EMAIL", "head@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", repo)
+        .stdin(Stdio::null())
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const MANIFEST_V1: &str = "[package]\nname = \"head_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n";
+const MANIFEST_V2: &str = "[package]\nname = \"head_fixture\"\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0.200\"\nonce_cell = \"1\"\n";
+
+const LIB_V1: &str = "//! Fixture crate.\n\
+pub mod shapes;\n\
+pub mod old;\n\
+\n\
+pub struct Widget {\n    pub n: u32,\n}\n\
+\n\
+pub trait Area {\n    fn area(&self) -> u32;\n}\n\
+\n\
+impl Area for Widget {\n    fn area(&self) -> u32 {\n        self.n\n    }\n}\n\
+\n\
+pub fn leaf() -> u32 {\n    1\n}\n\
+\n\
+pub fn gone() -> u32 {\n    leaf()\n}\n\
+\n\
+pub fn user() -> u32 {\n    let w = Widget { n: gone() };\n    w.area() + leaf()\n}\n\
+\n\
+#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn user_is_two() {\n        assert_eq!(user(), 2);\n    }\n}\n";
+
+const LIB_V2: &str = "//! Fixture crate.\n\
+pub mod shapes;\n\
+pub mod old;\n\
+\n\
+pub struct Widget {\n    pub n: u32,\n}\n\
+\n\
+pub trait Area {\n    fn area(&self) -> u32;\n}\n\
+\n\
+impl Area for Widget {\n    fn area(&self) -> u32 {\n        self.n * 2\n    }\n}\n\
+\n\
+pub fn leaf() -> u32 {\n    // TODO: make this configurable\n    2\n}\n\
+\n\
+pub fn user() -> u32 {\n    let w = Widget { n: leaf() };\n    w.area() + leaf()\n}\n\
+\n\
+#[allow(dead_code)]\nfn helper(v: Option<u32>) -> u32 {\n    v.unwrap()\n}\n\
+\n\
+#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn user_is_six() {\n        assert_eq!(user(), 6);\n    }\n}\n";
+
+const LIB_V3: &str = "//! Fixture crate.\n\
+pub mod shapes;\n\
+\n\
+pub struct Widget {\n    pub n: u32,\n}\n\
+\n\
+pub trait Area {\n    fn area(&self) -> u32;\n}\n\
+\n\
+impl Area for Widget {\n    fn area(&self) -> u32 {\n        self.n * 2\n    }\n}\n\
+\n\
+pub fn leaf() -> u32 {\n    // TODO: make this configurable\n    2\n}\n\
+\n\
+/// Doubles the leaf.\n#[deprecated(note = \"use leaf\")]\npub fn gone() -> u32 {\n    leaf() * 2\n}\n\
+\n\
+pub fn user() -> u32 {\n    let w = Widget { n: leaf() };\n    w.area() + leaf()\n}\n\
+\n\
+#[allow(dead_code)]\nfn helper(v: Option<u32>) -> u32 {\n    let raw = &v as *const Option<u32>;\n    unsafe { (*raw).expect(\"set\") }\n}\n\
+\n\
+#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn user_is_six() {\n        assert_eq!(user(), 6);\n    }\n}\n";
+
+const SHAPES_V1: &str = "use crate::{Area, Widget};\n\
+\n\
+pub struct Square {\n    pub side: u32,\n}\n\
+\n\
+impl Area for Square {\n    fn area(&self) -> u32 {\n        self.side * self.side\n    }\n}\n\
+\n\
+pub fn total(w: &Widget, s: &Square) -> u32 {\n    w.area() + s.area()\n}\n";
+
+const SHAPES_V2: &str = "use crate::{leaf, Area, Widget};\n\
+\n\
+pub struct Square {\n    pub side: u32,\n}\n\
+\n\
+impl Area for Square {\n    fn area(&self) -> u32 {\n        self.side * self.side + leaf()\n    }\n}\n\
+\n\
+pub fn total(w: &Widget, s: &Square) -> u32 {\n    w.area() + s.area()\n}\n\
+\n\
+pub fn make() -> Square {\n    Square { side: leaf() }\n}\n";
+
+const OLD: &str = "pub fn legacy() -> u32 {\n    crate::leaf()\n}\n";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    graph: PathBuf,
+}
+
+/// Four commits: edits that supersede versions, a deleted function that
+/// comes back, a deleted file, a new module edge, manifest changes.
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().to_path_buf();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    let commit = |files: &[(&str, Option<&str>)], date: &str, message: &str| {
+        for (path, content) in files {
+            let full = repo.join(path);
+            match content {
+                Some(text) => fs::write(&full, text).expect("write"),
+                None => fs::remove_file(&full).expect("remove"),
+            }
+        }
+        git(&repo, &["add", "-A"], date);
+        git(&repo, &["commit", "-q", "-m", message], date);
+    };
+    git(
+        &repo,
+        &["init", "-q", "-b", "trunk"],
+        "2026-03-01T00:00:00Z",
+    );
+    git(
+        &repo,
+        &["config", "commit.gpgsign", "false"],
+        "2026-03-01T00:00:00Z",
+    );
+    commit(
+        &[
+            ("Cargo.toml", Some(MANIFEST_V1)),
+            ("src/lib.rs", Some(LIB_V1)),
+            ("src/shapes.rs", Some(SHAPES_V1)),
+            ("src/old.rs", Some(OLD)),
+        ],
+        "2026-03-01T00:00:00Z",
+        "c1",
+    );
+    commit(
+        &[("src/lib.rs", Some(LIB_V2))],
+        "2026-03-02T00:00:00Z",
+        "c2",
+    );
+    commit(
+        &[
+            ("src/shapes.rs", Some(SHAPES_V2)),
+            ("Cargo.toml", Some(MANIFEST_V2)),
+        ],
+        "2026-03-03T00:00:00Z",
+        "c3",
+    );
+    commit(
+        &[("src/lib.rs", Some(LIB_V3)), ("src/old.rs", None)],
+        "2026-03-04T00:00:00Z",
+        "c4",
+    );
+
+    let graph = root.join("history.jsonl");
+    CargoCommand::cargo_bin("egregore")
+        .expect("binary builds")
+        .args([
+            "scan-history",
+            repo.to_str().expect("utf-8"),
+            "--out",
+            graph.to_str().expect("utf-8"),
+            "--no-index",
+        ])
+        .assert()
+        .success();
+    Fixture {
+        _dir: dir,
+        root,
+        graph,
+    }
+}
+
+/// One run of `eg query <args> --graph <graph>`, as exit code, stdout and
+/// stderr, under the given history view override.
+fn run(fx: &Fixture, args: &[&str], every: bool) -> String {
+    run_on(
+        fx,
+        args,
+        &["--graph", fx.graph.to_str().expect("utf-8")],
+        every,
+    )
+}
+
+/// [`run`] against an explicit source (`--graph <path>` or `--data-dir <dir>`).
+fn run_on(fx: &Fixture, args: &[&str], source: &[&str], every: bool) -> String {
+    let mut command = CargoCommand::cargo_bin("egregore").expect("binary builds");
+    command
+        .arg("query")
+        .args(args)
+        .args(source)
+        .env_remove("EGREGORE_HISTORY_VIEW");
+    if every {
+        command.env("EGREGORE_HISTORY_VIEW", "every");
+    }
+    let output = command.output().expect("eg runs");
+    let root = fx.root.to_str().expect("utf-8");
+    format!(
+        "exit: {:?}\n--- stdout\n{}--- stderr\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).replace(root, "<ROOT>"),
+        String::from_utf8_lossy(&output.stderr).replace(root, "<ROOT>"),
+    )
+}
+
+/// Every lane on the head-view allow-list, each with arguments that reach
+/// live, edited, deleted and re-added code in the fixture.
+const LANES: &[&[&str]] = &[
+    &["symbol", "user"],
+    &["symbol", "gone"],
+    &["symbol", "legacy"],
+    &["symbol", "old::legacy"],
+    &["symbol", "helper", "--format", "text"],
+    &["symbols", "*e*"],
+    &["file", "src/lib.rs"],
+    &["file", "src/old.rs"],
+    &["file", "src/shapes.rs", "--format", "text"],
+    &["load-bearing"],
+    &["context", "user"],
+    &["context", "legacy"],
+    &["subsystem", "src"],
+    &["transitive-callers", "leaf"],
+    &["transitive-callees", "user"],
+    &["deps", "user"],
+    &["deps", "total"],
+    &["path", "user", "leaf"],
+    &["who-constructs", "Widget"],
+    &["who-constructs", "Square"],
+    &["uses", "src/lib.rs"],
+    &["unwrap-expect"],
+    &["debt-markers"],
+    &["risk-markers"],
+    &["unsafe-sites"],
+    &["suppressions"],
+    &["tests", "user"],
+    &["implementors", "Area"],
+    &["locate", "src/lib.rs:20"],
+    &["at", "src/lib.rs:20"],
+    &["at", "src/old.rs:1"],
+    &["cycles"],
+    &["who-imports", "crate"],
+    &["diagnostics"],
+    &["public-api"],
+    &["unreferenced"],
+    &["manifest-deps"],
+    &["undocumented"],
+    &["dead-code"],
+    &["orient"],
+    &["deprecated-symbols"],
+    &["blind-spots"],
+];
+
+#[test]
+fn head_view_lanes_answer_exactly_as_the_full_rebuild() {
+    let fx = fixture();
+    let mut mismatches = Vec::new();
+    for lane in LANES {
+        let head = run(&fx, lane, false);
+        let every = run(&fx, lane, true);
+        if head != every {
+            mismatches.push(format!(
+                "eg query {}\n=== head view\n{head}\n=== full rebuild\n{every}",
+                lane.join(" ")
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} lane(s) differ between views:\n{}",
+        mismatches.len(),
+        mismatches.join("\n\n")
+    );
+}
+
+#[test]
+fn resolve_answers_exactly_as_the_full_rebuild_for_every_record() {
+    // `resolve` takes a record ID: try a live symbol's and a retired one's.
+    let fx = fixture();
+    let graph = fs::read_to_string(&fx.graph).expect("graph");
+    let ids: Vec<String> = graph
+        .lines()
+        .filter(|line| line.contains("\"kind\":\"Symbol\""))
+        .filter_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            value["id"].as_str().map(str::to_owned)
+        })
+        .take(12)
+        .collect();
+    assert!(!ids.is_empty(), "fixture has symbols");
+    for id in &ids {
+        let head = run(&fx, &["resolve", id], false);
+        let every = run(&fx, &["resolve", id], true);
+        assert_eq!(head, every, "eg query resolve {id}");
+    }
+}
+
+#[test]
+fn deleted_code_stays_searchable_in_the_head_view() {
+    // `old::legacy` lived only in the deleted src/old.rs: the head view keeps its
+    // last version, so `query symbol` still answers it as deleted.
+    let fx = fixture();
+    let out = run(&fx, &["symbol", "old::legacy"], false);
+    assert!(
+        out.contains("\"status\":\"deleted\"") && out.contains("\"basis\":\"commit\""),
+        "old::legacy is answered as deleted:\n{out}"
+    );
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn head_view_lanes_answer_exactly_as_the_full_rebuild_over_a_store() {
+    let fx = fixture();
+    let store = fx.root.join("store");
+    CargoCommand::cargo_bin("egregore")
+        .expect("binary builds")
+        .args([
+            "ingest",
+            fx.graph.to_str().expect("utf-8"),
+            "--adapter",
+            "embedded",
+        ])
+        .arg("--data-dir")
+        .arg(&store)
+        .assert()
+        .success();
+    let source = ["--data-dir", store.to_str().expect("utf-8")];
+    let live = run_on(&fx, &["symbol", "user"], &source, false);
+    assert!(
+        live.starts_with("exit: Some(0)"),
+        "the store answers:\n{live}"
+    );
+    let mut mismatches = Vec::new();
+    for lane in LANES {
+        let head = run_on(&fx, lane, &source, false);
+        let every = run_on(&fx, lane, &source, true);
+        if head != every {
+            mismatches.push(format!(
+                "eg query {}\n=== head view\n{head}\n=== full rebuild\n{every}",
+                lane.join(" ")
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} lane(s) differ between views over a store:\n{}",
+        mismatches.len(),
+        mismatches.join("\n\n")
+    );
+}

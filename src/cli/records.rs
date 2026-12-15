@@ -25,7 +25,43 @@ pub(crate) fn load_query_records(
     }
 }
 
+/// Whether `--graph` / `--data-dir` reads of a delta-encoded history graph
+/// build the head view ([`crate::history_delta::HistoryView::Head`]) instead
+/// of every commit's full state. Set once per command by the query dispatch
+/// ([`select_history_view`]); off by default, so any other reader keeps the
+/// full rebuild.
+static HEAD_VIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Environment override: `EGREGORE_HISTORY_VIEW=every` makes every read
+/// rebuild every commit's full state, whatever the lane (an escape hatch,
+/// and how tests compare the two views).
+const HISTORY_VIEW_ENV: &str = "EGREGORE_HISTORY_VIEW";
+
+/// Selects the history view for this command's reads (ADR 0015).
+pub(crate) fn select_history_view(head: bool) {
+    HEAD_VIEW.store(head, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether reads in this process build the head view.
+pub(crate) fn head_view_selected() -> bool {
+    HEAD_VIEW.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var(HISTORY_VIEW_ENV).map_or(true, |value| value != "every")
+}
+
+/// The history view this command's store reads use.
+#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
+fn selected_history_view() -> crate::history_delta::HistoryView {
+    if head_view_selected() {
+        crate::history_delta::HistoryView::Head
+    } else {
+        crate::history_delta::HistoryView::EveryCommit
+    }
+}
+
 pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
+    if head_view_selected() {
+        return load_head_view_from_jsonl(graph);
+    }
     let jsonl = fs::read_to_string(graph)
         .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
     let records = crate::adapters::records_from_jsonl(&jsonl)
@@ -33,6 +69,107 @@ pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> 
     // A delta-encoded `scan-history` graph is read back as every commit's
     // full state, exactly as a full-copy graph file reads.
     Ok(crate::history_delta::materialize_in_file_order(records))
+}
+
+/// Whether the file at `path` contains the `"history_delta":` key anywhere: a
+/// cheap superset test for a delta-encoded history graph (a summary that
+/// spells the key only costs the streaming read).
+fn mentions_delta_marker(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    const NEEDLE: &[u8] = b"\"history_delta\":";
+    let finder = memchr::memmem::Finder::new(NEEDLE);
+    let mut file = fs::File::open(path)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut carried = 0usize;
+    loop {
+        let read = file.read(&mut buffer[carried..])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let filled = carried + read;
+        if finder.find(&buffer[..filled]).is_some() {
+            return Ok(true);
+        }
+        // Keep the tail that could start a match split across reads.
+        carried = (NEEDLE.len() - 1).min(filled);
+        buffer.copy_within(filled - carried..filled, 0);
+    }
+}
+
+/// [`load_records_from_jsonl`] under the head view, streaming: the graph is
+/// never held whole.
+///
+/// A byte scan first looks for a delta marker; a graph without one (a plain
+/// `eg scan` graph) is read whole, as before. Otherwise the first pass parses
+/// and validates every line exactly as the whole-file read does (same
+/// errors), keeping only a [`HeadViewPlanner`] stub per record, and the
+/// second pass parses again only the lines the plan keeps. The result equals
+/// [`crate::history_delta::materialize_head_view_in_file_order`] over the
+/// whole file.
+///
+/// [`HeadViewPlanner`]: crate::history_delta::HeadViewPlanner
+fn load_head_view_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
+    use std::io::BufRead as _;
+
+    use crate::history_delta::{HeadViewPlan, HeadViewPlanner};
+
+    let open = || -> Result<std::io::BufReader<fs::File>> {
+        let file = fs::File::open(graph)
+            .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
+        Ok(std::io::BufReader::with_capacity(1 << 20, file))
+    };
+    let read_error = || format!("failed to read graph JSONL from {}", graph.display());
+    let parse = |line: &str, number: usize| {
+        crate::adapters::record_from_jsonl_line(line, number)
+            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))
+    };
+
+    if !mentions_delta_marker(graph).with_context(read_error)? {
+        // No delta marker can be present: the graph reads as stored.
+        let jsonl = fs::read_to_string(graph).with_context(read_error)?;
+        return crate::adapters::records_from_jsonl(&jsonl)
+            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"));
+    }
+    let mut planner = HeadViewPlanner::default();
+    let mut stored = 0usize;
+    for (index, line) in open()?.lines().enumerate() {
+        let line = line.with_context(read_error)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        planner.push(&parse(&line, index + 1)?);
+        stored += 1;
+    }
+    let Some(plan) = planner.plan() else {
+        // No delta chain after all, or chains the streaming plan cannot
+        // route (SHAs shared across repositories): read the whole file.
+        let jsonl = fs::read_to_string(graph).with_context(read_error)?;
+        let records = crate::adapters::records_from_jsonl(&jsonl)
+            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))?;
+        return Ok(crate::history_delta::materialize_head_view_in_file_order(
+            records,
+        ));
+    };
+    let mut placed = Vec::new();
+    let mut position = 0usize;
+    for (index, line) in open()?.lines().enumerate() {
+        let line = line.with_context(read_error)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if plan.keeps(position) {
+            plan.place(position, parse(&line, index + 1)?, &mut placed);
+        }
+        position += 1;
+    }
+    if position != stored {
+        anyhow::bail!(
+            "graph JSONL {} changed while it was read ({stored} records, then {position})",
+            graph.display()
+        );
+    }
+    Ok(HeadViewPlan::into_file_order(placed, stored))
 }
 
 /// Loads query records for a targeted lane, using the sidecar index (issue #447)
@@ -279,7 +416,7 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records()
+        sink.read_all_records_with_view(selected_history_view())
             .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
@@ -345,7 +482,7 @@ fn load_records_with_retired_from_db(
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
         let records = sink
-            .read_all_records()
+            .read_all_records_with_view(selected_history_view())
             .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
         let retired = if want_retired {
             let read_err = |e| anyhow::anyhow!("failed to read from embedded store: {e}");
