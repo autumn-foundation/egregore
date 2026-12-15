@@ -375,3 +375,20 @@ dropping the `sid=` anchor makes it fail.
 detectors, which run on almost every text because source code is full of `=`.
 DHAT on ripgrep: allocs 4,085,267 → 4,053,708 (−0.77%, the two lowercase
 copies per text), bytes 1,904,021,085 → 1,897,152,736, peak heap unchanged.
+
+## `eg scan`: re-measured after merging trunk `8e51b18`
+
+Trunk `8e51b18` (#620) changed `detect_secret_span` to run every detector and
+return the earliest match, and added HTTP header and URL-query credentials to
+`api_token`. That raised the cost of detection on trunk (ripgrep
+`detect_secret_span` 9.44% of Ir). The anchor pass gains three `api_token`
+anchors for the new forms (`api-key`, `-token`, `authorization` in any ASCII
+case, and `?`/`&` directly followed by a credential query key). Same harness,
+machine and session:
+
+| Workload | Ir trunk `8e51b18` | Ir merged | Δ Ir | graph |
+|---|---|---|---|---|
+| ripgrep | 9,097,196,871 | 8,312,102,058 | −8.63% | masked file byte-identical |
+| serde_json | 3,300,574,408 | 2,969,903,280 | −10.02% | masked file byte-identical |
+
+`detect_secret_span` on ripgrep: 858,981,889 → 139,859,042 Ir (−83.7%).
