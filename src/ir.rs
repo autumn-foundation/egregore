@@ -1481,16 +1481,172 @@ pub struct StackFrame {
     pub line: Option<u32>,
 }
 
+/// Declares [`GraphRecord`] once and derives from the same field lists one
+/// private `Deserialize` struct per variant, so reading a record never buffers
+/// it.
+///
+/// A derived internally tagged enum (`#[serde(tag = "record_type")]`) cannot
+/// pick a variant before it has seen the tag, so serde first copies the whole
+/// record into its private `Content` tree and then decodes the variant from
+/// that copy: every string is allocated twice and every value visited twice.
+/// Every writer in this crate serializes the tag first (serde writes an
+/// internal tag before the fields), so [`GraphRecord`]'s hand-written
+/// `Deserialize` reads the first key and, when it is the tag, decodes the
+/// rest of the map straight into the variant's field struct. Any other shape
+/// (tag not first, a sequence) goes to `GraphRecordTagged`, the derived
+/// internally tagged enum over the same field structs, so it is accepted or
+/// refused exactly as the derived enum always did.
+///
+/// The variant's field struct is named after the variant in parentheses
+/// (`Node(NodeFields) { .. }`); the enum itself is emitted unchanged.
+macro_rules! graph_record_with_field_structs {
+    (
+        $(#[$enum_meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident($fields:ident) {
+                    $(
+                        $(#[$field_meta:meta])*
+                        $field:ident : $field_ty:ty
+                    ),* $(,)?
+                }
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$enum_meta])*
+        $vis enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant {
+                    $(
+                        $(#[$field_meta])*
+                        $field: $field_ty,
+                    )*
+                },
+            )*
+        }
+
+        $(
+            /// The fields of one record variant, decoded without buffering.
+            #[derive(Deserialize)]
+            struct $fields {
+                $(
+                    $(#[$field_meta])*
+                    $field: $field_ty,
+                )*
+                /// A second `record_type` key: refused, as the derived
+                /// internally tagged enum refuses it.
+                #[serde(
+                    default,
+                    rename = "record_type",
+                    deserialize_with = "refuse_duplicate_record_type"
+                )]
+                #[allow(dead_code)]
+                duplicate_record_type: (),
+            }
+
+            impl From<$fields> for $name {
+                fn from(fields: $fields) -> Self {
+                    Self::$variant {
+                        $($field: fields.$field,)*
+                    }
+                }
+            }
+        )*
+
+        /// The derived internally tagged decoding of [`GraphRecord`], for
+        /// any record whose first key is not the tag.
+        // Same shape as `GraphRecord`, which allows the same lint.
+        #[allow(clippy::large_enum_variant)]
+        #[derive(Deserialize)]
+        #[serde(tag = "record_type", rename_all = "snake_case")]
+        enum GraphRecordTagged {
+            $($variant($fields),)*
+        }
+
+        impl From<GraphRecordTagged> for $name {
+            fn from(tagged: GraphRecordTagged) -> Self {
+                match tagged {
+                    $(GraphRecordTagged::$variant(fields) => fields.into(),)*
+                }
+            }
+        }
+
+        /// The `record_type` tag values, decoded as the derived enum decodes
+        /// its tag (a variant identifier: name or index).
+        #[derive(Deserialize)]
+        #[serde(variant_identifier, rename_all = "snake_case")]
+        enum GraphRecordTag {
+            $($variant,)*
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct RecordVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+                    type Value = $name;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("internally tagged enum GraphRecord")
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::MapAccess<'de>,
+                    {
+                        match map.next_key::<RecordKey>()? {
+                            Some(RecordKey::Tag) => {}
+                            Some(RecordKey::Other(first_key)) => {
+                                return tagged_from_entries(Some(first_key), map);
+                            }
+                            None => return tagged_from_entries(None, map),
+                        }
+                        let tag: GraphRecordTag = map.next_value()?;
+                        let rest = serde::de::value::MapAccessDeserializer::new(map);
+                        match tag {
+                            $(GraphRecordTag::$variant => $fields::deserialize(rest).map(Into::into),)*
+                        }
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        let mut items = Vec::new();
+                        while let Some(item) = seq.next_element::<serde_json::Value>()? {
+                            items.push(item);
+                        }
+                        GraphRecordTagged::deserialize(serde_json::Value::Array(items))
+                            .map(Into::into)
+                            .map_err(serde::de::Error::custom)
+                    }
+                }
+
+                deserializer.deserialize_any(RecordVisitor)
+            }
+        }
+    };
+}
+
+graph_record_with_field_structs! {
 /// One JSONL graph record.
 // Node carries 12 optional provenance strings for agent-memory nodes.
 // These are None for all code-graph nodes, so the memory cost is only
 // paid by agent-memory records that actually populate them.
 #[allow(clippy::large_enum_variant)]
-#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(tag = "record_type", rename_all = "snake_case")]
 pub enum GraphRecord {
     /// A graph node.
-    Node {
+    Node(NodeFields) {
         /// Stable record ID.
         id: String,
         /// Node kind.
@@ -2033,7 +2189,7 @@ pub enum GraphRecord {
         producer: Option<Producer>,
     },
     /// A graph edge.
-    Edge {
+    Edge(EdgeFields) {
         /// Stable record ID.
         id: String,
         /// Schema version that produced the record.
@@ -2100,7 +2256,7 @@ pub enum GraphRecord {
         producer: Option<Producer>,
     },
     /// A deleted graph entity marker emitted by incremental scans.
-    Tombstone {
+    Tombstone(TombstoneFields) {
         /// Stable record ID for the tombstone.
         id: String,
         /// Schema version that produced the record.
@@ -2114,6 +2270,90 @@ pub enum GraphRecord {
         #[serde(skip_serializing_if = "Option::is_none")]
         producer: Option<Producer>,
     },
+}
+}
+
+/// A top-level key of a [`GraphRecord`] map: the `record_type` tag, or any
+/// other key, kept for the buffered fallback.
+enum RecordKey {
+    Tag,
+    Other(String),
+}
+
+impl<'de> Deserialize<'de> for RecordKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = RecordKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a record field name")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                key: &str,
+            ) -> std::result::Result<RecordKey, E> {
+                Ok(if key == "record_type" {
+                    RecordKey::Tag
+                } else {
+                    RecordKey::Other(key.to_owned())
+                })
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                key: String,
+            ) -> std::result::Result<RecordKey, E> {
+                Ok(if key == "record_type" {
+                    RecordKey::Tag
+                } else {
+                    RecordKey::Other(key)
+                })
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+/// The buffered decoding of a record whose first key is not the tag: every
+/// entry (duplicates included, in order) is collected and handed to the
+/// derived internally tagged enum, which decides acceptance exactly as the
+/// derived [`GraphRecord`] did.
+fn tagged_from_entries<'de, A>(
+    first_key: Option<String>,
+    mut map: A,
+) -> std::result::Result<GraphRecord, A::Error>
+where
+    A: serde::de::MapAccess<'de>,
+{
+    let mut entries: Vec<(String, serde_json::Value)> = Vec::new();
+    if let Some(key) = first_key {
+        let value = map.next_value()?;
+        entries.push((key, value));
+        while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+            entries.push((key, value));
+        }
+    }
+    let buffered =
+        serde::de::value::MapDeserializer::<_, serde_json::Error>::new(entries.into_iter());
+    GraphRecordTagged::deserialize(buffered)
+        .map(Into::into)
+        .map_err(serde::de::Error::custom)
+}
+
+/// Refuses a second `record_type` key in a record whose first key was the
+/// tag, with the error the derived internally tagged enum gives.
+fn refuse_duplicate_record_type<'de, D>(_deserializer: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::duplicate_field("record_type"))
 }
 
 impl GraphRecord {
@@ -6260,5 +6500,180 @@ mod record_id_format_tests {
             suffix(&child_new),
             "a dependent record's suffix changes with its parent's prefix"
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_record_deserialize_tests {
+    //! The hand-written [`GraphRecord`] `Deserialize` (tag-first, unbuffered)
+    //! must accept and refuse exactly what the derived internally tagged
+    //! enum does. `GraphRecordTagged` *is* that derived enum, over the same
+    //! field lists, so it is the oracle.
+
+    use super::{GraphRecord, GraphRecordTagged};
+
+    /// Decodes `line` through the derived internally tagged oracle.
+    fn oracle(line: &str) -> Result<GraphRecord, String> {
+        serde_json::from_str::<GraphRecordTagged>(line)
+            .map(Into::into)
+            .map_err(|error| error.to_string())
+    }
+
+    fn fast(line: &str) -> Result<GraphRecord, String> {
+        serde_json::from_str::<GraphRecord>(line).map_err(|error| error.to_string())
+    }
+
+    /// Every record the scanners emit for the language fixtures, the
+    /// multi-domain store fixtures and the evidence-pack seed.
+    fn corpus_lines() -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut lines = Vec::new();
+        for repo in ["rust_basic", "python_basic", "go_basic", "typescript_basic"] {
+            let graph = crate::scan_repository(root.join(repo)).expect("fixture scans");
+            for record in graph.records() {
+                lines.push(serde_json::to_string(record).expect("record serializes"));
+            }
+        }
+        for file in [
+            "evidence_pack/seed.graph.jsonl",
+            "query_store_coverage/project.jsonl",
+            "query_store_coverage/artifact.jsonl",
+            "query_store_coverage/verification.jsonl",
+            "query_store_coverage/code.jsonl",
+            "query_store_coverage/memory.jsonl",
+        ] {
+            let text = std::fs::read_to_string(root.join(file)).expect("fixture reads");
+            lines.extend(
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        let tombstone = GraphRecord::Tombstone {
+            id: "codegraph:v12:tombstone".to_owned(),
+            schema_version: 12,
+            deleted_id: "codegraph:v12:gone".to_owned(),
+            summary: "deleted".to_owned(),
+            producer: None,
+        };
+        lines.push(serde_json::to_string(&tombstone).expect("tombstone serializes"));
+        lines
+    }
+
+    /// Moves the `record_type` key from first to last, so the record takes
+    /// the buffered fallback.
+    fn tag_last(line: &str) -> String {
+        let rest = line.strip_prefix("{\"record_type\":\"").expect("tag first");
+        let (tag, fields) = rest.split_once("\",").expect("string tag, then fields");
+        let fields = fields.strip_suffix('}').expect("one object");
+        format!("{{{fields},\"record_type\":\"{tag}\"}}")
+    }
+
+    #[test]
+    fn every_fixture_record_decodes_as_the_derived_enum_does() {
+        let lines = corpus_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("\"temporal\"")),
+            "a history record"
+        );
+        let mut tag_first = 0;
+        for line in &lines {
+            let expected = oracle(line).expect("fixture record decodes");
+            assert_eq!(fast(line).as_ref(), Ok(&expected), "as written: {line}");
+            // Hand-written fixtures may put the tag anywhere; the writers
+            // always put it first, and those lines also try the tag last.
+            if !line.starts_with("{\"record_type\":\"") {
+                continue;
+            }
+            tag_first += 1;
+            let reordered = tag_last(line);
+            assert_eq!(
+                oracle(&reordered).as_ref(),
+                Ok(&expected),
+                "oracle, tag last"
+            );
+            assert_eq!(
+                fast(&reordered).as_ref(),
+                Ok(&expected),
+                "fallback, tag last"
+            );
+        }
+        assert!(tag_first > 250, "tag-first corpus too small: {tag_first}");
+    }
+
+    #[test]
+    fn serialize_then_deserialize_round_trips() {
+        for line in corpus_lines() {
+            let record = fast(&line).expect("decodes");
+            let again = serde_json::to_string(&record).expect("serializes");
+            assert_eq!(fast(&again).expect("decodes again"), record);
+        }
+    }
+
+    #[test]
+    fn malformed_records_are_refused_like_the_derived_enum() {
+        let edge = r#"{"record_type":"edge","id":"e","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#;
+        assert!(fast(edge).is_ok());
+        let cases = [
+            // Duplicate tag, first position and later.
+            r#"{"record_type":"edge","record_type":"edge","id":"e","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            r#"{"record_type":"edge","id":"e","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s","record_type":"node"}"#,
+            r#"{"id":"e","record_type":"edge","record_type":"edge","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            // Duplicate ordinary field, both paths.
+            r#"{"record_type":"edge","id":"e","id":"f","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            r#"{"id":"e","id":"f","record_type":"edge","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            // Missing tag, unknown tag, non-string tag, missing field.
+            r#"{"id":"e","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            r#"{"record_type":"vertex","id":"e"}"#,
+            r#"{"record_type":true,"id":"e"}"#,
+            r#"{"record_type":"edge","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            r#"{"schema_version":12,"record_type":"edge","label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            // Wrong field type, unknown enum value, empty object, not an object.
+            r#"{"record_type":"edge","id":7,"schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s"}"#,
+            r#"{"record_type":"edge","id":"e","schema_version":12,"label":"NOPE","source":"a","target":"b","summary":"s"}"#,
+            r"{}",
+            r#""edge""#,
+            r"[]",
+            r"42",
+        ];
+        for case in cases {
+            assert!(oracle(case).is_err(), "oracle accepts {case}");
+            assert!(fast(case).is_err(), "fast path accepts {case}");
+        }
+        let duplicate_tag = fast(cases[1]).expect_err("refused");
+        assert!(
+            duplicate_tag.starts_with("duplicate field `record_type`"),
+            "{duplicate_tag}"
+        );
+        let missing_tag = fast(cases[5]).expect_err("refused");
+        assert!(
+            missing_tag.starts_with("missing field `record_type`"),
+            "{missing_tag}"
+        );
+        let unknown_tag = fast(cases[6]).expect_err("refused");
+        assert!(
+            unknown_tag.starts_with("unknown variant `vertex`"),
+            "{unknown_tag}"
+        );
+        let missing_id = fast(cases[8]).expect_err("refused");
+        assert!(missing_id.starts_with("missing field `id`"), "{missing_id}");
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored_on_both_paths() {
+        let first = r#"{"record_type":"tombstone","id":"t","schema_version":12,"deleted_id":"x","summary":"s","future_field":{"a":[1,2]}}"#;
+        let last = r#"{"id":"t","schema_version":12,"deleted_id":"x","summary":"s","future_field":{"a":[1,2]},"record_type":"tombstone"}"#;
+        let expected = oracle(first).expect("oracle decodes");
+        assert_eq!(fast(first), Ok(expected.clone()));
+        assert_eq!(fast(last), Ok(expected));
+    }
+
+    #[test]
+    fn decodes_from_a_json_value_too() {
+        for line in corpus_lines().into_iter().take(200) {
+            let value: serde_json::Value = serde_json::from_str(&line).expect("json");
+            let from_value: GraphRecord = serde_json::from_value(value).expect("decodes");
+            assert_eq!(Ok(from_value), oracle(&line));
+        }
     }
 }
