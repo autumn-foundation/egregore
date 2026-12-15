@@ -174,9 +174,11 @@ an ID stands:
 
 - a record whose key is already in the current part of its ID starts the
   next part of that ID;
-- the records of different IDs share the parts, so a request needs only as
-  many parts as its most repeated ID;
-- every tombstone goes after the last node and edge write.
+- the records of different IDs share the parts;
+- each class starts in the last part of the class before it: every edge goes
+  after the last write of every node, because a node write makes a new
+  physical node and an edge binds to the endpoints that exist when it is
+  written; every tombstone goes after the last node and edge write.
 
 The other domains keep the refusal: two records of one ID there are a
 conflict, not two writes of one fact.

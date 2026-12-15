@@ -8895,15 +8895,19 @@ pub(crate) fn recovery_key(record: &GraphRecord) -> String {
 /// - the records of one ID keep that order across the parts: a record
 ///   whose key already is in the current part of its ID starts the next
 ///   part;
-/// - every tombstone goes after the last node or edge write, so no later
-///   part writes back a record that a tombstone deletes.
+/// - each class starts in the last part of the class before it. A write of
+///   a node makes a new physical node, and an edge binds to the endpoints
+///   that exist when it is written. So every edge comes after the last
+///   write of every node, as in one whole request, and every tombstone
+///   comes after the last write, so no later part writes back a record
+///   that a tombstone deletes.
 ///
-/// The records of different IDs are independent writes, so the parts send
-/// only as many requests as the most repeated ID needs.
+/// The daemon writes the nodes of a part before its edges, and its edges
+/// before its tombstones, so two classes may share their meeting part.
 pub(crate) fn recovery_key_parts<'a>(
     records: &[&'a GraphRecord],
 ) -> Option<Vec<Vec<&'a GraphRecord>>> {
-    const fn write_class(record: &GraphRecord) -> u8 {
+    const fn write_class(record: &GraphRecord) -> usize {
         match record {
             GraphRecord::Node { .. } => 0,
             GraphRecord::Edge { .. } => 1,
@@ -8913,13 +8917,15 @@ pub(crate) fn recovery_key_parts<'a>(
     let mut ordered = records.to_vec();
     ordered.sort_by_key(|record| (write_class(record), record.id()));
     let mut placed: Vec<(usize, &'a GraphRecord)> = Vec::with_capacity(ordered.len());
-    let mut current: Option<(u8, &str)> = None;
+    let mut current: Option<(usize, &str)> = None;
     let mut part = 0_usize;
     let mut keys = BTreeSet::new();
-    let mut write_parts = 0_usize;
+    // The parts that each class needs on its own.
+    let mut class_parts = [0_usize; 3];
     let mut repeated = false;
     for record in ordered {
-        let group = (write_class(record), record.id());
+        let class = write_class(record);
+        let group = (class, record.id());
         if current != Some(group) {
             current = Some(group);
             part = 0;
@@ -8932,23 +8938,24 @@ pub(crate) fn recovery_key_parts<'a>(
             keys.clear();
         }
         keys.insert(key);
-        if !matches!(record, GraphRecord::Tombstone { .. }) {
-            write_parts = write_parts.max(part + 1);
-        }
+        class_parts[class] = class_parts[class].max(part + 1);
         placed.push((part, record));
     }
     if !repeated {
         return None;
     }
-    // Tombstones start in the last part of the writes.
-    let offset = write_parts.saturating_sub(1);
+    // Each class starts in the last part that the classes before it use.
+    let mut offsets = [0_usize; 3];
+    let mut end = 0_usize;
+    for class in 0..3 {
+        offsets[class] = end.saturating_sub(1);
+        if class_parts[class] > 0 {
+            end = end.max(offsets[class] + class_parts[class]);
+        }
+    }
     let mut parts: Vec<Vec<&'a GraphRecord>> = Vec::new();
     for (part, record) in placed {
-        let index = if matches!(record, GraphRecord::Tombstone { .. }) {
-            offset + part
-        } else {
-            part
-        };
+        let index = offsets[write_class(record)] + part;
         if parts.len() <= index {
             parts.resize_with(index + 1, Vec::new);
         }
@@ -19841,8 +19848,11 @@ mod tests {
         assert_eq!(
             summaries(&parts),
             vec![
-                vec!["use at line 7", "other", "imports"],
+                vec!["use at line 7", "other"],
+                // Edges start in the last part of the nodes, so each edge
+                // binds to the last write of its endpoints.
                 vec!["use at line 13", "imports"],
+                vec!["imports"],
             ]
         );
         for part in &parts {
@@ -19909,24 +19919,38 @@ mod tests {
             };
             assert!(parts.len() > 1, "a split has more than one part");
             assert_eq!(parts.iter().map(Vec::len).sum::<usize>(), records.len());
-            let mut last_write = 0;
-            let mut first_tombstone = usize::MAX;
+            // The first and last part of each class: node, edge, tombstone.
+            let mut first = [usize::MAX; 3];
+            let mut last = [0_usize; 3];
             for (index, part) in parts.iter().enumerate() {
                 assert!(!part.is_empty(), "no part is empty: {parts:?}");
                 let owned: Vec<GraphRecord> = part.iter().map(|record| (*record).clone()).collect();
                 assert!(validate_unique_recovery_keys(&owned).is_ok(), "{parts:?}");
                 for record in part {
-                    if matches!(record, GraphRecord::Tombstone { .. }) {
-                        first_tombstone = first_tombstone.min(index);
-                    } else {
-                        last_write = last_write.max(index);
-                    }
+                    let class = match record {
+                        GraphRecord::Node { .. } => 0,
+                        GraphRecord::Edge { .. } => 1,
+                        GraphRecord::Tombstone { .. } => 2,
+                    };
+                    first[class] = first[class].min(index);
+                    last[class] = last[class].max(index);
                 }
             }
-            assert!(
-                first_tombstone == usize::MAX || first_tombstone >= last_write,
-                "tombstones follow every write: {parts:?}"
-            );
+            let present = |class: usize| first[class] != usize::MAX;
+            if present(0) && present(1) {
+                assert!(
+                    first[1] >= last[0],
+                    "edges follow every node write: {parts:?}"
+                );
+            }
+            for class in [0, 1] {
+                if present(class) && present(2) {
+                    assert!(
+                        first[2] >= last[class],
+                        "tombstones follow every write: {parts:?}"
+                    );
+                }
+            }
             // The records of each ID keep the given order across the parts.
             for id in records.iter().map(GraphRecord::id) {
                 let given: Vec<&GraphRecord> =
