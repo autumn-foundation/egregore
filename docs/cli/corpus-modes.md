@@ -118,8 +118,41 @@ default `head_anchored` corpus loads only the *head view*: the full state at
 `HEAD` plus the last version of every deleted node and the containment edges
 that place it. It answers byte-identically to a full rebuild of every commit
 (`tests/integration/history_head_view.rs`) in about one tree's memory.
-`--all-history`, `--at`, `--as-of` and the history lanes still rebuild every
-commit. `EGREGORE_HISTORY_VIEW=every` forces the full rebuild for any read.
+`--all-history`, `--at`, `--as-of` and the history lanes rebuild past commits,
+narrowed as below (ADR 0016). `EGREGORE_HISTORY_VIEW=every` forces the full,
+unbudgeted rebuild for any read.
 `orient` and `locate` read the HEAD-anchored corpus over a history graph (one
 version per live ID); before ADR 0015 they listed every commit's copy.
 
+
+## History windows and budgets (ADR 0016)
+
+A read that is not the head view rebuilds only what it needs:
+
+- `--at <sha>` rebuilds that commit; `--as-of <instant>` the commits at or
+  before it; `deltas` / `public-api-deltas` the `base..head` range and its
+  parents. Every commit's `Commit` node and `PARENT_OF` edges stay, so prefix
+  resolution and ancestry answer as before. Answers are byte-identical to the
+  full rebuild.
+- History lanes (`churn`, `recency`, `coupling`, `lifeline`, `ownership`,
+  `deltas`, `public-api-deltas`) rebuild only the record kinds they read.
+  Answers are byte-identical.
+- `--max-commits N` (newest N commits per repository) or `--commits-since
+  <RFC 3339>` cut any history read to a window. The answer is about the
+  window: changes before it are not counted, and code deleted before it has
+  no history in it. A window flag on a head-view lane is refused with
+  `history_window_not_applicable`; both flags at once with
+  `conflicting_history_window`; a malformed value with
+  `invalid_history_window` (exit 2).
+- Before rebuilding, the read counts the records it would emit. Past
+  `--history-budget` (default 1,000,000, about 9 GB) it is refused with exit 2
+  and `{"ok":false,"error":{"code":"history_read_over_budget","emitted":N,"budget":B,…}}`;
+  narrow it with a window or raise the budget. The head view is never
+  budgeted.
+
+```powershell
+eg query churn --graph history.jsonl --max-commits 50
+eg query recency --graph history.jsonl --commits-since 2026-11-01T00:00:00Z
+eg query symbol my::fn --graph history.jsonl --at 1a2b3c4d
+eg query churn --graph history.jsonl --history-budget 2000000
+```

@@ -212,9 +212,12 @@ commit's full state is the base commit's state, minus `retired`, with the
 commit's own records put in place of the records of the same ID.
 
 Readers rebuild that state before they answer. A history lane, a pinned
-read (`--at`, `--as-of`) or an `--all-history` read gets every commit's full
+read (`--at`, `--as-of`) or an `--all-history` read gets each commit's full
 state, each carried record stamped with the commit it is carried to, which is
-exactly what a full-copy replay wrote. A current-state lane with none of those
+exactly what a full-copy replay wrote, but only at the commits and of the
+record kinds the read needs, within a record budget
+([ADR 0016](../adr/0016-history-windows-and-budgets.md), `--max-commits`,
+`--commits-since`, `--history-budget` on `eg query`). A current-state lane with none of those
 flags reads the *head view* instead ([ADR 0015](../adr/0015-head-view-history-reads.md)):
 the full state at `HEAD` plus the last version of every deleted node, which
 answers it identically in about one tree's memory, streamed from a `--graph`

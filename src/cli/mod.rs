@@ -70,6 +70,7 @@ mod failure_hotspots;
 mod file_at_point;
 mod forget;
 mod freshness_cmd;
+mod history_window;
 mod hot_paths;
 mod hotspots;
 mod implementors;
@@ -1476,6 +1477,9 @@ pub(crate) enum Commands {
         /// Query subcommand.
         #[command(subcommand)]
         subcommand: Box<QuerySubcommand>,
+        /// How history reads are windowed and budgeted (ADR 0016).
+        #[command(flatten)]
+        window: history_window::HistoryWindowArgs,
     },
     /// Write typed evidence records (observations, command evidence, artifacts, verification).
     ///
@@ -7912,7 +7916,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             evidence,
             out,
         } => link_evidence_cmd(&code_graph, &evidence, &out),
-        Commands::Query { subcommand } => query_cmd(*subcommand),
+        Commands::Query { subcommand, window } => run_query(*subcommand, &window),
         Commands::Write { kind } => write_evidence(*kind),
         Commands::EvalSemantic {
             corpus,
@@ -9448,6 +9452,49 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
     }
 }
 
+/// Picks this command's history read, runs the query, and reports a refused
+/// window or an over-budget read as a JSON envelope on stdout (exit 2).
+fn run_query(
+    subcommand: QuerySubcommand,
+    window: &history_window::HistoryWindowArgs,
+) -> Result<()> {
+    let read = match history_window::resolve_history_read(&subcommand, window) {
+        Ok(read) => read,
+        Err(refusal) => {
+            let envelope = serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": refusal.code,
+                    "flag": refusal.flag,
+                    "message": refusal.message,
+                },
+            });
+            println!("{envelope}");
+            eprintln!("{refusal}");
+            std::process::exit(2);
+        }
+    };
+    select_history_read(read);
+    let result = query_cmd(subcommand);
+    if let Err(error) = &result
+        && let Some(over) = error.downcast_ref::<HistoryReadOverBudget>()
+    {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "history_read_over_budget",
+                "emitted": over.emitted,
+                "budget": over.budget,
+                "message": over.to_string(),
+            },
+        });
+        println!("{envelope}");
+        eprintln!("{over}");
+        std::process::exit(2);
+    }
+    result
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
     // Fail fast on a malformed `egregore.toml` even for lanes that never read
@@ -9458,7 +9505,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
     if !matches!(subcommand, QuerySubcommand::Lanes { .. }) {
         let _ = cli_project_config();
     }
-    select_history_view(head_view_eligible(&subcommand));
     match subcommand {
         QuerySubcommand::Churn {
             graph,

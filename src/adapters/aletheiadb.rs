@@ -1302,7 +1302,7 @@ impl EmbeddedAletheiaSink {
     /// Returns an error when the embedded store cannot read a node or edge.
     pub fn read_all_records_with_view(
         &self,
-        view: crate::history_delta::HistoryView,
+        view: &crate::history_delta::HistoryView,
     ) -> AdapterResult<Vec<GraphRecord>> {
         Ok(crate::history_delta::materialize_in_store_order_with(
             self.read_all_records_physical()?,

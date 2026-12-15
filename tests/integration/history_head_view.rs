@@ -18,7 +18,7 @@ use std::{
 
 use assert_cmd::Command as CargoCommand;
 
-fn git(repo: &Path, args: &[&str], date: &str) {
+pub fn git(repo: &Path, args: &[&str], date: &str) {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -119,15 +119,15 @@ pub fn make() -> Square {\n    Square { side: leaf() }\n}\n";
 
 const OLD: &str = "pub fn legacy() -> u32 {\n    crate::leaf()\n}\n";
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-    graph: PathBuf,
+pub struct Fixture {
+    pub _dir: tempfile::TempDir,
+    pub root: PathBuf,
+    pub graph: PathBuf,
 }
 
 /// Four commits: edits that supersede versions, a deleted function that
 /// comes back, a deleted file, a new module edge, manifest changes.
-fn fixture() -> Fixture {
+pub fn fixture() -> Fixture {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().to_path_buf();
     let repo = root.join("repo");
@@ -203,7 +203,7 @@ fn fixture() -> Fixture {
 
 /// One run of `eg query <args> --graph <graph>`, as exit code, stdout and
 /// stderr, under the given history view override.
-fn run(fx: &Fixture, args: &[&str], every: bool) -> String {
+pub fn run(fx: &Fixture, args: &[&str], every: bool) -> String {
     run_on(
         fx,
         args,
@@ -213,7 +213,7 @@ fn run(fx: &Fixture, args: &[&str], every: bool) -> String {
 }
 
 /// [`run`] against an explicit source (`--graph <path>` or `--data-dir <dir>`).
-fn run_on(fx: &Fixture, args: &[&str], source: &[&str], every: bool) -> String {
+pub fn run_on(fx: &Fixture, args: &[&str], source: &[&str], every: bool) -> String {
     let mut command = CargoCommand::cargo_bin("egregore").expect("binary builds");
     command
         .arg("query")
