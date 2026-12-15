@@ -66,30 +66,32 @@ quiet runs agree on.
 
 Equivalence sha256: `40aab87f15de499b19439f21b302424d825e436aea89ae69446d1a87616d8fc3`.
 
-## After: tag-first decode (`GraphRecord` hand-written `Deserialize`)
+## After: tag-first decode (`GraphRecord::from_json_str`)
 
-Every writer serializes the internal tag first, so `GraphRecord`'s
-`Deserialize` now reads the first key and, when it is `record_type`, decodes
-the rest of the map straight into a per-variant field struct generated from
-the same field list as the enum (`graph_record_with_field_structs!` in
-`src/ir.rs`). Any other shape (tag not first, as some hand-written fixtures
-have it, or a sequence) goes to `GraphRecordTagged`, the derived internally
-tagged enum over the same field structs, so it is accepted or refused
-exactly as before. The remaining `buffered` calls are one per `Repository`
-record: its `source_snapshot.head` is a separate internally tagged enum.
+Every writer serializes the internal tag first, so `read_record_line` now
+decodes through `GraphRecord::from_json_str`: it reads the first key and,
+when it is `record_type`, decodes the rest of the map straight into a
+per-variant field struct generated from the same field list as the enum
+(`graph_record_with_field_structs!` in `src/ir.rs`). Any line that path
+does not accept (tag not first, as some hand-written fixtures have it, or a
+malformed record) is decoded again by the derived internally tagged
+decoding, which is still `GraphRecord`'s own `Deserialize`, so what is
+accepted, what is refused and every error message are unchanged. The
+remaining `buffered` calls are one per `Repository` record: its
+`source_snapshot.head` is a separate internally tagged enum.
 
 | run | Ir | Δ Ir | allocs | Δ allocs | buffered |
 |---|---:|---:|---:|---:|---:|
-| who-imports.r1 | 66,468,640 | −12.7% | 54,552 | −9.9% | 1 |
-| who-imports.r2 | 557,493,233 | −13.1% | 464,689 | −10.2% | 2 |
-| who-imports.r4 | 2,513,437,455 | −12.3% | 1,951,985 | −10.2% | 4 |
-| context.r1 | 85,228,154 | −10.2% | 59,081 | −9.2% | 1 |
-| context.r2 | 759,484,639 | −9.9% | 506,180 | −9.4% | 2 |
-| context.r4 | 2,062,083,413 | −14.5% | 1,919,958 | −10.4% | 4 |
+| who-imports.r1 | 66,511,600 | −12.6% | 54,552 | −9.9% | 1 |
+| who-imports.r2 | 557,705,575 | −13.0% | 464,689 | −10.2% | 2 |
+| who-imports.r4 | 2,511,930,767 | −12.3% | 1,951,985 | −10.2% | 4 |
+| context.r1 | 85,278,655 | −10.1% | 59,081 | −9.2% | 1 |
+| context.r2 | 759,774,931 | −9.9% | 506,180 | −9.4% | 2 |
+| context.r4 | 2,060,426,596 | −14.6% | 1,919,958 | −10.4% | 4 |
 | context.history | 4,745,194,295 | −1.9% | 4,299,907 | −1.3% | 1 |
-| ingest.r4 (dry-run) | 3,052,967,578 | −10.3% | 2,912,787 | −7.1% | 4 |
+| ingest.r4 (dry-run) | 3,051,529,745 | −10.4% | 2,912,787 | −7.1% | 4 |
 
-dhat, `who-imports` over r4: 1,112,795,633 bytes (−10.1%) in 1,973,922
+dhat, `who-imports` over r4: 1,112,795,641 bytes (−10.1%) in 1,973,922
 blocks (−14.1%).
 
 The history lane barely moves: its 9,657 lines are cheap next to rebuilding

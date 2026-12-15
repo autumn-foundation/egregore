@@ -1490,12 +1490,12 @@ pub struct StackFrame {
 /// record into its private `Content` tree and then decodes the variant from
 /// that copy: every string is allocated twice and every value visited twice.
 /// Every writer in this crate serializes the tag first (serde writes an
-/// internal tag before the fields), so [`GraphRecord`]'s hand-written
-/// `Deserialize` reads the first key and, when it is the tag, decodes the
-/// rest of the map straight into the variant's field struct. Any other shape
-/// (tag not first, a sequence) goes to `GraphRecordTagged`, the derived
-/// internally tagged enum over the same field structs, so it is accepted or
-/// refused exactly as the derived enum always did.
+/// internal tag before the fields), so [`GraphRecord::from_json_str`] reads
+/// the first key and, when it is the tag, decodes the rest of the map
+/// straight into the variant's field struct. `GraphRecord`'s `Deserialize`
+/// itself stays the derived internally tagged decoding (`GraphRecordTagged`,
+/// over the same field structs), and is the fallback for every line the
+/// tag-first path does not accept.
 ///
 /// The variant's field struct is named after the variant in parentheses
 /// (`Node(NodeFields) { .. }`); the enum itself is emitted unchanged.
@@ -1582,55 +1582,53 @@ macro_rules! graph_record_with_field_structs {
         }
 
         impl<'de> Deserialize<'de> for $name {
+            /// The derived internally tagged decoding, unchanged: any shape,
+            /// any source (`serde_json::from_value` included).
             fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {
-                struct RecordVisitor;
+                GraphRecordTagged::deserialize(deserializer).map(Into::into)
+            }
+        }
 
-                impl<'de> serde::de::Visitor<'de> for RecordVisitor {
-                    type Value = $name;
+        impl<'de> Deserialize<'de> for TagFirstRecord {
+            /// Decodes a record whose first key is `record_type` without
+            /// buffering it; refuses any other shape, so the caller can fall
+            /// back to the derived decoding ([`GraphRecord::from_json_str`]).
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct TagFirstVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for TagFirstVisitor {
+                    type Value = TagFirstRecord;
 
                     fn expecting(
                         &self,
                         formatter: &mut std::fmt::Formatter<'_>,
                     ) -> std::fmt::Result {
-                        formatter.write_str("internally tagged enum GraphRecord")
+                        formatter.write_str("a graph record whose first key is record_type")
                     }
 
                     fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
                     where
                         A: serde::de::MapAccess<'de>,
                     {
-                        match map.next_key::<RecordKey>()? {
-                            Some(RecordKey::Tag) => {}
-                            Some(RecordKey::Other(first_key)) => {
-                                return tagged_from_entries(Some(first_key), map);
-                            }
-                            None => return tagged_from_entries(None, map),
+                        if map.next_key::<FirstKeyIsTag>()?.is_none_or(|key| !key.0) {
+                            return Err(serde::de::Error::custom("record_type is not the first key"));
                         }
                         let tag: GraphRecordTag = map.next_value()?;
                         let rest = serde::de::value::MapAccessDeserializer::new(map);
-                        match tag {
-                            $(GraphRecordTag::$variant => $fields::deserialize(rest).map(Into::into),)*
-                        }
-                    }
-
-                    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-                    where
-                        A: serde::de::SeqAccess<'de>,
-                    {
-                        let mut items = Vec::new();
-                        while let Some(item) = seq.next_element::<serde_json::Value>()? {
-                            items.push(item);
-                        }
-                        GraphRecordTagged::deserialize(serde_json::Value::Array(items))
-                            .map(Into::into)
-                            .map_err(serde::de::Error::custom)
+                        let record = match tag {
+                            $(GraphRecordTag::$variant => $fields::deserialize(rest)?.into(),)*
+                        };
+                        Ok(TagFirstRecord(record))
                     }
                 }
 
-                deserializer.deserialize_any(RecordVisitor)
+                deserializer.deserialize_map(TagFirstVisitor)
             }
         }
     };
@@ -2273,14 +2271,14 @@ pub enum GraphRecord {
 }
 }
 
-/// A top-level key of a [`GraphRecord`] map: the `record_type` tag, or any
-/// other key, kept for the buffered fallback.
-enum RecordKey {
-    Tag,
-    Other(String),
-}
+/// A [`GraphRecord`] decoded by the tag-first path (see
+/// [`GraphRecord::from_json_str`]).
+struct TagFirstRecord(GraphRecord);
 
-impl<'de> Deserialize<'de> for RecordKey {
+/// Whether a map key is `record_type`, read without allocating.
+struct FirstKeyIsTag(bool);
+
+impl<'de> Deserialize<'de> for FirstKeyIsTag {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -2288,7 +2286,7 @@ impl<'de> Deserialize<'de> for RecordKey {
         struct KeyVisitor;
 
         impl serde::de::Visitor<'_> for KeyVisitor {
-            type Value = RecordKey;
+            type Value = FirstKeyIsTag;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a record field name")
@@ -2297,23 +2295,8 @@ impl<'de> Deserialize<'de> for RecordKey {
             fn visit_str<E: serde::de::Error>(
                 self,
                 key: &str,
-            ) -> std::result::Result<RecordKey, E> {
-                Ok(if key == "record_type" {
-                    RecordKey::Tag
-                } else {
-                    RecordKey::Other(key.to_owned())
-                })
-            }
-
-            fn visit_string<E: serde::de::Error>(
-                self,
-                key: String,
-            ) -> std::result::Result<RecordKey, E> {
-                Ok(if key == "record_type" {
-                    RecordKey::Tag
-                } else {
-                    RecordKey::Other(key)
-                })
+            ) -> std::result::Result<FirstKeyIsTag, E> {
+                Ok(FirstKeyIsTag(key == "record_type"))
             }
         }
 
@@ -2321,30 +2304,25 @@ impl<'de> Deserialize<'de> for RecordKey {
     }
 }
 
-/// The buffered decoding of a record whose first key is not the tag: every
-/// entry (duplicates included, in order) is collected and handed to the
-/// derived internally tagged enum, which decides acceptance exactly as the
-/// derived [`GraphRecord`] did.
-fn tagged_from_entries<'de, A>(
-    first_key: Option<String>,
-    mut map: A,
-) -> std::result::Result<GraphRecord, A::Error>
-where
-    A: serde::de::MapAccess<'de>,
-{
-    let mut entries: Vec<(String, serde_json::Value)> = Vec::new();
-    if let Some(key) = first_key {
-        let value = map.next_value()?;
-        entries.push((key, value));
-        while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
-            entries.push((key, value));
+impl GraphRecord {
+    /// Decodes one JSONL record line, exactly as `serde_json::from_str` would,
+    /// without buffering it in the common case.
+    ///
+    /// Every writer serializes the `record_type` tag first, so this first
+    /// tries the tag-first decoding, which goes straight into the variant's
+    /// fields. Any line that path does not accept (tag elsewhere, malformed)
+    /// is decoded again by the derived internally tagged decoding, so what is
+    /// accepted, what is refused and every error message are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The derived decoding's error when the line is not a valid record.
+    pub fn from_json_str(line: &str) -> serde_json::Result<Self> {
+        match serde_json::from_str::<TagFirstRecord>(line) {
+            Ok(TagFirstRecord(record)) => Ok(record),
+            Err(_) => serde_json::from_str::<Self>(line),
         }
     }
-    let buffered =
-        serde::de::value::MapDeserializer::<_, serde_json::Error>::new(entries.into_iter());
-    GraphRecordTagged::deserialize(buffered)
-        .map(Into::into)
-        .map_err(serde::de::Error::custom)
 }
 
 /// Refuses a second `record_type` key in a record whose first key was the
@@ -6510,7 +6488,7 @@ mod graph_record_deserialize_tests {
     //! enum does. `GraphRecordTagged` *is* that derived enum, over the same
     //! field lists, so it is the oracle.
 
-    use super::{GraphRecord, GraphRecordTagged};
+    use super::{GraphRecord, GraphRecordTagged, TagFirstRecord};
 
     /// Decodes `line` through the derived internally tagged oracle.
     fn oracle(line: &str) -> Result<GraphRecord, String> {
@@ -6520,7 +6498,14 @@ mod graph_record_deserialize_tests {
     }
 
     fn fast(line: &str) -> Result<GraphRecord, String> {
-        serde_json::from_str::<GraphRecord>(line).map_err(|error| error.to_string())
+        GraphRecord::from_json_str(line).map_err(|error| error.to_string())
+    }
+
+    /// The tag-first path alone, without the derived fallback.
+    fn tag_first_only(line: &str) -> Option<GraphRecord> {
+        serde_json::from_str::<TagFirstRecord>(line)
+            .ok()
+            .map(|TagFirstRecord(record)| record)
     }
 
     /// Every record the scanners emit for the language fixtures, the
@@ -6586,6 +6571,11 @@ mod graph_record_deserialize_tests {
                 continue;
             }
             tag_first += 1;
+            assert_eq!(
+                tag_first_only(line).as_ref(),
+                Some(&expected),
+                "unbuffered: {line}"
+            );
             let reordered = tag_last(line);
             assert_eq!(
                 oracle(&reordered).as_ref(),
@@ -6637,8 +6627,8 @@ mod graph_record_deserialize_tests {
             r"42",
         ];
         for case in cases {
-            assert!(oracle(case).is_err(), "oracle accepts {case}");
-            assert!(fast(case).is_err(), "fast path accepts {case}");
+            let refused = oracle(case).expect_err("oracle refuses");
+            assert_eq!(fast(case), Err(refused), "same refusal for {case}");
         }
         let duplicate_tag = fast(cases[1]).expect_err("refused");
         assert!(
@@ -6657,6 +6647,25 @@ mod graph_record_deserialize_tests {
         );
         let missing_id = fast(cases[8]).expect_err("refused");
         assert!(missing_id.starts_with("missing field `id`"), "{missing_id}");
+    }
+
+    #[test]
+    fn nested_duplicate_fields_are_refused_whatever_the_key_order() {
+        let nested = r#""temporal":{"git_commit":"a","git_commit":"b"}"#;
+        let tag_first = format!(
+            r#"{{"record_type":"edge","id":"e","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s",{nested}}}"#
+        );
+        let tag_last = format!(
+            r#"{{"id":"e","schema_version":12,"label":"CALLS","source":"a","target":"b","summary":"s",{nested},"record_type":"edge"}}"#
+        );
+        for line in [tag_first, tag_last] {
+            let refused = oracle(&line).expect_err("oracle refuses a nested duplicate");
+            assert_eq!(fast(&line), Err(refused), "{line}");
+            assert!(
+                serde_json::from_str::<GraphRecord>(&line).is_err(),
+                "{line}"
+            );
+        }
     }
 
     #[test]
