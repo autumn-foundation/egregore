@@ -114,6 +114,8 @@ pub mod memory_health;
 pub mod memory_recall_eval;
 /// Agent-memory record retirement from recall (issue #156).
 pub mod memory_retire;
+/// Order-preserving data parallelism for the history replay.
+pub(crate) mod parallel;
 /// Parser orchestration.
 pub mod parser;
 /// Local setup preflight report for the `eg doctor` command (issue #75).

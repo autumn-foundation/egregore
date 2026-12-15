@@ -37,6 +37,24 @@ use super::{
     emit_unresolved_records, reassign_aux_helper_crate_roots, resolve_file_calls,
 };
 
+thread_local! {
+    /// The calling thread's read log: every [`ReadKey`] a tracking
+    /// [`DefinitionIndex`] looked up since the last [`take_read_log`].
+    static READ_LOG: RefCell<BTreeSet<ReadKey>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Records `key` in the calling thread's read log.
+pub(super) fn note_read(key: ReadKey) {
+    READ_LOG.with(|log| {
+        log.borrow_mut().insert(key);
+    });
+}
+
+/// Takes (and clears) the calling thread's read log.
+fn take_read_log() -> BTreeSet<ReadKey> {
+    READ_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
 /// One keyed [`DefinitionIndex`] lookup a call resolution made.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadKey {
@@ -191,61 +209,73 @@ impl IncrementalCallResolver {
         let remapped = (!remap.is_empty()).then(|| apply_crate_root_remap(facts_by_file, &remap));
         let resolved_facts = remapped.as_ref().unwrap_or(facts_by_file);
         let mut index = DefinitionIndex::build(resolved_facts, remap.clone());
-        index.reads = Some(RefCell::default());
+        index.track_reads = true;
+        let index = &index;
 
-        let mut digests: HashMap<ReadKey, Digest> = HashMap::new();
-        let mut digest = |index: &DefinitionIndex<'_>, key: &ReadKey| -> Digest {
-            *digests
-                .entry(key.clone())
-                .or_insert_with(|| read_digest(index, key))
-        };
+        // Each file is checked (and, when stale, resolved) on its own against
+        // the shared read-only index; the read log and the digest cache are
+        // per worker thread. Results come back in path order, so the merge
+        // below is the same sequential fold whatever the thread count.
+        let work: Vec<(&String, &FileFacts, Option<FileState>)> = facts_by_file
+            .iter()
+            .map(|(path, facts)| {
+                let cached = self
+                    .files
+                    .remove(path)
+                    .filter(|state| state.facts == *facts);
+                (path, facts, cached)
+            })
+            .collect();
+        let remap_ref = &remap;
+        let outcomes = crate::parallel::parallel_map_with(
+            work,
+            HashMap::new,
+            |digests, (path, facts, cached)| {
+                let mut digest = |key: &ReadKey| -> Digest {
+                    *digests
+                        .entry(key.clone())
+                        .or_insert_with(|| read_digest(index, key))
+                };
+                if let Some(state) = cached
+                    && state.reads.iter().all(|(key, then)| digest(key) == *then)
+                {
+                    return (state, false);
+                }
+                let caller_crate_root = remap_ref
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| crate_root_id(path));
+                drop(take_read_log());
+                let resolved = resolved_facts.get(path).unwrap_or(facts);
+                let maps = resolve_file_calls(index, path, resolved, &caller_crate_root);
+                let reads = take_read_log()
+                    .into_iter()
+                    .map(|key| {
+                        let value = digest(&key);
+                        (key, value)
+                    })
+                    .collect();
+                let state = FileState {
+                    facts: facts.clone(),
+                    reads,
+                    callers: map_callers(&maps),
+                    maps,
+                };
+                (state, true)
+            },
+        );
 
         let mut counts = ResolveStats::default();
         let mut files = BTreeMap::new();
         let mut merged = FileCallMaps::default();
         let mut recomputed = BTreeSet::new();
-        for (path, facts) in facts_by_file {
-            let cached = self.files.remove(path).filter(|state| {
-                state.facts == *facts
-                    && state
-                        .reads
-                        .iter()
-                        .all(|(key, then)| digest(&index, key) == *then)
-            });
-            let state = if let Some(reused) = cached {
-                counts.reused += 1;
-                reused
-            } else {
+        for ((path, _), (state, resolved)) in facts_by_file.iter().zip(outcomes) {
+            if resolved {
                 counts.resolved += 1;
-                let caller_crate_root = remap
-                    .get(path)
-                    .cloned()
-                    .unwrap_or_else(|| crate_root_id(path));
-                if let Some(reads) = &index.reads {
-                    reads.borrow_mut().clear();
-                }
-                let resolved = resolved_facts.get(path).unwrap_or(facts);
-                let maps = resolve_file_calls(&index, path, resolved, &caller_crate_root);
-                let keys = index
-                    .reads
-                    .as_ref()
-                    .map(|reads| std::mem::take(&mut *reads.borrow_mut()))
-                    .unwrap_or_default();
-                let reads = keys
-                    .into_iter()
-                    .map(|key| {
-                        let value = digest(&index, &key);
-                        (key, value)
-                    })
-                    .collect();
                 recomputed.insert(path.clone());
-                FileState {
-                    facts: facts.clone(),
-                    reads,
-                    callers: map_callers(&maps),
-                    maps,
-                }
-            };
+            } else {
+                counts.reused += 1;
+            }
             match scope {
                 MergeScope::All => merged.merge(&state.maps),
                 MergeScope::SameFileOnly => merged.merge(&FileCallMaps {
@@ -255,7 +285,6 @@ impl IncrementalCallResolver {
             }
             files.insert(path.clone(), state);
         }
-        drop(index);
         self.files = files;
         self.remap = Some(remap);
         self.merged = merged;
