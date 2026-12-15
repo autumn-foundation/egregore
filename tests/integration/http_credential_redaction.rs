@@ -9,7 +9,7 @@
 //! as one that must be redacted before persistence, and reserves
 //! `LogEvent.event_excerpt`, `ErrorSignature.template_excerpt` and
 //! `ToolCall.arguments_summary` for that policy. The detectors only knew vendor
-//! prefixes (`ghp_`, `sk-`, …), `Bearer <token>` and UPPER_CASE env
+//! prefixes (`ghp_`, `sk-`, …), `Bearer <token>` and `UPPER_CASE` env
 //! assignments, so every one of these forms was persisted verbatim.
 //!
 //! The test drives the real `egregore scan-logs` and `import-claude-code`
@@ -188,4 +188,35 @@ fn transcript_curl_header_and_query_credentials_never_reach_the_graph() {
     let graph = fs::read_to_string(&out).expect("read graph");
     assert_no_sentinel(&graph);
     assert!(graph.contains("<REDACTED:api_token:"), "{graph}");
+}
+
+#[test]
+fn scanned_source_header_and_query_credentials_never_reach_the_graph() {
+    // A hostile (or careless) repository embeds a credential in a string
+    // literal; the const signature and file summary capture the literal.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "/// Header the client sends.\n\
+         pub const AUTH_HEADER: &str = \"Authorization: Basic V2FyZGVuOkJhc2ljU2VudGluZWwwMDAy\";\n\
+         /// Endpoint the client calls.\n\
+         pub const ENDPOINT: &str = \"https://api.example.com/v1?api_key=WardenQueryKeySentinel0003\";\n",
+    )
+    .expect("write source");
+    let out = temp.path().join("graph.jsonl");
+    egregore()
+        .arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&out)
+        .assert()
+        .success();
+    let graph = fs::read_to_string(&out).expect("read graph");
+    assert_no_sentinel(&graph);
+    assert!(
+        graph.contains("Authorization: Basic «redacted:secret»"),
+        "the header name and scheme stay as context: {graph}"
+    );
 }

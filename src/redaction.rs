@@ -682,6 +682,138 @@ fn find_api_token(value: &str) -> Option<usize> {
             break;
         }
     }
+    find_http_credential_span(value).map(|(start, _)| start)
+}
+
+/// Header names whose whole value is a credential (matched case-insensitively).
+///
+/// Only hyphenated names: a hyphen cannot appear in a source identifier, so a
+/// `name: value` match is an HTTP header (or a header map key), never a struct
+/// field or keyword argument.
+const CREDENTIAL_HEADERS: &[&str] = &[
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "private-token",
+    "x-goog-api-key",
+];
+
+/// Header names whose value is `<scheme> <credential>`.
+const AUTHORIZATION_HEADERS: &[&str] = &["proxy-authorization", "authorization"];
+
+/// Authorization schemes whose parameter is a reusable credential. `Negotiate`
+/// and `Digest` carry per-request challenge material and are left alone.
+const AUTHORIZATION_SCHEMES: &[&str] = &["basic", "bearer", "token"];
+
+/// URL query keys whose value is a credential (matched case-insensitively,
+/// only directly after `?` or `&`).
+const CREDENTIAL_QUERY_KEYS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "password",
+    "token",
+];
+
+/// Shortest header or query value treated as a credential (the `env_secret` floor).
+const MIN_HTTP_CREDENTIAL_LEN: usize = 8;
+
+/// Bytes of a header credential or query value: URL-safe and base64 alphabets.
+/// `<` is excluded, so a `<REDACTED:…>` marker is never re-detected.
+const fn is_http_credential_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=' | b'%')
+}
+
+/// Length of the credential run at the start of `bytes`.
+fn http_credential_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| is_http_credential_byte(**b))
+        .count()
+}
+
+/// Number of leading bytes of `bytes` that are in `set`.
+fn skip_bytes(bytes: &[u8], set: &[u8]) -> usize {
+    bytes.iter().take_while(|b| set.contains(b)).count()
+}
+
+/// Detects a credential carried as an HTTP header value or a URL query value.
+///
+/// Recognized forms (names case-insensitive):
+/// - `x-api-key: <v>` and the other [`CREDENTIAL_HEADERS`], also as a quoted
+///   header-map entry (`"X-Api-Key": "<v>"`);
+/// - `Authorization: Basic|Bearer|Token <v>` (and `Proxy-Authorization`);
+/// - `?api_key=<v>` / `&access_token=<v>` and the other [`CREDENTIAL_QUERY_KEYS`].
+///
+/// Returns the byte span of the credential VALUE only (the header name, scheme
+/// and query key stay as structural context, as for `env_secret`), and only when
+/// the value is at least [`MIN_HTTP_CREDENTIAL_LEN`] bytes.
+fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
+    let lower = value.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let headers = CREDENTIAL_HEADERS
+        .iter()
+        .map(|name| (*name, false))
+        .chain(AUTHORIZATION_HEADERS.iter().map(|name| (*name, true)));
+    for (name, has_scheme) in headers {
+        let mut search_from = 0_usize;
+        while let Some(rel) = lower[search_from..].find(name) {
+            let abs = search_from + rel;
+            search_from = abs + 1;
+            let starts_token =
+                abs == 0 || !matches!(bytes[abs - 1], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
+            if !starts_token {
+                continue;
+            }
+            let mut pos = abs + name.len();
+            pos += skip_bytes(&bytes[pos..], b"\"'");
+            pos += skip_bytes(&bytes[pos..], b" \t");
+            if bytes.get(pos) != Some(&b':') {
+                continue;
+            }
+            pos += 1;
+            pos += skip_bytes(&bytes[pos..], b" \t");
+            pos += skip_bytes(&bytes[pos..], b"\"'");
+            if has_scheme {
+                let Some(scheme) = AUTHORIZATION_SCHEMES.iter().find(|scheme| {
+                    bytes[pos..].starts_with(scheme.as_bytes())
+                        && bytes.get(pos + scheme.len()) == Some(&b' ')
+                }) else {
+                    continue;
+                };
+                pos += scheme.len();
+                pos += skip_bytes(&bytes[pos..], b" ");
+            }
+            let len = http_credential_len(&bytes[pos..]);
+            if len >= MIN_HTTP_CREDENTIAL_LEN {
+                return Some((pos, len));
+            }
+        }
+    }
+    for key in CREDENTIAL_QUERY_KEYS {
+        let mut search_from = 0_usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let abs = search_from + rel;
+            search_from = abs + 1;
+            if abs == 0 || !matches!(bytes[abs - 1], b'?' | b'&') {
+                continue;
+            }
+            let pos = abs + key.len();
+            if bytes.get(pos) != Some(&b'=') {
+                continue;
+            }
+            let len = http_credential_len(&bytes[pos + 1..]);
+            if len >= MIN_HTTP_CREDENTIAL_LEN {
+                return Some((pos + 1, len));
+            }
+        }
+    }
     None
 }
 
@@ -1045,7 +1177,7 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
             break;
         }
     }
-    None
+    find_http_credential_span(value)
 }
 
 fn find_email_span(value: &str) -> Option<(usize, usize)> {
@@ -1646,7 +1778,9 @@ fn redact_code_graph_inner(
 
 #[cfg(test)]
 mod redact_code_text_termination_tests {
-    use super::{SecretClass, redact_code_text};
+    use super::{
+        SecretClass, detect_secret, detect_secret_span, find_http_credential_span, redact_code_text,
+    };
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -1868,6 +2002,100 @@ mod redact_code_text_termination_tests {
             redacted, "PASSWORD=\"<REDACTED:secret>\"",
             "the whole quoted value collapses to exactly one placeholder: {redacted}"
         );
+    }
+
+    #[test]
+    fn http_credential_span_covers_only_the_value() {
+        let cases: &[(&str, &str)] = &[
+            ("x-api-key: abcdefgh12345", "abcdefgh12345"),
+            ("X-API-KEY:abcdefgh12345 tail", "abcdefgh12345"),
+            ("{\"X-Api-Key\": \"abcdefgh12345\"}", "abcdefgh12345"),
+            ("{'private-token': 'abcdefgh12345'}", "abcdefgh12345"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("proxy-authorization: token abcdefgh1", "abcdefgh1"),
+            ("GET /v1?api_key=abcdefgh12345&page=2", "abcdefgh12345"),
+            ("cb?state=1&Access_Token=abc%2Fdefgh#frag", "abc%2Fdefgh"),
+        ];
+        for (input, secret) in cases {
+            let (start, len) = find_http_credential_span(input)
+                .unwrap_or_else(|| panic!("{input:?} should be detected"));
+            assert_eq!(&input[start..start + len], *secret, "{input:?}");
+            assert_eq!(
+                detect_secret_span(input).map(|(class, _, _)| class),
+                Some(SecretClass::ApiToken),
+                "{input:?}"
+            );
+            assert!(detect_secret(input).is_some(), "{input:?}");
+        }
+    }
+
+    /// Totality over the documented forms: every name, both cases, every
+    /// separator spelling, every scheme and every credential alphabet byte is
+    /// masked, and nothing of the value survives `redact_code_text`.
+    #[test]
+    fn every_documented_http_credential_form_is_masked() {
+        const VALUE: &str = "Ab0-_.~+/=%Zz9";
+        let mut forms = Vec::new();
+        for name in super::CREDENTIAL_HEADERS {
+            for sep in [": ", ":", " : ", "\": \"", "': '", ":\t"] {
+                forms.push(format!("{name}{sep}{VALUE}"));
+                forms.push(format!("{}{sep}{VALUE}", name.to_ascii_uppercase()));
+            }
+        }
+        for name in super::AUTHORIZATION_HEADERS {
+            for scheme in super::AUTHORIZATION_SCHEMES {
+                forms.push(format!("{name}: {scheme} {VALUE}"));
+                forms.push(format!(
+                    "{}: {} {VALUE}",
+                    name.to_ascii_uppercase(),
+                    scheme.to_ascii_uppercase()
+                ));
+            }
+        }
+        for key in super::CREDENTIAL_QUERY_KEYS {
+            for lead in ['?', '&'] {
+                forms.push(format!("https://h/p{lead}{key}={VALUE}&x=1"));
+            }
+        }
+        for form in forms {
+            let wrapped = format!("before \"{form}\" after");
+            let (out, counts) = redact_code_text(wrapped.clone(), "<REDACTED:secret>");
+            assert!(!out.contains("Zz9"), "{wrapped:?} -> {out:?}");
+            assert_eq!(counts.get(&SecretClass::ApiToken), Some(&1), "{wrapped:?}");
+        }
+    }
+
+    #[test]
+    fn http_credential_span_ignores_non_credentials() {
+        for input in [
+            "missing header x-api-key",
+            "x-api-key: short",
+            "x-api-keys: abcdefgh12345",
+            "my_x-api-key: abcdefgh12345",
+            "Authorization: Negotiate abcdefgh12345",
+            "authorization: req.headers.auth",
+            "authorization: await getToken()",
+            "apiKey: process.env.API_KEY",
+            "connect(user, password=hunter2hunter2)",
+            "/v1?page=2&sort=name",
+            "/v1?api_key=&page=2",
+            "/v1?grant_type=refresh_token",
+            "x-api-key: <REDACTED:api_token:0123456789abcdef>",
+            "Authorization: Basic «redacted:secret»",
+        ] {
+            assert_eq!(find_http_credential_span(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn redact_code_text_masks_every_http_credential_once() {
+        let input = "curl -H \"x-api-key: abcdefgh12345\" \"https://h/v1?api_key=zyxwvuts98765&token=qwertyuiop\"";
+        let (out, counts) = redact_code_text(input.to_owned(), "<REDACTED:secret>");
+        assert_eq!(
+            out,
+            "curl -H \"x-api-key: <REDACTED:secret>\" \"https://h/v1?api_key=<REDACTED:secret>&token=<REDACTED:secret>\""
+        );
+        assert_eq!(counts.get(&SecretClass::ApiToken), Some(&3));
     }
 
     #[test]
