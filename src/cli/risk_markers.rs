@@ -113,46 +113,7 @@ pub(crate) fn query_risk_markers_cmd(
     let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
     let inventory = match query::risk_markers(records, path_prefix, at, index, repo_scope) {
         Ok(inventory) => inventory,
-        Err(err) => {
-            let (selector_key, selector_value, message): (&str, &str, String) = match &err {
-                query::RiskMarkerScopeError::MalformedPrefix { prefix } => (
-                    "prefix",
-                    prefix,
-                    "prefix must be non-empty after stripping trailing slashes".to_owned(),
-                ),
-                query::RiskMarkerScopeError::ScopeNotFound { prefix } => (
-                    "prefix",
-                    prefix,
-                    format!("no file in the selected store slice lies under `{prefix}`"),
-                ),
-                query::RiskMarkerScopeError::UnknownCommit { commit } => (
-                    "commit",
-                    commit,
-                    format!("no record in the selected store slice carries commit `{commit}`"),
-                ),
-                query::RiskMarkerScopeError::AmbiguousCommit { commit, count } => (
-                    "commit",
-                    commit,
-                    format!("commit prefix `{commit}` matches {count} commits"),
-                ),
-            };
-            let envelope = serde_json::json!({
-                "ok": false,
-                "error": {
-                    "code": err.code(),
-                    selector_key: selector_value,
-                    "message": message,
-                }
-            });
-            println!("{}", serde_json::to_string(&envelope)?);
-            let exit_code = match &err {
-                query::RiskMarkerScopeError::MalformedPrefix { .. }
-                | query::RiskMarkerScopeError::AmbiguousCommit { .. } => 1,
-                query::RiskMarkerScopeError::ScopeNotFound { .. }
-                | query::RiskMarkerScopeError::UnknownCommit { .. } => 2,
-            };
-            std::process::exit(exit_code);
-        }
+        Err(err) => return exit_with_inventory_scope_error(&err),
     };
 
     let rows: Vec<RiskMarkerJson<'_>> = inventory

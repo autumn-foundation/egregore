@@ -6,49 +6,10 @@ use crate::ir::{GraphRecord, NodeKind};
 
 // ── Unsafe-code surface inventory (issue #222) ───────────────────────────────
 
-/// Why the unsafe-sites lane rejected its scope selectors.
-///
-/// Every variant carries a stable machine-readable code so an out-of-store
-/// path, unknown commit, or malformed prefix is a documented diagnostic and
-/// never a silent empty result (issue #196 honesty contract).
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum UnsafeSitesScopeError {
-    /// The path prefix is empty after stripping trailing slashes.
-    MalformedPrefix {
-        /// The prefix as supplied by the caller.
-        prefix: String,
-    },
-    /// The path prefix matches no file in the selected store slice.
-    ScopeNotFound {
-        /// The normalized prefix that matched nothing.
-        prefix: String,
-    },
-    /// No record in the selected store slice carries this commit.
-    UnknownCommit {
-        /// The commit selector as supplied by the caller.
-        commit: String,
-    },
-    /// The commit prefix matches more than one commit.
-    AmbiguousCommit {
-        /// The commit selector as supplied by the caller.
-        commit: String,
-        /// Number of distinct commits matching the prefix.
-        count: usize,
-    },
-}
-
-impl UnsafeSitesScopeError {
-    /// Stable machine-readable diagnostic code.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::MalformedPrefix { .. } => "malformed_prefix",
-            Self::ScopeNotFound { .. } => "scope_not_found",
-            Self::UnknownCommit { .. } => "unknown_commit",
-            Self::AmbiguousCommit { .. } => "ambiguous_commit",
-        }
-    }
-}
+/// Why the `unsafe-sites` lane rejected its scope selectors: the issue #196
+/// vocabulary shared by every marker-inventory lane (see
+/// [`super::InventoryScopeError`]).
+pub type UnsafeSitesScopeError = super::InventoryScopeError;
 
 /// One `unsafe` site returned by [`unsafe_sites`].
 #[derive(Debug, Clone)]
