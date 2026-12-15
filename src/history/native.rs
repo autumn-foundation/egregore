@@ -97,6 +97,9 @@ struct Unit {
 }
 
 /// The per-commit inputs every unit's passes share.
+/// A unit's raw input: its stamp and its records before the per-commit passes.
+type RawInput = (RawStamp, Vec<GraphRecord>);
+
 struct CommitContext<'a> {
     same_file:
         &'a BTreeMap<(String, String), (crate::ir::CallResolution, Vec<crate::ir::SourceSpan>)>,
@@ -472,7 +475,7 @@ impl NativeReplay {
         let derived_dirty = !sources_unchanged || first_commit;
 
         // Raw records of every unit that must be rebuilt for raw reasons.
-        let mut raw_dirty: BTreeMap<UnitKey, (RawStamp, Vec<GraphRecord>)> = BTreeMap::new();
+        let mut raw_dirty: BTreeMap<UnitKey, RawInput> = BTreeMap::new();
         let mut present: BTreeSet<UnitKey> = BTreeSet::new();
         for (path, oid) in &commit_tree.sources {
             let Some((_, BlobExtraction::Extracted(extracted))) = memo.sources.get(path) else {
@@ -485,48 +488,52 @@ impl NativeReplay {
             }
             present.insert(key);
         }
-        for path in facts_by_file.keys() {
-            let key = UnitKey::Calls(path.clone());
-            if recomputed_calls.contains(path) || !self.units.contains_key(&key) {
-                raw_dirty.insert(
-                    key.clone(),
-                    (
-                        RawStamp::Derived,
-                        memo.calls.file_call_records(&repository_id, path),
-                    ),
-                );
-            }
-            present.insert(key);
+        // The whole-tree derived passes are independent of each other and of
+        // the per-file call records, so they run side by side.
+        let calls = &memo.calls;
+        let facts = &facts_by_file;
+        let repository = repository_id.as_str();
+        let (call_units, derived) = std::thread::scope(|scope| {
+            let derived = derived_dirty.then(|| {
+                (
+                    scope.spawn(|| {
+                        crate::languages::cross_file::cross_file_implements_records(
+                            repository, facts,
+                        )
+                    }),
+                    scope.spawn(|| {
+                        crate::languages::cross_file::cross_file_macro_records(repository, facts)
+                    }),
+                    scope.spawn(|| calls.construct_and_route_records(repository, facts)),
+                )
+            });
+            let call_units: Vec<(String, Vec<GraphRecord>)> = facts
+                .keys()
+                .filter(|path| {
+                    recomputed_calls.contains(*path)
+                        || !self.units.contains_key(&UnitKey::Calls((*path).clone()))
+                })
+                .map(|path| (path.clone(), calls.file_call_records(repository, path)))
+                .collect();
+            let join = |handle: std::thread::ScopedJoinHandle<'_, Vec<GraphRecord>>| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            };
+            let derived = derived
+                .map(|(implements, macros, routes)| (join(implements), join(macros), join(routes)));
+            (call_units, derived)
+        });
+        for (path, records) in call_units {
+            raw_dirty.insert(UnitKey::Calls(path), (RawStamp::Derived, records));
         }
-        if derived_dirty {
-            raw_dirty.insert(
-                UnitKey::Implements,
-                (
-                    RawStamp::Derived,
-                    crate::languages::cross_file::cross_file_implements_records(
-                        &repository_id,
-                        &facts_by_file,
-                    ),
-                ),
-            );
-            raw_dirty.insert(
-                UnitKey::Macros,
-                (
-                    RawStamp::Derived,
-                    crate::languages::cross_file::cross_file_macro_records(
-                        &repository_id,
-                        &facts_by_file,
-                    ),
-                ),
-            );
-            raw_dirty.insert(
-                UnitKey::ConstructsRoutes,
-                (
-                    RawStamp::Derived,
-                    memo.calls
-                        .construct_and_route_records(&repository_id, &facts_by_file),
-                ),
-            );
+        for path in facts_by_file.keys() {
+            present.insert(UnitKey::Calls(path.clone()));
+        }
+        if let Some((implements, macros, routes)) = derived {
+            raw_dirty.insert(UnitKey::Implements, (RawStamp::Derived, implements));
+            raw_dirty.insert(UnitKey::Macros, (RawStamp::Derived, macros));
+            raw_dirty.insert(UnitKey::ConstructsRoutes, (RawStamp::Derived, routes));
         }
         present.insert(UnitKey::Implements);
         present.insert(UnitKey::Macros);
@@ -600,48 +607,64 @@ impl NativeReplay {
             raw_literals: self.raw_literals,
         };
 
-        // Rebuild every unit whose raw input or context changed.
+        // Rebuild every unit whose raw input or context changed. Units are
+        // independent of each other, so they are rebuilt in parallel; the
+        // results come back in key order.
+        let work: Vec<(UnitKey, Option<RawInput>)> = present
+            .iter()
+            .map(|key| (key.clone(), raw_dirty.remove(key)))
+            .collect();
+        let units = &self.units;
+        let sources = &memo.sources;
+        let calls = &memo.calls;
+        let facts = &facts_by_file;
+        let context_ref = &context;
+        let repository = repository_id.as_str();
+        let outcomes = crate::parallel::parallel_map_with(
+            work,
+            || (),
+            |(), (key, raw)| -> Option<(UnitKey, Unit, BTreeSet<&'static str>)> {
+                let mut tags = BTreeSet::new();
+                let unit = if let Some((stamp, records)) = raw {
+                    context_ref.build(stamp, records, &mut tags)
+                } else {
+                    let unit = units.get(&key)?;
+                    if context_ref.digest(&unit.paths, &unit.unlabeled_calls) == unit.context {
+                        return None;
+                    }
+                    let records = match &key {
+                        UnitKey::File(path) => match sources.get(path) {
+                            Some((_, BlobExtraction::Extracted(extracted))) => extracted.0.clone(),
+                            _ => Vec::new(),
+                        },
+                        UnitKey::Calls(path) => calls.file_call_records(repository, path),
+                        // Derived units are rebuilt above whenever their
+                        // inputs changed; a context change alone re-runs the
+                        // passes over their raw form: recompute it.
+                        UnitKey::Implements => {
+                            crate::languages::cross_file::cross_file_implements_records(
+                                repository, facts,
+                            )
+                        }
+                        UnitKey::Macros => crate::languages::cross_file::cross_file_macro_records(
+                            repository, facts,
+                        ),
+                        UnitKey::ConstructsRoutes => {
+                            calls.construct_and_route_records(repository, facts)
+                        }
+                        UnitKey::ImportTargets | UnitKey::Commit => Vec::new(),
+                    };
+                    context_ref.build(unit.raw.clone(), records, &mut tags)
+                };
+                Some((key, unit, tags))
+            },
+        );
         let mut language_tags = BTreeSet::new();
         let mut dirty_ids: BTreeSet<String> = BTreeSet::new();
         let mut rebuilt: Vec<(UnitKey, Unit)> = Vec::new();
-        for key in &present {
-            let unit = if let Some((stamp, records)) = raw_dirty.remove(key) {
-                context.build(stamp, records, &mut language_tags)
-            } else {
-                let Some(unit) = self.units.get(key) else {
-                    continue;
-                };
-                if context.digest(&unit.paths, &unit.unlabeled_calls) == unit.context {
-                    continue;
-                }
-                let records = match key {
-                    UnitKey::File(path) => match memo.sources.get(path) {
-                        Some((_, BlobExtraction::Extracted(extracted))) => extracted.0.clone(),
-                        _ => Vec::new(),
-                    },
-                    UnitKey::Calls(path) => memo.calls.file_call_records(&repository_id, path),
-                    // Derived units are rebuilt above whenever their inputs
-                    // changed; a context change alone re-runs the passes
-                    // over their stored raw form, which is what they hold
-                    // before the passes: recompute it.
-                    UnitKey::Implements => {
-                        crate::languages::cross_file::cross_file_implements_records(
-                            &repository_id,
-                            &facts_by_file,
-                        )
-                    }
-                    UnitKey::Macros => crate::languages::cross_file::cross_file_macro_records(
-                        &repository_id,
-                        &facts_by_file,
-                    ),
-                    UnitKey::ConstructsRoutes => memo
-                        .calls
-                        .construct_and_route_records(&repository_id, &facts_by_file),
-                    UnitKey::ImportTargets | UnitKey::Commit => Vec::new(),
-                };
-                context.build(unit.raw.clone(), records, &mut language_tags)
-            };
-            rebuilt.push((key.clone(), unit));
+        for (key, unit, tags) in outcomes.into_iter().flatten() {
+            language_tags.extend(tags);
+            rebuilt.push((key, unit));
         }
         let removed: Vec<UnitKey> = self
             .units

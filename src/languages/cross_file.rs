@@ -3615,18 +3615,20 @@ struct DefinitionIndex<'facts> {
     /// [`crate_root_id`]; the aux-helper remap is still applied on top by
     /// [`Self::definition_crate_root`].
     path_crate_roots: BTreeMap<&'facts str, String>,
-    /// When set, every keyed lookup a resolution makes is recorded here, so an
+    /// When set, every keyed lookup a resolution makes is recorded in the
+    /// calling thread's read log ([`incremental::with_read_log`]), so an
     /// incremental replay can tell which index entries a file's result
-    /// depended on ([`incremental::IncrementalCallResolver`]). `None` (the
-    /// default) records nothing.
-    reads: Option<std::cell::RefCell<BTreeSet<incremental::ReadKey>>>,
+    /// depended on ([`incremental::IncrementalCallResolver`]). The log is per
+    /// thread, so files can be resolved against one shared index in parallel.
+    /// `false` (the default) records nothing.
+    track_reads: bool,
 }
 
 impl<'facts> DefinitionIndex<'facts> {
     /// Records that the current resolution read the index entry `key`.
     fn note_read(&self, key: impl FnOnce() -> incremental::ReadKey) {
-        if let Some(reads) = &self.reads {
-            reads.borrow_mut().insert(key());
+        if self.track_reads {
+            incremental::note_read(key());
         }
     }
 
@@ -3777,7 +3779,7 @@ impl<'facts> DefinitionIndex<'facts> {
             impl_index,
             aux_helper_roots,
             path_crate_roots,
-            reads: None,
+            track_reads: false,
         }
     }
 
