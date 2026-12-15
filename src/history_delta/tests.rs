@@ -1296,13 +1296,57 @@ fn window_oracle(
                 continue;
             }
             let kind = RecordKind::of(record);
-            let in_window = selected(index) && classes.is_none_or(|classes| classes.keeps(kind));
-            if in_window || (topology && kind.is_topology()) {
+            let kept_kind = classes.is_none_or(|classes| classes.keeps(kind));
+            let in_window = selected(index) && kept_kind;
+            // A targeted read keeps each File version once, where it was
+            // written: the first commit of a run that carries it unchanged.
+            let written_here = index == 0
+                || !commits[index - 1]
+                    .records
+                    .iter()
+                    .any(|previous| unstamped(previous) == unstamped(record));
+            let file_version =
+                kind == RecordKind::Node(NodeKind::File) && kept_kind && written_here;
+            if in_window || (topology && (kind.is_topology() || file_version)) {
                 out.push(record.clone());
             }
         }
     }
     out
+}
+
+/// `record` serialized without its temporal stamp.
+fn unstamped(record: &GraphRecord) -> serde_json::Value {
+    let mut value = serde_json::to_value(record).expect("serialize");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("temporal");
+    }
+    value
+}
+
+/// Adds to each commit a `File` node per path `next` picks, with one of two
+/// summaries, so a path comes, changes, goes and comes back.
+fn with_files(commits: &mut [Commit], next: &mut impl FnMut(usize) -> usize) {
+    for commit in commits.iter_mut() {
+        let Some(t) = record_temporal(&commit.records[0]).cloned() else {
+            continue;
+        };
+        for path in ["src/a.rs", "src/b.rs"] {
+            if next(3) > 0 {
+                commit.records.push(
+                    GraphRecord::node(
+                        format!("file:{path}"),
+                        NodeKind::File,
+                        Some(path.to_owned()),
+                        None,
+                        Some(path.to_owned()),
+                        format!("file {path} v{}", next(2)),
+                    )
+                    .with_temporal(t.clone()),
+                );
+            }
+        }
+    }
 }
 
 /// The stamped records of `records`, canonical.
@@ -1325,9 +1369,10 @@ const COMMITS_ONLY: RecordClasses = RecordClasses {
 fn a_window_is_the_full_rebuild_at_the_selected_commits() {
     let mut next = lcg(0x3d0e);
     for round in 0..400 {
-        let commits = history(REPO, &random_trees(&mut next));
+        let mut commits = history(REPO, &random_trees(&mut next));
+        with_files(&mut commits, &mut next);
         let count = commits.len();
-        let classes = (round % 2 == 1).then_some(COMMITS_ONLY);
+        let classes = (round % 3 == 1).then_some(COMMITS_ONLY);
         let pick = next(count);
         let other = next(count);
         let (filter, selected, topology): (CommitFilter, Box<dyn Fn(usize) -> bool>, bool) =
@@ -1415,4 +1460,29 @@ fn a_prefix_matching_two_commits_keeps_both() {
         stamped(&built),
         stamped(&window_oracle(&commits, &|_| true, None, true))
     );
+}
+
+/// Codex review on upstream PR 625 (P2): two repositories of one store share
+/// commit SHAs, so each end of a range matches once per repository. Each
+/// repository's range is still kept whole, middle commits included, so a
+/// lane scoped to either repository attributes a change to the commit that
+/// made it.
+#[test]
+fn a_range_over_repositories_sharing_shas_keeps_each_whole_range() {
+    let (delta, full) = shared_sha_graphs();
+    let view = HistoryView::Window(HistoryWindow {
+        commits: CommitFilter::Range {
+            base: "shared-c0".to_owned(),
+            head: "shared-c2".to_owned(),
+        },
+        classes: None,
+    });
+    let built = materialize_view_in_file_order(delta, &view);
+    assert!(
+        built.iter().any(|record| record_temporal(record)
+            .is_some_and(|t| t.git_commit == "shared-c1")
+            && record.id() == "repo:fork:y"),
+        "the fork's middle commit is in the window"
+    );
+    assert_eq!(stamped(&built), stamped(&full));
 }

@@ -99,6 +99,16 @@ fn equivalent_lanes(fx: &Fixture) -> Vec<Vec<String>> {
         "2026-03-03T12:00:00Z",
     ]));
     lanes.push(lane(&["deps", "user", "--as-of", "2026-01-01T00:00:00Z"]));
+    // A path history knows but the pinned commit lacks is absent at that
+    // point, never an unknown path (Codex review on PR 625).
+    lanes.push(lane(&["file", "src/old.rs", "--at", c4]));
+    lanes.push(lane(&["locate", "src/old.rs:1", "--at", c4]));
+    lanes.push(lane(&[
+        "file",
+        "src/old.rs",
+        "--as-of",
+        "2026-03-10T00:00:00Z",
+    ]));
     for (base, head) in [(c1, c3), (c2, c4), (c1, c4), (c3, c4)] {
         lanes.push(lane(&["deltas", base, head]));
         lanes.push(lane(&["public-api-deltas", base, head]));

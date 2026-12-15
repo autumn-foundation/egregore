@@ -132,7 +132,9 @@ A read that is not the head view rebuilds only what it needs:
 - `--at <sha>` rebuilds that commit; `--as-of <instant>` the commits at or
   before it; `deltas` / `public-api-deltas` the `base..head` range and its
   parents. Every commit's `Commit` node and `PARENT_OF` edges stay, so prefix
-  resolution and ancestry answer as before. Answers are byte-identical to the
+  resolution and ancestry answer as before, and each `File` version stays
+  once, so a path deleted before the pinned commit is still absent there, not
+  unknown. Answers are byte-identical to the
   full rebuild.
 - History lanes (`churn`, `recency`, `coupling`, `lifeline`, `ownership`,
   `deltas`, `public-api-deltas`) rebuild only the record kinds they read.

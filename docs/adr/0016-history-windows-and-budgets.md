@@ -46,7 +46,11 @@ A copy stamped with an unselected chain commit is left out, as if history
 began at the window. The targeted filters (`Pinned`, `AsOf`, `Range`) also keep
 each commit's own topology records (`Commit` nodes, `PARENT_OF` edges) so a
 lane still resolves prefixes, reports ambiguity, and walks ancestry exactly as
-over the full rebuild.
+over the full rebuild, and each stored `File` node version once, at the commit
+that wrote it, so `file` / `locate` still tell a path absent at the pinned
+commit (`file_absent_at_point`) from one history never had (`unknown_path`).
+A range resolves within each repository on its own: two repositories of one
+store can share SHAs, and each keeps its whole `base..head` range.
 
 `RecordClasses` lists node kinds and edge labels; tombstones are always kept,
 and a `CONTAINS` edge is kept only when it points at a node of a kept kind

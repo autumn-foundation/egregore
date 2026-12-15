@@ -11,7 +11,8 @@
 //!   commits a selector pins (`--at`, `--as-of`), or a `base..head` range.
 //!   A copy stamped with any other chain commit is left out, as if history
 //!   began at the window. The targeted filters (pins and ranges) still keep
-//!   every commit's topology records (`Commit` nodes and `PARENT_OF` edges),
+//!   every commit's topology records (`Commit` nodes and `PARENT_OF` edges)
+//!   and each stored `File` node version once, at the commit that wrote it,
 //!   so a lane resolves prefixes and walks ancestry exactly as over the full
 //!   rebuild.
 //! - [`RecordClasses`] keeps only the node kinds and edge labels a lane
@@ -161,9 +162,7 @@ impl ResolvedWindow<'_> {
             if selected {
                 self.keeps_record(record)
             } else {
-                self.keep_topology
-                    && record.record_kind().is_topology()
-                    && record.commit_sha() == Some(sha)
+                self.kept_off_window(record.record_kind()) && record.commit_sha() == Some(sha)
             }
         };
         if !selected && !self.keep_topology {
@@ -192,8 +191,19 @@ impl ResolvedWindow<'_> {
     /// Whether the record of `kind` stamped with `commit` survives the
     /// window when it is not routed through a selected node.
     pub fn keeps_unrouted(&self, kind: RecordKind, commit: Option<&str>) -> bool {
-        (self.keep_topology && kind.is_topology())
-            || commit.is_none_or(|sha| !self.unselected.contains(sha))
+        self.kept_off_window(kind) || commit.is_none_or(|sha| !self.unselected.contains(sha))
+    }
+
+    /// Whether a targeted read keeps records of `kind` at commits it does not
+    /// select, each stored version once at the commit that wrote it: commit
+    /// topology, so a lane resolves prefixes and walks ancestry, and `File`
+    /// nodes, so a lane tells a path absent at its commit from a path history
+    /// never had.
+    fn kept_off_window(&self, kind: RecordKind) -> bool {
+        self.keep_topology
+            && (kind.is_topology()
+                || (kind == RecordKind::Node(NodeKind::File)
+                    && self.classes.is_none_or(|classes| classes.keeps(kind))))
     }
 
     /// Whether a routed record of `kind` is emitted at a selected node.
@@ -293,20 +303,11 @@ fn matches_any(sha: &str, prefixes: &[String]) -> bool {
         .any(|prefix| !prefix.is_empty() && sha.starts_with(&prefix.to_ascii_lowercase()))
 }
 
+/// Selects `base..head` within each repository on its own: two repositories
+/// of one shared store can carry the same SHAs, and a lane scoped to one of
+/// them (`--repo`) still needs that repository's whole range.
 fn select_range(chains: &Chains, base: &str, head: &str, selected: &mut [bool]) {
     let nodes = &chains.nodes;
-    let find = |prefix: &str| -> Vec<usize> {
-        (0..nodes.len())
-            .filter(|&node| matches_any(&nodes[node].sha, &[prefix.to_owned()]))
-            .collect()
-    };
-    let (bases, heads) = (find(base), find(head));
-    let ([base], [head]) = (bases.as_slice(), heads.as_slice()) else {
-        for node in bases.into_iter().chain(heads) {
-            selected[node] = true;
-        }
-        return;
-    };
     let by_sha: HashMap<(&str, &str), usize> = nodes
         .iter()
         .enumerate()
@@ -333,14 +334,32 @@ fn select_range(chains: &Chains, base: &str, head: &str, selected: &mut [bool]) 
         }
         seen
     };
-    let below_base = ancestors(*base);
-    selected[*base] = true;
-    selected[*head] = true;
-    for node in ancestors(*head) {
-        if !below_base.contains(&node) {
-            selected[node] = true;
-            for parent in parents(node) {
-                selected[parent] = true;
+    let mut repositories: Vec<(&str, Vec<usize>)> = by_repository(chains).into_iter().collect();
+    repositories.sort_unstable();
+    for (_, members) in repositories {
+        let find = |prefix: &str| -> Vec<usize> {
+            members
+                .iter()
+                .copied()
+                .filter(|&node| matches_any(&nodes[node].sha, &[prefix.to_owned()]))
+                .collect()
+        };
+        let (bases, heads) = (find(base), find(head));
+        let ([base], [head]) = (bases.as_slice(), heads.as_slice()) else {
+            for node in bases.into_iter().chain(heads) {
+                selected[node] = true;
+            }
+            continue;
+        };
+        let below_base = ancestors(*base);
+        selected[*base] = true;
+        selected[*head] = true;
+        for node in ancestors(*head) {
+            if !below_base.contains(&node) {
+                selected[node] = true;
+                for parent in parents(node) {
+                    selected[parent] = true;
+                }
             }
         }
     }
