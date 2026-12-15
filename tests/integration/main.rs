@@ -159,6 +159,7 @@ mod query_deprecated_symbols;
 mod query_diagram;
 mod query_failure_hotspots;
 mod query_file_head_anchor;
+mod query_hotspots;
 mod query_implementors;
 mod query_latency_budget;
 mod query_lifeline;

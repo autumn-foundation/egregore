@@ -976,6 +976,11 @@ cargo run -- query recency --graph history.graph.jsonl             # exit 0, mos
 cargo run -- query recency --graph history.graph.jsonl --limit 10  # cap output (default 50, max 500)
 cargo run -- query recency --graph graph.jsonl                     # exit 2 (no_history: current-tree scan)
 
+# Churn x complexity hotspots per symbol over a scan-history store
+cargo run -- query hotspots --graph history.graph.jsonl            # exit 0, hottest callables first
+cargo run -- query hotspots --graph history.graph.jsonl --limit 10 # cap output (default 20, max 500)
+cargo run -- query hotspots --graph graph.jsonl                    # exit 2 (no_history: current-tree scan)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -2084,6 +2089,21 @@ every symbol is brand-new; commits present but no attributable symbols is `no_ma
 Works over `--graph` and `--data-dir`, honors `--repo` scoping with per-repository anchors (no
 cross-repo bleed), and rejects `--limit` outside 1..=500 (`invalid_limit`, exit 1). Read-only,
 deterministic, `--format text` view available. See `docs/cli/recency.md`.
+
+### `eg query hotspots`
+
+`eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at
+symbol granularity, over a `scan-history` graph/store. Each live Rust callable scores
+`hotspot_score = change_count x complexity`: `change_count` counts commits whose recorded body
+differs from EVERY parent snapshot present (an introduction is not a change; a merge that keeps
+one parent's body is not a second change), and `complexity` is the #162 score of the snapshot at
+the newest indexed commit per repository (the recency/churn anchor, never wall-clock). Rows also
+carry `introduced_complexity` (earliest snapshot) and `complexity_growth`. Live means a snapshot
+at the anchor, so code deleted before it never ranks; score 0 (never changed) never ranks.
+Ordering: score, change count, complexity (all descending), then path and record ID ascending.
+Exit 0 answer, 1 `invalid_limit` (outside 1..=500) / bad `--repo`, 2 `no_history` / `no_match`.
+Rows are leads, never proof (`disclaimer` on every answer). Read-only, byte-identical across
+runs, `--format text` view available. See `docs/cli/hotspots.md`.
 
 ### `eg query producer-drift` (#234)
 
