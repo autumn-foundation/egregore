@@ -685,6 +685,17 @@ fn find_api_token(value: &str) -> Option<usize> {
     find_http_credential_span(value).map(|(start, _)| start)
 }
 
+/// Keeps the earlier of the best span so far and a newly found one (ties keep `best`).
+///
+/// A multi-pattern detector returns its EARLIEST match across every pattern, at
+/// that pattern's full extent, so a forward-only caller never skips an earlier
+/// secret and an overlapping later pattern never truncates an earlier match.
+fn keep_earlier(best: &mut Option<(usize, usize)>, found: (usize, usize)) {
+    if best.is_none_or(|kept| found.0 < kept.0) {
+        *best = Some(found);
+    }
+}
+
 /// Header names whose whole value is a credential (matched case-insensitively).
 ///
 /// Only hyphenated names: a hyphen cannot appear in a source identifier, so a
@@ -755,6 +766,7 @@ fn skip_bytes(bytes: &[u8], set: &[u8]) -> usize {
 /// and query key stay as structural context, as for `env_secret`), and only when
 /// the value is at least [`MIN_HTTP_CREDENTIAL_LEN`] bytes.
 fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
+    let mut best = None;
     let lower = value.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let headers = CREDENTIAL_HEADERS
@@ -792,7 +804,8 @@ fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
             }
             let len = http_credential_len(&bytes[pos..]);
             if len >= MIN_HTTP_CREDENTIAL_LEN {
-                return Some((pos, len));
+                keep_earlier(&mut best, (pos, len));
+                break;
             }
         }
     }
@@ -810,11 +823,12 @@ fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
             }
             let len = http_credential_len(&bytes[pos + 1..]);
             if len >= MIN_HTTP_CREDENTIAL_LEN {
-                return Some((pos + 1, len));
+                keep_earlier(&mut best, (pos + 1, len));
+                break;
             }
         }
     }
-    None
+    best
 }
 
 fn find_env_secret(value: &str) -> Option<usize> {
@@ -984,18 +998,20 @@ fn find_ssh_private_key_span(value: &str) -> Option<(usize, usize)> {
         "-----END PRIVATE KEY-----",
         "-----END ENCRYPTED PRIVATE KEY-----",
     ];
+    let mut best = None;
     for (i, m) in MARKERS.iter().enumerate() {
         if let Some(start) = value.find(m) {
             let end_m = END_MARKERS[i];
             if let Some(end_pos) = value[start..].find(end_m) {
                 let end = start + end_pos + end_m.len();
-                return Some((start, end - start));
+                keep_earlier(&mut best, (start, end - start));
+                continue;
             }
             let len = value.len() - start;
-            return Some((start, len));
+            keep_earlier(&mut best, (start, len));
         }
     }
-    None
+    best
 }
 
 fn find_database_url_span(value: &str) -> Option<(usize, usize)> {
@@ -1008,6 +1024,7 @@ fn find_database_url_span(value: &str) -> Option<(usize, usize)> {
         "redis://",
         "mssql://",
     ];
+    let mut best = None;
     let lower = value.to_ascii_lowercase();
     for scheme in SCHEMES {
         let mut search_from = 0_usize;
@@ -1028,7 +1045,8 @@ fn find_database_url_span(value: &str) -> Option<(usize, usize)> {
                             c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ',' | ';')
                         })
                         .unwrap_or_else(|| value[abs..].len());
-                    return Some((abs, url_len));
+                    keep_earlier(&mut best, (abs, url_len));
+                    break;
                 }
             }
             search_from = abs + 1;
@@ -1037,11 +1055,12 @@ fn find_database_url_span(value: &str) -> Option<(usize, usize)> {
             }
         }
     }
-    None
+    best
 }
 
 fn find_cloud_credential_span(value: &str) -> Option<(usize, usize)> {
     const PREFIXES: &[&str] = &["AKIA", "ASIA"];
+    let mut best = None;
     for prefix in PREFIXES {
         let mut haystack = value;
         let mut base = 0_usize;
@@ -1060,7 +1079,8 @@ fn find_cloud_credential_span(value: &str) -> Option<(usize, usize)> {
                 let word_start =
                     abs == 0 || !value[..abs].ends_with(|c: char| c.is_ascii_alphanumeric());
                 if word_start && word_end {
-                    return Some((abs, prefix.len() + 16));
+                    keep_earlier(&mut best, (abs, prefix.len() + 16));
+                    break;
                 }
             }
             base = abs + 1;
@@ -1070,7 +1090,7 @@ fn find_cloud_credential_span(value: &str) -> Option<(usize, usize)> {
             haystack = &value[base..];
         }
     }
-    None
+    best
 }
 
 fn find_webhook_secret_span(value: &str) -> Option<(usize, usize)> {
@@ -1095,6 +1115,7 @@ fn find_webhook_secret_span(value: &str) -> Option<(usize, usize)> {
 
 fn find_session_cookie_span(value: &str) -> Option<(usize, usize)> {
     const SESSION_PREFIXES: &[&str] = &["sessionid=", "session=", "sid=", "connect.sid="];
+    let mut best = None;
     let mut search_from = 0_usize;
     while let Some(rel) = value[search_from..].find("eyJ") {
         let abs = search_from + rel;
@@ -1104,7 +1125,8 @@ fn find_session_cookie_span(value: &str) -> Option<(usize, usize)> {
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/'))
             .count();
         if len >= 20 {
-            return Some((abs, 3 + len));
+            keep_earlier(&mut best, (abs, 3 + len));
+            break;
         }
         search_from = abs + 1;
         if search_from >= value.len() {
@@ -1120,7 +1142,8 @@ fn find_session_cookie_span(value: &str) -> Option<(usize, usize)> {
                 .find(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '"' | '\''))
                 .unwrap_or(after.len());
             if len >= 8 {
-                return Some((abs, prefix.len() + len));
+                keep_earlier(&mut best, (abs, prefix.len() + len));
+                break;
             }
             search_from = abs + 1;
             if search_from >= value.len() {
@@ -1128,7 +1151,7 @@ fn find_session_cookie_span(value: &str) -> Option<(usize, usize)> {
             }
         }
     }
-    None
+    best
 }
 
 fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
@@ -1143,6 +1166,7 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
         "xoxb-",
         "xoxp-",
     ];
+    let mut best = None;
     for prefix in PREFIXES {
         let mut search_from = 0_usize;
         while let Some(rel) = value[search_from..].find(prefix) {
@@ -1153,7 +1177,8 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 .count();
             if len >= 20 {
-                return Some((abs, prefix.len() + len));
+                keep_earlier(&mut best, (abs, prefix.len() + len));
+                break;
             }
             search_from = abs + prefix.len();
             if search_from >= value.len() {
@@ -1170,14 +1195,18 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             .unwrap_or(after.len());
         if len >= 20 {
-            return Some((abs, 7 + len));
+            keep_earlier(&mut best, (abs, 7 + len));
+            break;
         }
         search_from = abs + 1;
         if search_from >= lower.len() {
             break;
         }
     }
-    find_http_credential_span(value)
+    if let Some(found) = find_http_credential_span(value) {
+        keep_earlier(&mut best, found);
+    }
+    best
 }
 
 fn find_email_span(value: &str) -> Option<(usize, usize)> {
@@ -1371,31 +1400,16 @@ fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
 /// match, not the first class's match, is what makes a forward-only caller safe:
 /// `proof_capture::redact_verifier_output` copies everything before the returned
 /// span verbatim, so a class-priority pick that lay after an earlier secret let
-/// that earlier secret through (Codex review on #620).
+/// that earlier secret through (Codex review on #620). Each detector likewise
+/// returns its own earliest match across all of its patterns, at full extent.
 #[must_use]
 pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
     // `min_by_key` keeps the FIRST of equal keys, so a tie stays with the
     // higher-priority class listed earlier.
-    let earliest_per_detector = |text: &str| {
-        detector_matches(text)
-            .into_iter()
-            .flatten()
-            .min_by_key(|(_, start, _)| *start)
-    };
-    let mut best = earliest_per_detector(value)?;
-    // A detector with several patterns returns its first PATTERN's match, which
-    // can lie after another of its own matches (`ghp_…` found before an earlier
-    // `x-api-key: …`). Re-scan the text before the pick until nothing precedes
-    // it; the start strictly decreases, so this terminates.
-    while let Some(prior) = earliest_per_detector(&value[..best.1]) {
-        best = prior;
-    }
-    // The prefix scan may have cut a match that runs past the old pick; widen it
-    // to its full extent in the whole text.
-    if let Some((class, 0, len)) = earliest_per_detector(&value[best.1..]) {
-        best = (class, best.1, len);
-    }
-    Some(best)
+    detector_matches(value)
+        .into_iter()
+        .flatten()
+        .min_by_key(|(_, start, _)| *start)
 }
 
 /// Each detector's own first match in `value`, in class-priority order.
@@ -1803,7 +1817,8 @@ fn redact_code_graph_inner(
 #[cfg(test)]
 mod redact_code_text_termination_tests {
     use super::{
-        SecretClass, detect_secret, detect_secret_span, find_http_credential_span, redact_code_text,
+        SecretClass, detect_secret, detect_secret_span, find_api_token_span,
+        find_http_credential_span, redact_code_text,
     };
     use std::sync::mpsc;
     use std::thread;
@@ -2087,6 +2102,26 @@ mod redact_code_text_termination_tests {
             assert!(!out.contains("Zz9"), "{wrapped:?} -> {out:?}");
             assert_eq!(counts.get(&SecretClass::ApiToken), Some(&1), "{wrapped:?}");
         }
+    }
+
+    /// Codex review on #620: an earlier match must keep its own full extent even
+    /// when a later pattern of the same detector overlaps it (a JWT-shaped run
+    /// inside a `sid=` cookie), or the context that identifies the tail is lost.
+    #[test]
+    fn overlapping_patterns_keep_the_earlier_match_whole() {
+        let input = "sid=abcdefgheyJhbGciOiJIUzI1NiJ9abcdefgh!TAILSECRET";
+        assert_eq!(
+            detect_secret_span(input),
+            Some((SecretClass::SessionCookie, 0, input.len()))
+        );
+        let (out, _) = redact_code_text(input.to_owned(), "<REDACTED:secret>");
+        assert_eq!(out, "<REDACTED:secret>");
+        let header_then_prefix = "x-api-key: abcdefghghp_abcdefghijklmnopqrstuvwxyz!TAIL";
+        let (start, len) = find_api_token_span(header_then_prefix).expect("detected");
+        assert_eq!(
+            &header_then_prefix[start..start + len],
+            "abcdefghghp_abcdefghijklmnopqrstuvwxyz"
+        );
     }
 
     #[test]
