@@ -276,6 +276,7 @@ mod query_store_coverage;
 mod text_render_control_chars;
 mod transcript_test_verification;
 // Warden: credential URLs in scan-logs input must be redacted (database_url).
+mod http_credential_redaction;
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.
 mod git_config_command_exec;
