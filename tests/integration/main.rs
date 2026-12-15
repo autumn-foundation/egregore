@@ -133,6 +133,7 @@ mod memory_recall_corpus;
 mod mentions_contract;
 mod near_clones;
 mod onramp_bounded_history;
+mod onramp_mcp_registration;
 mod open_receiver_calls;
 mod phantom_call_edges;
 mod policy_context;

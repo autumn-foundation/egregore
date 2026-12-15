@@ -2791,6 +2791,16 @@ files). The CLI and the MCP `blast_radius` tool share one renderer, so their
 answers agree byte for byte. Rows are leads, never proof of breakage. See
 `docs/cli/blast-radius.md`.
 
+`eg mcp --repo-path <dir>` names the working tree a tool's freshness verdict
+reads when the call passes no `repo_path` (precedence: `eg serve`'s pinned
+tree, then the call's argument, then `--repo-path`, then the server's current
+directory). Agent hosts spawn MCP servers from their own working directory, so
+without the flag a store built from the current clean checkout answered
+`unknown` or a false `stale_head` through every documented registration (0/6
+host spawns); the copy-paste configs in `docs/cli/mcp.md` pass it and
+`tests/integration/onramp_mcp_registration.rs` reads them from the doc.
+Additive: omitting the flag keeps the current-directory default.
+
 `eg serve` serves the `eg mcp` tools over streamable HTTP for a fleet of
 agents (ADR 0008): `/mcp` needs `Authorization: Bearer $EGREGORE_SERVE_TOKEN`
 (32+ chars, env only, refused at start otherwise; 401 before any tool),
