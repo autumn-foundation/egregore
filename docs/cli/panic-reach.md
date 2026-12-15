@@ -46,7 +46,9 @@ reach one, and here is the chain" is a review list. This lane is that join.
 
 The surface is the one [`public-api`](public-api.md) computes: the library
 crate under `src/` (not `src/bin/**`, tests, examples or benches). Test-role
-symbols are never entry points. Trait-impl methods (no `pub` keyword) are not
+symbols (including helpers in a `#[cfg(test)] pub mod`) are never entry
+points, and methods are read from the library crate only, so a same-named type
+in `src/bin/**` never lends its methods to the library's API. Trait-impl methods (no `pub` keyword) are not
 entry points in this slice.
 
 ## Panic sites (closed set, production only)
@@ -123,10 +125,11 @@ sanitized.
 
 ## Corpus
 
-HEAD-anchored. Over a `scan-history` store, records not current at their
-repository's stamped HEAD are dropped before the walk (the shared
-`non_head_current_record_ids` gate), so a deleted function never reaches or is
-reached. A plain `scan` graph is its own HEAD. There is no `--at`.
+HEAD-anchored, per record. Over a `scan-history` store only the version of a
+node or edge written at its repository's stamped HEAD is read, so a deleted
+function never reaches or is reached, and a panic-site ID (file, category,
+ordinal) that moved from one function to another is attributed where it sits
+at HEAD. A plain `scan` graph is its own HEAD. There is no `--at`.
 
 ## Honest limits
 

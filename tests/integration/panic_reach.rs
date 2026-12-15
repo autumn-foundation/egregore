@@ -481,3 +481,86 @@ fn history_graphs_are_head_anchored() {
     assert_eq!(json["result"]["site_count"], 1);
     assert_eq!(rows[0]["nearest_site"]["category"], "expect");
 }
+
+fn history_graph(root: &Path, commits: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "nova@example.invalid"]);
+    git(root, &["config", "user.name", "Nova"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    for (n, lib) in commits.iter().enumerate() {
+        std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", &format!("c{n}")]);
+    }
+    let out = tempfile::tempdir().expect("tempdir");
+    let history = out.path().join("history.jsonl");
+    Command::cargo_bin("eg")
+        .unwrap()
+        .arg("scan-history")
+        .arg(root)
+        .arg("--out")
+        .arg(&history)
+        .assert()
+        .success();
+    (out, history)
+}
+
+fn load(path: &Path) -> Vec<GraphRecord> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("record"))
+        .collect()
+}
+
+#[test]
+fn a_site_id_that_moves_between_functions_is_attributed_at_head() {
+    // The first unwrap of the file keeps its stable ID (file, category,
+    // ordinal) when it moves from `later` to `early`; the HEAD version wins.
+    let dir = fixture_repo(&[("src/lib.rs", "")]);
+    let (_out, history) = history_graph(
+        dir.path(),
+        &[
+            "pub fn early() -> u8 {\n    1\n}\n\npub fn later() -> u8 {\n    Some(1).unwrap()\n}\n",
+            "pub fn early() -> u8 {\n    Some(1).unwrap()\n}\n\npub fn later() -> u8 {\n    1\n}\n",
+        ],
+    );
+    let records = load(&history);
+    let report = run(&records, &PanicReachOptions::default());
+    assert_eq!(names(&report), ["early"], "{report:#?}");
+    assert_eq!(report.site_count, 1);
+    let span = report.rows[0].nearest_site.span.expect("span");
+    assert_eq!(span.start_line, 2, "the HEAD span, not the first commit's");
+}
+
+#[test]
+fn binary_crate_methods_never_count_as_library_entry_points() {
+    // `src/bin/tool.rs` declares its own `Gate` at its crate root, which
+    // shares the library root's empty module path.
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        "pub struct Gate;\n\nimpl Gate {\n    pub fn open(&self) -> u8 {\n        1\n    }\n}\n",
+    )]);
+    std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+    std::fs::write(
+        dir.path().join("src/bin/tool.rs"),
+        "struct Gate;\n\nimpl Gate {\n    pub fn boom(&self) -> u8 {\n        Some(1).unwrap()\n    }\n}\n\nfn main() {\n    Gate.boom();\n}\n",
+    )
+    .unwrap();
+    let records = scan(dir.path());
+    let index = RepositoryIndex::build(&records);
+    let answer = panic_reach(&records, &index, &PanicReachOptions::default());
+    assert_eq!(answer, Err(PanicReachError::NoMatch { max_depth: 6 }));
+}
+
+#[test]
+fn test_role_public_helpers_are_not_entry_points() {
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        "pub fn ok() -> u8 {\n    1\n}\n\nfn boom() -> u8 {\n    Some(1).unwrap()\n}\n\n#[cfg(test)]\npub mod helpers {\n    pub fn h() -> u8 {\n        crate::boom()\n    }\n}\n",
+    )]);
+    let records = scan(dir.path());
+    let index = RepositoryIndex::build(&records);
+    let answer = panic_reach(&records, &index, &PanicReachOptions::default());
+    assert_eq!(answer, Err(PanicReachError::NoMatch { max_depth: 6 }));
+}

@@ -14,6 +14,9 @@
 //!
 //! Entry points (closed set):
 //!
+//! Test-role symbols (`#[cfg(test)] pub mod` helpers) are never entry points,
+//! and methods are read from the library crate only (not `src/bin/**`).
+//!
 //! - `public_fn`: a `function` item on the public API surface, declared;
 //! - `reexported_fn`: a `function` reached only through a `pub use`;
 //! - `public_method`: a `method` whose visibility is exactly `pub`, whose
@@ -35,8 +38,9 @@
 //! BFS that visits the frontier and each node's edges in record-ID order, so
 //! every hop takes the smallest `(parent, edge)` pointer at its depth.
 //!
-//! Over a `scan-history` store the lane is HEAD-anchored: records that are not
-//! current at their repository's stamped HEAD are dropped before the walk.
+//! Over a `scan-history` store the lane is HEAD-anchored per record: only the
+//! version written at its repository's stamped HEAD is read, so a panic-site ID
+//! that moved between functions is attributed where it sits at HEAD.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -267,15 +271,43 @@ pub fn panic_reach(
     index: &RepositoryIndex,
     options: &PanicReachOptions<'_>,
 ) -> Result<PanicReachReport, PanicReachError> {
-    let non_head = super::non_head_current_record_ids(records, index);
     let liveness = Liveness::new(records);
-    let current = |id: &str| !non_head.contains(id) && !liveness.deleted(id);
+    let repo_heads = super::as_of::collect_repo_heads(records);
+    let head_commits: BTreeSet<&str> = repo_heads.values().copied().collect();
+    // Per-RECORD head gate, not per stable ID: a panic-site ID is (file,
+    // category, ordinal), so the same ID can sit in different functions at
+    // different commits. Only the version written at its repository's
+    // stamped HEAD is current. Non-temporal records, and repositories with
+    // no snapshot, keep the plain-scan view.
+    let current = |record: &GraphRecord| -> bool {
+        if liveness.deleted(record.id()) {
+            return false;
+        }
+        let temporal = match record {
+            GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
+                temporal.as_ref()
+            }
+            GraphRecord::Tombstone { .. } => return false,
+        };
+        let Some(t) = temporal else { return true };
+        if repo_heads.is_empty() {
+            return true;
+        }
+        index.owner_of(record.id()).map_or_else(
+            || head_commits.contains(t.git_commit.as_str()),
+            |repo| {
+                repo_heads
+                    .get(repo)
+                    .is_none_or(|head| t.git_commit == *head)
+            },
+        )
+    };
 
-    // Keep-last live node per id (history: the HEAD version survives).
+    // Keep-last current node per id (history: the HEAD version).
     let mut nodes: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     for record in records {
         if let GraphRecord::Node { id, .. } = record
-            && current(id)
+            && current(record)
         {
             nodes.insert(id.as_str(), record);
         }
@@ -289,7 +321,7 @@ pub fn panic_reach(
     if let Ok(inventory) = unwrap_expect_sites(records, None, None, index, options.repo) {
         for site in inventory.sites {
             let id = site.record.id();
-            if site.context != "production" || !current(id) {
+            if site.context != "production" || !current(site.record) {
                 continue;
             }
             let Some(category) = unwrap_category(site.category) else {
@@ -310,7 +342,7 @@ pub fn panic_reach(
     if let Ok(inventory) = risk_markers(records, None, None, index, options.repo) {
         for marker in inventory.markers {
             let id = marker.record.id();
-            if !current(id) || marker.enclosing_symbol.is_some_and(is_test_symbol) {
+            if !current(marker.record) || marker.enclosing_symbol.is_some_and(is_test_symbol) {
                 continue;
             }
             let site_ref = site_ref(marker.record, marker.category.as_str());
@@ -375,7 +407,7 @@ pub fn panic_reach(
             CallResolution::Unresolved | CallResolution::UnresolvedDispatch => false,
         };
         if !walk
-            || !current(id)
+            || !current(record)
             || !liveness.is_latest_edge_version(id, position)
             || !nodes.contains_key(source.as_str())
             || !nodes.contains_key(target.as_str())
@@ -606,11 +638,17 @@ fn entry_points<'a>(
             kind: NodeKind::Symbol,
             symbol_kind: Some(kind),
             name: Some(name),
+            role,
             ..
         } = record
         else {
             continue;
         };
+        // A `#[cfg(test)] pub mod` helper is public in the source but never
+        // part of what a library caller can name.
+        if *role == Some(SymbolRole::Test) {
+            continue;
+        }
         match kind.as_str() {
             "function" => {
                 let basis = if item.via_reexport {
@@ -654,12 +692,19 @@ fn entry_points<'a>(
             name: Some(name),
             visibility: Some(visibility),
             role,
+            repo_relative_path: Some(path),
             ..
         } = record
         else {
             continue;
         };
-        if kind != "method" || visibility != "public" || *role == Some(SymbolRole::Test) {
+        // Same library-crate scope as the public API surface: a binary crate
+        // under `src/bin/**` can declare a same-named type at its own root.
+        if kind != "method"
+            || visibility != "public"
+            || *role == Some(SymbolRole::Test)
+            || !super::public_api::is_library_crate_path(path)
+        {
             continue;
         }
         if repo.is_some_and(|scope| index.owner_of(id) != Some(scope)) {
