@@ -95,6 +95,7 @@ mod orientation;
 mod origin;
 mod output;
 mod ownership;
+mod panic_reach;
 mod policy;
 mod producer_drift;
 mod protected;
@@ -246,6 +247,7 @@ pub(crate) use orientation::*;
 pub(crate) use origin::*;
 pub(crate) use output::*;
 pub(crate) use ownership::*;
+pub(crate) use panic_reach::*;
 pub(crate) use policy::*;
 pub(crate) use producer_drift::*;
 pub(crate) use protected::*;
@@ -5648,6 +5650,55 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// Rank public entry points by the production panic sites they can reach.
+    ///
+    /// Joins the panic inventories (`unwrap-expect` #223, `risk-markers`
+    /// #210) with the public API surface (#213) through the call graph. For
+    /// every public function, re-exported function and `pub` method of a
+    /// public type, the lane walks the outbound `CALLS` closure (resolved
+    /// edges only unless `--include-ambiguous`) up to `--max-depth` hops and
+    /// reports how many production `.unwrap()` / `.expect()` / `panic!` /
+    /// stub-macro sites it reaches, the nearest one, and one deterministic
+    /// witness call chain to it. HEAD-anchored over `scan-history` stores.
+    /// Answers are leads, not proof.
+    ///
+    /// Ordering is byte-stable: reachable sites descending, then nearest hop
+    /// ascending, then path, name and record ID ascending.
+    ///
+    /// Exit codes:
+    ///   0 — ranking returned.
+    ///   1 — load error, invalid --limit / --max-depth, unknown/ambiguous
+    ///       --repo selector.
+    ///   2 — no public entry point (`no_entry_points`), no production panic
+    ///       site (`no_panic_sites`), or no entry point reaches one
+    ///       (`no_match`).
+    ///
+    /// Documented in `docs/cli/panic-reach.md`.
+    PanicReach {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict the ranking to one repository (see `eg query symbol --help`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Hop bound of the outbound call walk (default 6, max 32); 0 reads
+        /// only each entry point's own body.
+        #[arg(long, default_value_t = query::PANIC_REACH_DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+        /// Also walk `ambiguous` call edges (every same-named candidate).
+        /// Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long)]
+        include_ambiguous: bool,
+        /// Maximum ranked entry points returned (default 50, max 1000).
+        #[arg(long, default_value_t = query::PANIC_REACH_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
     /// Trace a directed shortest call path between two symbols (issue #225).
     ///
     /// Answers the reachability question between two *named* endpoints: does
@@ -9508,6 +9559,48 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_hotspots_cmd(&records, selected.as_deref(), limit, format)
+        }
+        QuerySubcommand::PanicReach {
+            graph,
+            data_dir,
+            repo,
+            max_depth,
+            include_ambiguous,
+            limit,
+            format,
+        } => {
+            for (flag, value, max) in [
+                ("--limit", limit, query::PANIC_REACH_MAX_LIMIT),
+                ("--max-depth", max_depth, query::PANIC_REACH_MAX_DEPTH),
+            ] {
+                let min = usize::from(flag == "--limit");
+                if value < min || value > max {
+                    let diag = serde_json::json!({
+                        "code": if flag == "--limit" { "invalid_limit" } else { "invalid_max_depth" },
+                        "flag": flag,
+                        "value": value,
+                        "min": min,
+                        "max": max,
+                        "message": format!("{flag} must be between {min} and {max}"),
+                    });
+                    eprintln!("{diag}");
+                    std::process::exit(1);
+                }
+            }
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_panic_reach_cmd(
+                &records,
+                selected.as_deref(),
+                max_depth,
+                include_ambiguous,
+                limit,
+                format,
+            )
         }
         QuerySubcommand::Symbol {
             name,
