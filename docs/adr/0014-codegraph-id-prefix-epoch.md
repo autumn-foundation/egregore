@@ -2,21 +2,25 @@
 
 ## Status
 
-**Proposed**, 2026-12-14 (Keystone architecture run). Needs Mark's decision:
-it changes what the documented `codegraph:v<N>:` ID prefix means (ADR-0004
-identity, `docs/schema/schema-versioning.md`, the exported JSON Schema `id`
-pattern). First drafted as 0011; renumbered 0014 because 0011 (ephemeral
-sidecar store), 0012 (auto-refresh) and 0013 (unit-cached history replay)
-landed on trunk first.
+**Accepted**, 2026-12-15, by Mark (decision card, "Accept, implement now").
+Proposed 2026-12-14 by the Keystone architecture run. It changes what the
+documented `codegraph:v<N>:` ID prefix means (ADR-0004 identity,
+`docs/schema/schema-versioning.md` §11, the exported JSON Schema `id` pattern).
+First drafted as 0011; renumbered 0014 because 0011 (ephemeral sidecar store),
+0012 (auto-refresh) and 0013 (unit-cached history replay) landed on trunk first.
 
 Update, same day: #581 merged while this record was in review and bumped
 `SCHEMA_VERSION` 11 → 12, re-keying every codegraph ID again. The golden ID
 test shipped here caught it in this PR's CI, as designed. The proposal now
 freezes the epoch at **12**.
 
-Shipped with this record, decision-neutral: two fitness tests in
-`src/ir.rs` (`record_id_format_tests`) and the honest-limit fix in
-`docs/cli/store-upgrade.md`.
+Path step 1 is implemented: `CODEGRAPH_ID_EPOCH = 12` mints every
+`stable_id`, `codegraph_id_epoch_for` maps a shape version to the epoch its
+IDs carry (used by the exported `id` pattern), and the corpus test pins the
+epoch. Output is byte-identical to trunk before the change, because the epoch
+equals the current `SCHEMA_VERSION`. Fitness functions:
+`record_id_format_tests` (golden ID, cascade, epoch minting, version → epoch
+map) in `src/ir.rs` and `id_pattern_tests` in `src/schema_export.rs`.
 
 ## Problem
 
@@ -98,7 +102,7 @@ features. The compensation code stays and grows with each new consumer of
 Nothing breaks loudly. The cost is silent loss of cross-domain links, and it
 compounds with agent-memory volume.
 
-## Decision (proposed)
+## Decision
 
 Add `CODEGRAPH_ID_EPOCH` in `src/ir.rs`, set to the current
 `SCHEMA_VERSION` (12), and mint `stable_id` from it. `SCHEMA_VERSION` keeps its
@@ -137,7 +141,7 @@ Failure scenarios walked:
 - IDs re-keyed by a bump that changes no identity input: **100% now, target 0%**.
 - Codegraph evidence links broken by such a bump: **100% now, target 0%**.
 - Review date: **2027-06-14**. By then, count the bumps merged since acceptance and the re-keys they caused (target: 0 for additive bumps).
-- Fitness functions, shipped now: `codegraph_record_id_format_is_pinned` (a golden ID) and `a_prefix_change_rekeys_the_suffix_of_every_dependent_id` (pins the cascade the suffix workarounds cannot see). On acceptance, add: a `SCHEMA_VERSION` change leaves `stable_id` unchanged.
+- Fitness functions, shipped now: `codegraph_record_id_format_is_pinned` (a golden ID) and `a_prefix_change_rekeys_the_suffix_of_every_dependent_id` (pins the cascade the suffix workarounds cannot see). Added on acceptance: `stable_id_is_minted_from_the_identity_epoch`, `epoch_for_a_schema_version_is_coupled_before_the_freeze_and_frozen_after`, and `schema_export::id_pattern_tests`. The golden ID is what fails if `stable_id` is ever re-coupled to `SCHEMA_VERSION`, at the next shape bump.
 
 ## Reproduce
 
