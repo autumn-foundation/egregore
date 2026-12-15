@@ -2625,30 +2625,54 @@ impl DaemonClient {
         let mut groups = groups.into_iter();
         for (domain, group) in groups.by_ref() {
             let key = domain_idempotency_key(idempotency_key, domain, domains);
-            let response = self
-                .ingest_records_in_domain(
-                    &group,
-                    agent_id,
-                    session_id,
-                    &key,
-                    dangling_citation_policy,
-                    (domain.as_str(), persist_indexes),
-                )
-                .with_context(|| {
-                    let written: Vec<&str> =
-                        outcome.sent.iter().map(|sent| sent.group_name()).collect();
-                    if written.is_empty() {
-                        format!("daemon ingest of {} records failed", domain.group_name())
-                    } else {
-                        format!(
-                            "daemon ingest of {} records failed; already written: {}",
-                            domain.group_name(),
-                            written.join(", ")
-                        )
-                    }
-                })?;
-            let refused = response.failed > 0;
-            outcome.response.absorb(response);
+            // A code graph can repeat an ID, which the daemon refuses in one
+            // request. Other domains keep that refusal: there two records
+            // of one ID are a conflict, not two writes of one fact.
+            let parts = if domain == IngestDomain::Codegraph {
+                recovery_key_parts(&group)
+            } else {
+                None
+            };
+            let requests: Vec<(String, &[&GraphRecord])> = parts.as_ref().map_or_else(
+                || vec![(key.clone(), group.as_slice())],
+                |parts| {
+                    parts
+                        .iter()
+                        .enumerate()
+                        .map(|(index, part)| (part_idempotency_key(&key, index), part.as_slice()))
+                        .collect()
+                },
+            );
+            let mut refused = false;
+            for (request_key, records) in requests {
+                let response = self
+                    .ingest_records_in_domain(
+                        records,
+                        agent_id,
+                        session_id,
+                        &request_key,
+                        dangling_citation_policy,
+                        (domain.as_str(), persist_indexes),
+                    )
+                    .with_context(|| {
+                        let written: Vec<&str> =
+                            outcome.sent.iter().map(|sent| sent.group_name()).collect();
+                        if written.is_empty() {
+                            format!("daemon ingest of {} records failed", domain.group_name())
+                        } else {
+                            format!(
+                                "daemon ingest of {} records failed; already written: {}",
+                                domain.group_name(),
+                                written.join(", ")
+                            )
+                        }
+                    })?;
+                refused = response.failed > 0;
+                outcome.response.absorb(response);
+                if refused {
+                    break;
+                }
+            }
             outcome.sent.push(domain);
             if refused {
                 break;
@@ -8855,6 +8879,90 @@ pub(crate) fn recovery_key(record: &GraphRecord) -> String {
             )
         }
     }
+}
+
+/// Splits the records of one code-graph request into parts in which each
+/// recovery key appears once, or answers `None` when no key repeats.
+///
+/// The daemon refuses a request that holds a key twice
+/// (`validate_unique_recovery_keys`), but a scan can repeat an ID: the same
+/// `use` in two functions of one file, or one module under two `cfg`
+/// gates. The embedded ingest writes such records in turn, and the last one
+/// stands. The parts reproduce that:
+///
+/// - the records go in the whole-batch write order (nodes, then edges, then
+///   tombstones, each class by ID with the given order kept for one ID);
+/// - the records of one ID keep that order across the parts: a record
+///   whose key already is in the current part of its ID starts the next
+///   part;
+/// - every tombstone goes after the last node or edge write, so no later
+///   part writes back a record that a tombstone deletes.
+///
+/// The records of different IDs are independent writes, so the parts send
+/// only as many requests as the most repeated ID needs.
+pub(crate) fn recovery_key_parts<'a>(
+    records: &[&'a GraphRecord],
+) -> Option<Vec<Vec<&'a GraphRecord>>> {
+    const fn write_class(record: &GraphRecord) -> u8 {
+        match record {
+            GraphRecord::Node { .. } => 0,
+            GraphRecord::Edge { .. } => 1,
+            GraphRecord::Tombstone { .. } => 2,
+        }
+    }
+    let mut ordered = records.to_vec();
+    ordered.sort_by_key(|record| (write_class(record), record.id()));
+    let mut placed: Vec<(usize, &'a GraphRecord)> = Vec::with_capacity(ordered.len());
+    let mut current: Option<(u8, &str)> = None;
+    let mut part = 0_usize;
+    let mut keys = BTreeSet::new();
+    let mut write_parts = 0_usize;
+    let mut repeated = false;
+    for record in ordered {
+        let group = (write_class(record), record.id());
+        if current != Some(group) {
+            current = Some(group);
+            part = 0;
+            keys.clear();
+        }
+        let key = recovery_key(record);
+        if keys.contains(&key) {
+            repeated = true;
+            part += 1;
+            keys.clear();
+        }
+        keys.insert(key);
+        if !matches!(record, GraphRecord::Tombstone { .. }) {
+            write_parts = write_parts.max(part + 1);
+        }
+        placed.push((part, record));
+    }
+    if !repeated {
+        return None;
+    }
+    // Tombstones start in the last part of the writes.
+    let offset = write_parts.saturating_sub(1);
+    let mut parts: Vec<Vec<&'a GraphRecord>> = Vec::new();
+    for (part, record) in placed {
+        let index = if matches!(record, GraphRecord::Tombstone { .. }) {
+            offset + part
+        } else {
+            part
+        };
+        if parts.len() <= index {
+            parts.resize_with(index + 1, Vec::new);
+        }
+        parts[index].push(record);
+    }
+    Some(parts)
+}
+
+/// The idempotency key of part `index` of a request that
+/// [`recovery_key_parts`] split. A request that needs no split keeps the
+/// key of the caller.
+#[must_use]
+pub fn part_idempotency_key(key: &str, index: usize) -> String {
+    format!("{key}:part:{index}")
 }
 
 fn complete_idempotency_entry(
@@ -15525,6 +15633,7 @@ fn unix_ms() -> u128 {
 mod tests {
     use super::*;
     use crate::adapters::ingest_records;
+    use crate::ir::SCHEMA_VERSION;
 
     // ── Inline evidence-link source kinds (issue #549) ──────────────────────
 
@@ -19668,6 +19777,169 @@ mod tests {
             IngestDomain::of_id("agent_memory:v1:session"),
             Some(IngestDomain::AgentMemory)
         );
+    }
+
+    // ── recovery_key_parts (code feed HTTP 409 on littleguy) ─────────────────
+
+    fn part_edge(source: &str, target: &str) -> GraphRecord {
+        GraphRecord::edge(
+            EdgeLabel::Imports,
+            source.to_owned(),
+            target.to_owned(),
+            None,
+            "imports".to_owned(),
+        )
+    }
+
+    fn part_tombstone(id: &str, deleted_id: &str) -> GraphRecord {
+        GraphRecord::Tombstone {
+            id: id.to_owned(),
+            schema_version: SCHEMA_VERSION,
+            deleted_id: deleted_id.to_owned(),
+            summary: "gone".to_owned(),
+            producer: None,
+        }
+    }
+
+    fn summaries(parts: &[Vec<&GraphRecord>]) -> Vec<Vec<String>> {
+        parts
+            .iter()
+            .map(|part| part.iter().map(|record| record_summary(record)).collect())
+            .collect()
+    }
+
+    fn record_summary(record: &GraphRecord) -> String {
+        match record {
+            GraphRecord::Node { summary, .. }
+            | GraphRecord::Edge { summary, .. }
+            | GraphRecord::Tombstone { summary, .. } => summary.clone(),
+        }
+    }
+
+    #[test]
+    fn recovery_key_parts_leaves_a_request_without_a_repeat_whole() {
+        let a = receipt_node("codegraph:v12:a", "a");
+        let b = receipt_node("codegraph:v12:b", "b");
+        // One ID at two commits is two keys, not a repeat.
+        let c1 = temporal_symbol("codegraph:v12:c", "c1", "2026-01-01T00:00:00Z");
+        let c2 = temporal_symbol("codegraph:v12:c", "c2", "2026-01-02T00:00:00Z");
+        let edge = part_edge("codegraph:v12:a", "codegraph:v12:b");
+        assert!(recovery_key_parts(&[&a, &b, &c1, &c2, &edge]).is_none());
+        assert!(recovery_key_parts(&[]).is_none());
+    }
+
+    #[test]
+    fn recovery_key_parts_sends_a_repeated_key_in_a_later_part() {
+        // The scan of littleguy: one Import ID twice in one file, and its
+        // IMPORTS edge twice, byte for byte.
+        let first = receipt_node("codegraph:v12:import", "use at line 7");
+        let second = receipt_node("codegraph:v12:import", "use at line 13");
+        let other = receipt_node("codegraph:v12:other", "other");
+        let edge = part_edge("codegraph:v12:file", "codegraph:v12:import");
+        let records = [&edge, &first, &other, &edge, &second];
+        let parts = recovery_key_parts(&records).expect("two keys repeat");
+        assert_eq!(
+            summaries(&parts),
+            vec![
+                vec!["use at line 7", "other", "imports"],
+                vec!["use at line 13", "imports"],
+            ]
+        );
+        for part in &parts {
+            let owned: Vec<GraphRecord> = part.iter().map(|record| (*record).clone()).collect();
+            assert!(validate_unique_recovery_keys(&owned).is_ok());
+        }
+    }
+
+    #[test]
+    fn recovery_key_parts_keeps_the_order_of_one_id_and_puts_tombstones_last() {
+        let c1a = temporal_symbol("codegraph:v12:c", "c1", "2026-01-01T00:00:00Z");
+        let mut c1b = c1a.clone();
+        if let GraphRecord::Node { summary, .. } = &mut c1b {
+            "c1 again".clone_into(summary);
+        }
+        let c2 = temporal_symbol("codegraph:v12:c", "c2", "2026-01-02T00:00:00Z");
+        let x1 = receipt_node("codegraph:v12:x", "x once");
+        let x2 = receipt_node("codegraph:v12:x", "x twice");
+        let x3 = receipt_node("codegraph:v12:x", "x thrice");
+        let gone = part_tombstone("codegraph:v12:t", "codegraph:v12:x");
+        let parts =
+            recovery_key_parts(&[&gone, &c1a, &x1, &c1b, &x2, &c2, &x3]).expect("keys repeat");
+        assert_eq!(
+            summaries(&parts),
+            vec![
+                vec!["issue 560 fixture", "x once"],
+                // c2 follows the second c1 write, as in the given order.
+                vec!["c1 again", "issue 560 fixture", "x twice"],
+                // The tombstone comes after every write of the ID it deletes.
+                vec!["x thrice", "gone"],
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_key_parts_holds_its_contract_on_random_requests() {
+        // A seeded generator: small ID and commit alphabets make repeats
+        // common. Each request checks the contract of `recovery_key_parts`.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _ in 0..500 {
+            let len = usize::try_from(next(12)).expect("small") + 1;
+            let records: Vec<GraphRecord> = (0..len)
+                .map(|serial| {
+                    let id = format!("codegraph:v12:{}", next(3));
+                    match next(4) {
+                        0 => temporal_symbol(&id, &format!("c{}", next(2)), "2026-01-01T00:00:00Z"),
+                        1 => part_edge(&format!("codegraph:v12:{}", next(2)), "codegraph:v12:0"),
+                        2 => part_tombstone(&format!("codegraph:v12:t{}", next(2)), &id),
+                        _ => receipt_node(&id, &format!("n{serial}")),
+                    }
+                })
+                .collect();
+            let refs: Vec<&GraphRecord> = records.iter().collect();
+            let Some(parts) = recovery_key_parts(&refs) else {
+                let owned: Vec<GraphRecord> = records.clone();
+                assert!(validate_unique_recovery_keys(&owned).is_ok(), "{records:?}");
+                continue;
+            };
+            assert!(parts.len() > 1, "a split has more than one part");
+            assert_eq!(parts.iter().map(Vec::len).sum::<usize>(), records.len());
+            let mut last_write = 0;
+            let mut first_tombstone = usize::MAX;
+            for (index, part) in parts.iter().enumerate() {
+                assert!(!part.is_empty(), "no part is empty: {parts:?}");
+                let owned: Vec<GraphRecord> = part.iter().map(|record| (*record).clone()).collect();
+                assert!(validate_unique_recovery_keys(&owned).is_ok(), "{parts:?}");
+                for record in part {
+                    if matches!(record, GraphRecord::Tombstone { .. }) {
+                        first_tombstone = first_tombstone.min(index);
+                    } else {
+                        last_write = last_write.max(index);
+                    }
+                }
+            }
+            assert!(
+                first_tombstone == usize::MAX || first_tombstone >= last_write,
+                "tombstones follow every write: {parts:?}"
+            );
+            // The records of each ID keep the given order across the parts.
+            for id in records.iter().map(GraphRecord::id) {
+                let given: Vec<&GraphRecord> =
+                    records.iter().filter(|record| record.id() == id).collect();
+                let sent: Vec<&GraphRecord> = parts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|record| record.id() == id)
+                    .collect();
+                assert_eq!(given, sent, "the order of {id}");
+            }
+        }
     }
 
     #[test]
