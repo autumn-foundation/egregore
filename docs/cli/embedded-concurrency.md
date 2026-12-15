@@ -81,12 +81,12 @@ partially applied, and the holder's records are untouched.
 ## Reads are never blocked
 
 Read-only commands do not take the write lease. Commands documented as
-strictly read-only (`eg freshness`, `eg evidence-freshness`, `eg audit
-citations --data-dir`, `eg audit memory --data-dir`) read a throwaway
+strictly read-only (`eg freshness`, `eg query evidence-freshness`, `eg audit
+citations --data-dir`, `eg audit memory-health --data-dir`) read a throwaway
 **snapshot copy** of the store, so they succeed even while a live writer holds
 the original's lease and never mutate the store they inspect.
 
-Every other `--data-dir` read (`eg query …`, `eg eval`, `eg similar`, `eg
+Every other `--data-dir` read (`eg query …`, `eg eval-semantic`, `eg query similar`, `eg
 audit …`) reads the same kind of private copy. AletheiaDB has no read-only
 open: opening a store replays its write-ahead log and persists index files
 into the directory it opened. Before this rule, a query that opened the live

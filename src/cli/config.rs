@@ -155,22 +155,59 @@ pub(crate) fn resolve_scan_args(
     }
 }
 
-/// Warn once when the config pins `[scan] include`/`exclude`: the issue #99
-/// scoping engine does not exist yet, so the values are version-controlled and
-/// reported but not consumed — a loud warning, never a silent ignore.
-pub(crate) fn warn_on_unconsumed_scope_pins() {
+/// Applies the config's `[scan] include`/`exclude` pins as the process-wide
+/// scan scope ([`crate::scan_scope`]) before any source is enumerated. Runs
+/// once at CLI dispatch, so every command that walks source (scan, history
+/// replay, refresh, init, the freshness probe, the serve code feed) agrees.
+///
+/// The patterns were validated when the config loaded, so compiling them here
+/// cannot fail; if it somehow did, the CLI refuses rather than scan unscoped.
+pub(crate) fn apply_scan_scope() -> anyhow::Result<()> {
     let config = cli_project_config();
     let Some(loaded) = config.as_ref() else {
-        return;
+        return Ok(());
     };
-    if loaded.config.scan.include.is_none() && loaded.config.scan.exclude.is_none() {
-        return;
+    let scan = &loaded.config.scan;
+    if scan.include.is_none() && scan.exclude.is_none() {
+        return Ok(());
     }
-    eprintln!(
-        "warning: [scan] include/exclude pinned in {} are not yet consumed by the \
-         issue #99 scoping engine; the scan runs unscoped",
-        loaded.path.display()
-    );
+    let scope = crate::scan_scope::ScanScope::new(scan.include.as_deref(), scan.exclude.as_deref())
+        .map_err(|error| anyhow::anyhow!("[scan] scope in {}: {error}", loaded.path.display()))?;
+    crate::scan_scope::set_process_scope(scope);
+    Ok(())
+}
+
+/// Returns a guard that, when the command ends, says once on stderr that a
+/// config scan scope left paths out, so a scoped graph is never mistaken for
+/// a full one.
+#[must_use = "bind the guard so the note prints when the command ends"]
+pub(crate) const fn note_scan_scope() -> ScanScopeNote {
+    ScanScopeNote
+}
+
+/// Prints the scan-scope note on stderr when dropped, and only if the
+/// operator scope actually left a path out of this command's walk. An
+/// `egregore.toml` whose patterns matched nothing stays silent, so scripts
+/// that expect an empty stderr are unaffected.
+pub(crate) struct ScanScopeNote;
+
+impl Drop for ScanScopeNote {
+    fn drop(&mut self) {
+        if !crate::scan_scope::excluded_any() {
+            return;
+        }
+        let config = cli_project_config();
+        let Some(loaded) = config.as_ref() else {
+            return;
+        };
+        let scan = &loaded.config.scan;
+        eprintln!(
+            "note: scan scope from {} left paths out: include={:?} exclude={:?}",
+            loaded.path.display(),
+            scan.include.as_deref().unwrap_or_default(),
+            scan.exclude.as_deref().unwrap_or_default(),
+        );
+    }
 }
 
 /// The config-pinned embedding model, if any.

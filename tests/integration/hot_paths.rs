@@ -234,3 +234,72 @@ fn a_store_without_spans_exits_2_and_a_bad_range_exits_1() {
     assert_eq!(code, Some(1), "{payload}");
     assert_eq!(payload["error"]["code"], "malformed_range");
 }
+
+/// The MCP tool reads a store as its daemon returns it: a delta-encoded
+/// replay holds `work` only at the commit that added it. A span pinned to a
+/// later commit that left `work` alone still resolves to it.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn the_mcp_tool_resolves_a_span_over_delta_encoded_history() {
+    use aletheia_egregore::GraphRecord;
+    use aletheia_egregore::mcp::{HotPathsArgs, tool_hot_paths_from_records};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    git(&repo, ["init", "-q"]);
+    git(&repo, ["config", "user.email", "hot@example.invalid"]);
+    git(&repo, ["config", "user.name", "Hot Test"]);
+    git(&repo, ["config", "commit.gpgsign", "false"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn work() {\n    let _ = 1;\n}\n",
+    )
+    .expect("write");
+    git(&repo, ["add", "."]);
+    git(&repo, ["commit", "-q", "-m", "one"]);
+    fs::write(repo.join("README.md"), "notes\n").expect("write");
+    git(&repo, ["add", "."]);
+    git(&repo, ["commit", "-q", "-m", "two"]);
+    let head = git(&repo, ["rev-parse", "HEAD"]);
+
+    let code = dir.path().join("code.jsonl");
+    eg().args([
+        "scan-history",
+        repo.to_str().expect("utf-8"),
+        "--repo-id-override",
+        "acme/app",
+        "--out",
+        code.to_str().expect("utf-8"),
+        "--no-index",
+    ])
+    .assert()
+    .success();
+    // The physical records, as stored: no rebuild of the delta chain.
+    let mut records: Vec<GraphRecord> = fs::read_to_string(&code)
+        .expect("code")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a graph record"))
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.history_delta().is_some()),
+        "the replay is delta-encoded"
+    );
+    let repository = aletheia_egregore::query::RepositoryIndex::build(&records)
+        .resolve_selector("acme/app")
+        .expect("the repository")
+        .to_owned();
+    let batch = span(&head, 2, &json!([[6, 10]])) + "\n";
+    let spans = aletheia_egregore::feed_formats::import_span_rollups(&batch, &repository)
+        .expect("valid rollups");
+    records.extend(spans.records().iter().cloned());
+
+    let payload = tool_hot_paths_from_records(&records, &HotPathsArgs::default());
+    assert_eq!(payload["ok"], true, "{payload}");
+    let row = &payload["rows"][0];
+    assert_eq!(row["revision"], head.as_str(), "{payload}");
+    assert_eq!(row["target"]["resolution"], "resolved", "{payload}");
+    assert_eq!(row["target"]["basis"], "pinned", "{payload}");
+}

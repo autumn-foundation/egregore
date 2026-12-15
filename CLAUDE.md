@@ -47,7 +47,7 @@ Example invocations with exit codes for every query lane are in `docs/feature-co
 | --- | --- | --- |
 | Extraction | `scan`, `scan-history`, `refresh`, `init`, `verify-scan`, `scan-logs`, `resolve-frames`, `link-logs` | `docs/cli/scan.md`, `scan-history.md`, `refresh.md`, `init.md`, `scan-logs.md`, `resolve-frames.md`, `link-logs.md`, `crate-attribution.md` |
 | Store | `ingest`, `inspect`, `export`, `export scip`, `index`, `validate`, `forget`, `forget-repo`, `repair`, `re-embed`, `daemon status` | `docs/cli/ingest.md`, `inspect.md`, `export.md`, `export-scip.md`, `index.md`, `validate.md`, `forget.md`, `forget-repo.md`, `repair.md`, `re-embed.md`, `daemon-status.md`, `embedded-concurrency.md`, `store-upgrade.md` |
-| Structural queries | `context`, `subsystem`, `symbol(s)`, `at`, `locate`, `file`, `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `change-impact`, `blast-radius`, `cycles`, `evidence-path`, `load-bearing` | `docs/cli/query.md`, `deps.md`, `transitive-callers.md`, `transitive-callees.md`, `path.md`, `who-imports.md`, `who-constructs.md`, `change-impact.md`, `cycles.md`, `evidence-path.md`, `corpus-modes.md`, `blast-radius.md`, `load-bearing.md` |
+| Structural queries | `orient`, `context`, `subsystem`, `symbol(s)`, `at`, `locate`, `file`, `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `change-impact`, `blast-radius`, `cycles`, `evidence-path`, `load-bearing` | `docs/cli/query.md`, `orient.md`, `deps.md`, `transitive-callers.md`, `transitive-callees.md`, `path.md`, `who-imports.md`, `who-constructs.md`, `change-impact.md`, `cycles.md`, `evidence-path.md`, `corpus-modes.md`, `blast-radius.md`, `load-bearing.md` |
 | History queries | `deltas`, `public-api-deltas`, `lifeline`, `coupling`, `churn`, `recency`, `ownership` | `docs/cli/deltas.md`, `public-api-deltas.md`, `lifeline.md`, `coupling.md`, `churn.md`, `recency.md`, `ownership.md` |
 | Inventory queries | `public-api`, `undocumented`, `unreferenced`, `unsafe-sites`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `producer-drift`, `clones`, `near-clones`, `rename-slips` | matching `docs/cli/<name>.md` |
 | Semantic | `query semantic`, `semantic-memory`, `semantic-context`, `drift-reach` | `docs/cli/semantic-index-identity.md`, `semantic-search-guidance.md`, `semantic-memory-recall.md`, `drift-reach.md` |
@@ -78,6 +78,30 @@ These hold across every surface; the per-command docs say how each lane honors t
 - Egregore links **`AletheiaDB` 0.4.0**. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`.
 - Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - The ingest preflight interner cap and the store's `max_interned_strings` both come from `adapters::preflight::MAX_INTERNED_STRINGS`; keep them one constant.
+
+## Orient with eg first
+
+Use Egregore on itself before grepping (dogfooding, follow-up to #532). One command builds the release `eg`, scans this repository (about 30 s; `egregore.toml` keeps `tests/fixtures/` and `corpus/` out) and prints a two-level map with the most-referenced symbols:
+
+```powershell
+cargo xtask orient                 # or: cargo xtask orient --eg <path-to-eg>
+```
+
+Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Rows cite record IDs and `path:line`; they are leads, not proof.
+
+| Question | Command | Cost here |
+| --- | --- | --- |
+| Where is X defined? | `eg query symbol <qualified::name> --graph G --format text` | <1 s |
+| Find by partial name | `eg query symbols "*fragment*" --graph G --format text` | ~15 s |
+| What does a file define? | `eg query file src/fs.rs --graph G --format text` | <1 s |
+| What is at `file:line`? | `eg query at src/fs.rs:120 --graph G` | <1 s |
+| Who imports a module? | `eg query who-imports crate::adapters --graph G --format text` | <1 s |
+| Who calls X? | `eg query transitive-callers <name> --max-depth 1 --graph G --format text` | ~12 s |
+| Which tests cover X? | `eg query tests <name> --graph G --format text` | ~13 s |
+| Biggest / most depended-on files | `eg query load-bearing --limit 10 --graph G --format text` | ~12 s |
+| Declared dependency versions | `eg query manifest-deps --name <crate> --graph G --format text` | ~6 s |
+
+Limits: run the lanes over this tree graph, not a `scan-history` graph or an `eg init` store. Loading history currently rebuilds every commit in memory and runs out of memory on this repository. `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
 
 ## Working Rules
 

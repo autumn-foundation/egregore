@@ -380,7 +380,7 @@ eg query semantic "request timeout handling" --data-dir .egregore --tx-as-of 202
 **Which clock.** The instant is compared against the store's own **commit
 clock** — the moment each record version was physically written into this data
 dir. That is NOT the record-body `transaction_time`/`ingested_at` fields that
-`eg query transaction-time` and other `--tx-as-of` lanes read, and it is NOT
+`eg query symbol --tx-as-of` and other `--tx-as-of` lanes read, and it is NOT
 valid time / Git commit time (use `scan-history` lanes for "the code at commit
 X"). The engine clock resolves microseconds; finer precision in the instant is
 truncated, and every commit inside the instant's microsecond is included.
