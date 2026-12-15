@@ -71,13 +71,14 @@ pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> 
     Ok(crate::history_delta::materialize_in_file_order(records))
 }
 
-/// Whether the file at `path` contains the `"history_delta":` key anywhere: a
-/// cheap superset test for a delta-encoded history graph (a summary that
-/// spells the key only costs the streaming read).
+/// Whether the file at `path` contains the quoted `"history_delta"` key
+/// anywhere: a cheap superset test for a delta-encoded history graph (a
+/// summary that spells the key only costs the streaming read). It matches
+/// the key with no colon so whitespace before the `:` cannot hide it.
 fn mentions_delta_marker(path: &Path) -> std::io::Result<bool> {
     use std::io::Read as _;
 
-    const NEEDLE: &[u8] = b"\"history_delta\":";
+    const NEEDLE: &[u8] = b"\"history_delta\"";
     let finder = memchr::memmem::Finder::new(NEEDLE);
     let mut file = fs::File::open(path)?;
     let mut buffer = vec![0u8; 1 << 20];
@@ -126,10 +127,16 @@ fn load_head_view_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
     };
 
     if !mentions_delta_marker(graph).with_context(read_error)? {
-        // No delta marker can be present: the graph reads as stored.
+        // Most likely no delta marker (a plain `eg scan` graph). The scan is
+        // only a byte heuristic (a key spelled with a JSON escape evades it),
+        // so the parsed records still go through the head view, which
+        // returns them untouched when none is delta-encoded.
         let jsonl = fs::read_to_string(graph).with_context(read_error)?;
-        return crate::adapters::records_from_jsonl(&jsonl)
-            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"));
+        let records = crate::adapters::records_from_jsonl(&jsonl)
+            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))?;
+        return Ok(crate::history_delta::materialize_head_view_in_file_order(
+            records,
+        ));
     }
     let mut planner = HeadViewPlanner::default();
     let mut stored = 0usize;

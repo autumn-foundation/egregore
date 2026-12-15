@@ -377,3 +377,36 @@ fn head_view_lanes_answer_exactly_as_the_full_rebuild_over_a_store() {
         mismatches.join("\n\n")
     );
 }
+
+/// Valid JSON spellings of the `history_delta` key that a byte scan for the
+/// compact form misses (whitespace before the colon, an escaped character)
+/// still read as delta-encoded history: the head view answers exactly as
+/// over the compact graph (Codex review of PR 614).
+#[test]
+fn head_view_reads_delta_markers_however_the_key_is_spelled() {
+    let fx = fixture();
+    let compact = std::fs::read_to_string(&fx.graph).expect("graph reads");
+    assert!(compact.contains("\"history_delta\":"), "fixture has deltas");
+    for (name, spelled) in [
+        ("spaced", "\"history_delta\" :"),
+        ("escaped", "\"history\\u005fdelta\":"),
+    ] {
+        let rewritten = fx.root.join(format!("{name}.graph.jsonl"));
+        std::fs::write(&rewritten, compact.replace("\"history_delta\":", spelled))
+            .expect("graph writes");
+        let source = ["--graph", rewritten.to_str().expect("utf-8")];
+        for lane in [
+            &["symbol", "user"][..],
+            &["symbol", "old::legacy"],
+            &["file", "src/lib.rs"],
+            &["symbols", "*e*"],
+        ] {
+            assert_eq!(
+                run_on(&fx, lane, &source, false),
+                run(&fx, lane, false),
+                "eg query {} over the {name} graph",
+                lane.join(" ")
+            );
+        }
+    }
+}
