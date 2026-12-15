@@ -981,6 +981,11 @@ cargo run -- query hotspots --graph history.graph.jsonl            # exit 0, hot
 cargo run -- query hotspots --graph history.graph.jsonl --limit 10 # cap output (default 20, max 500)
 cargo run -- query hotspots --graph graph.jsonl                    # exit 2 (no_history: current-tree scan)
 
+# Public entry points that can reach a production panic
+cargo run -- query panic-reach --graph graph.jsonl                 # exit 0, most exposed entry points first
+cargo run -- query panic-reach --graph graph.jsonl --max-depth 0   # only entry points that panic in their own body
+cargo run -- query panic-reach --graph clean.graph.jsonl           # exit 2 (no_panic_sites)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -2116,6 +2121,21 @@ Ordering: score, change count, complexity (all descending), then path and record
 Exit 0 answer, 1 `invalid_limit` (outside 1..=500) / bad `--repo`, 2 `no_history` / `no_match`.
 Rows are leads, never proof (`disclaimer` on every answer). Read-only, byte-identical across
 runs, `--format text` view available. See `docs/cli/hotspots.md`.
+
+### `eg query panic-reach`
+
+`eg query panic-reach` joins the panic inventories (`unwrap-expect` #223 production sites,
+`risk-markers` #210 `panic!`/stub macros outside test code) with the public API surface (#213)
+through the call graph. Entry points are public functions (declared or re-exported) and `pub`
+methods of public types. Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
+widens and rows disclose `path_resolution`) up to `--max-depth` (default 6, max 32, 0 = own body).
+Rows carry the reachable site count, per-category counts, the nearest site and one witness chain
+(smallest `(parent, edge)` pointer per hop), plus `depth_capped` when counts are lower bounds. The
+summary counts clean entry points, unreached sites and top-level (unattributed) sites. Ordering:
+reachable sites descending, nearest hop ascending, then path, name, record ID. HEAD-anchored over
+history. Exit 0 answer; 1 `invalid_limit` / `invalid_max_depth` / bad `--repo`; 2
+`no_entry_points` / `no_panic_sites` / `no_match`. Leads, never proof (`disclaimer`): guards,
+indexing, overflow and `assert!` are out of scope. See `docs/cli/panic-reach.md`.
 
 ### `eg query producer-drift` (#234)
 

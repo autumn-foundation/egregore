@@ -79,6 +79,8 @@ eg query complexity       --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--f
 eg query complexity       --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query hotspots         --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query hotspots         --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
+eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query conflicts <SCOPE> --data-dir <DIR> [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query producer-drift   --graph <PATH>   [--repo <SELECTOR>] [--format json|text]
@@ -272,6 +274,11 @@ Evidence-backed audit subcommands have their own pages:
   the commits that changed its body times its complexity at the newest
   indexed commit, with the complexity it was introduced at and the growth
   since. Unchanged and deleted code never ranks ([hotspots.md](hotspots.md)).
+- `eg query panic-reach` — rank **public entry points by the production
+  panic sites they can reach**: joins the unwrap/expect (#223) and panic-macro
+  (#210) inventories with the public API surface (#213) through outbound
+  resolved `CALLS` edges, with the nearest site and a witness call chain per
+  entry point ([panic-reach.md](panic-reach.md)).
 - `eg query conflicts` — surface **recorded contradicting observations on a
   shared code target**: the pairs of agent claims, verification executions,
   and user-context records joined by `CONTRADICTS` edges within a symbol /
