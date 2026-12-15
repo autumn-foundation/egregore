@@ -505,12 +505,15 @@ fn history_graph(root: &Path, commits: &[&str]) -> (tempfile::TempDir, std::path
     (out, history)
 }
 
+/// Reads a `scan-history` file the way the CLI does: delta-encoded history
+/// is materialized into full per-commit records.
 fn load(path: &Path) -> Vec<GraphRecord> {
-    std::fs::read_to_string(path)
+    let raw = std::fs::read_to_string(path)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).expect("record"))
-        .collect()
+        .collect();
+    aletheia_egregore::history_delta::materialize_in_file_order(raw)
 }
 
 #[test]
@@ -563,4 +566,43 @@ fn test_role_public_helpers_are_not_entry_points() {
     let index = RepositoryIndex::build(&records);
     let answer = panic_reach(&records, &index, &PanicReachOptions::default());
     assert_eq!(answer, Err(PanicReachError::NoMatch { max_depth: 6 }));
+}
+
+#[test]
+fn an_older_edge_written_after_the_head_edge_does_not_hide_the_call() {
+    // The call `entry -> helper` exists at both commits under one stable edge
+    // ID. History files are not in commit order, so move the first commit's
+    // copy after the HEAD copy: the HEAD edge must still be walked.
+    let dir = fixture_repo(&[("src/lib.rs", "")]);
+    let (_out, history) = history_graph(
+        dir.path(),
+        &[
+            "pub fn entry() -> u8 {\n    helper()\n}\n\nfn helper() -> u8 {\n    Some(1).unwrap()\n}\n",
+            "pub fn entry() -> u8 {\n    helper() + 1\n}\n\nfn helper() -> u8 {\n    Some(1).unwrap()\n}\n",
+        ],
+    );
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .output()
+        .expect("git");
+    let first = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let is_old_call = |r: &GraphRecord| {
+        matches!(
+            r,
+            GraphRecord::Edge { label: aletheia_egregore::EdgeLabel::Calls, temporal: Some(t), .. }
+                if t.git_commit == first
+        )
+    };
+    let records = load(&history);
+    assert!(
+        records.iter().any(is_old_call),
+        "fixture has a first-commit call"
+    );
+    let (old, mut reordered): (Vec<_>, Vec<_>) = records.into_iter().partition(is_old_call);
+    reordered.extend(old);
+    let report = run(&reordered, &PanicReachOptions::default());
+    assert_eq!(names(&report), ["entry"], "{report:#?}");
+    assert_eq!(report.rows[0].nearest_hop, 1);
 }

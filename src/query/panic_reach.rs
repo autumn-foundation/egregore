@@ -396,11 +396,16 @@ pub fn panic_reach(
             source,
             target,
             resolution: Some(resolution),
+            temporal,
             ..
         } = record
         else {
             continue;
         };
+        // Latest-write-wins applies to non-temporal rewrites only: history
+        // files are not in commit order, and `current` already picked the
+        // HEAD version of a temporal edge.
+        let latest = temporal.is_some() || liveness.is_latest_edge_version(id, position);
         let walk = match resolution {
             CallResolution::Resolved => true,
             CallResolution::Ambiguous => options.include_ambiguous,
@@ -408,7 +413,7 @@ pub fn panic_reach(
         };
         if !walk
             || !current(record)
-            || !liveness.is_latest_edge_version(id, position)
+            || !latest
             || !nodes.contains_key(source.as_str())
             || !nodes.contains_key(target.as_str())
         {
