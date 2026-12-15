@@ -12185,6 +12185,45 @@ mod bulk_tests {
         );
     }
 
+    /// The parts of a daemon request that repeats a node ID
+    /// (`daemon::recovery_key_parts`) bind each edge to the same physical
+    /// node as one whole ingest does: the last write of the node. An edge
+    /// in an earlier part than that write keeps the superseded node.
+    #[test]
+    fn daemon_parts_bind_edges_to_the_last_write_of_a_repeated_node() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut whole, mut parted) = open_pair(&temp);
+        let records = vec![
+            b_node("codegraph:v1:parts-a", "use at line 7"),
+            b_node("codegraph:v1:parts-a", "use at line 13"),
+            b_node("codegraph:v1:parts-b", "b"),
+            b_edge(
+                "codegraph:v1:parts-edge",
+                "codegraph:v1:parts-a",
+                "codegraph:v1:parts-b",
+            ),
+        ];
+        let report =
+            ingest_records_with_policy(&records, &mut whole, DanglingCitationPolicy::Quarantine);
+        assert!(report.is_success(), "{report:?}");
+        let refs: Vec<&GraphRecord> = records.iter().collect();
+        let parts = crate::daemon::recovery_key_parts(&refs).expect("the node ID repeats");
+        for part in parts {
+            let part: Vec<GraphRecord> = part.into_iter().cloned().collect();
+            let report =
+                ingest_records_with_policy(&part, &mut parted, DanglingCitationPolicy::Quarantine);
+            assert!(report.is_success(), "{report:?}");
+        }
+        for (name, sink) in [("whole", &whole), ("parts", &parted)] {
+            assert_eq!(
+                edge_source_node(sink, "codegraph:v1:parts-edge"),
+                node_handle(sink, "codegraph:v1:parts-a"),
+                "{name}: the edge binds to the last write of its source"
+            );
+        }
+        assert_eq!(sorted_records(&whole), sorted_records(&parted));
+    }
+
     #[test]
     fn bulk_reingest_reports_all_unchanged() {
         let temp = tempfile::tempdir().expect("temp dir");

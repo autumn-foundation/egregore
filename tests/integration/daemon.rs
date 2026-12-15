@@ -1521,6 +1521,99 @@ fn daemon_ingest_streams_a_graph_in_bounded_batches() {
     daemon.stop();
 }
 
+/// A Rust crate whose scan holds two records under one ID: the same `use`
+/// in two functions, and one module declared under two `cfg` gates. The
+/// scan of `autumn-foundation/littleguy` holds both shapes.
+fn write_repeated_id_crate(root: &Path) {
+    fs::create_dir_all(root.join("src")).expect("src dir should be created");
+    fs::write(
+        root.join("src/lib.rs"),
+        "#[cfg(feature = \"fast\")]\nmod engine;\n#[cfg(not(feature = \"fast\"))]\nmod engine;\n\
+         \npub fn first() -> usize {\n    use std::sync::atomic::Ordering;\n    let _ = Ordering::SeqCst;\n    1\n}\n\
+         \npub fn second() -> usize {\n    use std::sync::atomic::Ordering;\n    let _ = Ordering::Relaxed;\n    2\n}\n",
+    )
+    .expect("lib.rs should be written");
+    fs::write(root.join("src/engine.rs"), "pub fn run() {}\n")
+        .expect("engine.rs should be written");
+}
+
+/// The lines of `graph` whose ID another line repeats, and that ID.
+fn repeated_import(graph: &str) -> (String, usize) {
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for line in graph.lines().filter(|line| !line.trim().is_empty()) {
+        let value: serde_json::Value = serde_json::from_str(line).expect("record should parse");
+        if value["kind"] == "Import" {
+            *seen
+                .entry(value["id"].as_str().expect("id").to_owned())
+                .or_default() += 1;
+        }
+    }
+    seen.into_iter()
+        .find(|(_, count)| *count > 1)
+        .expect("the fixture repeats one Import ID")
+}
+
+#[test]
+fn daemon_ingest_takes_a_graph_that_repeats_a_record_id() {
+    // The code feed of a served index failed on littleguy with HTTP 409
+    // `idempotency_conflict`: its scan repeats an Import and a Module ID,
+    // and the daemon refuses two records of one recovery key in one
+    // request. The client sends them in separate requests, as the embedded
+    // ingest writes them: in order, so the last one stands.
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    write_repeated_id_crate(&repo);
+    let graph_path = temp.path().join("graph.jsonl");
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .arg("scan")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph_path)
+        .assert()
+        .success();
+    let jsonl = fs::read_to_string(&graph_path).expect("graph should be readable");
+    let total = jsonl.lines().filter(|line| !line.trim().is_empty()).count();
+    let (import_id, copies) = repeated_import(&jsonl);
+    assert_eq!(copies, 2, "the fixture repeats the import once");
+
+    // Whole (one request per domain), then batched (three records a batch).
+    for (name, extra) in [
+        ("whole", &[][..]),
+        ("batched", &["--daemon-batch-records", "3"][..]),
+    ] {
+        let data_dir = temp.path().join(format!("store-{name}"));
+        let mut daemon = start_daemon(&data_dir);
+        let stdout = daemon_ingest_stdout(&graph_path, &data_dir, name, extra);
+        assert!(stdout.contains("failed: 0"), "{name}: {stdout}");
+        assert!(
+            stdout.contains(&format!("attempted: {total}\n")),
+            "{name}: every line is a write: {stdout}"
+        );
+        // A retry of the key answers every request from the cache.
+        let retry = daemon_ingest_stdout(&graph_path, &data_dir, name, extra);
+        assert!(retry.contains("idempotent: true"), "{name}: {retry}");
+        assert!(retry.contains("failed: 0"), "{name}: {retry}");
+
+        // The second `use` stands, as after an embedded ingest.
+        let metadata = read_metadata(&data_dir);
+        let response = http_request(
+            &metadata.address,
+            &format!(
+                "GET /v1/records/{import_id} HTTP/1.1\r\nHost: egregore\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                metadata.token
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{name}: {response}");
+        let body = response_json(&response).to_string();
+        assert!(
+            body.contains("\"start_line\":13"),
+            "{name}: the last write of the import stands: {body}"
+        );
+        daemon.stop();
+    }
+}
+
 /// Runs one `eg` command and asserts it succeeds.
 fn run_eg_ok(args: &[&std::ffi::OsStr]) {
     Command::cargo_bin("egregore")
@@ -2444,6 +2537,30 @@ fn daemon_pending_recovery_rejects_stale_same_id_replay() {
     restarted.stop();
 }
 
+/// Posts `records` to the daemon as one ingest request of the CLI agent, and
+/// asserts that the daemon refuses the repeated recovery key with HTTP 409.
+/// `eg ingest --adapter daemon` splits such a request into parts, so a test
+/// of the daemon's own guard sends the request itself.
+fn post_duplicate_ingest(data_dir: &Path, key: &str, records: &[GraphRecord]) {
+    let metadata = read_metadata(data_dir);
+    let response = http_json(
+        &metadata,
+        "POST",
+        "/v1/records/ingest",
+        &serde_json::json!({
+            "request_id": format!("dup-{key}"),
+            "agent_id": "egregore-cli",
+            "session_id": "test-session",
+            "idempotency_key": key,
+            "domain": "codegraph",
+            "created_at": "2026-05-18T00:00:00Z",
+            "payload": {"records": records}
+        }),
+    );
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("duplicate record IDs"), "{response}");
+}
+
 #[test]
 fn daemon_pending_recovery_rejects_duplicate_id_batches() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
@@ -2506,19 +2623,9 @@ fn daemon_pending_recovery_rejects_duplicate_id_batches() {
     .expect("pending idempotency file should write");
 
     let mut daemon = start_daemon(&data_dir);
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("duplicate-pending")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    // One request with both records reaches the pending receipt. The CLI
+    // splits a repeated key into parts, so the test posts the request itself.
+    post_duplicate_ingest(&data_dir, "duplicate-pending", &records);
 
     daemon.stop();
 }
@@ -2544,22 +2651,11 @@ fn daemon_rejects_fresh_duplicate_current_record_ids_before_commit() {
         Some("repo".to_owned()),
         "second".to_owned(),
     );
-    write_graph(&graph_path, &[first, second]);
+    let records = [first, second];
+    write_graph(&graph_path, &records);
     let mut daemon = start_daemon(&data_dir);
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("duplicate-fresh")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    post_duplicate_ingest(&data_dir, "duplicate-fresh", &records);
 
     let metadata = read_metadata(&data_dir);
     let read_response = http_request(
@@ -2590,22 +2686,11 @@ fn daemon_rejects_identical_fresh_duplicate_current_record_ids_before_commit() {
         Some("repo".to_owned()),
         "same".to_owned(),
     );
-    write_graph(&graph_path, &[record.clone(), record]);
+    let records = [record.clone(), record];
+    write_graph(&graph_path, &records);
     let mut daemon = start_daemon(&data_dir);
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("identical-duplicate-fresh")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    post_duplicate_ingest(&data_dir, "identical-duplicate-fresh", &records);
 
     let metadata = read_metadata(&data_dir);
     let read_response = http_request(
@@ -2653,22 +2738,11 @@ fn daemon_rejects_identical_duplicate_edge_observations_before_commit() {
         Some("1.0".to_owned()),
         "file defines symbol".to_owned(),
     );
-    write_graph(&graph_path, &[file, symbol, edge.clone(), edge]);
+    let records = [file, symbol, edge.clone(), edge];
+    write_graph(&graph_path, &records);
     let mut daemon = start_daemon(&data_dir);
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("daemon")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("duplicate-edge-fresh")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("duplicate record IDs"));
+    post_duplicate_ingest(&data_dir, "duplicate-edge-fresh", &records);
 
     daemon.stop();
 }

@@ -156,6 +156,33 @@ All records of one ID go in the same batch, because the daemon checks
 duplicate IDs within a request. So a batch can pass its bound only by the
 records of its last ID.
 
+### A graph that repeats a record ID
+
+A scan can hold two records under one ID: the same `use` in two functions of
+one file, or one module declared under two `cfg` gates. The scan of
+`autumn-foundation/littleguy` holds both. The daemon refuses a request that
+holds one recovery key twice (HTTP 409 `idempotency_conflict`, "ingest
+payload has duplicate record IDs that are not idempotently recoverable").
+The recovery key is the ID of a node or a tombstone, the ID and commit of a
+temporal node, and the ID, commit and content of an edge.
+
+So the client splits each code-graph request, whole or batched, in which a
+key repeats into parts, with keys `<request key>:part:<n>` from 0. A request
+with no repeat goes as before, under its own key. The parts write what the
+embedded ingest writes, in the same order for each ID, so the last record of
+an ID stands:
+
+- a record whose key is already in the current part of its ID starts the
+  next part of that ID;
+- the records of different IDs share the parts;
+- each class starts in the last part of the class before it: every edge goes
+  after the last write of every node, because a node write makes a new
+  physical node and an edge binds to the endpoints that exist when it is
+  written; every tombstone goes after the last node and edge write.
+
+The other domains keep the refusal: two records of one ID there are a
+conflict, not two writes of one fact.
+
 A graph that fits one request (20,000 records and 8 MiB) still goes whole
 under the key of the ingest, so a daemon receipt of an earlier whole ingest
 still answers its retry. A larger graph is batched as follows.
