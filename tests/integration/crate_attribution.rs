@@ -18,7 +18,7 @@ use std::{
 };
 
 use aletheia_egregore::{
-    ir::{NodeKind, SCHEMA_VERSION},
+    ir::{CODEGRAPH_ID_EPOCH, NodeKind, SCHEMA_VERSION},
     scan_repository_at_with_override,
 };
 use serde_json::Value;
@@ -912,16 +912,17 @@ fn scan_does_not_mutate_the_working_tree() {
 
 // ── AC7: schema version ──────────────────────────────────────────────────────
 
-/// The pinned corpus record IDs track the current schema version, so a future
-/// bump cannot silently leave them stale.
+/// The pinned corpus record IDs track the current identity epoch (ADR 0014),
+/// so an epoch bump cannot silently leave them stale. An additive
+/// `SCHEMA_VERSION` bump no longer re-keys them.
 #[test]
-fn token_cost_corpus_ids_match_current_schema_version() {
+fn token_cost_corpus_ids_match_current_identity_epoch() {
     let corpus = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/token_cost_corpus.json"),
     )
     .expect("corpus should be readable");
     let corpus: Value = serde_json::from_str(&corpus).expect("corpus is JSON");
-    let prefix = format!("codegraph:v{SCHEMA_VERSION}:");
+    let prefix = format!("codegraph:v{CODEGRAPH_ID_EPOCH}:");
     let questions = corpus["questions"].as_array().expect("questions array");
     assert!(!questions.is_empty());
     for question in questions {
