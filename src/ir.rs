@@ -215,6 +215,19 @@ impl Graph {
         }
     }
 
+    /// Creates an empty graph with room for `capacity` records.
+    ///
+    /// A `GraphRecord` is several kilobytes inline, so growing a large graph
+    /// by doubling copies gigabytes; callers that know the rough size (a
+    /// history replay sizing one commit's graph by the previous commit's)
+    /// reserve it up front.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            records: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Creates a graph from a vector of records.
     #[must_use]
     pub const fn from_records(records: Vec<GraphRecord>) -> Self {
@@ -2998,13 +3011,19 @@ impl GraphRecord {
     /// Attaches Git and bitemporal provenance to a node or edge record.
     #[must_use]
     pub fn with_temporal(mut self, temporal_metadata: TemporalMetadata) -> Self {
-        match &mut self {
+        self.set_temporal(temporal_metadata);
+        self
+    }
+
+    /// In-place form of [`Self::with_temporal`], for hot loops where moving
+    /// the (large, inline) record through a builder would copy it.
+    pub fn set_temporal(&mut self, temporal_metadata: TemporalMetadata) {
+        match self {
             Self::Node { temporal, .. } | Self::Edge { temporal, .. } => {
                 *temporal = Some(temporal_metadata);
             }
             Self::Tombstone { .. } => {}
         }
-        self
     }
 
     /// Attaches author name and email to a node record.
@@ -4259,6 +4278,91 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
+    /// Whether a working-tree `eg scan` / `eg refresh` emits nodes of this
+    /// kind: the tree-shaped code facts a history replay ALSO stamps at each
+    /// commit. History-only kinds (`Commit`, `Change`, the replay tip and
+    /// window) and every non-code domain answer `false`.
+    ///
+    /// A refresh retires a HEAD-stamped record of a `true` kind that the
+    /// working tree no longer produces (`incremental::head_stale_tombstones`);
+    /// it never retires a history-only record. Exhaustive (#247): a new kind
+    /// fails to compile until classified.
+    #[must_use]
+    pub const fn is_working_tree_scan_kind(self) -> bool {
+        match self {
+            Self::Repository
+            | Self::File
+            | Self::Module
+            | Self::Symbol
+            | Self::Import
+            | Self::Diagnostic
+            | Self::PanicRiskSite
+            | Self::DebtMarker
+            | Self::UnsafeSite
+            | Self::LintSuppression
+            | Self::DependencyDeclaration
+            | Self::ScanCoverage => true,
+            Self::HistoryReplayWindow
+            | Self::HistoryReplayTip
+            | Self::Commit
+            | Self::Change
+            | Self::SemanticDrift
+            | Self::EmbeddingModel
+            | Self::EmbeddingVector
+            | Self::Agent
+            | Self::AgentSession
+            | Self::Observation
+            | Self::Task
+            | Self::AcceptanceCriterion
+            | Self::ExternalLink
+            | Self::Product
+            | Self::Project
+            | Self::Plan
+            | Self::GitHubIssue
+            | Self::PR
+            | Self::Review
+            | Self::ExternalIdentity
+            | Self::ReviewStateTransition
+            | Self::LocalTask
+            | Self::Artifact
+            | Self::Verification
+            | Self::CommandEvidence
+            | Self::AgentRun
+            | Self::AgentTurn
+            | Self::ToolCall
+            | Self::CommandRun
+            | Self::FileEdit
+            | Self::PatchArtifact
+            | Self::Adr
+            | Self::Prd
+            | Self::PlanDoc
+            | Self::Failure
+            | Self::Decision
+            | Self::TestRun
+            | Self::CIStatus
+            | Self::BenchmarkRun
+            | Self::CoverageReport
+            | Self::ProofResult
+            | Self::PromoteCandidate
+            | Self::PromotionPrompt
+            | Self::PromotionDecision
+            | Self::Preference
+            | Self::WorkflowRule
+            | Self::NamingDecision
+            | Self::Constraint
+            | Self::CostUsage
+            | Self::Retraction
+            | Self::RetirementReceipt
+            | Self::ReinstatementReceipt
+            | Self::LogSource
+            | Self::ErrorSignature
+            | Self::LogEvent
+            | Self::LogOccurrenceBucket
+            | Self::SpanSignature
+            | Self::SpanBucket => false,
+        }
+    }
+
     /// Every node kind, in declaration order.
     ///
     /// The embedded adapter writes one store-side node label per kind
@@ -6043,9 +6147,9 @@ mod convergence_form_tests {
 
 #[cfg(test)]
 mod record_id_format_tests {
-    //! ADR 0013 fitness functions: how a codegraph record ID depends on the
+    //! ADR 0014 fitness functions: how a codegraph record ID depends on the
     //! `codegraph:v<N>:` prefix. These characterize trunk as it is; they do
-    //! not decide ADR 0013.
+    //! not decide ADR 0014.
     use super::{parse_codegraph_id, stable_id, versioned_stable_id};
 
     fn suffix(id: &str) -> &str {
@@ -6063,7 +6167,7 @@ mod record_id_format_tests {
             "every codegraph record ID changed. Today the prefix is \
              `codegraph:v{{SCHEMA_VERSION}}:`, so a bump re-keys every record \
              and strands agent-memory evidence links to the old IDs \
-             (docs/adr/0013-codegraph-id-prefix-epoch.md, \
+             (docs/adr/0014-codegraph-id-prefix-epoch.md, \
              docs/cli/store-upgrade.md). Update this golden only as a deliberate re-key."
         );
     }

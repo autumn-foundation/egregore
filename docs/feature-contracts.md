@@ -649,7 +649,7 @@ collapsing the two would turn an unknown into a fabricated "proven ownerless"
 claim, the same distinction `embedding_identity_unrecorded` exists to draw.
 Absence has TWO causes and the field alone does not separate them: the record
 predates #117, OR it was minted by a producer other than the three stamping
-paths (`eg capture-tests`, `eg resolve-frames`, and `eg import local` each mint
+paths (`eg capture-tests`, `eg resolve-frames`, and `eg import-local-tasks` each mint
 path-bearing `Diagnostic` records without attribution), so one store written by
 one current binary can hold both — read `producer_kind` (#234) to tell them
 apart. What presence being a TOTAL function over node kind (an exhaustive
@@ -976,6 +976,11 @@ cargo run -- query recency --graph history.graph.jsonl             # exit 0, mos
 cargo run -- query recency --graph history.graph.jsonl --limit 10  # cap output (default 50, max 500)
 cargo run -- query recency --graph graph.jsonl                     # exit 2 (no_history: current-tree scan)
 
+# Churn x complexity hotspots per symbol over a scan-history store
+cargo run -- query hotspots --graph history.graph.jsonl            # exit 0, hottest callables first
+cargo run -- query hotspots --graph history.graph.jsonl --limit 10 # cap output (default 20, max 500)
+cargo run -- query hotspots --graph graph.jsonl                    # exit 2 (no_history: current-tree scan)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -1020,6 +1025,19 @@ before interpolating it, which also keeps a newline in a filename from forging a
 Mermaid or DOT line. The `text_line!` lanes sanitize per printed line, so a
 newline inside a value still starts a new line there (honest limit).
 
+### A closed stdout reader exits 141, not a panic
+
+Rust ignores `SIGPIPE`, so before this `eg query … | head` panicked on the next
+`println!` ("failed printing to stdout: Broken pipe") and exited `101`, which
+reads as a crash. Both binaries install `broken_pipe::install()` first thing in
+`main`: that one panic exits `141` (128 + `SIGPIPE`, what a shell reports for a
+process the signal killed) and prints nothing. Every other panic, including a
+stdout failure that is not a closed pipe (a full disk behind a redirect),
+keeps the default hook. The crate forbids `unsafe`, so restoring the default
+signal disposition through `libc` is not an option. Covered by
+`tests/integration/broken_pipe.rs`, which runs both binaries against a pipe
+whose read end is already closed.
+
 ### Derived `trust` field on cross-domain answers (#114)
 
 Every record returned by a CROSS-DOMAIN CONTEXT ANSWER carries a single derived
@@ -1063,7 +1081,7 @@ whose outcome is PASSING (`status` ∈ {`pass`,`passed`,`success`} trimmed +
 case-insensitive; when `status` is absent, `exit_code == 0`; anything else fails
 CLOSED to unverified rather than overclaiming) AND which provably lives in the
 VERIFICATION DOMAIN by its record-ID prefix, not merely by carrying a
-verification-shaped kind — `eg command-evidence` mints `CommandEvidence` with an
+verification-shaped kind — `eg write command-evidence` mints `CommandEvidence` with an
 `agent_memory:v1:` id and a status derived purely from the agent-supplied
 `--exit-code`, so without the domain gate an agent could write its own proof and
 have Egregore certify it, violating the standing "an agent-authored claim is
@@ -2072,6 +2090,21 @@ Works over `--graph` and `--data-dir`, honors `--repo` scoping with per-reposito
 cross-repo bleed), and rejects `--limit` outside 1..=500 (`invalid_limit`, exit 1). Read-only,
 deterministic, `--format text` view available. See `docs/cli/recency.md`.
 
+### `eg query hotspots`
+
+`eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at
+symbol granularity, over a `scan-history` graph/store. Each live Rust callable scores
+`hotspot_score = change_count x complexity`: `change_count` counts commits whose recorded body
+differs from EVERY parent snapshot present (an introduction is not a change; a merge that keeps
+one parent's body is not a second change), and `complexity` is the #162 score of the snapshot at
+the newest indexed commit per repository (the recency/churn anchor, never wall-clock). Rows also
+carry `introduced_complexity` (earliest snapshot) and `complexity_growth`. Live means a snapshot
+at the anchor, so code deleted before it never ranks; score 0 (never changed) never ranks.
+Ordering: score, change count, complexity (all descending), then path and record ID ascending.
+Exit 0 answer, 1 `invalid_limit` (outside 1..=500) / bad `--repo`, 2 `no_history` / `no_match`.
+Rows are leads, never proof (`disclaimer` on every answer). Read-only, byte-identical across
+runs, `--format text` view available. See `docs/cli/hotspots.md`.
+
 ### `eg query producer-drift` (#234)
 
 `eg query producer-drift` audits stored producer identity against the running binary
@@ -2452,7 +2485,7 @@ Never proven from `Task.status`, never from the criterion's own
 `AcceptanceCriterion.status: verified` (echoed as `criterion_status` for citation,
 never read for bucketing), never from a commit message, prose, semantic
 similarity, or any `agent_memory:v<N>:` record whatever its kind (notably the
-`CommandEvidence` `eg command-evidence` mints from an agent-supplied
+`CommandEvidence` `eg write command-evidence` mints from an agent-supplied
 `--exit-code`). HONEST LIMIT — the gate proves the closing record was MINTED as
 verification evidence, NOT that its outcome was independently observed:
 `eg write verification --status pass` mints a `verification:v1:` `Verification`
@@ -2618,8 +2651,16 @@ that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
 `no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
 `watch_requires_repository_root` (a subdirectory scan walks untracked files
 the tracked-only probe cannot see).
-Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`. See
-`docs/cli/refresh.md` and ADR 0012.
+On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
+and `eg init`, replay the HEAD commit alone (`incremental::replay_head_state`,
+bounded to one commit) and tombstone every HEAD record of a tree-shaped
+kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
+tree no longer produces: a symbol a commit added and an uncommitted edit
+removed answers `status: deleted`, not live (`head_stale_retired_records`;
+`incremental::head_stale_tombstones`). History-only records and the
+`Repository` node are never retired; commit-pinned reads are unchanged.
+Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
+`tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
 ### Rescan and refresh convergence (#553)
 

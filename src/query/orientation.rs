@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::RepositoryIndex;
-use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SourceSpan};
+use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan};
 
 /// A crate entry point or binary target.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Eq, PartialEq, Debug)]
@@ -39,8 +39,52 @@ pub struct ModuleTreeNode {
     /// Documented absent span reason for directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absent_handle_reason: Option<crate::citation_audit::AbsentHandleRule>,
-    /// Nested child directories and files.
+    /// Nested child directories and files. Empty on a directory cut off by
+    /// `--depth` ([`truncate_module_tree`]); `elided_files` then says how many
+    /// files sit below it.
     pub children: Vec<Self>,
+    /// Number of files below this directory that a `--depth` limit left out
+    /// of `children`. Absent when nothing was elided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elided_files: Option<usize>,
+}
+
+/// Cuts a module tree at `depth` levels (1 = top-level entries only).
+///
+/// A directory at the cut keeps its transitive `symbol_count` and records
+/// how many files it hid in `elided_files`, so the map stays honest about
+/// what it left out. Files are never cut from their own level. `depth == 0`
+/// is treated as 1: an orientation map always shows the top level.
+pub fn truncate_module_tree(tree: &mut [ModuleTreeNode], depth: usize) {
+    for node in tree {
+        truncate_node(node, depth.max(1));
+    }
+}
+
+fn truncate_node(node: &mut ModuleTreeNode, depth: usize) {
+    if depth <= 1 {
+        if !node.children.is_empty() {
+            node.elided_files = Some(count_files(&node.children));
+            node.children.clear();
+        }
+        return;
+    }
+    for child in &mut node.children {
+        truncate_node(child, depth - 1);
+    }
+}
+
+fn count_files(nodes: &[ModuleTreeNode]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node.kind {
+            ModuleNodeKind::File => 1,
+            ModuleNodeKind::Directory => node
+                .elided_files
+                .unwrap_or(0)
+                .saturating_add(count_files(&node.children)),
+        })
+        .sum()
 }
 
 /// A symbol ranked by inbound reference degree.
@@ -137,6 +181,27 @@ pub fn is_entry_point(path: &str) -> bool {
     false
 }
 
+/// Whether an edge's call resolution is firm enough to count toward a
+/// symbol's inbound degree.
+///
+/// An `ambiguous` call carries one edge to EVERY same-named candidate, so a
+/// receiver call like `x.as_str()` with an unproven receiver type credits
+/// every `as_str` in the repository. Counting those made this repository's
+/// top-referenced list ten `as_str`/`path` methods with ~1,600 "references"
+/// each (dogfooding, follow-up to #532). Same rule as `query load-bearing`.
+///
+/// Exhaustive (#247): a new [`CallResolution`] must be classified here.
+const fn resolution_counts(resolution: Option<CallResolution>) -> bool {
+    match resolution {
+        None | Some(CallResolution::Resolved) => true,
+        Some(
+            CallResolution::Ambiguous
+            | CallResolution::Unresolved
+            | CallResolution::UnresolvedDispatch,
+        ) => false,
+    }
+}
+
 struct TrieNode {
     name: String,
     path: String,
@@ -179,6 +244,7 @@ fn convert_trie_node(node: TrieNode) -> ModuleTreeNode {
             Some(crate::citation_audit::AbsentHandleRule::NoSpanModuleLevel)
         },
         children,
+        elided_files: None,
     }
 }
 
@@ -414,6 +480,7 @@ pub fn orientation_map(
             label,
             target,
             source,
+            resolution,
             ..
         } = r
         {
@@ -421,6 +488,9 @@ pub fn orientation_map(
                 continue;
             }
             if !is_code_edge(*label) {
+                continue;
+            }
+            if !resolution_counts(*resolution) {
                 continue;
             }
             if !is_owned(source.as_str()) {

@@ -50,6 +50,8 @@ use crate::ir::{
 };
 use crate::languages::rust::is_impl_target_kind;
 
+pub mod incremental;
+
 /// A callable definition exported by a per-file extractor for repo-wide
 /// resolution.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -1042,6 +1044,28 @@ pub fn apply_out_of_line_test_scope(
 ) {
     let known_paths = known_file_paths(records, facts_by_file);
     let test_files = test_only_module_files(facts_by_file, &known_paths);
+    apply_test_scope_for(records, &test_files);
+}
+
+/// The files only ever loaded through a `#[cfg(test)]` out-of-line module
+/// (issues #223, #238).
+///
+/// `known_paths` is every path the tree's records carry and must include
+/// `facts_by_file`'s keys. This is the set
+/// [`apply_out_of_line_test_scope`] and [`apply_out_of_line_test_roles`]
+/// derive from a slice; a history replay that does not materialize the slice
+/// computes it once per commit here.
+#[must_use]
+pub fn out_of_line_test_files(
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    known_paths: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    test_only_module_files(facts_by_file, known_paths)
+}
+
+/// The marking half of [`apply_out_of_line_test_scope`], for a precomputed
+/// [`out_of_line_test_files`] set.
+pub fn apply_test_scope_for(records: &mut [GraphRecord], test_files: &BTreeSet<String>) {
     if test_files.is_empty() {
         return;
     }
@@ -1082,6 +1106,12 @@ pub fn apply_out_of_line_test_roles(
 ) {
     let known_paths = known_file_paths(records, facts_by_file);
     let test_files = test_only_module_files(facts_by_file, &known_paths);
+    apply_test_roles_for(records, &test_files);
+}
+
+/// The stamping half of [`apply_out_of_line_test_roles`], for a precomputed
+/// [`out_of_line_test_files`] set.
+pub fn apply_test_roles_for(records: &mut [GraphRecord], test_files: &BTreeSet<String>) {
     if test_files.is_empty() {
         return;
     }
@@ -1944,6 +1974,213 @@ fn emit_unresolved_records(
     }
 }
 
+/// A `(caller, target)` pair's strongest resolution, its summary, and the
+/// deduplicated spans of its `Resolved` call sites.
+type EdgeEntry = (CallResolution, String, Vec<SourceSpan>);
+
+/// One file's share of call resolution: everything the CALLS pass
+/// ([`cross_file_call_records`]) and the same-file labeling pass
+/// ([`label_same_file_call_resolutions`]) derive from that file's call sites.
+///
+/// Both passes walk every call site of every file against one repo-wide
+/// [`DefinitionIndex`], and each call site only writes entries keyed by its own
+/// file or caller, so the repo-wide maps are these per-file maps merged in path
+/// order ([`Self::merge`]). Computing them per file is what lets a history
+/// replay re-resolve only the files whose inputs changed
+/// (see [`incremental::IncrementalCallResolver`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FileCallMaps {
+    /// `(source, target)` → strongest resolution, summary, resolved spans.
+    edges: BTreeMap<(String, String), EdgeEntry>,
+    /// `(file, callee display)` → first-seen span, for diagnostic nodes.
+    diagnostics: BTreeMap<(String, String), SourceSpan>,
+    /// `(file, callee display, caller ID)` → caller name.
+    diagnostic_edges: BTreeMap<(String, String, String), String>,
+    /// `(file, dispatch trait path, method)` → first-seen span (issue #267).
+    dispatch_diagnostics: BTreeMap<(String, String, String), SourceSpan>,
+    /// `(file, dispatch trait path, method, caller ID)` → caller name.
+    dispatch_diagnostic_edges: BTreeMap<(String, String, String, String), String>,
+    /// Same-file `(caller, target)` → status and resolved spans (issue #134).
+    same_file: BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
+}
+
+impl FileCallMaps {
+    /// Folds `later` (a file after every file already merged, in path order)
+    /// into `self`, giving exactly the maps one sequential walk over both
+    /// files' call sites builds.
+    ///
+    /// Every write of that walk is first-insert-wins, except that a pair hit
+    /// again with a strictly stronger status takes that status (and its
+    /// summary), and a `Resolved` site appends its span when not already
+    /// present. Each of those is preserved by merging whole per-file entries:
+    /// the strongest status is the minimum over both, the summary is the one
+    /// the first site reaching that minimum wrote, and the span list is
+    /// `self`'s followed by `later`'s spans not already in it.
+    fn merge(&mut self, later: &Self) {
+        for (key, (status, summary, spans)) in &later.edges {
+            match self.edges.get_mut(key) {
+                None => {
+                    self.edges
+                        .insert(key.clone(), (*status, summary.clone(), spans.clone()));
+                }
+                Some(entry) => {
+                    if *status < entry.0 {
+                        entry.0 = *status;
+                        entry.1.clone_from(summary);
+                    }
+                    for span in spans {
+                        if !entry.2.contains(span) {
+                            entry.2.push(*span);
+                        }
+                    }
+                }
+            }
+        }
+        for (key, span) in &later.diagnostics {
+            self.diagnostics.entry(key.clone()).or_insert(*span);
+        }
+        for (key, name) in &later.diagnostic_edges {
+            self.diagnostic_edges
+                .entry(key.clone())
+                .or_insert_with(|| name.clone());
+        }
+        for (key, span) in &later.dispatch_diagnostics {
+            self.dispatch_diagnostics
+                .entry(key.clone())
+                .or_insert(*span);
+        }
+        for (key, name) in &later.dispatch_diagnostic_edges {
+            self.dispatch_diagnostic_edges
+                .entry(key.clone())
+                .or_insert_with(|| name.clone());
+        }
+        for (key, (status, spans)) in &later.same_file {
+            match self.same_file.get_mut(key) {
+                None => {
+                    self.same_file.insert(key.clone(), (*status, spans.clone()));
+                }
+                Some(entry) => {
+                    if *status < entry.0 {
+                        entry.0 = *status;
+                    }
+                    for span in spans {
+                        if !entry.1.contains(span) {
+                            entry.1.push(*span);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Records one same-file `(caller, target)` hit (issue #134): the strongest
+/// status wins, and only `Resolved` sites contribute spans (issue #462, the
+/// #233 fabrication-guard discipline).
+fn record_same_file(
+    same_file: &mut BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
+    call: &CallSiteFact,
+    target_id: &str,
+    status: CallResolution,
+) {
+    let entry = same_file
+        .entry((call.caller_id.clone(), target_id.to_owned()))
+        .or_insert((status, Vec::new()));
+    if status < entry.0 {
+        entry.0 = status;
+    }
+    if status == CallResolution::Resolved && !entry.1.contains(&call.span) {
+        entry.1.push(call.span);
+    }
+}
+
+/// Resolves every call site of one file against the repo-wide `index`
+/// (issues #152, #134), filling both the cross-file CALLS maps and the
+/// same-file labeling map. `facts` must be the file's (aux-helper remapped)
+/// facts and `caller_crate_root` its (remapped) crate root.
+fn resolve_file_calls(
+    index: &DefinitionIndex<'_>,
+    path: &str,
+    facts: &FileFacts,
+    caller_crate_root: &str,
+) -> FileCallMaps {
+    let mut maps = FileCallMaps::default();
+    let dispatch_suppressed = dispatch_suppressed_names(facts);
+    for call in &facts.call_sites {
+        let Some(simple_name) = call.callee_segments.last() else {
+            continue;
+        };
+        // Lexically-scoped block-local recall (issue #422): an in-scope
+        // block-local def shadows the flat pool for this call — a bare call in
+        // the enclosing body binds the block-local, never a same-named
+        // module-level def, and a call from any other scope never sees the
+        // block-local at all (the #413 guard, enforced by
+        // `block_local_candidates`' scope gate). Both passes skip the flat pool
+        // for such a call.
+        let block_locals = index.block_local_candidates(call, simple_name);
+        if !block_locals.is_empty() {
+            let status = match block_locals.len() {
+                1 => CallResolution::Resolved,
+                _ => CallResolution::Ambiguous,
+            };
+            for definition in &block_locals {
+                if definition.repo_relative_path == path && definition.id != call.caller_id {
+                    record_same_file(&mut maps.same_file, call, &definition.id, status);
+                }
+            }
+            record_block_local_call(call, &block_locals, &mut maps.edges);
+            continue;
+        }
+        let candidates = index.candidates(call, simple_name, caller_crate_root);
+        let is_dispatch = call.dispatch_trait.is_some();
+        // Same-file pairs are emitted by the per-file textual pass for
+        // ordinary names; for dispatch-suppressed names that pass stays
+        // silent, so this pass emits them — dispatch sites always, and static
+        // sites in a dispatch-suppressed body too.
+        let emit_same_file = is_dispatch
+            || dispatch_suppressed
+                .get(call.caller_id.as_str())
+                .is_some_and(|names| names.contains(simple_name.as_str()));
+        match index.call_resolution(call, &candidates, caller_crate_root) {
+            None => {
+                if let Some(trait_path) = &call.dispatch_trait {
+                    record_unresolved_dispatch(
+                        path,
+                        call,
+                        trait_path,
+                        &mut maps.dispatch_diagnostics,
+                        &mut maps.dispatch_diagnostic_edges,
+                    );
+                } else {
+                    record_unresolved(
+                        path,
+                        call,
+                        simple_name,
+                        &mut maps.diagnostics,
+                        &mut maps.diagnostic_edges,
+                    );
+                }
+            }
+            Some(resolution) => {
+                for candidate in &candidates {
+                    if candidate.repo_relative_path == path && candidate.id != call.caller_id {
+                        record_same_file(&mut maps.same_file, call, &candidate.id, resolution);
+                    }
+                    record_candidate_edge(
+                        path,
+                        call,
+                        candidate,
+                        resolution,
+                        emit_same_file,
+                        &mut maps.edges,
+                    );
+                }
+            }
+        }
+    }
+    maps
+}
+
 /// Computes the cross-file call records for one scanned tree.
 ///
 /// Returned records are `Diagnostic` nodes for unresolved calls followed by
@@ -1980,91 +2217,34 @@ pub fn cross_file_call_records(
         &remapped
     };
     let index = DefinitionIndex::build(facts_by_file, remap.clone());
-
-    // (source, target) -> (strongest resolution, summary, resolved call-site
-    // spans), deduplicating repeated call sites between the same pair. Spans
-    // are retained only from `Resolved` call sites and attached only when the
-    // pair's final resolution is `Resolved` (issue #462; the #233
-    // fabrication-guard discipline).
-    let mut edges: BTreeMap<(String, String), (CallResolution, String, Vec<SourceSpan>)> =
-        BTreeMap::new();
-    // (file, callee display) -> first-seen span, for diagnostic nodes.
-    let mut diagnostics: BTreeMap<(String, String), SourceSpan> = BTreeMap::new();
-    // (file, callee display, caller ID) -> caller name, for unresolved edges.
-    let mut diagnostic_edges: BTreeMap<(String, String, String), String> = BTreeMap::new();
-    // (file, dispatch trait path, method) -> first-seen span, for the typed
-    // issue #267 dispatch markers.
-    let mut dispatch_diagnostics: BTreeMap<(String, String, String), SourceSpan> = BTreeMap::new();
-    // (file, dispatch trait path, method, caller ID) -> caller name, for the
-    // typed dispatch-marker edges.
-    let mut dispatch_diagnostic_edges: BTreeMap<(String, String, String, String), String> =
-        BTreeMap::new();
-
+    let mut merged = FileCallMaps::default();
     for (path, facts) in facts_by_file {
         let caller_crate_root = remap
             .get(path)
             .cloned()
             .unwrap_or_else(|| crate_root_id(path));
-        let dispatch_suppressed = dispatch_suppressed_names(facts);
-        for call in &facts.call_sites {
-            let Some(simple_name) = call.callee_segments.last() else {
-                continue;
-            };
-            // Lexically-scoped block-local recall (issue #422): an in-scope
-            // block-local def shadows the flat pool for this call — a bare
-            // call in the enclosing body binds the block-local, never a
-            // same-named module-level def, and a call from any other scope
-            // never sees the block-local at all (the #413 guard, enforced by
-            // `block_local_candidates`' scope gate).
-            let block_locals = index.block_local_candidates(call, simple_name);
-            if record_block_local_call(call, &block_locals, &mut edges) {
-                continue;
-            }
-            let candidates = index.candidates(call, simple_name, &caller_crate_root);
-            let is_dispatch = call.dispatch_trait.is_some();
-            // Same-file pairs are emitted by the per-file textual pass for
-            // ordinary names; for dispatch-suppressed names that pass stays
-            // silent, so this pass emits them — dispatch sites always, and
-            // static sites in a dispatch-suppressed body too.
-            let emit_same_file = is_dispatch
-                || dispatch_suppressed
-                    .get(call.caller_id.as_str())
-                    .is_some_and(|names| names.contains(simple_name.as_str()));
-            match index.call_resolution(call, &candidates, &caller_crate_root) {
-                None => {
-                    if let Some(trait_path) = &call.dispatch_trait {
-                        record_unresolved_dispatch(
-                            path,
-                            call,
-                            trait_path,
-                            &mut dispatch_diagnostics,
-                            &mut dispatch_diagnostic_edges,
-                        );
-                    } else {
-                        record_unresolved(
-                            path,
-                            call,
-                            simple_name,
-                            &mut diagnostics,
-                            &mut diagnostic_edges,
-                        );
-                    }
-                }
-                Some(resolution) => {
-                    for candidate in &candidates {
-                        record_candidate_edge(
-                            path,
-                            call,
-                            candidate,
-                            resolution,
-                            emit_same_file,
-                            &mut edges,
-                        );
-                    }
-                }
-            }
-        }
+        merged.merge(&resolve_file_calls(&index, path, facts, &caller_crate_root));
     }
+    call_records_from_maps(repository_id, merged, facts_by_file)
+}
+
+/// The cross-file CALLS records for a tree whose per-file call maps were
+/// merged into `merged`, followed by the CONSTRUCTS (issue #443) and route
+/// (issue #445) records over `facts_by_file` (the aux-helper remapped facts,
+/// exactly as [`cross_file_call_records`] passes them).
+fn call_records_from_maps(
+    repository_id: &str,
+    merged: FileCallMaps,
+    facts_by_file: &BTreeMap<String, FileFacts>,
+) -> Vec<GraphRecord> {
+    let FileCallMaps {
+        edges,
+        diagnostics,
+        diagnostic_edges,
+        dispatch_diagnostics,
+        dispatch_diagnostic_edges,
+        same_file: _,
+    } = merged;
 
     let mut records = Vec::new();
     emit_call_edge_records(&mut records, edges);
@@ -2534,8 +2714,17 @@ pub fn cross_file_implements_records(
 /// that belong to different crate roots in one package (`src/lib.rs` +
 /// `src/bin/tool.rs`), so a lib impl of a root `T` resolves to the LIBRARY `T`
 /// and never pools with a binary crate's same-named `T`.
+/// One [`ImplTargetIndex`] entry: its `(crate_root, qualified)` key and facts.
+type ImplTargetEntry<'index, 'facts> =
+    ((&'facts str, &'facts str), &'index [&'facts ImplTargetFact]);
+
 struct ImplTargetIndex<'facts> {
     by_qualified: BTreeMap<(&'facts str, &'facts str), Vec<&'facts ImplTargetFact>>,
+    /// The `by_qualified` keys grouped by the qualified name's trailing
+    /// segment, each list in `by_qualified` order. Leaf lookups
+    /// ([`Self::with_leaf`]) run once per call site, so a scan of the whole
+    /// index there made cross-file resolution quadratic in repository size.
+    by_leaf: BTreeMap<&'facts str, Vec<(&'facts str, &'facts str)>>,
 }
 
 impl<'facts> ImplTargetIndex<'facts> {
@@ -2553,7 +2742,37 @@ impl<'facts> ImplTargetIndex<'facts> {
             candidates.sort_by(|a, b| a.id.cmp(&b.id));
             candidates.dedup_by(|a, b| a.id == b.id);
         }
-        Self { by_qualified }
+        let mut by_leaf: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for &(root, qualified) in by_qualified.keys() {
+            by_leaf
+                .entry(qualified_leaf(qualified))
+                .or_default()
+                .push((root, qualified));
+        }
+        Self {
+            by_qualified,
+            by_leaf,
+        }
+    }
+
+    /// Every `((crate_root, qualified), facts)` entry whose qualified name's
+    /// trailing segment is exactly `leaf`, in `by_qualified` iteration order.
+    ///
+    /// Equivalent to filtering `by_qualified` on
+    /// `qualified_leaf(qualified) == leaf`, without visiting the other entries.
+    fn with_leaf<'index>(
+        &'index self,
+        leaf: &str,
+    ) -> impl Iterator<Item = ImplTargetEntry<'index, 'facts>> + 'index {
+        self.by_leaf
+            .get(leaf)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| {
+                self.by_qualified
+                    .get(key)
+                    .map(|facts| (*key, facts.as_slice()))
+            })
     }
 
     /// Resolves a pending impl's trait path to a UNIQUE target, or `None` when
@@ -2773,9 +2992,20 @@ impl<'facts> ImplTargetIndex<'facts> {
         segments: &[String],
     ) -> Option<&'facts ImplTargetFact> {
         let mut matched: Vec<&ImplTargetFact> = Vec::new();
-        for ((root, qualified), facts) in &self.by_qualified {
+        // A non-empty suffix pins the trailing segment, so only that leaf's
+        // entries can match; an empty suffix matches every entry.
+        let entries: Box<dyn Iterator<Item = ImplTargetEntry<'_, 'facts>> + '_> =
+            match segments.last() {
+                Some(leaf) => Box::new(self.with_leaf(leaf)),
+                None => Box::new(
+                    self.by_qualified
+                        .iter()
+                        .map(|(key, facts)| (*key, facts.as_slice())),
+                ),
+            };
+        for ((root, qualified), facts) in entries {
             if let Some(want) = target_root
-                && *root != want
+                && root != want
             {
                 continue;
             }
@@ -2808,6 +3038,12 @@ fn is_constructible_kind(symbol_kind: &str) -> bool {
 /// `true` when `qualified`'s `::`-separated segments end with `suffix`
 /// (segment-aware suffix match), so a bare `Deal` matches `Deal` and
 /// `m::Deal`, and `m::Deal` matches `a::m::Deal` but never `mm::Deal`.
+/// The trailing `::` segment of a qualified name (the whole name when it has
+/// no `::`).
+fn qualified_leaf(qualified: &str) -> &str {
+    qualified.rsplit("::").next().unwrap_or(qualified)
+}
+
 fn qualified_ends_with(qualified: &str, suffix: &[String]) -> bool {
     let full: Vec<&str> = qualified.split("::").collect();
     if suffix.len() > full.len() {
@@ -2988,7 +3224,16 @@ pub fn label_same_file_call_resolutions(
     records: &mut [GraphRecord],
     facts_by_file: &BTreeMap<String, FileFacts>,
 ) {
-    let resolutions = same_file_call_resolutions(facts_by_file);
+    apply_same_file_call_resolutions(records, &same_file_call_resolutions(facts_by_file));
+}
+
+/// [`label_same_file_call_resolutions`] with the resolution map already
+/// computed (by [`same_file_call_resolutions`] or, in a history replay, by
+/// [`incremental::IncrementalCallResolver`]).
+pub fn apply_same_file_call_resolutions(
+    records: &mut [GraphRecord],
+    resolutions: &BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
+) {
     if resolutions.is_empty() {
         return;
     }
@@ -3051,73 +3296,15 @@ fn same_file_call_resolutions(
         &remapped
     };
     let index = DefinitionIndex::build(facts_by_file, remap.clone());
-    let mut resolutions = BTreeMap::new();
+    let mut merged = FileCallMaps::default();
     for (path, facts) in facts_by_file {
         let caller_crate_root = remap
             .get(path)
             .cloned()
             .unwrap_or_else(|| crate_root_id(path));
-        for call in &facts.call_sites {
-            let Some(simple_name) = call.callee_segments.last() else {
-                continue;
-            };
-            // Block-local defs shadow the flat pool here too (issue #422): a
-            // call the scope gate admits binds the block-local. (The per-file
-            // text pass already suppresses its own edge from the enclosing
-            // body to the shadowed same-named module-level def, so no stale
-            // pair reaches this map.)
-            let block_locals = index.block_local_candidates(call, simple_name);
-            if !block_locals.is_empty() {
-                let status = match block_locals.len() {
-                    1 => CallResolution::Resolved,
-                    _ => CallResolution::Ambiguous,
-                };
-                for definition in block_locals {
-                    if definition.repo_relative_path != *path || definition.id == call.caller_id {
-                        continue;
-                    }
-                    let entry = resolutions
-                        .entry((call.caller_id.clone(), definition.id.clone()))
-                        .or_insert((status, Vec::new()));
-                    // Prefer the strongest status when several call sites hit one pair.
-                    if status < entry.0 {
-                        entry.0 = status;
-                    }
-                    // Only `Resolved` call sites contribute spans; ambiguous
-                    // sites are dropped even when the pair later resolves via
-                    // another site (issue #462, the #233 fabrication-guard
-                    // discipline).
-                    if status == CallResolution::Resolved && !entry.1.contains(&call.span) {
-                        entry.1.push(call.span);
-                    }
-                }
-                continue;
-            }
-            let candidates = index.candidates(call, simple_name, &caller_crate_root);
-            let Some(status) = index.call_resolution(call, &candidates, &caller_crate_root) else {
-                continue;
-            };
-            for candidate in candidates {
-                if candidate.repo_relative_path != *path || candidate.id == call.caller_id {
-                    continue;
-                }
-                let entry = resolutions
-                    .entry((call.caller_id.clone(), candidate.id.clone()))
-                    .or_insert((status, Vec::new()));
-                // Prefer the strongest status when several call sites hit one pair.
-                if status < entry.0 {
-                    entry.0 = status;
-                }
-                // Only `Resolved` call sites contribute spans; ambiguous sites
-                // are dropped even when the pair later resolves via another
-                // site (issue #462, the #233 fabrication-guard discipline).
-                if status == CallResolution::Resolved && !entry.1.contains(&call.span) {
-                    entry.1.push(call.span);
-                }
-            }
-        }
+        merged.merge(&resolve_file_calls(&index, path, facts, &caller_crate_root));
     }
-    resolutions
+    merged.same_file
 }
 
 /// Records a lexically-scoped block-local call edge (issue #422), mirroring
@@ -3428,9 +3615,21 @@ struct DefinitionIndex<'facts> {
     /// [`crate_root_id`]; the aux-helper remap is still applied on top by
     /// [`Self::definition_crate_root`].
     path_crate_roots: BTreeMap<&'facts str, String>,
+    /// When set, every keyed lookup a resolution makes is recorded here, so an
+    /// incremental replay can tell which index entries a file's result
+    /// depended on ([`incremental::IncrementalCallResolver`]). `None` (the
+    /// default) records nothing.
+    reads: Option<std::cell::RefCell<BTreeSet<incremental::ReadKey>>>,
 }
 
 impl<'facts> DefinitionIndex<'facts> {
+    /// Records that the current resolution read the index entry `key`.
+    fn note_read(&self, key: impl FnOnce() -> incremental::ReadKey) {
+        if let Some(reads) = &self.reads {
+            reads.borrow_mut().insert(key());
+        }
+    }
+
     fn build(
         facts_by_file: &'facts BTreeMap<String, FileFacts>,
         aux_helper_roots: BTreeMap<String, String>,
@@ -3578,6 +3777,7 @@ impl<'facts> DefinitionIndex<'facts> {
             impl_index,
             aux_helper_roots,
             path_crate_roots,
+            reads: None,
         }
     }
 
@@ -3607,6 +3807,9 @@ impl<'facts> DefinitionIndex<'facts> {
     /// The set of trait qualified names the type `impl_type` provably implements
     /// within `crate_root` (issue #414), or `None` when no proof exists.
     fn implemented_traits(&self, crate_root: &str, impl_type: &str) -> Option<&BTreeSet<String>> {
+        self.note_read(|| {
+            incremental::ReadKey::Implemented(crate_root.to_owned(), impl_type.to_owned())
+        });
         self.implemented
             .get(&(crate_root.to_owned(), impl_type.to_owned()))
     }
@@ -3631,12 +3834,9 @@ impl<'facts> DefinitionIndex<'facts> {
         }
         // (qualified name) -> whether that name is a non-trait impl-target type.
         let mut matched: BTreeMap<&str, bool> = BTreeMap::new();
-        for ((root, qualified), facts) in &self.impl_index.by_qualified {
-            if *root != crate_root {
-                continue;
-            }
-            let def_leaf = qualified.rsplit("::").next().unwrap_or(qualified);
-            if def_leaf != leaf {
+        self.note_read(|| incremental::ReadKey::ImplLeaf(leaf.to_owned()));
+        for ((root, qualified), facts) in self.impl_index.with_leaf(leaf) {
+            if root != crate_root {
                 continue;
             }
             if !facts
@@ -3682,12 +3882,9 @@ impl<'facts> DefinitionIndex<'facts> {
             return None;
         }
         let mut matched: Option<&str> = None;
-        for ((root, qualified), facts) in &self.impl_index.by_qualified {
-            if *root != crate_root {
-                continue;
-            }
-            let def_leaf = qualified.rsplit("::").next().unwrap_or(qualified);
-            if def_leaf != leaf {
+        self.note_read(|| incremental::ReadKey::ImplLeaf(leaf.to_owned()));
+        for ((root, qualified), facts) in self.impl_index.with_leaf(leaf) {
+            if root != crate_root {
                 continue;
             }
             if !facts.iter().any(|fact| fact.symbol_kind == "trait") {
@@ -3738,6 +3935,7 @@ impl<'facts> DefinitionIndex<'facts> {
             return Vec::new();
         };
         let mut implementors: BTreeSet<&str> = BTreeSet::new();
+        self.note_read(|| incremental::ReadKey::ImplementedRoot(caller_crate_root.to_owned()));
         for ((root, impl_type), traits) in &self.implemented {
             if root == caller_crate_root && traits.contains(&trait_qualified) {
                 implementors.insert(impl_type.as_str());
@@ -3842,6 +4040,7 @@ impl<'facts> DefinitionIndex<'facts> {
         if call.call_kind != CallKind::Direct {
             return Vec::new();
         }
+        self.note_read(|| incremental::ReadKey::BlockLocal(simple_name.to_owned()));
         let Some(pool) = self.block_locals_by_name.get(simple_name) else {
             return Vec::new();
         };
@@ -3948,6 +4147,7 @@ impl<'facts> DefinitionIndex<'facts> {
         simple_name: &str,
         caller_crate_root: &str,
     ) -> Vec<&'facts DefinitionFact> {
+        self.note_read(|| incremental::ReadKey::Pool(simple_name.to_owned()));
         let Some(pool) = self.by_simple_name.get(simple_name) else {
             return Vec::new();
         };
@@ -4065,6 +4265,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     }
                     CallPathRoot::Leading(name) => {
                         let normalized = name.replace('-', "_");
+                        self.note_read(|| incremental::ReadKey::CrateName(normalized.clone()));
                         match self.crate_name_roots.get(&normalized) {
                             Some(Some(root)) => (Some(root.as_str()), &call.callee_segments[1..]),
                             _ => (Some(caller_crate_root), call.callee_segments.as_slice()),
@@ -5349,6 +5550,46 @@ mod tests {
             module_path: module.iter().map(|s| (*s).to_owned()).collect(),
             symbol_kind: kind.to_owned(),
         }
+    }
+
+    /// The leaf index is a pure accelerator: for every leaf it must yield
+    /// exactly the `by_qualified` entries a full filtered scan would, in the
+    /// same order (resolution picks by uniqueness and iteration order).
+    #[test]
+    fn impl_target_leaf_index_matches_a_full_filtered_scan() {
+        let mut facts_by_file = BTreeMap::new();
+        facts_by_file.insert(
+            "src/lib.rs".to_owned(),
+            FileFacts {
+                impl_targets: vec![
+                    impl_target("t1", "Store", &[], "struct"),
+                    impl_target("t2", "a::Store", &["a"], "trait"),
+                    impl_target("t3", "a::b::Store", &["a", "b"], "enum"),
+                    impl_target("t4", "a::Other", &["a"], "struct"),
+                    impl_target_in("t5", "Store", &[], "struct", "bin/tool"),
+                    // Same qualified name twice: one entry, deduped facts.
+                    impl_target("t1", "Store", &[], "struct"),
+                ],
+                ..FileFacts::default()
+            },
+        );
+        let index = ImplTargetIndex::build(&facts_by_file);
+        for leaf in ["Store", "Other", "Missing", ""] {
+            let fast: Vec<_> = index
+                .with_leaf(leaf)
+                .map(|(key, facts)| (key, facts.iter().map(|f| f.id.clone()).collect::<Vec<_>>()))
+                .collect();
+            let slow: Vec<_> = index
+                .by_qualified
+                .iter()
+                .filter(|((_, qualified), _)| qualified_leaf(qualified) == leaf)
+                .map(|(key, facts)| (*key, facts.iter().map(|f| f.id.clone()).collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(fast, slow, "leaf {leaf:?}");
+        }
+        assert_eq!(index.with_leaf("Store").count(), 4);
+        assert_eq!(qualified_leaf("a::b::Store"), "Store");
+        assert_eq!(qualified_leaf("Store"), "Store");
     }
 
     fn pending_impl(source_id: &str, trait_path: &str, module: &[&str]) -> PendingImplFact {

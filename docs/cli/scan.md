@@ -114,6 +114,47 @@ appear in `skipped_by_extension`, so coverage percentages are not diluted:
 A file tracked under `target/` is excluded exactly like an untracked one: it
 never enters `files_walked` or the skip tally, and never becomes a graph node.
 
+### Operator scan scope (`[scan] include` / `exclude`)
+
+`egregore.toml` can pin which tracked paths are in scope. A repository often
+tracks source that is not the project: toy fixture crates, evaluation corpora
+that copy real modules, vendored trees. Indexed, they double symbol hits and add
+fake entry points (dogfooding this repository found 15 in `query orient`).
+
+```toml
+[scan]
+exclude = ["tests/fixtures/**", "corpus/**"]
+```
+
+* Patterns are globs over the repo-relative, `/`-separated path. `*` and `?`
+  never cross a `/`; `**` matches any number of directories. They are validated
+  when the config loads: an invalid glob fails with `config_invalid`.
+* A path is in scope when it matches some `include` pattern (or no `include` is
+  pinned) and no `exclude` pattern. Exclude wins. `include = []` admits nothing.
+* An out-of-scope path is excluded exactly like `target/`: never walked, never
+  counted in `files_walked` or `skipped_by_extension`, never a graph node. Cargo
+  manifests follow the same rule, so an excluded fixture crate's `Cargo.toml`
+  attributes nothing and declares no dependencies.
+* The same scope prunes `eg scan-history`'s replayed trees, `eg refresh`,
+  `eg init`, `eg verify-scan` and the incremental cache, so a store built from
+  any of them agrees on the file set. When the scope actually left a path
+  out, a source-walking command says
+  `note: scan scope from <config> left paths out: include=… exclude=…` once on
+  stderr, so a scoped graph is never mistaken for a full one. A scope that
+  matched nothing in the scanned tree stays silent.
+* The scope comes from the `egregore.toml` discovered from the working
+  directory, like every other config pin, not from the scanned repository.
+* Honest limits: `Change` records in `scan-history` still describe every path a
+  commit touched (they record the commit, not extracted source), so `churn` and
+  `coupling` can still name out-of-scope files. The freshness dirty probe is not
+  scoped: an edit under an excluded path reads `stale_dirty`, the conservative
+  direction. Changing the scope does not rewrite an existing store: records
+  already ingested (in particular replayed history) keep the old file set, so
+  after changing the scope, re-run `eg init` into a fresh `--data-dir`.
+
+Pinned by `tests/integration/scan_scope.rs` (scan, include-only, history replay,
+invalid glob) and `scan_scope::tests` (glob semantics).
+
 ### Skipped source files
 
 A file in an indexed language that cannot be extracted is SKIPPED, never an

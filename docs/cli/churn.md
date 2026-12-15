@@ -10,8 +10,8 @@ slice). The complexity half is now available independently:
 [`eg query complexity`](complexity.md) (issue #162) ranks Rust callable
 symbols by deterministic structural complexity (`1 + decision points` in the
 item's own body) — a source-derived code fact, never agent confidence.
-Multiplying the two into one fused churn×complexity hotspot score remains out
-of scope; both multiplicands are queryable, the fusion is not. Every row is a stable, citable graph handle an agent can pivot on with
+The fused score, at symbol granularity, is
+[`eg query hotspots`](hotspots.md). Every row is a stable, citable graph handle an agent can pivot on with
 `eg query file`, `eg query change-impact`, `eg query failures`, or
 `eg query subsystem` — something raw `git log` shell-mining cannot offer.
 

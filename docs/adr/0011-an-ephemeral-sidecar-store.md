@@ -1,4 +1,4 @@
-# ADR 0013: An Ephemeral Sidecar Store Beside the Graph
+# ADR 0014: An Ephemeral Sidecar Store Beside the Graph
 
 ## Status
 

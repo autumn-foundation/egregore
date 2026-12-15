@@ -1007,11 +1007,225 @@ pub fn cold_refresh_stale_tombstones(
         .collect()
 }
 
+/// Tombstones for the HEAD-stamped history records a working tree no longer
+/// has.
+///
+/// The HEAD-anchored view reads a record's history version stamped at the
+/// repository's HEAD commit. When a commit adds a symbol (or a file) and an
+/// uncommitted edit removes it again, the history replay still stamps it at
+/// HEAD, and the working-tree scan has nothing to retire it with: the file
+/// cache never held it, and a cold refresh only diffs unstamped records. The
+/// symbol then answered as live although the working tree no longer has it.
+///
+/// `head_state` is a replay of the HEAD commit alone (one commit: the same
+/// records, under the same stable IDs, that the stored history holds at
+/// HEAD, at the memory cost of one tree scan; see [`replay_head_state`]).
+/// This retires every record of it of a kind the working-tree scan emits
+/// ([`crate::ir::NodeKind::is_working_tree_scan_kind`]; an edge needs both
+/// endpoints to be such nodes) that `refreshed` no longer contains. The
+/// tombstone is a current-state retirement only: commit-pinned reads
+/// (`--at`, `--as-of`, `--all-history`) keep every history version, because
+/// a tombstone never suppresses a temporal record there. History-only records
+/// (`Commit`, `Change`, the replay tip) and the `Repository` node are never
+/// touched.
+///
+/// A record retired by an earlier refresh is retired again: the catch-up
+/// that just stamped it at the new HEAD is a newer write than that
+/// tombstone. Callers write the tombstones after the history batch, in the
+/// tree batch, so they are the newest write.
+#[must_use]
+pub fn head_stale_tombstones(
+    head_state: &[GraphRecord],
+    refreshed: &[GraphRecord],
+    transaction_time: &str,
+) -> Vec<GraphRecord> {
+    use crate::ir::NodeKind;
+    use std::collections::HashMap;
+
+    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
+    let node_kinds: HashMap<&str, NodeKind> = head_state
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Node { id, kind, .. } => Some((id.as_str(), *kind)),
+            _ => None,
+        })
+        .collect();
+    let tree_shaped = |id: &str| {
+        node_kinds
+            .get(id)
+            .is_some_and(|kind| kind.is_working_tree_scan_kind())
+    };
+    let stale: BTreeSet<&str> = head_state
+        .iter()
+        .filter(|record| match record {
+            GraphRecord::Node { kind, .. } => {
+                *kind != NodeKind::Repository && kind.is_working_tree_scan_kind()
+            }
+            GraphRecord::Edge { source, target, .. } => tree_shaped(source) && tree_shaped(target),
+            GraphRecord::Tombstone { .. } => false,
+        })
+        .map(GraphRecord::id)
+        .filter(|id| id.starts_with("codegraph:") && !refreshed_ids.contains(id))
+        .collect();
+    stale
+        .into_iter()
+        .map(|deleted_id| GraphRecord::Tombstone {
+            id: stable_id(&["tombstone", "head-stale", deleted_id, transaction_time]),
+            schema_version: SCHEMA_VERSION,
+            deleted_id: deleted_id.to_owned(),
+            summary: format!(
+                "Retired {deleted_id}: stamped at HEAD by history replay, absent from the working tree"
+            ),
+            producer: None,
+        })
+        .collect()
+}
+
+/// Replays the HEAD commit alone: the records the stored history holds at
+/// HEAD, for [`head_stale_tombstones`]. One commit, so its memory is one
+/// tree scan's, never the history's.
+///
+/// # Errors
+///
+/// Returns an error when the repository has no commit or Git fails.
+pub fn replay_head_state(
+    repo_path: &Path,
+    repo_id_override: Option<&str>,
+) -> anyhow::Result<Vec<GraphRecord>> {
+    let graph = crate::history::scan_repository_history_with_window(
+        repo_path,
+        repo_id_override,
+        &crate::history::HistoryWindow::Count { max_commits: 1 },
+    )?;
+    Ok(graph.records().to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{UNREADABLE_SOURCE_CACHE_HASH, file_hash, scan_repository_incremental_at};
     use crate::fs::SourceFile;
     use crate::ir::{GraphRecord, NodeKind, stable_id};
+
+    /// The HEAD-stale diff retires exactly the tree-shaped records of the
+    /// HEAD replay that the working tree no longer has: never a history-only
+    /// record (`Commit` and its edges), never the `Repository` node, never a
+    /// record the tree re-produced.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn head_stale_retires_only_tree_shaped_head_records_the_tree_lacks() {
+        use crate::ir::EdgeLabel;
+        use std::collections::BTreeSet;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn keep() {}\n").unwrap();
+        std::fs::write(root.join("src/gone.rs"), "pub fn gone() {}\n").unwrap();
+        let at_head = crate::scan_repository(&root)
+            .expect("scan")
+            .records()
+            .to_vec();
+        let repo_id = at_head
+            .iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    GraphRecord::Node {
+                        kind: NodeKind::Repository,
+                        ..
+                    }
+                )
+            })
+            .map(|r| r.id().to_owned())
+            .unwrap();
+        let symbol_id = |name: &str| {
+            at_head
+                .iter()
+                .find(|r| matches!(r, GraphRecord::Node { name: Some(n), kind: NodeKind::Symbol, .. } if n == name))
+                .map(|r| r.id().to_owned())
+                .unwrap()
+        };
+        let gone = symbol_id("gone::gone");
+        let keep = symbol_id("keep");
+        let gone_file = at_head
+            .iter()
+            .find(|r| matches!(r, GraphRecord::Node { kind: NodeKind::File, repo_relative_path: Some(p), .. } if p == "src/gone.rs"))
+            .map(|r| r.id().to_owned())
+            .unwrap();
+
+        // The HEAD replay: every tree record, plus a Commit node and its
+        // CHANGED_IN edge (history-only).
+        let mut head_state = at_head.clone();
+        let commit = GraphRecord::node(
+            crate::ir::stable_id(&["node", "commit", "h"]),
+            NodeKind::Commit,
+            None,
+            None,
+            None,
+            "Commit".to_owned(),
+        );
+        let changed_in = GraphRecord::edge(
+            EdgeLabel::ChangedIn,
+            gone.clone(),
+            commit.id().to_owned(),
+            None,
+            "changed".to_owned(),
+        );
+        head_state.push(commit.clone());
+        head_state.push(changed_in.clone());
+
+        // The working tree deleted `src/gone.rs`.
+        let refreshed: Vec<GraphRecord> = at_head
+            .iter()
+            .filter(|r| match r {
+                GraphRecord::Node {
+                    repo_relative_path, ..
+                } => repo_relative_path.as_deref() != Some("src/gone.rs"),
+                GraphRecord::Edge { source, target, .. } => {
+                    *source != gone && *target != gone && *target != gone_file
+                }
+                GraphRecord::Tombstone { .. } => true,
+            })
+            .cloned()
+            .collect();
+        let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
+
+        let retired: BTreeSet<String> =
+            super::head_stale_tombstones(&head_state, &refreshed, "2026-02-01T00:00:00Z")
+                .iter()
+                .map(|t| match t {
+                    GraphRecord::Tombstone { deleted_id, .. } => deleted_id.clone(),
+                    other => panic!("expected tombstones only, got {other:?}"),
+                })
+                .collect();
+
+        assert!(
+            retired.contains(&gone),
+            "stale HEAD symbol retired: {retired:?}"
+        );
+        assert!(retired.contains(&gone_file), "stale HEAD file retired");
+        assert!(
+            at_head
+                .iter()
+                .filter(|r| matches!(r, GraphRecord::Edge { target, .. } if *target == gone))
+                .all(|edge| retired.contains(edge.id())),
+            "edges into the stale symbol retired too"
+        );
+        assert!(!retired.contains(&keep), "re-produced symbol kept");
+        assert!(!retired.contains(&repo_id), "Repository never retired");
+        assert!(!retired.contains(commit.id()), "Commit is history-only");
+        assert!(
+            !retired.contains(changed_in.id()),
+            "CHANGED_IN is history-only"
+        );
+        assert!(
+            retired
+                .iter()
+                .all(|id| !refreshed_ids.contains(id.as_str())),
+            "never a record the tree re-produced"
+        );
+        // A clean tree (the tree equals HEAD) retires nothing.
+        assert!(super::head_stale_tombstones(&head_state, &at_head, "t").is_empty());
+    }
 
     /// The cold-refresh diff retires exactly the stale working-tree records of
     /// THIS repository: never a history version, never another repository's

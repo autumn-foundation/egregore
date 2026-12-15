@@ -27,6 +27,14 @@ the working tree's span, not the committed one. (Before PR #602 the tree went
 first, and a dirty tree answered the commit.) `eg refresh` catches history up
 in the same order.
 
+On a dirty tree the tree batch also retires what the working tree removed
+since HEAD: a symbol or file the HEAD commit has but an uncommitted edit
+deleted would otherwise answer as live from its HEAD-stamped history
+version. `init` tombstones those records (current state only: `--at`,
+`--as-of` and `--all-history` still read the commit), so `query symbol`
+shows them as `status: deleted`. See "Committed, then deleted before the
+refresh" in [`refresh.md`](refresh.md). The manual sequence has no such step.
+
 Intermediate graph JSONL lives in a system temporary directory, never in
 the repository being bootstrapped. `init` is fully offline except for the
 one-time embedding-model download (cached afterward by the embeddings

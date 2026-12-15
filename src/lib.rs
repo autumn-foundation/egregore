@@ -13,6 +13,8 @@ pub mod antigravity;
 /// Criterion benchmark capture as verification-domain `BenchmarkRun` records
 /// (issue #237).
 pub mod bench_capture;
+/// Quiet exit when a downstream reader closes stdout early (`eg … | head`).
+pub mod broken_pipe;
 /// Evidence bundle export, verification, and inspection (issue #68).
 pub mod bundle;
 /// Citation-completeness audit over public query workflows (issue #65).
@@ -145,6 +147,8 @@ pub mod repair;
 pub mod repo_evict;
 /// Standing citable review-coverage gate over merged PRs (issue #339).
 pub mod review_coverage;
+/// Operator scan scope from `egregore.toml` `[scan] include`/`exclude`.
+pub mod scan_scope;
 /// Commit-time schema-constraint evaluation and declaration (issue #486).
 pub mod schema_constraints;
 /// JSON Schema (draft 2020-12) export for persisted record contracts (issue #226).

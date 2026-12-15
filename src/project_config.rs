@@ -122,10 +122,9 @@ pub struct EmbeddingsConfig {
 /// The include/exclude arrays are presence-tracked (`None` when the key is
 /// absent, `Some` — even an empty vec — when pinned) so `eg config show`
 /// reports the source honestly: an explicitly set-but-empty array is a
-/// config pin, not a default. The scope pins are reserved for the issue #99
-/// scoping engine; pinned here so the values are version-controlled,
-/// reported by `eg config show`, and fail loudly on typos — but not yet
-/// consumed by `eg scan`, which warns when they are set.
+/// config pin, not a default. The scope pins are globs over repo-relative
+/// paths, validated at load (an invalid glob fails loudly) and consumed by
+/// every source enumeration through [`crate::scan_scope`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanConfig {
     /// Scan-scope include patterns (`None` when the key is absent).
@@ -298,6 +297,7 @@ pub fn load_config_file(path: &Path) -> Result<ProjectConfig, ConfigLoadError> {
             if let Some(stamp) = &transaction_time {
                 validate_transaction_time(stamp, path)?;
             }
+            validate_scope_patterns(include.as_deref(), exclude.as_deref(), path)?;
             ScanConfig {
                 include,
                 exclude,
@@ -460,6 +460,23 @@ fn get_string_array(
 
 /// A pinned `scan.transaction_time` must be RFC 3339 so the scan entry point
 /// can stamp it verbatim.
+/// Fails the config on a `scan.include`/`scan.exclude` pattern that is not a
+/// valid glob, naming the key and the pattern.
+fn validate_scope_patterns(
+    include: Option<&[String]>,
+    exclude: Option<&[String]>,
+    path: &Path,
+) -> Result<(), ConfigLoadError> {
+    for (key, patterns) in [("include", include), ("exclude", exclude)] {
+        if let Some(patterns) = patterns {
+            crate::scan_scope::validate_patterns(patterns).map_err(|error| {
+                ConfigLoadError::schema(path, format!("config key `scan.{key}`: {error}"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_transaction_time(stamp: &str, path: &Path) -> Result<(), ConfigLoadError> {
     if chrono::DateTime::parse_from_rfc3339(stamp).is_err() {
         return Err(ConfigLoadError::schema(

@@ -210,7 +210,7 @@ different ID before and after the bump. The change is not confined to the
 prefix: a record whose identity preimage holds another record's ID (an edge's
 endpoints, a symbol's repository) gets a different hash suffix too, so only
 root records such as `Repository` can be matched across a bump by suffix
-(ADR 0013 measured 1 of 32,605 records).
+(ADR 0014 measured 1 of 32,605 records).
 
 That has one operator-visible consequence:
 
@@ -235,7 +235,7 @@ That has one operator-visible consequence:
   links into code do not survive:** a link targets a `codegraph:v<N>:` ID that
   the rebuilt store no longer holds, and `eg audit evidence-links` reports it
   broken. Nothing maps the old target to the new one without re-extraction. See
-  [ADR 0013](../adr/0013-codegraph-id-prefix-epoch.md) (Proposed) for the
+  [ADR 0014](../adr/0014-codegraph-id-prefix-epoch.md) (Proposed) for the
   measured cost and the proposed identity epoch.
 
 - **The incremental cache invalidates itself.** `CACHE_SCHEMA_VERSION` bumps in

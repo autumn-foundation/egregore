@@ -281,6 +281,7 @@ fn every_shipped_tool_has_a_published_schema() {
             "blast_radius",
             "browse_nodes",
             "node_neighbors",
+            "hot_paths",
             "record_failure",
             "record_decision"
         ],
@@ -357,6 +358,75 @@ fn node_neighbors_success_conforms_to_published_schema() {
     assert_valid(&schema, &payload, "node_neighbors success");
     let missing = aletheia_egregore::explore::node_neighbors(&records, "no-such-id", None);
     assert_valid(&error_schema(), &missing, "node_neighbors no_match");
+}
+
+/// Two hours of one span signature, as `span-rollup/1` records.
+fn span_records() -> Vec<GraphRecord> {
+    let mut text = String::new();
+    for (hour, errors) in [("2026-12-13T22:00:00Z", 1), ("2026-12-13T23:00:00Z", 0)] {
+        let line = serde_json::json!({
+            "format": "span-rollup/1", "service": "app", "name": "work",
+            "code": {"path": "src/lib.rs", "line": 2}, "hour": hour,
+            "count": 10, "errors": errors, "p50_us": 4, "p95_us": 900, "max_us": 900,
+            "histogram": {"base_us": 1, "counts": [[2, 9], [9, 1]]},
+        });
+        text.push_str(&line.to_string());
+        text.push('\n');
+    }
+    aletheia_egregore::feed_formats::import_span_rollups(&text, "")
+        .expect("valid rollups")
+        .records()
+        .to_vec()
+}
+
+#[test]
+fn hot_paths_success_and_errors_conform_to_published_schemas() {
+    use aletheia_egregore::mcp::{HotPathsArgs, tool_hot_paths_from_records};
+    let records = span_records();
+    let mut payload = tool_hot_paths_from_records(&records, &HotPathsArgs::default());
+    assert_eq!(payload["ok"], Value::from(true), "{payload}");
+    assert_eq!(payload["mode"], "window");
+    assert_eq!(payload["rows"][0]["stats"]["count"], 20);
+    stamp_freshness_on_payload(&mut payload, &records, Path::new("."), None);
+    let schema = response_schema("hot_paths").expect("schema must exist");
+    assert_valid(&schema, &payload, "hot_paths success");
+    for (args, code) in [
+        (
+            HotPathsArgs {
+                sort: Some(String::from("slowest")),
+                ..HotPathsArgs::default()
+            },
+            "invalid_sort",
+        ),
+        (
+            HotPathsArgs {
+                range: Some(String::from("abc")),
+                ..HotPathsArgs::default()
+            },
+            "malformed_range",
+        ),
+        (
+            HotPathsArgs {
+                limit: Some(0),
+                ..HotPathsArgs::default()
+            },
+            "invalid_limit",
+        ),
+        (
+            HotPathsArgs {
+                hours: Some(u64::MAX),
+                ..HotPathsArgs::default()
+            },
+            "invalid_hours",
+        ),
+    ] {
+        let error = tool_hot_paths_from_records(&records, &args);
+        assert_eq!(error["error"]["code"], code, "{error}");
+        assert_valid(&error_schema(), &error, code);
+    }
+    let none = tool_hot_paths_from_records(&fixture_records(), &HotPathsArgs::default());
+    assert_eq!(none["error"]["code"], "no_spans", "{none}");
+    assert_valid(&error_schema(), &none, "no_spans");
 }
 
 #[test]

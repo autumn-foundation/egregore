@@ -13,4 +13,5 @@ Use filenames like `0001-standalone-repo.md`.
 - [0010: Every CI Job Is a `cargo xtask` Task Written with smop](0010-ci-runs-cargo-xtask.md)
 - [0011: An Ephemeral Sidecar Store Beside the Graph](0011-an-ephemeral-sidecar-store.md)
 - [0012: Auto-Refresh Is a Polling `eg refresh --watch`](0012-auto-refresh.md)
-- [0013: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version](0013-codegraph-id-prefix-epoch.md) (Proposed)
+- [0013: Unit-Cached History Replay](0013-unit-cached-history-replay.md)
+- [0014: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version](0014-codegraph-id-prefix-epoch.md) (Proposed)

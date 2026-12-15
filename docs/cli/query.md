@@ -77,6 +77,8 @@ eg query clones           --graph <PATH>    [--repo <SELECTOR>] [--min-size N] [
 eg query clones           --data-dir <DIR>  [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
 eg query complexity       --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query complexity       --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
+eg query hotspots         --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
+eg query hotspots         --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query conflicts <SCOPE> --data-dir <DIR> [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query producer-drift   --graph <PATH>   [--repo <SELECTOR>] [--format json|text]
@@ -265,6 +267,11 @@ Evidence-backed audit subcommands have their own pages:
   highest first, for hotspot triage. A source-derived code fact, never agent
   confidence; the complexity half of the CodeScene-style hotspot pair whose
   other half is churn ([complexity.md](complexity.md), issue #162).
+- `eg query hotspots` — the **churn x complexity fusion** at symbol
+  granularity: over a `scan-history` store, each live Rust callable scores
+  the commits that changed its body times its complexity at the newest
+  indexed commit, with the complexity it was introduced at and the growth
+  since. Unchanged and deleted code never ranks ([hotspots.md](hotspots.md)).
 - `eg query conflicts` — surface **recorded contradicting observations on a
   shared code target**: the pairs of agent claims, verification executions,
   and user-context records joined by `CONTRADICTS` edges within a symbol /
@@ -459,6 +466,7 @@ ingested store, no project config. See [query-lanes.md](query-lanes.md).
 | `0` | At least one result was found and printed. |
 | `1` | An error occurred (missing file, malformed JSONL, ambiguous commit prefix, unknown/ambiguous repository selector, ambiguous unscoped repository collision). A single-line message is written to stderr. No partial JSON appears on stdout. |
 | `2` | No match found. A single-line message is written to stderr. Stdout is empty. (Exception: `eg query resolve` reports a dangling handle as a structured `dangling_handle` JSON envelope on stdout — see the read-back citation contract below.) |
+| `141` | Stdout's reader closed early (`eg query … \| head`). Nothing is written to stderr; the rows the reader took were already printed. Applies to every `eg`/`egregore` command (`src/broken_pipe.rs`). |
 
 ## Read-back citation contract (`eg query resolve`, issue #160)
 
@@ -886,7 +894,7 @@ shipped lanes and is deliberately out of scope here.
 ### Relationship to the older `trust_class` field
 
 Some lanes (`eg query memory`, `eg query sessions`, `eg query
-transaction-time`, `eg query error-context`, and the subsystem `log_signatures`
+symbol --tx-as-of`, `eg query error-context`, and the subsystem `log_signatures`
 rows) already emit a `trust_class` field. That one is a **static, kind-only** bucket and is
 unchanged. `trust` is the **derived** per-row class described above; where the
 two overlap they agree, modulo two deliberate refinements:

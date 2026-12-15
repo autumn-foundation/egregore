@@ -82,7 +82,7 @@ payload:
 | `changed_symbols`      | One row per intersected symbol: `record_id`, `trust`, `name`, `path`, `span`. |
 | `unindexed`            | Changed paths with no `File` record: `path`, `status`, `renamed_from`. |
 | `source_facts`         | Code-graph source facts merged across the working set (identity, kind, path, span only — never source bodies). |
-| `prior_failures`       | One aggregated failure-history traversal (`target_kind: "working_set"`): `runtime_failures` (verification domain) vs `agent_failures` (agent-authored `Failure` claims), plus machine-readable `diagnostics`. Redaction-safe rows identical to `eg failure-history`. |
+| `prior_failures`       | One aggregated failure-history traversal (`target_kind: "working_set"`): `runtime_failures` (verification domain) vs `agent_failures` (agent-authored `Failure` claims), plus machine-readable `diagnostics`. Redaction-safe rows identical to `eg query failures`. |
 | `observations`         | Agent-authored observations linked to the working set (provenance attached; never source truth). |
 | `decisions`            | Agent-authored decisions, split out from observations. |
 | `in_flight_tasks`      | Project/PR records touching the files, filtered to non-terminal status (`open`, `in_progress`, `blocked`, `unknown` for tasks; `open` for issues/PRs). Terminal records (`closed_completed`, `closed_dropped`, `closed`, `merged`) are excluded. |
