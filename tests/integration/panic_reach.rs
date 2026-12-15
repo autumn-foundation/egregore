@@ -606,3 +606,23 @@ fn an_older_edge_written_after_the_head_edge_does_not_hide_the_call() {
     assert_eq!(names(&report), ["entry"], "{report:#?}");
     assert_eq!(report.rows[0].nearest_hop, 1);
 }
+
+#[test]
+fn methods_of_generic_public_types_are_entry_points() {
+    // The extractor names these methods `impl<T> Gate<T>::open`; the owner
+    // must still resolve to the public `Gate`.
+    let dir = fixture_repo(&[
+        ("src/lib.rs", "pub mod api;\n"),
+        (
+            "src/api.rs",
+            "pub struct Gate<T>(pub T);\n\nimpl<T: Clone> Gate<T> {\n    pub fn open(&self) -> u8 {\n        panic!(\"boom\")\n    }\n}\n",
+        ),
+    ]);
+    let records = scan(dir.path());
+    let report = run(&records, &PanicReachOptions::default());
+    assert_eq!(report.entry_point_count, 1);
+    let row = &report.rows[0];
+    assert_eq!(row.entry_basis, "public_method");
+    assert_eq!(row.api_path, "api::Gate::open");
+    assert_eq!(row.nearest_site.category, "panic");
+}
