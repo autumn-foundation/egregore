@@ -160,10 +160,15 @@ use crate::{
 /// bump 11 -> 12 changes every `codegraph:v<N>:` record ID prefix, so a cache
 /// holding v11 IDs would replay records whose endpoints no longer match
 /// freshly-minted v12 ones.
+/// 32 -> 33: Warden redaction fix for HTTP-header and URL-query credentials
+/// (`x-api-key: <v>`, `Authorization: Basic <v>`, `?access_token=<v>`). The
+/// `api_token` detector now masks those values in symbol summaries,
+/// signatures and docs, so a cache written before the fix would replay the raw
+/// credential for a source file whose bytes did not change; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 32;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 33;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
