@@ -1486,3 +1486,43 @@ fn a_range_over_repositories_sharing_shas_keeps_each_whole_range() {
     );
     assert_eq!(stamped(&built), stamped(&full));
 }
+
+/// Codex review on upstream PR 625 (P2): a record another producer stamped
+/// with a chain commit (a semantic-drift measurement) is stored once and
+/// never copied. A targeted read keeps it even at a commit it does not
+/// select, as the full rebuild does, so `deltas` still tells a measured
+/// store from an unmeasured one; a `--max-commits` window still drops it.
+#[test]
+fn a_targeted_read_keeps_other_producers_records_outside_its_commits() {
+    let commits = history(REPO, &sample_trees());
+    let mut records = encoded(&commits);
+    let first = commits[0].sha.clone();
+    let last = commits[commits.len() - 1].sha.clone();
+    let drift = GraphRecord::node(
+        "semantic_drift:v1:a".to_owned(),
+        NodeKind::SemanticDrift,
+        None,
+        None,
+        Some("a".to_owned()),
+        "drift of a".to_owned(),
+    )
+    .with_temporal(temporal(&first, None, 0));
+    records.push(drift.clone());
+    let has_drift = |view: HistoryView| {
+        materialize_view_in_file_order(records.clone(), &view)
+            .iter()
+            .any(|record| record == &drift)
+    };
+    let window = |commits| {
+        HistoryView::Window(HistoryWindow {
+            commits,
+            classes: None,
+        })
+    };
+    assert!(has_drift(window(CommitFilter::Pinned(vec![last.clone()]))));
+    assert!(has_drift(window(CommitFilter::Range {
+        base: last.clone(),
+        head: last,
+    })));
+    assert!(!has_drift(window(CommitFilter::Latest(1))));
+}

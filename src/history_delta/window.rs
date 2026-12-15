@@ -188,10 +188,14 @@ impl ResolvedWindow<'_> {
         }
     }
 
-    /// Whether the record of `kind` stamped with `commit` survives the
-    /// window when it is not routed through a selected node.
-    pub fn keeps_unrouted(&self, kind: RecordKind, commit: Option<&str>) -> bool {
-        self.kept_off_window(kind) || commit.is_none_or(|sha| !self.unselected.contains(sha))
+    /// Whether a record stamped with `commit` survives the
+    /// window when it is not routed through a selected node. A targeted read
+    /// keeps every such record: each is stored once, never copied, and a lane
+    /// reads store-wide facts from them (`deltas` tells a store with no
+    /// semantic-drift measurements from one with none in the range), then
+    /// filters rows to its own commits.
+    pub fn keeps_unrouted(&self, commit: Option<&str>) -> bool {
+        self.keep_topology || commit.is_none_or(|sha| !self.unselected.contains(sha))
     }
 
     /// Whether a targeted read keeps records of `kind` at commits it does not

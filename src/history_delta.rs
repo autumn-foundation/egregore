@@ -1058,9 +1058,9 @@ fn plan_placements<R: ChainRecord>(
         .enumerate()
         .map(|(index, tags)| {
             if !chains.is_routed[index] {
-                let kept = window.as_ref().is_none_or(|window| {
-                    window.keeps_unrouted(records[index].record_kind(), records[index].commit_sha())
-                });
+                let kept = window
+                    .as_ref()
+                    .is_none_or(|window| window.keeps_unrouted(records[index].commit_sha()));
                 if kept {
                     Placement::Stored
                 } else {
