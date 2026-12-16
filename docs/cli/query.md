@@ -81,6 +81,8 @@ eg query hotspots         --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--f
 eg query hotspots         --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query unsafe-reach     --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query conflicts <SCOPE> --data-dir <DIR> [--repo <SELECTOR>] [--include-resolved] [--format json|text]
 eg query producer-drift   --graph <PATH>   [--repo <SELECTOR>] [--format json|text]
@@ -279,6 +281,11 @@ Evidence-backed audit subcommands have their own pages:
   (#210) inventories with the public API surface (#213) through outbound
   resolved `CALLS` edges, with the nearest site and a witness call chain per
   entry point ([panic-reach.md](panic-reach.md)).
+- `eg query unsafe-reach` — rank **public entry points by the `unsafe` code
+  they can reach, safe wrappers first**: joins the unsafe-site inventory
+  (#222) with the public API surface (#213) through the same walk as
+  `panic-reach`, labelling each row `safe_wrapper` or `unsafe_api`
+  ([unsafe-reach.md](unsafe-reach.md)).
 - `eg query conflicts` — surface **recorded contradicting observations on a
   shared code target**: the pairs of agent claims, verification executions,
   and user-context records joined by `CONTRADICTS` edges within a symbol /
