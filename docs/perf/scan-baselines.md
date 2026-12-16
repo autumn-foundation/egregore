@@ -347,3 +347,28 @@ of the body's token set), `Graph::to_jsonl` 6.6%, `cross_file_call_records`
 6.3%. `emit_reference_edges` still probes every (body, definition) pair of a
 file, about 1.35 M pairs here, and re-splits each path-qualified definition
 name into identifier runs once per pair.
+
+## `eg scan`: after: key the same-file reference pass by first identifier run
+
+Same harness, machine and session. `DefinitionKeys` splits each definition
+name into identifier runs once per file and indexes the definitions by their
+first run. A definition can only match a body whose token set holds every one
+of its runs, so a body probes only the definitions keyed by its own tokens
+(or, when it has more distinct tokens than the file has definitions, filters
+the definitions by key), in ascending `definitions` order, so edges are pushed
+in exactly the order of the full scan. Names with no identifier run (empty,
+symbol-only, non-ASCII-only) are always probed. A test
+(`keyed_reference_edges_match_the_unkeyed_scan`) checks record-for-record,
+push-order equality against the full scan on 600 random files.
+
+| Workload | Ir before | Ir after | Δ Ir | graph_sha256 |
+|---|---|---|---|---|
+| ripgrep | 9,183,301,378 | 8,609,025,327 | −6.25% | unchanged (`eb2a7daf…b937`) |
+| serde_json | 3,319,345,934 | 3,236,718,304 | −2.49% | unchanged (`48f5b000…bfbc2`) |
+
+`emit_reference_edges` falls from 750,561,702 Ir (8.17%) to 167,642,918
+(1.95%) on ripgrep. DHAT on ripgrep: allocs 4,101,141 → 4,115,320 (+0.35%,
+one candidate list per body), bytes 1,907,621,756 → 1,909,275,834 (+0.09%),
+peak heap unchanged. A native `eg scan` of this repository (Rust, Python, Go
+and TypeScript files, 628,138 records) gives the same masked digest before
+and after.

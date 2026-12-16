@@ -1,7 +1,7 @@
 //! Language-neutral extraction helpers shared by the per-language extractors.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -205,20 +205,22 @@ pub fn emit_reference_edges(
     suppressed_calls: &BTreeSet<(String, String)>,
     shadowed_names: &BTreeMap<String, Vec<String>>,
 ) {
+    let keys = DefinitionKeys::new(definitions);
     for body in bodies {
         let shadowed = shadowed_names.get(&body.id);
         // One linear pass over the body replaces a substring search per
         // (body, definition) pair, which made this pass quadratic in file size.
         let identifiers = IdentifierIndex::new(&body.text);
-        for (name, target_id) in definitions {
-            if body.id == *target_id
-                || name == &body.name
-                || !identifiers.contains_identifier(&body.text, name)
+        for index in keys.candidates(&identifiers) {
+            let (name, target_id, runs) = &keys.entries[index];
+            if body.id == **target_id
+                || **name == body.name
+                || !identifiers.contains_identifier_runs(&body.text, name, runs)
             {
                 continue;
             }
             if !name.contains("::")
-                && shadowed.is_some_and(|names| names.iter().any(|simple| simple == name))
+                && shadowed.is_some_and(|names| names.iter().any(|simple| simple == *name))
             {
                 continue;
             }
@@ -226,14 +228,14 @@ pub fn emit_reference_edges(
                 // Issue #267: trait-dispatch pairs are repo-wide owned; the
                 // textual pass stays silent so it never shadows the owning
                 // pass's resolution-labeled edge with an unlabeled twin.
-                if suppressed_calls.contains(&(body.id.clone(), name.clone())) {
+                if suppressed_calls.contains(&(body.id.clone(), (*name).clone())) {
                     continue;
                 }
                 add_graph_edge(
                     graph,
                     EdgeLabel::Calls,
                     body.id.clone(),
-                    target_id.clone(),
+                    (*target_id).clone(),
                     format!("{} calls {name}", body.name),
                 );
             } else {
@@ -241,12 +243,86 @@ pub fn emit_reference_edges(
                     graph,
                     EdgeLabel::References,
                     body.id.clone(),
-                    target_id.clone(),
+                    (*target_id).clone(),
                     format!("{} references {name}", body.name),
                 );
             }
         }
     }
+}
+
+/// The definitions of one file, split into identifier runs once per file
+/// instead of once per (body, definition) pair, and indexed by their first
+/// run.
+///
+/// A definition can only match a body whose identifier index holds every one
+/// of its runs ([`IdentifierIndex::contains_identifier_runs`]), so the first
+/// run alone selects a superset of the matching definitions. A body then
+/// probes only the definitions keyed by its own tokens (or, when it has more
+/// distinct tokens than the file has definitions, filters the definitions by
+/// their key), visiting them in the map's sorted order so edges are emitted
+/// exactly as a full scan of `definitions` would emit them.
+struct DefinitionKeys<'d> {
+    /// `(name, target ID, identifier runs)` in `definitions` order.
+    entries: Vec<(&'d String, &'d String, Vec<&'d str>)>,
+    /// Entry indices by first identifier run, each list ascending.
+    by_first_run: HashMap<&'d str, Vec<usize>>,
+    /// Entries with no identifier run at all (empty or symbol-only names),
+    /// which never have a key and are always probed.
+    runless: Vec<usize>,
+}
+
+impl<'d> DefinitionKeys<'d> {
+    fn new(definitions: &'d BTreeMap<String, String>) -> Self {
+        let mut entries = Vec::with_capacity(definitions.len());
+        let mut by_first_run: HashMap<&'d str, Vec<usize>> = HashMap::new();
+        let mut runless = Vec::new();
+        for (index, (name, target_id)) in definitions.iter().enumerate() {
+            let runs: Vec<&'d str> = identifier_runs(name).collect();
+            match runs.first() {
+                Some(first) => by_first_run.entry(first).or_default().push(index),
+                None => runless.push(index),
+            }
+            entries.push((name, target_id, runs));
+        }
+        Self {
+            entries,
+            by_first_run,
+            runless,
+        }
+    }
+
+    /// Entry indices, ascending, whose first run the body contains (plus
+    /// every runless entry): a superset of the definitions the body can
+    /// match.
+    fn candidates(&self, identifiers: &IdentifierIndex<'_>) -> Vec<usize> {
+        if identifiers.tokens.len() < self.entries.len() {
+            let mut candidates = self.runless.clone();
+            for token in &identifiers.tokens {
+                if let Some(indices) = self.by_first_run.get(token) {
+                    candidates.extend_from_slice(indices);
+                }
+            }
+            candidates.sort_unstable();
+            candidates
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, runs))| {
+                    runs.first()
+                        .is_none_or(|first| identifiers.tokens.contains(first))
+                })
+                .map(|(index, _)| index)
+                .collect()
+        }
+    }
+}
+
+/// The maximal runs of ASCII identifier bytes in `name`, in order.
+fn identifier_runs(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !c.is_ascii() || !is_ident_byte(c as u8))
+        .filter(|run| !run.is_empty())
 }
 
 /// Returns a symbol body's source text with comment and string-literal
@@ -529,6 +605,7 @@ impl<'text> IdentifierIndex<'text> {
     /// So a name with any run missing from the index cannot match, which
     /// settles most path-qualified names (`module::Type::method`) without a
     /// substring search.
+    #[cfg(test)]
     fn contains_identifier(&self, text: &str, name: &str) -> bool {
         if is_plain_identifier(name) {
             return self.tokens.contains(name);
@@ -538,6 +615,18 @@ impl<'text> IdentifierIndex<'text> {
             .filter(|run| !run.is_empty())
             .all(|run| self.tokens.contains(run));
         every_run_present && contains_identifier(text, name)
+    }
+
+    /// Same answer as [`contains_identifier`] on the indexed text, given
+    /// `runs`, the [`identifier_runs`] of `name`.
+    fn contains_identifier_runs(&self, text: &str, name: &str, runs: &[&str]) -> bool {
+        if let [only] = runs
+            && only.len() == name.len()
+        {
+            // A single run spanning the whole name: a plain identifier.
+            return self.tokens.contains(name);
+        }
+        runs.iter().all(|run| self.tokens.contains(run)) && contains_identifier(text, name)
     }
 
     /// Same answer as [`looks_like_call`] on the indexed text.
@@ -864,6 +953,111 @@ mod tests {
         }
         // Guard against a vacuous sample: both verdicts must occur often.
         assert!(contained > 1_000 && called > 250, "{contained} {called}");
+    }
+
+    /// The pre-index `emit_reference_edges`: probes every definition for
+    /// every body. Kept as the oracle for the keyed candidate selection.
+    fn emit_reference_edges_unkeyed(
+        graph: &mut Graph,
+        definitions: &BTreeMap<String, String>,
+        bodies: &[SymbolBody],
+        suppressed_calls: &BTreeSet<(String, String)>,
+        shadowed_names: &BTreeMap<String, Vec<String>>,
+    ) {
+        for body in bodies {
+            let shadowed = shadowed_names.get(&body.id);
+            let identifiers = IdentifierIndex::new(&body.text);
+            for (name, target_id) in definitions {
+                if body.id == *target_id
+                    || name == &body.name
+                    || !identifiers.contains_identifier(&body.text, name)
+                {
+                    continue;
+                }
+                if !name.contains("::")
+                    && shadowed.is_some_and(|names| names.iter().any(|simple| simple == name))
+                {
+                    continue;
+                }
+                let label = if identifiers.looks_like_call(&body.text, name) {
+                    if suppressed_calls.contains(&(body.id.clone(), name.clone())) {
+                        continue;
+                    }
+                    (EdgeLabel::Calls, "calls")
+                } else {
+                    (EdgeLabel::References, "references")
+                };
+                add_graph_edge(
+                    graph,
+                    label.0,
+                    body.id.clone(),
+                    target_id.clone(),
+                    format!("{} {} {name}", body.name, label.1),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_reference_edges_match_the_unkeyed_scan() {
+        // Random files: definition names drawn from plain, path-qualified,
+        // dotted, symbol-only and non-ASCII shapes; bodies sized both below
+        // and above the definition count so both candidate strategies run.
+        // The edge records must match the full scan in content AND push order.
+        let name_alphabet = ["a", "b", "_", "1", "::", ".", "é", "x", "Ty"];
+        let text_alphabet = [
+            "a", "b", "ab", "_", "1", "(", ")", " ", "::", ".", "é", "x", "Ty", "\n", "{",
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut edges = 0_usize;
+        for file in 0..600 {
+            let mut definitions = BTreeMap::new();
+            let definition_count = next_random(&mut state) % 24;
+            for ordinal in 0..definition_count {
+                let name = random_text(&mut state, &name_alphabet, 4);
+                definitions.insert(name, format!("def-{file}-{ordinal}"));
+            }
+            let names: Vec<String> = definitions.keys().cloned().collect();
+            let mut bodies = Vec::new();
+            let mut suppressed_calls = BTreeSet::new();
+            let mut shadowed_names = BTreeMap::new();
+            for ordinal in 0..(next_random(&mut state) % 6) {
+                // Some bodies are definitions themselves (self-edge guard).
+                let (id, name) = match names.get(usize::try_from(ordinal).expect("small")) {
+                    Some(name) if ordinal % 2 == 0 => (definitions[name].clone(), name.clone()),
+                    _ => (format!("body-{file}-{ordinal}"), format!("body{ordinal}")),
+                };
+                let max_len = if ordinal % 3 == 0 { 200 } else { 12 };
+                let text = random_text(&mut state, &text_alphabet, max_len);
+                if let Some(name) = names.first() {
+                    suppressed_calls.insert((id.clone(), name.clone()));
+                }
+                if let Some(name) = names.last() {
+                    shadowed_names.insert(id.clone(), vec![name.clone()]);
+                }
+                bodies.push(SymbolBody { id, name, text });
+            }
+            let mut keyed = Graph::new();
+            emit_reference_edges(
+                &mut keyed,
+                &definitions,
+                &bodies,
+                &suppressed_calls,
+                &shadowed_names,
+            );
+            let mut unkeyed = Graph::new();
+            emit_reference_edges_unkeyed(
+                &mut unkeyed,
+                &definitions,
+                &bodies,
+                &suppressed_calls,
+                &shadowed_names,
+            );
+            assert_eq!(keyed.records(), unkeyed.records(), "file {file}");
+            edges += keyed.records().len();
+        }
+        // Guard against a vacuous sample.
+        assert!(edges > 1_000, "{edges}");
     }
 
     #[test]
