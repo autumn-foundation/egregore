@@ -327,3 +327,23 @@ DHAT on ripgrep ×10: allocs 18,453,090 → 17,239,755 (−6.58%), bytes
 696,391,838 (+17.9%): the memo holds one tree's cross-file records (about
 28k CALLS edges at ripgrep HEAD) next to the commit being replayed. It is
 still bounded by one tree, as #519 requires.
+
+## `eg scan`: baseline before keying the same-file reference pass (trunk `9912849`)
+
+Same harness (`scripts/perf/scan-callgrind.sh <repo> [--dhat]`), plain scan,
+re-measured on trunk `9912849`.
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep | 47,427 | 9,183,301,378 | 4,101,141 | 1,907,621,756 | 445,522,862 | `eb2a7daf…b937` |
+| serde_json | 11,864 | 3,319,345,934 | | | | `48f5b000…bfbc2` |
+
+Where the cost goes (ripgrep, inclusive Ir): Rust extraction walk 87%
+(Tree-sitter parse 21.9%, `collect_excluded_ranges` via `reference_text`
+4.3%, `collect_call_sites` 4.1%, `scan_body_binders` 2.8%), `redact_code_graph`
+9.4% (#615 open), `common::emit_reference_edges` **8.17%** (750,561,702 Ir,
+almost all of it inlined self cost: identifier-run splitting, SipHash probes
+of the body's token set), `Graph::to_jsonl` 6.6%, `cross_file_call_records`
+6.3%. `emit_reference_edges` still probes every (body, definition) pair of a
+file, about 1.35 M pairs here, and re-splits each path-qualified definition
+name into identifier runs once per pair.
