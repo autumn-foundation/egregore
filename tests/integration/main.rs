@@ -89,6 +89,7 @@ mod head_anchored_span_529;
 mod history;
 mod history_deltas;
 mod history_head_view;
+
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;
@@ -164,6 +165,7 @@ mod query_deprecated_symbols;
 mod query_diagram;
 mod query_failure_hotspots;
 mod query_file_head_anchor;
+mod query_history_windows;
 mod query_hotspots;
 mod query_implementors;
 mod query_latency_budget;

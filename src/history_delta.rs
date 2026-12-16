@@ -461,6 +461,8 @@ trait ChainRecord {
     fn commit_sha(&self) -> Option<&str>;
     /// [`is_replay_owned`].
     fn replay_owned(&self) -> bool;
+    /// The record's [`RecordKind`].
+    fn record_kind(&self) -> RecordKind;
     /// Whether the head view keeps the record's last version when its ID
     /// is retired ([`kept_when_retired`]).
     fn kept_when_retired(&self) -> bool;
@@ -508,6 +510,10 @@ impl ChainRecord for GraphRecord {
 
     fn replay_owned(&self) -> bool {
         is_replay_owned(self)
+    }
+
+    fn record_kind(&self) -> RecordKind {
+        RecordKind::of(self)
     }
 
     fn kept_when_retired(&self) -> bool {
@@ -858,7 +864,7 @@ pub fn materialize(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
 }
 
 /// Which copies of the stored records a delta-graph rebuild emits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryView {
     /// Every commit's full state: one copy of a record per commit it is part
     /// of, stamped with that commit (what a full-copy replay wrote).
@@ -872,6 +878,9 @@ pub enum HistoryView {
     /// records; HEAD-anchored lanes answer from it as they do from
     /// [`Self::EveryCommit`] (ADR 0015).
     Head,
+    /// Every commit's full state, but only at the commits and of the record
+    /// kinds the window keeps (ADR 0016).
+    Window(HistoryWindow),
 }
 
 /// Where a rebuild puts one stored record.
@@ -899,10 +908,12 @@ struct MergeParents<'records> {
 }
 
 impl<'records> MergeParents<'records> {
-    fn new(chains: &Chains, view: HistoryView) -> Self {
+    fn new(chains: &Chains, view: &HistoryView) -> Self {
         let side_parents = match view {
             HistoryView::Head => chains.side_parents(),
-            HistoryView::EveryCommit => vec![Vec::new(); chains.nodes.len()],
+            HistoryView::EveryCommit | HistoryView::Window(_) => {
+                vec![Vec::new(); chains.nodes.len()]
+            }
         };
         let mut pending: HashMap<usize, usize> = HashMap::new();
         for &parent in side_parents.iter().flatten() {
@@ -968,9 +979,13 @@ impl<'records> MergeParents<'records> {
 fn plan_placements<R: ChainRecord>(
     records: &[R],
     chains: &Chains,
-    view: HistoryView,
+    view: &HistoryView,
 ) -> Vec<Placement> {
     let children = chains.children();
+    let window = match view {
+        HistoryView::Window(window) => Some(window::resolve(window, chains, records)),
+        HistoryView::EveryCommit | HistoryView::Head => None,
+    };
     // Commits each routed record is emitted at, in visit order.
     let mut copies: Vec<Vec<u32>> = vec![Vec::new(); records.len()];
     let mut merges = MergeParents::new(chains, view);
@@ -997,6 +1012,12 @@ fn plan_placements<R: ChainRecord>(
             };
             match view {
                 HistoryView::EveryCommit => state.values().for_each(&mut tag),
+                HistoryView::Window(_) => {
+                    if let Some(window) = &window {
+                        let sha = chains.nodes[node].sha.as_str();
+                        tag(&window.emitted_at(window.selected[node], sha, records, &state));
+                    }
+                }
                 HistoryView::Head if kids.is_empty() => state.values().for_each(&mut tag),
                 HistoryView::Head => {
                     for &kid in kids {
@@ -1037,10 +1058,17 @@ fn plan_placements<R: ChainRecord>(
         .enumerate()
         .map(|(index, tags)| {
             if !chains.is_routed[index] {
-                Placement::Stored
+                let kept = window
+                    .as_ref()
+                    .is_none_or(|window| window.keeps_unrouted(records[index].commit_sha()));
+                if kept {
+                    Placement::Stored
+                } else {
+                    Placement::Dropped
+                }
             } else if !tags.is_empty() {
                 Placement::At(tags)
-            } else if reached[index] && view == HistoryView::Head {
+            } else if reached[index] && *view != HistoryView::EveryCommit {
                 Placement::Dropped
             } else {
                 Placement::Stored
@@ -1052,13 +1080,13 @@ fn plan_placements<R: ChainRecord>(
 /// [`materialize`], with each output record paired with the index of the
 /// stored record it was rebuilt from.
 fn materialize_indexed(records: Vec<GraphRecord>) -> Vec<(usize, GraphRecord)> {
-    materialize_indexed_with(records, HistoryView::EveryCommit)
+    materialize_indexed_with(records, &HistoryView::EveryCommit)
 }
 
 /// [`materialize_indexed`] under `view`.
 fn materialize_indexed_with(
     records: Vec<GraphRecord>,
-    view: HistoryView,
+    view: &HistoryView,
 ) -> Vec<(usize, GraphRecord)> {
     let Some(chains) = Chains::build(&records) else {
         return records.into_iter().enumerate().collect();
@@ -1091,12 +1119,13 @@ fn materialize_indexed_with(
 
 /// The few fields of one stored record the delta-chain logic reads
 /// ([`ChainRecord`]), so a reader can plan a rebuild without holding every
-/// stored record ([`HeadViewPlanner`]).
+/// stored record ([`HistoryReadPlanner`]).
 #[derive(Debug)]
 struct ChainStub {
     id: Box<str>,
     commit_node: bool,
     replay_owned: bool,
+    kind: RecordKind,
     kept_when_retired: bool,
     commit: Option<std::sync::Arc<str>>,
     contains: Option<Box<(Box<str>, Box<str>)>>,
@@ -1132,6 +1161,10 @@ impl ChainRecord for ChainStub {
         self.replay_owned
     }
 
+    fn record_kind(&self) -> RecordKind {
+        self.kind
+    }
+
     fn kept_when_retired(&self) -> bool {
         self.kept_when_retired
     }
@@ -1149,12 +1182,12 @@ impl ChainRecord for ChainStub {
 /// The plan is exactly [`materialize_head_view_in_file_order`]'s choice,
 /// computed by the same chain logic over a few fields per record.
 #[derive(Debug, Default)]
-pub struct HeadViewPlanner {
+pub struct HistoryReadPlanner {
     stubs: Vec<ChainStub>,
     shas: HashSet<std::sync::Arc<str>>,
 }
 
-impl HeadViewPlanner {
+impl HistoryReadPlanner {
     /// Notes the next stored record (in graph order).
     pub fn push(&mut self, record: &GraphRecord) {
         let commit = record_commit(record).map(|sha| {
@@ -1170,6 +1203,7 @@ impl HeadViewPlanner {
             id: record.id().into(),
             commit_node: record.is_commit_node(),
             replay_owned: is_replay_owned(record),
+            kind: RecordKind::of(record),
             kept_when_retired: kept_when_retired(record),
             commit,
             contains: record
@@ -1185,13 +1219,13 @@ impl HeadViewPlanner {
     /// share commit SHAs across repositories (ownership routing needs every
     /// edge): read it whole instead.
     #[must_use]
-    pub fn plan(self) -> Option<HeadViewPlan> {
+    pub fn plan(self, view: &HistoryView) -> Option<HistoryReadPlan> {
         let chains = Chains::build(&self.stubs)?;
         if chains.missing_owners {
             return None;
         }
-        let placements = plan_placements(&self.stubs, &chains, HistoryView::Head);
-        Some(HeadViewPlan {
+        let placements = plan_placements(&self.stubs, &chains, view);
+        Some(HistoryReadPlan {
             placements,
             temporals: chains.nodes.into_iter().map(|node| node.temporal).collect(),
         })
@@ -1199,14 +1233,29 @@ impl HeadViewPlanner {
 }
 
 /// Which stored records a [`HistoryView::Head`] read keeps, and how each is
-/// stamped ([`HeadViewPlanner::plan`]).
+/// stamped ([`HistoryReadPlanner::plan`]).
 #[derive(Debug)]
-pub struct HeadViewPlan {
+pub struct HistoryReadPlan {
     placements: Vec<Placement>,
     temporals: Vec<TemporalMetadata>,
 }
 
-impl HeadViewPlan {
+impl HistoryReadPlan {
+    /// How many records the read emits: one per stored record kept as is,
+    /// plus one per commit a routed record is stamped at. A reader checks
+    /// it against its budget before building anything.
+    #[must_use]
+    pub fn emitted(&self) -> usize {
+        self.placements
+            .iter()
+            .map(|placement| match placement {
+                Placement::Stored => 1,
+                Placement::At(tags) => tags.len(),
+                Placement::Dropped => 0,
+            })
+            .sum()
+    }
+
     /// Whether the stored record at `index` appears in the view.
     #[must_use]
     pub fn keeps(&self, index: usize) -> bool {
@@ -1253,6 +1302,16 @@ impl HeadViewPlan {
 /// with no delta marker is returned as is.
 #[must_use]
 pub fn materialize_head_view_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    materialize_view_in_file_order(records, &HistoryView::Head)
+}
+
+/// [`materialize_in_file_order`] under `view`. A graph with no delta marker
+/// is returned as is.
+#[must_use]
+pub fn materialize_view_in_file_order(
+    records: Vec<GraphRecord>,
+    view: &HistoryView,
+) -> Vec<GraphRecord> {
     if !records
         .iter()
         .any(|record| record.history_delta().is_some())
@@ -1260,7 +1319,22 @@ pub fn materialize_head_view_in_file_order(records: Vec<GraphRecord>) -> Vec<Gra
         return records;
     }
     let stored = records.len();
-    sort_by_line(materialize_indexed_with(records, HistoryView::Head), stored)
+    sort_by_line(materialize_indexed_with(records, view), stored)
+}
+
+/// How many records rebuilding `records` under `view` emits, without
+/// building them: what a reader checks against its budget first. A graph
+/// with no delta chain emits its stored records.
+#[must_use]
+pub fn planned_emission(records: &[GraphRecord], view: &HistoryView) -> usize {
+    let Some(chains) = Chains::build(records) else {
+        return records.len();
+    };
+    HistoryReadPlan {
+        placements: plan_placements(records, &chains, view),
+        temporals: Vec::new(),
+    }
+    .emitted()
 }
 
 /// The `git_commit` of the placeholder [`TemporalMetadata`] a record is
@@ -1535,7 +1609,7 @@ pub fn materialize_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> 
 /// marker is returned as is.
 #[must_use]
 pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
-    materialize_in_store_order_with(records, HistoryView::EveryCommit)
+    materialize_in_store_order_with(records, &HistoryView::EveryCommit)
 }
 
 /// [`materialize_in_store_order`] under `view`: with
@@ -1544,7 +1618,7 @@ pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord>
 #[must_use]
 pub fn materialize_in_store_order_with(
     records: Vec<GraphRecord>,
-    view: HistoryView,
+    view: &HistoryView,
 ) -> Vec<GraphRecord> {
     let chain_shas: HashSet<String> = records
         .iter()
@@ -1990,6 +2064,10 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
     }
     by_commit
 }
+
+mod window;
+
+pub use window::{CommitFilter, HistoryWindow, RecordClasses, RecordKind, unix_seconds};
 
 #[cfg(test)]
 mod tests;

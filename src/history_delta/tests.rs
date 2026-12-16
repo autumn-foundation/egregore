@@ -1213,20 +1213,31 @@ fn head_view_drops_superseded_versions_and_keeps_deleted_ones() {
     );
 }
 
-/// [`HeadViewPlanner`] over `records`, as the streaming loader runs it.
-fn planned(records: &[GraphRecord]) -> Option<Vec<GraphRecord>> {
-    let mut planner = HeadViewPlanner::default();
+/// [`HistoryReadPlanner`] over `records` under `view`, as the streaming
+/// loader runs it.
+fn planned_view(records: &[GraphRecord], view: &HistoryView) -> Option<Vec<GraphRecord>> {
+    let mut planner = HistoryReadPlanner::default();
     for record in records {
         planner.push(record);
     }
-    let plan = planner.plan()?;
+    let plan = planner.plan(view)?;
     let mut placed = Vec::new();
     for (index, record) in records.iter().enumerate() {
         if plan.keeps(index) {
             plan.place(index, record.clone(), &mut placed);
         }
     }
-    Some(HeadViewPlan::into_file_order(placed, records.len()))
+    assert_eq!(
+        placed.len(),
+        plan.emitted(),
+        "emitted() counts what is placed"
+    );
+    Some(HistoryReadPlan::into_file_order(placed, records.len()))
+}
+
+/// [`planned_view`] under the head view.
+fn planned(records: &[GraphRecord]) -> Option<Vec<GraphRecord>> {
+    planned_view(records, &HistoryView::Head)
 }
 
 #[test]
@@ -1267,4 +1278,251 @@ fn the_streaming_plan_defers_to_the_whole_read_when_repositories_share_shas() {
     // The in-memory head view still routes them by owner.
     let view = materialize_head_view_in_file_order(delta);
     assert!(view.iter().any(|record| record.id() == "repo:fork:y"));
+}
+
+/// A windowed rebuild by its definition, from the full-copy commits: the
+/// stamped records of the selected commits, of the kept kinds; with
+/// `topology`, every commit's own `Commit` node too.
+fn window_oracle(
+    commits: &[Commit],
+    selected: &dyn Fn(usize) -> bool,
+    classes: Option<RecordClasses>,
+    topology: bool,
+) -> Vec<GraphRecord> {
+    let mut out = Vec::new();
+    for (index, commit) in commits.iter().enumerate() {
+        for record in &commit.records {
+            if record_temporal(record).is_none() {
+                continue;
+            }
+            let kind = RecordKind::of(record);
+            let kept_kind = classes.is_none_or(|classes| classes.keeps(kind));
+            let in_window = selected(index) && kept_kind;
+            // A targeted read keeps each File version once, where it was
+            // written: the first commit of a run that carries it unchanged.
+            let written_here = index == 0
+                || !commits[index - 1]
+                    .records
+                    .iter()
+                    .any(|previous| unstamped(previous) == unstamped(record));
+            let file_version =
+                kind == RecordKind::Node(NodeKind::File) && kept_kind && written_here;
+            if in_window || (topology && (kind.is_topology() || file_version)) {
+                out.push(record.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `record` serialized without its temporal stamp.
+fn unstamped(record: &GraphRecord) -> serde_json::Value {
+    let mut value = serde_json::to_value(record).expect("serialize");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("temporal");
+    }
+    value
+}
+
+/// Adds to each commit a `File` node per path `next` picks, with one of two
+/// summaries, so a path comes, changes, goes and comes back.
+fn with_files(commits: &mut [Commit], next: &mut impl FnMut(usize) -> usize) {
+    for commit in commits.iter_mut() {
+        let Some(t) = record_temporal(&commit.records[0]).cloned() else {
+            continue;
+        };
+        for path in ["src/a.rs", "src/b.rs"] {
+            if next(3) > 0 {
+                commit.records.push(
+                    GraphRecord::node(
+                        format!("file:{path}"),
+                        NodeKind::File,
+                        Some(path.to_owned()),
+                        None,
+                        Some(path.to_owned()),
+                        format!("file {path} v{}", next(2)),
+                    )
+                    .with_temporal(t.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// The stamped records of `records`, canonical.
+fn stamped(records: &[GraphRecord]) -> Vec<String> {
+    canonical(
+        &records
+            .iter()
+            .filter(|record| record_temporal(record).is_some())
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+}
+
+const COMMITS_ONLY: RecordClasses = RecordClasses {
+    nodes: &[NodeKind::Commit],
+    edges: &[],
+};
+
+#[test]
+fn a_window_is_the_full_rebuild_at_the_selected_commits() {
+    let mut next = lcg(0x3d0e);
+    for round in 0..400 {
+        let mut commits = history(REPO, &random_trees(&mut next));
+        with_files(&mut commits, &mut next);
+        let count = commits.len();
+        let classes = (round % 3 == 1).then_some(COMMITS_ONLY);
+        let pick = next(count);
+        let other = next(count);
+        let (filter, selected, topology): (CommitFilter, Box<dyn Fn(usize) -> bool>, bool) =
+            match round % 8 {
+                0 | 1 => (CommitFilter::All, Box::new(|_| true), false),
+                2 | 3 => {
+                    let keep = 1 + pick;
+                    (
+                        CommitFilter::Latest(keep),
+                        Box::new(move |index| index + keep >= count),
+                        false,
+                    )
+                }
+                4 | 5 => {
+                    let since = unix_seconds(&format!("2026-01-01T00:00:{pick:02}Z"))
+                        .expect("instant parses");
+                    (
+                        CommitFilter::Since(since),
+                        Box::new(move |index| index >= pick),
+                        false,
+                    )
+                }
+                6 => (
+                    CommitFilter::Pinned(vec![commits[pick].sha.clone()]),
+                    Box::new(move |index| index == pick),
+                    true,
+                ),
+                _ => {
+                    let (base, head) = (pick.min(other), pick.max(other));
+                    (
+                        CommitFilter::Range {
+                            base: commits[base].sha.clone(),
+                            head: commits[head].sha.clone(),
+                        },
+                        Box::new(move |index| (base..=head).contains(&index)),
+                        true,
+                    )
+                }
+            };
+        let view = HistoryView::Window(HistoryWindow {
+            commits: filter,
+            classes,
+        });
+        let records = encoded(&commits);
+        let built = materialize_view_in_file_order(records.clone(), &view);
+        assert_eq!(
+            stamped(&built),
+            stamped(&window_oracle(&commits, &*selected, classes, topology)),
+            "round {round}: {view:?}"
+        );
+        assert_eq!(
+            planned_emission(&records, &view),
+            built.len(),
+            "round {round}"
+        );
+        let streamed = planned_view(&records, &view).expect("one chain plans");
+        assert_eq!(canonical(&streamed), canonical(&built), "round {round}");
+    }
+}
+
+#[test]
+fn a_window_of_every_commit_is_the_full_rebuild() {
+    let commits = history(REPO, &sample_trees());
+    let records = encoded(&commits);
+    let view = HistoryView::Window(HistoryWindow {
+        commits: CommitFilter::All,
+        classes: None,
+    });
+    assert_eq!(
+        canonical(&materialize_view_in_file_order(records.clone(), &view)),
+        canonical(&materialize_in_file_order(records))
+    );
+}
+
+#[test]
+fn a_prefix_matching_two_commits_keeps_both() {
+    let commits = history(REPO, &sample_trees());
+    let view = HistoryView::Window(HistoryWindow {
+        // Every synthetic SHA starts with the repository name.
+        commits: CommitFilter::Pinned(vec![REPO.to_owned()]),
+        classes: None,
+    });
+    let built = materialize_view_in_file_order(encoded(&commits), &view);
+    assert_eq!(
+        stamped(&built),
+        stamped(&window_oracle(&commits, &|_| true, None, true))
+    );
+}
+
+/// Codex review on upstream PR 625 (P2): two repositories of one store share
+/// commit SHAs, so each end of a range matches once per repository. Each
+/// repository's range is still kept whole, middle commits included, so a
+/// lane scoped to either repository attributes a change to the commit that
+/// made it.
+#[test]
+fn a_range_over_repositories_sharing_shas_keeps_each_whole_range() {
+    let (delta, full) = shared_sha_graphs();
+    let view = HistoryView::Window(HistoryWindow {
+        commits: CommitFilter::Range {
+            base: "shared-c0".to_owned(),
+            head: "shared-c2".to_owned(),
+        },
+        classes: None,
+    });
+    let built = materialize_view_in_file_order(delta, &view);
+    assert!(
+        built.iter().any(|record| record_temporal(record)
+            .is_some_and(|t| t.git_commit == "shared-c1")
+            && record.id() == "repo:fork:y"),
+        "the fork's middle commit is in the window"
+    );
+    assert_eq!(stamped(&built), stamped(&full));
+}
+
+/// Codex review on upstream PR 625 (P2): a record another producer stamped
+/// with a chain commit (a semantic-drift measurement) is stored once and
+/// never copied. A targeted read keeps it even at a commit it does not
+/// select, as the full rebuild does, so `deltas` still tells a measured
+/// store from an unmeasured one; a `--max-commits` window still drops it.
+#[test]
+fn a_targeted_read_keeps_other_producers_records_outside_its_commits() {
+    let commits = history(REPO, &sample_trees());
+    let mut records = encoded(&commits);
+    let first = commits[0].sha.clone();
+    let last = commits[commits.len() - 1].sha.clone();
+    let drift = GraphRecord::node(
+        "semantic_drift:v1:a".to_owned(),
+        NodeKind::SemanticDrift,
+        None,
+        None,
+        Some("a".to_owned()),
+        "drift of a".to_owned(),
+    )
+    .with_temporal(temporal(&first, None, 0));
+    records.push(drift.clone());
+    let has_drift = |view: HistoryView| {
+        materialize_view_in_file_order(records.clone(), &view)
+            .iter()
+            .any(|record| record == &drift)
+    };
+    let window = |commits| {
+        HistoryView::Window(HistoryWindow {
+            commits,
+            classes: None,
+        })
+    };
+    assert!(has_drift(window(CommitFilter::Pinned(vec![last.clone()]))));
+    assert!(has_drift(window(CommitFilter::Range {
+        base: last.clone(),
+        head: last,
+    })));
+    assert!(!has_drift(window(CommitFilter::Latest(1))));
 }

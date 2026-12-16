@@ -168,6 +168,25 @@ pub(crate) fn locate_response_value(
         .then(|| resolve_locate_point_value(records, path, at, as_of, repo_scope))
         .transpose()?;
     let at_commit = pinned_point.as_ref().map(|(sha, _)| sha.as_str());
+    // A pinned answer reads the pinned commit's copies only: every other
+    // commit's copy of a record is a different snapshot, so the context
+    // bundle must not cite it (unstamped records stay).
+    let pinned_records: Option<Vec<GraphRecord>> = at_commit.map(|sha| {
+        records
+            .iter()
+            .filter(|record| match record {
+                GraphRecord::Node {
+                    temporal: Some(t), ..
+                }
+                | GraphRecord::Edge {
+                    temporal: Some(t), ..
+                } => t.git_commit == sha,
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    });
+    let records = pinned_records.as_deref().unwrap_or(records);
 
     match query::locate(records, path, line, at_commit, index, repo_scope) {
         query::LocateOutcome::NoMatch => Err((
