@@ -274,8 +274,13 @@ pub fn unsafe_reach(
             }
             match site_kind(site.site_kind) {
                 Some(SiteKind::Walkable(kind)) => {
+                    // Only the owner's own declaration makes it `unsafe_api`. A
+                    // foreign `unsafe fn` declared inside a safe body has no
+                    // Symbol of its own, so containment attributes it to the
+                    // wrapper; its contract is not the wrapper's.
                     if kind == "fn"
                         && let Some(owner) = site.enclosing_symbol
+                        && declares(site.record, owner)
                     {
                         unsafe_fns.insert(owner.id());
                     }
@@ -430,6 +435,20 @@ pub fn unsafe_reach(
         corpus_mode: "head_anchored",
         disclaimer: UNSAFE_REACH_DISCLAIMER,
     })
+}
+
+/// Whether an `fn` unsafe site is `owner`'s own declaration: both spans start
+/// at the same byte of the same file.
+fn declares(site: &GraphRecord, owner: &GraphRecord) -> bool {
+    let start = |record: &GraphRecord| match record {
+        GraphRecord::Node {
+            repo_relative_path: Some(path),
+            span: Some(span),
+            ..
+        } => Some((path.clone(), span.start_byte)),
+        _ => None,
+    };
+    start(site).is_some_and(|site_start| start(owner) == Some(site_start))
 }
 
 /// Sort rank of an `entry_safety` verdict: safe wrappers are the review

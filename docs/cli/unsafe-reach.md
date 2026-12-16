@@ -53,7 +53,7 @@ never entry points. See [panic-reach.md](panic-reach.md#entry-points-closed-set)
 | `UnsafeSite` kind | Treatment |
 | --- | --- |
 | `block` | `unsafe { .. }`: walked; executed by calling its enclosing symbol |
-| `fn` | an `unsafe fn` declaration: walked; it also marks its own symbol `unsafe_api` when that symbol is an entry point |
+| `fn` | an `unsafe fn` declaration: walked; it marks the symbol it declares (same file and start byte) `unsafe_api` when that symbol is an entry point. A foreign `unsafe fn` declared in an `extern` block inside a safe body is a site of that body, never its declaration, so the wrapper stays `safe_wrapper` |
 | `impl` | `unsafe impl Send for T`: a promise about a type, never executed by a call. Counted in `impl_site_count`, never walked |
 
 A site whose enclosing symbol is test code never counts. A walkable site with

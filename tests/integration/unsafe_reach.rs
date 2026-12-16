@@ -500,3 +500,19 @@ fn history_graphs_are_head_anchored() {
     assert_eq!(json["result"]["entry_point_count"], 2);
     assert_eq!(rows[0]["nearest_site"]["span"]["start_line"], 6);
 }
+
+#[test]
+fn a_foreign_unsafe_fn_inside_a_safe_wrapper_does_not_make_it_unsafe_api() {
+    // The foreign declaration is an `fn` unsafe site with no Symbol of its
+    // own, so span containment attributes it to `wrap`. It must not lend
+    // its safety contract to the safe wrapper around it.
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        "pub fn wrap() -> i32 {\n    unsafe extern \"C\" {\n        unsafe fn abs(x: i32) -> i32;\n    }\n    unsafe { abs(-1) }\n}\n",
+    )]);
+    let records = scan(dir.path());
+    let report = run(&records, &UnsafeReachOptions::default());
+    assert_eq!(names(&report), ["wrap"], "{report:#?}");
+    assert_eq!(report.rows[0].entry_safety, "safe_wrapper");
+    assert_eq!(report.unsafe_api_count, 0);
+}
