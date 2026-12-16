@@ -162,7 +162,7 @@ pub enum RecordReadError {
 /// Returns an error when the line is not valid JSON or cannot expose a record
 /// type, kind, and `schema_version` tuple.
 pub fn read_record_line(line: &str) -> Result<RecordLineRead, RecordReadError> {
-    match serde_json::from_str::<GraphRecord>(line) {
+    match GraphRecord::from_json_str(line) {
         Ok(record) => match validate_record_version(&record) {
             Ok(()) => Ok(RecordLineRead::Record(Box::new(record))),
             Err(unknown) => Ok(RecordLineRead::UnknownSchemaVersion(unknown)),
