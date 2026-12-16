@@ -88,6 +88,7 @@ mod tx_delta;
 mod covering_tests;
 mod undocumented;
 mod unreferenced;
+mod unsafe_reach;
 mod unsafe_sites;
 mod unwrap_expect;
 mod verification_coverage;
@@ -184,6 +185,7 @@ pub use undocumented::*;
 pub use unreferenced::*;
 // Appended (issue #126).
 pub use covering_tests::*;
+pub use unsafe_reach::*;
 pub use unsafe_sites::*;
 pub use unwrap_expect::*;
 pub use verification_coverage::*;

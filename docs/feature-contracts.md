@@ -986,6 +986,11 @@ cargo run -- query panic-reach --graph graph.jsonl                 # exit 0, mos
 cargo run -- query panic-reach --graph graph.jsonl --max-depth 0   # only entry points that panic in their own body
 cargo run -- query panic-reach --graph clean.graph.jsonl           # exit 2 (no_panic_sites)
 
+# Public entry points that can reach unsafe code, safe wrappers first
+cargo run -- query unsafe-reach --graph graph.jsonl                # exit 0, safe wrappers first
+cargo run -- query unsafe-reach --graph graph.jsonl --max-depth 0  # only entry points with unsafe in their own body
+cargo run -- query unsafe-reach --graph clean.graph.jsonl          # exit 2 (no_unsafe_sites)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -2136,6 +2141,19 @@ reachable sites descending, nearest hop ascending, then path, name, record ID. H
 history. Exit 0 answer; 1 `invalid_limit` / `invalid_max_depth` / bad `--repo`; 2
 `no_entry_points` / `no_panic_sites` / `no_match`. Leads, never proof (`disclaimer`): guards,
 indexing, overflow and `assert!` are out of scope. See `docs/cli/panic-reach.md`.
+
+### `eg query unsafe-reach`
+
+`eg query unsafe-reach` joins the unsafe-code inventory (`unsafe-sites` #222) with the public API
+surface (#213) through the call graph, sharing `panic-reach`'s entry points, head gate and walk.
+Walkable sites are `unsafe` blocks and `unsafe fn` declarations outside test code; `unsafe impl`
+sites are counted (`impl_site_count`) and never walked. Every row carries `entry_safety`:
+`safe_wrapper` (a safe entry point, so an encapsulation claim to review) or `unsafe_api` (the entry
+point is itself `unsafe fn`). Ordering: safe wrappers first, then reachable sites descending,
+nearest hop ascending, then path, name, record ID. HEAD-anchored over history. Exit 0 answer; 1
+`invalid_limit` / `invalid_max_depth` / bad `--repo`; 2 `no_entry_points` / `no_unsafe_sites` /
+`no_match`. Leads, never proof (`disclaimer`): soundness, dependencies, macros and dynamic dispatch
+are out of scope. See `docs/cli/unsafe-reach.md`.
 
 ### `eg query producer-drift` (#234)
 

@@ -129,6 +129,7 @@ mod subsystem;
 mod symbols;
 mod task;
 mod task_ready;
+mod unsafe_reach;
 // Appended (issue #150); kept at the end of the module list to minimize
 // cross-lane merge conflicts.
 mod task_overlap;
@@ -276,6 +277,7 @@ pub(crate) use subsystem::*;
 pub(crate) use symbols::*;
 pub(crate) use task::*;
 pub(crate) use task_ready::*;
+pub(crate) use unsafe_reach::*;
 // Appended (issue #150).
 pub(crate) use task_overlap::*;
 // Appended (issue #147).
@@ -5710,6 +5712,58 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// Rank public entry points by the `unsafe` code they can reach.
+    ///
+    /// Joins the unsafe-code inventory (`unsafe-sites` #222) with the public
+    /// API surface (#213) through the call graph, using the same walk as
+    /// `panic-reach`. For every public function, re-exported function and
+    /// `pub` method of a public type, the lane walks the outbound `CALLS`
+    /// closure (resolved edges only unless `--include-ambiguous`) up to
+    /// `--max-depth` hops and reports how many `unsafe` blocks and `unsafe fn`
+    /// declarations it reaches, the nearest one, and one deterministic witness
+    /// call chain. Each row says `entry_safety`: `safe_wrapper` (a safe entry
+    /// point; the crate upholds the safety contract, so it is a review
+    /// obligation) or `unsafe_api` (the entry point is itself `unsafe fn`).
+    /// `unsafe impl` sites are counted, never walked. HEAD-anchored over
+    /// `scan-history` stores. Answers are leads, not proof.
+    ///
+    /// Ordering is byte-stable: safe wrappers first, then reachable sites
+    /// descending, nearest hop ascending, then path, name and record ID
+    /// ascending.
+    ///
+    /// Exit codes:
+    ///   0 — ranking returned.
+    ///   1 — load error, invalid --limit / --max-depth, unknown/ambiguous
+    ///       --repo selector.
+    ///   2 — no public entry point (`no_entry_points`), no unsafe site
+    ///       (`no_unsafe_sites`), or no entry point reaches one (`no_match`).
+    ///
+    /// Documented in `docs/cli/unsafe-reach.md`.
+    UnsafeReach {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict the ranking to one repository (see `eg query symbol --help`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Hop bound of the outbound call walk (default 6, max 32); 0 reads
+        /// only each entry point's own body.
+        #[arg(long, default_value_t = query::UNSAFE_REACH_DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+        /// Also walk `ambiguous` call edges (every same-named candidate).
+        /// Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long)]
+        include_ambiguous: bool,
+        /// Maximum ranked entry points returned (default 50, max 1000).
+        #[arg(long, default_value_t = query::UNSAFE_REACH_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
     /// Trace a directed shortest call path between two symbols (issue #225).
     ///
     /// Answers the reachability question between two *named* endpoints: does
@@ -9765,6 +9819,48 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_panic_reach_cmd(
+                &records,
+                selected.as_deref(),
+                max_depth,
+                include_ambiguous,
+                limit,
+                format,
+            )
+        }
+        QuerySubcommand::UnsafeReach {
+            graph,
+            data_dir,
+            repo,
+            max_depth,
+            include_ambiguous,
+            limit,
+            format,
+        } => {
+            for (flag, value, max) in [
+                ("--limit", limit, query::UNSAFE_REACH_MAX_LIMIT),
+                ("--max-depth", max_depth, query::UNSAFE_REACH_MAX_DEPTH),
+            ] {
+                let min = usize::from(flag == "--limit");
+                if value < min || value > max {
+                    let diag = serde_json::json!({
+                        "code": if flag == "--limit" { "invalid_limit" } else { "invalid_max_depth" },
+                        "flag": flag,
+                        "value": value,
+                        "min": min,
+                        "max": max,
+                        "message": format!("{flag} must be between {min} and {max}"),
+                    });
+                    eprintln!("{diag}");
+                    std::process::exit(1);
+                }
+            }
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_unsafe_reach_cmd(
                 &records,
                 selected.as_deref(),
                 max_depth,

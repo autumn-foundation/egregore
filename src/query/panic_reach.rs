@@ -42,7 +42,7 @@
 //! version written at its repository's stamped HEAD is read, so a panic-site ID
 //! that moved between functions is attributed where it sits at HEAD.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::liveness::Liveness;
 use super::{RepositoryIndex, public_api_surface, risk_markers, unwrap_expect_sites};
@@ -249,13 +249,14 @@ impl PanicReachError {
     }
 }
 
-struct Entry<'a> {
-    record: &'a GraphRecord,
-    basis: &'static str,
-    api_path: String,
+/// One public entry point: the symbol, why it is one, and its API path.
+pub(super) struct Entry<'a> {
+    pub(super) record: &'a GraphRecord,
+    pub(super) basis: &'static str,
+    pub(super) api_path: String,
 }
 
-type OutEdge<'a> = (&'a str, &'a str, CallResolution);
+pub(super) type OutEdge<'a> = (&'a str, &'a str, CallResolution);
 
 /// Ranks public entry points by the production panic sites they can reach.
 ///
@@ -271,47 +272,9 @@ pub fn panic_reach(
     index: &RepositoryIndex,
     options: &PanicReachOptions<'_>,
 ) -> Result<PanicReachReport, PanicReachError> {
-    let liveness = Liveness::new(records);
-    let repo_heads = super::as_of::collect_repo_heads(records);
-    let head_commits: BTreeSet<&str> = repo_heads.values().copied().collect();
-    // Per-RECORD head gate, not per stable ID: a panic-site ID is (file,
-    // category, ordinal), so the same ID can sit in different functions at
-    // different commits. Only the version written at its repository's
-    // stamped HEAD is current. Non-temporal records, and repositories with
-    // no snapshot, keep the plain-scan view.
-    let current = |record: &GraphRecord| -> bool {
-        if liveness.deleted(record.id()) {
-            return false;
-        }
-        let temporal = match record {
-            GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
-                temporal.as_ref()
-            }
-            GraphRecord::Tombstone { .. } => return false,
-        };
-        let Some(t) = temporal else { return true };
-        if repo_heads.is_empty() {
-            return true;
-        }
-        index.owner_of(record.id()).map_or_else(
-            || head_commits.contains(t.git_commit.as_str()),
-            |repo| {
-                repo_heads
-                    .get(repo)
-                    .is_none_or(|head| t.git_commit == *head)
-            },
-        )
-    };
-
-    // Keep-last current node per id (history: the HEAD version).
-    let mut nodes: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
-    for record in records {
-        if let GraphRecord::Node { id, .. } = record
-            && current(record)
-        {
-            nodes.insert(id.as_str(), record);
-        }
-    }
+    let graph = ReachGraph::new(records, index);
+    let current = |record: &GraphRecord| graph.current(record);
+    let nodes = &graph.nodes;
 
     // ── panic sites, keyed by enclosing symbol ───────────────────────────────
     let mut sites: BTreeMap<&str, PanicSiteRef> = BTreeMap::new();
@@ -332,7 +295,7 @@ pub fn panic_reach(
                 &mut sites,
                 &mut owner_of_site,
                 &mut unattributed,
-                &nodes,
+                nodes,
                 id,
                 site.enclosing_symbol,
                 site_ref,
@@ -350,36 +313,16 @@ pub fn panic_reach(
                 &mut sites,
                 &mut owner_of_site,
                 &mut unattributed,
-                &nodes,
+                nodes,
                 id,
                 marker.enclosing_symbol,
                 site_ref,
             );
         }
     }
-    let mut sites_by_symbol: BTreeMap<&str, Vec<&PanicSiteRef>> = BTreeMap::new();
-    for (site_id, owner) in &owner_of_site {
-        if let Some(site) = sites.get(site_id) {
-            sites_by_symbol.entry(owner).or_default().push(site);
-        }
-    }
-    for list in sites_by_symbol.values_mut() {
-        list.sort_by(|a, b| {
-            (
-                &a.repo_relative_path,
-                a.span.map(|s| s.start_byte),
-                &a.record_id,
-            )
-                .cmp(&(
-                    &b.repo_relative_path,
-                    b.span.map(|s| s.start_byte),
-                    &b.record_id,
-                ))
-        });
-    }
-
+    let sites_by_symbol = group_sites_by_symbol(&sites, &owner_of_site);
     // ── entry points ─────────────────────────────────────────────────────────
-    let entries = entry_points(records, index, options.repo, &nodes);
+    let entries = entry_points(records, index, options.repo, nodes);
     if entries.is_empty() {
         return Err(PanicReachError::NoEntryPoints);
     }
@@ -387,48 +330,7 @@ pub fn panic_reach(
         return Err(PanicReachError::NoPanicSites);
     }
 
-    // ── outbound CALLS adjacency ─────────────────────────────────────────────
-    let mut outbound: BTreeMap<&str, Vec<OutEdge<'_>>> = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
-        let GraphRecord::Edge {
-            id,
-            label: EdgeLabel::Calls,
-            source,
-            target,
-            resolution: Some(resolution),
-            temporal,
-            ..
-        } = record
-        else {
-            continue;
-        };
-        // Latest-write-wins applies to non-temporal rewrites only: history
-        // files are not in commit order, and `current` already picked the
-        // HEAD version of a temporal edge.
-        let latest = temporal.is_some() || liveness.is_latest_edge_version(id, position);
-        let walk = match resolution {
-            CallResolution::Resolved => true,
-            CallResolution::Ambiguous => options.include_ambiguous,
-            CallResolution::Unresolved | CallResolution::UnresolvedDispatch => false,
-        };
-        if !walk
-            || !current(record)
-            || !latest
-            || !nodes.contains_key(source.as_str())
-            || !nodes.contains_key(target.as_str())
-        {
-            continue;
-        }
-        outbound.entry(source.as_str()).or_default().push((
-            target.as_str(),
-            id.as_str(),
-            *resolution,
-        ));
-    }
-    for edges in outbound.values_mut() {
-        edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        edges.dedup_by_key(|e| (e.0, e.1));
-    }
+    let outbound = graph.outbound(records, options.include_ambiguous);
 
     // ── per-entry bounded BFS ────────────────────────────────────────────────
     let mut reached_sites: BTreeSet<&str> = BTreeSet::new();
@@ -457,7 +359,7 @@ pub fn panic_reach(
             continue;
         };
         let direct = sites_by_symbol.get(entry.record.id()).map_or(0, Vec::len);
-        let witness = witness_chain(nearest_symbol, &walk.visited, &nodes);
+        let witness = witness_chain(nearest_symbol, &walk.visited, nodes);
         let path_resolution = if witness
             .iter()
             .any(|s| s.via_resolution == Some(CallResolution::Ambiguous.as_str()))
@@ -549,7 +451,7 @@ const fn unwrap_category(category: &str) -> Option<&'static str> {
     }
 }
 
-const fn is_test_symbol(record: &GraphRecord) -> bool {
+pub(super) const fn is_test_symbol(record: &GraphRecord) -> bool {
     matches!(
         record,
         GraphRecord::Node {
@@ -559,7 +461,7 @@ const fn is_test_symbol(record: &GraphRecord) -> bool {
     )
 }
 
-fn site_ref(record: &GraphRecord, category: &'static str) -> PanicSiteRef {
+pub(super) fn site_ref(record: &GraphRecord, category: &'static str) -> PanicSiteRef {
     let (path, span) = match record {
         GraphRecord::Node {
             repo_relative_path,
@@ -576,7 +478,7 @@ fn site_ref(record: &GraphRecord, category: &'static str) -> PanicSiteRef {
     }
 }
 
-fn record_site<'a>(
+pub(super) fn record_site<'a>(
     sites: &mut BTreeMap<&'a str, PanicSiteRef>,
     owner_of_site: &mut BTreeMap<&'a str, &'a str>,
     unattributed: &mut BTreeSet<&'a str>,
@@ -603,7 +505,9 @@ fn record_site<'a>(
     }
 }
 
-fn symbol_facts(record: &GraphRecord) -> (String, String, Option<String>, Option<SourceSpan>) {
+pub(super) fn symbol_facts(
+    record: &GraphRecord,
+) -> (String, String, Option<String>, Option<SourceSpan>) {
     match record {
         GraphRecord::Node {
             name,
@@ -621,7 +525,7 @@ fn symbol_facts(record: &GraphRecord) -> (String, String, Option<String>, Option
     }
 }
 
-fn entry_points<'a>(
+pub(super) fn entry_points<'a>(
     records: &'a [GraphRecord],
     index: &RepositoryIndex,
     repo: Option<&str>,
@@ -772,13 +676,160 @@ fn canonical_method_owner(owner: &str) -> String {
     format!("{prefix}{leaf}")
 }
 
-struct Walk<'a> {
-    /// symbol -> (hop, parent pointer `(parent, edge, resolution)`).
-    visited: BTreeMap<&'a str, (usize, Option<OutEdge<'a>>)>,
-    depth_capped: bool,
+/// The HEAD-anchored call graph a reach lane walks: the current node per ID
+/// and the outbound `CALLS` adjacency between them.
+///
+/// Shared by `panic-reach` and `unsafe-reach`, so both lanes read the same
+/// per-record head gate and the same deterministic edge order.
+pub(super) struct ReachGraph<'a, 'i> {
+    liveness: Liveness<'a>,
+    repo_heads: HashMap<&'a str, &'a str>,
+    head_commits: BTreeSet<&'a str>,
+    index: &'i RepositoryIndex,
+    /// Keep-last current node per ID (history: the HEAD version).
+    pub(super) nodes: BTreeMap<&'a str, &'a GraphRecord>,
 }
 
-fn walk<'a>(
+impl<'a, 'i> ReachGraph<'a, 'i> {
+    pub(super) fn new(records: &'a [GraphRecord], index: &'i RepositoryIndex) -> Self {
+        let repo_heads = super::as_of::collect_repo_heads(records);
+        let head_commits = repo_heads.values().copied().collect();
+        let mut graph = Self {
+            liveness: Liveness::new(records),
+            repo_heads,
+            head_commits,
+            index,
+            nodes: BTreeMap::new(),
+        };
+        let mut nodes = BTreeMap::new();
+        for record in records {
+            if let GraphRecord::Node { id, .. } = record
+                && graph.current(record)
+            {
+                nodes.insert(id.as_str(), record);
+            }
+        }
+        graph.nodes = nodes;
+        graph
+    }
+
+    /// Per-RECORD head gate, not per stable ID: a site ID is (file, category,
+    /// ordinal), so the same ID can sit in different functions at different
+    /// commits. Only the version written at its repository's stamped HEAD is
+    /// current. Non-temporal records, and repositories with no snapshot, keep
+    /// the plain-scan view.
+    pub(super) fn current(&self, record: &GraphRecord) -> bool {
+        if self.liveness.deleted(record.id()) {
+            return false;
+        }
+        let temporal = match record {
+            GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
+                temporal.as_ref()
+            }
+            GraphRecord::Tombstone { .. } => return false,
+        };
+        let Some(t) = temporal else { return true };
+        if self.repo_heads.is_empty() {
+            return true;
+        }
+        self.index.owner_of(record.id()).map_or_else(
+            || self.head_commits.contains(t.git_commit.as_str()),
+            |repo| {
+                self.repo_heads
+                    .get(repo)
+                    .is_none_or(|head| t.git_commit == *head)
+            },
+        )
+    }
+
+    /// Outbound `CALLS` adjacency between current nodes, each list sorted and
+    /// deduplicated by `(target, edge)`.
+    pub(super) fn outbound(
+        &self,
+        records: &'a [GraphRecord],
+        include_ambiguous: bool,
+    ) -> BTreeMap<&'a str, Vec<OutEdge<'a>>> {
+        let mut outbound: BTreeMap<&str, Vec<OutEdge<'_>>> = BTreeMap::new();
+        for (position, record) in records.iter().enumerate() {
+            let GraphRecord::Edge {
+                id,
+                label: EdgeLabel::Calls,
+                source,
+                target,
+                resolution: Some(resolution),
+                temporal,
+                ..
+            } = record
+            else {
+                continue;
+            };
+            // Latest-write-wins applies to non-temporal rewrites only: history
+            // files are not in commit order, and `current` already picked the
+            // HEAD version of a temporal edge.
+            let latest = temporal.is_some() || self.liveness.is_latest_edge_version(id, position);
+            let walk = match resolution {
+                CallResolution::Resolved => true,
+                CallResolution::Ambiguous => include_ambiguous,
+                CallResolution::Unresolved | CallResolution::UnresolvedDispatch => false,
+            };
+            if !walk
+                || !self.current(record)
+                || !latest
+                || !self.nodes.contains_key(source.as_str())
+                || !self.nodes.contains_key(target.as_str())
+            {
+                continue;
+            }
+            outbound.entry(source.as_str()).or_default().push((
+                target.as_str(),
+                id.as_str(),
+                *resolution,
+            ));
+        }
+        for edges in outbound.values_mut() {
+            edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            edges.dedup_by_key(|e| (e.0, e.1));
+        }
+        outbound
+    }
+}
+
+/// Groups attributed sites by their enclosing symbol, each list in
+/// `(path, start byte, record ID)` order.
+pub(super) fn group_sites_by_symbol<'s>(
+    sites: &'s BTreeMap<&str, PanicSiteRef>,
+    owner_of_site: &BTreeMap<&'s str, &'s str>,
+) -> BTreeMap<&'s str, Vec<&'s PanicSiteRef>> {
+    let mut sites_by_symbol: BTreeMap<&str, Vec<&PanicSiteRef>> = BTreeMap::new();
+    for (site_id, owner) in owner_of_site {
+        if let Some(site) = sites.get(site_id) {
+            sites_by_symbol.entry(*owner).or_default().push(site);
+        }
+    }
+    for list in sites_by_symbol.values_mut() {
+        list.sort_by(|a, b| {
+            (
+                &a.repo_relative_path,
+                a.span.map(|s| s.start_byte),
+                &a.record_id,
+            )
+                .cmp(&(
+                    &b.repo_relative_path,
+                    b.span.map(|s| s.start_byte),
+                    &b.record_id,
+                ))
+        });
+    }
+    sites_by_symbol
+}
+
+pub(super) struct Walk<'a> {
+    /// symbol -> (hop, parent pointer `(parent, edge, resolution)`).
+    pub(super) visited: BTreeMap<&'a str, (usize, Option<OutEdge<'a>>)>,
+    pub(super) depth_capped: bool,
+}
+
+pub(super) fn walk<'a>(
     start: &'a str,
     outbound: &BTreeMap<&'a str, Vec<OutEdge<'a>>>,
     max_depth: usize,
@@ -817,7 +868,7 @@ fn walk<'a>(
     }
 }
 
-fn witness_chain(
+pub(super) fn witness_chain(
     end: &str,
     visited: &BTreeMap<&str, (usize, Option<OutEdge<'_>>)>,
     nodes: &BTreeMap<&str, &GraphRecord>,
