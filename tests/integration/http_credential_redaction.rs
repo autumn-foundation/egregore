@@ -220,3 +220,89 @@ fn scanned_source_header_and_query_credentials_never_reach_the_graph() {
         "the header name and scheme stay as context: {graph}"
     );
 }
+
+/// Credentials whose value contains a byte outside the URL-safe / base64
+/// alphabet (`!`, `$`, `@`, `*`, `^`, …). Passwords routinely do. The value
+/// used to end at the first such byte, so a short head (`Wd`) fell under the
+/// 8-byte floor and the WHOLE credential was persisted, or a long head was
+/// masked and the tail after the punctuation was persisted.
+const PUNCTUATED_SENTINELS: &[&str] = &[
+    "PunctQuerySentinel0012",
+    "PunctHeaderSentinel0013",
+    "PunctTailSentinel0014",
+    "PunctJsonHdrSentinel0015",
+    "PunctCurlSentinel0016",
+];
+
+fn assert_no_punctuated_sentinel(graph: &str) {
+    for sentinel in PUNCTUATED_SENTINELS {
+        assert!(
+            !graph.contains(sentinel),
+            "punctuated credential {sentinel} leaked into the graph:\n{}",
+            graph
+                .lines()
+                .filter(|l| l.contains(sentinel))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}
+
+#[test]
+fn punctuated_header_and_query_credentials_never_reach_the_graph() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let log = temp.path().join("app.log");
+    fs::write(
+        &log,
+        [
+            "2026-12-01T10:00:00Z ERROR login GET https://app.example.com/login?user=bob&password=Wd!PunctQuerySentinel0012 returned 401",
+            "2026-12-01T10:00:01Z ERROR upstream rejected x-api-key: Wd$PunctHeaderSentinel0013",
+            "2026-12-01T10:00:02Z ERROR GET https://api.example.com/v1?client_secret=abcdefgh*PunctTailSentinel0014&page=2 returned 401",
+            "2026-12-01T10:00:03Z ERROR request headers={\"X-Api-Key\": \"Wd^PunctJsonHdrSentinel0015\", \"accept\": \"*/*\"}",
+            "",
+        ]
+        .join("\n"),
+    )
+    .expect("write log");
+    let graph = scan_logs(&log, temp.path(), &temp.path().join("log.graph.jsonl"));
+    assert_no_punctuated_sentinel(&graph);
+    let excerpts = excerpts(&graph);
+    assert_eq!(excerpts.len(), 4, "one event per line: {excerpts:?}");
+    for excerpt in &excerpts {
+        assert!(
+            excerpt.contains("<REDACTED:api_token:"),
+            "every credential line carries an api_token marker, got {excerpt}"
+        );
+    }
+}
+
+#[test]
+fn transcript_punctuated_curl_credentials_never_reach_the_graph() {
+    let command = "curl -H 'x-api-key: Wd@PunctCurlSentinel0016' \
+                   'https://api.example.com/login?password=Wd!PunctQuerySentinel0012'";
+    let lines = [
+        json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"Log in"}]},"timestamp":"2025-01-01T00:00:00Z","session_id":"sess_warden_punct"}),
+        json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_p1","name":"Bash","input":{"command":command}}]},"timestamp":"2025-01-01T00:00:01Z","session_id":"sess_warden_punct"}),
+        json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_p1","content":[{"type":"text","text":"{\"ok\":true}"}],"is_error":false}]},"timestamp":"2025-01-01T00:00:02Z","session_id":"sess_warden_punct"}),
+    ];
+    let transcript = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let temp = tempfile::tempdir().expect("temp dir");
+    let input = temp.path().join("transcript.jsonl");
+    let out = temp.path().join("graph.jsonl");
+    fs::write(&input, transcript).expect("write transcript");
+    egregore()
+        .arg("import-claude-code")
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .assert()
+        .success();
+    let graph = fs::read_to_string(&out).expect("read graph");
+    assert_no_punctuated_sentinel(&graph);
+    assert!(graph.contains("<REDACTED:api_token:"), "{graph}");
+}

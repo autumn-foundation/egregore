@@ -165,10 +165,14 @@ use crate::{
 /// `api_token` detector now masks those values in symbol summaries,
 /// signatures and docs, so a cache written before the fix would replay the raw
 /// credential for a source file whose bytes did not change; caches must rebuild.
+/// 33 -> 34: Warden redaction fix for punctuated header and query credentials
+/// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
+/// first byte outside the URL-safe/base64 alphabet, so a cache written before
+/// the fix would replay the unmasked head or tail; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 33;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 34;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
