@@ -106,12 +106,60 @@ impl SecretClass {
 ///
 /// Returns `(class, byte_offset)` of the first match, or `None` when no secret
 /// is found. Detection is pattern-based per `docs/schema/redaction.md §Secret
-/// Classes`. Patterns are checked most-specific-first; the first match wins.
+/// Classes`. Patterns are checked most-specific-first; the first match wins. A
+/// detector whose anchor (see [`secret_anchors`]) is absent from `value` is
+/// skipped, which cannot change the answer.
 ///
 /// Code-graph records should not be scanned via this function; [`validate_record`]
 /// already exempts them before calling detection.
 #[must_use]
 pub fn detect_secret(value: &str) -> Option<(SecretClass, usize)> {
+    let anchors = secret_anchors(value);
+    let detect = |bit: u8, class: SecretClass, find: fn(&str) -> Option<usize>| {
+        if anchors & bit == 0 {
+            None
+        } else {
+            find(value).map(|position| (class, position))
+        }
+    };
+    detect(ANCHOR_SSH, SecretClass::SshPrivateKey, find_ssh_private_key)
+        .or_else(|| {
+            detect(
+                ANCHOR_DATABASE_URL,
+                SecretClass::DatabaseUrl,
+                find_database_url,
+            )
+        })
+        .or_else(|| {
+            detect(
+                ANCHOR_CLOUD,
+                SecretClass::CloudCredential,
+                find_cloud_credential,
+            )
+        })
+        .or_else(|| {
+            detect(
+                ANCHOR_WEBHOOK,
+                SecretClass::WebhookSecret,
+                find_webhook_secret,
+            )
+        })
+        .or_else(|| {
+            detect(
+                ANCHOR_SESSION,
+                SecretClass::SessionCookie,
+                find_session_cookie,
+            )
+        })
+        .or_else(|| detect(ANCHOR_API_TOKEN, SecretClass::ApiToken, find_api_token))
+        .or_else(|| detect(ANCHOR_EMAIL, SecretClass::Email, find_email))
+        .or_else(|| detect(ANCHOR_ENV, SecretClass::EnvSecret, find_env_secret))
+}
+
+/// [`detect_secret`] without the anchor gate: every detector runs. The
+/// reference the gated version is tested against.
+#[cfg(test)]
+fn detect_secret_ungated(value: &str) -> Option<(SecretClass, usize)> {
     find_ssh_private_key(value)
         .map(|p| (SecretClass::SshPrivateKey, p))
         .or_else(|| find_database_url(value).map(|p| (SecretClass::DatabaseUrl, p)))
@@ -1392,16 +1440,108 @@ fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Anchor bits for [`secret_anchors`]: one per detector, for a substring that
+/// every one of its matches must contain.
+const ANCHOR_SSH: u8 = 1 << 0;
+const ANCHOR_DATABASE_URL: u8 = 1 << 1;
+const ANCHOR_CLOUD: u8 = 1 << 2;
+const ANCHOR_WEBHOOK: u8 = 1 << 3;
+const ANCHOR_SESSION: u8 = 1 << 4;
+const ANCHOR_API_TOKEN: u8 = 1 << 5;
+const ANCHOR_EMAIL: u8 = 1 << 6;
+const ANCHOR_ENV: u8 = 1 << 7;
+
+/// Finds, in one pass over the bytes of `value`, which detectors (of
+/// [`detect_secret`] and [`detect_secret_span`]) can possibly match it.
+///
+/// Each bit is a necessary condition for its detector, never a sufficient
+/// one: a set bit means "run the detector", a clear bit means the detector is
+/// certain to return `None`, because every match it can report contains the
+/// anchor named here.
+///
+/// - SSH key: every marker starts `-----BEGIN `.
+/// - Database URL: every scheme ends `://` (lowercasing leaves `:` and `/`).
+/// - Cloud credential: `AKIA` or `ASIA`.
+/// - Webhook secret: `whsec_`.
+/// - Session cookie: `eyJ`, or a prefix (`sessionid=` and `session=` contain
+///   `session`, `sid=` and `connect.sid=` contain `sid=`).
+/// - API token: one of the nine prefixes, or `bearer ` in any ASCII case (the
+///   detector searches an ASCII-lowercased copy, and ASCII lowercasing maps
+///   byte for byte), or an HTTP credential: a header name (each of
+///   [`CREDENTIAL_HEADERS`] contains `api-key` or `-token`, each of
+///   [`AUTHORIZATION_HEADERS`] contains `authorization`) or a `?`/`&` directly
+///   followed by one of [`CREDENTIAL_QUERY_KEYS`], all in any ASCII case.
+/// - Email: `@`. Env secret: `=`.
+///
+/// Every anchor is ASCII, so a byte-level match is also a match of the `str`
+/// searches the detectors run.
+fn secret_anchors(value: &str) -> u8 {
+    const API_PREFIXES: &[&[u8]] = &[
+        b"sk-",
+        b"sk_",
+        b"rk_",
+        b"ghp_",
+        b"ghs_",
+        b"github_pat_",
+        b"glpat-",
+        b"xoxb-",
+        b"xoxp-",
+    ];
+    let starts_with_ignore_case = |rest: &[u8], pattern: &[u8]| {
+        rest.len() >= pattern.len() && rest[..pattern.len()].eq_ignore_ascii_case(pattern)
+    };
+    let bytes = value.as_bytes();
+    let mut anchors = 0_u8;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let rest = &bytes[index..];
+        anchors |= match byte {
+            b'-' if rest.starts_with(b"-----BEGIN ") => ANCHOR_SSH,
+            b'-' if starts_with_ignore_case(rest, b"-token") => ANCHOR_API_TOKEN,
+            b'a' | b'A'
+                if starts_with_ignore_case(rest, b"api-key")
+                    || starts_with_ignore_case(rest, b"authorization") =>
+            {
+                ANCHOR_API_TOKEN
+            }
+            b'?' | b'&'
+                if CREDENTIAL_QUERY_KEYS
+                    .iter()
+                    .any(|key| starts_with_ignore_case(&rest[1..], key.as_bytes())) =>
+            {
+                ANCHOR_API_TOKEN
+            }
+            b':' if rest.starts_with(b"://") => ANCHOR_DATABASE_URL,
+            b'A' if rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA") => ANCHOR_CLOUD,
+            b'w' if rest.starts_with(b"whsec_") => ANCHOR_WEBHOOK,
+            b'e' if rest.starts_with(b"eyJ") => ANCHOR_SESSION,
+            b's' if rest.starts_with(b"session") || rest.starts_with(b"sid=") => ANCHOR_SESSION,
+            b'b' | b'B' if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"bearer ") => {
+                ANCHOR_API_TOKEN
+            }
+            b's' | b'r' | b'g' | b'x' if API_PREFIXES.iter().any(|p| rest.starts_with(p)) => {
+                ANCHOR_API_TOKEN
+            }
+            b'@' => ANCHOR_EMAIL,
+            b'=' => ANCHOR_ENV,
+            _ => 0,
+        };
+    }
+    anchors
+}
+
 /// Detects the span (class, start byte offset, and length) of the EARLIEST secret
 /// in `value`.
 ///
-/// Every detector runs and the match with the smallest start offset wins; a tie
+/// Every detector that can match runs and the match with the smallest start offset wins; a tie
 /// goes to the higher-priority class (the order below). Returning the earliest
 /// match, not the first class's match, is what makes a forward-only caller safe:
 /// `proof_capture::redact_verifier_output` copies everything before the returned
 /// span verbatim, so a class-priority pick that lay after an earlier secret let
 /// that earlier secret through (Codex review on #620). Each detector likewise
 /// returns its own earliest match across all of its patterns, at full extent.
+///
+/// A detector whose anchor (see [`secret_anchors`]) is absent from `value` is
+/// skipped, which cannot change the answer: it would have returned `None`.
 #[must_use]
 pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
     // `min_by_key` keeps the FIRST of equal keys, so a tie stays with the
@@ -1412,8 +1552,62 @@ pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
         .min_by_key(|(_, start, _)| *start)
 }
 
-/// Each detector's own first match in `value`, in class-priority order.
+/// Each detector's own first match in `value`, in class-priority order. A
+/// detector whose anchor is absent from `value` is not run: it cannot match.
 fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
+    let anchors = secret_anchors(value);
+    let run = |bit: u8, class: SecretClass, find: fn(&str) -> Option<(usize, usize)>| {
+        if anchors & bit == 0 {
+            None
+        } else {
+            find(value).map(|(start, len)| (class, start, len))
+        }
+    };
+    [
+        run(
+            ANCHOR_SSH,
+            SecretClass::SshPrivateKey,
+            find_ssh_private_key_span,
+        ),
+        run(
+            ANCHOR_DATABASE_URL,
+            SecretClass::DatabaseUrl,
+            find_database_url_span,
+        ),
+        run(
+            ANCHOR_CLOUD,
+            SecretClass::CloudCredential,
+            find_cloud_credential_span,
+        ),
+        run(
+            ANCHOR_WEBHOOK,
+            SecretClass::WebhookSecret,
+            find_webhook_secret_span,
+        ),
+        run(
+            ANCHOR_SESSION,
+            SecretClass::SessionCookie,
+            find_session_cookie_span,
+        ),
+        run(ANCHOR_API_TOKEN, SecretClass::ApiToken, find_api_token_span),
+        run(ANCHOR_EMAIL, SecretClass::Email, find_email_span),
+        run(ANCHOR_ENV, SecretClass::EnvSecret, find_env_secret_span),
+    ]
+}
+
+/// [`detect_secret_span`] without the anchor gate: every detector runs. The
+/// reference the gated version is tested against.
+#[cfg(test)]
+fn detect_secret_span_ungated(value: &str) -> Option<(SecretClass, usize, usize)> {
+    detector_matches_ungated(value)
+        .into_iter()
+        .flatten()
+        .min_by_key(|(_, start, _)| *start)
+}
+
+/// [`detector_matches`] without the anchor gate.
+#[cfg(test)]
+fn detector_matches_ungated(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
     [
         find_ssh_private_key_span(value)
             .map(|(start, len)| (SecretClass::SshPrivateKey, start, len)),
@@ -2172,5 +2366,163 @@ mod redact_code_text_termination_tests {
             redacted, "PASSWORD=<REDACTED:secret> nextword",
             "the word after an unquoted env value is preserved (space delimits): {redacted}"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_anchor_gate_tests {
+    use super::{
+        detect_secret, detect_secret_span, detect_secret_span_ungated, detect_secret_ungated,
+        redact_code_text,
+    };
+
+    /// Fragments that build texts near every detector's edge: each anchor,
+    /// near misses (wrong case, truncated, split), values long and short
+    /// enough to cross each detector's length threshold, non-ASCII bytes and
+    /// plain source code.
+    const FRAGMENTS: &[&str] = &[
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN",
+        "----BEGIN ",
+        "POSTGRES://",
+        "postgres://",
+        "mongodb+srv://",
+        "user:pw@host",
+        ":/",
+        "://",
+        "AKIA",
+        "ASIA",
+        "AKIAIOSFODNN7EXAMPLE",
+        "AKI",
+        "whsec_",
+        "whsec_abcdefghijklmnopqrstuvwxyz",
+        "eyJ",
+        "eyJhbGciOiJIUzI1NiJ9.payload",
+        "sessionid=",
+        "session=",
+        "sid=",
+        "connect.sid=",
+        "abcdef0123456789",
+        "sk-",
+        "sk_",
+        "rk_",
+        "ghp_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "s",
+        "k",
+        "_",
+        "Bearer ",
+        "BEARER ",
+        "bearer",
+        "BeArEr ",
+        "X-Api-Key: ",
+        "\"X-Goog-Api-Key\": \"",
+        "x-auth-token:",
+        "Private-Token: ",
+        "Authorization: Basic ",
+        "proxy-authorization: Token ",
+        "AUTHORIZATION:",
+        "?api_key=",
+        "&Access_Token=",
+        "?password=",
+        "&token",
+        "api-key",
+        "-token",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "@",
+        "a.b@example.com",
+        "user@",
+        "=",
+        "API_KEY=",
+        "PASSWORD=\"correct horse battery staple\"",
+        "TOKEN='",
+        "<REDACTED:secret>",
+        "«redacted:secret»",
+        "é",
+        "🔑",
+        " ",
+        "\n",
+        ";",
+        "fn main() { let x = y(); }",
+        "self.session.get()",
+    ];
+
+    /// A deterministic xorshift generator, so the test needs no new crate.
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// The anchor gate never changes an answer: over 20,000 generated texts
+    /// (plus every fragment alone and every ordered pair of fragments) both
+    /// gated detectors return exactly what running every detector returns.
+    #[test]
+    fn gated_detection_matches_ungated_detection() {
+        let mut texts: Vec<String> = FRAGMENTS.iter().map(|f| (*f).to_owned()).collect();
+        for a in FRAGMENTS {
+            for b in FRAGMENTS {
+                texts.push(format!("{a}{b}"));
+            }
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..20_000 {
+            let len = usize::try_from(next(&mut state) % 8).unwrap_or(0) + 1;
+            let mut text = String::new();
+            for _ in 0..len {
+                let pick = usize::try_from(next(&mut state)).unwrap_or(0) % FRAGMENTS.len();
+                text.push_str(FRAGMENTS[pick]);
+            }
+            texts.push(text);
+        }
+        let mut detected = 0_usize;
+        for text in &texts {
+            let gated = detect_secret_span(text);
+            assert_eq!(gated, detect_secret_span_ungated(text), "{text:?}");
+            assert_eq!(detect_secret(text), detect_secret_ungated(text), "{text:?}");
+            detected += usize::from(gated.is_some());
+        }
+        // The corpus exercises both outcomes heavily, not only the gate.
+        assert!(
+            detected > 1_000 && detected < texts.len() - 1_000,
+            "{detected}"
+        );
+    }
+
+    /// Each detector still fires when its anchor is the only one present, so
+    /// no anchor bit is wired to the wrong detector.
+    #[test]
+    fn each_detector_fires_through_its_own_anchor() {
+        for text in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+            "MySQL://admin:hunter2@db.internal/app",
+            "AKIAIOSFODNN7EXAMPLE",
+            "whsec_abcdefghijklmnopqrstuvwxyz",
+            "eyJhbGciOiJIUzI1NiJ9abcdefghijkl",
+            "connect.sid=abcdefgh1234",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "Authorization: BEARER abcdefghijklmnopqrstuvwxyz",
+            "X-Api-Key: abcdefgh12345678",
+            "curl 'https://api.example/v1?client_secret=abcdefgh12345678'",
+            "mail ops@example.com",
+            "API_KEY=supersecretvalue",
+        ] {
+            assert!(detect_secret_span(text).is_some(), "{text:?}");
+            assert_eq!(
+                detect_secret_span(text),
+                detect_secret_span_ungated(text),
+                "{text:?}"
+            );
+            let (redacted, counts) = redact_code_text(text.to_owned(), "<REDACTED:secret>");
+            assert_ne!(redacted, text, "{text:?}");
+            assert!(counts.values().sum::<usize>() >= 1, "{text:?}");
+        }
     }
 }

@@ -327,3 +327,68 @@ DHAT on ripgrep ×10: allocs 18,453,090 → 17,239,755 (−6.58%), bytes
 696,391,838 (+17.9%): the memo holds one tree's cross-file records (about
 28k CALLS edges at ripgrep HEAD) next to the commit being replayed. It is
 still bounded by one tree, as #519 requires.
+
+## `eg scan`: baseline before gating secret detection on one anchor pass
+
+Trunk `b474492`, same harness (plain `eg scan`), fresh container. Every
+code-graph text field (`summary`, `signature`, `doc`) goes through
+`redaction::detect_secret_span`, which runs eight detectors in priority order.
+Between them they make about 30 full-text substring searches (5 SSH markers,
+7 database schemes, 2 cloud prefixes, `whsec_`, `eyJ` and 4 cookie prefixes,
+9 token prefixes and `bearer `) and two whole-text ASCII-lowercase copies, on
+every field, although almost no source text contains any of those anchors.
+
+| Workload | Records | Ir | DHAT allocs | DHAT bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep | 47,427 | 8,815,119,170 | 4,085,267 | 1,904,021,085 | 445,522,864 | `eb2a7daf…b937` |
+| serde_json | 11,864 | 3,182,740,760 | | | | `48f5b000…bfc2` |
+
+Where the cost goes (ripgrep, inclusive Ir): Rust extraction walk 90.5%
+(Tree-sitter parse 22.8%, `collect_call_sites` 23.3%, `scan_body_binders`
+15.1%, `emit_reference_edges` 7.6%, `reference_text` 4.4%,
+`syntax_depth_exceeds` 3.4%), `redact_code_graph` 6.82% of which
+`detect_secret_span` 6.79% (14,411 calls; 80% of it inlined `str::find`
+searching), `Graph::to_jsonl` 6.8%, `cross_file_call_records` 6.5%.
+serde_json: `detect_secret_span` 8.26%.
+
+## `eg scan`: after: gate secret detection on one anchor pass
+
+Same harness, machine and session. `redaction::secret_anchors` walks the
+bytes of a text once and sets one bit per detector whose anchor occurs: SSH
+`-----BEGIN `, database `://`, cloud `AKIA`/`ASIA`, webhook `whsec_`, session
+`eyJ`/`session`/`sid=`, API token (the nine prefixes, or `bearer ` in any
+ASCII case), email `@`, env `=`. Each anchor is a substring every match of
+its detector contains, so `detect_secret_span` and `detect_secret` skip only
+detectors that would have returned `None`; the priority order and every
+detector body are unchanged. A test
+(`gated_detection_matches_ungated_detection`) compares both gated detectors
+with the ungated chain over every fragment pair and 20,000 generated texts;
+dropping the `sid=` anchor makes it fail.
+
+| Workload | Ir before | Ir after | Δ Ir | graph |
+|---|---|---|---|---|
+| ripgrep | 8,815,119,170 | 8,310,916,738 | −5.72% | masked sha identical, masked file byte-identical |
+| serde_json | 3,182,740,760 | 2,971,371,870 | −6.64% | masked sha identical, masked file byte-identical |
+
+`detect_secret_span` on ripgrep: 598,382,081 → 138,557,156 Ir (−76.8%; 6.79%
+→ 1.67% of the run). What remains is the anchor pass plus the email and env
+detectors, which run on almost every text because source code is full of `=`.
+DHAT on ripgrep: allocs 4,085,267 → 4,053,708 (−0.77%, the two lowercase
+copies per text), bytes 1,904,021,085 → 1,897,152,736, peak heap unchanged.
+
+## `eg scan`: re-measured after merging trunk `8e51b18`
+
+Trunk `8e51b18` (#620) changed `detect_secret_span` to run every detector and
+return the earliest match, and added HTTP header and URL-query credentials to
+`api_token`. That raised the cost of detection on trunk (ripgrep
+`detect_secret_span` 9.44% of Ir). The anchor pass gains three `api_token`
+anchors for the new forms (`api-key`, `-token`, `authorization` in any ASCII
+case, and `?`/`&` directly followed by a credential query key). Same harness,
+machine and session:
+
+| Workload | Ir trunk `8e51b18` | Ir merged | Δ Ir | graph |
+|---|---|---|---|---|
+| ripgrep | 9,097,196,871 | 8,312,102,058 | −8.63% | masked file byte-identical |
+| serde_json | 3,300,574,408 | 2,969,903,280 | −10.02% | masked file byte-identical |
+
+`detect_secret_span` on ripgrep: 858,981,889 → 139,859,042 Ir (−83.7%).
