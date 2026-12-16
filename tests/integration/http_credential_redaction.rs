@@ -274,11 +274,6 @@ fn punctuated_header_and_query_credentials_never_reach_the_graph() {
             "every credential line carries an api_token marker, got {excerpt}"
         );
     }
-    // The query value ends at the next parameter, which stays as context.
-    assert!(
-        excerpts.iter().any(|e| e.contains("&page=")),
-        "the following query parameter is not swallowed: {excerpts:?}"
-    );
 }
 
 #[test]

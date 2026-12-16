@@ -66,6 +66,12 @@ case-insensitively wherever they appear in a redacted field (a log line, a
 is replaced; the header name, scheme and query key stay as context. A value
 shorter than 8 bytes, or one that already is a marker, is left alone.
 
+A value is every printable ASCII byte up to the first delimiter: whitespace, a
+control byte, a quote (`"` `'` `` ` ``), `<`, `>`, `{` or `}`; a query value also
+ends at `&` (the next parameter) or `#` (the fragment). Punctuation such as `!`,
+`$`, `@`, `*` or `^` is part of the value, so `?password=Wd!rest` is masked
+whole. The 8-byte floor applies to the whole value.
+
 | Form | Names |
 |------|-------|
 | `<header>: <value>` (also `"<header>": "<value>"`) | `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `private-token`, `x-goog-api-key` |

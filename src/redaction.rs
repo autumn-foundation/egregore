@@ -734,18 +734,40 @@ const CREDENTIAL_QUERY_KEYS: &[&str] = &[
 /// Shortest header or query value treated as a credential (the `env_secret` floor).
 const MIN_HTTP_CREDENTIAL_LEN: usize = 8;
 
-/// Bytes of a header credential or query value: URL-safe and base64 alphabets.
-/// `<` is excluded, so a `<REDACTED:…>` marker is never re-detected.
+/// Bytes of a header credential or query value: every printable ASCII byte
+/// except the delimiters that end a value in a log line, a header map, a shell
+/// command or a source literal (whitespace, quotes, backtick, `<`, `>`, and the
+/// braces of a header map or a `${…}` template interpolation).
+///
+/// A password is free to contain `!`, `$`, `@`, `*` or `^`; ending the value at
+/// the first such byte left the tail raw, or (with a head under the floor) the
+/// whole credential. `<` is excluded, so a `<REDACTED:…>` marker is never
+/// re-detected, and non-ASCII bytes are excluded so a `«redacted:…»` marker is
+/// not either. A query value additionally ends at `&` and `#`
+/// ([`is_query_credential_byte`]).
 const fn is_http_credential_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=' | b'%')
+    byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\'' | b'`' | b'<' | b'>' | b'{' | b'}')
 }
 
-/// Length of the credential run at the start of `bytes`.
+/// Bytes of a URL query value: [`is_http_credential_byte`] minus the `&` that
+/// starts the next parameter and the `#` that starts the fragment.
+const fn is_query_credential_byte(byte: u8) -> bool {
+    is_http_credential_byte(byte) && !matches!(byte, b'&' | b'#')
+}
+
+/// Length of the header credential run at the start of `bytes`.
 fn http_credential_len(bytes: &[u8]) -> usize {
     bytes
         .iter()
         .take_while(|b| is_http_credential_byte(**b))
+        .count()
+}
+
+/// Length of the query value at the start of `bytes`.
+fn query_credential_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|b| is_query_credential_byte(**b))
         .count()
 }
 
@@ -821,7 +843,7 @@ fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
             if bytes.get(pos) != Some(&b'=') {
                 continue;
             }
-            let len = http_credential_len(&bytes[pos + 1..]);
+            let len = query_credential_len(&bytes[pos + 1..]);
             if len >= MIN_HTTP_CREDENTIAL_LEN {
                 keep_earlier(&mut best, (pos + 1, len));
                 break;
@@ -2054,6 +2076,13 @@ mod redact_code_text_termination_tests {
             ("proxy-authorization: token abcdefgh1", "abcdefgh1"),
             ("GET /v1?api_key=abcdefgh12345&page=2", "abcdefgh12345"),
             ("cb?state=1&Access_Token=abc%2Fdefgh#frag", "abc%2Fdefgh"),
+            // Punctuation is part of the value; the floor is on the whole value.
+            ("/login?password=Wd!rest123&user=bob", "Wd!rest123"),
+            ("/v1?client_secret=abcdefgh*tail#frag", "abcdefgh*tail"),
+            ("x-api-key: Wd$rest123 tail", "Wd$rest123"),
+            ("{\"X-Api-Key\": \"Wd^r@st:1,2\"}", "Wd^r@st:1,2"),
+            ("curl -H 'x-api-key: Wd@rest123'", "Wd@rest123"),
+            ("Authorization: Basic Wd!rest123)", "Wd!rest123)"),
         ];
         for (input, secret) in cases {
             let (start, len) = find_http_credential_span(input)
@@ -2116,7 +2145,7 @@ mod redact_code_text_termination_tests {
         );
         let (out, _) = redact_code_text(input.to_owned(), "<REDACTED:secret>");
         assert_eq!(out, "<REDACTED:secret>");
-        let header_then_prefix = "x-api-key: abcdefghghp_abcdefghijklmnopqrstuvwxyz!TAIL";
+        let header_then_prefix = "x-api-key: abcdefghghp_abcdefghijklmnopqrstuvwxyz TAIL";
         let (start, len) = find_api_token_span(header_then_prefix).expect("detected");
         assert_eq!(
             &header_then_prefix[start..start + len],
@@ -2141,6 +2170,10 @@ mod redact_code_text_termination_tests {
             "/v1?grant_type=refresh_token",
             "x-api-key: <REDACTED:api_token:0123456789abcdef>",
             "Authorization: Basic «redacted:secret»",
+            "x-api-key: Wd!rest",
+            "/login?password=Wd!rest&user=bob",
+            "Authorization: `Bearer ${token}`",
+            "headers: {'x-api-key': apiKey}",
         ] {
             assert_eq!(find_http_credential_span(input), None, "{input:?}");
         }
