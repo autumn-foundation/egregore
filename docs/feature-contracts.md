@@ -991,6 +991,11 @@ cargo run -- query unsafe-reach --graph graph.jsonl                # exit 0, saf
 cargo run -- query unsafe-reach --graph graph.jsonl --max-depth 0  # only entry points with unsafe in their own body
 cargo run -- query unsafe-reach --graph clean.graph.jsonl          # exit 2 (no_unsafe_sites)
 
+# Locked dependencies with a known advisory, ranked by exposure
+cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/advisory-db               # exit 0, strongest exposure first
+cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/advisory-db --name zstd   # one crate
+cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/empty                     # non-zero (advisory_db_unrecognized)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -2154,6 +2159,22 @@ nearest hop ascending, then path, name, record ID. HEAD-anchored over history. E
 `invalid_limit` / `invalid_max_depth` / bad `--repo`; 2 `no_entry_points` / `no_unsafe_sites` /
 `no_match`. Leads, never proof (`disclaimer`): soundness, dependencies, macros and dynamic dispatch
 are out of scope. See `docs/cli/unsafe-reach.md`.
+
+### `eg query advisories`
+
+`eg query advisories` joins the locked versions of directly-declared Cargo dependencies
+(`manifest-deps` #180) with a local RustSec advisory-database checkout named by `--advisory-db`
+(read only, never fetched) and the graph's import (#444) and alias-resolved external call (#258)
+sites. A version is affected when it matches no `patched` and no `unaffected` requirement
+(`semver` grammar); withdrawn advisories are counted, never reported. Each affected (declaration,
+advisory) row carries an `exposure` lead: `affected_function_called` > `affected_path_imported` >
+`crate_referenced` > `no_reference_seen`, counted only inside the declaring manifest's directory,
+with the sites behind it. Ordering: exposure, kind, crate, advisory id, manifest, record ID. Exit 0
+for an answer, including a clean one (`no_affected_dependencies`); non-zero
+`advisory_db_unreadable` / `advisory_db_unrecognized`. Skipped advisory files and unlocked
+declarations are typed diagnostics (`skipped_advisory`, `version_unknown`). The database path is
+never echoed. Leads, never proof (`disclaimer`): transitive dependencies, features, method calls
+on values and macros are out of scope. See `docs/cli/advisories.md`.
 
 ### `eg query producer-drift` (#234)
 

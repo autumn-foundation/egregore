@@ -71,6 +71,7 @@ eg query resolve  <RECORD_ID> --graph <PATH>    [--at <COMMIT> | --as-of <RFC333
 eg query resolve  <RECORD_ID> --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query resolve  <RECORD_ID> --data-dir <DIR>  --daemon [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query manifest-deps    --graph <PATH>   [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
+eg query advisories       --graph <PATH>   --advisory-db <DIR> [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
 eg query churn            --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query churn            --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query clones           --graph <PATH>    [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
@@ -323,6 +324,11 @@ Evidence-backed audit subcommands have their own pages:
   marker), declaring package, and manifest handle; `--name` answers the
   direct "do we depend on X?" lookup
   ([manifest-deps.md](manifest-deps.md), issue #180).
+
+- `eg query advisories` — which **locked direct dependencies carry a RustSec
+  advisory** in a local advisory-db checkout, ranked by exposure
+  (`affected_function_called` first) with the import and call sites behind it
+  ([advisories.md](advisories.md)).
 
 Most subcommands accept exactly one input source:
 

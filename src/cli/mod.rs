@@ -18,6 +18,7 @@ macro_rules! text_line {
     };
 }
 
+mod advisories;
 mod as_of;
 mod at;
 mod audit;
@@ -180,6 +181,7 @@ mod suppressions;
 // Appended (issue #154); kept at the end to minimize cross-lane merge conflicts.
 mod similar;
 
+pub(crate) use advisories::*;
 pub(crate) use as_of::*;
 pub(crate) use at::*;
 pub(crate) use audit::*;
@@ -3980,6 +3982,41 @@ pub(crate) enum QuerySubcommand {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Restrict the candidate set to one repository in a multi-repo store.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Which locked dependencies carry a known advisory, and how close the
+    /// code comes to the affected functions.
+    ///
+    /// Joins the locked version of every directly-declared Cargo dependency
+    /// (the `manifest-deps` facts) with a LOCAL `RustSec` advisory-database
+    /// checkout named by `--advisory-db` (nothing is fetched), then ranks each
+    /// affected (declaration, advisory) pair by exposure:
+    /// `affected_function_called` > `affected_path_imported` >
+    /// `crate_referenced` > `no_reference_seen`, citing the import and
+    /// call sites behind it. Rows are leads, never proof of reachability;
+    /// transitive dependencies are not covered. Deterministic for a fixed
+    /// graph and database checkout; a clean answer exits 0 with a
+    /// `no_affected_dependencies` diagnostic.
+    ///
+    /// Documented in `docs/cli/advisories.md`.
+    Advisories {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Local `RustSec` advisory-db checkout (the directory holding `crates/`).
+        #[arg(long)]
+        advisory_db: PathBuf,
+        /// Only check declarations of this exact crate name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Restrict the surface to one repository in a multi-repo store.
         #[arg(long)]
         repo: Option<String>,
         /// Output format.
@@ -12054,6 +12091,36 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_coupling_cmd(&records, &path, selected.as_deref(), &options, format)
+        }
+        QuerySubcommand::Advisories {
+            graph,
+            data_dir,
+            advisory_db,
+            name,
+            repo,
+            format,
+        } => {
+            // Read-only lane: `--data-dir` reads a throwaway copy, exactly
+            // like manifest-deps.
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_advisories_cmd(
+                &records,
+                &index,
+                &advisory_db,
+                selected.as_deref(),
+                name.as_deref(),
+                format,
+            )
         }
         QuerySubcommand::ManifestDeps {
             graph,

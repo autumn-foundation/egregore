@@ -10,6 +10,7 @@
 )]
 
 // Module list is alphabetized; each query lane lives in its own file.
+mod advisories;
 mod as_of;
 mod author_scope;
 mod belief_timeline;
@@ -122,6 +123,7 @@ mod policy_context;
 // Appended (issue #162); kept at the end to minimize cross-lane merge conflicts.
 mod complexity;
 
+pub use advisories::*;
 pub use as_of::*;
 pub use author_scope::*;
 pub use belief_timeline::*;
