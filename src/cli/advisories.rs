@@ -113,6 +113,11 @@ struct AdvisoryDeclarationJson<'a> {
     manifest_path: &'a str,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(serde::Serialize)]
 struct AdvisoryFindingJson<'a> {
     advisory_id: &'a str,
@@ -127,6 +132,8 @@ struct AdvisoryFindingJson<'a> {
     date: Option<&'a str>,
     aliases: &'a [String],
     affected_functions: &'a [&'a str],
+    #[serde(skip_serializing_if = "is_zero")]
+    unclassified_function_count: usize,
     exposure: &'a str,
     crate_reference_count: usize,
     sites: Vec<AdvisorySiteJson<'a>>,
@@ -275,6 +282,7 @@ pub(crate) fn query_advisories_cmd(
                     date: f.advisory.date.as_deref(),
                     aliases: &f.advisory.aliases,
                     affected_functions: &f.affected_functions,
+                    unclassified_function_count: f.advisory.unclassified_functions,
                     exposure: f.exposure.as_str(),
                     crate_reference_count: f.crate_reference_count,
                     sites: f

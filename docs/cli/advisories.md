@@ -36,13 +36,22 @@ every read-only lane.
 
 ## Matching
 
-- **Affected version.** A locked version is affected when it matches no `patched` and no
-  `unaffected` requirement of the advisory (an advisory with neither list affects every version).
-  Requirements are matched with the `semver` crate, the grammar Cargo and the `rustsec` crate use,
-  so a prerelease matches only a requirement on the same `major.minor.patch`.
+- **Affected version.** A locked version is affected when it lies in no `patched` and no
+  `unaffected` range of the advisory (an advisory with neither list affects every version).
+  Requirements are parsed with the `semver` crate and matched the way RustSec matches advisories
+  (its OSV range conversion), not the way Cargo selects dependencies: each requirement becomes an
+  ordered range over semver precedence, so `2.0.0-beta.1` is inside `>= 1.0.0` (patched), `^` and
+  `~` end just below the next breaking version's lowest prerelease (`^1.2.0` does not cover
+  `2.0.0-alpha`), and build metadata is ignored. A requirement shape RustSec rejects (a wildcard,
+  two lower bounds, `^`/`~`/`=` paired with another bound) makes the file a `skipped_advisory`
+  (`invalid_field`).
 - **Withdrawn** advisories never produce a row; they are counted in `summary.withdrawn_ignored`.
 - **Affected functions** (`[affected.functions]`) apply only when the locked version is inside the
-  function's own ranges (an empty range list applies to every affected version). A renamed
+  function's own ranges (an empty range list applies to every affected version). Generic arguments
+  are dropped from a path (`foo::Bar<Baz>::quux` is matched as `foo::Bar::quux`, since a call or
+  `use` never writes them on a type path). A function whose path or ranges cannot be classified is
+  left out of the function tiers and counted in `unclassified_function_count`; the advisory itself
+  still counts. A renamed
   dependency (`alias = { package = "real" }`) is matched under the alias the code writes.
 - Only `crates/<name>/*.md` for the declared crate names is read. A name is checked against Cargo's
   package-name rule before it becomes a path component. Symlinks, non-regular files, files over
@@ -57,8 +66,11 @@ every read-only lane.
 | `crate_referenced` | the crate is imported or called, but no affected path was seen (also every row of an advisory that lists no functions) | the first 5 crate sites |
 | `no_reference_seen` | no import or call site names the crate | none |
 
-References count only inside the declaring manifest's directory, so one workspace member's import
-never exposes a sibling's declaration. `crate_reference_count` is the full count behind the
+References count only for the package that owns them: a site's validated crate attribution (the
+manifest the scan resolved for its file), else the deepest declaring manifest whose directory
+encloses the file. Directory containment alone is not enough, because a root package's directory
+also holds every nested member, so neither a sibling's nor a nested member's import ever exposes
+another package's declaration. `crate_reference_count` is the full count behind the
 sample.
 
 Rows sort by exposure, then kind (`vulnerability`, `unsound`, `unmaintained`, `notice`, `other`,

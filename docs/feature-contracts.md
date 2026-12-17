@@ -2165,10 +2165,11 @@ are out of scope. See `docs/cli/unsafe-reach.md`.
 `eg query advisories` joins the locked versions of directly-declared Cargo dependencies
 (`manifest-deps` #180) with a local RustSec advisory-database checkout named by `--advisory-db`
 (read only, never fetched) and the graph's import (#444) and alias-resolved external call (#258)
-sites. A version is affected when it matches no `patched` and no `unaffected` requirement
-(`semver` grammar); withdrawn advisories are counted, never reported. Each affected (declaration,
+sites. A version is affected when it lies in no `patched` and no `unaffected` range, matched as
+RustSec does (ordered ranges over semver precedence, so prereleases are ordered, not excluded);
+withdrawn advisories are counted, never reported. Each affected (declaration,
 advisory) row carries an `exposure` lead: `affected_function_called` > `affected_path_imported` >
-`crate_referenced` > `no_reference_seen`, counted only inside the declaring manifest's directory,
+`crate_referenced` > `no_reference_seen`, counted only for sites the declaring package owns,
 with the sites behind it. Ordering: exposure, kind, crate, advisory id, manifest, record ID. Exit 0
 for an answer, including a clean one (`no_affected_dependencies`); non-zero
 `advisory_db_unreadable` / `advisory_db_unrecognized`. Skipped advisory files and unlocked

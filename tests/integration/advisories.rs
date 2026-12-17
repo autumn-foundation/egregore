@@ -450,3 +450,50 @@ fn cli_skips_symlinked_advisory_files() {
         );
     }
 }
+
+#[test]
+fn a_nested_member_never_exposes_the_root_package() {
+    // A root package with a nested member: the root's directory encloses the
+    // member, but the member's call belongs to the member's declaration only.
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"inner\"]\n\n[dependencies]\nzstd = \"0.13\"\n",
+    );
+    write(root, "src/lib.rs", "pub fn nothing() {}\n");
+    write(
+        root,
+        "inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzstd = \"0.13\"\n",
+    );
+    write(root, "inner/src/lib.rs", APP_LIB);
+    let mut lock = String::from(
+        "version = 3\n\n[[package]]\nname = \"inner\"\nversion = \"0.1.0\"\ndependencies = [\"zstd\"]\n\n[[package]]\nname = \"rootpkg\"\nversion = \"0.1.0\"\ndependencies = [\"zstd\"]\n",
+    );
+    lock.push_str(&lock_entry("zstd", "0.13.3"));
+    write(root, "Cargo.lock", &lock);
+
+    let (_repo, db) = fixture();
+    let records = scan(root);
+    let index = RepositoryIndex::build(&records);
+    let catalog = catalog_from(db.path());
+    let report = advisory_exposure(&records, &index, &catalog, None, Some("zstd"));
+    let expect = |pkg: &str, exposure: &'static str| {
+        (
+            "RUSTSEC-2026-0391".to_owned(),
+            "zstd".to_owned(),
+            pkg.to_owned(),
+            exposure,
+        )
+    };
+    assert_eq!(
+        summary(&report),
+        [
+            expect("inner", "affected_function_called"),
+            expect("rootpkg", "no_reference_seen"),
+        ],
+        "{report:#?}"
+    );
+}

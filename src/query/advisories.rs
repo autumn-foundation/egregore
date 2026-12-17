@@ -197,9 +197,115 @@ pub struct Advisory {
     pub aliases: Vec<String>,
     /// `true` when the advisory carries a `withdrawn` date.
     pub withdrawn: bool,
-    patched: Vec<VersionReq>,
-    unaffected: Vec<VersionReq>,
-    functions: Vec<(String, Vec<VersionReq>)>,
+    /// `[affected.functions]` entries whose path or ranges could not be
+    /// classified; they are left out of the function tiers, never guessed.
+    pub unclassified_functions: usize,
+    patched: Vec<AdvisoryRange>,
+    unaffected: Vec<AdvisoryRange>,
+    functions: Vec<(String, Vec<AdvisoryRange>)>,
+}
+
+/// One end of an [`AdvisoryRange`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Bound {
+    Unbounded,
+    Exclusive(Version),
+    Inclusive(Version),
+}
+
+/// One advisory version requirement as an ordered range over semver
+/// precedence, the way `RustSec` matches advisories (its OSV conversion), not
+/// the way Cargo selects dependencies. The difference is prereleases:
+/// `VersionReq::matches(">= 1.0.0", 2.0.0-beta.1)` is `false` (Cargo never
+/// picks a prerelease for a release requirement) but `2.0.0-beta.1` is above
+/// `1.0.0` in precedence, so `RustSec` counts it as patched. `^` and `~` end
+/// just below the next breaking version's lowest prerelease (`-0`), so
+/// `^1.0.0` does not cover `2.0.0-alpha`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdvisoryRange {
+    req: VersionReq,
+    start: Bound,
+    end: Bound,
+}
+
+impl AdvisoryRange {
+    /// Converts a requirement with at most one lower and one upper bound;
+    /// `=`, `^` and `~` must stand alone. Any other shape (a wildcard, two
+    /// lower bounds, a bound pair with `^`) is `None`, which `RustSec` also
+    /// rejects.
+    fn new(req: VersionReq) -> Option<Self> {
+        if req.comparators.len() > 2 {
+            return None;
+        }
+        let alone = req.comparators.len() == 1;
+        let mut start = Bound::Unbounded;
+        let mut end = Bound::Unbounded;
+        for c in &req.comparators {
+            let at = Version {
+                major: c.major,
+                minor: c.minor.unwrap_or(0),
+                patch: c.patch.unwrap_or(0),
+                pre: c.pre.clone(),
+                build: semver::BuildMetadata::EMPTY,
+            };
+            let set = |slot: &mut Bound, value: Bound| -> Option<()> {
+                (*slot == Bound::Unbounded).then(|| *slot = value)
+            };
+            match c.op {
+                semver::Op::Greater => set(&mut start, Bound::Exclusive(at))?,
+                semver::Op::GreaterEq => set(&mut start, Bound::Inclusive(at))?,
+                semver::Op::Less => set(&mut end, Bound::Exclusive(at))?,
+                semver::Op::LessEq => set(&mut end, Bound::Inclusive(at))?,
+                semver::Op::Exact if alone => {
+                    start = Bound::Inclusive(at.clone());
+                    end = Bound::Inclusive(at);
+                }
+                semver::Op::Caret if alone => {
+                    let mut upper = if c.major > 0 {
+                        Version::new(c.major + 1, 0, 0)
+                    } else {
+                        match (c.minor, c.patch) {
+                            (Some(0), Some(patch)) => Version::new(0, 0, patch + 1),
+                            (Some(minor), _) => Version::new(0, minor + 1, 0),
+                            (None, _) => Version::new(1, 0, 0),
+                        }
+                    };
+                    upper.pre = semver::Prerelease::new("0").ok()?;
+                    start = Bound::Inclusive(at);
+                    end = Bound::Exclusive(upper);
+                }
+                semver::Op::Tilde if alone => {
+                    let mut upper = c.minor.map_or_else(
+                        || Version::new(c.major + 1, 0, 0),
+                        |minor| Version::new(c.major, minor + 1, 0),
+                    );
+                    upper.pre = semver::Prerelease::new("0").ok()?;
+                    start = Bound::Inclusive(at);
+                    end = Bound::Exclusive(upper);
+                }
+                // Wildcards, `=`/`^`/`~` paired with another bound, and any
+                // operator a future `semver` adds (the enum is non-exhaustive).
+                _ => return None,
+            }
+        }
+        Some(Self { req, start, end })
+    }
+
+    /// Whether `version` lies in the range by semver precedence (build
+    /// metadata ignored, prereleases ordered below their release).
+    fn contains(&self, version: &Version) -> bool {
+        let above = match &self.start {
+            Bound::Unbounded => true,
+            Bound::Exclusive(v) => version.cmp_precedence(v).is_gt(),
+            Bound::Inclusive(v) => version.cmp_precedence(v).is_ge(),
+        };
+        let below = match &self.end {
+            Bound::Unbounded => true,
+            Bound::Exclusive(v) => version.cmp_precedence(v).is_lt(),
+            Bound::Inclusive(v) => version.cmp_precedence(v).is_le(),
+        };
+        above && below
+    }
 }
 
 impl Advisory {
@@ -211,7 +317,7 @@ impl Advisory {
             .patched
             .iter()
             .chain(&self.unaffected)
-            .any(|req| req.matches(version))
+            .any(|range| range.contains(version))
     }
 
     /// The affected functions whose own ranges include `version` (a function
@@ -220,7 +326,9 @@ impl Advisory {
     pub fn affected_functions(&self, version: &Version) -> Vec<&str> {
         self.functions
             .iter()
-            .filter(|(_, reqs)| reqs.is_empty() || reqs.iter().any(|req| req.matches(version)))
+            .filter(|(_, ranges)| {
+                ranges.is_empty() || ranges.iter().any(|range| range.contains(version))
+            })
             .map(|(path, _)| path.as_str())
             .collect()
     }
@@ -228,7 +336,10 @@ impl Advisory {
     /// The `patched` requirements in `semver`'s normalized spelling.
     #[must_use]
     pub fn patched(&self) -> Vec<String> {
-        self.patched.iter().map(ToString::to_string).collect()
+        self.patched
+            .iter()
+            .map(|range| range.req.to_string())
+            .collect()
     }
 }
 
@@ -242,17 +353,37 @@ fn is_identifier_token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// `true` for an affected-function path: `::`-separated Rust identifiers
-/// (generic arguments are not part of the `RustSec` grammar).
-fn is_function_path(value: &str) -> bool {
-    value.len() <= 256
-        && value.split("::").count() >= 2
-        && value.split("::").all(|segment| {
+/// Normalizes an affected-function path to the `::`-separated identifiers a
+/// call or `use` site can name. `RustSec` paths may carry generic arguments
+/// (`foo::Bar<Baz>::quux`); a site never writes them on a type path, so they
+/// are dropped (`foo::Bar::quux`). `None` for anything else (unbalanced
+/// brackets, empty segments, non-identifier characters, over 256 bytes):
+/// that function cannot be classified, but the advisory still counts.
+fn normalize_function_path(value: &str) -> Option<String> {
+    if value.len() > 256 {
+        return None;
+    }
+    let mut stripped = String::with_capacity(value.len());
+    let mut depth = 0_usize;
+    for c in value.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            _ if depth == 0 => stripped.push(c),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let valid = stripped.split("::").count() >= 2
+        && stripped.split("::").all(|segment| {
             !segment.is_empty()
                 && segment
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
+        });
+    valid.then_some(stripped)
 }
 
 fn is_date(value: &str) -> bool {
@@ -269,7 +400,7 @@ fn is_date(value: &str) -> bool {
 
 fn parse_requirements(
     item: Option<&toml_edit::Item>,
-) -> Result<Vec<VersionReq>, AdvisoryParseError> {
+) -> Result<Vec<AdvisoryRange>, AdvisoryParseError> {
     let Some(item) = item else {
         return Ok(Vec::new());
     };
@@ -278,7 +409,10 @@ fn parse_requirements(
         .iter()
         .map(|value| {
             let text = value.as_str().ok_or(AdvisoryParseError::MissingField)?;
-            VersionReq::parse(text).map_err(|_| AdvisoryParseError::InvalidField)
+            VersionReq::parse(text)
+                .ok()
+                .and_then(AdvisoryRange::new)
+                .ok_or(AdvisoryParseError::InvalidField)
         })
         .collect()
 }
@@ -338,7 +472,8 @@ pub fn parse_advisory(text: &str) -> Result<Advisory, AdvisoryParseError> {
     let patched = parse_requirements(versions.and_then(|v| v.get("patched")))?;
     let unaffected = parse_requirements(versions.and_then(|v| v.get("unaffected")))?;
 
-    let mut functions: Vec<(String, Vec<VersionReq>)> = Vec::new();
+    let mut functions: Vec<(String, Vec<AdvisoryRange>)> = Vec::new();
+    let mut unclassified_functions = 0_usize;
     if let Some(table) = doc
         .get("affected")
         .and_then(toml_edit::Item::as_table_like)
@@ -346,13 +481,31 @@ pub fn parse_advisory(text: &str) -> Result<Advisory, AdvisoryParseError> {
         .and_then(toml_edit::Item::as_table_like)
     {
         for (path, ranges) in table.iter() {
-            if !is_function_path(path) {
-                return Err(AdvisoryParseError::InvalidField);
+            match (
+                normalize_function_path(path),
+                parse_requirements(Some(ranges)),
+            ) {
+                (Some(path), Ok(ranges)) => functions.push((path, ranges)),
+                _ => unclassified_functions += 1,
             }
-            functions.push((path.to_owned(), parse_requirements(Some(ranges))?));
         }
     }
     functions.sort_by(|a, b| a.0.cmp(&b.0));
+    // Two generic instantiations can normalize to one path: keep one entry
+    // whose ranges are the union.
+    functions.dedup_by(|later, earlier| {
+        if later.0 == earlier.0 {
+            // An empty list means every affected version, so it absorbs.
+            if earlier.1.is_empty() || later.1.is_empty() {
+                earlier.1.clear();
+            } else {
+                earlier.1.append(&mut later.1);
+            }
+            true
+        } else {
+            false
+        }
+    });
 
     let title = rest
         .lines()
@@ -370,6 +523,7 @@ pub fn parse_advisory(text: &str) -> Result<Advisory, AdvisoryParseError> {
         title,
         aliases,
         withdrawn,
+        unclassified_functions,
         patched,
         unaffected,
         functions,
@@ -699,6 +853,60 @@ fn crate_references<'a>(
     CrateReferences { imports, calls }
 }
 
+/// Which package owns each site: the record's validated crate attribution
+/// (the manifest the scan's ancestor walk resolved), else the deepest known
+/// manifest directory enclosing the file. Directory containment alone is not
+/// enough: a root package's directory also holds every nested member.
+struct SiteOwners<'a> {
+    attributed: BTreeMap<&'a str, &'a str>,
+    manifests: Vec<&'a str>,
+}
+
+impl<'a> SiteOwners<'a> {
+    fn build(records: &'a [GraphRecord], declarations: &[DeclarationRef<'a>]) -> Self {
+        let mut attributed: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+        for record in records {
+            let GraphRecord::Node {
+                id,
+                kind: NodeKind::Import | NodeKind::Diagnostic,
+                repo_relative_path: Some(path),
+                crate_attribution,
+                ..
+            } = record
+            else {
+                continue;
+            };
+            // Latest write wins, like the liveness view.
+            match crate_attribution
+                .as_ref()
+                .and_then(|a| a.owning_package_for(path))
+            {
+                Some((_, manifest)) => attributed.insert(id.as_str(), manifest),
+                None => attributed.remove(id.as_str()),
+            };
+        }
+        let mut manifests: Vec<&'a str> = declarations.iter().map(|d| d.manifest_path).collect();
+        manifests.sort_unstable();
+        manifests.dedup();
+        Self {
+            attributed,
+            manifests,
+        }
+    }
+
+    /// The owning manifest of `site`, when one is known.
+    fn owner(&self, site: &CodeSite<'_>) -> Option<&'a str> {
+        if let Some(manifest) = self.attributed.get(site.record_id) {
+            return Some(manifest);
+        }
+        self.manifests
+            .iter()
+            .filter(|manifest| in_package_dir(manifest, site.repo_relative_path))
+            .max_by_key(|manifest| manifest.len())
+            .copied()
+    }
+}
+
 /// `true` when `path` lies under the manifest's directory.
 fn in_package_dir(manifest_path: &str, path: &str) -> bool {
     let dir = manifest_path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -724,19 +932,18 @@ fn as_refs(path: &[String]) -> Vec<&str> {
 /// Classifies one finding's exposure from the crate's references in scope.
 fn classify<'a>(
     refs: &CrateReferences<'a>,
+    owners: &SiteOwners<'_>,
     manifest_path: &str,
     functions: &[Vec<String>],
 ) -> (Exposure, Vec<CodeSite<'a>>, usize) {
+    let owned = |site: &CodeSite<'_>| owners.owner(site) == Some(manifest_path);
     let imports: Vec<&(CodeSite<'a>, Vec<Vec<String>>)> = refs
         .imports
         .iter()
-        .filter(|(site, _)| in_package_dir(manifest_path, site.repo_relative_path))
+        .filter(|(site, _)| owned(site))
         .collect();
-    let calls: Vec<&(CodeSite<'a>, Vec<String>)> = refs
-        .calls
-        .iter()
-        .filter(|(site, _)| in_package_dir(manifest_path, site.repo_relative_path))
-        .collect();
+    let calls: Vec<&(CodeSite<'a>, Vec<String>)> =
+        refs.calls.iter().filter(|(site, _)| owned(site)).collect();
     let total = imports.len() + calls.len();
 
     let called: Vec<CodeSite<'a>> = calls
@@ -794,6 +1001,7 @@ pub fn advisory_exposure<'a>(
     name_filter: Option<&str>,
 ) -> AdvisoryReport<'a> {
     let declarations = live_declarations(records, index, repo_scope, name_filter);
+    let owners = SiteOwners::build(records, &live_declarations(records, index, None, None));
     let crates: BTreeSet<&str> = declarations.iter().map(|d| d.name).collect();
     let mut diagnostics: Vec<AdvisoryDiagnostic<'a>> = Vec::new();
     let mut findings: Vec<AdvisoryFinding<'a>> = Vec::new();
@@ -834,7 +1042,7 @@ pub fn advisory_exposure<'a>(
                 .entry((ident.clone(), decl.repository))
                 .or_insert_with(|| crate_references(records, index, &ident, decl.repository));
             let (exposure, sites, crate_reference_count) =
-                classify(refs, decl.manifest_path, &functions);
+                classify(refs, &owners, decl.manifest_path, &functions);
             findings.push(AdvisoryFinding {
                 advisory,
                 declaration: *decl,
@@ -1002,6 +1210,73 @@ Body.
         .expect("parses");
         assert_eq!(advisory.kind, AdvisoryKind::Unmaintained);
         assert!(advisory.affects(&Version::new(9, 9, 9)));
+    }
+
+    fn advisory_with_versions(versions: &str) -> Advisory {
+        parse_advisory(&format!(
+            "```toml\n[advisory]\nid = \"X-1\"\npackage = \"a\"\n[versions]\n{versions}\n```"
+        ))
+        .expect("parses")
+    }
+
+    #[test]
+    fn prereleases_follow_rustsec_precedence_not_cargo_selection() {
+        let v = |s: &str| Version::parse(s).expect("version");
+        // Cargo's `VersionReq` never matches a prerelease against a release
+        // requirement; RustSec orders it by precedence, so it is patched.
+        let patched = advisory_with_versions("patched = [\">= 1.0.0\"]");
+        assert!(
+            !VersionReq::parse(">= 1.0.0")
+                .unwrap()
+                .matches(&v("2.0.0-beta.1"))
+        );
+        assert!(!patched.affects(&v("2.0.0-beta.1")));
+        assert!(
+            patched.affects(&v("1.0.0-rc.1")),
+            "below 1.0.0 in precedence"
+        );
+        // `^` stops below the next major's lowest prerelease.
+        let caret = advisory_with_versions("patched = [\"^1.2.0\"]");
+        assert!(!caret.affects(&v("1.9.0")));
+        assert!(caret.affects(&v("2.0.0-alpha")));
+        let tilde = advisory_with_versions("patched = [\"~1.2\"]");
+        assert!(tilde.affects(&v("1.3.0-alpha")));
+        // An exclusive upper bound keeps its own prereleases.
+        let below = advisory_with_versions("unaffected = [\"< 1.3.0\"]");
+        assert!(!below.affects(&v("1.3.0-beta")));
+        assert!(below.affects(&v("1.3.0")));
+        let exact = advisory_with_versions("patched = [\"=1.2.3\"]");
+        assert!(
+            !exact.affects(&v("1.2.3+build.5")),
+            "build metadata is ignored"
+        );
+        // Shapes RustSec rejects are rejected, never guessed.
+        for bad in ["\"1.*\"", "\">= 1.0, >= 2.0\"", "\"^1.0, < 1.5\""] {
+            assert_eq!(
+                parse_advisory(&format!(
+                    "```toml\n[advisory]\nid = \"X-1\"\npackage = \"a\"\n[versions]\npatched = [{bad}]\n```"
+                ))
+                .unwrap_err(),
+                AdvisoryParseError::InvalidField,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_function_paths_normalize_and_bad_paths_keep_the_advisory() {
+        let advisory = parse_advisory(
+            "```toml\n[advisory]\nid = \"X-1\"\npackage = \"a\"\n[affected.functions]\n\"a::Bar<Baz<u8>>::quux\" = [\">= 1.0.0\"]\n\"a::Bar<T>::quux\" = []\n\"a::bad path\" = []\n\"a::Open<\" = []\n```",
+        )
+        .expect("an unclassifiable path never drops the advisory");
+        let v = Version::new(0, 5, 0);
+        assert_eq!(
+            advisory.affected_functions(&v),
+            ["a::Bar::quux"],
+            "instantiations merge; an empty range list absorbs the other"
+        );
+        assert_eq!(advisory.unclassified_functions, 2);
+        assert!(advisory.affects(&v));
     }
 
     #[test]
