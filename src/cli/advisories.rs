@@ -29,19 +29,39 @@ fn read_advisory_catalog<'n>(
             continue;
         }
         let dir = crates_dir.join(name);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let dir_handle = format!("crates/{name}/");
+        // Only a missing directory means "no advisories for this crate".
+        // Any other failure to enumerate it is a coverage hole and is
+        // reported, never read as a clean answer.
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                catalog.skip(&dir_handle, query::AdvisoryParseError::Unreadable);
+                continue;
+            }
         };
-        let mut files: Vec<(String, std::path::PathBuf)> = entries
-            .filter_map(std::result::Result::ok)
-            .filter_map(|entry| {
-                let file_name = entry.file_name().into_string().ok()?;
-                std::path::Path::new(&file_name)
-                    .extension()
-                    .is_some_and(|ext| ext == "md")
-                    .then(|| (file_name, entry.path()))
-            })
-            .collect();
+        let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut entry_failed = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                entry_failed = true;
+                continue;
+            };
+            // A non-UTF-8 name cannot be a RustSec `<id>.md` file.
+            let Ok(file_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if std::path::Path::new(&file_name)
+                .extension()
+                .is_some_and(|ext| ext == "md")
+            {
+                files.push((file_name, entry.path()));
+            }
+        }
+        if entry_failed {
+            catalog.skip(&dir_handle, query::AdvisoryParseError::Unreadable);
+        }
         files.sort();
         for (file_name, path) in files {
             let relative = format!("crates/{name}/{file_name}");

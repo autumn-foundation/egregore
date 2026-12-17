@@ -70,7 +70,10 @@ References count only for the package that owns them: a site's validated crate a
 manifest the scan resolved for its file), else the deepest declaring manifest whose directory
 encloses the file. Directory containment alone is not enough, because a root package's directory
 also holds every nested member, so neither a sibling's nor a nested member's import ever exposes
-another package's declaration. `crate_reference_count` is the full count behind the
+another package's declaration. Within a package, the dependency kind is honored the way Cargo
+builds targets: the build script (`build.rs` beside the manifest) uses only
+`[build-dependencies]`, so a `build.rs` site counts only for a `build` declaration and a `build`
+declaration counts only `build.rs` sites. Normal and dev declarations both count every other site. `crate_reference_count` is the full count behind the
 sample.
 
 Rows sort by exposure, then kind (`vulnerability`, `unsound`, `unmaintained`, `notice`, `other`,
@@ -132,7 +135,7 @@ A clean answer is a success with a typed diagnostic, never a silent empty list:
 | `empty_dependency_surface` | the graph declares no dependencies |
 | `no_match_for_name` | `--name` matched no declaration |
 | `version_unknown` | a declaration with advisories has no locked version (`resolution` is not `locked`); its record id is cited |
-| `skipped_advisory` | `<db-relative path>: <reason>`, reason one of `missing_front_matter`, `invalid_toml`, `missing_field`, `invalid_field`, `package_mismatch`, `unreadable`, `too_large`, `not_regular_file` |
+| `skipped_advisory` | `<db-relative path>: <reason>` (`crates/<name>/: unreadable` when a crate's directory exists but cannot be enumerated: a coverage hole, never "no advisories"), reason one of `missing_front_matter`, `invalid_toml`, `missing_field`, `invalid_field`, `package_mismatch`, `unreadable`, `too_large`, `not_regular_file` |
 | `skipped_manifest` | shared with `manifest-deps`: a manifest the scan could not read, so coverage has holes |
 
 ## Determinism
@@ -147,5 +150,8 @@ The answer reads no clock; the database revision is reported so two answers can 
   `cargo deny` for the full lock; use this lane to triage which direct hits the code touches.
 - Method calls on a value (`decoder.with_context()`) and macro expansions are not call-path sites,
   so `affected_path_imported` is the strongest lead for them.
-- Cargo features, `[affected] arch` / `os`, and dynamic use are not modeled.
+- Cargo features, `[affected] arch` / `os`, and dynamic use are not modeled. A custom
+  `[package] build = "…"` script path is not modeled (only `build.rs`), and `#[cfg(test)]` code in
+  `src/` is not told apart from normal code, so normal and dev declarations of one crate share
+  those sites.
 - Advisories under the database's `rust/` tree (the standard library) are not read.

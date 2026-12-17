@@ -907,6 +907,24 @@ impl<'a> SiteOwners<'a> {
     }
 }
 
+/// Whether a site in `path` can use a dependency declared under
+/// `dependency_kind`. Cargo builds the build script (`build.rs` beside the
+/// manifest) against `[build-dependencies]` only, and every other target
+/// against `[dependencies]` plus, for tests, benches, examples and
+/// `#[cfg(test)]` code, `[dev-dependencies]`. So a `build.rs` site belongs to
+/// a `build` declaration and to nothing else, and a `build` declaration owns
+/// only `build.rs` sites. Normal and dev declarations both admit every other
+/// site: `#[cfg(test)]` code in `src/` is not distinguishable by path.
+fn kind_admits(dependency_kind: &str, manifest_path: &str, path: &str) -> bool {
+    let dir = manifest_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let build_script = if dir.is_empty() {
+        "build.rs".to_owned()
+    } else {
+        format!("{dir}/build.rs")
+    };
+    (path == build_script) == (dependency_kind == "build")
+}
+
 /// `true` when `path` lies under the manifest's directory.
 fn in_package_dir(manifest_path: &str, path: &str) -> bool {
     let dir = manifest_path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -934,9 +952,13 @@ fn classify<'a>(
     refs: &CrateReferences<'a>,
     owners: &SiteOwners<'_>,
     manifest_path: &str,
+    dependency_kind: &str,
     functions: &[Vec<String>],
 ) -> (Exposure, Vec<CodeSite<'a>>, usize) {
-    let owned = |site: &CodeSite<'_>| owners.owner(site) == Some(manifest_path);
+    let owned = |site: &CodeSite<'_>| {
+        owners.owner(site) == Some(manifest_path)
+            && kind_admits(dependency_kind, manifest_path, site.repo_relative_path)
+    };
     let imports: Vec<&(CodeSite<'a>, Vec<Vec<String>>)> = refs
         .imports
         .iter()
@@ -1041,8 +1063,13 @@ pub fn advisory_exposure<'a>(
             let refs = reference_cache
                 .entry((ident.clone(), decl.repository))
                 .or_insert_with(|| crate_references(records, index, &ident, decl.repository));
-            let (exposure, sites, crate_reference_count) =
-                classify(refs, &owners, decl.manifest_path, &functions);
+            let (exposure, sites, crate_reference_count) = classify(
+                refs,
+                &owners,
+                decl.manifest_path,
+                decl.dependency_kind,
+                &functions,
+            );
             findings.push(AdvisoryFinding {
                 advisory,
                 declaration: *decl,
@@ -1297,6 +1324,30 @@ Body.
             import_paths("a::{b::{C, D}, E}"),
             [vec!["a"]],
             "nested groups reduce to the outer prefix"
+        );
+    }
+
+    #[test]
+    fn build_scripts_use_only_build_dependencies() {
+        assert!(kind_admits("build", "Cargo.toml", "build.rs"));
+        assert!(!kind_admits("normal", "Cargo.toml", "build.rs"));
+        assert!(!kind_admits("dev", "Cargo.toml", "build.rs"));
+        assert!(!kind_admits("build", "Cargo.toml", "src/lib.rs"));
+        assert!(kind_admits("normal", "Cargo.toml", "src/lib.rs"));
+        assert!(kind_admits("dev", "Cargo.toml", "tests/it.rs"));
+        assert!(kind_admits(
+            "build",
+            "crates/a/Cargo.toml",
+            "crates/a/build.rs"
+        ));
+        assert!(!kind_admits(
+            "normal",
+            "crates/a/Cargo.toml",
+            "crates/a/build.rs"
+        ));
+        assert!(
+            kind_admits("normal", "crates/a/Cargo.toml", "crates/a/src/build.rs"),
+            "only the build script beside the manifest is special"
         );
     }
 

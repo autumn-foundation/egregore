@@ -497,3 +497,72 @@ fn a_nested_member_never_exposes_the_root_package() {
         "{report:#?}"
     );
 }
+
+#[test]
+fn a_build_script_call_never_exposes_the_normal_dependency() {
+    // The normal dependency is locked at the affected version, the build
+    // dependency at the patched one; only `build.rs` calls the function.
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzstd = \"=0.13.3\"\n\n[build-dependencies]\nzstd = \"=0.13.4\"\n",
+    );
+    write(root, "src/lib.rs", "pub fn nothing() {}\n");
+    write(
+        root,
+        "build.rs",
+        "use zstd::stream::raw::Decoder;\n\nfn main() {\n    let _ = Decoder::with_context(&[]);\n}\n",
+    );
+    let mut lock = String::from(
+        "version = 3\n\n[[package]]\nname = \"pkg\"\nversion = \"0.1.0\"\ndependencies = [\"zstd 0.13.3\", \"zstd 0.13.4\"]\n",
+    );
+    lock.push_str(&lock_entry("zstd", "0.13.3"));
+    lock.push_str(&lock_entry("zstd", "0.13.4"));
+    write(root, "Cargo.lock", &lock);
+
+    let (_repo, db) = fixture();
+    let records = scan(root);
+    let index = RepositoryIndex::build(&records);
+    let catalog = catalog_from(db.path());
+    let report = advisory_exposure(&records, &index, &catalog, None, Some("zstd"));
+    assert_eq!(report.declarations_checked, 2, "{report:#?}");
+    assert_eq!(
+        summary(&report),
+        [(
+            "RUSTSEC-2026-0391".to_owned(),
+            "zstd".to_owned(),
+            "pkg".to_owned(),
+            "no_reference_seen"
+        )],
+        "the patched build dependency's call must not expose the normal one: {report:#?}"
+    );
+    assert_eq!(report.findings[0].declaration.dependency_kind, "normal");
+}
+
+#[test]
+fn cli_reports_an_advisory_directory_it_cannot_enumerate() {
+    let (repo, db) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    eg_scan(repo.path(), &graph);
+    // A crate entry that exists but is not a readable directory is a
+    // coverage hole, never "no advisories".
+    let zstd = db.path().join("crates/zstd");
+    std::fs::remove_dir_all(&zstd).unwrap();
+    std::fs::write(&zstd, "not a directory").unwrap();
+    let stdout = eg_advisories(&graph, db.path(), &["--name", "zstd"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == "skipped_advisory" && d["detail"] == "crates/zstd/: unreadable"),
+        "{diagnostics:?}"
+    );
+}
