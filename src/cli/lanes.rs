@@ -98,6 +98,15 @@ impl LaneStatic {
 /// (alphabetical). See the module docs for the anti-drift contract.
 const LANE_TABLE: &[(&str, LaneStatic)] = &[
     (
+        "advisories",
+        LaneStatic {
+            store_mode: StoreMode::Structural,
+            trust_classes: &["source_derived", "other"],
+            citable_handles: true,
+            freshness: &["ingest_snapshot"],
+        },
+    ),
+    (
         "at",
         LaneStatic {
             store_mode: StoreMode::Structural,

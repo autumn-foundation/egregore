@@ -15,6 +15,7 @@
 // The module list below is alphabetized (one `mod` line per file); keep it
 // that way so parallel PRs adding test files merge without conflicts.
 mod accuracy;
+mod advisories;
 mod agent_sessions;
 mod ambiguous_time_views;
 mod antigravity;
