@@ -771,7 +771,7 @@ row, after any live rows, marked `"status": "deleted"` and carrying a
 | `deletion.basis` | Meaning | Fields |
 |---|---|---|
 | `commit` | A recorded commit at or before the stamped HEAD removed it (the same change detection as `eg query lifeline`'s `removed` event). | `deleted_in_commit`, `deleted_at` (the commit's valid time) |
-| `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed). Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
+| `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed), and no recorded commit removes it. Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. Once a refresh catches history up past the removing commit (ADR 0012), the row answers `commit` instead, exactly as a fresh `eg init` of the same history would. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
 | `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
 
 The rest of the row is the symbol's LAST recorded version (path, span,
