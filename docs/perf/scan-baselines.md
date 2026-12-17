@@ -473,3 +473,14 @@ preorder with the iterator preorder for all four grammars.
 | serde_json | 1,580,223 | 1,183,342 | −25.12% | −15.35% (483,557,882) | −3.45% (2,887,710,310) | masked sha identical |
 
 Peak heap is unchanged (445,522,867 / 116,380,748 bytes).
+
+Re-measured after merging trunk `256854e` (which includes #626), same harness
+and session, ripgrep:
+
+| Counter | trunk `256854e` | merged | Δ |
+|---|---|---|---|
+| DHAT allocations | 4,068,026 | 3,022,283 | −25.71% |
+| DHAT bytes | 1,898,926,976 | 1,669,347,932 | −12.09% |
+| callgrind Ir | 7,814,406,993 | 7,547,946,068 | −3.41% |
+
+Masked graph sha256 identical (`eb2a7daf…5d03b937`).
