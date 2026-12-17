@@ -1047,22 +1047,41 @@ pub fn advisory_exposure<'a>(
             });
             continue;
         };
-        let real_ident = decl.name.replace('-', "_");
-        let ident = decl.declared_as.unwrap_or(decl.name).replace('-', "_");
+        let package_ident = decl.name.replace('-', "_");
+        let alias = decl.declared_as.map(|alias| alias.replace('-', "_"));
         for advisory in advisories.iter().filter(|a| a.affects(&version)) {
             let affected_functions = advisory.affected_functions(&version);
-            // Advisory paths name the real crate; the code names the alias.
+            // An advisory path is rooted at the dependency's LIBRARY crate
+            // name, which a `[lib] name` override can make differ from the
+            // package name (`engine-core` → `engine`). The root is taken as
+            // the advisory states it; a `package = "…"` rename replaces it
+            // with the alias the code writes.
             let functions: Vec<Vec<String>> = affected_functions
                 .iter()
                 .filter_map(|path| {
                     let mut segments = path.split("::").map(str::to_owned);
-                    (segments.next()? == real_ident)
-                        .then(|| std::iter::once(ident.clone()).chain(segments).collect())
+                    let root = segments.next()?;
+                    let code_root = alias.clone().unwrap_or(root);
+                    Some(std::iter::once(code_root).chain(segments).collect())
                 })
                 .collect();
-            let refs = reference_cache
-                .entry((ident.clone(), decl.repository))
-                .or_insert_with(|| crate_references(records, index, &ident, decl.repository));
+            // Crate-level references: the alias when renamed, else the
+            // package ident plus every library root the advisory names.
+            let mut idents: BTreeSet<String> = BTreeSet::new();
+            idents.insert(alias.clone().unwrap_or_else(|| package_ident.clone()));
+            idents.extend(functions.iter().filter_map(|f| f.first().cloned()));
+            let mut refs = CrateReferences {
+                imports: Vec::new(),
+                calls: Vec::new(),
+            };
+            for ident in &idents {
+                let cached = reference_cache
+                    .entry((ident.clone(), decl.repository))
+                    .or_insert_with(|| crate_references(records, index, ident, decl.repository));
+                refs.imports.extend(cached.imports.iter().cloned());
+                refs.calls.extend(cached.calls.iter().cloned());
+            }
+            let refs = &refs;
             let (exposure, sites, crate_reference_count) = classify(
                 refs,
                 &owners,

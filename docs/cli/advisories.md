@@ -51,7 +51,8 @@ every read-only lane.
   are dropped from a path (`foo::Bar<Baz>::quux` is matched as `foo::Bar::quux`, since a call or
   `use` never writes them on a type path). A function whose path or ranges cannot be classified is
   left out of the function tiers and counted in `unclassified_function_count`; the advisory itself
-  still counts. A renamed
+  still counts. A path's first segment is taken as the library crate root (so a `[lib] name` override is
+  matched as written); a `package = "…"` rename replaces it with the alias the code writes. A renamed
   dependency (`alias = { package = "real" }`) is matched under the alias the code writes.
 - Only `crates/<name>/*.md` for the declared crate names is read. A name is checked against Cargo's
   package-name rule before it becomes a path component. Symlinks, non-regular files, files over
@@ -155,3 +156,7 @@ The answer reads no clock; the database revision is reported so two answers can 
   `src/` is not told apart from normal code, so normal and dev declarations of one crate share
   those sites.
 - Advisories under the database's `rust/` tree (the standard library) are not read.
+- A dependency whose `[lib] name` differs from its package name (`engine-core` shipping `engine`)
+  is matched through the library roots its advisory's `[affected.functions]` paths name. When the
+  advisory names no functions, the lane only knows the package name, so a `no_reference_seen` row
+  for such a crate means "no site names the package's ident", not "unused".

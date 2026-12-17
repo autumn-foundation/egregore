@@ -566,3 +566,47 @@ fn cli_reports_an_advisory_directory_it_cannot_enumerate() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn a_lib_name_override_is_matched_through_the_advisory_path_root() {
+    // Package `engine-core` ships `[lib] name = "engine"`: code writes
+    // `engine::…`, never `engine_core::…`, and the advisory path says so.
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nengine-core = \"1\"\n",
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub fn go() -> usize {\n    engine::stream::open()\n}\n",
+    );
+    let mut lock = String::from(
+        "version = 3\n\n[[package]]\nname = \"pkg\"\nversion = \"0.1.0\"\ndependencies = [\"engine-core\"]\n",
+    );
+    lock.push_str(&lock_entry("engine-core", "1.0.0"));
+    write(root, "Cargo.lock", &lock);
+
+    let db = tempfile::tempdir().expect("tempdir");
+    write(
+        db.path(),
+        "crates/engine-core/RUSTSEC-2026-0900.md",
+        &advisory(
+            "RUSTSEC-2026-0900",
+            "engine-core",
+            "[affected.functions]\n\"engine::stream::open\" = []",
+            "patched = [\">= 1.0.1\"]",
+        ),
+    );
+    let records = scan(root);
+    let index = RepositoryIndex::build(&records);
+    let catalog = catalog_from(db.path());
+    let report = advisory_exposure(&records, &index, &catalog, None, None);
+    assert_eq!(report.findings.len(), 1, "{report:#?}");
+    let finding = &report.findings[0];
+    assert_eq!(finding.exposure.as_str(), "affected_function_called");
+    assert_eq!(finding.sites[0].written, "engine::stream::open");
+    assert_eq!(finding.crate_reference_count, 1);
+}
