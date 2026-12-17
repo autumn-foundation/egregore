@@ -398,15 +398,7 @@ pub fn non_head_current_record_ids(
             has_current.insert(id); // fallback a
             continue;
         };
-        let version_current = index.owner_of(id).map_or_else(
-            || repo_heads.values().any(|head| *head == t.git_commit),
-            |owner| {
-                repo_heads
-                    .get(owner)
-                    .is_none_or(|head| t.git_commit == **head)
-            },
-        );
-        if version_current {
+        if version_at_head(id, t, index, &repo_heads) {
             has_current.insert(id);
         } else {
             has_off_head_only.insert(id);
@@ -423,6 +415,43 @@ pub fn non_head_current_record_ids(
             .map(str::to_owned),
     );
     not_current
+}
+
+/// Whether a temporal version of `id` was recorded at its owning repository's
+/// stamped HEAD commit (any repository's HEAD when no owner resolves; a
+/// repository with no stamped HEAD counts every version as current).
+fn version_at_head(
+    id: &str,
+    t: &TemporalMetadata,
+    index: &RepositoryIndex,
+    repo_heads: &HashMap<&str, &str>,
+) -> bool {
+    index.owner_of(id).map_or_else(
+        || repo_heads.values().any(|head| *head == t.git_commit),
+        |owner| {
+            repo_heads
+                .get(owner)
+                .is_none_or(|head| t.git_commit == **head)
+        },
+    )
+}
+
+/// The IDs that have a commit-stamped version at their repository's stamped
+/// HEAD: present in the COMMITTED HEAD snapshot, whatever a working-tree
+/// refresh later retired. Non-temporal (working-tree) versions never count.
+pub(super) fn committed_at_head_ids<'r>(
+    records: &'r [GraphRecord],
+    index: &RepositoryIndex,
+) -> HashSet<&'r str> {
+    let repo_heads = collect_repo_heads(records);
+    records
+        .iter()
+        .filter(|record| {
+            record_temporal(record)
+                .is_some_and(|t| version_at_head(record.id(), t, index, &repo_heads))
+        })
+        .map(GraphRecord::id)
+        .collect()
 }
 
 /// Finds a symbol record by name at the most recent commit at or before `as_of`.

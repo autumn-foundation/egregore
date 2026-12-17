@@ -1662,7 +1662,9 @@ code no longer has comes back as its own row after any live rows, marked
 (`deleted_in_commit` + `deleted_at`, from the lifeline change detection),
 `basis: refresh` (`eg refresh` retired it from the scanned working tree; cites
 `tombstone_record_id` + `scanned_head_commit`, and claims neither a time nor
-whether the removal is committed, since tombstones carry no clock), or
+whether the removal is committed, since tombstones carry no clock; a
+removal that a refresh's history catch-up replayed answers `commit`, as a
+fresh `eg init` would), or
 `basis: absent_at_head` (no removing commit on record). The row shows the
 symbol's last recorded version; live rows are unchanged. This also fixes `eg
 init` stores, where a refresh-deleted symbol used to answer as LIVE from the

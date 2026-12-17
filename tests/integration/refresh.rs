@@ -1267,6 +1267,166 @@ fn deleted_symbols_on_init_store_are_marked_not_live_and_not_hidden() {
     assert_eq!(code, Some(2));
 }
 
+/// `eg refresh` catches history up (ADR 0012), so a symbol whose removal it
+/// replays has a recorded removing commit, exactly like a fresh `eg init` of
+/// the same history. It must answer `basis: commit` naming that commit, not
+/// `basis: refresh` ("whether the removal is committed is not recorded"),
+/// whether the refresh first saw the deletion committed or still in the tree.
+/// A deletion that is still uncommitted keeps `basis: refresh`.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn refresh_caught_up_deletion_names_its_commit_like_a_fresh_init() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(repo.join("src/lib.rs"), "pub fn keep_me() -> usize { 1 }\n").expect("write lib.rs");
+    fs::write(repo.join("src/cg.rs"), "pub fn committed_gone() {}\n").expect("write cg.rs");
+    fs::write(repo.join("src/wt.rs"), "pub fn tree_first() {}\n").expect("write wt.rs");
+    git_init_commit(&repo);
+
+    let data_dir = temp.path().join("store");
+    egregore()
+        .arg("init")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--no-embed")
+        .assert()
+        .success();
+    let refresh = || {
+        egregore()
+            .arg("refresh")
+            .arg(&repo)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .assert()
+            .success();
+    };
+
+    // `wt.rs` leaves the tree first; the refresh sees an uncommitted removal.
+    fs::remove_file(repo.join("src/wt.rs")).expect("remove wt.rs");
+    refresh();
+    let (_, rows) = symbol_rows(&data_dir, "wt::tree_first", &[]);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["deletion"]["basis"], "refresh", "{rows:?}");
+
+    // Both removals are committed; this refresh replays that commit.
+    fs::remove_file(repo.join("src/cg.rs")).expect("remove cg.rs");
+    git_commit_all(&repo, "remove cg and wt");
+    let removing = head_sha(&repo);
+    refresh();
+
+    for name in ["cg::committed_gone", "wt::tree_first"] {
+        let (code, rows) = symbol_rows(&data_dir, name, &[]);
+        assert_eq!(code, Some(0), "{name} stays searchable");
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0]["status"], "deleted", "{name}: {rows:?}");
+        assert_eq!(rows[0]["deletion"]["basis"], "commit", "{name}: {rows:?}");
+        assert_eq!(
+            rows[0]["deletion"]["deleted_in_commit"],
+            removing.as_str(),
+            "{name}: {rows:?}"
+        );
+        assert!(
+            rows[0]["deletion"]["deleted_at"].as_str().is_some(),
+            "{name}: {rows:?}"
+        );
+    }
+
+    // The partial-name lane shares the deletion marker (#585).
+    let output = egregore()
+        .args(["query", "symbols", "*_gone*", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("symbols should run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"basis\":\"commit\"") && !stdout.contains("\"basis\":\"refresh\""),
+        "{stdout}"
+    );
+}
+
+/// A side branch removed a symbol, but the merge kept it from the other
+/// parent, so the committed HEAD still has it. Deleting it in the working
+/// tree and refreshing is an uncommitted removal: it must stay
+/// `basis: refresh`, never name the side branch's removal as the commit.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn refresh_deletion_of_a_symbol_the_merge_kept_stays_refresh() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    fs::write(repo.join("src/lib.rs"), "pub fn keep_me() -> usize { 1 }\n").expect("write lib.rs");
+    fs::write(repo.join("src/kept.rs"), "pub fn merge_kept() {}\n").expect("write kept.rs");
+    git_init_commit(&repo);
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "2026-01-03T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-03T00:00:00Z")
+            .output()
+            .expect("git should run")
+            .status
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    let trunk = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "--show-current"])
+            .output()
+            .expect("git branch")
+            .stdout,
+    )
+    .expect("utf8 branch")
+    .trim()
+    .to_owned();
+    git(&["checkout", "-q", "-b", "side"]);
+    fs::remove_file(repo.join("src/kept.rs")).expect("remove kept.rs on side");
+    git_commit_all(&repo, "side removes kept");
+    git(&["checkout", "-q", &trunk]);
+    fs::write(repo.join("src/lib.rs"), "pub fn keep_me() -> usize { 2 }\n").expect("edit lib.rs");
+    git(&["commit", "-qam", "trunk edits lib"]);
+    git(&[
+        "merge",
+        "-q",
+        "--no-ff",
+        "-s",
+        "ours",
+        "side",
+        "-m",
+        "merge keeps kept",
+    ]);
+    assert!(repo.join("src/kept.rs").exists(), "the merge kept the file");
+
+    let data_dir = temp.path().join("store");
+    egregore()
+        .arg("init")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--no-embed")
+        .assert()
+        .success();
+    fs::remove_file(repo.join("src/kept.rs")).expect("remove kept.rs");
+    egregore()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    let (code, rows) = symbol_rows(&data_dir, "kept::merge_kept", &[]);
+    assert_eq!(code, Some(0), "stays searchable");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["status"], "deleted", "{rows:?}");
+    assert_eq!(rows[0]["deletion"]["basis"], "refresh", "{rows:?}");
+}
+
 /// A store built with `eg scan` + `eg ingest` has no history snapshots, and
 /// its serving read drops tombstoned nodes outright — so a symbol deleted in
 /// the working tree and refreshed used to be unfindable. It must come back

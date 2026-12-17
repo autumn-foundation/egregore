@@ -144,6 +144,11 @@ pub fn deleted_symbols_matching<'r>(
         HashSet::new()
     };
     let repo_heads = super::as_of::collect_repo_heads(records);
+    let committed_at_head = if committed {
+        super::as_of::committed_at_head_ids(records, index)
+    } else {
+        HashSet::new()
+    };
 
     let mut tombstone_of: HashMap<&str, &str> = HashMap::new();
     for record in records {
@@ -203,17 +208,28 @@ pub fn deleted_symbols_matching<'r>(
     latest
         .into_iter()
         .map(|(id, (_, record, _))| {
-            let deletion = if retired.contains(id) {
-                SymbolDeletion {
-                    basis: DeletionBasis::Refresh,
-                    deleted_in_commit: None,
-                    deleted_at: None,
-                    scanned_head_commit: scanned_head(id, index, &repo_heads),
-                    tombstone_record_id: tombstone_of.get(id).map(|t| (*t).to_owned()),
-                    note: DeletionBasis::Refresh.note(),
-                }
-            } else {
+            let refresh = || SymbolDeletion {
+                basis: DeletionBasis::Refresh,
+                deleted_in_commit: None,
+                deleted_at: None,
+                scanned_head_commit: scanned_head(id, index, &repo_heads),
+                tombstone_record_id: tombstone_of.get(id).map(|t| (*t).to_owned()),
+                note: DeletionBasis::Refresh.note(),
+            };
+            let deletion = if !retired.contains(id) {
                 committed_deletion(records, id, index)
+            } else if committed && !committed_at_head.contains(id) {
+                // A refresh that also caught history up (ADR 0012) replayed
+                // the removing commit: name it, as a fresh `eg init` would.
+                // A symbol the committed HEAD still has (for example kept by
+                // a merge after a side branch removed it) left only the
+                // working tree, and a removal no commit records stays
+                // `refresh`.
+                Some(committed_deletion(records, id, index))
+                    .filter(|d| d.basis == DeletionBasis::Commit)
+                    .unwrap_or_else(refresh)
+            } else {
+                refresh()
             };
             DeletedSymbol { record, deletion }
         })
