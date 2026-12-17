@@ -13,6 +13,14 @@
 //! The `CommandRun` for the command is still emitted (the shell really did
 //! exit 0); only the test-verification claim is withheld.
 //!
+//! The same forgery needs no shell at all: `cargo test --no-run` compiles,
+//! `cargo test -- --list` and `pytest --collect-only` list, `go test -n`
+//! prints a plan, `mvn test -DskipTests` and `./gradlew test -x test` skip
+//! the test task, and `--help` prints help. Each is ONE simple command whose
+//! exit status really is the runner's, each exits 0, and none ran a test, yet
+//! each was minted as a passing `Verification` and made the session
+//! `verified`.
+//!
 //! The control: a plain `cargo test --all` that succeeds still yields a
 //! `Verification` and a `verified` session.
 
@@ -38,6 +46,38 @@ const LAUNDERED_COMMANDS: &[&str] = &[
     "npm test `true`",
     "cargo test $(true)",
 ];
+
+/// Test commands that exit 0 WITHOUT running a single test: they compile,
+/// list, collect, print help or a dry-run plan, or skip the test task. Each
+/// one is a single simple command, so the exit status IS the runner's, but
+/// a zero status certifies nothing about any test.
+const NON_EXECUTING_COMMANDS: &[&str] = &[
+    "cargo test --no-run",
+    "cargo test --all --no-run",
+    "cargo test --help",
+    "cargo test -h",
+    "cargo test -- --list",
+    "cargo test --workspace -- --list --format terse",
+    "pytest --collect-only",
+    "pytest --co -q",
+    "python -m pytest --help",
+    "python3 -m pytest --setup-plan",
+    "pytest --version",
+    "go test -n ./...",
+    "go test -c ./pkg",
+    "go test -list . ./...",
+    "mvn test -DskipTests",
+    "mvn test -Dmaven.test.skip=true",
+    "./gradlew test -x test",
+    "./gradlew test --dry-run",
+    "make test -n",
+    "make test --dry-run",
+    "npm test --if-present",
+    "npm run test -- --listTests",
+];
+
+/// The successful output a non-executing run prints.
+const NO_TESTS_RUN_OUTPUT: &str = "Finished `test` profile [unoptimized] target(s)";
 
 /// The failing test output every laundered run prints.
 const FAILING_OUTPUT: &str = "test result: FAILED. 4 passed; 1 failed; 0 ignored";
@@ -163,6 +203,73 @@ fn claude_code_does_not_certify_a_laundered_test_exit_status() {
         "failing test runs certified as passing verification evidence:\n{}",
         forged.join("\n")
     );
+}
+
+/// Imports one transcript per command and lists the commands that still
+/// minted a `Verification`.
+fn forged_verifications(
+    import_cmd: &str,
+    transcript: fn(&str, &str) -> String,
+    commands: &[&str],
+    output: &str,
+) -> Vec<String> {
+    let mut forged = Vec::new();
+    for command in commands {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_graph, records) = import(dir.path(), import_cmd, &transcript(command, output));
+        assert_command_run_kept(&records, command);
+        let verifications = verification_nodes(&records);
+        if !verifications.is_empty() {
+            forged.push(format!(
+                "{command:?}: {} Verification node(s)",
+                verifications.len()
+            ));
+        }
+    }
+    forged
+}
+
+#[test]
+fn claude_code_does_not_certify_a_test_command_that_runs_no_tests() {
+    let forged = forged_verifications(
+        "import-claude-code",
+        claude_code_transcript,
+        NON_EXECUTING_COMMANDS,
+        NO_TESTS_RUN_OUTPUT,
+    );
+    assert!(
+        forged.is_empty(),
+        "test commands that run no tests certified as passing verification evidence:\n{}",
+        forged.join("\n")
+    );
+}
+
+#[test]
+fn antigravity_does_not_certify_a_test_command_that_runs_no_tests() {
+    let forged = forged_verifications(
+        "import-antigravity",
+        antigravity_transcript,
+        NON_EXECUTING_COMMANDS,
+        NO_TESTS_RUN_OUTPUT,
+    );
+    assert!(
+        forged.is_empty(),
+        "test commands that run no tests certified as passing verification evidence:\n{}",
+        forged.join("\n")
+    );
+}
+
+/// The session lane is where a forged verification lands: a `--no-run`
+/// compile is answered as a `verified` session.
+#[test]
+fn a_compile_only_test_command_never_makes_a_session_verified() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (graph, records) = import(
+        dir.path(),
+        "import-claude-code",
+        &claude_code_transcript("cargo test --no-run", NO_TESTS_RUN_OUTPUT),
+    );
+    assert_ne!(session_verification_status(&graph, &records), "verified");
 }
 
 #[test]
