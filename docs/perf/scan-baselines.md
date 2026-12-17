@@ -408,3 +408,23 @@ allocation, for every node they visit. `collect_call_sites` and
 |---|---|---|---|---|---|
 | ripgrep | 8,409,385,673 | 4,053,827 | 1,897,271,880 | 445,522,868 | `eb2a7daf…5d03b937` |
 | serde_json | 2,990,911,781 | 1,580,223 | 571,237,904 | 116,380,749 | `48f5b000…2aabfbc2` |
+
+### After: thread one cursor through the recursive body walks
+
+`common::for_each_child` visits a node's children (all, or named only, in
+exactly `Node::children` / `Node::named_children` order) by moving one cursor
+down and back up, so a recursive walk allocates one cursor per walk instead of
+one per node. `collect_excluded_ranges`, `collect_call_sites` and
+`scan_body_binders` thread one cursor through their recursion (and drop the
+per-node child `Vec`); `control_flow_complexity` reuses one cursor for its
+explicit stack. `RustExtractor::walk_children` (4.5% of allocations) is left
+alone: its recursion runs through every `extract_*` method. A test
+(`one_cursor_walk_matches_the_child_iterators`) compares the one-cursor
+preorder with the iterator preorder for all four grammars.
+
+| Workload | allocs before | allocs after | Δ allocs | Δ bytes | Δ Ir | graph |
+|---|---|---|---|---|---|---|
+| ripgrep | 4,053,827 | 3,008,094 | −25.80% | −12.10% (1,667,683,074) | −3.27% (8,134,336,720) | masked sha identical |
+| serde_json | 1,580,223 | 1,183,342 | −25.12% | −15.35% (483,557,882) | −3.45% (2,887,710,310) | masked sha identical |
+
+Peak heap is unchanged (445,522,867 / 116,380,748 bytes).
