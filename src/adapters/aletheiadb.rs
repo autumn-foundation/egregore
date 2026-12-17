@@ -1288,9 +1288,21 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the embedded store cannot read a node or edge.
     pub fn read_all_records(&self) -> AdapterResult<Vec<GraphRecord>> {
-        Ok(crate::history_delta::materialize_in_store_order(
+        Ok(Self::current_state_from_physical(
             self.read_all_records_physical()?,
         ))
+    }
+
+    /// [`Self::read_all_records`]'s answer, rebuilt from the records
+    /// [`Self::read_all_records_physical`] returned.
+    ///
+    /// A pure function of those records: it reads nothing from the store, so
+    /// a caller that shares the sink behind a lock can release the lock after
+    /// the physical read and rebuild without it. Over a `scan-history` ingest
+    /// this rebuild of every commit's full state is most of the read.
+    #[must_use]
+    pub fn current_state_from_physical(physical: Vec<GraphRecord>) -> Vec<GraphRecord> {
+        crate::history_delta::materialize_in_store_order(physical)
     }
 
     /// [`Self::read_all_records`] with delta-encoded history rebuilt under

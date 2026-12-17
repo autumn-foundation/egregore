@@ -10027,19 +10027,21 @@ fn load_all_records_for_verb(
     ),
     ApiError,
 > {
-    let sink = query_sink_read(state, started, budget)?;
-    // Capture the snapshot while the read lock is held.
-    let snapshot = rfc3339_now();
     // Transaction-time queries (issue #66) need superseded non-temporal versions
     // so a prior store view can be reconstructed; current-state verbs collapse to
     // the latest version per stable ID.
-    let records = if include_superseded {
-        sink.read_all_records_including_superseded()
+    let (records, snapshot) = if include_superseded {
+        let sink = query_sink_read(state, started, budget)?;
+        // Capture the snapshot while the read lock is held.
+        let snapshot = rfc3339_now();
+        let records = sink
+            .read_all_records_including_superseded()
+            .map_err(adapter_read_error_to_api)?;
+        drop(sink);
+        (records, snapshot)
     } else {
-        sink.read_all_records()
-    }
-    .map_err(adapter_read_error_to_api)?;
-    drop(sink);
+        read_current_records(state, started, budget)?
+    };
     // Post-read check: the read itself may have overrun the deadline.
     check_query_budget(started, budget)?;
     // Capture the store-wide transaction range from the *unfiltered* records
@@ -10061,6 +10063,47 @@ fn load_all_records_for_verb(
         .filter(|r| record_id_matches_domain(r.id(), domain))
         .collect();
     Ok((records, snapshot, store_tx_bounds, repo_index))
+}
+
+/// The store's current state for a query verb (exactly the records
+/// [`EmbeddedAletheiaSink::read_all_records`] returns) and the snapshot
+/// instant, captured under the sink read lock.
+///
+/// The read lock is held only for the physical store read. Rebuilding a
+/// delta-encoded `scan-history` ingest into every commit's full state
+/// ([`EmbeddedAletheiaSink::current_state_from_physical`]) is pure work over
+/// the owned records and most of a read over a history store, so it runs
+/// after the guard is released: the write worker's exclusive lock, and every
+/// reader queued behind a waiting writer, does not wait for it.
+fn read_current_records(
+    state: &ServerState,
+    started: Instant,
+    budget: Option<Duration>,
+) -> std::result::Result<(Vec<GraphRecord>, String), ApiError> {
+    read_current_records_with(
+        state,
+        started,
+        budget,
+        EmbeddedAletheiaSink::current_state_from_physical,
+    )
+}
+
+/// [`read_current_records`] with the rebuild step supplied by the caller, so
+/// a test can observe the lock state while the rebuild runs.
+fn read_current_records_with(
+    state: &ServerState,
+    started: Instant,
+    budget: Option<Duration>,
+    rebuild: impl FnOnce(Vec<GraphRecord>) -> Vec<GraphRecord>,
+) -> std::result::Result<(Vec<GraphRecord>, String), ApiError> {
+    let sink = query_sink_read(state, started, budget)?;
+    // Capture the snapshot while the read lock is held.
+    let snapshot = rfc3339_now();
+    let physical = sink
+        .read_all_records_physical()
+        .map_err(adapter_read_error_to_api)?;
+    drop(sink);
+    Ok((rebuild(physical), snapshot))
 }
 
 // ── Repository scope for query verbs (issue #67) ─────────────────────────────
@@ -12551,10 +12594,7 @@ fn load_cross_domain_records(
     started: Instant,
     budget: Option<Duration>,
 ) -> std::result::Result<(Vec<GraphRecord>, String), ApiError> {
-    let sink = query_sink_read(state, started, budget)?;
-    let snapshot = rfc3339_now();
-    let records = sink.read_all_records().map_err(adapter_read_error_to_api)?;
-    drop(sink);
+    let (records, snapshot) = read_current_records(state, started, budget)?;
     check_query_budget(started, budget)?;
     Ok((records, snapshot))
 }
@@ -16246,6 +16286,141 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "slow request headers should be bounded by a total read deadline"
         );
+        Ok(())
+    }
+
+    /// A query state serving `sink`, for tests that call the read helpers.
+    fn read_test_state(
+        store: &Path,
+        sink: &Arc<RwLock<EmbeddedAletheiaSink>>,
+    ) -> Result<ServerState> {
+        let (write_tx, _write_rx) = mpsc::sync_channel(1);
+        let idempotency = Arc::new(Mutex::new(
+            IdempotencyStore::load(store.join("idempotency.json")).context("idempotency store")?,
+        ));
+        Ok(ServerState {
+            tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
+            store_identity: store_identity_text(store),
+            sink: Arc::clone(sink),
+            write_tx,
+            jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            agents: Arc::new(Mutex::new(BTreeMap::new())),
+            idempotency,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            pressure: Arc::new(PressureTracker::new(1)),
+            error_counters: Arc::new(ErrorCounters::new()),
+            storage_mode: "plaintext".to_owned(),
+            key_source: None,
+        })
+    }
+
+    #[test]
+    fn query_reads_release_the_sink_lock_before_rebuilding_history() -> Result<()> {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let sink = Arc::new(RwLock::new(
+            EmbeddedAletheiaSink::open(temp.path().join("store"))
+                .map_err(|error| anyhow!(error.to_string()))?,
+        ));
+        let state = read_test_state(temp.path(), &sink)?;
+        let mut writer_admitted = None;
+        let (records, _snapshot) =
+            read_current_records_with(&state, Instant::now(), None, |physical| {
+                // The write worker takes this lock exclusively for every
+                // ingest: it must be free while the rebuild runs.
+                writer_admitted = Some(state.sink.try_write().is_ok());
+                physical
+            })
+            .map_err(|error| anyhow!(error.message))?;
+        assert!(records.is_empty());
+        assert_eq!(
+            writer_admitted,
+            Some(true),
+            "the rebuild must run after the sink read guard is released"
+        );
+        Ok(())
+    }
+
+    /// Commits `files` into the test repository at `repo`.
+    fn commit_files(repo: &Path, files: &[(&str, &str)], day: u32) -> Result<()> {
+        for (path, contents) in files {
+            std::fs::write(repo.join(path), contents)?;
+        }
+        let date = format!("2026-01-{day:02}T00:00:00Z");
+        for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", "change"]] {
+            let status = crate::git_command::git()
+                .arg("-C")
+                .arg(repo)
+                .args(&args)
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn query_reads_answer_the_adapter_current_state_over_a_history_ingest() -> Result<()> {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ledger@example.invalid"],
+            vec!["config", "user.name", "Ledger Test"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = crate::git_command::git()
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+        let unchanged = "pub fn keep() -> u32 { 1 }\n";
+        commit_files(
+            &repo,
+            &[("keep.rs", unchanged), ("lib.rs", "pub fn a() {}\n")],
+            1,
+        )?;
+        commit_files(
+            &repo,
+            &[("lib.rs", "pub fn a() { b() }\npub fn b() {}\n")],
+            2,
+        )?;
+        commit_files(&repo, &[("lib.rs", "pub fn b() {}\n")], 3)?;
+        let graph = temp.path().join("history.jsonl");
+        crate::history::write_repository_history_jsonl(
+            &repo,
+            Some("ledger-test"),
+            &crate::history::HistoryWindow::Full,
+            false,
+            &graph,
+            1 << 20,
+        )?;
+        let stored: Vec<GraphRecord> = std::fs::read_to_string(&graph)?
+            .lines()
+            .map(GraphRecord::from_json_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let mut sink = EmbeddedAletheiaSink::open(temp.path().join("store"))
+            .map_err(|error| anyhow!(error.to_string()))?;
+        let report = ingest_records(&stored, &mut sink);
+        assert_eq!(report.failed, 0, "{report:?}");
+        let physical = sink
+            .read_all_records_physical()
+            .map_err(|error| anyhow!(error.to_string()))?;
+        let expected = sink
+            .read_all_records()
+            .map_err(|error| anyhow!(error.to_string()))?;
+        assert!(
+            expected.len() > physical.len(),
+            "the fixture must store delta-encoded history that the read rebuilds"
+        );
+        let sink = Arc::new(RwLock::new(sink));
+        let state = read_test_state(temp.path(), &sink)?;
+        let (records, _snapshot) = read_current_records(&state, Instant::now(), None)
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(records, expected);
         Ok(())
     }
 
