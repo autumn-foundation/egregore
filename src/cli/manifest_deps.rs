@@ -47,6 +47,23 @@ pub(crate) struct ManifestDepsDiagnosticJson<'a> {
     repository: Option<&'a str>,
 }
 
+impl<'a> ManifestDepsDiagnosticJson<'a> {
+    /// Stable diagnostic code.
+    pub(crate) const fn code(&self) -> &'a str {
+        self.code
+    }
+
+    /// Diagnostic detail (a repo-relative handle), when present.
+    pub(crate) const fn detail(&self) -> Option<&'a str> {
+        self.detail
+    }
+
+    /// Citing record id, when present.
+    pub(crate) const fn record_id(&self) -> Option<&'a str> {
+        self.record_id
+    }
+}
+
 /// Top-level `query manifest-deps` response envelope.
 #[derive(serde::Serialize)]
 pub(crate) struct ManifestDepsResponse<'a> {
