@@ -392,3 +392,19 @@ machine and session:
 | serde_json | 3,300,574,408 | 2,969,903,280 | −10.02% | masked file byte-identical |
 
 `detect_secret_span` on ripgrep: 858,981,889 → 139,859,042 Ir (−83.7%).
+
+## `eg scan`: per-node Tree-sitter cursor allocations (baseline, trunk `0463701`)
+
+Same harness (`scripts/perf/scan-callgrind.sh <repo> --dhat`), release build
+with line tables. DHAT attributes 1,121,999 of ripgrep's 4,053,827 allocations
+(27.7%, and 15.3% of bytes) to `tree_sitter::Node::walk`: recursive body walks
+(`common::collect_excluded_ranges`, `rust::control_flow_complexity`,
+`RustExtractor::collect_call_sites`, `RustExtractor::scan_body_binders`,
+`RustExtractor::walk_children`) create a fresh cursor, whose stack is a heap
+allocation, for every node they visit. `collect_call_sites` and
+`scan_body_binders` also collect each node's children into a `Vec`.
+
+| Workload | Ir | allocs (blocks) | bytes | peak heap | masked graph sha256 |
+|---|---|---|---|---|---|
+| ripgrep | 8,409,385,673 | 4,053,827 | 1,897,271,880 | 445,522,868 | `eb2a7daf…5d03b937` |
+| serde_json | 2,990,911,781 | 1,580,223 | 571,237,904 | 116,380,749 | `48f5b000…2aabfbc2` |
