@@ -91,6 +91,7 @@ mod history;
 mod history_deltas;
 mod history_head_view;
 
+mod clone_divergence;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;

@@ -239,10 +239,12 @@ const fn lane_classes(subcommand: &QuerySubcommand) -> Option<RecordClasses> {
             nodes: CHANGE_NODES,
             edges: CHANGE_EDGES,
         }),
-        Q::Recency { .. } | Q::Lifeline { .. } | Q::Deltas { .. } => Some(RecordClasses {
-            nodes: SYMBOL_NODES,
-            edges: SYMBOL_EDGES,
-        }),
+        Q::Recency { .. } | Q::Lifeline { .. } | Q::Deltas { .. } | Q::CloneDivergence { .. } => {
+            Some(RecordClasses {
+                nodes: SYMBOL_NODES,
+                edges: SYMBOL_EDGES,
+            })
+        }
         Q::PublicApiDeltas { .. } => Some(RecordClasses {
             nodes: API_NODES,
             edges: API_EDGES,

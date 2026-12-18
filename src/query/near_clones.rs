@@ -529,11 +529,7 @@ pub(super) fn live_rust_function_bodies<'r>(
             continue;
         }
         in_scope += 1;
-        let body = summary
-            .find(SYMBOL_BODY_MARKER)
-            .map(|at| &summary[at + SYMBOL_BODY_MARKER.len()..])
-            .filter(|body| !body.trim().is_empty());
-        let Some(body) = body else {
+        let Some(body) = stored_body(summary) else {
             skipped_without_body += 1;
             continue;
         };
@@ -552,6 +548,15 @@ pub(super) fn live_rust_function_bodies<'r>(
         bodies,
         skipped_without_body,
     })
+}
+
+/// The comment-stripped, whitespace-collapsed body a symbol summary stores
+/// after its `Source:` marker (#206), or `None` when it stores no body.
+pub(super) fn stored_body(summary: &str) -> Option<&str> {
+    summary
+        .find(SYMBOL_BODY_MARKER)
+        .map(|at| &summary[at + SYMBOL_BODY_MARKER.len()..])
+        .filter(|body| !body.trim().is_empty())
 }
 
 /// A Rust Tree-sitter parser, or `None` when the grammar cannot load (every
