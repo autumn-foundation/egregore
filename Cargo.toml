@@ -118,7 +118,7 @@ schemars = "1"
 # `signal`: `eg refresh --watch` finishes its current refresh on Ctrl-C /
 # SIGTERM instead of dying mid-write. Adds no crate (signal-hook-registry is
 # already in the lock file).
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"], optional = true }
 ureq = "2.12"
 zeroize = "1.8.2"
 tree-sitter = "0.26.8"

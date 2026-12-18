@@ -487,6 +487,11 @@ struct ServerState {
     pressure: Arc<PressureTracker>,
     /// Monotonic per-class error counters surfaced in `GET /v1/status` (#61).
     error_counters: Arc<ErrorCounters>,
+    /// The writes the write worker has finished since the daemon started,
+    /// surfaced in `GET /v1/status` as `store_generation`. A reader that
+    /// sees the same value twice saw no write land in between, so it may
+    /// keep what it read.
+    store_generation: Arc<AtomicU64>,
     /// Storage mode of the served store (issue #54): `plaintext`/`encrypted`.
     storage_mode: String,
     /// Non-secret key-source type token (`file`/`passphrase_file`), if encrypted.
@@ -1807,6 +1812,7 @@ struct ForegroundShared {
     idempotency: Arc<Mutex<IdempotencyStore>>,
     shutdown: Arc<AtomicBool>,
     pressure: Arc<PressureTracker>,
+    store_generation: Arc<AtomicU64>,
 }
 
 /// Builds the shared [`ServerState`] handed to each accepted connection.
@@ -1827,6 +1833,7 @@ fn build_server_state(
     let idempotency = Arc::new(Mutex::new(IdempotencyStore::load(idempotency_path)?));
     let shutdown = Arc::new(AtomicBool::new(false));
     let pressure = Arc::new(PressureTracker::new(config.write_queue_capacity));
+    let store_generation = Arc::new(AtomicU64::new(0));
     let state = Arc::new(ServerState {
         tokens: Arc::clone(tokens),
         store_identity: store_identity_text(&config.data_dir),
@@ -1838,6 +1845,7 @@ fn build_server_state(
         shutdown: Arc::clone(&shutdown),
         pressure: Arc::clone(&pressure),
         error_counters: Arc::new(ErrorCounters::new()),
+        store_generation: Arc::clone(&store_generation),
         storage_mode,
         key_source,
     });
@@ -1846,6 +1854,7 @@ fn build_server_state(
         idempotency,
         shutdown,
         pressure,
+        store_generation,
     })
 }
 
@@ -1987,7 +1996,13 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
     let state = shared.state;
     let shutdown = shared.shutdown;
-    let worker = spawn_write_worker(write_rx, sink, shared.idempotency, shared.pressure);
+    let worker = spawn_write_worker(
+        write_rx,
+        sink,
+        shared.idempotency,
+        shared.pressure,
+        shared.store_generation,
+    );
 
     // Token-rotation schedule (issue #70): when rotation is enabled, the next
     // rotation instant is tracked here and checked every accept-loop pass
@@ -2127,6 +2142,97 @@ pub struct DaemonQueryRejection {
     /// daemon) so the CLI and MCP can render the exact refusal envelope the
     /// embedded lane prints.
     pub details: Option<serde_json::Value>,
+}
+
+impl DaemonQueryRejection {
+    /// Reads the rejection out of the body of a daemon error answer. A body
+    /// that is not JSON is the `parse_error` rejection, with the body as its
+    /// message.
+    #[must_use]
+    pub fn from_body(body: &str) -> Self {
+        let envelope: serde_json::Value = serde_json::from_str(body)
+            .unwrap_or_else(|_| json!({ "error": { "code": "parse_error", "message": body } }));
+        let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
+        let message = envelope["error"]["message"]
+            .as_str()
+            .unwrap_or("unknown error");
+        let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        });
+        Self {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            candidates,
+            details: envelope["error"].get("details").cloned(),
+        }
+    }
+}
+
+/// Which writes a store has taken ([`DaemonClient::store_generation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreGeneration {
+    /// The store the daemon serves.
+    pub store: String,
+    /// The process of the daemon.
+    pub daemon_pid: u32,
+    /// When the daemon started, in Unix milliseconds.
+    pub daemon_started_at_unix_ms: u128,
+    /// The writes the daemon has finished since it started.
+    pub writes: u64,
+}
+
+/// The body of a `GET /v1/records` answer.
+#[derive(Deserialize)]
+struct AllRecordsEnvelope {
+    result: AllRecordsResult,
+}
+
+#[derive(Deserialize)]
+struct AllRecordsResult {
+    records: Vec<GraphRecord>,
+    #[serde(default)]
+    unknown_schema_versions: Vec<UnknownSchemaVersion>,
+    #[serde(default)]
+    snapshot_timestamp: Option<serde_json::Value>,
+}
+
+/// Reads the records, the unknown schema versions and the snapshot time out
+/// of a `GET /v1/records` body.
+///
+/// It parses the body straight into records. A parse into a JSON tree, then
+/// a clone of the records out of it, held three copies of the whole store
+/// at once: over a store of 140,000 records, more than a gigabyte.
+fn parse_all_records_response(
+    body: &str,
+) -> Result<(Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String)> {
+    let envelope: AllRecordsEnvelope =
+        serde_json::from_str(body).context("failed to parse daemon records response")?;
+    let result = envelope.result;
+    let snapshot_timestamp = result
+        .snapshot_timestamp
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok((
+        result.records,
+        result.unknown_schema_versions,
+        snapshot_timestamp,
+    ))
+}
+
+/// What the daemon says about the semantic vector index of its store
+/// ([`DaemonClient::semantic_index_probe`]).
+#[derive(Debug, Clone)]
+pub enum SemanticIndexProbe {
+    /// The store has no index. Carries the refusal that `semantic_search`
+    /// gives such a store.
+    Absent(DaemonQueryRejection),
+    /// The store has an index, or the daemon cannot say. The
+    /// `semantic_search` verb decides.
+    Unknown,
 }
 
 impl std::fmt::Display for DaemonQueryRejection {
@@ -2936,6 +3042,29 @@ impl DaemonClient {
         serde_json::from_str(&body).context("failed to parse daemon status response")
     }
 
+    /// Which writes the store has taken: the daemon that serves it and the
+    /// `store_generation` of its status. Answers `None` for a daemon that
+    /// predates `store_generation`.
+    ///
+    /// Two equal answers mean no write landed between them, so a caller may
+    /// reuse records it read after the first. A restarted daemon counts from
+    /// zero again, so the answer names the daemon too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon does not answer its status.
+    pub fn store_generation(&self) -> Result<Option<StoreGeneration>> {
+        let status = self.status()?;
+        Ok(status["store_generation"]
+            .as_u64()
+            .map(|writes| StoreGeneration {
+                store: self.expected_store_identity.clone(),
+                daemon_pid: self.metadata.pid,
+                daemon_started_at_unix_ms: self.metadata.started_at_unix_ms,
+                writes,
+            }))
+    }
+
     /// Fetches the daemon's capability manifest: the live query verbs with
     /// `implemented`/`reserved` statuses, the query schema version, and the
     /// accepted record `(domain, kind, schema_version)` tuples — the
@@ -2978,22 +3107,7 @@ impl DaemonClient {
                 "daemon get_all_records failed with HTTP {status}: {body}"
             ));
         }
-        let envelope: serde_json::Value =
-            serde_json::from_str(&body).context("failed to parse daemon records response")?;
-        let records = serde_json::from_value(envelope["result"]["records"].clone())
-            .context("failed to parse records from envelope")?;
-        let unknown_schema_versions =
-            if let Some(val) = envelope["result"].get("unknown_schema_versions") {
-                serde_json::from_value(val.clone())
-                    .context("failed to parse unknown_schema_versions from envelope")?
-            } else {
-                Vec::new()
-            };
-        let snapshot_timestamp = envelope["result"]["snapshot_timestamp"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        Ok((records, unknown_schema_versions, snapshot_timestamp))
+        parse_all_records_response(&body)
     }
 
     /// Sends a verb query to the daemon and returns the `result.records` array.
@@ -3029,24 +3143,9 @@ impl DaemonClient {
             true,
         )?;
         if status != 200 {
-            let envelope: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_else(
-                |_| json!({ "error": { "code": "parse_error", "message": body_str } }),
-            );
-            let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
-            let message = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error");
-            let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            });
-            return Err(anyhow::Error::new(DaemonQueryRejection {
-                code: code.to_owned(),
-                message: message.to_owned(),
-                candidates,
-                details: envelope["error"].get("details").cloned(),
-            }));
+            return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
+                &body_str,
+            )));
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
@@ -3083,28 +3182,43 @@ impl DaemonClient {
             true,
         )?;
         if status != 200 {
-            let envelope: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_else(
-                |_| json!({ "error": { "code": "parse_error", "message": body_str } }),
-            );
-            let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
-            let message = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error");
-            let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            });
-            return Err(anyhow::Error::new(DaemonQueryRejection {
-                code: code.to_owned(),
-                message: message.to_owned(),
-                candidates,
-                details: envelope["error"].get("details").cloned(),
-            }));
+            return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
+                &body_str,
+            )));
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
         Ok(envelope["result"].clone())
+    }
+
+    /// Asks the daemon whether its store has a semantic vector index, before
+    /// a caller loads an embedding model (`GET /v1/semantic-index`).
+    ///
+    /// Answers [`SemanticIndexProbe::Absent`] with the exact refusal that the
+    /// `semantic_search` verb gives a store with no index. Answers
+    /// [`SemanticIndexProbe::Unknown`] when the store has an index, or when
+    /// the daemon predates the route: the caller then goes on to the verb,
+    /// which decides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be reached.
+    pub fn semantic_index_probe(&self) -> Result<SemanticIndexProbe> {
+        let (status, body) = self.request_with_rotation_retry(
+            "GET",
+            SEMANTIC_INDEX_PATH,
+            None,
+            CLIENT_OPERATION_TIMEOUT,
+            true,
+        )?;
+        if status == 200 {
+            return Ok(SemanticIndexProbe::Unknown);
+        }
+        let rejection = DaemonQueryRejection::from_body(&body);
+        if rejection.code == ErrorCode::MissingSemanticIndex.as_str() {
+            return Ok(SemanticIndexProbe::Absent(rejection));
+        }
+        Ok(SemanticIndexProbe::Unknown)
     }
 
     /// Sends a verb query with a full `as_of` selector object and returns the
@@ -3163,24 +3277,9 @@ impl DaemonClient {
             true,
         )?;
         if status != 200 {
-            let envelope: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_else(
-                |_| json!({ "error": { "code": "parse_error", "message": body_str } }),
-            );
-            let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
-            let message = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error");
-            let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            });
-            return Err(anyhow::Error::new(DaemonQueryRejection {
-                code: code.to_owned(),
-                message: message.to_owned(),
-                candidates,
-                details: envelope["error"].get("details").cloned(),
-            }));
+            return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
+                &body_str,
+            )));
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
@@ -3277,12 +3376,18 @@ fn spawn_write_worker(
     sink: Arc<RwLock<EmbeddedAletheiaSink>>,
     idempotency: Arc<Mutex<IdempotencyStore>>,
     pressure: Arc<PressureTracker>,
+    store_generation: Arc<AtomicU64>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(command) = write_rx.recv() {
             // A write that runs past a second holds the Sprite.
             let busy = crate::sprite_task::soon();
             let result = apply_write(&command, &sink, &idempotency);
+            // The write is visible before the generation moves, so a reader
+            // that read the records after it saw the old generation holds
+            // records at least that new. A failed write moves it too: that
+            // costs a reader one fresh read, never a stale answer.
+            store_generation.fetch_add(1, Ordering::SeqCst);
             drop(busy);
             // Drain one queue slot before replying so pressure recovery is
             // observable as soon as the worker finishes the write.
@@ -9777,6 +9882,8 @@ fn dispatch_request(request: &HttpRequest, state: &ServerState) -> HttpResponse 
         ("POST", "/v1/jobs/ingest") => handle_job_ingest(request, state),
         ("POST", "/v1/admin/checkpoint") => handle_checkpoint(state),
         ("GET", "/v1/records") => handle_get_all_records(state),
+        #[cfg(feature = "embeddings")]
+        ("GET", SEMANTIC_INDEX_PATH) => handle_semantic_index(state),
         _ if request.method == "GET" && request.path.starts_with("/v1/records/") => {
             let record_id = request.path.trim_start_matches("/v1/records/");
             handle_get_record(record_id, state)
@@ -9853,11 +9960,51 @@ fn handle_status(state: &ServerState) -> HttpResponse {
             "oldest_active_job": oldest_active_job,
             "error_counts": state.error_counters.snapshot_json(),
             "pressure": state.pressure.snapshot_json(),
+            "store_generation": state.store_generation.load(Ordering::SeqCst),
             "token_rotation": state.tokens.status_json(),
             "storage_mode": state.storage_mode.as_str(),
             "key_source": state.key_source.as_deref(),
         }),
     )
+}
+
+/// The route that answers whether the store has a semantic vector index.
+pub const SEMANTIC_INDEX_PATH: &str = "/v1/semantic-index";
+
+/// `GET /v1/semantic-index`: whether the store has a semantic vector index,
+/// without reading a record.
+///
+/// A client asks before it loads an embedding model. Loading the model costs
+/// seconds, and on a host with an empty model cache it downloads the model.
+/// A store fed through the daemon never has vectors, so every
+/// `semantic_search` on it ends in `missing_semantic_index` anyway.
+///
+/// - No index: the same `missing_semantic_index` error that
+///   `semantic_search` answers, so a client renders one refusal for both.
+/// - An index: `200` with `state: "loaded"` and its `dimensions`.
+/// - An index on disk that did not load: `200` with `state: "unreadable"`.
+///   Its refusal names the identity of the query model, so only the
+///   `semantic_search` verb answers it.
+#[cfg(feature = "embeddings")]
+fn handle_semantic_index(state: &ServerState) -> HttpResponse {
+    use crate::embeddings::VectorIndexState;
+
+    let Ok(sink) = state.sink.read() else {
+        return HttpResponse::error(ApiError::internal("embedded sink lock poisoned"));
+    };
+    let index = sink.embedding_index_state();
+    drop(sink);
+    match index {
+        VectorIndexState::Absent => HttpResponse::error(ApiError::missing_semantic_index()),
+        VectorIndexState::Loaded { dimensions } => HttpResponse::success(
+            None,
+            200,
+            json!({ "state": "loaded", "dimensions": dimensions }),
+        ),
+        VectorIndexState::Unreadable { .. } => {
+            HttpResponse::success(None, 200, json!({ "state": "unreadable" }))
+        }
+    }
 }
 
 fn handle_get_all_records(state: &ServerState) -> HttpResponse {
@@ -15727,6 +15874,58 @@ fn unix_ms() -> u128 {
 }
 
 #[cfg(test)]
+mod records_response_tests {
+    use super::parse_all_records_response;
+    use crate::GraphRecord;
+
+    const EDGE: &str = r#"{"record_type":"edge","id":"codegraph:v12:0000d6ee5a12100cace615dacb8729b21c272a4593d0d6ee286e74b00889feee","schema_version":12,"label":"CALLS","source":"codegraph:v12:46eda1c7a9b0c107584e7e60332d861ced409ef5ce0dbd804a19e74f6ee7a561","target":"codegraph:v12:57d1d78b6da3b83b67692866a859a1dd0062b3e8afadcff6713bf91738f567b1","resolution":"ambiguous","summary":"a calls b"}"#;
+
+    /// The typed parse reads the same records as a parse through a JSON tree.
+    #[test]
+    fn the_records_read_the_same_as_through_a_json_tree() {
+        let body = format!(
+            r#"{{"ok":true,"result":{{"records":[{EDGE}],"unknown_schema_versions":[],"snapshot_timestamp":"2026-12-18T17:00:00Z"}}}}"#
+        );
+        let (records, unknown, at) = parse_all_records_response(&body).expect("the body parses");
+        let tree: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let through_tree: Vec<GraphRecord> =
+            serde_json::from_value(tree["result"]["records"].clone()).expect("records");
+        assert_eq!(
+            serde_json::to_value(&records).expect("serializes"),
+            serde_json::to_value(&through_tree).expect("serializes"),
+        );
+        assert_eq!(records.len(), 1);
+        assert!(unknown.is_empty());
+        assert_eq!(at, "2026-12-18T17:00:00Z");
+    }
+
+    /// The optional fields keep their old defaults: no unknown versions, and
+    /// an empty snapshot time when it is absent or not a string.
+    #[test]
+    fn the_optional_fields_default_as_before() {
+        for result in [
+            r#"{"records":[]}"#,
+            r#"{"records":[],"snapshot_timestamp":null}"#,
+            r#"{"records":[],"snapshot_timestamp":7}"#,
+        ] {
+            let body = format!(r#"{{"ok":true,"result":{result}}}"#);
+            let (records, unknown, at) = parse_all_records_response(&body).expect("parses");
+            assert!(records.is_empty(), "{result}");
+            assert!(unknown.is_empty(), "{result}");
+            assert_eq!(at, "", "{result}");
+        }
+    }
+
+    /// A body with no records is an error, never an empty store.
+    #[test]
+    fn a_body_without_records_is_an_error() {
+        for body in ["{}", r#"{"ok":true,"result":{}}"#, "not json"] {
+            assert!(parse_all_records_response(body).is_err(), "{body}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod busy_tests {
     use super::{ApiError, BusyCode, DaemonBusy, HttpResponse};
 
@@ -16453,6 +16652,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16573,6 +16773,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16682,6 +16883,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16809,6 +17011,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16938,6 +17141,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -17222,6 +17426,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(capacity)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -17691,9 +17896,11 @@ mod tests {
             "pressure",
             "status",
             "storage_mode",
+            "store_generation",
             "token_rotation",
         ];
         let actual: Vec<String> = keys.iter().map(|k| (*k).clone()).collect();
+        assert!(body["store_generation"].is_u64(), "a count");
         assert_eq!(
             actual, expected,
             "status top-level keys must be the allow-list"
@@ -17982,6 +18189,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -18771,6 +18979,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            store_generation: Arc::new(AtomicU64::new(0)),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };

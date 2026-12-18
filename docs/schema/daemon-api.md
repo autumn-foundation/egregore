@@ -274,7 +274,8 @@ Any request including `tx_as_of` or `tx_since` fields must receive a
     "last_recovered_at_unix_ms": <integer or null>,
     "recent_events": [ <PressureEvent...> ],
     "retry_after_ms": <integer, only present while saturated>
-  }
+  },
+  "store_generation": <integer>
 }
 ```
 
@@ -302,6 +303,15 @@ liveness-vs-operational distinction are documented for operators in
   `timeout` (`query_timeout`), `auth` (`unauthorized`), and `schema_validation`
   (`unknown_schema_version`). Counters only ever increase; a status read never
   resets or mutates them.
+
+- `store_generation` — the writes the write worker has finished since this
+  daemon started. It moves after each write is visible, failed writes
+  included. A reader that sees the same value twice saw no write land in
+  between, so records it read after the first are still current. A restarted
+  daemon counts from zero again: pair the value with the `pid` and
+  `started_at_unix_ms` of `egregored.json`. `eg serve` and `eg mcp` key their
+  records cache on it (`docs/cli/serve.md`). A daemon that predates it omits
+  the field.
 
 Every field on this endpoint is a count, age, timestamp, or stable code — no
 payload, record body, transcript, command output, or secret. All of it is safe
@@ -337,6 +347,26 @@ Success result:
 ### `GET /v1/records/{record_id}` — read-back
 
 Success result: `{ "record": <GraphRecord or null> }`
+
+### `GET /v1/semantic-index` — auth required
+
+Says whether the store has a semantic vector index, without reading a
+record. A client asks before it loads an embedding model: a load costs
+seconds, and on a host with an empty model cache it downloads the model. A
+store fed through `eg serve` has no vectors, so `semantic_search` on it
+always ends in `missing_semantic_index`. `eg serve`'s `search_code` tool
+asks first.
+
+- No index: `422` with the `missing_semantic_index` error, the same error
+  `semantic_search` answers for that store.
+- An index: `200`, `{"ok":true,"result":{"state":"loaded","dimensions":384}}`.
+- An index on disk that did not load: `200`, `state: "unreadable"`. Its
+  refusal names the identity of the query model, so only `semantic_search`
+  answers it.
+
+A build without the `embeddings` feature answers `404 not_found`, as does a
+daemon that predates the route. A client then calls `semantic_search`, which
+decides.
 
 ### `POST /v1/query`
 

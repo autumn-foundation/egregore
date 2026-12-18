@@ -2924,6 +2924,17 @@ On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds
 nothing. See "Keeping the Sprite awake" in `docs/cli/serve.md`.
+`eg serve` and `eg mcp` run each tool call on the blocking thread pool,
+at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
+stops `/health` or another request: before, a tool ran on an async worker,
+and on a Sprite a few slow calls left `/health` and `search_code` with no
+answer for 120 seconds. Read tools reuse the records of their last read
+while the daemon's `store_generation` (`GET /v1/status`, moved after each
+write is visible) stays the same, and read again after a write, so answers
+stay those of the current store. `search_code` asks `GET /v1/semantic-index`
+first and answers `missing_semantic_index` on a store with no vectors (a fed
+store) without loading or downloading an embedding model. See "Slow calls
+and `/health`" and "Reads between writes" in `docs/cli/serve.md`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence
