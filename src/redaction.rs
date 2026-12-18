@@ -1686,6 +1686,34 @@ pub fn redact_code_text(
     (value, counts)
 }
 
+/// Masks each detected secret span in free text, keeping the rest.
+///
+/// Each span becomes a `<REDACTED:class:hash_prefix>` marker (auditable,
+/// irreversible). Returns the redacted text and the number of spans redacted.
+///
+/// The shared helper for text that is stored for the record but may carry an
+/// inlined credential: captured verifier output and the command lines the
+/// `capture-*` lanes record (`GITHUB_TOKEN=… cargo test`). The cursor always
+/// advances past an inserted marker, so the loop terminates; a marker is never
+/// re-scanned. Byte-identical across runs.
+#[must_use]
+pub fn redact_secret_spans(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut count = 0;
+    while let Some((class, rel_start, len)) = detect_secret_span(rest) {
+        let Some(secret) = rest.get(rel_start..rel_start + len) else {
+            break;
+        };
+        out.push_str(&rest[..rel_start]);
+        out.push_str(&redact_span(class, secret));
+        rest = &rest[rel_start + len..];
+        count += 1;
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
 /// Redacts secrets in every source-bearing text field of a code-graph node.
 ///
 /// Scrubs the `summary` plus the issue #124 `signature`/`doc` capture fields in
@@ -2399,6 +2427,32 @@ mod redact_code_text_termination_tests {
             redacted, "PASSWORD=<REDACTED:secret> nextword",
             "the word after an unquoted env value is preserved (space delimits): {redacted}"
         );
+    }
+}
+
+#[cfg(test)]
+mod redact_secret_spans_tests {
+    use super::{detect_secret_span, redact_secret_spans};
+
+    #[test]
+    fn clean_text_is_returned_unchanged() {
+        let (out, count) = redact_secret_spans("cargo test -p mini_crate -- --format json");
+        assert_eq!(out, "cargo test -p mini_crate -- --format json");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn every_credential_is_masked_and_the_rest_survives() {
+        let input = "GITHUB_TOKEN=ghp_WardenSentinel0123456789abcdefghijklm \
+                     DATABASE_URL=postgres://ci:WardenDbSentinelPw99@db/x cargo test";
+        let (out, count) = redact_secret_spans(input);
+        assert!(!out.contains("ghp_WardenSentinel"), "{out}");
+        assert!(!out.contains("WardenDbSentinelPw99"), "{out}");
+        assert!(out.ends_with(" cargo test"), "{out}");
+        assert_eq!(count, 2, "{out}");
+        assert_eq!(detect_secret_span(&out).map(|(c, ..)| c), None, "{out}");
+        // Deterministic: the same input yields the same bytes.
+        assert_eq!(redact_secret_spans(input).0, out);
     }
 }
 

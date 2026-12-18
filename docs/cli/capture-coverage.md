@@ -128,6 +128,14 @@ normalized summary. Raw report text, source snippets, tokens, and environment
 values never appear inline. Raw input bytes are retrievable only through the
 protected store handle (reported to stdout, never written into the graph).
 
+The recorded `--command` is stored for the record, never run, and is redacted
+**per span** before it enters the normalized summary: a credential it carries
+(`GITHUB_TOKEN=ghp_… cargo llvm-cov`, a database-URL password, an API-key header)
+becomes an auditable `<REDACTED:class:hash_prefix>` marker while the rest of
+the command line survives, and the node is then stamped
+`redaction_policy_version: "v1"`. A command with no detected secret is stored
+unchanged and unstamped.
+
 ## Trust separation
 
 A `CoverageReport` is deterministic runtime-derived evidence in the

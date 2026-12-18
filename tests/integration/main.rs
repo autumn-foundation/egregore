@@ -29,6 +29,7 @@ mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
 mod capture_bench;
+mod capture_command_redaction;
 mod capture_coverage;
 mod capture_proof;
 mod capture_tests;

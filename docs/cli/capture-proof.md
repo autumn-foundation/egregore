@@ -84,4 +84,4 @@ Both records classify as the existing `deterministic-but-runtime-derived` verifi
 
 ## Redaction
 
-Verifier stdout/stderr are redacted **per span** before persistence: each detected secret becomes an auditable `<REDACTED:class:hash_prefix>` marker; hashes cover the redacted bytes. Output above the 16 KiB inline ceiling is represented by hash/byte-count handles only, never inline. `redaction_policy_version: "v1"` is stamped on every record.
+Verifier stdout/stderr are redacted **per span** before persistence: each detected secret becomes an auditable `<REDACTED:class:hash_prefix>` marker; hashes cover the redacted bytes. Output above the 16 KiB inline ceiling is represented by hash/byte-count handles only, never inline. `redaction_policy_version: "v1"` is stamped on every record. The argv recorded in the `CommandRun` summary is redacted the same way, so a credential passed through `--verus-arg` never lands raw.
