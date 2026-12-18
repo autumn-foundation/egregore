@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, TryLockError,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -4583,7 +4583,7 @@ fn validate_semantic_domain_records(
             if id.starts_with("semantic:v1:") || domain.as_deref() == Some("semantic"))
     };
     let store_records = if records.iter().any(is_semantic_node) {
-        snapshots.all_records(|| sink_read(sink), read_records_for_write)?
+        snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)?
     } else {
         Arc::new(Vec::new())
     };
@@ -8616,7 +8616,9 @@ fn validate_and_synthesize_evidence_edges(
     let prefetched = records
         .iter()
         .any(needs_store_records)
-        .then(|| snapshots.all_records(|| sink_read(sink), read_records_for_write))
+        .then(|| {
+            snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)
+        })
         .transpose()?;
     // Phase 1: validate and resolve all targets while holding the read lock.
     let resolved: Vec<ResolvedLink> = {
@@ -10204,35 +10206,37 @@ impl StoreSnapshots {
     /// Every record of the store, as `read_all_records` reads it.
     fn all_records<'a>(
         &self,
+        deadline: Deadline,
         lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
         read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<Vec<GraphRecord>, ApiError>,
     ) -> std::result::Result<Arc<Vec<GraphRecord>>, ApiError> {
-        self.snapshot(&self.all_records, lock, read)
+        self.snapshot(&self.all_records, deadline, lock, read)
     }
 
     /// The current view of the store, as `inspect_current_records` reads it.
     fn current_records<'a>(
         &self,
+        deadline: Deadline,
         lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
         read: impl FnOnce(
             &EmbeddedAletheiaSink,
         ) -> std::result::Result<crate::adapters::InspectStoreReport, ApiError>,
     ) -> std::result::Result<Arc<crate::adapters::InspectStoreReport>, ApiError> {
-        self.snapshot(&self.current, lock, read)
+        self.snapshot(&self.current, deadline, lock, read)
     }
 
     /// The kept snapshot of `slot` when no write landed since it was read,
     /// else a new one read with `read` under the store lock from `lock`.
-    /// Callers that come during a read wait for it and share it.
+    /// Callers that come during a read wait for it and share it, until
+    /// their `deadline`.
     fn snapshot<'a, T>(
         &self,
         slot: &Mutex<Option<(u64, Arc<T>)>>,
+        deadline: Deadline,
         lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
         read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<T, ApiError>,
     ) -> std::result::Result<Arc<T>, ApiError> {
-        let mut kept = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = deadline.lock(slot)?;
         if let Some((at, snapshot)) = kept.as_ref()
             && *at == self.generation()
         {
@@ -10250,6 +10254,51 @@ impl StoreSnapshots {
         // meanwhile waits for this read instead of making its own.
         drop(kept);
         Ok(snapshot)
+    }
+}
+
+/// When a caller of a snapshot stops waiting: the start of its query and
+/// its budget, as `query_sink_read` takes them.
+///
+/// A snapshot slot is held through a full read of the store, so a caller
+/// that finds it held may wait seconds. A query with a budget answers
+/// `query_timeout` once the budget is spent, as it does while it waits for
+/// the store lock, never after the other read ends.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    budget: Option<Duration>,
+}
+
+impl Deadline {
+    /// A caller with no budget, such as the write path: it waits for good.
+    fn none() -> Self {
+        Self {
+            started: Instant::now(),
+            budget: None,
+        }
+    }
+
+    /// A query that started at `started` with `budget`.
+    const fn of_query(started: Instant, budget: Option<Duration>) -> Self {
+        Self { started, budget }
+    }
+
+    /// Takes `slot`, checking the budget while it waits.
+    fn lock<T>(self, slot: &Mutex<T>) -> std::result::Result<MutexGuard<'_, T>, ApiError> {
+        if self.budget.is_none() {
+            return Ok(slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        loop {
+            check_query_budget(self.started, self.budget)?;
+            match slot.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 }
 
@@ -10370,6 +10419,7 @@ fn handle_get_all_records(state: &ServerState) -> HttpResponse {
     // The snapshot of the last read when no write landed since, so the
     // store lock is held for this read at most once per write.
     let report = match state.snapshots.current_records(
+        Deadline::none(),
         || sink_read(&state.sink),
         |sink| {
             sink.inspect_current_records()
@@ -10635,6 +10685,7 @@ fn load_all_records_for_verb(
         Arc::new(records)
     } else {
         state.snapshots.all_records(
+            Deadline::of_query(started, budget),
             || query_sink_read(state, started, budget),
             |sink| sink.read_all_records().map_err(adapter_read_error_to_api),
         )?
@@ -13153,6 +13204,7 @@ fn load_cross_domain_records(
 ) -> std::result::Result<(Vec<GraphRecord>, String), ApiError> {
     let snapshot = rfc3339_now();
     let records = state.snapshots.all_records(
+        Deadline::of_query(started, budget),
         || query_sink_read(state, started, budget),
         |sink| sink.read_all_records().map_err(adapter_read_error_to_api),
     )?;
@@ -18567,19 +18619,58 @@ mod tests {
             read_records_for_write(sink)
         };
         let first = snapshots
-            .all_records(|| sink_read(&sink), read)
+            .all_records(Deadline::none(), || sink_read(&sink), read)
             .map_err(|error| anyhow!(error.message))?;
         let second = snapshots
-            .all_records(|| sink_read(&sink), read)
+            .all_records(Deadline::none(), || sink_read(&sink), read)
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(reads.get(), 1, "no write in between: one read");
         assert!(Arc::ptr_eq(&first, &second), "one shared snapshot");
         snapshots.wrote();
         snapshots
-            .all_records(|| sink_read(&sink), read)
+            .all_records(Deadline::none(), || sink_read(&sink), read)
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(reads.get(), 2, "a write in between: a fresh read");
         assert_eq!(snapshots.kept_all_records_at(), Some(1));
+        Ok(())
+    }
+
+    /// A query with a budget that finds the snapshot slot held by another
+    /// read answers `query_timeout` once its budget is spent, not when the
+    /// other read ends. A caller with no budget waits for the slot.
+    #[test]
+    fn a_budgeted_query_stops_waiting_for_a_held_snapshot_slot() -> Result<()> {
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = Arc::new(StoreSnapshots::default());
+        // Another read holds the slot for three seconds.
+        let (taken, slot_taken) = mpsc::channel();
+        let holder_snapshots = Arc::clone(&snapshots);
+        let holder = thread::spawn(move || {
+            let held = holder_snapshots
+                .all_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = taken.send(());
+            thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        slot_taken
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow!("the holder took the slot"))?;
+        let asked = Instant::now();
+        let answer = snapshots.all_records(
+            Deadline::of_query(asked, Some(Duration::from_millis(50))),
+            || sink_read(&sink),
+            read_records_for_write,
+        );
+        let waited = asked.elapsed();
+        let _ = holder.join();
+        assert!(
+            waited < Duration::from_secs(2),
+            "stopped at its budget, not when the slot came free: {waited:?}"
+        );
+        let error = answer.expect_err("the budget ran out while the slot was held");
+        assert_eq!(error.code, ErrorCode::QueryTimeout);
         Ok(())
     }
 
@@ -18640,6 +18731,7 @@ mod tests {
         let _ = validate_and_synthesize_evidence_edges(&[linked], &sink, &snapshots);
         assert_eq!(snapshots.kept_all_records_at(), Some(0), "one shared read");
         let reused = snapshots.all_records(
+            Deadline::none(),
             || sink_read(&sink),
             |_| Err(ApiError::internal("a second read")),
         );
