@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, TreeCursor};
 
 use crate::{
     error::{CodegraphError, Result},
@@ -929,9 +929,22 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// and never enters macro token trees, comments, or string literals
     /// (Tree-sitter parses none of them as `call_expression`).
     fn collect_call_sites(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
+        // One cursor for the whole body: a `node.walk()` plus a collected
+        // child `Vec` per level allocated twice for every node visited.
         let mut cursor = node.walk();
-        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-        for child in children {
+        self.collect_call_sites_at(&mut cursor, caller_id, caller_name);
+    }
+
+    /// [`Self::collect_call_sites`] for the node `cursor` is on; leaves
+    /// `cursor` on that node.
+    fn collect_call_sites_at(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        caller_id: &str,
+        caller_name: &str,
+    ) {
+        super::common::for_each_child(cursor, true, |cursor| {
+            let child = cursor.node();
             match child.kind() {
                 "function_item" | "impl_item" | "trait_item" | "mod_item" | "macro_definition" => {}
                 "macro_invocation" => {
@@ -948,7 +961,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
                         self.facts.call_sites.push(fact);
                     }
-                    self.collect_call_sites(child, caller_id, caller_name);
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
                 }
                 "struct_expression" => {
                     // A struct-literal construction `Type { … }` (issue #443).
@@ -958,11 +971,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     if let Some(fact) = self.construct_site_fact(child, caller_id, caller_name) {
                         self.facts.construct_sites.push(fact);
                     }
-                    self.collect_call_sites(child, caller_id, caller_name);
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
                 }
-                _ => self.collect_call_sites(child, caller_id, caller_name),
+                _ => self.collect_call_sites_at(cursor, caller_id, caller_name),
             }
-        }
+        });
     }
 
     /// Classifies one `call_expression` into a [`CallSiteFact`], or `None`
@@ -1348,6 +1361,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         type_param_bounds: &BTreeMap<String, String>,
         binder_counts: &mut BTreeMap<String, usize>,
     ) {
+        // One cursor for the whole body: a `node.walk()` plus a collected
+        // child `Vec` per level allocated twice for every node visited.
+        let mut cursor = node.walk();
+        self.scan_body_binders_at(
+            &mut cursor,
+            type_env,
+            dispatch_env,
+            type_param_bounds,
+            binder_counts,
+        );
+    }
+
+    /// [`Self::scan_body_binders`] for the node `cursor` is on; leaves
+    /// `cursor` on that node.
+    fn scan_body_binders_at(
+        &self,
+        cursor: &mut TreeCursor<'_>,
+        type_env: &mut BTreeMap<String, String>,
+        dispatch_env: &mut BTreeMap<String, String>,
+        type_param_bounds: &BTreeMap<String, String>,
+        binder_counts: &mut BTreeMap<String, usize>,
+    ) {
+        let node = cursor.node();
         let kind = node.kind();
         match kind {
             "let_declaration" => {
@@ -1405,17 +1441,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         ) {
             return;
         }
-        let mut cursor = node.walk();
-        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-        for child in children {
-            self.scan_body_binders(
-                child,
+        super::common::for_each_child(cursor, true, |cursor| {
+            self.scan_body_binders_at(
+                cursor,
                 type_env,
                 dispatch_env,
                 type_param_bounds,
                 binder_counts,
             );
-        }
+        });
     }
 
     /// Normalizes a `::`-separated call path for matching: strips leading
@@ -4610,6 +4644,9 @@ pub(crate) fn control_flow_complexity(item: Node<'_>) -> u32 {
     };
     let mut score = 1u32;
     let mut stack = vec![body];
+    // One cursor reused for every node: `children` resets it, and a
+    // `node.walk()` per node allocated a fresh cursor stack each time.
+    let mut cursor = body.walk();
     while let Some(node) = stack.pop() {
         match node.kind() {
             // A nested `fn` gets its own symbol: skip its whole subtree so
@@ -4628,7 +4665,6 @@ pub(crate) fn control_flow_complexity(item: Node<'_>) -> u32 {
             }
             _ => {}
         }
-        let mut cursor = node.walk();
         stack.extend(node.children(&mut cursor));
     }
     score
