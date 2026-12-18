@@ -3089,6 +3089,24 @@ Answers the self-orientation probe's "which files are largest" miss (#532).
 Rows are orientation leads, never proof of breakage. Read-only, byte-identical
 across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
 
+`eg query clone-divergence` joins `near-clones` with `scan-history`: the
+twins are the near-clone pairs among live Rust functions/methods at each
+repository's newest indexed commit (the `hotspots` anchor; the token after
+the first `fn`, the twin's own name, is masked), and every co-live commit
+(both twins present, at least one parent where both were present) sorts body
+changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+carry similarity before/after and `twin_split` (parent bodies identical apart
+from the names). Only pairs with a lone edit are listed; identical pairs at
+HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in
+`lockstep_pair_count`, never-edited pairs in `untouched_pair_count`. Ranking:
+twin splits, diverging lone edits, divergence (peak - head) and lone edits
+descending, then record IDs. History lane: honors `--max-commits` /
+`--commits-since` / `--history-budget` (ADR 0016) and reads symbol record
+kinds only. Exit 0 answer (`no_lone_edits` when empty), 1 `invalid_limit` /
+load / `--repo` errors, 2 `no_history` / `no_match`. Rows are leads, never
+proof. Read-only and byte-identical across runs. See
+`docs/cli/clone-divergence.md`.
+
 `eg query rename-slips` points at the identifier a copy-paste forgot to
 rename (CP-Miner style). Over the `near-clones` corpus (live Rust
 functions/methods, one version per ID, HEAD-anchored by default), bodies with

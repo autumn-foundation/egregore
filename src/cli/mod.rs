@@ -35,6 +35,7 @@ mod capture_tests;
 mod change_impact;
 mod changes;
 mod churn;
+mod clone_divergence;
 mod clones;
 mod completeness;
 mod complexity;
@@ -193,6 +194,7 @@ pub(crate) use capture_bench::*;
 pub(crate) use change_impact::*;
 pub(crate) use changes::*;
 pub(crate) use churn::*;
+pub(crate) use clone_divergence::*;
 pub(crate) use clones::*;
 pub(crate) use completeness::*;
 pub(crate) use complexity::*;
@@ -2612,6 +2614,49 @@ pub(crate) enum QuerySubcommand {
         /// Read the union of every commit snapshot.
         #[arg(long)]
         all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Rank near-clone pairs by the commits that edited one twin and not the
+    /// other: the missed-fix lead `near-clones` cannot see. Over a
+    /// `scan-history` store, pairs Rust functions at the newest indexed
+    /// commit as `near-clones` does, then walks the commits where both twins
+    /// existed and sorts every body change into a co-edit (both twins) or a
+    /// lone edit (one twin), with the pair similarity before and after. A
+    /// lone edit that split byte-identical twins ranks first. Rows are leads,
+    /// never proof. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/clone-divergence.md`.
+    ///
+    /// Exit codes: 0 answer (an empty pair list included); 1 load error,
+    /// out-of-range bound, unknown/ambiguous --repo; 2 no commit history
+    /// (`no_history`) or no live Rust function or method in scope
+    /// (`no_match`).
+    CloneDivergence {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict compared symbols to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Restrict twins to anchor paths at or under this repo-relative prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Pair twins at or above this similarity at HEAD, in percent (50..=100).
+        #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_MIN_SIMILARITY)]
+        min_similarity: u32,
+        /// Skip anchor bodies with fewer tokens than this (10..=100000).
+        #[arg(long, default_value_t = query::NEAR_CLONES_DEFAULT_MIN_TOKENS)]
+        min_tokens: usize,
+        /// Abstract identifiers to `$id` and literals to `$lit` before comparing.
+        #[arg(long)]
+        rename_insensitive: bool,
+        /// Maximum pairs (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::CLONE_DIVERGENCE_DEFAULT_LIMIT)]
+        limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -10625,6 +10670,35 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 },
                 format,
             )
+        }
+        QuerySubcommand::CloneDivergence {
+            graph,
+            data_dir,
+            repo,
+            under,
+            min_similarity,
+            min_tokens,
+            rename_insensitive,
+            limit,
+            format,
+        } => {
+            // Issue #561: an active repository eviction drops the evicted
+            // repo's temporal snapshots before the lane reads them.
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::CloneDivergenceOptions {
+                repo_scope: selected.as_deref(),
+                under: under.as_deref(),
+                min_similarity_percent: min_similarity,
+                min_tokens,
+                limit,
+                rename_insensitive,
+            };
+            query_clone_divergence_cmd(&records, &index, &options, format)
         }
         QuerySubcommand::RenameSlips {
             graph,
