@@ -437,3 +437,26 @@ one candidate list per body), bytes 1,907,621,756 → 1,909,275,834 (+0.09%),
 peak heap unchanged. A native `eg scan` of this repository (Rust, Python, Go
 and TypeScript files, 628,138 records) gives the same masked digest before
 and after.
+
+## `eg scan`: TypeScript workload (zod), baseline before pruning the depth probe
+
+Trunk 26523ac, same harness, with a third reference workload: zod
+(`colinhacks/zod` at `e3309646`, 515 TypeScript source files, about 103k
+lines), the first TypeScript profile in this log. Release `eg` built with
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`.
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| zod | 27,355 | 8,792,802,076 | 3,199,516 | 1,234,299,201 | 261,169,284 | `0e7351f8…ea5a` |
+| ripgrep | 47,427 | 7,810,425,383 | 4,068,038 | 1,898,932,314 | 445,522,865 | `eb2a7daf…b937` |
+| serde_json | 11,864 | 2,901,357,265 | 1,588,155 | 573,037,094 | 116,380,746 | `48f5b000…bfbc2` |
+
+Where the cost goes (zod, inclusive Ir): TypeScript extraction 78.3%, of
+which Tree-sitter parsing is most (`ts_parser_parse` and the lexer and stack
+under it), the extractor walk 17.2% and the stack-budget depth probe
+`common::syntax_depth_exceeds` **7.33%** (644,910,357 Ir over 515 calls, about
+1.25 M Ir per file); `redact_code_graph` 7.97%, `Graph::to_jsonl` 4.62%,
+`collect_excluded_ranges` via `reference_text` 4.4%. The depth probe walks
+every visible node of every file's tree with a cursor, punctuation tokens
+included, only to learn whether any node sits more than 96 levels deep; the
+deepest zod file is nowhere near that.
