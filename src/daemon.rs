@@ -4583,7 +4583,11 @@ fn validate_semantic_domain_records(
             if id.starts_with("semantic:v1:") || domain.as_deref() == Some("semantic"))
     };
     let store_records = if records.iter().any(is_semantic_node) {
-        snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)?
+        snapshots.all_records(
+            Deadline::none(),
+            || sink_read(sink),
+            read_stored_records_for_write,
+        )?
     } else {
         Arc::new(Vec::new())
     };
@@ -8617,7 +8621,11 @@ fn validate_and_synthesize_evidence_edges(
         .iter()
         .any(needs_store_records)
         .then(|| {
-            snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)
+            snapshots.all_records(
+                Deadline::none(),
+                || sink_read(sink),
+                read_stored_records_for_write,
+            )
         })
         .transpose()?;
     // Phase 1: validate and resolve all targets while holding the read lock.
@@ -10341,9 +10349,18 @@ fn sink_read(
 }
 
 /// A full store read on the write path, with its error as the write path
-/// reports it: the stored records, which [`StoreSnapshots::all_records`]
-/// rebuilds into `read_all_records`'s answer after the store lock is released.
+/// reports it.
 fn read_records_for_write(
+    sink: &EmbeddedAletheiaSink,
+) -> std::result::Result<Vec<GraphRecord>, ApiError> {
+    sink.read_all_records()
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+/// The stored records for a [`StoreSnapshots::all_records`] fill on the
+/// write path, which the snapshot rebuilds into [`read_records_for_write`]'s
+/// answer after the store lock is released.
+fn read_stored_records_for_write(
     sink: &EmbeddedAletheiaSink,
 ) -> std::result::Result<Vec<GraphRecord>, ApiError> {
     sink.read_all_records_physical()
@@ -18653,7 +18670,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let read = |sink: &EmbeddedAletheiaSink| {
             reads.set(reads.get() + 1);
-            read_records_for_write(sink)
+            read_stored_records_for_write(sink)
         };
         let first = snapshots
             .all_records(Deadline::none(), || sink_read(&sink), read)
@@ -18684,7 +18701,7 @@ mod tests {
             .all_records_rebuilt_by(
                 Deadline::none(),
                 || sink_read(&sink),
-                read_records_for_write,
+                read_stored_records_for_write,
                 |physical| {
                     writer_admitted = Some(sink.try_write().is_ok());
                     physical
@@ -18718,10 +18735,10 @@ mod tests {
         Ok(())
     }
 
-    /// Over a delta-encoded `scan-history` ingest, a snapshot is exactly
-    /// what `read_all_records` returns.
-    #[test]
-    fn a_store_snapshot_answers_read_all_records_over_a_history_ingest() -> Result<()> {
+    /// An embedded store holding a delta-encoded 3-commit `scan-history`
+    /// ingest, and what `read_all_records` answers over it.
+    fn history_ingest_sink() -> Result<(tempfile::TempDir, EmbeddedAletheiaSink, Vec<GraphRecord>)>
+    {
         let temp = tempfile::tempdir().context("temp dir should be created")?;
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo)?;
@@ -18777,12 +18794,33 @@ mod tests {
             expected.len() > physical.len(),
             "the fixture must store delta-encoded history that the read rebuilds"
         );
+        Ok((temp, raw_sink, expected))
+    }
+
+    /// A write-path validation read with no snapshot fetched reads the
+    /// rebuilt history, as `read_all_records` does, not the stored deltas:
+    /// a citation of an unchanged symbol at an inherited commit resolves
+    /// only against the rebuilt copies.
+    #[test]
+    fn a_validation_read_without_a_snapshot_rebuilds_history() -> Result<()> {
+        let (_temp, sink, expected) = history_ingest_sink()?;
+        let records = StoreRecordsOnce::new(&sink, None);
+        let read = records.get().map_err(|error| anyhow!(error.message))?;
+        assert_eq!(read, expected.as_slice());
+        Ok(())
+    }
+
+    /// Over a delta-encoded `scan-history` ingest, a snapshot is exactly
+    /// what `read_all_records` returns.
+    #[test]
+    fn a_store_snapshot_answers_read_all_records_over_a_history_ingest() -> Result<()> {
+        let (_temp, raw_sink, expected) = history_ingest_sink()?;
         let sink = Arc::new(RwLock::new(raw_sink));
         let snapshot = StoreSnapshots::default()
             .all_records(
                 Deadline::none(),
                 || sink_read(&sink),
-                read_records_for_write,
+                read_stored_records_for_write,
             )
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(*snapshot, expected);
@@ -18815,7 +18853,7 @@ mod tests {
         let answer = snapshots.all_records(
             Deadline::of_query(asked, Some(Duration::from_millis(50))),
             || sink_read(&sink),
-            read_records_for_write,
+            read_stored_records_for_write,
         );
         let waited = asked.elapsed();
         let _ = holder.join();
