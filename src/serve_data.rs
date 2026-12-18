@@ -604,6 +604,15 @@ mod tests {
         health: bool,
         ingest: Option<(u16, String)>,
     ) -> (DaemonClient, mpsc::Receiver<String>) {
+        fake_daemon_answers(data_dir, health, vec![ingest])
+    }
+
+    /// [`fake_daemon`] with one answer for each ingest request in turn.
+    fn fake_daemon_answers(
+        data_dir: &Path,
+        health: bool,
+        ingests: Vec<Option<(u16, String)>>,
+    ) -> (DaemonClient, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a listener binds");
         let address = listener.local_addr().expect("a listener has an address");
         let identity = crate::daemon::store_identity_text(data_dir);
@@ -618,7 +627,7 @@ mod tests {
                 });
                 (200, body.to_string())
             });
-            for answer in [health_answer, ingest] {
+            for answer in std::iter::once(health_answer).chain(ingests) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -658,6 +667,8 @@ mod tests {
         let temp = tempfile::tempdir().expect("a temp dir");
         let body = r#"{"error":{"code":"queue_full","message":"write queue is full","retry_after_ms":500}}"#;
         let (client, seen) = fake_daemon(temp.path(), true, Some((429, body.to_owned())));
+        // No time to wait: the first busy answer comes back.
+        let client = client.with_queue_full_budget(Duration::ZERO);
         let sent = send_plan(&client, &one_request_plan(), ("runs-feed", "key"), false);
         assert_eq!(
             sent,
@@ -674,6 +685,43 @@ mod tests {
         // The feed answers the daemon code, not `feed_failed`.
         let error = DataError::from(sent.expect_err("busy"));
         assert_eq!(error.code(), "queue_full");
+    }
+
+    /// A full write queue for a moment is waited out: the same request goes
+    /// again until the daemon takes it, and the batch is written.
+    #[test]
+    fn a_full_write_queue_for_a_moment_is_waited_out() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let full =
+            r#"{"error":{"code":"queue_full","message":"write queue is full","retry_after_ms":1}}"#;
+        let written = serde_json::json!({
+            "ok": true,
+            "result": {
+                "attempted": 1, "succeeded": 1, "failed": 0, "failures": [],
+                "record_ids": [], "idempotent": false, "inserted": 1, "unchanged": 0,
+            },
+        });
+        let (client, seen) = fake_daemon_answers(
+            temp.path(),
+            true,
+            vec![
+                Some((429, full.to_owned())),
+                Some((429, full.to_owned())),
+                Some((200, written.to_string())),
+            ],
+        );
+        let sent = send_plan(&client, &one_request_plan(), ("runs-feed", "key"), false);
+        assert_eq!(sent, Ok(1));
+        let requests: Vec<String> = seen.try_iter().collect();
+        assert_eq!(
+            requests,
+            [
+                "GET /v1/health HTTP/1.1",
+                "POST /v1/records/ingest HTTP/1.1",
+                "POST /v1/records/ingest HTTP/1.1",
+                "POST /v1/records/ingest HTTP/1.1",
+            ]
+        );
     }
 
     #[test]

@@ -274,7 +274,8 @@ Any request including `tx_as_of` or `tx_since` fields must receive a
     "last_recovered_at_unix_ms": <integer or null>,
     "recent_events": [ <PressureEvent...> ],
     "retry_after_ms": <integer, only present while saturated>
-  }
+  },
+  "store_generation": <integer>
 }
 ```
 
@@ -303,6 +304,15 @@ liveness-vs-operational distinction are documented for operators in
   (`unknown_schema_version`). Counters only ever increase; a status read never
   resets or mutates them.
 
+- `store_generation` — the writes the write worker has finished since this
+  daemon started. It moves after each write is visible, failed writes
+  included. A reader that sees the same value twice saw no write land in
+  between, so records it read after the first are still current. A restarted
+  daemon counts from zero again: pair the value with the `pid` and
+  `started_at_unix_ms` of `egregored.json`. `eg serve` and `eg mcp` key their
+  records cache on it (`docs/cli/serve.md`). A daemon that predates it omits
+  the field.
+
 Every field on this endpoint is a count, age, timestamp, or stable code — no
 payload, record body, transcript, command output, or secret. All of it is safe
 to paste into a bug report.
@@ -314,9 +324,16 @@ to paste into a bug report.
 Optional payload fields:
 
 - `dangling_citation_policy`: `"quarantine"` (default) or `"reject-batch"`.
-- `persist_indexes`: `true` (default) persists the store indexes after the
-  write. `false` defers it to a later write or `POST /v1/admin/checkpoint`.
-  The WAL keeps the write durable either way. `eg ingest --adapter daemon`
+- `persist_indexes`: `true` (default) asks for a persist of the store
+  indexes. The write worker runs it after it answers the write: once the
+  write queue has been quiet for 2 seconds, at least every 30 seconds while
+  writes keep coming, and when the daemon stops. `false` asks for none and
+  leaves it to a later write or `POST /v1/admin/checkpoint`, which persists
+  at once. The WAL keeps the write durable either way; a persist only
+  shortens the WAL replay of the next start. Before, the worker persisted
+  inside every write that asked, under the store write lock: a persist
+  rewrites every index, two seconds and more over 140,000 records, so every
+  feed batch held readers and the next write that long. `eg ingest --adapter daemon`
   sends `false` on each batch and one checkpoint after the last, because a
   persist rewrites every index and a persist per batch makes a long ingest
   quadratic. The field is not part of the idempotency payload hash.
@@ -337,6 +354,26 @@ Success result:
 ### `GET /v1/records/{record_id}` — read-back
 
 Success result: `{ "record": <GraphRecord or null> }`
+
+### `GET /v1/semantic-index` — auth required
+
+Says whether the store has a semantic vector index, without reading a
+record. A client asks before it loads an embedding model: a load costs
+seconds, and on a host with an empty model cache it downloads the model. A
+store fed through `eg serve` has no vectors, so `semantic_search` on it
+always ends in `missing_semantic_index`. `eg serve`'s `search_code` tool
+asks first.
+
+- No index: `422` with the `missing_semantic_index` error, the same error
+  `semantic_search` answers for that store.
+- An index: `200`, `{"ok":true,"result":{"state":"loaded","dimensions":384}}`.
+- An index on disk that did not load: `200`, `state: "unreadable"`. Its
+  refusal names the identity of the query model, so only `semantic_search`
+  answers it.
+
+A build without the `embeddings` feature answers `404 not_found`, as does a
+daemon that predates the route. A client then calls `semantic_search`, which
+decides.
 
 ### `POST /v1/query`
 
@@ -552,6 +589,30 @@ The daemon is the single owner of a local store, so when several agents write
 at once a transiently overloaded daemon must be distinguishable from a broken
 one. `GET /v1/status` exposes a bounded, redacted `pressure` block for this.
 
+### What a write costs the worker
+
+The one write worker takes each write in turn, so the time it spends on a
+write is the time the next one waits. On a store of 143,000 records a write
+of 7 records took 4.5 seconds, and nearly all of it read the whole store:
+semantic validation read it for every write, each evidence link read it
+again, the shared-store check read back every node twice to find the
+`Repository` nodes, and the write then persisted every index. A slow feed
+batch made the queue fill (`queue_full`). Now:
+
+- Semantic validation reads the store only for a batch with a semantic
+  drift node.
+- Every evidence link and retraction of a batch checks against one shared
+  read, the snapshot that readers use while no write lands
+  (`StoreSnapshots` in `src/daemon.rs`).
+- The shared-store check finds the `Repository` nodes through the label
+  index of `AletheiaDB`, and edges outside the codegraph domain through the
+  adapter's edge index.
+- The index persist is deferred (`persist_indexes` above).
+
+The same write takes 0.4 seconds. `GET /v1/records` and the query verbs
+read the store through the same snapshot, so the store lock is held for a
+full read at most once between two writes.
+
 ### Pressure states
 
 | `state`     | Meaning | Operator action |
@@ -612,6 +673,13 @@ actually recovers, so a saturated daemon never looks idle.
    load reintroduces the contention the daemon exists to remove. Embedded
    fallback rules are unchanged — fall back only when the daemon is *absent*,
    not when it is `saturated`.
+
+Egregore's own client (`DaemonClient`, behind `eg ingest --adapter daemon`,
+the `eg serve` feeds and the MCP write tools) does this itself: on
+`queue_full` it waits `retry_after_ms`, doubling each time up to 5 seconds,
+and sends the same request again, for up to 30 seconds in all
+(`QUEUE_FULL_RETRY_BUDGET`). Only then does the busy answer reach its
+caller. `shutdown_in_progress` comes back at once.
 
 A `saturated` daemon that keeps returning `queue_full` with `alive: true` is
 healthy and backpressuring; escalate to operator inspection only if status

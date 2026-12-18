@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, TryLockError,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -487,6 +487,9 @@ struct ServerState {
     pressure: Arc<PressureTracker>,
     /// Monotonic per-class error counters surfaced in `GET /v1/status` (#61).
     error_counters: Arc<ErrorCounters>,
+    /// The write count (`store_generation` in `GET /v1/status`) and the
+    /// full reads of the store kept under it ([`StoreSnapshots`]).
+    snapshots: Arc<StoreSnapshots>,
     /// Storage mode of the served store (issue #54): `plaintext`/`encrypted`.
     storage_mode: String,
     /// Non-secret key-source type token (`file`/`passphrase_file`), if encrypted.
@@ -1807,6 +1810,7 @@ struct ForegroundShared {
     idempotency: Arc<Mutex<IdempotencyStore>>,
     shutdown: Arc<AtomicBool>,
     pressure: Arc<PressureTracker>,
+    snapshots: Arc<StoreSnapshots>,
 }
 
 /// Builds the shared [`ServerState`] handed to each accepted connection.
@@ -1827,6 +1831,7 @@ fn build_server_state(
     let idempotency = Arc::new(Mutex::new(IdempotencyStore::load(idempotency_path)?));
     let shutdown = Arc::new(AtomicBool::new(false));
     let pressure = Arc::new(PressureTracker::new(config.write_queue_capacity));
+    let snapshots = Arc::new(StoreSnapshots::default());
     let state = Arc::new(ServerState {
         tokens: Arc::clone(tokens),
         store_identity: store_identity_text(&config.data_dir),
@@ -1838,6 +1843,7 @@ fn build_server_state(
         shutdown: Arc::clone(&shutdown),
         pressure: Arc::clone(&pressure),
         error_counters: Arc::new(ErrorCounters::new()),
+        snapshots: Arc::clone(&snapshots),
         storage_mode,
         key_source,
     });
@@ -1846,6 +1852,7 @@ fn build_server_state(
         idempotency,
         shutdown,
         pressure,
+        snapshots,
     })
 }
 
@@ -1987,7 +1994,13 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
     let state = shared.state;
     let shutdown = shared.shutdown;
-    let worker = spawn_write_worker(write_rx, sink, shared.idempotency, shared.pressure);
+    let worker = spawn_write_worker(
+        write_rx,
+        sink,
+        shared.idempotency,
+        shared.pressure,
+        shared.snapshots,
+    );
 
     // Token-rotation schedule (issue #70): when rotation is enabled, the next
     // rotation instant is tracked here and checked every accept-loop pass
@@ -2127,6 +2140,97 @@ pub struct DaemonQueryRejection {
     /// daemon) so the CLI and MCP can render the exact refusal envelope the
     /// embedded lane prints.
     pub details: Option<serde_json::Value>,
+}
+
+impl DaemonQueryRejection {
+    /// Reads the rejection out of the body of a daemon error answer. A body
+    /// that is not JSON is the `parse_error` rejection, with the body as its
+    /// message.
+    #[must_use]
+    pub fn from_body(body: &str) -> Self {
+        let envelope: serde_json::Value = serde_json::from_str(body)
+            .unwrap_or_else(|_| json!({ "error": { "code": "parse_error", "message": body } }));
+        let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
+        let message = envelope["error"]["message"]
+            .as_str()
+            .unwrap_or("unknown error");
+        let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        });
+        Self {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            candidates,
+            details: envelope["error"].get("details").cloned(),
+        }
+    }
+}
+
+/// Which writes a store has taken ([`DaemonClient::store_generation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreGeneration {
+    /// The store the daemon serves.
+    pub store: String,
+    /// The process of the daemon.
+    pub daemon_pid: u32,
+    /// When the daemon started, in Unix milliseconds.
+    pub daemon_started_at_unix_ms: u128,
+    /// The writes the daemon has finished since it started.
+    pub writes: u64,
+}
+
+/// The body of a `GET /v1/records` answer.
+#[derive(Deserialize)]
+struct AllRecordsEnvelope {
+    result: AllRecordsResult,
+}
+
+#[derive(Deserialize)]
+struct AllRecordsResult {
+    records: Vec<GraphRecord>,
+    #[serde(default)]
+    unknown_schema_versions: Vec<UnknownSchemaVersion>,
+    #[serde(default)]
+    snapshot_timestamp: Option<serde_json::Value>,
+}
+
+/// Reads the records, the unknown schema versions and the snapshot time out
+/// of a `GET /v1/records` body.
+///
+/// It parses the body straight into records. A parse into a JSON tree, then
+/// a clone of the records out of it, held three copies of the whole store
+/// at once: over a store of 140,000 records, more than a gigabyte.
+fn parse_all_records_response(
+    body: &str,
+) -> Result<(Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String)> {
+    let envelope: AllRecordsEnvelope =
+        serde_json::from_str(body).context("failed to parse daemon records response")?;
+    let result = envelope.result;
+    let snapshot_timestamp = result
+        .snapshot_timestamp
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok((
+        result.records,
+        result.unknown_schema_versions,
+        snapshot_timestamp,
+    ))
+}
+
+/// What the daemon says about the semantic vector index of its store
+/// ([`DaemonClient::semantic_index_probe`]).
+#[derive(Debug, Clone)]
+pub enum SemanticIndexProbe {
+    /// The store has no index. Carries the refusal that `semantic_search`
+    /// gives such a store.
+    Absent(DaemonQueryRejection),
+    /// The store has an index, or the daemon cannot say. The
+    /// `semantic_search` verb decides.
+    Unknown,
 }
 
 impl std::fmt::Display for DaemonQueryRejection {
@@ -2545,6 +2649,48 @@ impl DaemonIngestResponse {
 pub struct DaemonClient {
     metadata: DaemonMetadata,
     expected_store_identity: String,
+    /// How long an ingest waits in all on a full write queue before it
+    /// gives the busy answer back ([`QUEUE_FULL_RETRY_BUDGET`]).
+    queue_full_budget: Duration,
+}
+
+/// How long an ingest request keeps sending itself again while the daemon
+/// answers `queue_full`.
+///
+/// A full queue is a short state: the write worker drains it in order. A
+/// feed batch that met one went back to zerg as a 429, and zerg held off the
+/// whole index for a while. The client now waits `retry_after_ms` and sends
+/// the same request again, with the same idempotency key, backing off, for
+/// up to this long. The daemon wrote nothing of a request it did not admit,
+/// so the request sent again is the first that it takes.
+pub const QUEUE_FULL_RETRY_BUDGET: Duration = Duration::from_secs(30);
+
+/// The longest single wait between two sends of one request.
+const QUEUE_FULL_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// How long to wait before sending a request again that `busy` refused, the
+/// `attempt`-th time (from 0), with `waited` spent already of `budget`.
+///
+/// `None` sends the busy answer back: the daemon is stopping, or the budget
+/// is spent. A wait starts at the daemon's `retry_after_ms`, doubles on each
+/// attempt up to [`QUEUE_FULL_MAX_WAIT`], and never passes the budget.
+#[must_use]
+pub fn queue_full_wait(
+    busy: DaemonBusy,
+    attempt: u32,
+    waited: Duration,
+    budget: Duration,
+) -> Option<Duration> {
+    if busy.code != BusyCode::QueueFull || waited >= budget {
+        return None;
+    }
+    let first = Duration::from_millis(busy.retry_after_ms.max(1));
+    let grown = first.saturating_mul(1_u32 << attempt.min(16));
+    Some(
+        grown
+            .min(QUEUE_FULL_MAX_WAIT)
+            .min(budget.saturating_sub(waited)),
+    )
 }
 
 impl DaemonClient {
@@ -2555,13 +2701,23 @@ impl DaemonClient {
         Self {
             metadata,
             expected_store_identity,
+            queue_full_budget: QUEUE_FULL_RETRY_BUDGET,
         }
+    }
+
+    /// Sets how long an ingest waits in all on a full write queue before it
+    /// gives the busy answer back. Zero gives it back at once.
+    #[must_use]
+    pub const fn with_queue_full_budget(mut self, budget: Duration) -> Self {
+        self.queue_full_budget = budget;
+        self
     }
 
     fn for_data_dir(metadata: DaemonMetadata, data_dir: &Path) -> Self {
         Self {
             metadata,
             expected_store_identity: store_identity_text(data_dir),
+            queue_full_budget: QUEUE_FULL_RETRY_BUDGET,
         }
     }
 
@@ -2871,13 +3027,28 @@ impl DaemonClient {
                 "persist_indexes": persist_indexes,
             },
         });
-        let (status, body) = self.request_with_rotation_retry(
-            "POST",
-            "/v1/records/ingest",
-            Some(body),
-            timeout,
-            true,
-        )?;
+        let request = body;
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0;
+        let (status, body) = loop {
+            let (status, body) = self.request_with_rotation_retry(
+                "POST",
+                "/v1/records/ingest",
+                Some(request.clone()),
+                timeout,
+                true,
+            )?;
+            if let Some(busy) = DaemonBusy::from_response(status, &body)
+                && let Some(wait) = queue_full_wait(busy, attempt, waited, self.queue_full_budget)
+            {
+                // The daemon wrote nothing of this request: send it again.
+                thread::sleep(wait);
+                waited += wait;
+                attempt += 1;
+                continue;
+            }
+            break (status, body);
+        };
         if status != 200 {
             if DaemonIngestRefused::is_refusal_status(status) {
                 return Err(DaemonIngestRefused { status, body }.into());
@@ -2936,6 +3107,29 @@ impl DaemonClient {
         serde_json::from_str(&body).context("failed to parse daemon status response")
     }
 
+    /// Which writes the store has taken: the daemon that serves it and the
+    /// `store_generation` of its status. Answers `None` for a daemon that
+    /// predates `store_generation`.
+    ///
+    /// Two equal answers mean no write landed between them, so a caller may
+    /// reuse records it read after the first. A restarted daemon counts from
+    /// zero again, so the answer names the daemon too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon does not answer its status.
+    pub fn store_generation(&self) -> Result<Option<StoreGeneration>> {
+        let status = self.status()?;
+        Ok(status["store_generation"]
+            .as_u64()
+            .map(|writes| StoreGeneration {
+                store: self.expected_store_identity.clone(),
+                daemon_pid: self.metadata.pid,
+                daemon_started_at_unix_ms: self.metadata.started_at_unix_ms,
+                writes,
+            }))
+    }
+
     /// Fetches the daemon's capability manifest: the live query verbs with
     /// `implemented`/`reserved` statuses, the query schema version, and the
     /// accepted record `(domain, kind, schema_version)` tuples — the
@@ -2978,22 +3172,7 @@ impl DaemonClient {
                 "daemon get_all_records failed with HTTP {status}: {body}"
             ));
         }
-        let envelope: serde_json::Value =
-            serde_json::from_str(&body).context("failed to parse daemon records response")?;
-        let records = serde_json::from_value(envelope["result"]["records"].clone())
-            .context("failed to parse records from envelope")?;
-        let unknown_schema_versions =
-            if let Some(val) = envelope["result"].get("unknown_schema_versions") {
-                serde_json::from_value(val.clone())
-                    .context("failed to parse unknown_schema_versions from envelope")?
-            } else {
-                Vec::new()
-            };
-        let snapshot_timestamp = envelope["result"]["snapshot_timestamp"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        Ok((records, unknown_schema_versions, snapshot_timestamp))
+        parse_all_records_response(&body)
     }
 
     /// Sends a verb query to the daemon and returns the `result.records` array.
@@ -3029,24 +3208,9 @@ impl DaemonClient {
             true,
         )?;
         if status != 200 {
-            let envelope: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_else(
-                |_| json!({ "error": { "code": "parse_error", "message": body_str } }),
-            );
-            let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
-            let message = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error");
-            let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            });
-            return Err(anyhow::Error::new(DaemonQueryRejection {
-                code: code.to_owned(),
-                message: message.to_owned(),
-                candidates,
-                details: envelope["error"].get("details").cloned(),
-            }));
+            return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
+                &body_str,
+            )));
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
@@ -3083,28 +3247,43 @@ impl DaemonClient {
             true,
         )?;
         if status != 200 {
-            let envelope: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_else(
-                |_| json!({ "error": { "code": "parse_error", "message": body_str } }),
-            );
-            let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
-            let message = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error");
-            let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            });
-            return Err(anyhow::Error::new(DaemonQueryRejection {
-                code: code.to_owned(),
-                message: message.to_owned(),
-                candidates,
-                details: envelope["error"].get("details").cloned(),
-            }));
+            return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
+                &body_str,
+            )));
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
         Ok(envelope["result"].clone())
+    }
+
+    /// Asks the daemon whether its store has a semantic vector index, before
+    /// a caller loads an embedding model (`GET /v1/semantic-index`).
+    ///
+    /// Answers [`SemanticIndexProbe::Absent`] with the exact refusal that the
+    /// `semantic_search` verb gives a store with no index. Answers
+    /// [`SemanticIndexProbe::Unknown`] when the store has an index, or when
+    /// the daemon predates the route: the caller then goes on to the verb,
+    /// which decides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be reached.
+    pub fn semantic_index_probe(&self) -> Result<SemanticIndexProbe> {
+        let (status, body) = self.request_with_rotation_retry(
+            "GET",
+            SEMANTIC_INDEX_PATH,
+            None,
+            CLIENT_OPERATION_TIMEOUT,
+            true,
+        )?;
+        if status == 200 {
+            return Ok(SemanticIndexProbe::Unknown);
+        }
+        let rejection = DaemonQueryRejection::from_body(&body);
+        if rejection.code == ErrorCode::MissingSemanticIndex.as_str() {
+            return Ok(SemanticIndexProbe::Absent(rejection));
+        }
+        Ok(SemanticIndexProbe::Unknown)
     }
 
     /// Sends a verb query with a full `as_of` selector object and returns the
@@ -3163,24 +3342,9 @@ impl DaemonClient {
             true,
         )?;
         if status != 200 {
-            let envelope: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_else(
-                |_| json!({ "error": { "code": "parse_error", "message": body_str } }),
-            );
-            let code = envelope["error"]["code"].as_str().unwrap_or("unknown");
-            let message = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error");
-            let candidates = envelope["error"]["candidates"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            });
-            return Err(anyhow::Error::new(DaemonQueryRejection {
-                code: code.to_owned(),
-                message: message.to_owned(),
-                candidates,
-                details: envelope["error"].get("details").cloned(),
-            }));
+            return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
+                &body_str,
+            )));
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
@@ -3277,19 +3441,132 @@ fn spawn_write_worker(
     sink: Arc<RwLock<EmbeddedAletheiaSink>>,
     idempotency: Arc<Mutex<IdempotencyStore>>,
     pressure: Arc<PressureTracker>,
+    snapshots: Arc<StoreSnapshots>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        while let Ok(command) = write_rx.recv() {
+        let mut persist = DeferredPersist::default();
+        loop {
+            let received = persist.quiet_wait().map_or_else(
+                || {
+                    write_rx
+                        .recv()
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                },
+                |wait| write_rx.recv_timeout(wait),
+            );
+            let mut command = match received {
+                Ok(command) => command,
+                // The queue went quiet with a persist due: run it now.
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    persist.run(&sink);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            // The worker persists the indexes itself, after it replies.
+            let wants_persist = std::mem::replace(&mut command.persist_indexes, false);
             // A write that runs past a second holds the Sprite.
             let busy = crate::sprite_task::soon();
-            let result = apply_write(&command, &sink, &idempotency);
+            let result = apply_write(&command, &sink, &idempotency, &snapshots);
+            // The write is visible before the generation moves, and the
+            // generation moves before the writer hears back, so a client
+            // never reads a snapshot older than its own write. A failed
+            // write moves it too: that costs one fresh read, never a stale
+            // answer.
+            snapshots.wrote();
             drop(busy);
+            if wants_persist && result.as_ref().is_ok_and(|response| response.succeeded > 0) {
+                persist.mark(Instant::now());
+            }
             // Drain one queue slot before replying so pressure recovery is
             // observable as soon as the worker finishes the write.
             pressure.on_complete();
             let _ = command.response_tx.send(result);
+            if persist.overdue(Instant::now()) {
+                persist.run(&sink);
+            }
+        }
+        // A daemon that stops leaves its indexes persisted.
+        if persist.is_due() {
+            persist.run(&sink);
         }
     })
+}
+
+/// How long the write queue stays quiet before a due index persist runs.
+const INDEX_PERSIST_QUIET: Duration = Duration::from_secs(2);
+
+/// The longest a due index persist waits while writes keep coming.
+const INDEX_PERSIST_MAX_DEFER: Duration = Duration::from_secs(30);
+
+/// The index persist that the write worker owes the store.
+///
+/// A persist rewrites every index of the store: two seconds and more over
+/// 140,000 records. The worker ran one inside every write that asked for
+/// it, under the store write lock, so every feed batch cost a full persist
+/// and readers and the next write waited for it. The WAL keeps each write
+/// durable without it (`docs/schema/daemon-api.md`), and a persist only
+/// spares the next start a longer WAL replay. So the worker now persists
+/// once the queue has been quiet for [`INDEX_PERSIST_QUIET`], at least every
+/// [`INDEX_PERSIST_MAX_DEFER`] while writes keep coming, and when the daemon
+/// stops, each time under the read lock, after the writer heard back.
+#[derive(Debug, Default)]
+struct DeferredPersist {
+    /// When the oldest write that the last persist does not cover landed.
+    due_since: Option<Instant>,
+}
+
+impl DeferredPersist {
+    /// Notes a write that asked for a persist.
+    fn mark(&mut self, now: Instant) {
+        self.due_since.get_or_insert(now);
+    }
+
+    /// Whether a persist is due.
+    const fn is_due(&self) -> bool {
+        self.due_since.is_some()
+    }
+
+    /// How long the worker waits for the next write before it persists:
+    /// `None` when nothing is due, so it waits for good.
+    fn quiet_wait(&self) -> Option<Duration> {
+        self.due_since.map(|_| INDEX_PERSIST_QUIET)
+    }
+
+    /// Whether a due persist has waited too long to wait for quiet.
+    fn overdue(&self, now: Instant) -> bool {
+        self.due_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= INDEX_PERSIST_MAX_DEFER)
+    }
+
+    /// Persists the indexes under the read lock. A failure is logged and
+    /// tried again at the next due point: every write it covers is already
+    /// durable in the WAL.
+    fn run(&mut self, sink: &RwLock<EmbeddedAletheiaSink>) {
+        let busy = crate::sprite_task::soon();
+        let outcome = sink_read(sink).and_then(|sink| {
+            sink.persist_indexes()
+                .map_err(|error| ApiError::internal(error.to_string()))
+        });
+        drop(busy);
+        match outcome {
+            Ok(()) => self.due_since = None,
+            Err(error) => {
+                // Bounded, operator-facing: a code and the adapter message,
+                // never a record.
+                eprintln!(
+                    "{}",
+                    json!({
+                        "egregore_event": "index_persist_failed",
+                        "code": error.code.as_str(),
+                        "message": error.message.chars().take(400).collect::<String>(),
+                        "at_unix_ms": unix_ms_u64(),
+                    })
+                );
+                self.due_since = Some(Instant::now());
+            }
+        }
+    }
 }
 
 // Attempts recovery of a pending write using the record_ids stored in the idempotency entry,
@@ -3360,6 +3637,7 @@ fn apply_write(
     command: &WriteCommand,
     sink: &Arc<RwLock<EmbeddedAletheiaSink>>,
     idempotency: &Arc<Mutex<IdempotencyStore>>,
+    snapshots: &StoreSnapshots,
 ) -> WriteResult {
     validate_unique_recovery_keys(&command.records)?;
 
@@ -3406,10 +3684,10 @@ fn apply_write(
     validate_artifact_domain_records(&command.records, sink)?;
     let project_edges = validate_project_domain_records(&command.records, sink)?;
     let user_context_edges = validate_user_context_domain_records(&command.records, sink)?;
-    validate_semantic_domain_records(&command.records, sink)?;
+    validate_semantic_domain_records(&command.records, sink, snapshots)?;
 
     let (synthesized_edges, canonical_nodes) =
-        validate_and_synthesize_evidence_edges(&command.records, sink)?;
+        validate_and_synthesize_evidence_edges(&command.records, sink, snapshots)?;
     let synthesized_edges = project_edges
         .into_iter()
         .chain(user_context_edges)
@@ -3680,19 +3958,16 @@ fn validate_no_local_path_identity_in_shared_store(
         })
         .collect();
 
-    let (existing_repository_ids, stored_local_path_ids, store_is_multi_domain) = {
-        let sink = sink
-            .read()
-            .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
-        (
-            sink.stored_repository_ids()
-                .map_err(|error| ApiError::internal(error.to_string()))?,
-            sink.stored_local_path_repository_ids()
-                .map_err(|error| ApiError::internal(error.to_string()))?,
-            sink.has_non_codegraph_records()
-                .map_err(|error| ApiError::internal(error.to_string()))?,
-        )
-    };
+    // One pass over the Repository nodes and the active tombstones. Every
+    // write comes through here.
+    let facts = sink_read(sink)?
+        .shared_store_facts()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let (existing_repository_ids, stored_local_path_ids, store_is_multi_domain) = (
+        facts.repository_ids,
+        facts.local_path_repository_ids,
+        facts.has_non_codegraph_records,
+    );
 
     // Inverse check: if the store already has local_path repos, block writes that would
     // make the store shared (different repo ID or non-codegraph records).
@@ -4297,14 +4572,20 @@ fn validate_record_schema_versions(records: &[GraphRecord]) -> WriteResult<()> {
 fn validate_semantic_domain_records(
     records: &[GraphRecord],
     sink: &Arc<RwLock<EmbeddedAletheiaSink>>,
+    snapshots: &StoreSnapshots,
 ) -> WriteResult<()> {
-    let store_records = {
-        let sink_guard = sink
-            .read()
-            .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
-        sink_guard
-            .read_all_records()
-            .map_err(|error| ApiError::internal(error.to_string()))?
+    // Only a semantic drift node reads the store. Every write came through
+    // here, and it read the whole store first: a feed batch with no
+    // semantic record paid a full read in the write worker, and the queue
+    // filled behind it.
+    let is_semantic_node = |record: &GraphRecord| {
+        matches!(record, GraphRecord::Node { id, domain, .. }
+            if id.starts_with("semantic:v1:") || domain.as_deref() == Some("semantic"))
+    };
+    let store_records = if records.iter().any(is_semantic_node) {
+        snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)?
+    } else {
+        Arc::new(Vec::new())
     };
 
     for record in records {
@@ -5749,6 +6030,8 @@ pub fn validate_agent_memory_record_for_cli(
         if *kind == NodeKind::Observation && links.is_empty() {
             anyhow::bail!("evidence_links (Observation requires at least one evidence link)");
         }
+        // One store read for every link of the record, not one per link.
+        let store = StoreRecordsOnce::new(sink, None);
         for link in links {
             if link.confidence.is_empty() {
                 anyhow::bail!("evidence_links[].confidence (required)");
@@ -5851,9 +6134,10 @@ pub fn validate_agent_memory_record_for_cli(
                 }
                 _ => {}
             }
-            let (target_id, _) = resolve_evidence_target(link, sink, records).map_err(|e| {
-                anyhow::anyhow!("evidence link target resolution failed: {}", e.message)
-            })?;
+            let (target_id, _) =
+                resolve_evidence_target(link, sink, records, &store).map_err(|e| {
+                    anyhow::anyhow!("evidence link target resolution failed: {}", e.message)
+                })?;
             let target_kind = lookup_node_kind(&target_id, records, sink).map_err(|e| {
                 anyhow::anyhow!("evidence link target lookup failed: {}", e.message)
             })?;
@@ -7607,6 +7891,7 @@ fn resolve_evidence_target(
     link: &EvidenceLink,
     sink: &EmbeddedAletheiaSink,
     batch: &[GraphRecord],
+    store: &StoreRecordsOnce<'_>,
 ) -> WriteResult<(String, Option<String>)> {
     if let Some(id) = &link.target_record_id {
         let sink_record = match sink.read_back(id) {
@@ -7642,9 +7927,7 @@ fn resolve_evidence_target(
             ));
         }
         validate_evidence_target_domain(id, &link.target_domain)?;
-        let store_records = sink
-            .read_all_records()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let store_records = store.get()?;
         if let Some(commit) = &link.as_of_commit {
             let commit_found = store_records.iter().chain(batch.iter()).any(|record| {
                 if let GraphRecord::Node {
@@ -7699,9 +7982,7 @@ fn resolve_evidence_target(
             "evidence_links[].target_span (required for triple evidence target lookup to avoid ambiguity)",
         ));
     }
-    let store_records = sink
-        .read_all_records()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let store_records = store.get()?;
     let found_id = store_records.iter().chain(batch.iter()).find_map(|record| {
         if let GraphRecord::Node {
             id,
@@ -8327,12 +8608,24 @@ fn validate_agent_memory_edge_endpoints(
 fn validate_and_synthesize_evidence_edges(
     records: &[GraphRecord],
     sink: &Arc<RwLock<EmbeddedAletheiaSink>>,
+    snapshots: &StoreSnapshots,
 ) -> WriteResult<(Vec<GraphRecord>, Vec<GraphRecord>)> {
+    // The store records that evidence links and retractions check against,
+    // read once for the whole batch, before the read lock below: a snapshot
+    // takes its own lock first (see `StoreSnapshots`).
+    let prefetched = records
+        .iter()
+        .any(needs_store_records)
+        .then(|| {
+            snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)
+        })
+        .transpose()?;
     // Phase 1: validate and resolve all targets while holding the read lock.
     let resolved: Vec<ResolvedLink> = {
         let sink_guard = sink
             .read()
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
+        let store = StoreRecordsOnce::new(&sink_guard, prefetched);
         let mut resolved = Vec::new();
         for record in records {
             if let GraphRecord::Edge { id, label, .. } = record
@@ -8550,10 +8843,7 @@ fn validate_and_synthesize_evidence_edges(
                     // #331); validate it against the shared contract and skip
                     // the generic checks (it never carries evidence links).
                     if *kind == NodeKind::Retraction {
-                        let persisted = sink_guard
-                            .read_all_records()
-                            .map_err(|error| ApiError::internal(error.to_string()))?;
-                        validate_retraction_node(record, records, &persisted)
+                        validate_retraction_node(record, records, store.get()?)
                             .map_err(ApiError::bad_request)?;
                         continue;
                     }
@@ -8673,7 +8963,7 @@ fn validate_and_synthesize_evidence_edges(
                     // handles it. Other validation errors (bad domain,
                     // non-node target, etc.) still fail fast.
                     let (target_id, routing_commit) =
-                        match resolve_evidence_target(link, &sink_guard, records) {
+                        match resolve_evidence_target(link, &sink_guard, records, &store) {
                             Ok(resolved) => resolved,
                             // A pinned `as_of_commit` the target has no
                             // observation at is invisible to that policy
@@ -9777,6 +10067,8 @@ fn dispatch_request(request: &HttpRequest, state: &ServerState) -> HttpResponse 
         ("POST", "/v1/jobs/ingest") => handle_job_ingest(request, state),
         ("POST", "/v1/admin/checkpoint") => handle_checkpoint(state),
         ("GET", "/v1/records") => handle_get_all_records(state),
+        #[cfg(feature = "embeddings")]
+        ("GET", SEMANTIC_INDEX_PATH) => handle_semantic_index(state),
         _ if request.method == "GET" && request.path.starts_with("/v1/records/") => {
             let record_id = request.path.trim_start_matches("/v1/records/");
             handle_get_record(record_id, state)
@@ -9853,6 +10145,7 @@ fn handle_status(state: &ServerState) -> HttpResponse {
             "oldest_active_job": oldest_active_job,
             "error_counts": state.error_counters.snapshot_json(),
             "pressure": state.pressure.snapshot_json(),
+            "store_generation": state.snapshots.generation(),
             "token_rotation": state.tokens.status_json(),
             "storage_mode": state.storage_mode.as_str(),
             "key_source": state.key_source.as_deref(),
@@ -9860,20 +10153,282 @@ fn handle_status(state: &ServerState) -> HttpResponse {
     )
 }
 
-fn handle_get_all_records(state: &ServerState) -> HttpResponse {
+/// The write count of the store and the full reads kept under it.
+///
+/// A full read of the store walks every node under the store read lock,
+/// and the one write worker waits for that lock. A read of 140,000 records
+/// takes seconds, so readers that each read the store, and writes that each
+/// read it to check their evidence links, kept the writer waiting and
+/// filled the write queue (`queue_full`). A snapshot here is read once per
+/// write and shared, so the lock is held for a full read at most once
+/// between two writes, by whoever asks first.
+///
+/// The generation moves after each write is visible and before its writer
+/// hears back (`spawn_write_worker`). A snapshot read under the lock at
+/// generation `g` holds every write that `g` counts, and a client that saw
+/// its write succeed asks at a later generation, so it never gets a
+/// snapshot without that write.
+///
+/// Lock order: a snapshot slot, then the store lock. Never take a slot
+/// while holding the store lock: a reader that holds a slot waits for the
+/// store lock.
+#[derive(Default)]
+struct StoreSnapshots {
+    generation: AtomicU64,
+    /// [`EmbeddedAletheiaSink::read_all_records`].
+    all_records: Mutex<Option<(u64, Arc<Vec<GraphRecord>>)>>,
+    /// [`EmbeddedAletheiaSink::inspect_current_records`].
+    current: Mutex<Option<(u64, Arc<crate::adapters::InspectStoreReport>)>>,
+}
+
+impl StoreSnapshots {
+    /// The writes the write worker has finished since the daemon started.
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// The generation of the kept `read_all_records` snapshot, if any.
+    #[cfg(test)]
+    fn kept_all_records_at(&self) -> Option<u64> {
+        self.all_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(at, _)| *at)
+    }
+
+    /// Counts one finished write. The write worker calls it once the write
+    /// is visible.
+    fn wrote(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Every record of the store, as `read_all_records` reads it.
+    fn all_records<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<Vec<GraphRecord>, ApiError>,
+    ) -> std::result::Result<Arc<Vec<GraphRecord>>, ApiError> {
+        self.snapshot(&self.all_records, deadline, lock, read)
+    }
+
+    /// The current view of the store, as `inspect_current_records` reads it.
+    fn current_records<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(
+            &EmbeddedAletheiaSink,
+        ) -> std::result::Result<crate::adapters::InspectStoreReport, ApiError>,
+    ) -> std::result::Result<Arc<crate::adapters::InspectStoreReport>, ApiError> {
+        self.snapshot(&self.current, deadline, lock, read)
+    }
+
+    /// The kept snapshot of `slot` when no write landed since it was read,
+    /// else a new one read with `read` under the store lock from `lock`.
+    /// Callers that come during a read wait for it and share it, until
+    /// their `deadline`.
+    fn snapshot<'a, T>(
+        &self,
+        slot: &Mutex<Option<(u64, Arc<T>)>>,
+        deadline: Deadline,
+        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<T, ApiError>,
+    ) -> std::result::Result<Arc<T>, ApiError> {
+        let mut kept = deadline.lock(slot)?;
+        if let Some((at, snapshot)) = kept.as_ref()
+            && *at == self.generation()
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        // Let go of the old snapshot before the new one is read.
+        *kept = None;
+        let sink = lock()?;
+        // Read under the lock: every write this count names is visible.
+        let at = self.generation();
+        let snapshot = Arc::new(read(&sink)?);
+        drop(sink);
+        *kept = Some((at, Arc::clone(&snapshot)));
+        // The slot is held through the read on purpose: a caller that comes
+        // meanwhile waits for this read instead of making its own.
+        drop(kept);
+        Ok(snapshot)
+    }
+}
+
+/// When a caller of a snapshot stops waiting: the start of its query and
+/// its budget, as `query_sink_read` takes them.
+///
+/// A snapshot slot is held through a full read of the store, so a caller
+/// that finds it held may wait seconds. A query with a budget answers
+/// `query_timeout` once the budget is spent, as it does while it waits for
+/// the store lock, never after the other read ends.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    budget: Option<Duration>,
+}
+
+impl Deadline {
+    /// A caller with no budget, such as the write path: it waits for good.
+    fn none() -> Self {
+        Self {
+            started: Instant::now(),
+            budget: None,
+        }
+    }
+
+    /// A query that started at `started` with `budget`.
+    const fn of_query(started: Instant, budget: Option<Duration>) -> Self {
+        Self { started, budget }
+    }
+
+    /// Takes `slot`, checking the budget while it waits.
+    fn lock<T>(self, slot: &Mutex<T>) -> std::result::Result<MutexGuard<'_, T>, ApiError> {
+        if self.budget.is_none() {
+            return Ok(slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        loop {
+            check_query_budget(self.started, self.budget)?;
+            match slot.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+}
+
+/// The store read lock of the write path.
+fn sink_read(
+    sink: &RwLock<EmbeddedAletheiaSink>,
+) -> std::result::Result<RwLockReadGuard<'_, EmbeddedAletheiaSink>, ApiError> {
+    sink.read()
+        .map_err(|_| ApiError::internal("embedded sink lock poisoned"))
+}
+
+/// A full store read on the write path, with its error as the write path
+/// reports it.
+fn read_records_for_write(
+    sink: &EmbeddedAletheiaSink,
+) -> std::result::Result<Vec<GraphRecord>, ApiError> {
+    sink.read_all_records()
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+/// Whether validating `record` reads the store records: a node that cites
+/// evidence, or a retraction.
+const fn needs_store_records(record: &GraphRecord) -> bool {
+    matches!(
+        record,
+        GraphRecord::Node { evidence_links: Some(links), .. } if !links.is_empty()
+    ) || matches!(
+        record,
+        GraphRecord::Node {
+            kind: NodeKind::Retraction,
+            ..
+        }
+    )
+}
+
+/// The store records one validation pass checks against, read at most once.
+///
+/// The write path checked each evidence link against a full read of its
+/// own, so a batch of 50 linked posts read the whole store 50 times in the
+/// write worker. A pass now shares one read: the snapshot fetched before
+/// the pass when it has one, else one read on first use.
+struct StoreRecordsOnce<'a> {
+    sink: &'a EmbeddedAletheiaSink,
+    prefetched: Option<Arc<Vec<GraphRecord>>>,
+    read: std::cell::OnceCell<Vec<GraphRecord>>,
+}
+
+impl<'a> StoreRecordsOnce<'a> {
+    const fn new(
+        sink: &'a EmbeddedAletheiaSink,
+        prefetched: Option<Arc<Vec<GraphRecord>>>,
+    ) -> Self {
+        Self {
+            sink,
+            prefetched,
+            read: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The records, read on first use when none were fetched.
+    fn get(&self) -> WriteResult<&[GraphRecord]> {
+        if let Some(records) = &self.prefetched {
+            return Ok(records);
+        }
+        if let Some(records) = self.read.get() {
+            return Ok(records);
+        }
+        let records = read_records_for_write(self.sink)?;
+        Ok(self.read.get_or_init(|| records))
+    }
+}
+
+/// The route that answers whether the store has a semantic vector index.
+pub const SEMANTIC_INDEX_PATH: &str = "/v1/semantic-index";
+
+/// `GET /v1/semantic-index`: whether the store has a semantic vector index,
+/// without reading a record.
+///
+/// A client asks before it loads an embedding model. Loading the model costs
+/// seconds, and on a host with an empty model cache it downloads the model.
+/// A store fed through the daemon never has vectors, so every
+/// `semantic_search` on it ends in `missing_semantic_index` anyway.
+///
+/// - No index: the same `missing_semantic_index` error that
+///   `semantic_search` answers, so a client renders one refusal for both.
+/// - An index: `200` with `state: "loaded"` and its `dimensions`.
+/// - An index on disk that did not load: `200` with `state: "unreadable"`.
+///   Its refusal names the identity of the query model, so only the
+///   `semantic_search` verb answers it.
+#[cfg(feature = "embeddings")]
+fn handle_semantic_index(state: &ServerState) -> HttpResponse {
+    use crate::embeddings::VectorIndexState;
+
     let Ok(sink) = state.sink.read() else {
         return HttpResponse::error(ApiError::internal("embedded sink lock poisoned"));
     };
+    let index = sink.embedding_index_state();
+    drop(sink);
+    match index {
+        VectorIndexState::Absent => HttpResponse::error(ApiError::missing_semantic_index()),
+        VectorIndexState::Loaded { dimensions } => HttpResponse::success(
+            None,
+            200,
+            json!({ "state": "loaded", "dimensions": dimensions }),
+        ),
+        VectorIndexState::Unreadable { .. } => {
+            HttpResponse::success(None, 200, json!({ "state": "unreadable" }))
+        }
+    }
+}
+
+fn handle_get_all_records(state: &ServerState) -> HttpResponse {
     let snapshot_timestamp = chrono::Utc::now().to_rfc3339();
     // Current-view read (issue #231): actively retracted records must not be
     // serialized to any caller of this bulk endpoint (DaemonClient, `eg
     // inspect --daemon`, MCP tools). Their tombstones and retraction events
     // stay in the response, so the retraction itself remains auditable.
-    let report = match sink.inspect_current_records() {
-        Ok(r) => r,
-        Err(e) => return HttpResponse::error(adapter_read_error_to_api(e)),
+    // The snapshot of the last read when no write landed since, so the
+    // store lock is held for this read at most once per write.
+    let report = match state.snapshots.current_records(
+        Deadline::none(),
+        || sink_read(&state.sink),
+        |sink| {
+            sink.inspect_current_records()
+                .map_err(adapter_read_error_to_api)
+        },
+    ) {
+        Ok(report) => report,
+        Err(error) => return HttpResponse::error(error),
     };
-    drop(sink);
     HttpResponse::success(
         None,
         200,
@@ -10117,19 +10672,24 @@ fn load_all_records_for_verb(
     ),
     ApiError,
 > {
-    let sink = query_sink_read(state, started, budget)?;
-    // Capture the snapshot while the read lock is held.
     let snapshot = rfc3339_now();
     // Transaction-time queries (issue #66) need superseded non-temporal versions
     // so a prior store view can be reconstructed; current-state verbs collapse to
-    // the latest version per stable ID.
-    let records = if include_superseded {
-        sink.read_all_records_including_superseded()
+    // the latest version per stable ID, from the shared snapshot.
+    let records: Arc<Vec<GraphRecord>> = if include_superseded {
+        let sink = query_sink_read(state, started, budget)?;
+        let records = sink
+            .read_all_records_including_superseded()
+            .map_err(adapter_read_error_to_api)?;
+        drop(sink);
+        Arc::new(records)
     } else {
-        sink.read_all_records()
-    }
-    .map_err(adapter_read_error_to_api)?;
-    drop(sink);
+        state.snapshots.all_records(
+            Deadline::of_query(started, budget),
+            || query_sink_read(state, started, budget),
+            |sink| sink.read_all_records().map_err(adapter_read_error_to_api),
+        )?
+    };
     // Post-read check: the read itself may have overrun the deadline.
     check_query_budget(started, budget)?;
     // Capture the store-wide transaction range from the *unfiltered* records
@@ -10147,8 +10707,9 @@ fn load_all_records_for_verb(
     let repo_index = graph_query::RepositoryIndex::build(&records);
     // Filter to the requested domain.
     let records = records
-        .into_iter()
+        .iter()
         .filter(|r| record_id_matches_domain(r.id(), domain))
+        .cloned()
         .collect();
     Ok((records, snapshot, store_tx_bounds, repo_index))
 }
@@ -12641,10 +13202,13 @@ fn load_cross_domain_records(
     started: Instant,
     budget: Option<Duration>,
 ) -> std::result::Result<(Vec<GraphRecord>, String), ApiError> {
-    let sink = query_sink_read(state, started, budget)?;
     let snapshot = rfc3339_now();
-    let records = sink.read_all_records().map_err(adapter_read_error_to_api)?;
-    drop(sink);
+    let records = state.snapshots.all_records(
+        Deadline::of_query(started, budget),
+        || query_sink_read(state, started, budget),
+        |sink| sink.read_all_records().map_err(adapter_read_error_to_api),
+    )?;
+    let records = Vec::clone(&records);
     check_query_budget(started, budget)?;
     Ok((records, snapshot))
 }
@@ -15727,8 +16291,112 @@ fn unix_ms() -> u128 {
 }
 
 #[cfg(test)]
+mod records_response_tests {
+    use super::parse_all_records_response;
+    use crate::GraphRecord;
+
+    const EDGE: &str = r#"{"record_type":"edge","id":"codegraph:v12:0000d6ee5a12100cace615dacb8729b21c272a4593d0d6ee286e74b00889feee","schema_version":12,"label":"CALLS","source":"codegraph:v12:46eda1c7a9b0c107584e7e60332d861ced409ef5ce0dbd804a19e74f6ee7a561","target":"codegraph:v12:57d1d78b6da3b83b67692866a859a1dd0062b3e8afadcff6713bf91738f567b1","resolution":"ambiguous","summary":"a calls b"}"#;
+
+    /// The typed parse reads the same records as a parse through a JSON tree.
+    #[test]
+    fn the_records_read_the_same_as_through_a_json_tree() {
+        let body = format!(
+            r#"{{"ok":true,"result":{{"records":[{EDGE}],"unknown_schema_versions":[],"snapshot_timestamp":"2026-12-18T17:00:00Z"}}}}"#
+        );
+        let (records, unknown, at) = parse_all_records_response(&body).expect("the body parses");
+        let tree: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let through_tree: Vec<GraphRecord> =
+            serde_json::from_value(tree["result"]["records"].clone()).expect("records");
+        assert_eq!(
+            serde_json::to_value(&records).expect("serializes"),
+            serde_json::to_value(&through_tree).expect("serializes"),
+        );
+        assert_eq!(records.len(), 1);
+        assert!(unknown.is_empty());
+        assert_eq!(at, "2026-12-18T17:00:00Z");
+    }
+
+    /// The optional fields keep their old defaults: no unknown versions, and
+    /// an empty snapshot time when it is absent or not a string.
+    #[test]
+    fn the_optional_fields_default_as_before() {
+        for result in [
+            r#"{"records":[]}"#,
+            r#"{"records":[],"snapshot_timestamp":null}"#,
+            r#"{"records":[],"snapshot_timestamp":7}"#,
+        ] {
+            let body = format!(r#"{{"ok":true,"result":{result}}}"#);
+            let (records, unknown, at) = parse_all_records_response(&body).expect("parses");
+            assert!(records.is_empty(), "{result}");
+            assert!(unknown.is_empty(), "{result}");
+            assert_eq!(at, "", "{result}");
+        }
+    }
+
+    /// A body with no records is an error, never an empty store.
+    #[test]
+    fn a_body_without_records_is_an_error() {
+        for body in ["{}", r#"{"ok":true,"result":{}}"#, "not json"] {
+            assert!(parse_all_records_response(body).is_err(), "{body}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod busy_tests {
-    use super::{ApiError, BusyCode, DaemonBusy, HttpResponse};
+    use std::time::Duration;
+
+    use super::{
+        ApiError, BusyCode, DaemonBusy, HttpResponse, QUEUE_FULL_MAX_WAIT, QUEUE_FULL_RETRY_BUDGET,
+        queue_full_wait,
+    };
+
+    const FULL: DaemonBusy = DaemonBusy {
+        code: BusyCode::QueueFull,
+        retry_after_ms: 500,
+    };
+
+    /// A full queue is waited out: the daemon's wait first, then double,
+    /// up to the longest single wait.
+    #[test]
+    fn a_full_queue_waits_longer_each_time() {
+        let wait =
+            |attempt| queue_full_wait(FULL, attempt, Duration::ZERO, QUEUE_FULL_RETRY_BUDGET);
+        assert_eq!(wait(0), Some(Duration::from_millis(500)));
+        assert_eq!(wait(1), Some(Duration::from_secs(1)));
+        assert_eq!(wait(2), Some(Duration::from_secs(2)));
+        assert_eq!(wait(10), Some(QUEUE_FULL_MAX_WAIT));
+        assert_eq!(wait(u32::MAX), Some(QUEUE_FULL_MAX_WAIT));
+    }
+
+    /// The waits stop at the budget: the last one is cut to what is left,
+    /// and a spent budget gives the busy answer back.
+    #[test]
+    fn a_full_queue_waits_no_longer_than_the_budget() {
+        let budget = Duration::from_secs(10);
+        assert_eq!(
+            queue_full_wait(FULL, 5, Duration::from_millis(9_200), budget),
+            Some(Duration::from_millis(800))
+        );
+        assert_eq!(queue_full_wait(FULL, 5, budget, budget), None);
+        assert_eq!(
+            queue_full_wait(FULL, 0, Duration::ZERO, Duration::ZERO),
+            None
+        );
+    }
+
+    /// A daemon that stops is never waited out.
+    #[test]
+    fn a_stopping_daemon_is_not_waited_out() {
+        let stopping = DaemonBusy {
+            code: BusyCode::ShutdownInProgress,
+            retry_after_ms: 2_000,
+        };
+        assert_eq!(
+            queue_full_wait(stopping, 0, Duration::ZERO, QUEUE_FULL_RETRY_BUDGET),
+            None
+        );
+    }
 
     /// The status and body the daemon itself sends for `error`.
     fn sent(error: ApiError) -> (u16, String) {
@@ -16453,6 +17121,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16528,8 +17197,8 @@ mod tests {
             response_tx,
         };
 
-        let response =
-            apply_write(&command, &sink, &idempotency).map_err(|error| anyhow!(error.message))?;
+        let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
+            .map_err(|error| anyhow!(error.message))?;
 
         assert_eq!(response.succeeded, 1);
         assert!(response.idempotent);
@@ -16573,6 +17242,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16682,6 +17352,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16809,6 +17480,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -16938,6 +17610,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -17110,7 +17783,7 @@ mod tests {
                 persist_indexes: true,
                 response_tx,
             };
-            let response = apply_write(&command, &sink, &idempotency)
+            let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
                 .map_err(|error| anyhow!(error.message))?;
             assert_eq!(response.succeeded, 1);
             drop(response_rx);
@@ -17178,7 +17851,7 @@ mod tests {
                 persist_indexes: true,
                 response_tx,
             };
-            let response = apply_write(&command, &sink, &idempotency)
+            let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
                 .map_err(|error| anyhow!(error.message))?;
             assert_eq!(response.succeeded, 3);
             drop(response_rx);
@@ -17222,6 +17895,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(capacity)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -17691,9 +18365,11 @@ mod tests {
             "pressure",
             "status",
             "storage_mode",
+            "store_generation",
             "token_rotation",
         ];
         let actual: Vec<String> = keys.iter().map(|k| (*k).clone()).collect();
+        assert!(body["store_generation"].is_u64(), "a count");
         assert_eq!(
             actual, expected,
             "status top-level keys must be the allow-list"
@@ -17890,8 +18566,176 @@ mod tests {
             forget_retraction_fixture("leaked customer detail", "2026-07-01T00:00:00Z")?;
         let (_temp, sink) = empty_daemon_sink()?;
         let batch = vec![event, tombstone];
-        validate_and_synthesize_evidence_edges(&batch, &sink)
+        validate_and_synthesize_evidence_edges(&batch, &sink, &StoreSnapshots::default())
             .map_err(|error| anyhow!(error.message))?;
+        Ok(())
+    }
+
+    /// Nothing due: the worker waits for the next write for good.
+    #[test]
+    fn a_persist_waits_for_a_write_that_asks_for_it() {
+        let persist = DeferredPersist::default();
+        assert!(!persist.is_due());
+        assert_eq!(persist.quiet_wait(), None);
+        assert!(!persist.overdue(Instant::now()));
+    }
+
+    /// A write that asks for a persist makes one due: it runs once the queue
+    /// is quiet, or once it has waited the longest it may.
+    #[test]
+    fn a_due_persist_runs_on_quiet_or_when_overdue() {
+        let start = Instant::now();
+        let mut persist = DeferredPersist::default();
+        persist.mark(start);
+        assert!(persist.is_due());
+        assert_eq!(persist.quiet_wait(), Some(INDEX_PERSIST_QUIET));
+        assert!(!persist.overdue(start + INDEX_PERSIST_MAX_DEFER / 2));
+        // A later write keeps the oldest due time: a stream of writes cannot
+        // put the persist off for good.
+        persist.mark(start + INDEX_PERSIST_MAX_DEFER / 2);
+        assert!(persist.overdue(start + INDEX_PERSIST_MAX_DEFER));
+    }
+
+    /// A persist that ran leaves nothing due, and a failed one stays due.
+    #[test]
+    fn a_persist_that_runs_clears_what_is_due() -> Result<()> {
+        let (_temp, sink) = empty_daemon_sink()?;
+        let mut persist = DeferredPersist::default();
+        persist.mark(Instant::now());
+        persist.run(&sink);
+        assert!(!persist.is_due());
+        Ok(())
+    }
+
+    /// A full read is kept until the next write: a second reader at the same
+    /// generation shares it, and a reader after a write reads again.
+    #[test]
+    fn a_store_snapshot_is_read_once_per_write() -> Result<()> {
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = StoreSnapshots::default();
+        let reads = std::cell::Cell::new(0);
+        let read = |sink: &EmbeddedAletheiaSink| {
+            reads.set(reads.get() + 1);
+            read_records_for_write(sink)
+        };
+        let first = snapshots
+            .all_records(Deadline::none(), || sink_read(&sink), read)
+            .map_err(|error| anyhow!(error.message))?;
+        let second = snapshots
+            .all_records(Deadline::none(), || sink_read(&sink), read)
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(reads.get(), 1, "no write in between: one read");
+        assert!(Arc::ptr_eq(&first, &second), "one shared snapshot");
+        snapshots.wrote();
+        snapshots
+            .all_records(Deadline::none(), || sink_read(&sink), read)
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(reads.get(), 2, "a write in between: a fresh read");
+        assert_eq!(snapshots.kept_all_records_at(), Some(1));
+        Ok(())
+    }
+
+    /// A query with a budget that finds the snapshot slot held by another
+    /// read answers `query_timeout` once its budget is spent, not when the
+    /// other read ends. A caller with no budget waits for the slot.
+    #[test]
+    fn a_budgeted_query_stops_waiting_for_a_held_snapshot_slot() -> Result<()> {
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = Arc::new(StoreSnapshots::default());
+        // Another read holds the slot for three seconds.
+        let (taken, slot_taken) = mpsc::channel();
+        let holder_snapshots = Arc::clone(&snapshots);
+        let holder = thread::spawn(move || {
+            let held = holder_snapshots
+                .all_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = taken.send(());
+            thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        slot_taken
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow!("the holder took the slot"))?;
+        let asked = Instant::now();
+        let answer = snapshots.all_records(
+            Deadline::of_query(asked, Some(Duration::from_millis(50))),
+            || sink_read(&sink),
+            read_records_for_write,
+        );
+        let waited = asked.elapsed();
+        let _ = holder.join();
+        assert!(
+            waited < Duration::from_secs(2),
+            "stopped at its budget, not when the slot came free: {waited:?}"
+        );
+        let error = answer.expect_err("the budget ran out while the slot was held");
+        assert_eq!(error.code, ErrorCode::QueryTimeout);
+        Ok(())
+    }
+
+    /// A write with no semantic record never reads the store for semantic
+    /// validation. Before, every write read the whole store there first.
+    #[test]
+    fn a_write_without_semantic_records_reads_no_store() -> Result<()> {
+        let (obs, event, tombstone, _obs_id, _rid) =
+            forget_retraction_fixture("a plain observation", "2026-07-01T00:00:00Z")?;
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = Arc::new(StoreSnapshots::default());
+        // Hold the store lock as a write would: a validation that reads the
+        // store waits for it, one that does not finishes.
+        let held = sink
+            .write()
+            .map_err(|_| anyhow!("the sink lock is poisoned"))?;
+        let (done, finished) = mpsc::channel();
+        let check_sink = Arc::clone(&sink);
+        let check_snapshots = Arc::clone(&snapshots);
+        let check = thread::spawn(move || {
+            let outcome = validate_semantic_domain_records(
+                &[obs, event, tombstone],
+                &check_sink,
+                &check_snapshots,
+            );
+            let _ = done.send(outcome.map_err(|error| error.message));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        let _ = check.join();
+        assert_eq!(outcome, Ok(Ok(())), "validated without the store lock");
+        assert_eq!(snapshots.kept_all_records_at(), None, "no store read");
+        Ok(())
+    }
+
+    /// Every evidence link of a batch checks against one shared read of the
+    /// store, kept for the readers that follow at the same generation.
+    /// Before, each link made a full read of its own.
+    #[test]
+    fn evidence_links_of_a_batch_share_one_store_read() -> Result<()> {
+        let (obs, _event, _tombstone, _obs_id, _rid) =
+            forget_retraction_fixture("a linked observation", "2026-07-01T00:00:00Z")?;
+        let link: EvidenceLink = serde_json::from_value(json!({
+            "target_record_id": "codegraph:v12:0000d6ee5a12100cace615dacb8729b21c272a4593d0d6ee286e74b00889feee",
+            "target_domain": "codegraph",
+            "relation": "supports",
+            "confidence": "medium",
+        }))?;
+        let linked = mutate_event(&obs, |record| {
+            if let GraphRecord::Node { evidence_links, .. } = record {
+                *evidence_links = Some(vec![link.clone(), link.clone(), link]);
+            }
+        });
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = StoreSnapshots::default();
+        // The targets are not in this empty store; the outcome of the
+        // validation does not matter here, only how it read the store.
+        let _ = validate_and_synthesize_evidence_edges(&[linked], &sink, &snapshots);
+        assert_eq!(snapshots.kept_all_records_at(), Some(0), "one shared read");
+        let reused = snapshots.all_records(
+            Deadline::none(),
+            || sink_read(&sink),
+            |_| Err(ApiError::internal("a second read")),
+        );
+        assert!(reused.is_ok(), "a reader at the same generation reuses it");
         Ok(())
     }
 
@@ -17906,8 +18750,12 @@ mod tests {
         let report = ingest_records(std::slice::from_ref(&tombstone), &mut raw_sink);
         assert!(report.is_success(), "{report:?}");
         let sink = Arc::new(RwLock::new(raw_sink));
-        validate_and_synthesize_evidence_edges(std::slice::from_ref(&event), &sink)
-            .map_err(|error| anyhow!(error.message))?;
+        validate_and_synthesize_evidence_edges(
+            std::slice::from_ref(&event),
+            &sink,
+            &StoreSnapshots::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
         Ok(())
     }
 
@@ -17919,8 +18767,12 @@ mod tests {
         let (_obs, event, _tombstone, obs_id, _rid) =
             forget_retraction_fixture("leaked customer detail", "2026-07-01T00:00:00Z")?;
         let (_temp, sink) = empty_daemon_sink()?;
-        let error = validate_and_synthesize_evidence_edges(std::slice::from_ref(&event), &sink)
-            .expect_err("lone retraction must be rejected");
+        let error = validate_and_synthesize_evidence_edges(
+            std::slice::from_ref(&event),
+            &sink,
+            &StoreSnapshots::default(),
+        )
+        .expect_err("lone retraction must be rejected");
         let (expected_tombstone, _) = crate::forget::retraction_tombstone_id(&obs_id);
         assert!(
             error.message.contains("no paired tombstone"),
@@ -17963,8 +18815,13 @@ mod tests {
         }));
 
         let forget_command = retraction_write_command("forget-331", &[event, tombstone])?;
-        let response = apply_write(&forget_command, &sink, &idempotency)
-            .map_err(|error| anyhow!(error.message))?;
+        let response = apply_write(
+            &forget_command,
+            &sink,
+            &idempotency,
+            &StoreSnapshots::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
         assert_eq!(
             response.failed, 0,
             "forget export must replay with zero validation errors"
@@ -17982,6 +18839,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -18032,8 +18890,12 @@ mod tests {
             "fixture must omit every generic provenance field"
         );
         let (_temp, sink) = empty_daemon_sink()?;
-        validate_and_synthesize_evidence_edges(&[event, tombstone], &sink)
-            .map_err(|error| anyhow!(error.message))?;
+        validate_and_synthesize_evidence_edges(
+            &[event, tombstone],
+            &sink,
+            &StoreSnapshots::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
         Ok(())
     }
 
@@ -18058,6 +18920,7 @@ mod tests {
             &retraction_write_command("forget-331-a", &pair)?,
             &sink,
             &idempotency,
+            &StoreSnapshots::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         // A distinct idempotency key forces re-validation and re-ingest of the
@@ -18066,6 +18929,7 @@ mod tests {
             &retraction_write_command("forget-331-b", &pair)?,
             &sink,
             &idempotency,
+            &StoreSnapshots::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         let records = {
@@ -18097,8 +18961,12 @@ mod tests {
             }
         });
         let (_temp, sink) = empty_daemon_sink()?;
-        let error = validate_and_synthesize_evidence_edges(&[forged, tombstone], &sink)
-            .expect_err("forged retraction id must be rejected");
+        let error = validate_and_synthesize_evidence_edges(
+            &[forged, tombstone],
+            &sink,
+            &StoreSnapshots::default(),
+        )
+        .expect_err("forged retraction id must be rejected");
         assert!(
             error.message.contains("deterministic ID"),
             "diagnostic must flag the deterministic-ID mismatch: {}",
@@ -18119,8 +18987,12 @@ mod tests {
             }
         });
         let (_temp, sink) = empty_daemon_sink()?;
-        let error = validate_and_synthesize_evidence_edges(&[bumped, tombstone], &sink)
-            .expect_err("wrong schema version must be rejected");
+        let error = validate_and_synthesize_evidence_edges(
+            &[bumped, tombstone],
+            &sink,
+            &StoreSnapshots::default(),
+        )
+        .expect_err("wrong schema version must be rejected");
         assert!(
             error.message.contains("schema_version"),
             "diagnostic must flag the schema version: {}",
@@ -18142,8 +19014,12 @@ mod tests {
             "symbol under agent-memory namespace".to_owned(),
         );
         let (_temp, sink) = empty_daemon_sink()?;
-        let error = validate_and_synthesize_evidence_edges(std::slice::from_ref(&node), &sink)
-            .expect_err("code-graph kind under agent-memory namespace must be rejected");
+        let error = validate_and_synthesize_evidence_edges(
+            std::slice::from_ref(&node),
+            &sink,
+            &StoreSnapshots::default(),
+        )
+        .expect_err("code-graph kind under agent-memory namespace must be rejected");
         assert!(
             error
                 .message
@@ -18167,9 +19043,13 @@ mod tests {
         // both reject with the same message containing `needle`.
         let expect_reject = |batch: &[GraphRecord], needle: &str| -> Result<()> {
             let (_wt, write_sink) = empty_daemon_sink()?;
-            let write_error = validate_and_synthesize_evidence_edges(batch, &write_sink)
-                .err()
-                .with_context(|| format!("write path must reject case '{needle}'"))?;
+            let write_error = validate_and_synthesize_evidence_edges(
+                batch,
+                &write_sink,
+                &StoreSnapshots::default(),
+            )
+            .err()
+            .with_context(|| format!("write path must reject case '{needle}'"))?;
             assert!(
                 write_error.message.contains(needle),
                 "write path message '{}' must contain '{needle}'",
@@ -18198,7 +19078,7 @@ mod tests {
         {
             let batch = [event.clone(), tombstone.clone()];
             let (_wt, write_sink) = empty_daemon_sink()?;
-            validate_and_synthesize_evidence_edges(&batch, &write_sink)
+            validate_and_synthesize_evidence_edges(&batch, &write_sink, &StoreSnapshots::default())
                 .map_err(|error| anyhow!(error.message))?;
             let cli_temp = tempfile::tempdir().context("temp dir should be created")?;
             let cli_sink = EmbeddedAletheiaSink::open(cli_temp.path())
@@ -18771,6 +19651,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             pressure: Arc::new(PressureTracker::new(1)),
             error_counters: Arc::new(ErrorCounters::new()),
+            snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
         };
@@ -20369,8 +21250,13 @@ mod tests {
             }
         )));
 
-        let first = apply_write(&fresh_write_command("k1", &records)?, &sink, &idempotency)
-            .map_err(|error| anyhow!(error.message))?;
+        let first = apply_write(
+            &fresh_write_command("k1", &records)?,
+            &sink,
+            &idempotency,
+            &StoreSnapshots::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
         assert_eq!(first.failed, 0, "{:?}", first.failures);
         // Each restated edge is written once, as submitted.
         assert_eq!(first.attempted, records.len());
@@ -20394,8 +21280,13 @@ mod tests {
         }
 
         // The same file again under a new key changes nothing.
-        let again = apply_write(&fresh_write_command("k2", &records)?, &sink, &idempotency)
-            .map_err(|error| anyhow!(error.message))?;
+        let again = apply_write(
+            &fresh_write_command("k2", &records)?,
+            &sink,
+            &idempotency,
+            &StoreSnapshots::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
         assert_eq!((again.failed, again.inserted), (0, 0), "{again:?}");
 
         // A crash before the receipt commits leaves a pending receipt with
