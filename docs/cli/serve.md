@@ -275,7 +275,21 @@ answers when the batch is written:
 - `400 invalid_agent`: the log feed names no agent, or a name that is not
   1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
 - `409 feed_busy`: another batch is being written. Send it again later.
-- `502 feed_failed` with a one-line `detail`: a reader or the daemon failed.
+- `429 queue_full` with `retry_after_ms` and a `Retry-After` header: the
+  daemon write queue is full, and the daemon wrote nothing of the request
+  it did not admit. Wait at least `retry_after_ms`, then send the batch
+  again (issue #639). Back off further while the answer repeats.
+- `503 shutdown_in_progress` with `retry_after_ms` and a `Retry-After`
+  header: the daemon is stopping. Send the batch again once it is back.
+- `504 daemon_timeout` with a one-line `detail`: the daemon did not answer
+  in time. A write that it admitted may still commit. A batch sent again
+  writes the same records.
+- `502 feed_failed` with a one-line `detail`: a reader or the daemon failed
+  in any other way.
+
+`Retry-After` counts whole seconds, rounded up from `retry_after_ms`.
+Before issue #639 every daemon answer that was not a success came back as
+`502 feed_failed`, so a caller could not tell backpressure from a failure.
 
 A batch goes to the daemon one domain at a time, in a fixed order, under
 agent `zerg-feed`. Every record of the batch is sent, project edges
@@ -305,7 +319,8 @@ One request keeps the key `<key>:<domain>`; split requests take
 `<key>:<domain>:batch:<n>` from 0, defer their index persist, and the feed
 asks the daemon for one checkpoint after the last. The same split covers
 `POST /feed/github`, whose import has no size bound of its own. A refused
-request ends the batch with `502 feed_failed` (`... in request <n> of <m>`);
+request ends the batch with `502 feed_failed` (`... in request <n> of <m>`),
+and a request the daemon does not admit ends it with `429 queue_full`;
 the requests before it stay written, as earlier domains of a batch always
 did, and a batch sent again writes the same records.
 

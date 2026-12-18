@@ -1449,6 +1449,7 @@ fn import_and_send(
         blake3::hash(body.as_bytes()).to_hex()
     );
     crate::serve_data::send_jsonl(&config.data_dir, &body, "github-feed", &key)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

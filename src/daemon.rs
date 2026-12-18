@@ -704,6 +704,10 @@ struct WriteCommand {
 /// retrying an overloaded write with the same idempotency key.
 const QUEUE_FULL_RETRY_AFTER_MS: u64 = 500;
 
+/// Retry-after hint (milliseconds) returned with every `shutdown_in_progress`
+/// rejection.
+const SHUTDOWN_RETRY_AFTER_MS: u64 = 2_000;
+
 /// Maximum number of recent pressure-transition events retained for operator
 /// inspection. The buffer is bounded so diagnostics never grow without limit.
 const PRESSURE_EVENT_CAPACITY: usize = 32;
@@ -1440,7 +1444,7 @@ impl ApiError {
             code: ErrorCode::ShutdownInProgress,
             message: "daemon is shutting down".into(),
             field: None,
-            retry_after_ms: Some(2_000),
+            retry_after_ms: Some(SHUTDOWN_RETRY_AFTER_MS),
             partial_result: None,
             candidates: None,
             details: None,
@@ -2220,6 +2224,89 @@ impl DaemonIngestRefused {
     }
 }
 
+/// Why a busy daemon did not admit a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyCode {
+    /// The bounded write queue is full (HTTP 429 `queue_full`).
+    QueueFull,
+    /// The daemon is shutting down (HTTP 503 `shutdown_in_progress`).
+    ShutdownInProgress,
+}
+
+impl BusyCode {
+    /// The stable error code the daemon answers with.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::ShutdownInProgress => "shutdown_in_progress",
+        }
+    }
+
+    /// The HTTP status the daemon answers with.
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::QueueFull => 429,
+            Self::ShutdownInProgress => 503,
+        }
+    }
+
+    /// The wait the daemon names when its answer names none.
+    const fn default_retry_after_ms(self) -> u64 {
+        match self {
+            Self::QueueFull => QUEUE_FULL_RETRY_AFTER_MS,
+            Self::ShutdownInProgress => SHUTDOWN_RETRY_AFTER_MS,
+        }
+    }
+}
+
+/// A request the daemon did not admit because it is busy (HTTP 429
+/// `queue_full` or HTTP 503 `shutdown_in_progress`).
+///
+/// The daemon writes nothing of a request it does not admit. The caller may
+/// send the same request again after `retry_after_ms`. A caller that tells
+/// backpressure apart from a failure (the `eg serve` data feeds, issue #639)
+/// downcasts an ingest error to this type, so the signal is never lost in a
+/// generic failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the daemon is busy ({}); send again after {retry_after_ms} ms", .code.as_str())]
+pub struct DaemonBusy {
+    /// Why the daemon did not admit the request.
+    pub code: BusyCode,
+    /// How long the caller waits before it sends the request again.
+    pub retry_after_ms: u64,
+}
+
+impl DaemonBusy {
+    /// The busy answer in a daemon response, if the response is one.
+    ///
+    /// Both the status and the stable code of the error envelope must match.
+    /// A bare 429 or 503 without the envelope comes from something other
+    /// than the daemon, and is not a busy answer.
+    #[must_use]
+    pub fn from_response(status: u16, body: &str) -> Option<Self> {
+        let envelope = serde_json::from_str::<serde_json::Value>(body).ok()?;
+        let error = envelope.get("error")?;
+        let code = match error.get("code")?.as_str()? {
+            "queue_full" => BusyCode::QueueFull,
+            "shutdown_in_progress" => BusyCode::ShutdownInProgress,
+            _ => return None,
+        };
+        if code.http_status() != status {
+            return None;
+        }
+        let retry_after_ms = error
+            .get("retry_after_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| code.default_retry_after_ms());
+        Some(Self {
+            code,
+            retry_after_ms,
+        })
+    }
+}
+
 /// The ingest request group of a record that `eg ingest --adapter daemon`
 /// sends, named by the prefix of its record ID (issue #559).
 ///
@@ -2794,6 +2881,9 @@ impl DaemonClient {
         if status != 200 {
             if DaemonIngestRefused::is_refusal_status(status) {
                 return Err(DaemonIngestRefused { status, body }.into());
+            }
+            if let Some(busy) = DaemonBusy::from_response(status, &body) {
+                return Err(busy.into());
             }
             return Err(anyhow!("daemon ingest failed with HTTP {status}: {body}"));
         }
@@ -15196,7 +15286,7 @@ fn store_identity_dir(data_dir: &Path) -> PathBuf {
     data_dir.to_path_buf()
 }
 
-fn store_identity_text(data_dir: &Path) -> String {
+pub(crate) fn store_identity_text(data_dir: &Path) -> String {
     store_identity_dir(data_dir).to_string_lossy().into_owned()
 }
 
@@ -15634,6 +15724,95 @@ fn unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis())
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::{ApiError, BusyCode, DaemonBusy, HttpResponse};
+
+    /// The status and body the daemon itself sends for `error`.
+    fn sent(error: ApiError) -> (u16, String) {
+        let response = HttpResponse::error(error);
+        (response.status, response.body.to_string())
+    }
+
+    #[test]
+    fn the_daemon_rejections_read_back_as_busy_answers() {
+        let (status, body) = sent(ApiError::overloaded());
+        assert_eq!(
+            DaemonBusy::from_response(status, &body),
+            Some(DaemonBusy {
+                code: BusyCode::QueueFull,
+                retry_after_ms: super::QUEUE_FULL_RETRY_AFTER_MS,
+            })
+        );
+        let (status, body) = sent(ApiError::shutdown_in_progress());
+        assert_eq!(
+            DaemonBusy::from_response(status, &body),
+            Some(DaemonBusy {
+                code: BusyCode::ShutdownInProgress,
+                retry_after_ms: super::SHUTDOWN_RETRY_AFTER_MS,
+            })
+        );
+    }
+
+    #[test]
+    fn a_full_queue_is_a_busy_answer_with_its_wait() {
+        let body = r#"{"error":{"code":"queue_full","message":"write queue is full","retry_after_ms":500}}"#;
+        assert_eq!(
+            DaemonBusy::from_response(429, body),
+            Some(DaemonBusy {
+                code: BusyCode::QueueFull,
+                retry_after_ms: 500,
+            })
+        );
+    }
+
+    #[test]
+    fn a_shutdown_is_a_busy_answer_with_its_wait() {
+        let body = r#"{"error":{"code":"shutdown_in_progress","retry_after_ms":2000}}"#;
+        assert_eq!(
+            DaemonBusy::from_response(503, body),
+            Some(DaemonBusy {
+                code: BusyCode::ShutdownInProgress,
+                retry_after_ms: 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_busy_answer_without_a_wait_takes_the_daemon_default() {
+        let body = r#"{"error":{"code":"queue_full"}}"#;
+        assert_eq!(
+            DaemonBusy::from_response(429, body).map(|busy| busy.retry_after_ms),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn only_the_daemon_envelope_with_its_own_status_is_a_busy_answer() {
+        // A bare 429 or 503 comes from a proxy, not the daemon.
+        assert_eq!(DaemonBusy::from_response(429, "Too Many Requests"), None);
+        assert_eq!(DaemonBusy::from_response(503, ""), None);
+        // A code under another status is no busy answer.
+        let full = r#"{"error":{"code":"queue_full","retry_after_ms":500}}"#;
+        assert_eq!(DaemonBusy::from_response(500, full), None);
+        assert_eq!(DaemonBusy::from_response(503, full), None);
+        // Another code under 429 is no busy answer.
+        let other = r#"{"error":{"code":"internal","retry_after_ms":500}}"#;
+        assert_eq!(DaemonBusy::from_response(429, other), None);
+    }
+
+    #[test]
+    fn each_busy_code_keeps_the_daemon_status_and_code() {
+        for code in [BusyCode::QueueFull, BusyCode::ShutdownInProgress] {
+            let body = serde_json::json!({ "error": { "code": code.as_str() } }).to_string();
+            assert_eq!(
+                DaemonBusy::from_response(code.http_status(), &body).map(|busy| busy.code),
+                Some(code)
+            );
+        }
+    }
 }
 
 #[cfg(test)]
