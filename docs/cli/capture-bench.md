@@ -90,6 +90,10 @@ verdict (see below).
   `confidence_interval`, the `baseline` (`mean_ns` + artifact path, or
   `null`), `delta_pct`, and the `verdict`. `source_artifact_path` +
   `source_artifact_hash` pin the raw criterion artifact for later re-parsing.
+  The optional `--command` is stored there too, redacted **per span** first:
+  a credential it carries (`GITHUB_TOKEN=ghp_… cargo bench`) becomes an
+  auditable `<REDACTED:class:hash_prefix>` marker, the rest of the command
+  line survives, and the node is stamped `redaction_policy_version: "v1"`.
 - **Baseline verdict** — when a `base/estimates.json` exists, the record
   carries `regression` (new mean slower than baseline), `improvement`
   (faster), or `unchanged` (within the ±1% noise floor,

@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redaction::{REDACTION_POLICY_VERSION, redact_secret_spans};
+
 use crate::ir::{
     EdgeLabel, GraphRecord, NodeKind, OutputHandle, Producer, ProducerKind, TemporalMetadata,
     VERIFICATION_SCHEMA_VERSION, stable_id, verification_stable_id,
@@ -785,12 +787,15 @@ fn normalized_summary_json(
             }
         })
         .collect();
+    // The command line is stored for the record, never run; a credential it
+    // carries (`GITHUB_TOKEN=… cargo llvm-cov`) is masked span by span.
+    let (command, _) = redact_secret_spans(req.command);
     let summary = NormalizedSummary {
         format: NORMALIZED_SUMMARY_FORMAT,
         tool: req.tool,
         tool_version: req.tool_version,
         artifact_format: req.artifact_format,
-        command: req.command,
+        command: &command,
         suite: req.suite,
         exit_code: req.exit_code,
         status,
@@ -928,6 +933,7 @@ fn build_coverage_report_node(
         stdout_handle,
         temporal,
         producer,
+        redaction_policy_version,
         ..
     } = &mut node
     {
@@ -941,6 +947,11 @@ fn build_coverage_report_node(
         *source_artifact_hash = Some(req.source_artifact_hash.to_owned());
         *evidence_quality = Some("summarized".to_owned());
         *stdout_handle = Some(Box::new(handle));
+        // A masked credential leaves a marker; the gate requires the policy
+        // version that produced it (`redaction_metadata_missing`).
+        if redact_secret_spans(req.command).1 > 0 {
+            *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
+        }
         *temporal = Some(TemporalMetadata {
             git_commit: req.commit.to_owned(),
             git_parent_commits: Vec::new(),

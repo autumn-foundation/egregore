@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use crate::redaction::{REDACTION_POLICY_VERSION, redact_secret_spans};
+
 use crate::ir::{
     EdgeLabel, GraphRecord, NodeKind, OutputHandle, Producer, ProducerKind,
     VERIFICATION_SCHEMA_VERSION, stable_id, verification_stable_id,
@@ -384,9 +386,12 @@ struct NormalizedSummary<'a> {
 /// Builds the deterministic normalized-summary JSON stored in `stdout_handle`.
 fn normalized_summary_json(req: &TestRunRequest, parse: &TestCaptureParse) -> String {
     let counts = parse.counts();
+    // The command line is stored for the record, never run; a credential it
+    // carries (`GITHUB_TOKEN=… cargo test`) is masked span by span.
+    let (command, _) = redact_secret_spans(req.command);
     let summary = NormalizedSummary {
         format: NORMALIZED_SUMMARY_FORMAT,
-        command: req.command,
+        command: &command,
         runner: req.runner,
         runner_version: req.runner_version,
         suite: req.suite,
@@ -478,6 +483,7 @@ fn build_test_run_node(
         evidence_quality,
         stdout_handle,
         producer,
+        redaction_policy_version,
         ..
     } = &mut node
     {
@@ -492,6 +498,11 @@ fn build_test_run_node(
         *evidence_quality = Some("summarized".to_owned());
         *stdout_handle = Some(Box::new(handle));
         *producer = Some(test_capture_producer(req.executed_at));
+        // A masked credential leaves a marker; the gate requires the policy
+        // version that produced it (`redaction_metadata_missing`).
+        if redact_secret_spans(req.command).1 > 0 {
+            *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
+        }
     }
     node
 }

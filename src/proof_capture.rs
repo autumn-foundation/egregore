@@ -28,7 +28,7 @@ use crate::ir::{
     EdgeLabel, EvidenceLink, GraphRecord, NodeKind, OutputHandle, Producer, ProducerKind,
     TemporalMetadata, VERIFICATION_SCHEMA_VERSION, verification_stable_id,
 };
-use crate::redaction::{detect_secret_span, redact_span};
+use crate::redaction::redact_secret_spans;
 
 // ── Stable diagnostic codes ─────────────────────────────────────────────────
 // Every pre-execution and verifier-error condition maps to one of these codes.
@@ -639,27 +639,10 @@ pub fn classify_proof_run(run: &VerusRun, parse: &VerusParse) -> ProofClassifica
 
 // ── Redaction ───────────────────────────────────────────────────────────────
 
-/// Per-span redaction of verifier output: each detected secret span becomes a
-/// `<REDACTED:class:hash_prefix>` marker (auditable, irreversible), while the
-/// surrounding output survives. Returns the redacted text and the number of
-/// spans redacted.
+/// Per-span redaction of verifier output; see
+/// [`crate::redaction::redact_secret_spans`].
 fn redact_verifier_output(text: &str) -> (String, usize) {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut count = 0;
-    // Modeled on `redact_code_text`'s forward-progress discipline: the cursor
-    // always advances past an inserted marker, so the loop terminates.
-    while let Some((class, rel_start, len)) = detect_secret_span(rest) {
-        let Some(secret) = rest.get(rel_start..rel_start + len) else {
-            break;
-        };
-        out.push_str(&rest[..rel_start]);
-        out.push_str(&redact_span(class, secret));
-        rest = &rest[rel_start + len..];
-        count += 1;
-    }
-    out.push_str(rest);
-    (out, count)
+    redact_secret_spans(text)
 }
 
 /// Builds an [`OutputHandle`] for redacted verifier output: inline only under
@@ -832,7 +815,7 @@ fn build_command_run(
         Some(config.target_display.clone()),
         format!(
             "verifier command: {} (exit {:?})",
-            run.argv.join(" "),
+            redact_secret_spans(&run.argv.join(" ")).0,
             run.exit_code
         ),
     );

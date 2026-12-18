@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redaction::{REDACTION_POLICY_VERSION, redact_secret_spans};
+
 use crate::ir::{
     EdgeLabel, GraphRecord, NodeKind, OutputHandle, Producer, ProducerKind, TemporalMetadata,
     VERIFICATION_SCHEMA_VERSION, stable_id, verification_stable_id,
@@ -541,13 +543,16 @@ fn normalized_summary_json(
         }),
         _ => None,
     };
+    // The command line is stored for the record, never run; a credential it
+    // carries (`GITHUB_TOKEN=… cargo bench`) is masked span by span.
+    let command = req.command.map(|c| redact_secret_spans(c).0);
     let summary = NormalizedBenchmark {
         format: NORMALIZED_SUMMARY_FORMAT,
         benchmark_id: &bench.id,
         suite: req.suite,
         session_id: req.session_id,
         commit: req.commit,
-        command: req.command,
+        command: command.as_deref(),
         measurement_of_record: "mean",
         unit: "ns",
         mean_ns: bench.mean_ns,
@@ -705,6 +710,7 @@ fn build_benchmark_run_node(
         stdout_handle,
         temporal,
         producer,
+        redaction_policy_version,
         ..
     } = &mut node
     {
@@ -719,6 +725,11 @@ fn build_benchmark_run_node(
         *source_artifact_hash = Some(bench.new_artifact_hash.clone());
         *evidence_quality = Some("summarized".to_owned());
         *stdout_handle = Some(Box::new(handle));
+        // A masked credential leaves a marker; the gate requires the policy
+        // version that produced it (`redaction_metadata_missing`).
+        if req.command.is_some_and(|c| redact_secret_spans(c).1 > 0) {
+            *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
+        }
         *temporal = Some(TemporalMetadata {
             git_commit: req.commit.to_owned(),
             git_parent_commits: Vec::new(),
