@@ -241,6 +241,12 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
         "a feed run takes a busy guard before it starts; its pipe drains live inside the run",
     ),
     (
+        "mcp.rs",
+        "spawn_blocking(",
+        1,
+        "a tool call takes a soon guard on its blocking thread, so a call that outlives its caller still holds",
+    ),
+    (
         "daemon.rs",
         "thread::spawn(",
         4,

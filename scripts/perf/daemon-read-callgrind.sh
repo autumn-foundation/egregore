@@ -24,10 +24,8 @@
 #                   (rebuilding delta-encoded history from the owned records);
 #        guard_ir   Ir executed while the sink read guard is held: phys_ir,
 #                   plus mat_ir when the rebuild runs under the guard (the
-#                   harness decides which from the call tree: a rebuild called
-#                   from the daemon's `read_current_records`, after
-#                   `drop(sink)`, does not; one inside
-#                   `EmbeddedAletheiaSink::read_all_records` does);
+#                   harness decides which from the daemon source, see
+#                   `rebuild_under_guard`);
 #        allocs     calls into `__rust_alloc`;
 #   4. writes every answer (snapshot field masked) to `equivalence.txt` and
 #      prints its sha256, so a before/after pair proves the answers are
@@ -38,6 +36,7 @@
 # Usage:
 #   scripts/perf/daemon-read-callgrind.sh <corpus-dir> [--eg <path-to-eg>]
 #                                         [--out-dir <dir>] [--equivalence-only]
+#                                         [--src <checkout-the-binary-was-built-from>]
 #
 # <corpus-dir> holds the reference workload (clone once, check out the pins):
 #   itoa     https://github.com/dtolnay/itoa         9339ca9
@@ -53,12 +52,14 @@ set -euo pipefail
 corpus=""
 profile=1
 eg_bin="target/release/eg"
+src_dir="$(cd "$(dirname "$0")/../.." && pwd)"
 out_dir="${TMPDIR:-/tmp}/eg-daemon-read-perf"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --equivalence-only) profile=0; shift ;;
     --eg) eg_bin="$2"; shift 2 ;;
     --out-dir) out_dir="$2"; shift 2 ;;
+    --src) src_dir="$2"; shift 2 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
     *) corpus="$1"; shift ;;
   esac
@@ -155,14 +156,15 @@ inclusive() {
     awk -v pat="$2" '!done && $0 ~ pat"( |$|\\[)" {gsub(",", "", $1); print $1; done = 1}'
 }
 
-# 0 when the profile "$1" rebuilds history from the daemon's own
-# `read_current_records` (after `drop(sink)`), else 1: the rebuild ran inside
-# `EmbeddedAletheiaSink::read_all_records`, under the guard.
+# 0 when the daemon source the binary was built from rebuilds history after
+# releasing the store lock, else 1. Release inlining folds the snapshot read,
+# the store read and the rebuild into one frame, so the call tree cannot show
+# where the guard ends; the unit test
+# `a_store_snapshot_rebuilds_history_after_releasing_the_store_lock` proves
+# it for the code that has `all_records_rebuilt_by`. Pass `--src <checkout>`
+# when the binary was built from another checkout than this one.
 rebuild_under_guard() {
-  local hits
-  hits="$(callgrind_annotate --tree=caller --inclusive=yes --threshold=100 "$1" 2>/dev/null |
-    grep -c '< .*daemon::read_current_records' || true)"
-  if [[ "$hits" -gt 0 ]]; then
+  if grep -qE 'fn (all_records_rebuilt_by|read_current_records)' "$src_dir/src/daemon.rs"; then
     echo 0
   else
     echo 1
@@ -189,7 +191,7 @@ if [[ "$profile" == 1 ]]; then
       allocs="$(callgrind_annotate --tree=calling --threshold=100 "$cg" 2>/dev/null |
         grep -E '> .*:__rustc::__rust_alloc ' | grep -oE '\([0-9,]+x\)' | tr -d '(),x' |
         awk '{ sum += $1 } END { print sum + 0 }')"
-      under="$(rebuild_under_guard "$cg")"
+      under="$(rebuild_under_guard)"
       if [[ "$under" == 1 ]]; then guard=$((phys + mat)); else guard=$phys; fi
       printf '%-6s %-7s %16s %16s %16s %16s %12s\n' "h$commits" "$label" "$total" "$phys" "$mat" "$guard" "$allocs"
     done

@@ -56,11 +56,11 @@ Equivalence sha256 (every answer of five requests per size, snapshot masked):
 
 ## After: rebuild after the guard is released
 
-`load_all_records_for_verb` (current-state branch) and
-`load_cross_domain_records` now read through the daemon's
-`read_current_records`: the guard covers `read_all_records_physical` only, and
+First version of the change (on trunk 26523ac): `load_all_records_for_verb`
+(current-state branch) and `load_cross_domain_records` read through a daemon
+helper whose guard covered `read_all_records_physical` only;
 `EmbeddedAletheiaSink::current_state_from_physical` (the same function
-`read_all_records` applies) runs after `drop(sink)`.
+`read_all_records` applies) ran after `drop(sink)`.
 
 | size | verb | Ir | phys_ir | mat_ir | guard_ir | guard share | guard_ir Δ | allocs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -78,3 +78,33 @@ unchanged (±0.05%): the same work runs, outside the lock.
 
 Equivalence sha256: `d90263b732a1f7f59f878bc1a32dfba361d62a2624aa5dea07e8de657ddc770b`,
 identical to the baseline.
+
+## Re-measured on trunk f6adc22 (store snapshots, #646)
+
+Trunk now keeps one full read per write generation (`StoreSnapshots`), shared
+by every query and by the write path's evidence checks. The read that fills a
+snapshot still ran `read_all_records` under the store lock. The change now
+sits inside `StoreSnapshots::all_records`: the snapshot's `read` returns the
+stored records under the lock, and the rebuild runs after the lock is
+released, while the snapshot slot stays held so callers at one generation
+still share one read. The write path's own snapshot reads get the same split.
+
+Each harness request goes to a freshly started daemon, so every request below
+fills the snapshot (the case that holds the lock). Release inlining folds the
+snapshot read into `load_all_records_for_verb`, so `guard_ir` is attributed
+from the source (`rebuild_under_guard` in the harness); the unit test
+`a_store_snapshot_rebuilds_history_after_releasing_the_store_lock` proves the
+lock is free during the rebuild.
+
+| size | verb | guard_ir trunk f6adc22 | guard_ir branch | Δ | request Ir trunk → branch | allocs |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| h50 | symbol | 2,186,285,358 | 663,919,245 | −69.6% | 3.220G → 3.218G | 4,319,986 → 4,319,986 |
+| h50 | obs | 2,186,722,606 | 664,934,432 | −69.6% | 3.821G → 3.821G | 4,358,345 → 4,358,345 |
+| h100 | symbol | 3,817,208,438 | 806,803,070 | −78.9% | 5.783G → 5.783G | 8,124,882 → 8,124,882 |
+| h100 | obs | 3,817,499,890 | 806,658,447 | −78.9% | 6.896G → 6.895G | 8,174,542 → 8,174,542 |
+| h300 | symbol | 9,797,403,346 | 1,457,569,402 | −85.1% | 15.024G → 15.022G | 21,442,768 → 21,442,768 |
+| h300 | obs | 9,797,561,409 | 1,456,043,076 | −85.1% | 18.089G → 18.085G | 21,537,264 → 21,537,264 |
+
+Equivalence sha256, trunk f6adc22 and branch:
+`d90263b732a1f7f59f878bc1a32dfba361d62a2624aa5dea07e8de657ddc770b` (unchanged
+from the first baseline).

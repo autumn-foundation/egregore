@@ -303,7 +303,20 @@ async fn data_feed(
             StatusCode::OK,
             &serde_json::json!({ "ok": true, "records_sent": records }),
         ),
-        Ok(Err(DataError::Invalid(line))) => json_response(
+        Ok(Err(error)) => data_error_response(error),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "feed_failed"),
+    }
+}
+
+/// The answer to a data feed batch that was not written.
+///
+/// A busy daemon answers its own status and code with `retry_after_ms` and a
+/// `Retry-After` header, never `502` (issue #639). A caller backs off on
+/// that answer and sends the batch again. A daemon that does not answer in
+/// time answers `504 daemon_timeout`.
+fn data_error_response(error: DataError) -> Response<ServeBody> {
+    match error {
+        DataError::Invalid(line) => json_response(
             StatusCode::BAD_REQUEST,
             &serde_json::json!({
                 "ok": false,
@@ -315,18 +328,43 @@ async fn data_feed(
                 },
             }),
         ),
-        Ok(Err(DataError::Busy)) => error_response(StatusCode::CONFLICT, "feed_busy"),
-        Ok(Err(error @ DataError::BadRequest(_))) => {
-            error_response(StatusCode::BAD_REQUEST, error.code())
+        DataError::Busy => error_response(StatusCode::CONFLICT, "feed_busy"),
+        error @ DataError::BadRequest(_) => error_response(StatusCode::BAD_REQUEST, error.code()),
+        DataError::Overloaded(busy) => {
+            let status = StatusCode::from_u16(busy.code.http_status())
+                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            let mut response = json_response(
+                status,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": busy.code.as_str(),
+                        "retry_after_ms": busy.retry_after_ms,
+                    },
+                }),
+            );
+            // Retry-After counts whole seconds. Round up, so a caller that
+            // reads only the header never comes back too soon.
+            let seconds = busy.retry_after_ms.div_ceil(1_000).max(1);
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+            response
         }
-        Ok(Err(DataError::Failed(detail))) => json_response(
+        DataError::TimedOut(detail) => json_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            &serde_json::json!({
+                "ok": false,
+                "error": { "code": "daemon_timeout", "detail": detail },
+            }),
+        ),
+        DataError::Failed(detail) => json_response(
             StatusCode::BAD_GATEWAY,
             &serde_json::json!({
                 "ok": false,
                 "error": { "code": "feed_failed", "detail": detail },
             }),
         ),
-        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "feed_failed"),
     }
 }
 
@@ -445,6 +483,74 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The status, the `Retry-After` header and the JSON body of `response`.
+    fn parts(response: Response<ServeBody>) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime builds");
+        let bytes = runtime
+            .block_on(response.into_body().collect())
+            .expect("the body reads")
+            .to_bytes();
+        let body = serde_json::from_slice(&bytes).expect("the body is JSON");
+        (status, retry_after, body)
+    }
+
+    #[test]
+    fn a_full_write_queue_answers_429_with_its_wait_never_502() {
+        let busy = crate::daemon::DaemonBusy {
+            code: crate::daemon::BusyCode::QueueFull,
+            retry_after_ms: 500,
+        };
+        let (status, retry_after, body) = parts(data_error_response(DataError::Overloaded(busy)));
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // 500 ms rounds up to one whole second, never down to zero.
+        assert_eq!(retry_after.as_deref(), Some("1"));
+        assert_eq!(body["error"]["code"], "queue_full");
+        assert_eq!(body["error"]["retry_after_ms"], 500);
+        assert_eq!(body["ok"], false);
+    }
+
+    #[test]
+    fn a_daemon_that_shuts_down_answers_503_with_its_wait() {
+        let busy = crate::daemon::DaemonBusy {
+            code: crate::daemon::BusyCode::ShutdownInProgress,
+            retry_after_ms: 2_001,
+        };
+        let (status, retry_after, body) = parts(data_error_response(DataError::Overloaded(busy)));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after.as_deref(), Some("3"));
+        assert_eq!(body["error"]["code"], "shutdown_in_progress");
+        assert_eq!(body["error"]["retry_after_ms"], 2_001);
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_answer_in_time_answers_504() {
+        let error = DataError::TimedOut("failed to read daemon response: timed out".into());
+        let (status, retry_after, body) = parts(data_error_response(error));
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(retry_after, None);
+        assert_eq!(body["error"]["code"], "daemon_timeout");
+        assert_eq!(
+            body["error"]["detail"],
+            "failed to read daemon response: timed out"
+        );
+    }
+
+    #[test]
+    fn another_daemon_failure_still_answers_502() {
+        let error = DataError::Failed("daemon ingest failed with HTTP 500".into());
+        let (status, _, body) = parts(data_error_response(error));
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["code"], "feed_failed");
+    }
 
     #[test]
     fn health_needs_no_token() {

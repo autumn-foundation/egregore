@@ -18,7 +18,7 @@ const TOKEN: &str = "test-serve-token-0123456789abcdef0123";
 struct Served {
     child: Child,
     base: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Served {
@@ -33,6 +33,10 @@ fn eg_path() -> std::path::PathBuf {
 }
 
 fn start(extra: &[&str]) -> Served {
+    start_with_env(extra, &[])
+}
+
+fn start_with_env(extra: &[&str], envs: &[(&str, &str)]) -> Served {
     let dir = tempfile::tempdir().expect("temp dir");
     let data_dir = dir.path().join(".egregore");
     let mut child = Command::new(eg_path())
@@ -46,6 +50,7 @@ fn start(extra: &[&str]) -> Served {
             dir.path().to_str().expect("utf-8"),
         ])
         .args(extra)
+        .envs(envs.iter().copied())
         .env("EGREGORE_SERVE_TOKEN", TOKEN)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -64,7 +69,7 @@ fn start(extra: &[&str]) -> Served {
     Served {
         child,
         base: format!("http://{addr}"),
-        _dir: dir,
+        dir,
     }
 }
 
@@ -344,4 +349,262 @@ fn author_header_parses_strictly() {
     }
     let long = format!("agent={}; session=s", "a".repeat(129));
     assert!(parse_author(&long).is_err());
+}
+
+/// An `eg daemon run` on the store of a served index. The drop resumes a
+/// frozen daemon, then kills it.
+#[cfg(unix)]
+struct Daemon {
+    child: Child,
+}
+
+#[cfg(unix)]
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let pid = self.child.id().to_string();
+        let _ = Command::new("kill").args(["-CONT", &pid]).status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+impl Daemon {
+    /// Freezes the daemon with `kill -STOP`: the runtime lock stays held
+    /// and the kernel still accepts connections, but no call ever gets an
+    /// answer.
+    fn freeze(&self) {
+        let pid = self.child.id().to_string();
+        let stopped = Command::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .expect("kill runs");
+        assert!(stopped.success(), "the daemon froze");
+    }
+}
+
+/// Starts `eg daemon run` on the store of `served` and waits for it to run.
+#[cfg(unix)]
+fn start_daemon(served: &Served) -> Daemon {
+    use std::time::{Duration, Instant};
+
+    let data_dir = served.dir.path().join(".egregore");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let child = Command::new(eg_path())
+        .args(["daemon", "run", "--port", "0", "--data-dir"])
+        .arg(&data_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the daemon starts");
+    let daemon = Daemon { child };
+    let metadata =
+        aletheia_egregore::daemon::runtime_dir_for_data_dir(&data_dir).join("egregored.json");
+    let start = Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&metadata)
+            && let Ok(value) = serde_json::from_str::<Value>(&text)
+            && value["state"] == "running"
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_mins(1),
+            "the daemon reaches running"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    daemon
+}
+
+/// A read tool that waits on a daemon that does not answer must not stop
+/// `eg serve` from answering `/health`. Before the fix every tool ran on an
+/// async worker thread: one worker here, so `/health` waited for the
+/// whole daemon timeout. On a Sprite, zerg saw `/health` and `search_code`
+/// time out at 120 seconds while the index was up.
+#[cfg(unix)]
+#[test]
+fn health_answers_while_a_tool_waits_on_a_frozen_daemon() {
+    use std::time::{Duration, Instant};
+
+    let served = start_with_env(&[], &[("TOKIO_WORKER_THREADS", "1")]);
+    let daemon = start_daemon(&served);
+    daemon.freeze();
+    let base = served.base.clone();
+    let caller = std::thread::spawn(move || {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "browse_nodes", "arguments": {} },
+        });
+        let _ = ureq::post(&format!("{base}/mcp"))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream")
+            .set("Authorization", &bearer())
+            .timeout(Duration::from_mins(1))
+            .send_string(&body.to_string());
+    });
+    // Let the tool call reach the frozen daemon first.
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = Instant::now();
+    let health = ureq::get(&format!("{}/health", served.base))
+        .timeout(Duration::from_secs(5))
+        .call();
+    let status = health.as_ref().map(ureq::Response::status).ok();
+    assert_eq!(
+        status,
+        Some(200),
+        "/health answered in {:?}: {:?}",
+        asked.elapsed(),
+        health.err()
+    );
+    drop(served);
+    let _ = caller.join();
+}
+
+/// `search_code` on a store with no vector index answers
+/// `missing_semantic_index` before it loads an embedding model. A store that
+/// `eg serve` feeds has no vectors. Before the fix each call loaded the
+/// model first, and on a host with an empty model cache it downloaded the
+/// model inside the call. Here the model cache is empty and the network is
+/// closed, so a load fails with `embeddings_unavailable`.
+#[cfg(all(unix, feature = "embeddings"))]
+#[test]
+fn search_code_on_a_store_without_vectors_loads_no_model() {
+    let models = tempfile::tempdir().expect("empty model cache");
+    let models_path = models.path().to_str().expect("utf-8").to_owned();
+    let served = start_with_env(
+        &[],
+        &[
+            ("HF_HOME", &models_path),
+            ("HF_HUB_OFFLINE", "1"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("HTTP_PROXY", "http://127.0.0.1:9"),
+            ("https_proxy", "http://127.0.0.1:9"),
+            ("http_proxy", "http://127.0.0.1:9"),
+        ],
+    );
+    let _daemon = start_daemon(&served);
+    let reply = call(
+        &served,
+        None,
+        "search_code",
+        &json!({ "query": "request timeout handling" }),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "missing_semantic_index", "{reply}");
+}
+
+/// Scans `repo` and ingests it into the daemon of `served` under `key`.
+#[cfg(unix)]
+fn scan_and_ingest(served: &Served, repo: &std::path::Path, key: &str) {
+    let graph = served.dir.path().join(format!("{key}.graph.jsonl"));
+    let scan = Command::new(eg_path())
+        .arg("scan")
+        .arg(repo)
+        .arg("--out")
+        .arg(&graph)
+        .output()
+        .expect("eg scan runs");
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let ingest = Command::new(eg_path())
+        .arg("ingest")
+        .arg(&graph)
+        .args([
+            "--adapter",
+            "daemon",
+            "--idempotency-key",
+            key,
+            "--data-dir",
+        ])
+        .arg(served.dir.path().join(".egregore"))
+        .output()
+        .expect("eg ingest runs");
+    assert!(
+        ingest.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ingest.stderr)
+    );
+}
+
+/// `eg serve` reuses the records of its last read while the store takes no
+/// write, and reads again after one. A write that lands between two calls
+/// shows in the second.
+#[cfg(unix)]
+#[test]
+fn a_write_between_two_calls_shows_in_the_second() {
+    let served = start(&[]);
+    let _daemon = start_daemon(&served);
+    let repo = tempfile::tempdir().expect("repo dir");
+    std::fs::write(repo.path().join("alpha.rs"), "pub fn alpha_marker() {}\n").expect("write");
+    scan_and_ingest(&served, repo.path(), "first");
+
+    let alpha = call(
+        &served,
+        None,
+        "browse_nodes",
+        &json!({ "text": "alpha_marker" }),
+    );
+    assert!(alpha["total"].as_u64() > Some(0), "{alpha}");
+    // Read twice with no write in between: the second call reuses the read.
+    let before = call(
+        &served,
+        None,
+        "browse_nodes",
+        &json!({ "text": "beta_marker" }),
+    );
+    assert_eq!(before["total"], 0, "{before}");
+
+    std::fs::write(repo.path().join("beta.rs"), "pub fn beta_marker() {}\n").expect("write");
+    scan_and_ingest(&served, repo.path(), "second");
+
+    let after = call(
+        &served,
+        None,
+        "browse_nodes",
+        &json!({ "text": "beta_marker" }),
+    );
+    assert!(after["total"].as_u64() > Some(0), "{after}");
+}
+
+/// `eg query semantic --daemon` on a store with no vector index answers the
+/// no-embeddings outcome (exit 2, with the provenance line) before it loads
+/// an embedding model, as the embedded lane does. Before, it loaded the
+/// model first; with an empty model cache and no network that failed with
+/// exit 1.
+#[cfg(all(unix, feature = "embeddings"))]
+#[test]
+fn cli_semantic_over_the_daemon_on_a_store_without_vectors_loads_no_model() {
+    let served = start(&[]);
+    let _daemon = start_daemon(&served);
+    let models = tempfile::tempdir().expect("empty model cache");
+    let output = Command::new(eg_path())
+        .args([
+            "query",
+            "semantic",
+            "request timeout handling",
+            "--daemon",
+            "--format",
+            "json",
+            "--data-dir",
+        ])
+        .arg(served.dir.path().join(".egregore"))
+        .env("HF_HOME", models.path())
+        .env("HF_HUB_OFFLINE", "1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .output()
+        .expect("eg query semantic runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(stderr.contains("store may not have embeddings"), "{stderr}");
+    assert!(stdout.contains("embedding_provenance"), "{stdout}");
 }

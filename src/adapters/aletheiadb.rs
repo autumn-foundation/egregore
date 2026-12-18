@@ -151,6 +151,19 @@ pub fn compare_semantic_matches(left: &SemanticMatch, right: &SemanticMatch) -> 
         .then_with(|| left.record_id.cmp(&right.record_id))
 }
 
+/// What a daemon checks about the store before a write to a shared store
+/// ([`EmbeddedAletheiaSink::shared_store_facts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedStoreFacts {
+    /// The live `Repository` IDs, sorted.
+    pub repository_ids: Vec<String>,
+    /// The live `Repository` IDs with a local-path, missing or mismatched
+    /// identity, sorted.
+    pub local_path_repository_ids: Vec<String>,
+    /// Whether the store holds a live record outside the codegraph domain.
+    pub has_non_codegraph_records: bool,
+}
+
 /// Graph sink backed by an embedded `AletheiaDB` store.
 pub struct EmbeddedAletheiaSink {
     db: ::aletheiadb::AletheiaDB,
@@ -2976,36 +2989,18 @@ impl EmbeddedAletheiaSink {
         Ok(false)
     }
 
-    /// Returns true if the embedded graph contains a Commit -> Change <- Symbol path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an embedded read operation fails.
-    /// Returns the codegraph IDs of all `Repository` nodes currently in the store.
+    /// Returns the codegraph IDs of all live `Repository` nodes, sorted.
     ///
     /// # Errors
     ///
     /// Returns an error if an embedded read operation fails.
     pub fn stored_repository_ids(&self) -> AdapterResult<Vec<String>> {
         let tombstoned = self.active_deleted_ids()?;
-        let mut ids = Vec::new();
-        for record_id in self.node_lookup.latest.keys() {
-            if tombstoned.contains(record_id.as_str()) {
-                continue;
-            }
-            if let Some(record) = self.read_back(record_id)?
-                && matches!(
-                    record,
-                    GraphRecord::Node {
-                        kind: NodeKind::Repository,
-                        ..
-                    }
-                )
-            {
-                ids.push(record_id.clone());
-            }
-        }
-        Ok(ids)
+        Ok(self
+            .live_repositories(&tombstoned)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// Returns the codegraph IDs of all `Repository` nodes with `identity_source = local_path`.
@@ -3015,27 +3010,94 @@ impl EmbeddedAletheiaSink {
     /// Returns an error if an embedded read operation fails.
     pub fn stored_local_path_repository_ids(&self) -> AdapterResult<Vec<String>> {
         let tombstoned = self.active_deleted_ids()?;
-        let mut ids = Vec::new();
-        for record_id in self.node_lookup.latest.keys() {
-            if tombstoned.contains(record_id.as_str()) {
+        Ok(Self::local_path_ids(self.live_repositories(&tombstoned)?))
+    }
+
+    /// The facts the daemon checks before each write to a shared store: the
+    /// live `Repository` IDs, those of them with a local-path identity, and
+    /// whether the store holds a record outside the codegraph domain.
+    ///
+    /// One pass for all three, with one read of the active tombstones.
+    /// [`Self::stored_repository_ids`], [`Self::stored_local_path_repository_ids`]
+    /// and [`Self::has_non_codegraph_records`] each answer one of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an embedded read operation fails.
+    pub fn shared_store_facts(&self) -> AdapterResult<SharedStoreFacts> {
+        let tombstoned = self.active_deleted_ids()?;
+        let repositories = self.live_repositories(&tombstoned)?;
+        let repository_ids = repositories.iter().map(|(id, _)| id.clone()).collect();
+        Ok(SharedStoreFacts {
+            repository_ids,
+            local_path_repository_ids: Self::local_path_ids(repositories),
+            has_non_codegraph_records: self.has_non_codegraph_records_given(&tombstoned)?,
+        })
+    }
+
+    /// Every live `Repository` record with its identity payload, sorted by
+    /// ID.
+    ///
+    /// Starts from the label index of `AletheiaDB` (the node label is the
+    /// kind), so it reads the few `Repository` nodes, not every node. The
+    /// walk over every node ID it replaces read each node back, twice per
+    /// daemon write: a second and more on a store of 140,000 records.
+    fn live_repositories(
+        &self,
+        tombstoned: &std::collections::BTreeSet<String>,
+    ) -> AdapterResult<Vec<(String, Option<Box<crate::ir::RepositoryIdentityPayload>>)>> {
+        let mut candidates = std::collections::BTreeSet::new();
+        for node_id in self
+            .db
+            .scan_nodes_by_label(node_label(NodeKind::Repository))
+        {
+            let Ok(node) = self.view_node(node_id) else {
+                // Not visible in this view.
+                continue;
+            };
+            if let Some(record_id) = optional_str_property(
+                "live_repositories",
+                "codegraph_id",
+                node.get_property("codegraph_id"),
+            )? {
+                candidates.insert(record_id);
+            }
+        }
+        let mut repositories = Vec::new();
+        for record_id in candidates {
+            if tombstoned.contains(record_id.as_str())
+                || !self.node_lookup.latest.contains_key(&record_id)
+            {
                 continue;
             }
+            // The latest version decides, as in a walk over every ID.
             if let Some(GraphRecord::Node {
                 kind: NodeKind::Repository,
                 repository_identity,
                 ..
-            }) = self.read_back(record_id)?
+            }) = self.read_back(&record_id)?
             {
-                let is_unsafe = repository_identity.as_deref().is_none_or(|payload| {
-                    identity_payload_is_local(payload)
-                        || !repository_id_matches_payload(record_id, payload)
-                });
-                if is_unsafe {
-                    ids.push(record_id.clone());
-                }
+                repositories.push((record_id, repository_identity));
             }
         }
-        Ok(ids)
+        Ok(repositories)
+    }
+
+    /// The IDs among `repositories` whose identity is local, missing, or
+    /// does not match the ID.
+    fn local_path_ids(
+        repositories: Vec<(String, Option<Box<crate::ir::RepositoryIdentityPayload>>)>,
+    ) -> Vec<String> {
+        repositories
+            .into_iter()
+            .filter(|(record_id, identity)| {
+                identity.as_deref().is_none_or(|payload| {
+                    identity_payload_is_local(payload)
+                        || !repository_id_matches_payload(record_id, payload)
+                })
+            })
+            .map(|(record_id, _)| record_id)
+            .collect()
     }
 
     /// Returns the set of record IDs that have active (non-stale) tombstones.
@@ -3171,6 +3233,15 @@ impl EmbeddedAletheiaSink {
     /// Returns an error if an embedded read or edge operation fails.
     pub fn has_non_codegraph_records(&self) -> AdapterResult<bool> {
         let tombstoned = self.active_deleted_ids()?;
+        self.has_non_codegraph_records_given(&tombstoned)
+    }
+
+    /// [`Self::has_non_codegraph_records`] over the active tombstones
+    /// `tombstoned`, read once by the caller.
+    fn has_non_codegraph_records_given(
+        &self,
+        tombstoned: &std::collections::BTreeSet<String>,
+    ) -> AdapterResult<bool> {
         // Check node records (skip tombstoned).
         if self
             .node_lookup
@@ -3204,24 +3275,18 @@ impl EmbeddedAletheiaSink {
             }
         }
         // Also check edge records (evidence links can carry agent_memory:v1: IDs).
-        for node_id in self.view_node_ids() {
-            for edge_id in self.view_outgoing_edges(node_id) {
-                let edge = self
-                    .view_edge(edge_id)
-                    .map_err(|e| read_back_error("has_non_codegraph_records", e.to_string()))?;
-                let Some(edge_id_str) = optional_str_property(
-                    "has_non_codegraph_records",
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                else {
-                    continue;
-                };
-                if !tombstoned.contains(edge_id_str.as_str())
-                    && !edge_id_str.starts_with("codegraph:")
-                {
-                    return Ok(true);
-                }
+        // `edge_ids_by_record` holds every stored edge by its record ID, so
+        // only an edge outside the codegraph domain is read, to see that this
+        // view holds it. The walk over every node's edges that this replaces
+        // read every edge of a codegraph-only store on each daemon write.
+        for (edge_record_id, edge_ids) in &self.edge_ids_by_record {
+            if edge_record_id.starts_with("codegraph:")
+                || tombstoned.contains(edge_record_id.as_str())
+            {
+                continue;
+            }
+            if !self.visible_edges(edge_ids.clone()).is_empty() {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -7779,6 +7844,124 @@ mod embedded_store_gate {
 mod tests {
     use super::*;
     use crate::ir::{GraphRecord, SourceSpan, TemporalMetadata, stable_id};
+
+    /// The Repository nodes found through the label index match a walk over
+    /// every record ID that reads each one back, as the daemon did before
+    /// each write: remote, override and local-path identities, a tombstoned
+    /// repository, and a store with records outside the codegraph domain.
+    #[test]
+    fn shared_store_facts_match_a_walk_over_every_record() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut sink = EmbeddedAletheiaSink::open(temp.path()).expect("sink opens");
+        let lines = [
+            r#"{"record_type":"node","id":"codegraph:v12:3d198ee966b5d38d7e7e8e5a82ae22ac8bf817b107a7aaa63e9fb2ac9a0356cb","kind":"Repository","schema_version":12,"name":"wheelhorsedev/zerg","repository_identity":{"identity_source":"remote","remote_url":"https://github.com/wheelhorsedev/zerg","basename":"wheelhorsedev/zerg"},"summary":"Repository wheelhorsedev/zerg"}"#,
+            r#"{"record_type":"node","id":"codegraph:v12:ef74f7a556e260a040bcf06679a864b05f33fd155f9706902289087b28a9f142","kind":"Repository","schema_version":12,"name":"bench/tiny","repository_identity":{"identity_source":"operator_override","basename":"bench/tiny"},"summary":"Repository bench/tiny"}"#,
+            r#"{"record_type":"node","id":"codegraph:v12:00000000000000000000000000000000000000000000000000000000000000aa","kind":"Repository","schema_version":12,"name":"local","repository_identity":{"identity_source":"local_path","basename":"local"},"summary":"Repository local"}"#,
+            r#"{"record_type":"node","id":"codegraph:v12:00000000000000000000000000000000000000000000000000000000000000bb","kind":"Repository","schema_version":12,"name":"gone","repository_identity":{"identity_source":"operator_override","basename":"gone"},"summary":"Repository gone"}"#,
+            r#"{"record_type":"node","id":"codegraph:v12:00000000000000000000000000000000000000000000000000000000000000cc","kind":"File","schema_version":12,"name":"lib.rs","repo_relative_path":"lib.rs","summary":"File lib.rs"}"#,
+            r#"{"record_type":"tombstone","id":"codegraph:v12:00000000000000000000000000000000000000000000000000000000000000dd","schema_version":12,"deleted_id":"codegraph:v12:00000000000000000000000000000000000000000000000000000000000000bb","summary":"removed"}"#,
+        ];
+        let records: Vec<GraphRecord> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("a record parses"))
+            .collect();
+        let report = crate::adapters::ingest_records(&records, &mut sink);
+        assert!(report.is_success(), "{report:?}");
+
+        // The reference: every live record ID, read back.
+        let tombstoned = sink.active_deleted_ids().expect("tombstones read");
+        let mut walked = Vec::new();
+        for record_id in sink.node_lookup.latest.keys() {
+            if tombstoned.contains(record_id.as_str()) {
+                continue;
+            }
+            if let Some(GraphRecord::Node {
+                kind: NodeKind::Repository,
+                repository_identity,
+                ..
+            }) = sink.read_back(record_id).expect("reads back")
+            {
+                walked.push((record_id.clone(), repository_identity));
+            }
+        }
+        let walked_ids: Vec<String> = walked.iter().map(|(id, _)| id.clone()).collect();
+        let walked_local = EmbeddedAletheiaSink::local_path_ids(walked);
+
+        let facts = sink.shared_store_facts().expect("facts read");
+        assert_eq!(facts.repository_ids, walked_ids);
+        assert_eq!(facts.local_path_repository_ids, walked_local);
+        assert_eq!(facts.repository_ids.len(), 3, "the tombstoned one is gone");
+        assert_eq!(
+            facts.local_path_repository_ids,
+            vec!["codegraph:v12:00000000000000000000000000000000000000000000000000000000000000aa"]
+        );
+        assert_eq!(
+            facts.has_non_codegraph_records,
+            sink.has_non_codegraph_records().expect("reads")
+        );
+        assert_eq!(
+            sink.stored_repository_ids().expect("reads"),
+            facts.repository_ids
+        );
+        assert_eq!(
+            sink.stored_local_path_repository_ids().expect("reads"),
+            facts.local_path_repository_ids
+        );
+    }
+
+    /// The walk over every node's outgoing edges that
+    /// `has_non_codegraph_records` used to make.
+    fn walked_non_codegraph_edge(sink: &EmbeddedAletheiaSink) -> bool {
+        let tombstoned = sink.active_deleted_ids().expect("tombstones read");
+        sink.view_node_ids().into_iter().any(|node_id| {
+            sink.view_outgoing_edges(node_id)
+                .into_iter()
+                .any(|edge_id| {
+                    let edge = sink.view_edge(edge_id).expect("edge reads");
+                    optional_str_property("test", "codegraph_id", edge.get_property("codegraph_id"))
+                        .expect("property reads")
+                        .is_some_and(|id| {
+                            !tombstoned.contains(&id) && !id.starts_with("codegraph:")
+                        })
+                })
+        })
+    }
+
+    /// A store of code records only has no record outside the codegraph
+    /// domain; an edge outside it makes one. The lookup by edge record ID
+    /// answers as the walk over every edge did.
+    #[test]
+    fn a_non_codegraph_edge_is_found_without_a_walk_over_every_edge() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut sink = EmbeddedAletheiaSink::open(temp.path()).expect("sink opens");
+        let file = |n: &str| {
+            format!(
+                r#"{{"record_type":"node","id":"codegraph:v12:{n}","kind":"File","schema_version":12,"name":"{n}.rs","repo_relative_path":"{n}.rs","summary":"File {n}"}}"#
+            )
+        };
+        let a = "00000000000000000000000000000000000000000000000000000000000000a1";
+        let b = "00000000000000000000000000000000000000000000000000000000000000b2";
+        let code_edge = format!(
+            r#"{{"record_type":"edge","id":"codegraph:v12:00000000000000000000000000000000000000000000000000000000000000e1","schema_version":12,"label":"IMPORTS","source":"codegraph:v12:{a}","target":"codegraph:v12:{b}","summary":"a imports b"}}"#
+        );
+        let records: Vec<GraphRecord> = [file(a), file(b), code_edge]
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("a record parses"))
+            .collect();
+        let report = crate::adapters::ingest_records(&records, &mut sink);
+        assert!(report.is_success(), "{report:?}");
+        assert!(!sink.has_non_codegraph_records().expect("reads"));
+        assert!(!walked_non_codegraph_edge(&sink));
+
+        let project_edge: GraphRecord = serde_json::from_str(&format!(
+            r#"{{"record_type":"edge","id":"project:v1:edge-1","schema_version":1,"label":"IMPORTS","source":"codegraph:v12:{a}","target":"codegraph:v12:{b}","summary":"outside codegraph"}}"#
+        ))
+        .expect("a record parses");
+        let report = crate::adapters::ingest_records(&[project_edge], &mut sink);
+        assert!(report.is_success(), "{report:?}");
+        assert!(walked_non_codegraph_edge(&sink), "the reference sees it");
+        assert!(sink.has_non_codegraph_records().expect("reads"));
+    }
 
     /// Issue #489: a data dir with no persisted vector-index directory is the
     /// honest "never `--embed`ed" case. Absence must stay absence — inventing
