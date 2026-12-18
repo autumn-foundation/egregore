@@ -1217,8 +1217,15 @@ impl EgregoreMcpServer {
             // A store with no vector index refuses every query vector. Answer
             // that refusal before the model loads: a load costs seconds, and
             // on a host with an empty model cache it downloads the model. A
-            // store that `eg serve` feeds has no vectors.
-            match client.semantic_index_probe() {
+            // store that `eg serve` feeds has no vectors. With `tx_as_of` the
+            // daemon checks other things first (an encrypted store), so the
+            // verb decides.
+            let probe = if tx_as_of.is_none() {
+                client.semantic_index_probe()
+            } else {
+                Ok(crate::daemon::SemanticIndexProbe::Unknown)
+            };
+            match probe {
                 Ok(crate::daemon::SemanticIndexProbe::Absent(rejection)) => {
                     let err = search_code_rejection_error(&rejection);
                     return serde_json::to_string(&err).unwrap_or_default();

@@ -571,3 +571,40 @@ fn a_write_between_two_calls_shows_in_the_second() {
     );
     assert!(after["total"].as_u64() > Some(0), "{after}");
 }
+
+/// `eg query semantic --daemon` on a store with no vector index answers the
+/// no-embeddings outcome (exit 2, with the provenance line) before it loads
+/// an embedding model, as the embedded lane does. Before, it loaded the
+/// model first; with an empty model cache and no network that failed with
+/// exit 1.
+#[cfg(all(unix, feature = "embeddings"))]
+#[test]
+fn cli_semantic_over_the_daemon_on_a_store_without_vectors_loads_no_model() {
+    let served = start(&[]);
+    let _daemon = start_daemon(&served);
+    let models = tempfile::tempdir().expect("empty model cache");
+    let output = Command::new(eg_path())
+        .args([
+            "query",
+            "semantic",
+            "request timeout handling",
+            "--daemon",
+            "--format",
+            "json",
+            "--data-dir",
+        ])
+        .arg(served.dir.path().join(".egregore"))
+        .env("HF_HOME", models.path())
+        .env("HF_HUB_OFFLINE", "1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .output()
+        .expect("eg query semantic runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(stderr.contains("store may not have embeddings"), "{stderr}");
+    assert!(stdout.contains("embedding_provenance"), "{stdout}");
+}

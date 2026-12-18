@@ -2169,6 +2169,22 @@ pub(crate) fn query_semantic_via_daemon(
         Some(raw) => QueryEmbedder::custom(raw)?,
         None => QueryEmbedder::Default,
     };
+    // A store with no vector index refuses every query vector, so answer it
+    // before the model loads: a load costs seconds, and with an empty model
+    // cache it downloads the model. The answer is the embedded lane's, from
+    // the identity the embedder declares before a load. With `--repo` or
+    // `--tx-as-of` the daemon checks other things first (an unknown
+    // selector, an encrypted store), so the verb decides those.
+    if repo.is_none()
+        && as_of.is_none()
+        && let crate::daemon::SemanticIndexProbe::Absent(rejection) =
+            client.semantic_index_probe()?
+    {
+        let declared = query_embedder.declared_identity()?;
+        if let Some(code) = report_daemon_semantic_rejection(&rejection, &declared, None, format)? {
+            std::process::exit(code);
+        }
+    }
     query_embedder.load()?;
     let query_vector = query_embedder.embed(query)?;
     // Issue #243 / #104: the identity of the embedder that actually produced

@@ -2935,6 +2935,19 @@ stay those of the current store. `search_code` asks `GET /v1/semantic-index`
 first and answers `missing_semantic_index` on a store with no vectors (a fed
 store) without loading or downloading an embedding model. See "Slow calls
 and `/health`" and "Reads between writes" in `docs/cli/serve.md`.
+The daemon holds its store lock for a full read at most once between two
+writes: `GET /v1/records` and the query verbs share a snapshot kept under
+`store_generation`. A write no longer reads the whole store: semantic
+validation reads it only for a semantic drift node, every evidence link
+and retraction of a batch shares one read, the shared-store check finds
+`Repository` nodes through the label index and non-codegraph edges through
+the edge index, and the index persist is deferred to a quiet queue (2 s),
+at most 30 s, and daemon stop. A 7-record write to a 143,000-record store
+went from 4.5 s to 0.4 s. `DaemonClient` waits out `queue_full` for up to
+30 s (`QUEUE_FULL_RETRY_BUDGET`) before the 429 reaches a feed caller, and
+`eg query semantic --daemon` answers a store with no vector index (exit 2)
+before it loads a model. See "What a write costs the worker" in
+`docs/schema/daemon-api.md`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

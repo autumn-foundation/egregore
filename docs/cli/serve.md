@@ -308,9 +308,12 @@ answers when the batch is written:
   1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
 - `409 feed_busy`: another batch is being written. Send it again later.
 - `429 queue_full` with `retry_after_ms` and a `Retry-After` header: the
-  daemon write queue is full, and the daemon wrote nothing of the request
-  it did not admit. Wait at least `retry_after_ms`, then send the batch
-  again (issue #639). Back off further while the answer repeats.
+  daemon write queue stayed full for 30 seconds, and the daemon wrote
+  nothing of the request it did not admit. `eg serve` first sends the same
+  request again itself, waiting `retry_after_ms` and longer each time, so a
+  queue that is full for a moment never reaches the caller. Wait at least
+  `retry_after_ms`, then send the batch again (issue #639). Back off
+  further while the answer repeats.
 - `503 shutdown_in_progress` with `retry_after_ms` and a `Retry-After`
   header: the daemon is stopping. Send the batch again once it is back.
 - `504 daemon_timeout` with a one-line `detail`: the daemon did not answer

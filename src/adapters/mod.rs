@@ -31,7 +31,7 @@ pub use aletheiadb::compare_semantic_matches;
 #[cfg(all(test, feature = "embedded-aletheiadb"))]
 pub(crate) use aletheiadb::read_snapshot_opens_for_test;
 #[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::{EmbeddedAletheiaSink, StoreReadSnapshot};
+pub use aletheiadb::{EmbeddedAletheiaSink, SharedStoreFacts, StoreReadSnapshot};
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::{ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index};
 /// Result type for adapter operations.

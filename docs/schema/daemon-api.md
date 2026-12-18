@@ -324,9 +324,16 @@ to paste into a bug report.
 Optional payload fields:
 
 - `dangling_citation_policy`: `"quarantine"` (default) or `"reject-batch"`.
-- `persist_indexes`: `true` (default) persists the store indexes after the
-  write. `false` defers it to a later write or `POST /v1/admin/checkpoint`.
-  The WAL keeps the write durable either way. `eg ingest --adapter daemon`
+- `persist_indexes`: `true` (default) asks for a persist of the store
+  indexes. The write worker runs it after it answers the write: once the
+  write queue has been quiet for 2 seconds, at least every 30 seconds while
+  writes keep coming, and when the daemon stops. `false` asks for none and
+  leaves it to a later write or `POST /v1/admin/checkpoint`, which persists
+  at once. The WAL keeps the write durable either way; a persist only
+  shortens the WAL replay of the next start. Before, the worker persisted
+  inside every write that asked, under the store write lock: a persist
+  rewrites every index, two seconds and more over 140,000 records, so every
+  feed batch held readers and the next write that long. `eg ingest --adapter daemon`
   sends `false` on each batch and one checkpoint after the last, because a
   persist rewrites every index and a persist per batch makes a long ingest
   quadratic. The field is not part of the idempotency payload hash.
@@ -582,6 +589,30 @@ The daemon is the single owner of a local store, so when several agents write
 at once a transiently overloaded daemon must be distinguishable from a broken
 one. `GET /v1/status` exposes a bounded, redacted `pressure` block for this.
 
+### What a write costs the worker
+
+The one write worker takes each write in turn, so the time it spends on a
+write is the time the next one waits. On a store of 143,000 records a write
+of 7 records took 4.5 seconds, and nearly all of it read the whole store:
+semantic validation read it for every write, each evidence link read it
+again, the shared-store check read back every node twice to find the
+`Repository` nodes, and the write then persisted every index. A slow feed
+batch made the queue fill (`queue_full`). Now:
+
+- Semantic validation reads the store only for a batch with a semantic
+  drift node.
+- Every evidence link and retraction of a batch checks against one shared
+  read, the snapshot that readers use while no write lands
+  (`StoreSnapshots` in `src/daemon.rs`).
+- The shared-store check finds the `Repository` nodes through the label
+  index of `AletheiaDB`, and edges outside the codegraph domain through the
+  adapter's edge index.
+- The index persist is deferred (`persist_indexes` above).
+
+The same write takes 0.4 seconds. `GET /v1/records` and the query verbs
+read the store through the same snapshot, so the store lock is held for a
+full read at most once between two writes.
+
 ### Pressure states
 
 | `state`     | Meaning | Operator action |
@@ -642,6 +673,13 @@ actually recovers, so a saturated daemon never looks idle.
    load reintroduces the contention the daemon exists to remove. Embedded
    fallback rules are unchanged — fall back only when the daemon is *absent*,
    not when it is `saturated`.
+
+Egregore's own client (`DaemonClient`, behind `eg ingest --adapter daemon`,
+the `eg serve` feeds and the MCP write tools) does this itself: on
+`queue_full` it waits `retry_after_ms`, doubling each time up to 5 seconds,
+and sends the same request again, for up to 30 seconds in all
+(`QUEUE_FULL_RETRY_BUDGET`). Only then does the busy answer reach its
+caller. `shutdown_in_progress` comes back at once.
 
 A `saturated` daemon that keeps returning `queue_full` with `alive: true` is
 healthy and backpressuring; escalate to operator inspection only if status
