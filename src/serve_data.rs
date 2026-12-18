@@ -302,11 +302,9 @@ pub fn send_jsonl(
     let split = plan.iter().any(|(_, requests)| requests.len() > 1);
     let sent = send_plan(&client, &plan, (session_id, key), split);
     if split && sent.as_ref().is_ok_and(|&sent| sent > 0) {
-        client.checkpoint().map_err(|error| {
-            SendError::Failed(format!(
-                "every request was written, but the checkpoint failed: {error}"
-            ))
-        })?;
+        client
+            .checkpoint()
+            .map_err(|error| SendError::of_checkpoint(&error))?;
     } else if split {
         // The requests before a refused one stay written; persist them.
         let _ = client.checkpoint();
@@ -347,6 +345,22 @@ impl SendError {
             Self::TimedOut(format!("{error:#}"))
         } else {
             Self::Failed(error.to_string())
+        }
+    }
+}
+
+impl SendError {
+    /// Sorts an error of the checkpoint after every split request was
+    /// written. A checkpoint that does not answer in time stays a timeout,
+    /// so the feed answers `504 daemon_timeout`, not `502`.
+    fn of_checkpoint(error: &anyhow::Error) -> Self {
+        match Self::of_daemon(error) {
+            Self::TimedOut(detail) => Self::TimedOut(format!(
+                "every request was written, but the checkpoint did not answer in time: {detail}"
+            )),
+            Self::Busy(_) | Self::Failed(_) => Self::Failed(format!(
+                "every request was written, but the checkpoint failed: {error}"
+            )),
         }
     }
 }
@@ -692,6 +706,31 @@ mod tests {
         assert_eq!(
             DataError::from(SendError::Failed(detail)).code(),
             "feed_failed"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_that_does_not_answer_in_time_stays_a_timeout() {
+        let expired = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            .context("failed to read daemon response");
+        let SendError::TimedOut(detail) = SendError::of_checkpoint(&expired) else {
+            panic!("an expired checkpoint read is a timeout");
+        };
+        assert!(
+            detail.starts_with("every request was written, but the checkpoint did not answer"),
+            "{detail}"
+        );
+        assert_eq!(
+            DataError::from(SendError::TimedOut(detail)).code(),
+            "daemon_timeout"
+        );
+        let refused = anyhow::anyhow!("daemon checkpoint failed with HTTP 500");
+        assert_eq!(
+            SendError::of_checkpoint(&refused),
+            SendError::Failed(
+                "every request was written, but the checkpoint failed: daemon checkpoint failed with HTTP 500"
+                    .to_owned()
+            )
         );
     }
 
