@@ -248,7 +248,8 @@ type Snaps<'r> = BTreeMap<&'r str, Snap<'r>>;
 /// only in what they are called compare as identical.
 const OWN_NAME_TOKEN: &str = "$fn";
 
-/// One body, tokenized: its token count, shingle set and token digest.
+/// One body, tokenized: its token count, shingle set (per token mode) and
+/// verbatim token digest (own name masked).
 struct Shape {
     tokens: usize,
     shingles: Vec<u128>,
@@ -265,27 +266,25 @@ struct Shingler<'r> {
 impl<'r> Shingler<'r> {
     /// The shape of a body; `None` when it cannot be parsed. The token after
     /// the first `fn` keyword (the twin's own name) becomes
-    /// [`OWN_NAME_TOKEN`].
+    /// [`OWN_NAME_TOKEN`]. Shingles follow the token mode; the identity
+    /// digest always hashes VERBATIM tokens, so a literal-only fix still
+    /// splits twins under `rename_insensitive`.
     fn get(&mut self, body: &'r str) -> Option<&Shape> {
         if !self.cache.contains_key(body) {
-            let mut tokens = self
-                .parser
-                .as_mut()
-                .and_then(|p| body_tokens(p, body, self.rename_insensitive))?;
-            if let Some(at) = tokens.iter().position(|t| *t == "fn")
-                && let Some(name) = tokens.get_mut(at + 1)
-            {
-                *name = OWN_NAME_TOKEN;
-            }
-            let mut hasher = blake3::Hasher::new();
-            for token in &tokens {
-                hasher.update(token.as_bytes());
-                hasher.update(&[0x1f]);
-            }
+            let parser = self.parser.as_mut()?;
+            let mut tokens = body_tokens(parser, body, self.rename_insensitive)?;
+            mask_own_name(&mut tokens);
+            let digest = if self.rename_insensitive {
+                let mut verbatim = body_tokens(parser, body, false)?;
+                mask_own_name(&mut verbatim);
+                token_digest(&verbatim)
+            } else {
+                token_digest(&tokens)
+            };
             let shape = Shape {
                 tokens: tokens.len(),
                 shingles: shingle_set(&tokens, NEAR_CLONES_SHINGLE_WIDTH),
-                digest: hasher.finalize(),
+                digest,
             };
             self.cache.insert(body, shape);
         }
@@ -317,6 +316,25 @@ impl<'r> Shingler<'r> {
         };
         similarity_basis_points(&xs, &ys.shingles)
     }
+}
+
+/// Replaces the token after the first `fn` (the twin's own name).
+fn mask_own_name(tokens: &mut [&str]) {
+    if let Some(at) = tokens.iter().position(|t| *t == "fn")
+        && let Some(name) = tokens.get_mut(at + 1)
+    {
+        *name = OWN_NAME_TOKEN;
+    }
+}
+
+/// BLAKE3 over a token sequence, each token followed by `0x1f`.
+fn token_digest(tokens: &[&str]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    for token in tokens {
+        hasher.update(token.as_bytes());
+        hasher.update(&[0x1f]);
+    }
+    hasher.finalize()
 }
 
 /// Exact Jaccard index of two ascending, deduplicated shingle sets, in basis
@@ -1036,6 +1054,31 @@ mod tests {
             clone_divergence(&records, &index, &options()),
             Err(CloneDivergenceError::NoMatch)
         );
+    }
+
+    #[test]
+    fn rename_insensitive_still_sees_a_literal_only_fix_as_a_split() {
+        // A bounds fix that changes one literal leaves the abstracted tokens
+        // equal; identity must still be judged on verbatim tokens.
+        let mut records = linear(2);
+        let twin = body("x", 0);
+        records.push(snap("a", "c1", &twin));
+        records.push(snap("b", "c1", &twin));
+        records.push(snap("a", "c2", &twin.replace("+ 11;", "+ 12;")));
+        records.push(snap("b", "c2", &twin));
+        let index = RepositoryIndex::build(&records);
+        let out = clone_divergence(
+            &records,
+            &index,
+            &CloneDivergenceOptions {
+                rename_insensitive: true,
+                ..options()
+            },
+        )
+        .expect("answer");
+        assert_eq!(out.exact_pairs_excluded, 0);
+        assert_eq!(out.total_pair_count, 1);
+        assert_eq!(out.pairs[0].twin_split_count, 1);
     }
 
     #[test]

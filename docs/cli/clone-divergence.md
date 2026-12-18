@@ -50,8 +50,10 @@ made them differ.
    5-token shingles, exact Jaccard similarity, `--min-similarity` and
    `--min-tokens` floors, the AllPairs prefix join. One difference: the
    token after the first `fn` (the twin's own name) is masked, so two copies
-   that differ only in what they are called compare as identical. Identical
-   pairs at HEAD have not diverged; they are counted in
+   that differ only in what they are called compare as identical. Identity
+   is always judged on VERBATIM tokens (own name masked), even under
+   `--rename-insensitive`, so a fix that only changes a literal still counts.
+   Identical pairs at HEAD have not diverged; they are counted in
    `exact_pairs_excluded`.
 3. **Co-live commits.** For a pair, the commits where both twins have a
    snapshot, in topological order. The first is `twin_since_commit`. A
