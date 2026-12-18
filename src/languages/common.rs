@@ -58,12 +58,22 @@ pub const DEEP_SYNTAX_STACK_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// Iterative (a single [`tree_sitter::TreeCursor`]), so it is safe on input of
 /// any depth, and it stops at the first node past the limit.
+///
+/// It descends only into subtrees that could reach past the limit. A cursor
+/// visits exactly the visible nodes, and [`Node::descendant_count`] (an O(1)
+/// read of the count Tree-sitter keeps per subtree) counts the node itself
+/// plus every visible node below it. A chain `k` levels below a node holds
+/// `k` distinct nodes below it, so a node at depth `d` with `c` visible nodes
+/// below it has nothing deeper than `d + c`. When `d + c <= limit` the whole
+/// subtree is skipped, so a file whose items are each smaller than the limit
+/// is probed by visiting its top-level items only.
 #[must_use]
 pub fn syntax_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
     let mut cursor = root.walk();
     let mut depth = 0_usize;
     loop {
-        if cursor.goto_first_child() {
+        let below = cursor.node().descendant_count().saturating_sub(1);
+        if depth.saturating_add(below) > limit && cursor.goto_first_child() {
             depth += 1;
             if depth > limit {
                 return true;
@@ -736,6 +746,32 @@ mod tests {
         parser.parse(source, None).expect("source parses")
     }
 
+    /// The probe before subtree pruning: visits every node of the tree.
+    /// Kept as the oracle for `pruned_depth_probe_matches_the_full_walk`.
+    fn syntax_depth_exceeds_full_walk(root: Node<'_>, limit: usize) -> bool {
+        let mut cursor = root.walk();
+        let mut depth = 0_usize;
+        loop {
+            if cursor.goto_first_child() {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+                continue;
+            }
+            loop {
+                if depth == 0 {
+                    return false;
+                }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                cursor.goto_parent();
+                depth -= 1;
+            }
+        }
+    }
+
     fn recursive_depth(node: Node<'_>) -> usize {
         let mut cursor = node.walk();
         node.children(&mut cursor)
@@ -762,6 +798,118 @@ mod tests {
                     "{source:?}"
                 );
             }
+        }
+    }
+
+    /// Deepest visible-node level below `root`, iteratively (the deep shapes
+    /// overflow a recursive count).
+    fn max_syntax_depth(root: Node<'_>) -> usize {
+        let mut cursor = root.walk();
+        let (mut depth, mut deepest) = (0_usize, 0_usize);
+        loop {
+            if cursor.goto_first_child() {
+                depth += 1;
+                deepest = deepest.max(depth);
+                continue;
+            }
+            loop {
+                if depth == 0 {
+                    return deepest;
+                }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                cursor.goto_parent();
+                depth -= 1;
+            }
+        }
+    }
+
+    /// The pruned probe agrees with the full walk with the tree's root as
+    /// probe root at every limit from 0 to one past its depth, and with every
+    /// other node as probe root at the limits around its own depth (and 0, 1
+    /// and half of it).
+    fn assert_pruned_probe_matches(root: Node<'_>, what: &str) {
+        let mut cursor = root.walk();
+        loop {
+            let node = cursor.node();
+            let deepest = max_syntax_depth(node);
+            assert!(
+                !syntax_depth_exceeds(node, deepest),
+                "{what}: {} at {:?} fits its own depth {deepest}",
+                node.kind(),
+                node.byte_range()
+            );
+            let limits: Vec<usize> = if node == root {
+                (0..=deepest + 1).collect()
+            } else {
+                vec![
+                    0,
+                    1,
+                    deepest / 2,
+                    deepest.saturating_sub(1),
+                    deepest,
+                    deepest + 1,
+                ]
+            };
+            for limit in limits {
+                assert_eq!(
+                    syntax_depth_exceeds(node, limit),
+                    syntax_depth_exceeds_full_walk(node, limit),
+                    "{what}: {} at {:?}, limit {limit}, depth {deepest}",
+                    node.kind(),
+                    node.byte_range()
+                );
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Pruning by descendant count never changes the answer: the pruned probe
+    /// and the full walk agree on every deep shape (each language, around and
+    /// past the inline limit) and on real Rust, TypeScript, Python and Go
+    /// sources, rooted at every node, at every limit up to one past the
+    /// depth.
+    #[test]
+    fn pruned_depth_probe_matches_the_full_walk() {
+        for (language, path, shape) in deep_shapes() {
+            for n in [1, 2, 3, 7, 40, INLINE_SYNTAX_DEPTH / 2, INLINE_SYNTAX_DEPTH] {
+                let tree = parse_with(&language, &shape(n));
+                assert_pruned_probe_matches(tree.root_node(), &format!("{path} shape n={n}"));
+            }
+        }
+        let real_sources: [(tree_sitter::Language, &str); 5] = [
+            (tree_sitter_rust::LANGUAGE.into(), include_str!("common.rs")),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                include_str!("../../tests/fixtures/coverage_mixed/web.ts"),
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                include_str!("../../tests/fixtures/typescript_basic_shifted/src/widget.ts"),
+            ),
+            (
+                tree_sitter_python::LANGUAGE.into(),
+                include_str!("../../tests/fixtures/coverage_mixed/app.py"),
+            ),
+            (
+                tree_sitter_go::LANGUAGE.into(),
+                include_str!("../../tests/fixtures/coverage_mixed/main.go"),
+            ),
+        ];
+        for (index, (language, source)) in real_sources.iter().enumerate() {
+            let tree = parse_with(language, source);
+            assert_pruned_probe_matches(tree.root_node(), &format!("real source {index}"));
         }
     }
 

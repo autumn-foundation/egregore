@@ -484,3 +484,50 @@ and session, ripgrep:
 | callgrind Ir | 7,814,406,993 | 7,547,946,068 | −3.41% |
 
 Masked graph sha256 identical (`eb2a7daf…5d03b937`).
+
+## `eg scan`: TypeScript workload (zod), baseline before pruning the depth probe
+
+Trunk 26523ac, same harness, with a third reference workload: zod
+(`colinhacks/zod` at `e3309646`, 515 TypeScript source files, about 103k
+lines), the first TypeScript profile in this log. Release `eg` built with
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`.
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| zod | 27,355 | 8,792,802,076 | 3,199,516 | 1,234,299,201 | 261,169,284 | `0e7351f8…ea5a` |
+| ripgrep | 47,427 | 7,810,425,383 | 4,068,038 | 1,898,932,314 | 445,522,865 | `eb2a7daf…b937` |
+| serde_json | 11,864 | 2,901,357,265 | 1,588,155 | 573,037,094 | 116,380,746 | `48f5b000…bfbc2` |
+
+Where the cost goes (zod, inclusive Ir): TypeScript extraction 78.3%, of
+which Tree-sitter parsing is most (`ts_parser_parse` and the lexer and stack
+under it), the extractor walk 17.2% and the stack-budget depth probe
+`common::syntax_depth_exceeds` **7.33%** (644,910,357 Ir over 515 calls, about
+1.25 M Ir per file); `redact_code_graph` 7.97%, `Graph::to_jsonl` 4.62%,
+`collect_excluded_ranges` via `reference_text` 4.4%. The depth probe walks
+every visible node of every file's tree with a cursor, punctuation tokens
+included, only to learn whether any node sits more than 96 levels deep; the
+deepest zod file is nowhere near that.
+
+## `eg scan`: after: prune the depth probe by descendant count
+
+Same harness, machine and session. `syntax_depth_exceeds` descends into a
+node only when its depth plus the number of visible nodes below it (Tree-sitter
+keeps that count per subtree; `Node::descendant_count` reads it in O(1))
+exceeds the limit: a chain `k` levels below a node holds `k` distinct visible
+nodes, so a smaller subtree cannot reach past the limit, and the cursor visits
+exactly the visible nodes the count counts. A test
+(`pruned_depth_probe_matches_the_full_walk`) checks the pruned probe against
+the full walk on every deep shape of every language and on real Rust,
+TypeScript, Python and Go sources, rooted at every node.
+
+| Workload | Ir before | Ir after | Δ Ir | DHAT allocs before → after | graph_sha256 |
+|---|---|---|---|---|---|
+| zod | 8,792,802,076 | 8,234,948,301 | **−6.34%** | 3,199,516 → 3,199,041 | unchanged (`0e7351f8…ea5a`) |
+| ripgrep | 7,810,425,383 | 7,558,458,660 | −3.23% | 4,068,038 → 4,067,945 | unchanged (`eb2a7daf…b937`) |
+| serde_json | 2,901,357,265 | 2,811,230,996 | −3.11% | 1,588,155 → 1,588,072 | unchanged (`48f5b000…bfbc2`) |
+
+`syntax_depth_exceeds` falls from 644,910,357 Ir (7.33%) to 79,012,500
+(0.96%) on zod. Allocations and peak heap are unchanged (the probe never
+allocated beyond its cursor). A native `eg scan` of this repository (Rust,
+Python, Go and TypeScript, 640,082 records) gives the same masked digest
+before and after.
