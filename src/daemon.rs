@@ -4583,7 +4583,11 @@ fn validate_semantic_domain_records(
             if id.starts_with("semantic:v1:") || domain.as_deref() == Some("semantic"))
     };
     let store_records = if records.iter().any(is_semantic_node) {
-        snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)?
+        snapshots.all_records(
+            Deadline::none(),
+            || sink_read(sink),
+            read_stored_records_for_write,
+        )?
     } else {
         Arc::new(Vec::new())
     };
@@ -8617,7 +8621,11 @@ fn validate_and_synthesize_evidence_edges(
         .iter()
         .any(needs_store_records)
         .then(|| {
-            snapshots.all_records(Deadline::none(), || sink_read(sink), read_records_for_write)
+            snapshots.all_records(
+                Deadline::none(),
+                || sink_read(sink),
+                read_stored_records_for_write,
+            )
         })
         .transpose()?;
     // Phase 1: validate and resolve all targets while holding the read lock.
@@ -10204,13 +10212,39 @@ impl StoreSnapshots {
     }
 
     /// Every record of the store, as `read_all_records` reads it.
+    ///
+    /// `read` returns the stored records (`read_all_records_physical`) under
+    /// the store lock. Rebuilding a delta-encoded `scan-history` ingest into
+    /// every commit's full state
+    /// ([`EmbeddedAletheiaSink::current_state_from_physical`]) is pure work
+    /// over those records and most of a full read over a history store, so
+    /// it runs after the store lock is released: the write worker does not
+    /// wait for it. The slot stays held, so callers at the same generation
+    /// still share one read.
     fn all_records<'a>(
         &self,
         deadline: Deadline,
         lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
         read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<Vec<GraphRecord>, ApiError>,
     ) -> std::result::Result<Arc<Vec<GraphRecord>>, ApiError> {
-        self.snapshot(&self.all_records, deadline, lock, read)
+        self.all_records_rebuilt_by(
+            deadline,
+            lock,
+            read,
+            EmbeddedAletheiaSink::current_state_from_physical,
+        )
+    }
+
+    /// [`Self::all_records`] with the rebuild step supplied by the caller, so
+    /// a test can observe the store lock while the rebuild runs.
+    fn all_records_rebuilt_by<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<Vec<GraphRecord>, ApiError>,
+        rebuild: impl FnOnce(Vec<GraphRecord>) -> Vec<GraphRecord>,
+    ) -> std::result::Result<Arc<Vec<GraphRecord>>, ApiError> {
+        self.snapshot(&self.all_records, deadline, lock, read, rebuild)
     }
 
     /// The current view of the store, as `inspect_current_records` reads it.
@@ -10222,19 +10256,21 @@ impl StoreSnapshots {
             &EmbeddedAletheiaSink,
         ) -> std::result::Result<crate::adapters::InspectStoreReport, ApiError>,
     ) -> std::result::Result<Arc<crate::adapters::InspectStoreReport>, ApiError> {
-        self.snapshot(&self.current, deadline, lock, read)
+        self.snapshot(&self.current, deadline, lock, read, std::convert::identity)
     }
 
     /// The kept snapshot of `slot` when no write landed since it was read,
-    /// else a new one read with `read` under the store lock from `lock`.
+    /// else a new one read with `read` under the store lock from `lock` and
+    /// finished with `finish` after the store lock is released.
     /// Callers that come during a read wait for it and share it, until
     /// their `deadline`.
-    fn snapshot<'a, T>(
+    fn snapshot<'a, R, T>(
         &self,
         slot: &Mutex<Option<(u64, Arc<T>)>>,
         deadline: Deadline,
         lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
-        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<T, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<R, ApiError>,
+        finish: impl FnOnce(R) -> T,
     ) -> std::result::Result<Arc<T>, ApiError> {
         let mut kept = deadline.lock(slot)?;
         if let Some((at, snapshot)) = kept.as_ref()
@@ -10247,8 +10283,10 @@ impl StoreSnapshots {
         let sink = lock()?;
         // Read under the lock: every write this count names is visible.
         let at = self.generation();
-        let snapshot = Arc::new(read(&sink)?);
+        let raw = read(&sink)?;
         drop(sink);
+        // Pure work over what was read: the store lock is already free.
+        let snapshot = Arc::new(finish(raw));
         *kept = Some((at, Arc::clone(&snapshot)));
         // The slot is held through the read on purpose: a caller that comes
         // meanwhile waits for this read instead of making its own.
@@ -10316,6 +10354,16 @@ fn read_records_for_write(
     sink: &EmbeddedAletheiaSink,
 ) -> std::result::Result<Vec<GraphRecord>, ApiError> {
     sink.read_all_records()
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+/// The stored records for a [`StoreSnapshots::all_records`] fill on the
+/// write path, which the snapshot rebuilds into [`read_records_for_write`]'s
+/// answer after the store lock is released.
+fn read_stored_records_for_write(
+    sink: &EmbeddedAletheiaSink,
+) -> std::result::Result<Vec<GraphRecord>, ApiError> {
+    sink.read_all_records_physical()
         .map_err(|error| ApiError::internal(error.to_string()))
 }
 
@@ -10687,7 +10735,10 @@ fn load_all_records_for_verb(
         state.snapshots.all_records(
             Deadline::of_query(started, budget),
             || query_sink_read(state, started, budget),
-            |sink| sink.read_all_records().map_err(adapter_read_error_to_api),
+            |sink| {
+                sink.read_all_records_physical()
+                    .map_err(adapter_read_error_to_api)
+            },
         )?
     };
     // Post-read check: the read itself may have overrun the deadline.
@@ -13206,7 +13257,10 @@ fn load_cross_domain_records(
     let records = state.snapshots.all_records(
         Deadline::of_query(started, budget),
         || query_sink_read(state, started, budget),
-        |sink| sink.read_all_records().map_err(adapter_read_error_to_api),
+        |sink| {
+            sink.read_all_records_physical()
+                .map_err(adapter_read_error_to_api)
+        },
     )?;
     let records = Vec::clone(&records);
     check_query_budget(started, budget)?;
@@ -18616,7 +18670,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let read = |sink: &EmbeddedAletheiaSink| {
             reads.set(reads.get() + 1);
-            read_records_for_write(sink)
+            read_stored_records_for_write(sink)
         };
         let first = snapshots
             .all_records(Deadline::none(), || sink_read(&sink), read)
@@ -18632,6 +18686,144 @@ mod tests {
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(reads.get(), 2, "a write in between: a fresh read");
         assert_eq!(snapshots.kept_all_records_at(), Some(1));
+        Ok(())
+    }
+
+    /// The history rebuild of a full read runs with the store lock free, so
+    /// the write worker does not wait for it. Before, the whole
+    /// `read_all_records` ran under the store lock.
+    #[test]
+    fn a_store_snapshot_rebuilds_history_after_releasing_the_store_lock() -> Result<()> {
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = StoreSnapshots::default();
+        let mut writer_admitted = None;
+        snapshots
+            .all_records_rebuilt_by(
+                Deadline::none(),
+                || sink_read(&sink),
+                read_stored_records_for_write,
+                |physical| {
+                    writer_admitted = Some(sink.try_write().is_ok());
+                    physical
+                },
+            )
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(
+            writer_admitted,
+            Some(true),
+            "the rebuild must run after the store read guard is released"
+        );
+        Ok(())
+    }
+
+    /// Commits `files` into the test repository at `repo`.
+    fn commit_files(repo: &Path, files: &[(&str, &str)], day: u32) -> Result<()> {
+        for (path, contents) in files {
+            std::fs::write(repo.join(path), contents)?;
+        }
+        let date = format!("2026-01-{day:02}T00:00:00Z");
+        for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", "change"]] {
+            let status = crate::git_command::git()
+                .arg("-C")
+                .arg(repo)
+                .args(&args)
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+        Ok(())
+    }
+
+    /// An embedded store holding a delta-encoded 3-commit `scan-history`
+    /// ingest, and what `read_all_records` answers over it.
+    fn history_ingest_sink() -> Result<(tempfile::TempDir, EmbeddedAletheiaSink, Vec<GraphRecord>)>
+    {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ledger@example.invalid"],
+            vec!["config", "user.name", "Ledger Test"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = crate::git_command::git()
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+        let unchanged = "pub fn keep() -> u32 { 1 }\n";
+        commit_files(
+            &repo,
+            &[("keep.rs", unchanged), ("lib.rs", "pub fn a() {}\n")],
+            1,
+        )?;
+        commit_files(
+            &repo,
+            &[("lib.rs", "pub fn a() { b() }\npub fn b() {}\n")],
+            2,
+        )?;
+        commit_files(&repo, &[("lib.rs", "pub fn b() {}\n")], 3)?;
+        let graph = temp.path().join("history.jsonl");
+        crate::history::write_repository_history_jsonl(
+            &repo,
+            Some("ledger-test"),
+            &crate::history::HistoryWindow::Full,
+            false,
+            &graph,
+            1 << 20,
+        )?;
+        let stored: Vec<GraphRecord> = std::fs::read_to_string(&graph)?
+            .lines()
+            .map(GraphRecord::from_json_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let mut raw_sink = EmbeddedAletheiaSink::open(temp.path().join("store"))
+            .map_err(|error| anyhow!(error.to_string()))?;
+        let report = ingest_records(&stored, &mut raw_sink);
+        assert_eq!(report.failed, 0, "{report:?}");
+        let physical = raw_sink
+            .read_all_records_physical()
+            .map_err(|error| anyhow!(error.to_string()))?;
+        let expected = raw_sink
+            .read_all_records()
+            .map_err(|error| anyhow!(error.to_string()))?;
+        assert!(
+            expected.len() > physical.len(),
+            "the fixture must store delta-encoded history that the read rebuilds"
+        );
+        Ok((temp, raw_sink, expected))
+    }
+
+    /// A write-path validation read with no snapshot fetched reads the
+    /// rebuilt history, as `read_all_records` does, not the stored deltas:
+    /// a citation of an unchanged symbol at an inherited commit resolves
+    /// only against the rebuilt copies.
+    #[test]
+    fn a_validation_read_without_a_snapshot_rebuilds_history() -> Result<()> {
+        let (_temp, sink, expected) = history_ingest_sink()?;
+        let records = StoreRecordsOnce::new(&sink, None);
+        let read = records.get().map_err(|error| anyhow!(error.message))?;
+        assert_eq!(read, expected.as_slice());
+        Ok(())
+    }
+
+    /// Over a delta-encoded `scan-history` ingest, a snapshot is exactly
+    /// what `read_all_records` returns.
+    #[test]
+    fn a_store_snapshot_answers_read_all_records_over_a_history_ingest() -> Result<()> {
+        let (_temp, raw_sink, expected) = history_ingest_sink()?;
+        let sink = Arc::new(RwLock::new(raw_sink));
+        let snapshot = StoreSnapshots::default()
+            .all_records(
+                Deadline::none(),
+                || sink_read(&sink),
+                read_stored_records_for_write,
+            )
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!(*snapshot, expected);
         Ok(())
     }
 
@@ -18661,7 +18853,7 @@ mod tests {
         let answer = snapshots.all_records(
             Deadline::of_query(asked, Some(Duration::from_millis(50))),
             || sink_read(&sink),
-            read_records_for_write,
+            read_stored_records_for_write,
         );
         let waited = asked.elapsed();
         let _ = holder.join();
