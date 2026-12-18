@@ -52,10 +52,14 @@ introduce/remove pairs.
 | `introduced` | First commit in which the symbol is seen |
 | `modified` | The symbol's recorded body changed, or a semantic-drift record exists for the step |
 | `removed` | The symbol became absent (tombstoned) after being live at a parent commit |
-| `reintroduced` | The symbol came back after a removal |
+| `reintroduced` | The symbol came back after a removal, including at a merge that keeps a symbol one parent's line removed |
 
 The first event is always `introduced`; if the symbol was tombstoned, the
-lifeline ends with `removed`. A symbol present in only one commit returns a
+lifeline ends with `removed`. Merges are judged per parent, both ways: a merge
+that drops a symbol live at one parent is a `removed` event, and a merge that
+keeps a symbol a side branch removed (for example `git merge -s ours`) is a
+`reintroduced` event, so a symbol live at HEAD never ends its lifeline with
+`removed`. A parent whose line never had the symbol is not a removal. A symbol present in only one commit returns a
 single `introduced` event, not an error. Commits in which the symbol exists
 but did not change produce no event.
 

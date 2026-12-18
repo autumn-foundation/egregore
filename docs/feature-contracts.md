@@ -1702,6 +1702,8 @@ never a fabricated 0). Output is newline-delimited JSON by default — one event
 byte-identical across runs; `--format text` prints a human-readable timeline. Unknown symbols
 and symbols with no commit-linked history exit 2; ambiguous names list all candidate record
 IDs and exit 6. Events are advisory temporal facts, never a risk or behavior claim.
+Merges are judged per parent both ways: a merge that keeps a symbol a side branch removed
+(`git merge -s ours`) is `reintroduced`, so a symbol live at HEAD never ends on `removed`.
 See `docs/cli/lifeline.md`.
 
 ### `eg query public-api` (#213)
