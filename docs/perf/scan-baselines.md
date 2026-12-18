@@ -438,6 +438,53 @@ peak heap unchanged. A native `eg scan` of this repository (Rust, Python, Go
 and TypeScript files, 628,138 records) gives the same masked digest before
 and after.
 
+## `eg scan`: per-node Tree-sitter cursor allocations (baseline, trunk `0463701`)
+
+Same harness (`scripts/perf/scan-callgrind.sh <repo> --dhat`), release build
+with line tables. DHAT attributes 1,121,999 of ripgrep's 4,053,827 allocations
+(27.7%, and 15.3% of bytes) to `tree_sitter::Node::walk`: recursive body walks
+(`common::collect_excluded_ranges`, `rust::control_flow_complexity`,
+`RustExtractor::collect_call_sites`, `RustExtractor::scan_body_binders`,
+`RustExtractor::walk_children`) create a fresh cursor, whose stack is a heap
+allocation, for every node they visit. `collect_call_sites` and
+`scan_body_binders` also collect each node's children into a `Vec`.
+
+| Workload | Ir | allocs (blocks) | bytes | peak heap | masked graph sha256 |
+|---|---|---|---|---|---|
+| ripgrep | 8,409,385,673 | 4,053,827 | 1,897,271,880 | 445,522,868 | `eb2a7daf…5d03b937` |
+| serde_json | 2,990,911,781 | 1,580,223 | 571,237,904 | 116,380,749 | `48f5b000…2aabfbc2` |
+
+### After: thread one cursor through the recursive body walks
+
+`common::for_each_child` visits a node's children (all, or named only, in
+exactly `Node::children` / `Node::named_children` order) by moving one cursor
+down and back up, so a recursive walk allocates one cursor per walk instead of
+one per node. `collect_excluded_ranges`, `collect_call_sites` and
+`scan_body_binders` thread one cursor through their recursion (and drop the
+per-node child `Vec`); `control_flow_complexity` reuses one cursor for its
+explicit stack. `RustExtractor::walk_children` (4.5% of allocations) is left
+alone: its recursion runs through every `extract_*` method. A test
+(`one_cursor_walk_matches_the_child_iterators`) compares the one-cursor
+preorder with the iterator preorder for all four grammars.
+
+| Workload | allocs before | allocs after | Δ allocs | Δ bytes | Δ Ir | graph |
+|---|---|---|---|---|---|---|
+| ripgrep | 4,053,827 | 3,008,094 | −25.80% | −12.10% (1,667,683,074) | −3.27% (8,134,336,720) | masked sha identical |
+| serde_json | 1,580,223 | 1,183,342 | −25.12% | −15.35% (483,557,882) | −3.45% (2,887,710,310) | masked sha identical |
+
+Peak heap is unchanged (445,522,867 / 116,380,748 bytes).
+
+Re-measured after merging trunk `256854e` (which includes #626), same harness
+and session, ripgrep:
+
+| Counter | trunk `256854e` | merged | Δ |
+|---|---|---|---|
+| DHAT allocations | 4,068,026 | 3,022,283 | −25.71% |
+| DHAT bytes | 1,898,926,976 | 1,669,347,932 | −12.09% |
+| callgrind Ir | 7,814,406,993 | 7,547,946,068 | −3.41% |
+
+Masked graph sha256 identical (`eb2a7daf…5d03b937`).
+
 ## `eg scan`: TypeScript workload (zod), baseline before pruning the depth probe
 
 Trunk 26523ac, same harness, with a third reference workload: zod

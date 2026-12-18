@@ -23,6 +23,34 @@ On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 | `/health` | none | `{"ok":true}`. Reads nothing from the store |
 | anything else | n/a | 404 `not_found` |
 
+## Slow calls and `/health`
+
+Every tool is sync code that waits on the daemon, and a read can take
+seconds on a large store. `eg serve` runs each tool call on the blocking
+thread pool, never on an async worker thread, so a slow call holds only its
+own thread. `/health`, the feeds and other calls still answer.
+
+At most four tool calls run at once (`MAX_CONCURRENT_TOOL_CALLS`). A read
+tool works over the whole store, so the bound keeps the CPU and memory of
+`eg serve` fixed. A call past the bound waits for a slot. A call whose
+caller goes away holds its slot until the tool ends.
+
+## Reads between writes
+
+Every read tool needs the whole store, and the daemon sends it whole: over
+a store of 185,000 records on a Sprite, one read took 18 seconds. So
+`eg serve` keeps the records of its last read under the `store_generation`
+that the daemon reported just before it (`GET /v1/status`). The daemon
+moves that count after each write is visible. A call that sees the same
+count reuses the records; a call after a write reads again. One read runs
+at a time, so a burst of calls after a write costs one read. A daemon that
+reports no `store_generation` gets a fresh read for every call
+(`src/records_cache.rs`).
+
+Before this, a tool ran on an async worker. A Sprite has few cores, so a
+few slow calls stopped every worker, and zerg saw `/health` and
+`search_code` time out at 120 seconds while the index was up.
+
 ## The serve token
 
 - Every `/mcp` request needs the token, as `Authorization: Bearer <token>`
@@ -91,7 +119,9 @@ work ends. A crash costs at most five minutes of compute.
 
 - A feed run (code or GitHub) holds from its start until it ends.
 - A served call (`/mcp`, a feed start, a data feed) holds once it runs
-  past a second. `/health` and a refused token hold nothing.
+  past a second. `/health` and a refused token hold nothing. A tool call
+  holds on its own thread too, so one that outlives its caller still holds
+  until it ends.
 - In the daemon, a call or a write holds once it runs past a second, and
   an ingest job holds until it ends.
 - A host with no socket, such as a laptop or CI, holds nothing.
@@ -223,6 +253,8 @@ it.
 
 Not in this slice: embeddings. A daemon ingest writes no vectors, so
 `search_code` on a fed store reports that the store has no semantic index.
+It asks the daemon first (`GET /v1/semantic-index`), so it answers that
+refusal without loading or downloading an embedding model.
 Agent branches (`lg/<agent>/*`) are not fed yet either.
 
 ## The GitHub feed: `/feed/github`
@@ -275,7 +307,24 @@ answers when the batch is written:
 - `400 invalid_agent`: the log feed names no agent, or a name that is not
   1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
 - `409 feed_busy`: another batch is being written. Send it again later.
-- `502 feed_failed` with a one-line `detail`: a reader or the daemon failed.
+- `429 queue_full` with `retry_after_ms` and a `Retry-After` header: the
+  daemon write queue stayed full for 30 seconds, and the daemon wrote
+  nothing of the request it did not admit. `eg serve` first sends the same
+  request again itself, waiting `retry_after_ms` and longer each time, so a
+  queue that is full for a moment never reaches the caller. Wait at least
+  `retry_after_ms`, then send the batch again (issue #639). Back off
+  further while the answer repeats.
+- `503 shutdown_in_progress` with `retry_after_ms` and a `Retry-After`
+  header: the daemon is stopping. Send the batch again once it is back.
+- `504 daemon_timeout` with a one-line `detail`: the daemon did not answer
+  in time. A write that it admitted may still commit. A batch sent again
+  writes the same records.
+- `502 feed_failed` with a one-line `detail`: a reader or the daemon failed
+  in any other way.
+
+`Retry-After` counts whole seconds, rounded up from `retry_after_ms`.
+Before issue #639 every daemon answer that was not a success came back as
+`502 feed_failed`, so a caller could not tell backpressure from a failure.
 
 A batch goes to the daemon one domain at a time, in a fixed order, under
 agent `zerg-feed`. Every record of the batch is sent, project edges
@@ -305,7 +354,8 @@ One request keeps the key `<key>:<domain>`; split requests take
 `<key>:<domain>:batch:<n>` from 0, defer their index persist, and the feed
 asks the daemon for one checkpoint after the last. The same split covers
 `POST /feed/github`, whose import has no size bound of its own. A refused
-request ends the batch with `502 feed_failed` (`... in request <n> of <m>`);
+request ends the batch with `502 feed_failed` (`... in request <n> of <m>`),
+and a request the daemon does not admit ends it with `429 queue_full`;
 the requests before it stay written, as earlier domains of a batch always
 did, and a batch sent again writes the same records.
 

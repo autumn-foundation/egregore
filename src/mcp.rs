@@ -62,18 +62,24 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Context as _;
 use rmcp::{
-    ServerHandler, ServiceExt,
-    handler::server::wrapper::Parameters,
-    model::{Extensions, Implementation, ServerCapabilities, ServerInfo},
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResult, Extensions, Implementation, ServerCapabilities,
+        ServerInfo,
+    },
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::{
     GraphRecord, NodeKind,
@@ -88,6 +94,7 @@ use crate::{
     ir::{EdgeLabel, EvidenceLink},
     mcp_contract::MCP_CONTRACT_VERSION,
     query,
+    records_cache::RecordsCache,
     schema_version::{UnknownSchemaVersion, record_version, validate_record_version},
     semantic_confidence::{ConfidenceBand, SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_SELECTION_BASIS},
 };
@@ -437,6 +444,57 @@ pub struct EgregoreMcpServer {
     /// Set under `eg serve` (ADR 0008). The store and the working tree are
     /// pinned, and a write needs the trusted author header.
     served: Option<ServedPins>,
+    /// The tool calls that may run at once. Every clone shares it, so the
+    /// bound holds across the requests of one `eg serve` process.
+    tool_slots: Arc<Semaphore>,
+    /// The records of the last read, shared by every clone.
+    records: Arc<RecordsCache>,
+}
+
+/// How many tool calls run at once in one server.
+///
+/// A read tool works over the whole store, and a read after a write holds a
+/// new copy of it until the calls on the old copy end. The bound keeps the
+/// CPU and memory of a burst of calls fixed. A call past the bound waits for
+/// a slot.
+pub const MAX_CONCURRENT_TOOL_CALLS: usize = 4;
+
+/// Runs the blocking `work` of one tool call on the blocking thread pool,
+/// once a slot of `slots` is free.
+///
+/// Every tool is sync code that waits on the daemon, and a call can take
+/// minutes. Run on an async worker thread, it stopped that worker. A few
+/// such calls stopped every worker, and `eg serve` then answered nothing,
+/// not even `/health`. On the blocking pool a call stops only its own
+/// thread.
+///
+/// The slot is held until `work` ends, even when the caller goes away
+/// first, so an abandoned call still counts against the bound. So is the
+/// Sprite, once the call runs past a second (`src/sprite_task.rs`).
+///
+/// # Errors
+///
+/// Returns an internal error when the slots are closed or `work` panics.
+pub async fn run_tool_off_the_workers<T, F>(slots: &Arc<Semaphore>, work: F) -> Result<T, ErrorData>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let slot = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| ErrorData::internal_error("the tool slots are closed", None))?;
+    tokio::task::spawn_blocking(move || {
+        // A call that runs past a second holds the Sprite, also after its
+        // caller went away.
+        let busy = crate::sprite_task::soon();
+        let answer = work();
+        drop(busy);
+        drop(slot);
+        answer
+    })
+    .await
+    .map_err(|_| ErrorData::internal_error("the tool call panicked", None))
 }
 
 /// What `eg serve` pins for every call (ADR 0008).
@@ -464,13 +522,29 @@ impl EgregoreMcpServer {
     /// # Errors
     ///
     /// Returns the `daemon_not_running` or `daemon_stale` envelope.
-    fn read_records(data_dir: &Path) -> Result<Vec<GraphRecord>, Value> {
+    fn read_records(&self, data_dir: &Path) -> Result<Arc<Vec<GraphRecord>>, Value> {
         let client = DaemonClient::from_data_dir(data_dir)
             .map_err(|error| daemon_error(&error.to_string()))?;
-        client
-            .get_all_records()
-            .map(|(records, _unknown, _ts)| records)
+        self.current_records(&client)
             .map_err(|error| daemon_error(&error.to_string()))
+    }
+
+    /// Every current record of the store that `client` serves. Reuses the
+    /// records of the last read while the store takes no write
+    /// ([`RecordsCache`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the daemon read.
+    fn current_records(&self, client: &DaemonClient) -> anyhow::Result<Arc<Vec<GraphRecord>>> {
+        // A daemon that does not answer its status gets a fresh read, which
+        // reports the real failure.
+        let generation = client.store_generation().ok().flatten();
+        self.records.get_or_read(generation, || {
+            client
+                .get_all_records()
+                .map(|(records, _unknown, _ts)| records)
+        })
     }
 
     /// Sets the working tree freshness verdicts read when a call names no
@@ -760,6 +834,8 @@ impl EgregoreMcpServer {
             default_data_dir,
             default_repo_path: None,
             served: None,
+            tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
+            records: Arc::new(RecordsCache::new()),
         }
     }
 
@@ -772,6 +848,8 @@ impl EgregoreMcpServer {
             default_data_dir: data_dir,
             default_repo_path: None,
             served: Some(pins),
+            tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
+            records: Arc::new(RecordsCache::new()),
         }
     }
 
@@ -836,7 +914,7 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let (records, _unknown, _ts) = match client.get_all_records() {
+        let records = match self.current_records(&client) {
             Ok(r) => r,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -872,7 +950,7 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let (records, _unknown, _ts) = match client.get_all_records() {
+        let records = match self.current_records(&client) {
             Ok(r) => r,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -902,7 +980,7 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let (records, _unknown, _ts) = match client.get_all_records() {
+        let records = match self.current_records(&client) {
             Ok(r) => r,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -964,7 +1042,7 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let (records, _unknown, _ts) = match client.get_all_records() {
+        let records = match self.current_records(&client) {
             Ok(r) => r,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -1129,9 +1207,34 @@ impl EgregoreMcpServer {
             // `daemon_stale` exactly like the other read tools (issue #182).
             // The helper below re-discovers for the verb call; this probe
             // only orders the failure modes.
-            if let Err(error) = DaemonClient::from_data_dir(&data_dir) {
-                let err = daemon_error(&error.to_string());
-                return serde_json::to_string(&err).unwrap_or_default();
+            let client = match DaemonClient::from_data_dir(&data_dir) {
+                Ok(client) => client,
+                Err(error) => {
+                    let err = daemon_error(&error.to_string());
+                    return serde_json::to_string(&err).unwrap_or_default();
+                }
+            };
+            // A store with no vector index refuses every query vector. Answer
+            // that refusal before the model loads: a load costs seconds, and
+            // on a host with an empty model cache it downloads the model. A
+            // store that `eg serve` feeds has no vectors. With `tx_as_of` the
+            // daemon checks other things first (an encrypted store), so the
+            // verb decides.
+            let probe = if tx_as_of.is_none() {
+                client.semantic_index_probe()
+            } else {
+                Ok(crate::daemon::SemanticIndexProbe::Unknown)
+            };
+            match probe {
+                Ok(crate::daemon::SemanticIndexProbe::Absent(rejection)) => {
+                    let err = search_code_rejection_error(&rejection);
+                    return serde_json::to_string(&err).unwrap_or_default();
+                }
+                Ok(crate::daemon::SemanticIndexProbe::Unknown) => {}
+                Err(error) => {
+                    let err = daemon_error(&error.to_string());
+                    return serde_json::to_string(&err).unwrap_or_default();
+                }
             }
             let query_vector = match semantic::embed_query_text(trimmed) {
                 Ok(vector) => vector,
@@ -1257,7 +1360,7 @@ impl EgregoreMcpServer {
         {
             return serde_json::to_string(payload).unwrap_or_default();
         }
-        let (records, _unknown, _ts) = match client.get_all_records() {
+        let records = match self.current_records(&client) {
             Ok(records) => records,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -1302,7 +1405,7 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let (records, _unknown, _ts) = match client.get_all_records() {
+        let records = match self.current_records(&client) {
             Ok(r) => r,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -1336,7 +1439,7 @@ impl EgregoreMcpServer {
     pub fn browse_nodes(&self, Parameters(args): Parameters<BrowseNodesArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let records = match Self::read_records(&data_dir) {
+        let records = match self.read_records(&data_dir) {
             Ok(records) => records,
             Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
         };
@@ -1372,7 +1475,7 @@ impl EgregoreMcpServer {
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let records = match Self::read_records(&data_dir) {
+        let records = match self.read_records(&data_dir) {
             Ok(records) => records,
             Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
         };
@@ -1401,7 +1504,7 @@ impl EgregoreMcpServer {
     pub fn hot_paths(&self, Parameters(args): Parameters<HotPathsArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let records = match Self::read_records(&data_dir) {
+        let records = match self.read_records(&data_dir) {
             Ok(records) => records,
             Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
         };
@@ -1500,6 +1603,23 @@ impl EgregoreMcpServer {
 
 #[tool_handler]
 impl ServerHandler for EgregoreMcpServer {
+    /// Runs the tool off the async worker threads
+    /// ([`run_tool_off_the_workers`]), so a slow call never stops the
+    /// server from answering other requests.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let server = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        run_tool_off_the_workers(&self.tool_slots, move || {
+            let call = ToolCallContext::new(&server, request, context);
+            runtime.block_on(Self::tool_router().call(call))
+        })
+        .await?
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("egregore", env!("CARGO_PKG_VERSION")))
@@ -4000,5 +4120,108 @@ mod tests {
         for status in [401, 403, 404, 408, 429, 500, 503] {
             assert!(!DaemonIngestRefused::is_refusal_status(status), "{status}");
         }
+    }
+
+    /// A slow tool leaves the async worker free. One worker thread runs both
+    /// a tool that blocks and a task that only needs the worker; the task
+    /// finishes while the tool still blocks (the `/health` starvation).
+    #[test]
+    fn a_blocking_tool_leaves_the_async_worker_free() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime builds");
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+        let (release, wait) = mpsc::channel::<()>();
+        let (started, tool_started) = mpsc::channel::<()>();
+        let tool_slots = Arc::clone(&slots);
+        let tool = runtime.spawn(async move {
+            run_tool_off_the_workers(&tool_slots, move || {
+                let _ = started.send(());
+                // Blocks until the probe has run, or fails the test.
+                wait.recv_timeout(Duration::from_secs(10)).is_ok()
+            })
+            .await
+        });
+        tool_started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the tool starts");
+        let (answered, probe) = mpsc::channel::<&str>();
+        runtime.spawn(async move {
+            let _ = answered.send("answered");
+        });
+        assert_eq!(
+            probe.recv_timeout(Duration::from_secs(5)),
+            Ok("answered"),
+            "the worker answered while the tool blocked"
+        );
+        release.send(()).expect("the tool waits");
+        let finished = runtime.block_on(tool).expect("the tool task joins");
+        assert_eq!(finished, Ok(true), "the tool ran to its end");
+    }
+
+    /// At most [`MAX_CONCURRENT_TOOL_CALLS`] tool calls run at once; the
+    /// rest wait for a slot and then run.
+    #[test]
+    fn tool_calls_past_the_bound_wait_for_a_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime builds");
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = MAX_CONCURRENT_TOOL_CALLS * 3;
+        let answers = runtime.block_on(async {
+            let mut handles = Vec::new();
+            for _ in 0..calls {
+                let slots = Arc::clone(&slots);
+                let running = Arc::clone(&running);
+                let peak = Arc::clone(&peak);
+                handles.push(tokio::spawn(async move {
+                    run_tool_off_the_workers(&slots, move || {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await
+                }));
+            }
+            let mut answers = 0;
+            for handle in handles {
+                if matches!(handle.await, Ok(Ok(()))) {
+                    answers += 1;
+                }
+            }
+            answers
+        });
+        assert_eq!(answers, calls, "every call ran");
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak <= MAX_CONCURRENT_TOOL_CALLS, "peak {peak}");
+        assert!(peak > 1, "calls ran side by side, peak {peak}");
+    }
+
+    /// A panic in a tool answers an internal error, and frees its slot.
+    #[test]
+    fn a_panicking_tool_answers_an_error_and_frees_its_slot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime builds");
+        let slots = Arc::new(Semaphore::new(1));
+        let answer = runtime.block_on(run_tool_off_the_workers(&slots, || -> u8 {
+            panic!("a tool bug")
+        }));
+        assert!(answer.is_err());
+        assert_eq!(slots.available_permits(), 1, "the slot is free again");
     }
 }

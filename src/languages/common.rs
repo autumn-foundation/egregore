@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use tree_sitter::Node;
+use tree_sitter::{Node, TreeCursor};
 
 use crate::{
     error::{CodegraphError, Result},
@@ -379,14 +379,57 @@ fn collect_excluded_ranges(
     excluded_kinds: &[&str],
     excluded_ranges: &mut Vec<(usize, usize)>,
 ) {
+    // One cursor for the whole subtree: a `node.walk()` per level allocated
+    // a fresh cursor stack for every node visited.
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    collect_excluded_ranges_at(&mut cursor, excluded_kinds, excluded_ranges);
+}
+
+/// [`collect_excluded_ranges`] for the node `cursor` is on; leaves `cursor`
+/// on that node.
+fn collect_excluded_ranges_at(
+    cursor: &mut TreeCursor<'_>,
+    excluded_kinds: &[&str],
+    excluded_ranges: &mut Vec<(usize, usize)>,
+) {
+    for_each_child(cursor, false, |cursor| {
+        let child = cursor.node();
         if excluded_kinds.contains(&child.kind()) {
             excluded_ranges.push((child.start_byte(), child.end_byte()));
         } else {
-            collect_excluded_ranges(child, excluded_kinds, excluded_ranges);
+            collect_excluded_ranges_at(cursor, excluded_kinds, excluded_ranges);
+        }
+    });
+}
+
+/// Visits the children of the node `cursor` is on, in source order, with
+/// `cursor` moved onto each child in turn, then moves it back to the node.
+///
+/// With `named_only` the anonymous children are skipped, so the visit order
+/// is exactly [`Node::named_children`]'s; without it, [`Node::children`]'s.
+/// Unlike those iterators it needs no cursor of its own, so a recursive walk
+/// can thread ONE cursor through a whole subtree instead of allocating a
+/// cursor (and its stack) per node. `visit` must leave `cursor` on the child
+/// it was given, which a recursive visitor built on this helper does.
+pub(crate) fn for_each_child<'tree>(
+    cursor: &mut TreeCursor<'tree>,
+    named_only: bool,
+    mut visit: impl FnMut(&mut TreeCursor<'tree>),
+) {
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        let child = cursor.node();
+        if !named_only || child.is_named() {
+            visit(cursor);
+            debug_assert_eq!(cursor.node(), child, "visitor must not move the cursor");
+        }
+        if !cursor.goto_next_sibling() {
+            break;
         }
     }
+    cursor.goto_parent();
 }
 
 /// Reads the text of a Tree-sitter node as a trimmed, non-empty string.
@@ -1293,5 +1336,76 @@ mod tests {
         assert_eq!(indented.start_column, Some(4));
         assert_eq!(indented.end_line, 2);
         assert_eq!(indented.end_column, Some(4 + "fn indented() {}".len()));
+    }
+
+    /// Preorder of every node under `node` through the allocating iterators
+    /// (`named_children` when `named_only`, else `children`): the reference
+    /// [`for_each_child`] must reproduce.
+    fn reference_preorder<'t>(node: Node<'t>, named_only: bool, out: &mut Vec<Node<'t>>) {
+        out.push(node);
+        let mut cursor = node.walk();
+        let children: Vec<Node<'t>> = if named_only {
+            node.named_children(&mut cursor).collect()
+        } else {
+            node.children(&mut cursor).collect()
+        };
+        for child in children {
+            reference_preorder(child, named_only, out);
+        }
+    }
+
+    /// The same preorder, threading ONE cursor through the whole walk.
+    fn one_cursor_preorder<'t>(
+        cursor: &mut TreeCursor<'t>,
+        named_only: bool,
+        out: &mut Vec<Node<'t>>,
+    ) {
+        out.push(cursor.node());
+        for_each_child(cursor, named_only, |cursor| {
+            one_cursor_preorder(cursor, named_only, out);
+        });
+    }
+
+    #[test]
+    fn one_cursor_walk_matches_the_child_iterators() {
+        // Comments (named extras), anonymous punctuation, nested scopes, an
+        // empty body, a macro token tree and a syntax error: every shape whose
+        // children the recursive extractor walks visit.
+        let samples: [(tree_sitter::Language, &str); 4] = [
+            (
+                tree_sitter_rust::LANGUAGE.into(),
+                "// c\nmod m { /* b */ fn f(a: u8) -> u8 { let x = g(a, |y| y + 1); \
+                 if x > 0 && a < 2 { m!(x) } else { {} } } impl T for S { fn h(&self) {} } }\n\
+                 fn broken( { let = ; }\n",
+            ),
+            (
+                tree_sitter_python::LANGUAGE.into(),
+                "# c\nclass A:\n    def f(self, x):\n        return [y for y in x if y]  # t\n",
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "// c\nclass A { f(x: number): number { return x ? g(x) : 0; } }\n",
+            ),
+            (
+                tree_sitter_go::LANGUAGE.into(),
+                "package p\n// c\nfunc f(x int) int { if x > 0 { return g(x) }; return 0 }\n",
+            ),
+        ];
+        for (language, source) in samples {
+            let tree = parse_with(&language, source);
+            for named_only in [false, true] {
+                let mut expected = Vec::new();
+                reference_preorder(tree.root_node(), named_only, &mut expected);
+                let mut actual = Vec::new();
+                let mut cursor = tree.root_node().walk();
+                one_cursor_preorder(&mut cursor, named_only, &mut actual);
+                assert_eq!(
+                    actual, expected,
+                    "named_only={named_only} source={source:?}"
+                );
+                assert_eq!(cursor.node(), tree.root_node(), "cursor is restored");
+                assert!(expected.len() > 10, "sample exercises a real tree");
+            }
+        }
     }
 }
