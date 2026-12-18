@@ -23,10 +23,16 @@
 //!
 //! One batch runs at a time. A second batch while one runs answers 409
 //! `feed_busy`, and the caller sends it again later.
+//!
+//! A busy daemon is no failure (issue #639). When the daemon does not admit
+//! a request, the feed answers its code (`429 queue_full` or
+//! `503 shutdown_in_progress`) and its `retry_after_ms`. When the daemon
+//! does not answer in time, the feed answers `504 daemon_timeout`. Only
+//! another failure answers `502 feed_failed`.
 
 use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
 
-use crate::daemon::{DaemonClient, FeedDomain};
+use crate::daemon::{DaemonBusy, DaemonClient, FeedDomain};
 use crate::ir::GraphRecord;
 
 use crate::feed_formats::{self, FeedLineError};
@@ -102,6 +108,12 @@ pub enum DataError {
     BadRequest(&'static str),
     /// Another batch is running.
     Busy,
+    /// The daemon did not admit a request. Send the batch again after
+    /// `retry_after_ms`.
+    Overloaded(DaemonBusy),
+    /// The daemon did not answer in time. A write that it admitted may still
+    /// commit. The detail is bounded and one line.
+    TimedOut(String),
     /// A reader or the daemon failed. The detail is bounded and one line.
     Failed(String),
 }
@@ -114,6 +126,8 @@ impl DataError {
             Self::Invalid(_) => "invalid_batch",
             Self::BadRequest(code) => code,
             Self::Busy => "feed_busy",
+            Self::Overloaded(busy) => busy.code.as_str(),
+            Self::TimedOut(_) => "daemon_timeout",
             Self::Failed(_) => "feed_failed",
         }
     }
@@ -177,7 +191,7 @@ impl DataFeeds {
             &format!("{}-feed", feed.name()),
             &format!("{}-feed:{run_id}:{hash}", feed.name()),
         )
-        .map_err(|error| failed(&error))
+        .map_err(DataError::from)
     }
 
     /// Reads one local project JSONL file with `eg import-local-tasks`.
@@ -267,30 +281,107 @@ impl DataFeeds {
 ///
 /// # Errors
 ///
-/// Returns a one-line reason when a line is not a record, a record ID names
-/// no domain a feed may write, or the daemon refuses a record.
+/// Returns [`SendError::Busy`] when the daemon does not admit a request,
+/// [`SendError::TimedOut`] when it does not answer in time, and
+/// [`SendError::Failed`] with a one-line reason when a line is not a record,
+/// a record ID names no domain a feed may write, or the daemon refuses a
+/// record. The requests before the one that fails stay written.
 pub fn send_jsonl(
     data_dir: &Path,
     jsonl: &str,
     session_id: &str,
     key: &str,
-) -> Result<usize, String> {
-    let plan = plan_jsonl(jsonl, (REQUEST_MAX_RECORDS, REQUEST_MAX_BYTES))?;
+) -> Result<usize, SendError> {
+    let plan =
+        plan_jsonl(jsonl, (REQUEST_MAX_RECORDS, REQUEST_MAX_BYTES)).map_err(SendError::Failed)?;
     if plan.is_empty() {
         return Ok(0);
     }
-    let client = DaemonClient::from_data_dir(data_dir).map_err(|error| error.to_string())?;
+    let client = DaemonClient::from_data_dir(data_dir)
+        .map_err(|error| SendError::Failed(error.to_string()))?;
     let split = plan.iter().any(|(_, requests)| requests.len() > 1);
     let sent = send_plan(&client, &plan, (session_id, key), split);
     if split && sent.as_ref().is_ok_and(|&sent| sent > 0) {
-        client.checkpoint().map_err(|error| {
-            format!("every request was written, but the checkpoint failed: {error}")
-        })?;
+        client
+            .checkpoint()
+            .map_err(|error| SendError::of_checkpoint(&error))?;
     } else if split {
         // The requests before a refused one stay written; persist them.
         let _ = client.checkpoint();
     }
     sent
+}
+
+/// Why a JSONL batch did not reach the store whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// The daemon did not admit a request. Send the batch again after
+    /// `retry_after_ms`.
+    Busy(DaemonBusy),
+    /// The daemon did not answer in time. A write that it admitted may
+    /// still commit, so a batch sent again may find it written.
+    TimedOut(String),
+    /// A line, the daemon or the connection failed.
+    Failed(String),
+}
+
+impl SendError {
+    /// Sorts a daemon client error. The busy answer and an expired read or
+    /// connect deadline keep their own variants. Anything else is a failure.
+    fn of_daemon(error: &anyhow::Error) -> Self {
+        if let Some(busy) = error.downcast_ref::<DaemonBusy>() {
+            return Self::Busy(*busy);
+        }
+        let expired = error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+        });
+        if expired {
+            // The alternate form keeps the cause: which read expired.
+            Self::TimedOut(format!("{error:#}"))
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
+}
+
+impl SendError {
+    /// Sorts an error of the checkpoint after every split request was
+    /// written. A checkpoint that does not answer in time stays a timeout,
+    /// so the feed answers `504 daemon_timeout`, not `502`.
+    fn of_checkpoint(error: &anyhow::Error) -> Self {
+        match Self::of_daemon(error) {
+            Self::TimedOut(detail) => Self::TimedOut(format!(
+                "every request was written, but the checkpoint did not answer in time: {detail}"
+            )),
+            Self::Busy(_) | Self::Failed(_) => Self::Failed(format!(
+                "every request was written, but the checkpoint failed: {error}"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(busy) => busy.fmt(f),
+            Self::TimedOut(detail) | Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl From<SendError> for DataError {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Busy(busy) => Self::Overloaded(busy),
+            SendError::TimedOut(detail) => Self::TimedOut(bounded(&detail)),
+            SendError::Failed(detail) => failed(&detail),
+        }
+    }
 }
 
 /// The daemon requests of a JSONL batch, per domain, in send order.
@@ -324,7 +415,7 @@ fn send_plan(
     plan: &FeedPlan,
     (session_id, key): (&str, &str),
     split: bool,
-) -> Result<usize, String> {
+) -> Result<usize, SendError> {
     let mut sent = 0;
     for (domain, requests) in plan {
         for (number, records) in requests.iter().enumerate() {
@@ -336,7 +427,7 @@ fn send_plan(
             };
             let response = client
                 .ingest_feed_records(records, *domain, session_id, &request_key, !split)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| SendError::of_daemon(&error))?;
             if response.failed > 0 {
                 let reason = response
                     .failures
@@ -348,11 +439,11 @@ fn send_plan(
                 } else {
                     format!(" in request {} of {}", number + 1, requests.len())
                 };
-                return Err(format!(
+                return Err(SendError::Failed(format!(
                     "the daemon refused {} {} records{part}: {reason}",
                     response.failed,
                     domain.as_str()
-                ));
+                )));
             }
             sent += records.len();
         }
@@ -446,11 +537,16 @@ fn read_and_remove(path: &Path) -> Result<String, DataError> {
 }
 
 fn failed(detail: &str) -> DataError {
+    DataError::Failed(bounded(detail))
+}
+
+/// `detail` on one line, at most [`DETAIL_MAX_CHARS`] long.
+fn bounded(detail: &str) -> String {
     let clean: String = detail
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    DataError::Failed(clean.trim().chars().take(DETAIL_MAX_CHARS).collect())
+    clean.trim().chars().take(DETAIL_MAX_CHARS).collect()
 }
 
 fn run(command: &mut Command, what: &str) -> Result<String, DataError> {
@@ -471,6 +567,194 @@ fn run(command: &mut Command, what: &str) -> Result<String, DataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::daemon::BusyCode;
+    use crate::ir::{SourceSpan, stable_id};
+
+    /// One planned request of one code graph record.
+    fn one_request_plan() -> FeedPlan {
+        let record = GraphRecord::symbol(
+            stable_id(&["node", "busy"]),
+            "function",
+            "src/lib.rs".to_owned(),
+            SourceSpan {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+                start_column: None,
+                end_column: None,
+            },
+            "f".to_owned(),
+            "f".to_owned(),
+        );
+        vec![(FeedDomain::Codegraph, vec![vec![record]])]
+    }
+
+    /// A fake daemon. It answers its health check, then gives the next
+    /// connection `ingest`: an answer, or `None` for no answer at all. It
+    /// sends the first line of each request it reads to the receiver.
+    fn fake_daemon(
+        data_dir: &Path,
+        health: bool,
+        ingest: Option<(u16, String)>,
+    ) -> (DaemonClient, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener binds");
+        let address = listener.local_addr().expect("a listener has an address");
+        let identity = crate::daemon::store_identity_text(data_dir);
+        let (seen_tx, seen_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let health_answer = health.then(|| {
+                let body = serde_json::json!({
+                    "api_version": "v1",
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "data_dir": identity,
+                });
+                (200, body.to_string())
+            });
+            for answer in [health_answer, ingest] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = String::new();
+                if answer.is_some() {
+                    // The client ends its write half after the request.
+                    let _ = stream.read_to_string(&mut request);
+                }
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let _ = seen_tx.send(line);
+                let Some((status, body)) = answer else {
+                    // Hold the connection open past the client deadline.
+                    std::thread::sleep(Duration::from_secs(4));
+                    return;
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let metadata = serde_json::from_value(serde_json::json!({
+            "pid": std::process::id(),
+            "address": address.to_string(),
+            "token": "fake-token",
+            "data_dir": data_dir,
+            "version": env!("CARGO_PKG_VERSION"),
+            "started_at_unix_ms": 0,
+        }))
+        .expect("the metadata reads");
+        (DaemonClient::new(metadata), seen_rx)
+    }
+
+    #[test]
+    fn a_full_write_queue_comes_back_as_busy_with_its_wait() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let body = r#"{"error":{"code":"queue_full","message":"write queue is full","retry_after_ms":500}}"#;
+        let (client, seen) = fake_daemon(temp.path(), true, Some((429, body.to_owned())));
+        let sent = send_plan(&client, &one_request_plan(), ("runs-feed", "key"), false);
+        assert_eq!(
+            sent,
+            Err(SendError::Busy(DaemonBusy {
+                code: BusyCode::QueueFull,
+                retry_after_ms: 500,
+            }))
+        );
+        assert_eq!(seen.recv().as_deref(), Ok("GET /v1/health HTTP/1.1"));
+        assert_eq!(
+            seen.recv().as_deref(),
+            Ok("POST /v1/records/ingest HTTP/1.1")
+        );
+        // The feed answers the daemon code, not `feed_failed`.
+        let error = DataError::from(sent.expect_err("busy"));
+        assert_eq!(error.code(), "queue_full");
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_answer_comes_back_as_timed_out() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        // No health answer: the client read deadline expires.
+        let (client, _seen) = fake_daemon(temp.path(), false, None);
+        let sent = send_plan(&client, &one_request_plan(), ("runs-feed", "key"), false);
+        let Err(SendError::TimedOut(detail)) = sent else {
+            panic!("a silent daemon times out, got {sent:?}");
+        };
+        assert!(
+            detail.contains("failed to read daemon response"),
+            "{detail}"
+        );
+        let error = DataError::from(SendError::TimedOut(detail));
+        assert_eq!(error.code(), "daemon_timeout");
+    }
+
+    #[test]
+    fn another_daemon_answer_is_still_a_failure() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let body = r#"{"error":{"code":"internal","message":"boom"}}"#;
+        let (client, _seen) = fake_daemon(temp.path(), true, Some((500, body.to_owned())));
+        let sent = send_plan(&client, &one_request_plan(), ("runs-feed", "key"), false);
+        let Err(SendError::Failed(detail)) = sent else {
+            panic!("a 500 is a failure, got {sent:?}");
+        };
+        assert!(detail.contains("HTTP 500"), "{detail}");
+        assert_eq!(
+            DataError::from(SendError::Failed(detail)).code(),
+            "feed_failed"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_that_does_not_answer_in_time_stays_a_timeout() {
+        let expired = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            .context("failed to read daemon response");
+        let SendError::TimedOut(detail) = SendError::of_checkpoint(&expired) else {
+            panic!("an expired checkpoint read is a timeout");
+        };
+        assert!(
+            detail.starts_with("every request was written, but the checkpoint did not answer"),
+            "{detail}"
+        );
+        assert_eq!(
+            DataError::from(SendError::TimedOut(detail)).code(),
+            "daemon_timeout"
+        );
+        let refused = anyhow::anyhow!("daemon checkpoint failed with HTTP 500");
+        assert_eq!(
+            SendError::of_checkpoint(&refused),
+            SendError::Failed(
+                "every request was written, but the checkpoint failed: daemon checkpoint failed with HTTP 500"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_timeout_detail_is_bounded_and_one_line() {
+        let long = format!("line one\nline two {}", "x".repeat(DETAIL_MAX_CHARS * 2));
+        let DataError::TimedOut(detail) = DataError::from(SendError::TimedOut(long)) else {
+            panic!("a timeout stays a timeout");
+        };
+        assert!(!detail.contains('\n'));
+        assert_eq!(detail.chars().count(), DETAIL_MAX_CHARS);
+    }
+
+    #[test]
+    fn a_busy_send_error_reads_as_its_code_and_wait() {
+        let busy = SendError::Busy(DaemonBusy {
+            code: BusyCode::QueueFull,
+            retry_after_ms: 500,
+        });
+        assert_eq!(
+            busy.to_string(),
+            "the daemon is busy (queue_full); send again after 500 ms"
+        );
+    }
 
     #[test]
     fn paths_name_their_feeds() {
