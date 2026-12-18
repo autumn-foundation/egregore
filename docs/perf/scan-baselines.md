@@ -460,3 +460,27 @@ under it), the extractor walk 17.2% and the stack-budget depth probe
 every visible node of every file's tree with a cursor, punctuation tokens
 included, only to learn whether any node sits more than 96 levels deep; the
 deepest zod file is nowhere near that.
+
+## `eg scan`: after: prune the depth probe by descendant count
+
+Same harness, machine and session. `syntax_depth_exceeds` descends into a
+node only when its depth plus the number of visible nodes below it (Tree-sitter
+keeps that count per subtree; `Node::descendant_count` reads it in O(1))
+exceeds the limit: a chain `k` levels below a node holds `k` distinct visible
+nodes, so a smaller subtree cannot reach past the limit, and the cursor visits
+exactly the visible nodes the count counts. A test
+(`pruned_depth_probe_matches_the_full_walk`) checks the pruned probe against
+the full walk on every deep shape of every language and on real Rust,
+TypeScript, Python and Go sources, rooted at every node.
+
+| Workload | Ir before | Ir after | Δ Ir | DHAT allocs before → after | graph_sha256 |
+|---|---|---|---|---|---|
+| zod | 8,792,802,076 | 8,234,948,301 | **−6.34%** | 3,199,516 → 3,199,041 | unchanged (`0e7351f8…ea5a`) |
+| ripgrep | 7,810,425,383 | 7,558,458,660 | −3.23% | 4,068,038 → 4,067,945 | unchanged (`eb2a7daf…b937`) |
+| serde_json | 2,901,357,265 | 2,811,230,996 | −3.11% | 1,588,155 → 1,588,072 | unchanged (`48f5b000…bfbc2`) |
+
+`syntax_depth_exceeds` falls from 644,910,357 Ir (7.33%) to 79,012,500
+(0.96%) on zod. Allocations and peak heap are unchanged (the probe never
+allocated beyond its cursor). A native `eg scan` of this repository (Rust,
+Python, Go and TypeScript, 640,082 records) gives the same masked digest
+before and after.
