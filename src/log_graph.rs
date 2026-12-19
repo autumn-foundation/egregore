@@ -931,12 +931,16 @@ const EXTERNAL_PATH_ANCHORS: [&str; 5] =
 /// relative (or generalized external-toolchain) form (issue #322).
 ///
 /// - A path under the canonical repository root is returned repo-relative.
-/// - An already-relative path is kept as written (assumed repo-relative).
+/// - A repository-relative path (the shape
+///   [`crate::crate_attribution::is_portable_repo_path`] admits, after one
+///   leading `./`) is kept as written.
 /// - An absolute external-toolchain path is truncated to the substring from a
 ///   recognized anchor (`/rustc/`, `/registry/`, …) onward, dropping the host
 ///   prefix so no username leaks.
-/// - Any remaining absolute path (unknown shape) is passed through the v1
-///   redaction policy, which whole-value redacts a filesystem-path secret.
+/// - Any other path names a place on the log producer's host: an absolute
+///   path, a drive path, a `..` escape or a `~user` home. It becomes the
+///   template-v1 `<PATH>` token, so no host path or username enters the graph
+///   and the frame still answers `unresolved` rather than a guess.
 ///
 /// The result is always additionally passed through the redaction policy and
 /// length-bounded. Returns `None` for empty input.
@@ -946,18 +950,22 @@ fn normalize_frame_path(root_str: &str, raw: &str) -> Option<String> {
         return None;
     }
 
-    // 1) Under the canonical repository root → repo-relative.
+    // 1) Under the canonical repository root → repo-relative. The root must
+    //    end at a path boundary: `/srv/app` does not enclose `/srv/app-2/x`.
     let raw_fwd = raw.replace('\\', "/");
-    if let Some(stripped) = raw_fwd.strip_prefix(root_str) {
+    if let Some(stripped) = raw_fwd.strip_prefix(root_str)
+        && stripped.starts_with('/')
+    {
         let rel = stripped.trim_start_matches('/');
-        if !rel.is_empty() {
+        if crate::crate_attribution::is_portable_repo_path(rel) {
             return Some(truncate_frame_text(&redaction::redact_value(rel)));
         }
     }
 
-    // 2) Already relative → assume repo-relative, keep as written.
-    if !raw_fwd.starts_with('/') && !is_windows_absolute(&raw_fwd) {
-        return Some(truncate_frame_text(&redaction::redact_value(&raw_fwd)));
+    // 2) Repository-relative → keep as written (one leading `./` dropped).
+    let relative = raw_fwd.strip_prefix("./").unwrap_or(&raw_fwd);
+    if crate::crate_attribution::is_portable_repo_path(relative) {
+        return Some(truncate_frame_text(&redaction::redact_value(relative)));
     }
 
     // 3) External toolchain path → keep from a recognized anchor onward.
@@ -968,15 +976,14 @@ fn normalize_frame_path(root_str: &str, raw: &str) -> Option<String> {
         }
     }
 
-    // 4) Unknown absolute path → redact whole (may contain a username).
-    Some(truncate_frame_text(&redaction::redact_value(&raw_fwd)))
+    // 4) Any other path is a host path (absolute, drive, `..` escape, `~user`):
+    //    the docs promise none enters the graph, so keep only the token.
+    Some(HOST_PATH_TOKEN.to_owned())
 }
 
-/// True for a Windows-style absolute path (`C:/…`).
-fn is_windows_absolute(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
+/// What a frame path that names a place on the log producer's host becomes:
+/// the template-v1 token for a path ([`normalize_frame_path`]).
+const HOST_PATH_TOKEN: &str = "<PATH>";
 
 /// Parses a jsonl-v1 log into occurrences (one object per line).
 fn parse_jsonl(text: &str, transaction_time: &str, tx_bucket: &str) -> Vec<Occurrence> {

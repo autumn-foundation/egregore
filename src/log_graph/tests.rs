@@ -1019,3 +1019,50 @@ fn utf8_bom_jsonl_log_is_still_detected_as_jsonl() {
         "a BOM-prefixed JSONL log must not silently lose every error"
     );
 }
+
+// ── frame host paths never enter the graph (Warden) ─────────────────────────
+
+#[test]
+fn normalize_frame_path_generalizes_every_host_path() {
+    let root = "/srv/app";
+    for host in [
+        "/home/alice/work/app/src/x.rs",
+        "C:/Users/bob/app/src/x.rs",
+        "../../home/carol/app/src/x.rs",
+        "src/../../escape.rs",
+        "~dave/app/src/x.rs",
+        "~/app/src/x.rs",
+        "/srv/app-2/src/x.rs",
+        "/srv/app/",
+    ] {
+        assert_eq!(
+            normalize_frame_path(root, host).as_deref(),
+            Some("<PATH>"),
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn normalize_frame_path_keeps_repo_and_toolchain_paths() {
+    let root = "/srv/app";
+    for (raw, kept) in [
+        ("/srv/app/src/x.rs", "src/x.rs"),
+        ("src/x.rs", "src/x.rs"),
+        ("./src/x.rs", "src/x.rs"),
+        (
+            "/rustc/abc/library/std/src/rt.rs",
+            "rustc/abc/library/std/src/rt.rs",
+        ),
+        (
+            "/home/alice/.cargo/registry/src/serde-1.0/src/de.rs",
+            "registry/src/serde-1.0/src/de.rs",
+        ),
+    ] {
+        assert_eq!(
+            normalize_frame_path(root, raw).as_deref(),
+            Some(kept),
+            "{raw}"
+        );
+    }
+}

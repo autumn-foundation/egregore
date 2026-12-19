@@ -90,12 +90,13 @@ fn service_ok(value: &str) -> bool {
     agent_name_ok(value)
 }
 
-/// A relative path with no `..` part and no leading `/`.
+/// A repository-relative path: no leading `/`, no drive letter, no `.`,
+/// `..` or empty part, no `~` home and no `\\`
+/// ([`crate::crate_attribution::is_portable_repo_path`]).
 fn path_ok(value: &str) -> bool {
     printable(value, 256)
-        && !value.starts_with('/')
         && !value.contains('\\')
-        && value.split('/').all(|part| part != "..")
+        && crate::crate_attribution::is_portable_repo_path(value)
 }
 
 fn code_of(line: usize, code: Option<&CodeLine>) -> Result<Option<SpanCode>, FeedLineError> {
