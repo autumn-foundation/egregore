@@ -484,3 +484,23 @@ and session, ripgrep:
 | callgrind Ir | 7,814,406,993 | 7,547,946,068 | −3.41% |
 
 Masked graph sha256 identical (`eb2a7daf…5d03b937`).
+
+## `eg scan`: secret-anchor gate on Python (baseline, trunk `3523f0c`)
+
+First Python reference workload: pydantic `779f9c0` (3,166 `.py` files,
+226k lines; the repository also carries a Rust crate and a vendored SDK
+benchmark corpus). Secret redaction (`redact_code_graph` →
+`detect_secret_span`) is **14.5%** of all instructions here, against 1.9% on
+ripgrep and 8.0% on zod. `secret_anchors` alone is 5.0% (about 70 `Ir` per
+text byte over 22 MB of node text), and the detectors it lets through cost
+the other 9.5%: its anchors are true for most Python text. `=` fires the env
+detector on 77% of text bytes (every `x = 1`), `@` fires the email detector
+on 26% (every decorator), `://` fires the database-URL detector on 18% (every
+`https://` docstring link), and `session` the session-cookie detector on 7%.
+
+| Workload | Ir | detect_secret_span (incl.) | secret_anchors (incl.) | masked graph sha256 |
+|---|---|---|---|---|
+| pydantic | 31,856,308,463 | 4,625,200,136 (14.52%) | 1,584,382,853 (4.97%) | `c31db874…49baa08d` |
+| zod | 8,708,003,904 | 696,166,469 (7.99%) | 329,073,045 (3.78%) | `0e7351f8…06ccea5a` |
+| ripgrep | 7,548,726,540 | 139,727,969 (1.85%) | 100,890,819 (1.34%) | `eb2a7daf…5d03b937` |
+| serde_json | 2,804,767,245 | 61,652,414 (2.20%) | 42,324,164 (1.51%) | `48f5b000…2aabfbc2` |
