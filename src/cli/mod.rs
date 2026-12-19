@@ -72,6 +72,7 @@ mod failure_hotspots;
 mod file_at_point;
 mod forget;
 mod freshness_cmd;
+mod hidden_coupling;
 mod history_window;
 mod hot_paths;
 mod hotspots;
@@ -228,6 +229,7 @@ pub(crate) use file_at_point::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
+pub(crate) use hidden_coupling::*;
 pub(crate) use hot_paths::*;
 pub(crate) use hotspots::*;
 pub(crate) use implementors::*;
@@ -4730,6 +4732,50 @@ pub(crate) enum QuerySubcommand {
         min_support: usize,
         /// Maximum partner rows returned (1..=500); truncation is reported.
         #[arg(long, default_value_t = query::CO_CHANGE_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Rank file pairs that keep changing together in history while no code
+    /// edge links them at HEAD: the coupling the import and call graph cannot
+    /// show (a format and its parser, a table and its mirror, a fixture and
+    /// the code it pins). Over a `scan-history` store, counts each pair of
+    /// files changed by one commit (merges, root/window-start commits and
+    /// commits changing more than `--max-commit-files` files are skipped and
+    /// counted), keeps pairs at or above `--min-support` with both files live
+    /// at HEAD, and drops pairs a direct code edge links (`--include-linked`
+    /// lists them too). Ranked by Jaccard strength. Rows are leads, never
+    /// proof. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/hidden-coupling.md`.
+    ///
+    /// Exit codes: 0 answer (an empty pair list included); 1 load error,
+    /// out-of-range bound, unknown/ambiguous --repo; 2 no commit history
+    /// (`no_history`) or no live file in scope (`no_match`).
+    HiddenCoupling {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Keep pairs with at least one file at or under this repo-relative prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Shared counted commits a pair needs (1..=100).
+        #[arg(long, default_value_t = query::HIDDEN_COUPLING_DEFAULT_MIN_SUPPORT)]
+        min_support: usize,
+        /// Skip commits that changed more files than this (2..=1000).
+        #[arg(long, default_value_t = query::HIDDEN_COUPLING_DEFAULT_MAX_COMMIT_FILES)]
+        max_commit_files: usize,
+        /// List pairs a direct code edge links too (`structural_link: direct`).
+        #[arg(long)]
+        include_linked: bool,
+        /// Maximum pairs (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::HIDDEN_COUPLING_DEFAULT_LIMIT)]
         limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
@@ -12165,6 +12211,41 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_coupling_cmd(&records, &path, selected.as_deref(), &options, format)
+        }
+        QuerySubcommand::HiddenCoupling {
+            graph,
+            data_dir,
+            repo,
+            under,
+            min_support,
+            max_commit_files,
+            include_linked,
+            limit,
+            format,
+        } => {
+            // Issue #561: an active repository eviction drops the evicted
+            // repo's temporal snapshots before the lane reads them.
+            let history = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            // The code edges come from the head view (one tree, ADR 0015), not
+            // from a rebuild of every commit's full state.
+            let structure = crate::repo_evict::without_evicted_records(load_head_view_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&history);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::HiddenCouplingOptions {
+                repo_scope: selected.as_deref(),
+                under: under.as_deref(),
+                min_support,
+                max_commit_files,
+                limit,
+                include_linked,
+            };
+            query_hidden_coupling_cmd(&history, &structure, &options, format)
         }
         QuerySubcommand::Advisories {
             graph,

@@ -82,6 +82,8 @@ eg query hotspots         --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--f
 eg query hotspots         --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query clone-divergence --graph <PATH>   [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--limit N] [--format json|text]
 eg query clone-divergence --data-dir <DIR> [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--limit N] [--format json|text]
+eg query hidden-coupling  --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--max-commit-files N] [--include-linked] [--limit N] [--format json|text]
+eg query hidden-coupling  --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--max-commit-files N] [--include-linked] [--limit N] [--format json|text]
 eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
@@ -275,6 +277,12 @@ Evidence-backed audit subcommands have their own pages:
   with the pair similarity before and after each. A lone edit that split
   twins identical apart from their names ranks first; pairs edited only
   together are counted as lockstep ([clone-divergence.md](clone-divergence.md)).
+- `eg query hidden-coupling` — the **coupling the graph cannot show**: over
+  a `scan-history` store, file pairs that keep changing in the same commits
+  while no direct code edge links them at HEAD (a format and its parser, a
+  table and its mirror). Merges, root/window-start commits and bulk commits
+  are skipped and counted; ranked by Jaccard strength
+  ([hidden-coupling.md](hidden-coupling.md)).
 - `eg query complexity` — rank Rust callable symbols by **deterministic
   structural complexity** (`1 + decision points` in the item's own body),
   highest first, for hotspot triage. A source-derived code fact, never agent

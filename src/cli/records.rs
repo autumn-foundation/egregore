@@ -26,6 +26,28 @@ pub(crate) fn load_query_records(
     }
 }
 
+/// Loads the head view of a history graph (ADR 0015) whatever read the
+/// command selected: for a lane that joins a narrow history rebuild with the
+/// code facts at `HEAD` (`hidden-coupling`). A snapshot store reads as is.
+pub(crate) fn load_head_view_records(
+    graph: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<Vec<GraphRecord>> {
+    let previous = HISTORY_READ
+        .lock()
+        .ok()
+        .and_then(|selected| selected.clone());
+    select_history_read(HistoryRead {
+        view: HistoryView::Head,
+        budget: usize::MAX,
+    });
+    let loaded = load_query_records(graph, data_dir);
+    if let Ok(mut selected) = HISTORY_READ.lock() {
+        *selected = previous;
+    }
+    loaded
+}
+
 /// How this command reads a delta-encoded history graph: the view to
 /// rebuild ([`HistoryView`]) and the most records the rebuild may emit.
 #[derive(Debug, Clone, PartialEq, Eq)]

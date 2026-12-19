@@ -3133,6 +3133,25 @@ load / `--repo` errors, 2 `no_history` / `no_match`. Rows are leads, never
 proof. Read-only and byte-identical across runs. See
 `docs/cli/clone-divergence.md`.
 
+`eg query hidden-coupling` joins `coupling`'s co-change signal with the code
+edges at HEAD, repository-wide: per counted commit, every pair of files it
+changed (`CHANGED_IN` plus `Change` records, so deletions count) gains one;
+merges, boundary commits (no parent in the store: the root or a window start)
+and commits changing more than `--max-commit-files` (default 30) files are
+skipped and counted. Pairs at `--min-support` (default 3) with both files live
+at HEAD are **linked** when a live HEAD-view edge labelled CALLS, CONSTRUCTS,
+CONTAINS, DEFINES, IMPLEMENTS, IMPORTS, MENTIONS, REFERENCES or
+REGISTERS_ROUTE (exhaustive `links_files`, #247; any call resolution) joins
+them directly, else **hidden**; only hidden pairs are listed unless
+`--include-linked`. Retired pairs are counted, never listed. Ranked by exact
+Jaccard (`jaccard_v1`), then co-changes, then paths. History lane: the commit
+side honors `--max-commits` / `--commits-since` / `--history-budget` and reads
+change record kinds only; the structure side reads the head view. Exit 0
+answer (`no_co_changing_pair` / `every_co_changing_pair_is_linked` when empty),
+1 `invalid_limit` / load / `--repo` errors, 2 `no_history` / `no_match`. Rows
+are leads, never proof. Read-only and byte-identical across runs and record
+orders. See `docs/cli/hidden-coupling.md`.
+
 `eg query rename-slips` points at the identifier a copy-paste forgot to
 rename (CP-Miner style). Over the `near-clones` corpus (live Rust
 functions/methods, one version per ID, HEAD-anchored by default), bodies with
