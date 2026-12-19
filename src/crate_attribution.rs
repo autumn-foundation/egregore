@@ -249,6 +249,20 @@ pub fn is_repo_relative_path(path: &str) -> bool {
     true
 }
 
+/// Whether `path` is repository-relative and names no place on one host.
+///
+/// That is [`is_repo_relative_path`], and not a `~` / `~user` home path, which
+/// a POSIX shell or a runtime expands against the producing host.
+///
+/// Importers of runtime text (`scan-logs` backtrace frames, `import
+/// span-rollups` code paths) hold paths to this rule, so a log or rollup made
+/// on another machine cannot carry its absolute paths, drive letters, `..`
+/// escapes or user names into the graph.
+#[must_use]
+pub fn is_portable_repo_path(path: &str) -> bool {
+    is_repo_relative_path(path) && !path.starts_with('~')
+}
+
 /// A deterministic map from directory to the manifest that sits in it.
 ///
 /// Built once per scanned tree (or per replayed commit) and then queried per

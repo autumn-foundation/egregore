@@ -258,7 +258,10 @@ redaction policy ([`redaction.md`](redaction.md)) runs on the normalized
 template and on every frame's module/file text; a frame `file_path` is
 additionally normalized to a repository-relative form (or truncated from a
 recognized external-toolchain anchor such as `/rustc/` or `/registry/`) so no
-absolute host path or username enters the graph. A record whose excerpt carries
+absolute host path or username enters the graph. Any other frame path (an
+absolute path outside the scanned root, a drive path, a `..` escape, a `~user`
+home) is stored as the template-v1 token `<PATH>`; the frame keeps its index,
+module and line and resolves `unresolved`. A record whose excerpt carries
 a `<REDACTED:…>` marker sets `redaction_policy_version`. Excerpts and frame
 text are bounded to 200 characters. Output carries only IDs, hashes,
 severities, counts, paths, bucket boundaries, frames, and markers — never raw

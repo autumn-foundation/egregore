@@ -144,6 +144,14 @@ fn each_broken_rule_names_its_field() {
             "code.path",
         ),
         (
+            with("code", json!({"path": "C:/Users/bob/a.rs", "line": 1})),
+            "code.path",
+        ),
+        (
+            with("code", json!({"path": "~bob/a.rs", "line": 1})),
+            "code.path",
+        ),
+        (
             with("code", json!({"path": "a.rs", "line": 0})),
             "code.line",
         ),
