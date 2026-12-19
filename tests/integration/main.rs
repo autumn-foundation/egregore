@@ -29,6 +29,7 @@ mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
 mod capture_bench;
+mod capture_command_redaction;
 mod capture_coverage;
 mod capture_proof;
 mod capture_tests;
@@ -91,6 +92,7 @@ mod history;
 mod history_deltas;
 mod history_head_view;
 
+mod clone_divergence;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;

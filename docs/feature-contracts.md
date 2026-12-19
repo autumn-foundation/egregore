@@ -1702,6 +1702,8 @@ never a fabricated 0). Output is newline-delimited JSON by default — one event
 byte-identical across runs; `--format text` prints a human-readable timeline. Unknown symbols
 and symbols with no commit-linked history exit 2; ambiguous names list all candidate record
 IDs and exit 6. Events are advisory temporal facts, never a risk or behavior claim.
+Merges are judged per parent both ways: a merge that keeps a symbol a side branch removed
+(`git merge -s ours`) is `reintroduced`, so a symbol live at HEAD never ends on `removed`.
 See `docs/cli/lifeline.md`.
 
 ### `eg query public-api` (#213)
@@ -3112,6 +3114,24 @@ Exit 0 answer, 1 `invalid_limit` / `unsupported_combination`, 2 `no_match`.
 Answers the self-orientation probe's "which files are largest" miss (#532).
 Rows are orientation leads, never proof of breakage. Read-only, byte-identical
 across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
+
+`eg query clone-divergence` joins `near-clones` with `scan-history`: the
+twins are the near-clone pairs among live Rust functions/methods at each
+repository's newest indexed commit (the `hotspots` anchor; the token after
+the first `fn`, the twin's own name, is masked), and every co-live commit
+(both twins present, at least one parent where both were present) sorts body
+changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+carry similarity before/after and `twin_split` (parent bodies identical apart
+from the names). Only pairs with a lone edit are listed; identical pairs at
+HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in
+`lockstep_pair_count`, never-edited pairs in `untouched_pair_count`. Ranking:
+twin splits, diverging lone edits, divergence (peak - head) and lone edits
+descending, then record IDs. History lane: honors `--max-commits` /
+`--commits-since` / `--history-budget` (ADR 0016) and reads symbol record
+kinds only. Exit 0 answer (`no_lone_edits` when empty), 1 `invalid_limit` /
+load / `--repo` errors, 2 `no_history` / `no_match`. Rows are leads, never
+proof. Read-only and byte-identical across runs. See
+`docs/cli/clone-divergence.md`.
 
 `eg query rename-slips` points at the identifier a copy-paste forgot to
 rename (CP-Miner style). Over the `near-clones` corpus (live Rust

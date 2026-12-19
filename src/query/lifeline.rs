@@ -281,7 +281,20 @@ pub fn symbol_lifeline(
                     .any(|p| commit_live.get(p.as_str()).copied().unwrap_or(false))
             });
 
-            if was_live_at_any_parent {
+            // A merge that keeps a symbol one parent's line removed brings it
+            // back into that line: the mirror of a merge that drops a symbol
+            // live at one parent being a removal. A parent that never had it
+            // (no introduction among its ancestors) is not a removal.
+            let returns_after_removal = parents.is_some_and(|ps| {
+                ps.iter().any(|p| {
+                    commit_live.get(p.as_str()) == Some(&false)
+                        && introduced_commits.iter().any(|&intro| {
+                            commit_order.strict_descendants(intro).contains(p.as_str())
+                        })
+                })
+            });
+
+            if was_live_at_any_parent && !returns_after_removal {
                 // If it was already live, check if modified
                 let changed = symbol_body_changed(commit_sha, summary);
                 let drift_node = drift_map.get(commit_sha);

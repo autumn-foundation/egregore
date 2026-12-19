@@ -702,3 +702,160 @@ fn test_cli_lifeline_determinism() {
         );
     }
 }
+
+// ── Merges: a side-branch removal the merge did not adopt (Snag) ─────────────
+
+fn git_at(repo: &std::path::Path, date: &str, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "a")
+        .env("GIT_AUTHOR_EMAIL", "a@x.test")
+        .env("GIT_COMMITTER_NAME", "a")
+        .env("GIT_COMMITTER_EMAIL", "a@x.test")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("git should execute");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Builds `c1 -> {side, main} -> merge`, where `side_change` edits the side
+/// branch and the merge uses `strategy` (`None` for an ordinary merge). Returns
+/// the temp dir and the replayed `scan-history` graph.
+fn merge_history_graph(
+    side_change: impl FnOnce(&std::path::Path),
+    strategy: Option<&str>,
+) -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git_at(&repo, "2026-01-01T00:00:00Z", &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("a.rs"), "pub fn keep() {}\n").expect("write a.rs");
+    fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("write b.rs");
+    git_at(&repo, "2026-01-01T00:00:00Z", &["add", "-A"]);
+    git_at(&repo, "2026-01-01T00:00:00Z", &["commit", "-qm", "c1"]);
+    git_at(
+        &repo,
+        "2026-01-02T00:00:00Z",
+        &["checkout", "-q", "-b", "side"],
+    );
+    side_change(&repo);
+    git_at(&repo, "2026-01-02T00:00:00Z", &["add", "-A"]);
+    git_at(&repo, "2026-01-02T00:00:00Z", &["commit", "-qm", "side"]);
+    git_at(&repo, "2026-01-03T00:00:00Z", &["checkout", "-q", "main"]);
+    fs::write(repo.join("a.rs"), "pub fn keep() { let _x = 1; }\n").expect("edit a.rs");
+    git_at(&repo, "2026-01-03T00:00:00Z", &["commit", "-qam", "main"]);
+    let mut merge = vec!["merge", "-q", "--no-ff", "side", "-m", "merge"];
+    if let Some(strategy) = strategy {
+        merge.extend(["-s", strategy]);
+    }
+    git_at(&repo, "2026-01-04T00:00:00Z", &merge);
+
+    let graph = temp.path().join("history.graph.jsonl");
+    egregore()
+        .arg("scan-history")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    (temp, graph)
+}
+
+fn lifeline_event_types(graph: &std::path::Path, symbol: &str) -> Vec<String> {
+    let output = egregore()
+        .args(["query", "lifeline", symbol, "--graph"])
+        .arg(graph)
+        .output()
+        .expect("lifeline should run");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).expect("json event");
+            event["event_type"].as_str().expect("event_type").to_owned()
+        })
+        .collect()
+}
+
+/// A side branch removed `g`, but the `-s ours` merge kept it from the main
+/// parent, so `g` is live at HEAD. The lifeline must not end with `removed`:
+/// the merge brings `g` back into the line that removed it (`reintroduced`),
+/// mirroring how a merge that drops a symbol live at one parent is `removed`.
+#[test]
+fn test_cli_lifeline_merge_that_keeps_a_side_removed_symbol_reintroduces_it() {
+    let (_temp, graph) = merge_history_graph(
+        |repo| fs::remove_file(repo.join("b.rs")).expect("side removes b.rs"),
+        Some("ours"),
+    );
+    assert_eq!(
+        lifeline_event_types(&graph, "g"),
+        ["introduced", "removed", "reintroduced"]
+    );
+}
+
+/// An ordinary merge adopts the side removal: `g` is absent at HEAD and the
+/// lifeline still ends with `removed` (once on the side branch, once at the
+/// merge against the main parent that still had it).
+#[test]
+fn test_cli_lifeline_merge_that_adopts_a_side_removal_ends_removed() {
+    let (_temp, graph) = merge_history_graph(
+        |repo| fs::remove_file(repo.join("b.rs")).expect("side removes b.rs"),
+        None,
+    );
+    assert_eq!(
+        lifeline_event_types(&graph, "g"),
+        ["introduced", "removed", "removed"]
+    );
+}
+
+/// A side branch that never had the symbol is not a removal: merging it must
+/// not mark a symbol introduced on main as `reintroduced`.
+#[test]
+fn test_cli_lifeline_merge_with_a_branch_that_never_had_the_symbol_is_not_a_reintroduction() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git_at(&repo, "2026-01-01T00:00:00Z", &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("a.rs"), "pub fn keep() {}\n").expect("write a.rs");
+    git_at(&repo, "2026-01-01T00:00:00Z", &["add", "-A"]);
+    git_at(&repo, "2026-01-01T00:00:00Z", &["commit", "-qm", "c1"]);
+    git_at(
+        &repo,
+        "2026-01-02T00:00:00Z",
+        &["checkout", "-q", "-b", "side"],
+    );
+    fs::write(repo.join("c.rs"), "pub fn side_only() {}\n").expect("write c.rs");
+    git_at(&repo, "2026-01-02T00:00:00Z", &["add", "-A"]);
+    git_at(&repo, "2026-01-02T00:00:00Z", &["commit", "-qm", "side"]);
+    git_at(&repo, "2026-01-03T00:00:00Z", &["checkout", "-q", "main"]);
+    fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("write b.rs");
+    git_at(&repo, "2026-01-03T00:00:00Z", &["add", "-A"]);
+    git_at(
+        &repo,
+        "2026-01-03T00:00:00Z",
+        &["commit", "-qm", "main adds g"],
+    );
+    git_at(
+        &repo,
+        "2026-01-04T00:00:00Z",
+        &["merge", "-q", "--no-ff", "side", "-m", "merge"],
+    );
+    let graph = temp.path().join("history.graph.jsonl");
+    egregore()
+        .arg("scan-history")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
+        .assert()
+        .success();
+    assert_eq!(lifeline_event_types(&graph, "g"), ["introduced"]);
+}

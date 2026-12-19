@@ -22,6 +22,7 @@
 # Reference workloads (clone once, check out the pinned commit):
 #   ripgrep     https://github.com/BurntSushi/ripgrep  3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
 #   serde_json  https://github.com/serde-rs/json       fb0e0849a5f39efdf2847519d762fd130ec9f290
+#   pydantic    https://github.com/pydantic/pydantic    779f9c03144d2732b0d7ec792b6a6507525ae098  (Python)
 #   zod         https://github.com/colinhacks/zod      e3309646b9165cffa3e0af305d9c01f6167bc2da
 #               (TypeScript: 515 source files, about 103k lines of .ts)
 #

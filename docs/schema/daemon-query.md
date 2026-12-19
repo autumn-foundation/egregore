@@ -111,6 +111,14 @@ Every successful query returns HTTP 200 with:
 `page.cursor` is always `null` and `page.has_more` is always `false` in v1
 (full-page results only). `page.returned` is the count of items in `records`.
 
+A current-state verb answers from the daemon's shared store snapshot, read
+once per write and reused until the next write lands. The read that fills it
+holds the store read lock, which the write worker takes exclusively, only for
+reading the stored records: rebuilding a delta-encoded `scan-history` ingest
+into every commit's full state is pure work over the records already read and
+runs after the lock is released (measured in
+[`docs/perf/daemon-read-baselines.md`](../perf/daemon-read-baselines.md)).
+
 Error responses follow the standard envelope in
 [`docs/schema/daemon-api.md §4`](daemon-api.md).
 

@@ -17,6 +17,7 @@ mod belief_timeline;
 mod change_impact;
 mod changes;
 mod churn;
+mod clone_divergence;
 mod clones;
 mod conflicts;
 mod context;
@@ -229,6 +230,7 @@ pub use neighborhood::*;
 // Appended (issue #163); kept at the end to minimize cross-lane merge conflicts.
 pub use memory_collapse::*;
 // Appended (issue #162); kept at the end to minimize cross-lane merge conflicts.
+pub use clone_divergence::*;
 pub use complexity::*;
 pub use hotspots::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
