@@ -270,6 +270,57 @@ fn scan_history_resumed(
     args: &ResolvedScanArgs,
     frontier_path: &Path,
 ) -> Result<()> {
+    let walk = crate::history::HistoryWalk::from_first_parent(args.first_parent);
+    // Issue #651: stream the frontier, so the resume holds a few fields
+    // per frontier record instead of every record. It writes the bytes of
+    // the in-memory resume below, which takes over only for a frontier the
+    // stream cannot resume exactly.
+    match crate::history::write_resumed_history_jsonl(
+        repo_path,
+        args.repo_id_override.as_deref(),
+        frontier_path,
+        walk,
+        args.raw_literals,
+        out,
+        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
+    ) {
+        Ok(crate::history::StreamedResume::Resumed { processed, skipped }) => {
+            if processed > 0 {
+                auto_build_sidecar_index_unless(out, args.no_index);
+            }
+            let report = serde_json::json!({
+                "processed": processed,
+                "skipped": skipped,
+            });
+            eprintln!("{}", serde_json::to_string(&report).unwrap_or_default());
+            return Ok(());
+        }
+        Ok(crate::history::StreamedResume::InMemory(_)) => {}
+        Err(CodegraphError::HistoryResume { code, message }) => {
+            exit_with_diagnostic(code, &message)
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to resume Git history scan for {}",
+                    repo_path.display()
+                )
+            });
+        }
+    }
+    scan_history_resumed_in_memory(repo_path, out, args, frontier_path, walk)
+}
+
+/// The in-memory resume: for a frontier of several repositories, one whose
+/// chains share a commit SHA, or one written with `--raw-literals` that this
+/// run redacts (`StreamedResume::InMemory`).
+fn scan_history_resumed_in_memory(
+    repo_path: &Path,
+    out: &Path,
+    args: &ResolvedScanArgs,
+    frontier_path: &Path,
+    walk: crate::history::HistoryWalk,
+) -> Result<()> {
     let repo_identity =
         identity::compute_repository_identity(repo_path, args.repo_id_override.as_deref());
     let (repository_id, _) = crate::repository_record_from_identity(&repo_identity);
@@ -310,24 +361,11 @@ fn scan_history_resumed(
     };
     // A resume continues the frontier's walk, or its output would not be
     // the bytes of a fresh replay with these flags (issue #651).
-    let walk = crate::history::HistoryWalk::from_first_parent(args.first_parent);
-    if resume.walk != walk {
-        let name = |walk: crate::history::HistoryWalk| {
-            if walk.is_first_parent() {
-                "a first-parent"
-            } else {
-                "a topo-order"
-            }
-        };
-        exit_with_diagnostic(
-            "history_walk_mismatch",
-            &format!(
-                "resume frontier {} is {} replay, but this run asks for {} replay; give --first-parent exactly when the frontier was made with it, or replay the full history",
-                frontier_path.display(),
-                name(resume.walk),
-                name(walk),
-            ),
-        );
+    if resume.walk != walk
+        && let CodegraphError::HistoryResume { code, message } =
+            crate::history::walk_mismatch(frontier_path, resume.walk, walk)
+    {
+        exit_with_diagnostic(code, &message);
     }
 
     let outcome = match crate::scan_repository_history_resumed(

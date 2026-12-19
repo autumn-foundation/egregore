@@ -472,15 +472,20 @@ counts trunk commits. The tip and window node carry an optional `first_parent: t
 bytes), a first-parent window node has its own ID, and `--resume-from` refuses a
 frontier of the other walk with `history_walk_mismatch` (exit 2, nothing written). The
 `eg serve` code feed always replays this way and counts first-parent commits; a topo
-frontier left by an older `eg serve` falls back to one full first-parent replay. A feed
-step resumes only from a frontier of at most 1/8 of `--feed-max-rss-mib` and otherwise
-replays in full (a resume parsed 1.29 GB of `littleguy` frontier into 6,986 MiB; a full
-first-parent replay of its 240 trunk commits peaked at 2.5 GiB), and any failed resume, a
-limit included, falls back to the full replay. The head
+frontier left by an older `eg serve` falls back to one full first-parent replay, as does
+any failed resume, a limit included. The head
 commit's tree facts are the same under both walks. Pinned by
 `tests/integration/history_first_parent.rs` and `tests/integration/serve_feed.rs`.
-Honest limit: `--resume-from` still holds the whole frontier in memory (one parsed copy
-since #651, down from three); a streamed resume is the follow-up.
+`--resume-from` streams its frontier (`history::write_resumed_history_jsonl`): three reads
+keep a `ChainStub` per record, the tip state's fingerprints and one new commit at a time,
+and an external sort writes the bytes of a fresh replay. On `littleguy` it resumed 3 trunk
+commits from a 1.29 GB frontier at 2,753 MiB in 147 s, byte-identical to a fresh replay;
+the in-memory resume passed 6,986 MiB before it finished parsing. A frontier of several
+repositories, one whose chains share a commit SHA, or one written with `--raw-literals`
+that the run redacts resumes in memory (`StreamedResume::InMemory`). Pinned by
+`tests/integration/history_streamed_resume.rs` and the stub-state tests in
+`src/history_delta/tests.rs`. Honest limit: `eg refresh`'s history catch-up still resumes in
+memory.
 
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 

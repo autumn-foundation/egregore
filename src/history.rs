@@ -283,6 +283,414 @@ pub fn write_repository_history_jsonl_with_mode(
 }
 
 /// Removes the producer envelope from a record.
+/// What [`write_resumed_history_jsonl`] did (issue #651).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamedResume {
+    /// The resume ran. `processed` counts the new commits replayed (with
+    /// none, `out` is not written), `skipped` the commits the frontier
+    /// covered.
+    Resumed {
+        /// New commits replayed in this run.
+        processed: usize,
+        /// Commits the frontier already covered.
+        skipped: usize,
+    },
+    /// The frontier needs the in-memory resume
+    /// ([`scan_repository_history_resumed`]); nothing was written.
+    InMemory(InMemoryResumeReason),
+}
+
+/// Why a frontier needs the in-memory resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InMemoryResumeReason {
+    /// The frontier holds several repositories. Which records are the
+    /// resumed repository's own takes every edge.
+    SeveralRepositories,
+    /// A delta chain shares a commit SHA with an unmarked commit, so its
+    /// routing takes every edge.
+    SharedCommitShas,
+    /// A frontier record carries a secret that this resume redacts (the
+    /// frontier was written with `--raw-literals`). The redaction evidence
+    /// is per commit group, which a stream of sorted lines does not hold.
+    UnredactedRecords,
+}
+
+/// A record of a resume frontier that the resume re-derives.
+fn is_frontier_stamp(record: &GraphRecord, repository_id: &str, tip_id: &str) -> bool {
+    is_resume_stamp(record, repository_id, tip_id)
+}
+
+/// Reads each record of the graph JSONL at `path` in file order, with its
+/// index among the non-empty lines.
+fn for_each_frontier_record(
+    path: &Path,
+    mut each: impl FnMut(usize, GraphRecord) -> Result<()>,
+) -> Result<()> {
+    use std::io::BufRead as _;
+    let invalid = |message: String| CodegraphError::HistoryResume {
+        code: "invalid_frontier",
+        message,
+    };
+    let file = std::fs::File::open(path).map_err(|error| {
+        invalid(format!(
+            "cannot read resume frontier {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut index = 0usize;
+    for (number, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|error| {
+            invalid(format!(
+                "cannot read resume frontier {}: {error}",
+                path.display()
+            ))
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record =
+            crate::adapters::record_from_jsonl_line(&line, number + 1).map_err(|error| {
+                invalid(format!(
+                    "cannot parse resume frontier {} as JSONL: {error}",
+                    path.display()
+                ))
+            })?;
+        each(index, record)?;
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Whether redacting `record` with `raw_literals` off would change it.
+fn would_redact(record: &GraphRecord) -> bool {
+    let GraphRecord::Node {
+        kind,
+        summary,
+        signature,
+        doc,
+        ..
+    } = record
+    else {
+        return false;
+    };
+    if !crate::redaction::is_code_graph_kind(*kind) {
+        return false;
+    }
+    let (mut summary, mut signature, mut doc) = (summary.clone(), signature.clone(), doc.clone());
+    !crate::redaction::redact_node_text_fields(
+        &mut summary,
+        &mut signature,
+        &mut doc,
+        crate::redaction::REDACTION_MARKER,
+    )
+    .is_empty()
+}
+
+/// What the first read of a frontier found.
+#[derive(Default)]
+struct FrontierScan {
+    planner: crate::history_delta::HistoryReadPlanner,
+    repositories: BTreeSet<String>,
+    tip: Option<HistoryReplayTipPayload>,
+    tip_attached: bool,
+    tip_repositories: BTreeSet<String>,
+    language_tags: BTreeSet<&'static str>,
+    needs_redaction: bool,
+}
+
+/// Resumes a replay from the frontier at `frontier` straight to canonical
+/// JSONL at `out`, reading the frontier as a stream (issue #651).
+///
+/// It writes the bytes that [`scan_repository_history_resumed`] followed by
+/// the CLI's redaction and delta encoding writes, which are the bytes of a
+/// fresh full replay (pinned by test), but it never holds the frontier: it
+/// keeps a few fields per frontier record for the delta chain, the
+/// fingerprints of the tip state, and one new commit's records at a time.
+///
+/// 1. A first read of the frontier finds the tip, the chain stubs, the
+///    languages, and whether any record needs redaction.
+/// 2. A second read fingerprints the records of the tip state, which the
+///    first new commit's delta is encoded against.
+/// 3. Each new commit is replayed, redacted, delta-encoded and spilled.
+/// 4. A third read stamps each prior record with the new producer, and an
+///    external sort merges it with the spill into `out`, replacing it
+///    atomically. `out` may name the frontier.
+///
+/// A frontier that the stream cannot resume exactly answers
+/// [`StreamedResume::InMemory`] and writes nothing.
+///
+/// # Errors
+///
+/// [`CodegraphError::HistoryResume`] with the code of the in-memory resume:
+/// `invalid_frontier`, `repository_identity_mismatch`, `no_resume_point`,
+/// `history_walk_mismatch` (the frontier's walk is not `walk`) or
+/// `history_rewrite_detected`. Git, replay and IO errors as a full replay.
+#[allow(clippy::too_many_lines)]
+pub fn write_resumed_history_jsonl(
+    repo_path: impl AsRef<Path>,
+    repo_id_override: Option<&str>,
+    frontier: &Path,
+    walk: HistoryWalk,
+    raw_literals: bool,
+    out: &Path,
+    run_budget_bytes: usize,
+) -> Result<StreamedResume> {
+    use crate::redaction::redact_code_graph_memoized;
+    use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+
+    std::sync::LazyLock::force(&PROCESS_STARTED_AT);
+    let repo_root = repo_path.as_ref();
+    validate_repository(repo_root)?;
+    let repo_identity = identity::compute_repository_identity(repo_root, repo_id_override);
+    let (repository_id, repository) = repository_record_from_identity(&repo_identity);
+    let tip_id = history_replay_tip_id(&repository_id);
+
+    // 1. The tip, the chain stubs and what else the resume needs.
+    let mut scan = FrontierScan::default();
+    for_each_frontier_record(frontier, |_, record| {
+        scan.planner.push(&record);
+        if let GraphRecord::Node {
+            kind: NodeKind::Repository,
+            ..
+        } = &record
+        {
+            scan.repositories.insert(record.id().to_owned());
+        }
+        if let Some(tip) = record.history_replay_tip() {
+            scan.tip_repositories.insert(tip.repository_id.clone());
+            if record.id() == tip_id {
+                scan.tip = Some(tip.clone());
+            }
+        }
+        if let GraphRecord::Edge {
+            label: EdgeLabel::Contains,
+            source,
+            target,
+            ..
+        } = &record
+            && *source == repository_id
+            && *target == tip_id
+        {
+            scan.tip_attached = true;
+        }
+        if !is_frontier_stamp(&record, &repository_id, &tip_id) {
+            crate::collect_language_tags(std::slice::from_ref(&record), &mut scan.language_tags);
+            if !raw_literals && !scan.needs_redaction && would_redact(&record) {
+                scan.needs_redaction = true;
+            }
+        }
+        Ok(())
+    })?;
+    let Some(tip) = scan.tip.filter(|_| scan.tip_attached) else {
+        let display = frontier.display();
+        if !scan.tip_repositories.is_empty() && !scan.tip_repositories.contains(&repository_id) {
+            return Err(CodegraphError::HistoryResume {
+                code: "repository_identity_mismatch",
+                message: format!(
+                    "resume frontier {display} belongs to repository {}; current repository is {repository_id}; resume points never cross repository identities",
+                    scan.tip_repositories
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            });
+        }
+        return Err(CodegraphError::HistoryResume {
+            code: "no_resume_point",
+            message: format!(
+                "resume frontier {display} has no history-replay tip for this repository; resume from a full scan-history output",
+            ),
+        });
+    };
+    let frontier_walk = HistoryWalk::from_first_parent(tip.first_parent);
+    if frontier_walk != walk {
+        return Err(walk_mismatch(frontier, frontier_walk, walk));
+    }
+    if scan.repositories.len() > 1 {
+        return Ok(StreamedResume::InMemory(
+            InMemoryResumeReason::SeveralRepositories,
+        ));
+    }
+    if scan.needs_redaction {
+        return Ok(StreamedResume::InMemory(
+            InMemoryResumeReason::UnredactedRecords,
+        ));
+    }
+    if !tip_is_ancestor_of_head(repo_root, &tip.tip_sha)? {
+        let short = tip.tip_sha.chars().take(8).collect::<String>();
+        return Err(CodegraphError::HistoryResume {
+            code: "history_rewrite_detected",
+            message: format!(
+                "stored history tip {short} is not an ancestor of HEAD; the repository history was rewritten (force-push or rebase). Recovery: run a full scan-history without --resume-from",
+            ),
+        });
+    }
+    let replayed_shas = trunk_of(repo_root, walk, &tip.tip_sha)?;
+    let new_commits = list_new_commits(repo_root, &tip.tip_sha, walk)?;
+    if new_commits.is_empty() {
+        // The frontier already holds the converged record set: `out` is
+        // left untouched, as by the in-memory resume.
+        return Ok(StreamedResume::Resumed {
+            processed: 0,
+            skipped: tip.covered_commit_count,
+        });
+    }
+
+    // 2. The state the first new commit is encoded against.
+    let mut encoder = match scan.planner.resume_state(&repository_id, &tip.tip_sha) {
+        crate::history_delta::ResumeStatePlan::NoChain => crate::history_delta::DeltaEncoder::new(),
+        crate::history_delta::ResumeStatePlan::NeedsOwners => {
+            return Ok(StreamedResume::InMemory(
+                InMemoryResumeReason::SharedCommitShas,
+            ));
+        }
+        crate::history_delta::ResumeStatePlan::State(mut state) => {
+            for_each_frontier_record(frontier, |index, record| {
+                if state.wants(index) {
+                    state.push(index, &record);
+                }
+                Ok(())
+            })?;
+            crate::history_delta::DeltaEncoder::resume(tip.tip_sha.clone(), state.finish())
+        }
+    };
+
+    // 3. The new commits, one at a time, to an unstamped spill.
+    let spill_parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let spill_dir = tempfile::Builder::new()
+        .prefix(".egregore-resume-")
+        .tempdir_in(spill_parent)
+        .map_err(|source| CodegraphError::WriteFile {
+            path: spill_parent.to_path_buf(),
+            source,
+        })?;
+    let spill_path = spill_dir.path().join("unstamped.jsonl");
+    let write_err = |source| CodegraphError::WriteFile {
+        path: spill_path.clone(),
+        source,
+    };
+    let mut spill = BufWriter::new(std::fs::File::create(&spill_path).map_err(write_err)?);
+    let mut spill_records = |records: Vec<GraphRecord>| -> Result<()> {
+        for mut record in records {
+            clear_producer(&mut record);
+            let line = serde_json::to_string(&record)?;
+            spill
+                .write_all(line.as_bytes())
+                .and_then(|()| spill.write_all(b"\n"))
+                .map_err(write_err)?;
+        }
+        Ok(())
+    };
+    let stamp = repository_stamp(repo_root, &repository_id, repository)?;
+    let transaction_time = stamp.transaction_time.clone();
+    let mut language_tags = scan.language_tags;
+    // Records that are not their commit's own (the Repository stamp, the
+    // tip, any record stamped otherwise): redacted together at the end, as
+    // the streamed full replay does.
+    let mut residual = vec![stamp.node];
+    let mut replay_memo = ReplayMemo::default();
+    let mut redaction_memo = crate::redaction::RedactionMemo::default();
+    for commit in &new_commits {
+        let mut commit_graph = Graph::new();
+        replay_commit(
+            repo_root,
+            &repository_id,
+            commit,
+            replayed_shas.as_ref(),
+            &mut replay_memo,
+            &mut commit_graph,
+        )?;
+        crate::collect_language_tags(commit_graph.records(), &mut language_tags);
+        let temporal = commit.temporal();
+        let mut own = commit_graph.into_records();
+        residual.extend(own.extract_if(.., |record| record_temporal(record) != Some(&temporal)));
+        redact_code_graph_memoized(&mut own, raw_literals, &repository_id, &mut redaction_memo);
+        spill_records(encoder.encode_commit(&commit.sha, own))?;
+    }
+    let new_head = match stamp.head_sha {
+        Some(sha) => commit_metadata(repo_root, &sha)?,
+        None => commit_metadata(repo_root, &tip.tip_sha)?,
+    };
+    let (tip_node, tip_edge) = history_replay_tip_records(
+        &repository_id,
+        &new_head,
+        tip.covered_commit_count + new_commits.len(),
+        walk,
+        &transaction_time,
+    );
+    residual.push(tip_node);
+    residual.push(tip_edge);
+    crate::collect_language_tags(&residual, &mut language_tags);
+    crate::redaction::redact_code_graph(&mut residual, raw_literals, &repository_id);
+    spill_records(residual)?;
+    spill.flush().map_err(write_err)?;
+    drop(spill);
+
+    // 4. Every prior record with the new producer, merged with the spill.
+    let producer = history_producer(
+        &crate::languages_from_tags(&language_tags),
+        &transaction_time,
+    );
+    let producer_json = serde_json::to_string(&producer)?;
+    let mut sorter =
+        crate::jsonl_sort::ExternalLineSorter::new_in(spill_dir.path(), run_budget_bytes)?;
+    for_each_frontier_record(frontier, |_, mut record| {
+        if is_frontier_stamp(&record, &repository_id, &tip_id) {
+            return Ok(());
+        }
+        clear_producer(&mut record);
+        let line = serde_json::to_string(&record)?;
+        sorter.push(stamp_spilled_line(&line, &producer_json, &producer)?)
+    })?;
+    let reader = BufReader::new(std::fs::File::open(&spill_path).map_err(|source| {
+        CodegraphError::ReadFile {
+            path: spill_path.clone(),
+            source,
+        }
+    })?);
+    for line in reader.lines() {
+        let line = line.map_err(|source| CodegraphError::ReadFile {
+            path: spill_path.clone(),
+            source,
+        })?;
+        sorter.push(stamp_spilled_line(&line, &producer_json, &producer)?)?;
+    }
+    sorter.finish(out)?;
+    Ok(StreamedResume::Resumed {
+        processed: new_commits.len(),
+        skipped: tip.covered_commit_count,
+    })
+}
+
+/// The refusal of a resume whose frontier was walked as `frontier` and
+/// whose run asks for `wanted`.
+pub(crate) fn walk_mismatch(
+    path: &Path,
+    frontier: HistoryWalk,
+    wanted: HistoryWalk,
+) -> CodegraphError {
+    let name = |walk: HistoryWalk| {
+        if walk.is_first_parent() {
+            "a first-parent"
+        } else {
+            "a topo-order"
+        }
+    };
+    CodegraphError::HistoryResume {
+        code: "history_walk_mismatch",
+        message: format!(
+            "resume frontier {} is {} replay, but this run asks for {} replay; give --first-parent exactly when the frontier was made with it, or replay the full history",
+            path.display(),
+            name(frontier),
+            name(wanted),
+        ),
+    }
+}
+
 fn clear_producer(record: &mut GraphRecord) {
     match record {
         GraphRecord::Node { producer, .. }
@@ -1045,6 +1453,37 @@ fn list_new_commits(repo_root: &Path, tip_sha: &str, walk: HistoryWalk) -> Resul
     Ok(commits)
 }
 
+/// For a first-parent resume, the first-parent chain of `HEAD`, which a
+/// fresh replay replays; `None` for a topo resume.
+///
+/// # Errors
+///
+/// `history_tip_off_trunk` when the tip of a first-parent frontier is not on
+/// that chain (issue #651): it was made on a branch that merged as a later
+/// parent. It is still an ancestor of `HEAD`, but a fresh first-parent
+/// replay never visits it, so extending it would write that branch's
+/// commits. A full replay is the recovery.
+fn trunk_of(
+    repo_root: &Path,
+    walk: HistoryWalk,
+    tip_sha: &str,
+) -> Result<Option<BTreeSet<String>>> {
+    if !walk.is_first_parent() {
+        return Ok(None);
+    }
+    let chain = first_parent_chain(repo_root)?;
+    if !chain.contains(tip_sha) {
+        let short = tip_sha.chars().take(8).collect::<String>();
+        return Err(CodegraphError::HistoryResume {
+            code: "history_tip_off_trunk",
+            message: format!(
+                "stored history tip {short} is not on the first-parent chain of HEAD (it merged as a later parent); a first-parent resume cannot extend it. Recovery: run a full scan-history --first-parent without --resume-from",
+            ),
+        });
+    }
+    Ok(Some(chain))
+}
+
 /// The commits a fresh first-parent replay of `HEAD` replays: its whole
 /// first-parent chain (issue #651). A resume drops a `PARENT_OF` edge to
 /// any other commit exactly as the fresh replay does.
@@ -1140,12 +1579,8 @@ pub fn scan_repository_history_resumed(
     }
 
     let walk = resume.walk;
+    let replayed_shas = trunk_of(repo_root, walk, &resume.tip_sha)?;
     let new_commits = list_new_commits(repo_root, &resume.tip_sha, walk)?;
-    let replayed_shas = if walk.is_first_parent() {
-        Some(first_parent_chain(repo_root)?)
-    } else {
-        None
-    };
     let stamp = repository_stamp(repo_root, &repository_id, repository)?;
     let transaction_time = stamp.transaction_time.clone();
     let tip_id = history_replay_tip_id(&repository_id);

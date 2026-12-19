@@ -186,8 +186,8 @@ A run:
    `--feed-step-commits` commits along the first-parent chain. Each step
    replays the history at one commit, resumes from the step before, sends
    its new lines (step 3), and keeps its output as the frontier with its
-   tip in `<repo>.history.tip` (a large frontier replays in full instead;
-   see [Limits](#limits-issue-533)). A run takes no new step once it has run for
+   tip in `<repo>.history.tip`; a step whose resume fails replays in full
+   (see [Limits](#limits-issue-533)). A run takes no new step once it has run for
    `--feed-timeout-secs`, and the next run goes on from the last step. One
    that cannot resume (a force push) starts the steps again from the root.
    With a window
@@ -234,16 +234,12 @@ fails with `error_code`:
 - `feed_timed_out`: the child ran past `--feed-timeout-secs`.
 - `feed_failed`: anything else, such as a failed clone.
 
-A resume parses every record of its frontier, so its memory grows with
-the history so far: 1.29 GB of `littleguy` frontier took 6,986 MiB. A
-first-parent full replay holds one tree at a time, however long the
-history (2.5 GiB for all of `littleguy`'s 240 trunk commits). So a step
-resumes only when its frontier is at most 1/8 of `--feed-max-rss-mib`
-(512 MiB at the default), and replays in full otherwise. A resume that
-fails for any reason, a limit included, falls back to the full replay
-(issue #651). That bounds the memory of every step by one tree, at the
-cost of time on a large history: each step replays the trunk up to its
-commit. The memory cap reads `VmRSS` from
+A resume streams its frontier, and a first-parent full replay holds one
+tree at a time, so neither grows with the history (issue #651). On
+`littleguy` a resume of 3 trunk commits from a 1.29 GB frontier peaked at
+2,753 MiB in 147 s; a full replay of its 240 trunk commits peaked at
+2,527 MiB in 453 s (dev build). A resume that fails for any reason, a
+limit included, falls back to the full replay. The memory cap reads `VmRSS` from
 `/proc/<pid>/status`, so it applies on Linux only; elsewhere only the time
 limit applies. A child that grows past the cap and ends between two checks
 is not caught.

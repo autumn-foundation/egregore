@@ -1323,26 +1323,14 @@ fn write_tip(paths: &FeedPaths, commit: &str) -> Result<(), FeedFailure> {
         .map_err(|error| FeedFailure::from(format!("write tip: {error}")))
 }
 
-/// The bytes of memory that a resume takes per byte of its frontier, with
-/// room for the new commits. A resume parses every record of the frontier:
-/// 1.29 GB of littleguy frontier took 6,986 MiB, 5.4 times (issue #651).
-const RESUME_MEMORY_PER_FRONTIER_BYTE: u64 = 8;
-
-/// Whether a resume from a frontier of `frontier_bytes` fits under
-/// `max_rss_bytes`.
-const fn resume_fits(frontier_bytes: u64, max_rss_bytes: u64) -> bool {
-    frontier_bytes.saturating_mul(RESUME_MEMORY_PER_FRONTIER_BYTE) <= max_rss_bytes
-}
-
 /// Replays the history at the `HEAD` of the clone: a resume from the
-/// frontier when it has one that fits under the memory cap, else a full
-/// replay. Sends the lines that `previous` lacks, and keeps the output as
-/// the frontier. Answers the records sent.
+/// frontier when it has one, else a full replay. Sends the lines that
+/// `previous` lacks, and keeps the output as the frontier. Answers the
+/// records sent.
 ///
-/// A resume costs memory with the whole history so far. A first-parent
-/// full replay holds one tree at a time, however long the history is
-/// (issue #651). So a large frontier replays in full, and a failed resume,
-/// a limit included, falls back to the full replay.
+/// A resume streams its frontier, and a first-parent full replay holds one
+/// tree at a time, so neither grows with the history (issue #651). A
+/// failed resume, a limit included, falls back to the full replay.
 fn resume_or_replay(
     config: &FeedConfig,
     request: &CodeFeedRequest,
@@ -1352,11 +1340,9 @@ fn resume_or_replay(
 ) -> Result<usize, FeedFailure> {
     let clone = &paths.clone;
     let _ = std::fs::remove_file(&paths.next);
-    let fits = std::fs::metadata(&paths.frontier)
-        .is_ok_and(|frontier| resume_fits(frontier.len(), config.limits.max_rss_bytes));
     // A rewritten history, a frontier of an older topo replay, or a limit
     // fails the resume. A full replay is always right.
-    let resumed = fits
+    let resumed = paths.frontier.is_file()
         && scan_history(
             config,
             request,
@@ -1605,19 +1591,6 @@ mod tests {
             std::fs::read_to_string(&delta).expect("read"),
             new_lines("", "a\nb\nc\n\nd\n").join("\n") + "\n"
         );
-    }
-
-    #[test]
-    fn a_resume_runs_only_when_its_frontier_fits_under_the_memory_cap() {
-        // A resume parses every frontier record: 1.29 GB of littleguy
-        // frontier took 6,986 MiB (issue #651). The default cap of 4096 MiB
-        // takes a frontier of up to 512 MiB.
-        let cap = DEFAULT_FEED_MAX_RSS_MIB * 1024 * 1024;
-        assert!(resume_fits(0, cap));
-        assert!(resume_fits(512 * 1024 * 1024, cap));
-        assert!(!resume_fits(512 * 1024 * 1024 + 1, cap));
-        assert!(!resume_fits(1_290_000_000, cap));
-        assert!(!resume_fits(u64::MAX, cap), "no overflow");
     }
 
     #[test]

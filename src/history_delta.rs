@@ -321,7 +321,12 @@ fn owned_group_fingerprint(records: &mut [GraphRecord], indices: &[usize]) -> Fi
 /// Fingerprint of a group of records that share one stable ID. Independent
 /// of the order the group's records arrive in.
 fn group_fingerprint<'a>(records: impl Iterator<Item = &'a GraphRecord>) -> Fingerprint {
-    let mut lines: Vec<String> = records.map(content_json).collect();
+    lines_fingerprint(records.map(content_json).collect())
+}
+
+/// [`group_fingerprint`] of a group whose records are already
+/// [`content_json`] lines.
+fn lines_fingerprint(mut lines: Vec<String>) -> Fingerprint {
     lines.sort_unstable();
     let mut hasher = blake3::Hasher::new();
     for line in &lines {
@@ -1229,6 +1234,113 @@ impl HistoryReadPlanner {
             placements,
             temporals: chains.nodes.into_iter().map(|node| node.temporal).collect(),
         })
+    }
+}
+
+impl HistoryReadPlanner {
+    /// Which stored records make up the full state of `repository_id` at
+    /// `tip_sha`, for a resume that streams its frontier (issue #651).
+    ///
+    /// It is [`chain_state_at`] computed over the stubs, so a resume holds a
+    /// few fields per frontier record instead of every record.
+    #[must_use]
+    pub fn resume_state(self, repository_id: &str, tip_sha: &str) -> ResumeStatePlan {
+        let Some(chains) = Chains::build(&self.stubs) else {
+            return ResumeStatePlan::NoChain;
+        };
+        if chains.missing_owners {
+            return ResumeStatePlan::NeedsOwners;
+        }
+        let Some(path) = chains
+            .nodes
+            .iter()
+            .position(|node| node.sha == tip_sha && node.repository == repository_id)
+            .and_then(|node| chains.path_to(node))
+        else {
+            return ResumeStatePlan::NoChain;
+        };
+        let mut state: HashMap<&str, Vec<usize>> = HashMap::new();
+        for node in path {
+            chains.apply(node, &self.stubs, &mut state);
+        }
+        let mut members = HashMap::with_capacity(state.len());
+        let mut groups = HashMap::with_capacity(state.len());
+        for (id, indices) in state {
+            let id: std::sync::Arc<str> = id.into();
+            for &index in &indices {
+                members.insert(index, id.clone());
+            }
+            groups.insert(id, (indices.len(), Vec::new()));
+        }
+        let done = DeltaState::with_capacity(groups.len());
+        ResumeStatePlan::State(ResumeState {
+            members,
+            groups,
+            done,
+        })
+    }
+}
+
+/// What [`HistoryReadPlanner::resume_state`] found.
+#[derive(Debug)]
+pub enum ResumeStatePlan {
+    /// No delta chain node names the tip (a legacy full-copy frontier, or
+    /// none at all): a resume starts a new chain.
+    NoChain,
+    /// Two repositories share a commit SHA, so routing needs every edge,
+    /// which a stub does not keep: resume from the whole frontier instead.
+    NeedsOwners,
+    /// The records of the tip state, to fingerprint in a second read.
+    State(ResumeState),
+}
+
+/// The tip state of a streamed resume: feed it the stored records it
+/// [`wants`](Self::wants), then [`finish`](Self::finish) gives the
+/// [`DeltaState`] that [`chain_state_at`] gives.
+#[derive(Debug)]
+pub struct ResumeState {
+    /// The stored record indices of the state, with the ID of each.
+    members: HashMap<usize, std::sync::Arc<str>>,
+    /// Each ID's records still to come, and the content lines read so far.
+    groups: HashMap<std::sync::Arc<str>, (usize, Vec<String>)>,
+    /// The fingerprints of the groups read whole.
+    done: DeltaState,
+}
+
+impl ResumeState {
+    /// Whether the stored record at `index` is part of the state.
+    #[must_use]
+    pub fn wants(&self, index: usize) -> bool {
+        self.members.contains_key(&index)
+    }
+
+    /// Reads the stored record at `index`. A group is fingerprinted, and
+    /// its lines dropped, once its last record is read.
+    pub fn push(&mut self, index: usize, record: &GraphRecord) {
+        let Some(id) = self.members.get(&index) else {
+            return;
+        };
+        let Some((remaining, lines)) = self.groups.get_mut(id) else {
+            return;
+        };
+        lines.push(content_json(record));
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0
+            && let Some((id, (_, lines))) = self.groups.remove_entry(id)
+        {
+            self.done.insert(id.to_string(), lines_fingerprint(lines));
+        }
+    }
+
+    /// The fingerprint of every group of the state.
+    #[must_use]
+    pub fn finish(mut self) -> DeltaState {
+        // Every record was fed in a whole read; a group left over is
+        // fingerprinted from what came, as a read that missed one would.
+        for (id, (_, lines)) in self.groups.drain() {
+            self.done.insert(id.to_string(), lines_fingerprint(lines));
+        }
+        self.done
     }
 }
 

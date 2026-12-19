@@ -338,11 +338,20 @@ serialized twice.
 
 The streamed deltas, rebuilt to every commit's full state, are byte-identical
 to the in-memory replay → redact → sort for every window form (pinned by
-`tests/integration/history_streaming.rs`). `--resume-from` still merges the
-frontier in memory: it holds every record of the frontier, so its cost grows
-with the history so far. Since issue #651 it holds one parsed copy, not the
-text, the records and a second copy of them; streaming the resume is the
-follow-up.
+`tests/integration/history_streaming.rs`).
+
+`--resume-from` streams too (issue #651). It reads the frontier three times:
+once for the tip, the delta chain (a few fields per record), the languages and
+a redaction check; once to fingerprint the records of the tip state; and once
+to stamp each prior record with the new producer into the external sort, with
+the new commits, replayed and delta-encoded one at a time, merged in. Its
+memory is the chain fields plus one new commit's tree, not the frontier: on
+`littleguy` a resume of 3 trunk commits from a 1.29 GB frontier peaked at
+2,753 MiB in 147 s, byte-identical to a fresh replay, where the in-memory
+resume passed 6,986 MiB before it finished parsing. Three frontiers still
+resume in memory, with the same bytes: one of several repositories, one whose
+delta chains share a commit SHA with an unmarked commit, and one written with
+`--raw-literals` that a run without it redacts.
 
 ## Determinism
 

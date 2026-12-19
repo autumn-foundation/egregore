@@ -464,3 +464,32 @@ fn a_resume_refuses_a_frontier_of_the_other_walk() {
         assert!(!out.exists(), "a refused resume writes nothing");
     }
 }
+
+#[test]
+fn a_first_parent_resume_refuses_a_tip_that_left_the_trunk() {
+    // A frontier made on a branch that later merges as HEAD's second
+    // parent: its tip is an ancestor of HEAD but not on HEAD's first-parent
+    // chain, so a fresh first-parent replay never visits it.
+    let temp = tempfile::tempdir().expect("temp");
+    let repo = temp.path().join("repo");
+    seed_first_part(&repo);
+    git(&repo, &["checkout", "-q", "feature"]);
+    let frontier = temp.path().join("frontier.jsonl");
+    let (stderr, code) = scan_history(&repo, &frontier, &["--first-parent"]);
+    assert_eq!(code, 0, "{stderr}");
+    git(&repo, &["checkout", "-q", "trunk"]);
+    seed_second_part(&repo);
+
+    let out = temp.path().join("out.jsonl");
+    let (stderr, code) = scan_history(
+        &repo,
+        &out,
+        &["--first-parent", "--resume-from", path_arg(&frontier)],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("\"code\":\"history_tip_off_trunk\""),
+        "{stderr}"
+    );
+    assert!(!out.exists(), "a refused resume writes nothing");
+}
