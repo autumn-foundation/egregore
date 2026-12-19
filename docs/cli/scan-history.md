@@ -164,6 +164,8 @@ Rules:
 * The run must walk the history as the frontier did: `--first-parent`
   exactly when the frontier's tip says `first_parent: true`, or the run
   fails with `history_walk_mismatch` (see below).
+* A first-parent frontier's tip must be on the first-parent chain of `HEAD`,
+  not only an ancestor of it, or the run fails with `history_tip_off_trunk`.
 
 Every failure prints exactly one machine-readable JSON line on stderr and
 exits 2 without writing partial output. The tip check (`merge-base
@@ -244,6 +246,7 @@ $ echo $?
 | `unresolvable_rev` | `--from` / `--to` does not resolve to a commit. |
 | `empty_window` | The window selects no commits (e.g. a `--since` in the future, or an empty range). |
 | `history_walk_mismatch` | `--resume-from` with a frontier of the other walk: `--first-parent` given for a topo frontier, or left out for a first-parent one. |
+| `history_tip_off_trunk` | `--first-parent --resume-from` with a frontier whose tip is not on the first-parent chain of `HEAD`: it was made on a branch that merged as a later parent. A fresh first-parent replay never visits that tip, so the recovery is a full replay. |
 
 The pre-existing `git_unavailable`, `not_a_git_repository`, and
 `git_history_unreadable` diagnostics are unchanged.
