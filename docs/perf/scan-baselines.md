@@ -484,3 +484,49 @@ and session, ripgrep:
 | callgrind Ir | 7,814,406,993 | 7,547,946,068 | −3.41% |
 
 Masked graph sha256 identical (`eb2a7daf…5d03b937`).
+
+## `eg scan`: secret-anchor gate on Python (baseline, trunk `3523f0c`)
+
+First Python reference workload: pydantic `779f9c0` (3,166 `.py` files,
+226k lines; the repository also carries a Rust crate and a vendored SDK
+benchmark corpus). Secret redaction (`redact_code_graph` →
+`detect_secret_span`) is **14.5%** of all instructions here, against 1.9% on
+ripgrep and 8.0% on zod. `secret_anchors` alone is 5.0% (about 70 `Ir` per
+text byte over 22 MB of node text), and the detectors it lets through cost
+the other 9.5%: its anchors are true for most Python text. `=` fires the env
+detector on 77% of text bytes (every `x = 1`), `@` fires the email detector
+on 26% (every decorator), `://` fires the database-URL detector on 18% (every
+`https://` docstring link), and `session` the session-cookie detector on 7%.
+
+| Workload | Ir | detect_secret_span (incl.) | secret_anchors (incl.) | masked graph sha256 |
+|---|---|---|---|---|
+| pydantic | 31,856,308,463 | 4,625,200,136 (14.52%) | 1,584,382,853 (4.97%) | `c31db874…49baa08d` |
+| zod | 8,708,003,904 | 696,166,469 (7.99%) | 329,073,045 (3.78%) | `0e7351f8…06ccea5a` |
+| ripgrep | 7,548,726,540 | 139,727,969 (1.85%) | 100,890,819 (1.34%) | `eb2a7daf…5d03b937` |
+| serde_json | 2,804,767,245 | 61,652,414 (2.20%) | 42,324,164 (1.51%) | `48f5b000…2aabfbc2` |
+
+### After: tighter anchors, found from `memchr` pivots
+
+Each anchor is now a tighter necessary condition, still checked against every
+detector by the gated/ungated equivalence tests: an `=` directly after an
+env-key byte (`[A-Z0-9_]`), an `@` directly after a username byte, a `://`
+directly after a database scheme name, `session=`/`sessionid=`/`sid=` rather
+than any `session`. The API-token detector is gated per part (prefix, bearer,
+HTTP credential): `sk_` also ends `task_`, and used to run the header and
+query search too. The anchors are found from `memchr`-located pivot bytes
+instead of a branch per byte, and the env and email detectors find `=` and
+`@` with `memchr` instead of decoding every `char`. A test
+(`pivoted_anchors_match_the_plain_specification`) compares the pivoted pass
+with a plain substring specification of every bit.
+
+| Workload | Ir before | Ir after | Δ Ir | detect_secret_span after (incl.) | graph |
+|---|---|---|---|---|---|
+| pydantic | 31,856,308,463 | 28,792,522,924 | −9.62% | 1,578,771,696 (5.48%; was 4,625,200,136) | masked sha identical |
+| zod | 8,708,003,904 | 8,164,264,299 | −6.24% | 149,680,655 (1.83%; was 696,166,469) | masked sha identical |
+| ripgrep | 7,548,726,540 | 7,467,614,956 | −1.07% | | masked sha identical |
+| serde_json | 2,804,767,245 | 2,767,820,738 | −1.32% | | masked sha identical |
+
+Left on pydantic: `secret_anchors` itself is 2.5% (dense `_`, `=` and `-`
+hits in snake-case Python), and the env and email detectors still run over
+the large File-node texts that hold one real anchor (an `X_Y=` or `a@b`
+somewhere in the file).
