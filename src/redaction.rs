@@ -115,7 +115,7 @@ impl SecretClass {
 #[must_use]
 pub fn detect_secret(value: &str) -> Option<(SecretClass, usize)> {
     let anchors = secret_anchors(value);
-    let detect = |bit: u8, class: SecretClass, find: fn(&str) -> Option<usize>| {
+    let detect = |bit: u16, class: SecretClass, find: fn(&str) -> Option<usize>| {
         if anchors & bit == 0 {
             None
         } else {
@@ -919,7 +919,8 @@ fn find_env_secret(value: &str) -> Option<usize> {
         "WEBHOOK_SECRET",
     ];
 
-    for (eq_pos, _) in value.char_indices().filter(|(_, c)| *c == '=') {
+    // `=` is ASCII, so its byte positions are exactly its `char` positions.
+    for eq_pos in memchr::memchr_iter(b'=', value.as_bytes()) {
         let key_start = env_key_start(value, eq_pos);
         let key = &value[key_start..eq_pos];
 
@@ -977,73 +978,72 @@ fn find_email(value: &str) -> Option<usize> {
         "lock", "class",
     ];
 
-    for (idx, c) in value.char_indices() {
-        if c == '@' {
-            let before = &value[..idx];
-            let username_len = before
-                .chars()
-                .rev()
-                .take_while(|&ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
-                })
-                .count();
-            if username_len == 0 {
+    // `@` is ASCII, so its byte positions are exactly its `char` positions.
+    for idx in memchr::memchr_iter(b'@', value.as_bytes()) {
+        let before = &value[..idx];
+        let username_len = before
+            .chars()
+            .rev()
+            .take_while(|&ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
+            })
+            .count();
+        if username_len == 0 {
+            continue;
+        }
+
+        // Context-aware check: reject if username is preceded by a path separator
+        let start_idx = idx - username_len;
+        if start_idx > 0 {
+            let prev_char = value[..start_idx].chars().next_back();
+            if prev_char == Some('/') || prev_char == Some('\\') {
                 continue;
             }
+        }
 
-            // Context-aware check: reject if username is preceded by a path separator
-            let start_idx = idx - username_len;
-            if start_idx > 0 {
-                let prev_char = value[..start_idx].chars().next_back();
-                if prev_char == Some('/') || prev_char == Some('\\') {
-                    continue;
-                }
+        // Parse domain walking forward
+        let after = &value[idx + 1..];
+        let mut domain_len = 0;
+        for ch in after.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+                domain_len += ch.len_utf8();
+            } else {
+                break;
             }
+        }
 
-            // Parse domain walking forward
-            let after = &value[idx + 1..];
-            let mut domain_len = 0;
-            for ch in after.chars() {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
-                    domain_len += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-
-            // Context-aware check: reject if domain is followed by a path separator
-            let next_char = after[domain_len..].chars().next();
-            if next_char == Some('/') || next_char == Some('\\') {
+        // Context-aware check: reject if domain is followed by a path separator
+        let next_char = after[domain_len..].chars().next();
+        if next_char == Some('/') || next_char == Some('\\') {
+            continue;
+        }
+        if next_char == Some(':') {
+            let after_colon = after[domain_len + 1..].chars().next();
+            if after_colon.is_some_and(|ch| !ch.is_whitespace()) {
                 continue;
             }
-            if next_char == Some(':') {
-                let after_colon = after[domain_len + 1..].chars().next();
-                if after_colon.is_some_and(|ch| !ch.is_whitespace()) {
-                    continue;
-                }
-            }
+        }
 
-            let mut domain_str = &after[..domain_len];
-            while domain_str.ends_with('.') || domain_str.ends_with('-') {
-                domain_str = &domain_str[..domain_str.len() - 1];
-            }
-            let labels: Vec<&str> = domain_str.split('.').collect();
+        let mut domain_str = &after[..domain_len];
+        while domain_str.ends_with('.') || domain_str.ends_with('-') {
+            domain_str = &domain_str[..domain_str.len() - 1];
+        }
+        let labels: Vec<&str> = domain_str.split('.').collect();
 
-            if labels.len() >= 2 && labels.iter().all(|l| !l.is_empty()) {
-                let last_label = labels.last().unwrap();
-                let is_punycode = last_label.to_lowercase().starts_with("xn--")
-                    && last_label.len() >= 6
-                    && last_label[4..]
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-');
-                let is_alphabetic =
-                    last_label.len() >= 2 && last_label.chars().all(|c| c.is_ascii_alphabetic());
+        if labels.len() >= 2 && labels.iter().all(|l| !l.is_empty()) {
+            let last_label = labels.last().unwrap();
+            let is_punycode = last_label.to_lowercase().starts_with("xn--")
+                && last_label.len() >= 6
+                && last_label[4..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
+            let is_alphabetic =
+                last_label.len() >= 2 && last_label.chars().all(|c| c.is_ascii_alphabetic());
 
-                if is_alphabetic || is_punycode {
-                    let tld_lower = last_label.to_lowercase();
-                    if !BLOCKED_EXTENSIONS.contains(&tld_lower.as_str()) {
-                        return Some(start_idx);
-                    }
+            if is_alphabetic || is_punycode {
+                let tld_lower = last_label.to_lowercase();
+                if !BLOCKED_EXTENSIONS.contains(&tld_lower.as_str()) {
+                    return Some(start_idx);
                 }
             }
         }
@@ -1224,7 +1224,39 @@ fn find_session_cookie_span(value: &str) -> Option<(usize, usize)> {
     best
 }
 
+/// Every part of the API-token detector, ungated: the test reference.
+#[cfg(test)]
 fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
+    find_api_token_span_gated(value, ANCHOR_API_TOKEN)
+}
+
+/// A detector part: the earliest `(start, len)` span it finds in a text.
+type SpanFinder = fn(&str) -> Option<(usize, usize)>;
+
+/// The API-token detector running only the parts whose anchor bit (see
+/// [`secret_anchors`]) is set in `anchors`; a skipped part cannot match. The
+/// parts are combined in a fixed order (prefix, bearer, HTTP credential), so
+/// the earliest match, a tie kept by the earlier part, is the same as with
+/// every part run.
+fn find_api_token_span_gated(value: &str, anchors: u16) -> Option<(usize, usize)> {
+    let mut best = None;
+    let parts: [(u16, SpanFinder); 3] = [
+        (ANCHOR_API_PREFIX, find_api_prefix_span),
+        (ANCHOR_API_BEARER, find_bearer_token_span),
+        (ANCHOR_API_HTTP, find_http_credential_span),
+    ];
+    for (bit, find) in parts {
+        if anchors & bit != 0
+            && let Some(found) = find(value)
+        {
+            keep_earlier(&mut best, found);
+        }
+    }
+    best
+}
+
+/// The earliest well-known API token prefix followed by at least 20 token bytes.
+fn find_api_prefix_span(value: &str) -> Option<(usize, usize)> {
     const PREFIXES: &[&str] = &[
         "sk-",
         "sk_",
@@ -1256,6 +1288,12 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
             }
         }
     }
+    best
+}
+
+/// The earliest `bearer ` (any ASCII case) followed by at least 20 token bytes.
+fn find_bearer_token_span(value: &str) -> Option<(usize, usize)> {
+    let mut best = None;
     let lower = value.to_ascii_lowercase();
     let mut search_from = 0_usize;
     while let Some(rel) = lower[search_from..].find("bearer ") {
@@ -1273,9 +1311,6 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
             break;
         }
     }
-    if let Some(found) = find_http_credential_span(value) {
-        keep_earlier(&mut best, found);
-    }
     best
 }
 
@@ -1284,65 +1319,64 @@ fn find_email_span(value: &str) -> Option<(usize, usize)> {
         "js", "go", "ts", "cpp", "rb", "json", "yaml", "yml", "toml", "txt", "html", "css", "bat",
         "lock", "class",
     ];
-    for (idx, c) in value.char_indices() {
-        if c == '@' {
-            let before = &value[..idx];
-            let username_len = before
-                .chars()
-                .rev()
-                .take_while(|&ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
-                })
-                .count();
-            if username_len == 0 {
+    // `@` is ASCII, so its byte positions are exactly its `char` positions.
+    for idx in memchr::memchr_iter(b'@', value.as_bytes()) {
+        let before = &value[..idx];
+        let username_len = before
+            .chars()
+            .rev()
+            .take_while(|&ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
+            })
+            .count();
+        if username_len == 0 {
+            continue;
+        }
+        let start_idx = idx - username_len;
+        if start_idx > 0 {
+            let prev_char = value[..start_idx].chars().next_back();
+            if prev_char == Some('/') || prev_char == Some('\\') {
                 continue;
             }
-            let start_idx = idx - username_len;
-            if start_idx > 0 {
-                let prev_char = value[..start_idx].chars().next_back();
-                if prev_char == Some('/') || prev_char == Some('\\') {
-                    continue;
-                }
+        }
+        let after = &value[idx + 1..];
+        let mut domain_len = 0;
+        for ch in after.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+                domain_len += ch.len_utf8();
+            } else {
+                break;
             }
-            let after = &value[idx + 1..];
-            let mut domain_len = 0;
-            for ch in after.chars() {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
-                    domain_len += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let next_char = after[domain_len..].chars().next();
-            if next_char == Some('/') || next_char == Some('\\') {
+        }
+        let next_char = after[domain_len..].chars().next();
+        if next_char == Some('/') || next_char == Some('\\') {
+            continue;
+        }
+        if next_char == Some(':') {
+            let after_colon = after[domain_len + 1..].chars().next();
+            if after_colon.is_some_and(|ch| !ch.is_whitespace()) {
                 continue;
             }
-            if next_char == Some(':') {
-                let after_colon = after[domain_len + 1..].chars().next();
-                if after_colon.is_some_and(|ch| !ch.is_whitespace()) {
-                    continue;
-                }
-            }
-            let mut domain_str = &after[..domain_len];
-            while domain_str.ends_with('.') || domain_str.ends_with('-') {
-                domain_str = &domain_str[..domain_str.len() - 1];
-            }
-            let labels: Vec<&str> = domain_str.split('.').collect();
-            if labels.len() >= 2 && labels.iter().all(|l| !l.is_empty()) {
-                let last_label = labels.last().unwrap();
-                let is_punycode = last_label.to_lowercase().starts_with("xn--")
-                    && last_label.len() >= 6
-                    && last_label[4..]
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-');
-                let is_alphabetic =
-                    last_label.len() >= 2 && last_label.chars().all(|c| c.is_ascii_alphabetic());
-                if is_alphabetic || is_punycode {
-                    let tld_lower = last_label.to_lowercase();
-                    if !BLOCKED_EXTENSIONS.contains(&tld_lower.as_str()) {
-                        let total_len = idx + 1 + domain_str.len() - start_idx;
-                        return Some((start_idx, total_len));
-                    }
+        }
+        let mut domain_str = &after[..domain_len];
+        while domain_str.ends_with('.') || domain_str.ends_with('-') {
+            domain_str = &domain_str[..domain_str.len() - 1];
+        }
+        let labels: Vec<&str> = domain_str.split('.').collect();
+        if labels.len() >= 2 && labels.iter().all(|l| !l.is_empty()) {
+            let last_label = labels.last().unwrap();
+            let is_punycode = last_label.to_lowercase().starts_with("xn--")
+                && last_label.len() >= 6
+                && last_label[4..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
+            let is_alphabetic =
+                last_label.len() >= 2 && last_label.chars().all(|c| c.is_ascii_alphabetic());
+            if is_alphabetic || is_punycode {
+                let tld_lower = last_label.to_lowercase();
+                if !BLOCKED_EXTENSIONS.contains(&tld_lower.as_str()) {
+                    let total_len = idx + 1 + domain_str.len() - start_idx;
+                    return Some((start_idx, total_len));
                 }
             }
         }
@@ -1387,7 +1421,8 @@ fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
     // Delimiters that terminate an UNQUOTED env value (and the fallback boundary for
     // an unbalanced quote).
     const DELIMS: [char; 5] = ['\n', '\r', ';', ' ', '\t'];
-    for (eq_pos, _) in value.char_indices().filter(|(_, c)| *c == '=') {
+    // `=` is ASCII, so its byte positions are exactly its `char` positions.
+    for eq_pos in memchr::memchr_iter(b'=', value.as_bytes()) {
         let key_start = env_key_start(value, eq_pos);
         let key = &value[key_start..eq_pos];
         if key.is_empty()
@@ -1464,17 +1499,21 @@ fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
 
 /// Anchor bits for [`secret_anchors`]: one per detector, for a substring that
 /// every one of its matches must contain.
-const ANCHOR_SSH: u8 = 1 << 0;
-const ANCHOR_DATABASE_URL: u8 = 1 << 1;
-const ANCHOR_CLOUD: u8 = 1 << 2;
-const ANCHOR_WEBHOOK: u8 = 1 << 3;
-const ANCHOR_SESSION: u8 = 1 << 4;
-const ANCHOR_API_TOKEN: u8 = 1 << 5;
-const ANCHOR_EMAIL: u8 = 1 << 6;
-const ANCHOR_ENV: u8 = 1 << 7;
+const ANCHOR_SSH: u16 = 1 << 0;
+const ANCHOR_DATABASE_URL: u16 = 1 << 1;
+const ANCHOR_CLOUD: u16 = 1 << 2;
+const ANCHOR_WEBHOOK: u16 = 1 << 3;
+const ANCHOR_SESSION: u16 = 1 << 4;
+const ANCHOR_API_PREFIX: u16 = 1 << 5;
+const ANCHOR_EMAIL: u16 = 1 << 6;
+const ANCHOR_ENV: u16 = 1 << 7;
+const ANCHOR_API_BEARER: u16 = 1 << 8;
+const ANCHOR_API_HTTP: u16 = 1 << 9;
+/// Any part of the API-token detector: it runs when one of its three parts can.
+const ANCHOR_API_TOKEN: u16 = ANCHOR_API_PREFIX | ANCHOR_API_BEARER | ANCHOR_API_HTTP;
 
-/// Finds, in one pass over the bytes of `value`, which detectors (of
-/// [`detect_secret`] and [`detect_secret_span`]) can possibly match it.
+/// Finds which detectors (of [`detect_secret`] and [`detect_secret_span`]) can
+/// possibly match `value`.
 ///
 /// Each bit is a necessary condition for its detector, never a sufficient
 /// one: a set bit means "run the detector", a clear bit means the detector is
@@ -1482,73 +1521,164 @@ const ANCHOR_ENV: u8 = 1 << 7;
 /// anchor named here.
 ///
 /// - SSH key: every marker starts `-----BEGIN `.
-/// - Database URL: every scheme ends `://` (lowercasing leaves `:` and `/`).
+/// - Database URL: a `://` directly after one of the scheme names, in any
+///   ASCII case (the detector searches an ASCII-lowercased copy for
+///   `<scheme>://`), so an `https://` link does not wake it.
 /// - Cloud credential: `AKIA` or `ASIA`.
 /// - Webhook secret: `whsec_`.
-/// - Session cookie: `eyJ`, or a prefix (`sessionid=` and `session=` contain
-///   `session`, `sid=` and `connect.sid=` contain `sid=`).
-/// - API token: one of the nine prefixes, or `bearer ` in any ASCII case (the
-///   detector searches an ASCII-lowercased copy, and ASCII lowercasing maps
-///   byte for byte), or an HTTP credential: a header name (each of
-///   [`CREDENTIAL_HEADERS`] contains `api-key` or `-token`, each of
-///   [`AUTHORIZATION_HEADERS`] contains `authorization`) or a `?`/`&` directly
-///   followed by one of [`CREDENTIAL_QUERY_KEYS`], all in any ASCII case.
-/// - Email: `@`. Env secret: `=`.
+/// - Session cookie: `eyJ`, or an `=` directly after `sessionid`, `session`
+///   or `sid` (the last also ends `connect.sid`).
+/// - API token, one bit per part of the detector: one of the nine prefixes
+///   (`ANCHOR_API_PREFIX`); `bearer ` in any ASCII case (`ANCHOR_API_BEARER`:
+///   the detector searches an ASCII-lowercased copy, and ASCII lowercasing
+///   maps byte for byte); an HTTP credential (`ANCHOR_API_HTTP`): a header
+///   name (each of [`CREDENTIAL_HEADERS`] contains `api-key` or `-token`,
+///   each of [`AUTHORIZATION_HEADERS`] contains `authorization`) or a `?`/`&`
+///   directly followed by one of [`CREDENTIAL_QUERY_KEYS`], all in any ASCII
+///   case. A prefix such as `sk_` also ends `task_`, so the parts are gated
+///   apart: a snake-case name runs the prefix search only.
+/// - Email: an `@` directly after a username byte (ASCII alphanumeric or one
+///   of `._%+-`): the detector skips an `@` with an empty username, so a
+///   decorator does not wake it.
+/// - Env secret: an `=` directly after an ASCII uppercase letter, digit or
+///   `_`: the detector skips an `=` whose key is empty or holds any other
+///   byte, so `x = 1` does not wake it.
 ///
 /// Every anchor is ASCII, so a byte-level match is also a match of the `str`
-/// searches the detectors run.
-fn secret_anchors(value: &str) -> u8 {
-    const API_PREFIXES: &[&[u8]] = &[
-        b"sk-",
-        b"sk_",
-        b"rk_",
-        b"ghp_",
-        b"ghs_",
-        b"github_pat_",
-        b"glpat-",
-        b"xoxb-",
-        b"xoxp-",
-    ];
-    let starts_with_ignore_case = |rest: &[u8], pattern: &[u8]| {
-        rest.len() >= pattern.len() && rest[..pattern.len()].eq_ignore_ascii_case(pattern)
-    };
+/// searches the detectors run. Each anchor is found from a pivot byte that
+/// every one of its occurrences contains at a fixed offset, located with
+/// `memchr`, instead of a branch per byte of `value`.
+fn secret_anchors(value: &str) -> u16 {
     let bytes = value.as_bytes();
-    let mut anchors = 0_u8;
-    for (index, &byte) in bytes.iter().enumerate() {
-        let rest = &bytes[index..];
-        anchors |= match byte {
-            b'-' if rest.starts_with(b"-----BEGIN ") => ANCHOR_SSH,
-            b'-' if starts_with_ignore_case(rest, b"-token") => ANCHOR_API_TOKEN,
-            b'a' | b'A'
-                if starts_with_ignore_case(rest, b"api-key")
-                    || starts_with_ignore_case(rest, b"authorization") =>
+    let mut anchors = 0_u16;
+    for pos in memchr::memchr3_iter(b'-', b'_', b'=', bytes) {
+        anchors |= match bytes[pos] {
+            b'-' => dash_anchors(bytes, pos),
+            b'_' => underscore_anchors(bytes, pos),
+            _ => equals_anchors(bytes, pos),
+        };
+    }
+    for pos in memchr::memchr3_iter(b'@', b':', b'?', bytes) {
+        anchors |= match bytes[pos] {
+            b'@' if pos > 0 && is_username_byte(bytes[pos - 1]) => ANCHOR_EMAIL,
+            b':' if bytes[pos..].starts_with(b"://")
+                && ends_with_database_scheme(&bytes[..pos]) =>
             {
-                ANCHOR_API_TOKEN
+                ANCHOR_DATABASE_URL
             }
-            b'?' | b'&'
-                if CREDENTIAL_QUERY_KEYS
-                    .iter()
-                    .any(|key| starts_with_ignore_case(&rest[1..], key.as_bytes())) =>
-            {
-                ANCHOR_API_TOKEN
-            }
-            b':' if rest.starts_with(b"://") => ANCHOR_DATABASE_URL,
-            b'A' if rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA") => ANCHOR_CLOUD,
-            b'w' if rest.starts_with(b"whsec_") => ANCHOR_WEBHOOK,
-            b'e' if rest.starts_with(b"eyJ") => ANCHOR_SESSION,
-            b's' if rest.starts_with(b"session") || rest.starts_with(b"sid=") => ANCHOR_SESSION,
-            b'b' | b'B' if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"bearer ") => {
-                ANCHOR_API_TOKEN
-            }
-            b's' | b'r' | b'g' | b'x' if API_PREFIXES.iter().any(|p| rest.starts_with(p)) => {
-                ANCHOR_API_TOKEN
-            }
-            b'@' => ANCHOR_EMAIL,
-            b'=' => ANCHOR_ENV,
+            b'?' if starts_with_query_key(&bytes[pos + 1..]) => ANCHOR_API_HTTP,
             _ => 0,
         };
     }
+    if memchr::memchr_iter(b'&', bytes).any(|pos| starts_with_query_key(&bytes[pos + 1..])) {
+        anchors |= ANCHOR_API_HTTP;
+    }
+    if memchr::memchr2_iter(b'b', b'B', bytes)
+        .any(|pos| starts_with_ignore_ascii_case(&bytes[pos..], b"bearer "))
+    {
+        anchors |= ANCHOR_API_BEARER;
+    }
+    // `authorization` holds its only `z` at offset 7.
+    if memchr::memchr2_iter(b'z', b'Z', bytes)
+        .any(|pos| pos >= 7 && starts_with_ignore_ascii_case(&bytes[pos - 7..], b"authorization"))
+    {
+        anchors |= ANCHOR_API_HTTP;
+    }
+    if memchr::memmem::find(bytes, b"AKIA").is_some()
+        || memchr::memmem::find(bytes, b"ASIA").is_some()
+    {
+        anchors |= ANCHOR_CLOUD;
+    }
+    if memchr::memmem::find(bytes, b"eyJ").is_some() {
+        anchors |= ANCHOR_SESSION;
+    }
     anchors
+}
+
+/// [`secret_anchors`] bits pivoted on a `-` at `pos`: the SSH marker, the
+/// `-token` and `api-key` header fragments, and the token prefixes ending `-`.
+fn dash_anchors(bytes: &[u8], pos: usize) -> u16 {
+    const DASH_PREFIXES: &[&[u8]] = &[b"sk-", b"glpat-", b"xoxb-", b"xoxp-"];
+    let rest = &bytes[pos..];
+    let head = &bytes[..=pos];
+    let mut anchors = 0;
+    if rest.starts_with(b"-----BEGIN ") {
+        anchors |= ANCHOR_SSH;
+    }
+    if starts_with_ignore_ascii_case(rest, b"-token")
+        || (pos >= 3 && starts_with_ignore_ascii_case(&bytes[pos - 3..], b"api-key"))
+    {
+        anchors |= ANCHOR_API_HTTP;
+    }
+    if DASH_PREFIXES.iter().any(|prefix| head.ends_with(prefix)) {
+        anchors |= ANCHOR_API_PREFIX;
+    }
+    anchors
+}
+
+/// [`secret_anchors`] bits pivoted on a `_` at `pos`: `whsec_` and the token
+/// prefixes ending `_`.
+fn underscore_anchors(bytes: &[u8], pos: usize) -> u16 {
+    let head = &bytes[..=pos];
+    // Dispatch on the byte before the `_`, which tells the candidates apart:
+    // `_` is common in source (every snake-case name), these endings are not.
+    match pos.checked_sub(1).map(|before| bytes[before]) {
+        Some(b'c') if head.ends_with(b"whsec_") => ANCHOR_WEBHOOK,
+        Some(b'k') if head.ends_with(b"sk_") || head.ends_with(b"rk_") => ANCHOR_API_PREFIX,
+        Some(b'p') if head.ends_with(b"ghp_") => ANCHOR_API_PREFIX,
+        Some(b's') if head.ends_with(b"ghs_") => ANCHOR_API_PREFIX,
+        Some(b't') if head.ends_with(b"github_pat_") => ANCHOR_API_PREFIX,
+        _ => 0,
+    }
+}
+
+/// [`secret_anchors`] bits pivoted on an `=` at `pos`: a named session cookie
+/// and an env-style key.
+fn equals_anchors(bytes: &[u8], pos: usize) -> u16 {
+    let head = &bytes[..pos];
+    let mut anchors = 0;
+    if head.ends_with(b"session") || head.ends_with(b"sessionid") || head.ends_with(b"sid") {
+        anchors |= ANCHOR_SESSION;
+    }
+    if head
+        .last()
+        .is_some_and(|&byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        anchors |= ANCHOR_ENV;
+    }
+    anchors
+}
+
+/// Whether `head` ends with a database-URL scheme name, in any ASCII case.
+fn ends_with_database_scheme(head: &[u8]) -> bool {
+    const SCHEME_NAMES: &[&[u8]] = &[
+        b"postgres",
+        b"postgresql",
+        b"mysql",
+        b"mongodb",
+        b"mongodb+srv",
+        b"redis",
+        b"mssql",
+    ];
+    SCHEME_NAMES.iter().any(|name| {
+        head.len() >= name.len() && head[head.len() - name.len()..].eq_ignore_ascii_case(name)
+    })
+}
+
+/// Whether `rest` starts with one of [`CREDENTIAL_QUERY_KEYS`], in any ASCII case.
+fn starts_with_query_key(rest: &[u8]) -> bool {
+    CREDENTIAL_QUERY_KEYS
+        .iter()
+        .any(|key| starts_with_ignore_ascii_case(rest, key.as_bytes()))
+}
+
+/// The bytes an email username may end with (see `find_email_span`).
+const fn is_username_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn starts_with_ignore_ascii_case(rest: &[u8], pattern: &[u8]) -> bool {
+    rest.len() >= pattern.len() && rest[..pattern.len()].eq_ignore_ascii_case(pattern)
 }
 
 /// Detects the span (class, start byte offset, and length) of the EARLIEST secret
@@ -1578,7 +1708,7 @@ pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
 /// detector whose anchor is absent from `value` is not run: it cannot match.
 fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
     let anchors = secret_anchors(value);
-    let run = |bit: u8, class: SecretClass, find: fn(&str) -> Option<(usize, usize)>| {
+    let run = |bit: u16, class: SecretClass, find: fn(&str) -> Option<(usize, usize)>| {
         if anchors & bit == 0 {
             None
         } else {
@@ -1611,7 +1741,8 @@ fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
             SecretClass::SessionCookie,
             find_session_cookie_span,
         ),
-        run(ANCHOR_API_TOKEN, SecretClass::ApiToken, find_api_token_span),
+        find_api_token_span_gated(value, anchors)
+            .map(|(start, len)| (SecretClass::ApiToken, start, len)),
         run(ANCHOR_EMAIL, SecretClass::Email, find_email_span),
         run(ANCHOR_ENV, SecretClass::EnvSecret, find_env_secret_span),
     ]
@@ -2459,8 +2590,10 @@ mod redact_secret_spans_tests {
 #[cfg(test)]
 mod secret_anchor_gate_tests {
     use super::{
-        detect_secret, detect_secret_span, detect_secret_span_ungated, detect_secret_ungated,
-        redact_code_text,
+        ANCHOR_API_BEARER, ANCHOR_API_HTTP, ANCHOR_API_PREFIX, ANCHOR_CLOUD, ANCHOR_DATABASE_URL,
+        ANCHOR_EMAIL, ANCHOR_ENV, ANCHOR_SESSION, ANCHOR_SSH, ANCHOR_WEBHOOK,
+        CREDENTIAL_QUERY_KEYS, detect_secret, detect_secret_span, detect_secret_span_ungated,
+        detect_secret_ungated, is_username_byte, redact_code_text, secret_anchors,
     };
 
     /// Fragments that build texts near every detector's edge: each anchor,
@@ -2538,6 +2671,40 @@ mod secret_anchor_gate_tests {
         ";",
         "fn main() { let x = y(); }",
         "self.session.get()",
+        // Near misses of the tightened anchors: a URL scheme that is not a
+        // database, a decorator, a spaced assignment, a lowercase key, split
+        // and mixed-case header names, and a scheme name glued to a word.
+        "https://",
+        "MySQL",
+        "MongoDB+SRV",
+        "redis",
+        "@property\n",
+        "x = 1",
+        "x=1",
+        "Z=",
+        "/",
+        "Session",
+        "SESSIONID=",
+        "sessionid",
+        "AuThOrIzAtIoN",
+        "authori",
+        "zation",
+        "z",
+        "Api-",
+        "Key",
+        "-Token",
+        "whsec",
+        "github_",
+        "pat_",
+        "ghp",
+        "?",
+        "&",
+        "Token=",
+        "task_",
+        "disk_",
+        "Ghp_",
+        "_pat_",
+        "sec_",
     ];
 
     /// A deterministic xorshift generator, so the test needs no new crate.
@@ -2610,6 +2777,112 @@ mod secret_anchor_gate_tests {
             let (redacted, counts) = redact_code_text(text.to_owned(), "<REDACTED:secret>");
             assert_ne!(redacted, text, "{text:?}");
             assert!(counts.values().sum::<usize>() >= 1, "{text:?}");
+        }
+    }
+
+    /// The anchors written out as plain substring tests, one per bit: the
+    /// specification the `memchr`-pivoted [`secret_anchors`] must equal.
+    fn reference_anchors(value: &str) -> u16 {
+        const DATABASE_SCHEMES: &[&str] = &[
+            "postgres://",
+            "postgresql://",
+            "mysql://",
+            "mongodb://",
+            "mongodb+srv://",
+            "redis://",
+            "mssql://",
+        ];
+        const API_PREFIXES: &[&str] = &[
+            "sk-",
+            "sk_",
+            "rk_",
+            "ghp_",
+            "ghs_",
+            "github_pat_",
+            "glpat-",
+            "xoxb-",
+            "xoxp-",
+        ];
+        let lower = value.to_ascii_lowercase();
+        let bytes = value.as_bytes();
+        let pair = |second: u8, first: fn(u8) -> bool| {
+            bytes.windows(2).any(|w| w[1] == second && first(w[0]))
+        };
+        let bit = |on: bool, bit: u16| if on { bit } else { 0 };
+        bit(value.contains("-----BEGIN "), ANCHOR_SSH)
+            | bit(
+                DATABASE_SCHEMES.iter().any(|s| lower.contains(s)),
+                ANCHOR_DATABASE_URL,
+            )
+            | bit(
+                value.contains("AKIA") || value.contains("ASIA"),
+                ANCHOR_CLOUD,
+            )
+            | bit(value.contains("whsec_"), ANCHOR_WEBHOOK)
+            | bit(
+                ["eyJ", "sessionid=", "session=", "sid="]
+                    .iter()
+                    .any(|a| value.contains(a)),
+                ANCHOR_SESSION,
+            )
+            | bit(
+                API_PREFIXES.iter().any(|p| value.contains(p)),
+                ANCHOR_API_PREFIX,
+            )
+            | bit(lower.contains("bearer "), ANCHOR_API_BEARER)
+            | bit(
+                ["-token", "api-key", "authorization"]
+                    .iter()
+                    .any(|a| lower.contains(a))
+                    || CREDENTIAL_QUERY_KEYS.iter().any(|key| {
+                        lower.contains(&format!("?{key}")) || lower.contains(&format!("&{key}"))
+                    }),
+                ANCHOR_API_HTTP,
+            )
+            | bit(pair(b'@', is_username_byte), ANCHOR_EMAIL)
+            | bit(
+                pair(b'=', |b| {
+                    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                }),
+                ANCHOR_ENV,
+            )
+    }
+
+    /// The pivoted anchor pass equals its plain specification on every text
+    /// of the fragment corpus, and every bit is both set and clear somewhere,
+    /// so the comparison covers each anchor.
+    #[test]
+    fn pivoted_anchors_match_the_plain_specification() {
+        let mut texts: Vec<String> = FRAGMENTS.iter().map(|f| (*f).to_owned()).collect();
+        for a in FRAGMENTS {
+            for b in FRAGMENTS {
+                texts.push(format!("{a}{b}"));
+            }
+        }
+        let mut seen = [0_usize; 10];
+        for text in &texts {
+            let anchors = secret_anchors(text);
+            assert_eq!(anchors, reference_anchors(text), "{text:?}");
+            for (index, count) in seen.iter_mut().enumerate() {
+                *count += usize::from(anchors & (1 << index) != 0);
+            }
+        }
+        for (index, count) in seen.iter().enumerate() {
+            assert!(*count > 0 && *count < texts.len(), "bit {index}: {count}");
+        }
+    }
+
+    /// Code that holds none of the detectors' anchors wakes none of them:
+    /// `https://` links, decorators and spaced assignments are the common
+    /// Python text the gate must let through untouched.
+    #[test]
+    fn common_source_text_sets_no_anchor() {
+        for text in [
+            "@property\ndef name(self) -> str:\n    return self._name",
+            "x = compute(a, b=2)  # see https://docs.pydantic.dev/latest/",
+            "user_session.close()",
+        ] {
+            assert_eq!(secret_anchors(text), 0, "{text:?}");
         }
     }
 }
