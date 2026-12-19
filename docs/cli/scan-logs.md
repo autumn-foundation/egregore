@@ -102,7 +102,9 @@ each event's backtrace as a structured, redaction-safe `frames` array on the
 `line`). File paths are normalized to a repository-relative form (or truncated
 from a recognized external-toolchain anchor such as `/rustc/` or `/registry/`),
 and every module/file text passes through the v1 redaction policy, so no
-absolute host path or username enters the graph. Frames are **non-identity** —
+absolute host path or username enters the graph. Any other path (absolute
+outside the `--repo-path` root, `C:/…`, a `..` escape, `~user/…`) is stored as
+the token `<PATH>`, keeping the frame's index, module and line. Frames are **non-identity** —
 they never change a signature's record ID — capped at 64 per signature, and
 absent when no backtrace parsed. They are the input `eg resolve-frames` binds to
 code-graph symbols (see [`resolve-frames.md`](resolve-frames.md)).

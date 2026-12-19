@@ -25,7 +25,7 @@ One JSON object per line. A blank line is skipped.
 | `revision` | string | no | A 40-hex commit id. Absent means unpinned. |
 | `name` | string | yes | 1 to 128 printable ASCII characters. zerg templates digits and hex runs to `<N>`. |
 | `code` | object | no | At most one of the two shapes below. Absent means no location. |
-| `code.path` | string | with `line` | A relative path, 1 to 256 characters, no `..`, no leading `/`. |
+| `code.path` | string | with `line` | A repository-relative path, 1 to 256 characters: no leading `/`, no drive letter (`C:/…`), no `.`, `..` or empty part, no leading `~`, no `\`. |
 | `code.line` | integer | with `path` | 1 or more. |
 | `code.function` | string | alone | 1 to 200 printable ASCII characters. |
 | `hour` | RFC 3339 | yes | Floored to the hour, UTC, spelled `YYYY-MM-DDTHH:00:00Z` only. Another spelling of the same hour is refused, because the hour is part of the bucket id. |
