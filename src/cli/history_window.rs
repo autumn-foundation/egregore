@@ -235,10 +235,12 @@ const API_EDGES: &[EdgeLabel] = &[
 const fn lane_classes(subcommand: &QuerySubcommand) -> Option<RecordClasses> {
     use QuerySubcommand as Q;
     match subcommand {
-        Q::Churn { .. } | Q::Coupling { .. } | Q::Ownership { .. } => Some(RecordClasses {
-            nodes: CHANGE_NODES,
-            edges: CHANGE_EDGES,
-        }),
+        Q::Churn { .. } | Q::Coupling { .. } | Q::HiddenCoupling { .. } | Q::Ownership { .. } => {
+            Some(RecordClasses {
+                nodes: CHANGE_NODES,
+                edges: CHANGE_EDGES,
+            })
+        }
         Q::Recency { .. } | Q::Lifeline { .. } | Q::Deltas { .. } | Q::CloneDivergence { .. } => {
             Some(RecordClasses {
                 nodes: SYMBOL_NODES,
