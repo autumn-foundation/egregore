@@ -174,12 +174,20 @@ A run:
    step that still fails ends the run, and the next run deepens on from
    the commits that the clone holds. So a link that drops a long transfer
    (`curl 56 Connection reset by peer`) still makes progress.
-2. Runs `eg scan-history --repo-id-override <repo>`. By default the whole
+2. Runs `eg scan-history --repo-id-override <repo> --first-parent`: only
+   the trunk replays, and a merge costs what it brought in (issue #651, see
+   [`scan-history.md`](scan-history.md#the-first-parent-walk---first-parent-issue-651)).
+   Every commit count of the feed (steps, `max_commits`, `total_commits`,
+   `replayed_commits`) counts first-parent commits. A frontier that an
+   older `eg serve` left from a topo-order replay cannot resume
+   (`history_walk_mismatch`), so its next step is a full first-parent
+   replay, and step 3 still sends only the lines that are new. By default the whole
    history replays, as `eg init` does, in steps of about
    `--feed-step-commits` commits along the first-parent chain. Each step
    replays the history at one commit, resumes from the step before, sends
    its new lines (step 3), and keeps its output as the frontier with its
-   tip in `<repo>.history.tip`. A run takes no new step once it has run for
+   tip in `<repo>.history.tip` (a large frontier replays in full instead;
+   see [Limits](#limits-issue-533)). A run takes no new step once it has run for
    `--feed-timeout-secs`, and the next run goes on from the last step. One
    that cannot resume (a force push) starts the steps again from the root.
    With a window
@@ -226,8 +234,16 @@ fails with `error_code`:
 - `feed_timed_out`: the child ran past `--feed-timeout-secs`.
 - `feed_failed`: anything else, such as a failed clone.
 
-A resume that hits a limit fails the run. It never falls back to a full
-replay, which would cost more. The memory cap reads `VmRSS` from
+A resume parses every record of its frontier, so its memory grows with
+the history so far: 1.29 GB of `littleguy` frontier took 6,986 MiB. A
+first-parent full replay holds one tree at a time, however long the
+history (2.5 GiB for all of `littleguy`'s 240 trunk commits). So a step
+resumes only when its frontier is at most 1/8 of `--feed-max-rss-mib`
+(512 MiB at the default), and replays in full otherwise. A resume that
+fails for any reason, a limit included, falls back to the full replay
+(issue #651). That bounds the memory of every step by one tree, at the
+cost of time on a large history: each step replays the trunk up to its
+commit. The memory cap reads `VmRSS` from
 `/proc/<pid>/status`, so it applies on Linux only; elsewhere only the time
 limit applies. A child that grows past the cap and ends between two checks
 is not caught.

@@ -8837,6 +8837,8 @@ mod tests {
             to_sha: None,
             oldest_commit_sha: "aaa".to_owned(),
             newest_commit_sha: "ccc".to_owned(),
+            // The walk (issue #651) survives the store round trip too.
+            first_parent: true,
         };
         let node = GraphRecord::node(
             node_id,
@@ -8879,6 +8881,8 @@ mod tests {
             tip_sha: "abc123".to_owned(),
             covered_commit_count: 11,
             tip_committed_at: "2026-01-11T00:00:00Z".to_owned(),
+            // The walk (issue #651) survives the store round trip too.
+            first_parent: true,
         };
         let node = GraphRecord::node(
             node_id,

@@ -354,7 +354,8 @@ pub const fn effective_max_commits(
 pub struct HistoryWindowStatus {
     /// The newest commits the run replayed.
     pub max_commits: u32,
-    /// The commits the default branch holds.
+    /// The commits of the first-parent chain of the default branch: the
+    /// commits that a feed replays (issue #651).
     pub total_commits: u64,
 }
 
@@ -364,7 +365,8 @@ pub struct HistoryWindowStatus {
 pub struct HistoryProgress {
     /// The commits that the store holds now.
     pub replayed_commits: u64,
-    /// The commits the default branch holds.
+    /// The commits of the first-parent chain of the default branch: the
+    /// commits that a feed replays (issue #651).
     pub total_commits: u64,
 }
 
@@ -817,6 +819,22 @@ fn commit_count(request: &CodeFeedRequest, clone: &Path) -> Result<u64, String> 
     commit_count_at(request, clone, "HEAD")
 }
 
+/// The commits of the first-parent chain of `rev` in `clone`: the commits
+/// that a feed replay of `rev` replays (issue #651).
+fn trunk_count_at(request: &CodeFeedRequest, clone: &Path, rev: &str) -> Result<u64, String> {
+    let count = run(
+        git(request)
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-list", "--first-parent", "--count", rev]),
+        "git rev-list",
+    )?;
+    count
+        .trim()
+        .parse()
+        .map_err(|error| format!("git rev-list: {error}"))
+}
+
 /// Runs `step` up to `tries` times, with `pause` between tries, and
 /// answers its first success or its last error.
 fn retried<T>(
@@ -1023,7 +1041,11 @@ fn scan_history(
         .arg(out)
         .arg("--repo-id-override")
         .arg(&request.repo)
-        .arg("--no-index");
+        .arg("--no-index")
+        // The trunk only: on a history of late merges from branches of an
+        // old trunk, a topo replay re-emits most of the tree at each merge
+        // and passes the memory cap (issue #651).
+        .arg("--first-parent");
     match replay {
         Replay::Full => {}
         Replay::Resume(frontier) => {
@@ -1050,7 +1072,7 @@ fn run_code_feed(
     let paths = FeedPaths::new(dir, slug);
 
     let head = sync_clone(request, &paths.clone, config.limits.step_commits)?;
-    let total_commits = commit_count(request, &paths.clone)?;
+    let total_commits = trunk_count_at(request, &paths.clone, "HEAD")?;
     // A stale output from a run that died must never pass for a new one.
     let _ = std::fs::remove_file(&paths.next);
     let window = max_commits
@@ -1181,7 +1203,7 @@ fn next_target(
     let (mut low, mut high) = (from, chain.len() - 1);
     while low < high {
         let middle = low + (high - low) / 2;
-        if commit_count_at(request, clone, &chain[middle])? >= goal {
+        if trunk_count_at(request, clone, &chain[middle])? >= goal {
             high = middle;
         } else {
             low = middle + 1;
@@ -1254,7 +1276,7 @@ fn replay_in_steps(
     }
     let step = u64::from(config.limits.step_commits.max(1));
     let mut covered = match &tip {
-        Some(tip) => commit_count_at(request, clone, tip)?,
+        Some(tip) => trunk_count_at(request, clone, tip)?,
         None => 0,
     };
     let mut sent = 0;
@@ -1274,7 +1296,7 @@ fn replay_in_steps(
         write_tip(paths, target)?;
         // The old frontier of a rewritten history served its one step.
         let _ = std::fs::remove_file(&paths.old);
-        covered = commit_count_at(request, clone, target)?;
+        covered = trunk_count_at(request, clone, target)?;
         steps += 1;
         if index + 1 == chain.len() {
             return Ok((sent, None));
@@ -1301,10 +1323,26 @@ fn write_tip(paths: &FeedPaths, commit: &str) -> Result<(), FeedFailure> {
         .map_err(|error| FeedFailure::from(format!("write tip: {error}")))
 }
 
+/// The bytes of memory that a resume takes per byte of its frontier, with
+/// room for the new commits. A resume parses every record of the frontier:
+/// 1.29 GB of littleguy frontier took 6,986 MiB, 5.4 times (issue #651).
+const RESUME_MEMORY_PER_FRONTIER_BYTE: u64 = 8;
+
+/// Whether a resume from a frontier of `frontier_bytes` fits under
+/// `max_rss_bytes`.
+const fn resume_fits(frontier_bytes: u64, max_rss_bytes: u64) -> bool {
+    frontier_bytes.saturating_mul(RESUME_MEMORY_PER_FRONTIER_BYTE) <= max_rss_bytes
+}
+
 /// Replays the history at the `HEAD` of the clone: a resume from the
-/// frontier when it has one, else a full replay. Sends the lines that
-/// `previous` lacks, and keeps the output as the frontier. Answers the
-/// records sent.
+/// frontier when it has one that fits under the memory cap, else a full
+/// replay. Sends the lines that `previous` lacks, and keeps the output as
+/// the frontier. Answers the records sent.
+///
+/// A resume costs memory with the whole history so far. A first-parent
+/// full replay holds one tree at a time, however long the history is
+/// (issue #651). So a large frontier replays in full, and a failed resume,
+/// a limit included, falls back to the full replay.
 fn resume_or_replay(
     config: &FeedConfig,
     request: &CodeFeedRequest,
@@ -1314,25 +1352,21 @@ fn resume_or_replay(
 ) -> Result<usize, FeedFailure> {
     let clone = &paths.clone;
     let _ = std::fs::remove_file(&paths.next);
-    let mut resumed = false;
-    if paths.frontier.is_file() {
-        match scan_history(
+    let fits = std::fs::metadata(&paths.frontier)
+        .is_ok_and(|frontier| resume_fits(frontier.len(), config.limits.max_rss_bytes));
+    // A rewritten history, a frontier of an older topo replay, or a limit
+    // fails the resume. A full replay is always right.
+    let resumed = fits
+        && scan_history(
             config,
             request,
             clone,
             &paths.next,
             Replay::Resume(&paths.frontier),
-        ) {
-            Ok(()) => resumed = true,
-            // A resume that hit a limit must not try the full replay,
-            // which costs more.
-            Err(failure) if failure.is_limit() => return Err(failure),
-            Err(_) => {}
-        }
-    }
+        )
+        .is_ok();
     if !resumed {
-        // A rewritten history cannot resume. A full replay is always
-        // right.
+        let _ = std::fs::remove_file(&paths.next);
         scan_history(config, request, clone, &paths.next, Replay::Full)?;
     }
     if resumed && !paths.next.is_file() {
@@ -1571,6 +1605,19 @@ mod tests {
             std::fs::read_to_string(&delta).expect("read"),
             new_lines("", "a\nb\nc\n\nd\n").join("\n") + "\n"
         );
+    }
+
+    #[test]
+    fn a_resume_runs_only_when_its_frontier_fits_under_the_memory_cap() {
+        // A resume parses every frontier record: 1.29 GB of littleguy
+        // frontier took 6,986 MiB (issue #651). The default cap of 4096 MiB
+        // takes a frontier of up to 512 MiB.
+        let cap = DEFAULT_FEED_MAX_RSS_MIB * 1024 * 1024;
+        assert!(resume_fits(0, cap));
+        assert!(resume_fits(512 * 1024 * 1024, cap));
+        assert!(!resume_fits(512 * 1024 * 1024 + 1, cap));
+        assert!(!resume_fits(1_290_000_000, cap));
+        assert!(!resume_fits(u64::MAX, cap), "no overflow");
     }
 
     #[test]

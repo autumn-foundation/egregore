@@ -90,6 +90,7 @@ mod head_anchor_versions_558;
 mod head_anchored_span_529;
 mod history;
 mod history_deltas;
+mod history_first_parent;
 mod history_head_view;
 
 mod clone_divergence;

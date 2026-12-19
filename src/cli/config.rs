@@ -121,6 +121,8 @@ pub(crate) struct ResolvedScanArgs {
     pub from_rev: Option<String>,
     /// Effective `scan-history --to` (issue #256).
     pub to_rev: Option<String>,
+    /// Effective `scan-history --first-parent` (issue #651).
+    pub first_parent: bool,
     /// Effective `--no-index`: when `false` (the default), `scan` /
     /// `scan-history` build the `<out>.idx` sidecar after writing the graph
     /// (issue #447 producer-side auto-build). Internal callers whose graph
@@ -151,6 +153,7 @@ pub(crate) fn resolve_scan_args(
         since: None,
         from_rev: None,
         to_rev: None,
+        first_parent: false,
         no_index: false,
     }
 }
