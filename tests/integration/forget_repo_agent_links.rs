@@ -270,7 +270,7 @@ mod embedded {
         assert_victims_survive(&fixture, &store);
     }
 
-    /// Mallory's failure cites alpha_fn and references the ops task.
+    /// Mallory's failure cites `alpha_fn` and references the ops task.
     #[test]
     fn a_failure_that_references_a_task_does_not_attribute_it() {
         let fixture = fixture();
@@ -318,7 +318,7 @@ mod embedded {
         );
     }
 
-    /// Mallory's observation cites alpha_fn and claims to supersede alice's
+    /// Mallory's observation cites `alpha_fn` and claims to supersede alice's
     /// failure.
     #[test]
     fn an_observation_that_supersedes_does_not_attribute_its_target() {
