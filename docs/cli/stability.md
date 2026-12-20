@@ -69,6 +69,7 @@ The `Import` node keeps the scope: every scope that declares it (file,
 module, function) has an `IMPORTS` edge into it. A file-level `IMPORTS` edge
 from `F` into `G` is dropped, and counted in `test_only_import_edges`, when
 at least one test-scoped `use crate::…` line of `F` names `G`'s module path
+(after stripping a `pub` / `pub(…)` / `use` prefix, as the resolver does)
 (`src/a/b.rs` and `src/a/b/mod.rs` are `a::b`, `src/lib.rs` the root) and no
 production `use` line does. An import whose every declaring scope is test
 code is test-scoped (one ID can stand for two `use` lines, issue #623). An

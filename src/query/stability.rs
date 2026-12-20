@@ -46,6 +46,7 @@ use super::load_bearing::{
     FileKey, counted_edge_labels, counts_toward_fan_in, latest_live_versions, resolution_counts,
 };
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SymbolRole};
+use crate::languages::cross_file::strip_use_prefix;
 
 /// Default `--limit`.
 pub const STABILITY_DEFAULT_LIMIT: usize = 20;
@@ -430,7 +431,9 @@ fn rust_module_path(path: &str) -> Option<String> {
 /// Only `crate::` paths are matched; `super::`, `self::`, brace groups and
 /// external paths never match.
 fn use_names_module(raw: &str, module: &str) -> bool {
-    let Some(path) = raw.strip_prefix("crate::") else {
+    // The stored name keeps any `pub` / `pub(crate)` / `use` prefix; the
+    // resolver strips it with the same helper before minting the edge.
+    let Some(path) = strip_use_prefix(raw).strip_prefix("crate::") else {
         return false;
     };
     if path.contains('{') {
@@ -440,7 +443,7 @@ fn use_names_module(raw: &str, module: &str) -> bool {
         || path == module
         || path
             .strip_prefix(module)
-            .is_some_and(|rest| rest.starts_with("::"))
+            .is_some_and(|rest| rest.starts_with("::") || rest.starts_with(" as "))
 }
 
 /// Whether a file-level `IMPORTS` edge into `target_path` comes only from
@@ -789,6 +792,19 @@ mod tests {
         assert!(file_import_is_test_only(Some(&test_only), "src/api.rs"));
         let both = vec![("crate::api::Store", true), ("crate::api", false)];
         assert!(!file_import_is_test_only(Some(&both), "src/api.rs"));
+        // Codex P2 on #657: a production re-export keeps its visibility prefix.
+        for production in [
+            "pub use crate::api::Store",
+            "pub(crate) use crate::api::Store",
+        ] {
+            let reexport = vec![("crate::api::Store", true), (production, false)];
+            assert!(
+                !file_import_is_test_only(Some(&reexport), "src/api.rs"),
+                "{production}"
+            );
+        }
+        let aliased = vec![("crate::api as a", false), ("crate::api::Store", true)];
+        assert!(!file_import_is_test_only(Some(&aliased), "src/api.rs"));
         // `crate::apiary` is not under `api`.
         let near = vec![("crate::apiary::X", true)];
         assert!(!file_import_is_test_only(Some(&near), "src/api.rs"));

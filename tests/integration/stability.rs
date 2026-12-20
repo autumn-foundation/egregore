@@ -626,7 +626,7 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
     .unwrap();
     std::fs::write(
         root.join("src/lib.rs"),
-        "pub mod api;\npub mod prod;\npub mod user;\n",
+        "pub mod api;\npub mod prod;\npub mod user;\npub mod facade;\n",
     )
     .unwrap();
     std::fs::write(
@@ -642,6 +642,13 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
     std::fs::write(
         root.join("src/user.rs"),
         "use crate::api::Store;\n\npub fn read(s: &dyn Store) -> i32 {\n    s.get()\n}\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n",
+    )
+    .unwrap();
+    // Codex P2 on #657: a production `pub use` re-export plus a test `use`
+    // of the same path is production coupling.
+    std::fs::write(
+        root.join("src/facade.rs"),
+        "pub use crate::api::Store;\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n",
     )
     .unwrap();
     let records = aletheia_egregore::scan_repository_at_with_override(
@@ -660,6 +667,8 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
         user.fan_out_files >= 1,
         "production import dropped: {user:?}"
     );
+    let facade = row(&answer, "src/facade.rs");
+    assert_eq!(facade.fan_out_files, 1, "re-export dropped: {facade:?}");
     assert_eq!(answer.test_only_import_edges, 1, "{answer:?}");
 
     let mut with_tests = opts(StabilitySort::Distance);
