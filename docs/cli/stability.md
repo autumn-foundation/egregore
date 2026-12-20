@@ -62,6 +62,19 @@ test-role node (a `#[cfg(test)]` function or type inside a production file)
 is neither an edge source nor a counted type. A unit test that calls a module
 must not make that module look stable. `--include-tests` counts all of it.
 
+One edge needs recovery: the extractor mints a resolved file-level `IMPORTS`
+edge with the importing **File** as its source, so a `use` inside an inline
+`#[cfg(test)] mod tests` reaches the edge with the production file's role.
+The `Import` node keeps the scope: every scope that declares it (file,
+module, function) has an `IMPORTS` edge into it. A file-level `IMPORTS` edge
+from `F` into `G` is dropped, and counted in `test_only_import_edges`, when
+at least one test-scoped `use crate::…` line of `F` names `G`'s module path
+(`src/a/b.rs` and `src/a/b/mod.rs` are `a::b`, `src/lib.rs` the root) and no
+production `use` line does. An import whose every declaring scope is test
+code is test-scoped (one ID can stand for two `use` lines, issue #623). An
+import that cannot be matched (`super::`, `self::`, a brace group, an alias,
+a path without a `src/` root) never drops an edge.
+
 ## SDP violations
 
 For every pair `from -> to` of files with at least one counted edge, where
@@ -111,7 +124,7 @@ JSON (default) is one line:
  "tie_break":"fan_in_files descending, then repo_relative_path","limit":20,
  "total_file_count":7,"returned_file_count":7,"truncated":false,
  "zone_distance_permille":500,"zone_counts":{"pain":2,"uselessness":0,"main_sequence":4,"isolated":1},
- "include_tests":false,"excluded_test_files":1,"skipped_unresolved_edges":1,
+ "include_tests":false,"excluded_test_files":1,"test_only_import_edges":0,"skipped_unresolved_edges":1,
  "counted_edge_labels":["CALLS","CONSTRUCTS","IMPLEMENTS","IMPORTS","MENTIONS","REFERENCES","REGISTERS_ROUTE"],
  "abstract_symbol_kinds":["interface","trait"],"concrete_symbol_kinds":["class","enum","struct","union"],
  "disclaimer":"...","files":[{"rank":1,"repo_relative_path":"src/model.rs",
@@ -147,6 +160,10 @@ the terminal.
 - Abstractness reads `symbol_kind` only. Python abstract base classes and
   TypeScript `abstract class` are stored as `class` and count as concrete;
   a Rust file of generic functions over trait bounds counts as concrete.
+- The test-only `use` recovery matches `crate::` paths by module path only:
+  a test import written as `super::…` or inside a brace group still counts,
+  and an out-of-line `#[cfg(test)] mod tests;` file counts unless the
+  extractor stamped it `test`.
 - Coupling sees only edges the extractors emit and resolve. Python,
   TypeScript and Go resolve fewer cross-file edges than Rust, so their files
   read more isolated. A wrongly resolved edge shows up as a coupling, and

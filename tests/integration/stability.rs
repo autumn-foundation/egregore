@@ -610,3 +610,61 @@ fn cli_data_dir_matches_graph_answer() {
         "--graph and --data-dir must agree byte for byte"
     );
 }
+
+/// Codex P2 on #657: a `use` inside an inline `#[cfg(test)] mod tests` mints
+/// a file-level `IMPORTS` edge whose source is the production **File**. By
+/// default it must not count; a production `use` of the same module must.
+#[test]
+fn real_scan_drops_a_test_only_inline_import_by_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"sttm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod api;\npub mod prod;\npub mod user;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/api.rs"),
+        "pub trait Store {\n    fn get(&self) -> i32;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/prod.rs"),
+        "pub fn work() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n\n    #[test]\n    fn t() {\n        let _ = super::work();\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/user.rs"),
+        "use crate::api::Store;\n\npub fn read(s: &dyn Store) -> i32 {\n    s.get()\n}\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n",
+    )
+    .unwrap();
+    let records = aletheia_egregore::scan_repository_at_with_override(
+        root,
+        "2026-12-20T00:00:00Z",
+        Some("st-tm"),
+    )
+    .expect("scan")
+    .into_records();
+
+    let answer = run_with(&records, &opts(StabilitySort::Distance));
+    let prod = row(&answer, "src/prod.rs");
+    assert_eq!(prod.fan_out_files, 0, "test-only import counted: {prod:?}");
+    let user = row(&answer, "src/user.rs");
+    assert!(
+        user.fan_out_files >= 1,
+        "production import dropped: {user:?}"
+    );
+    assert_eq!(answer.test_only_import_edges, 1, "{answer:?}");
+
+    let mut with_tests = opts(StabilitySort::Distance);
+    with_tests.include_tests = true;
+    let answer = run_with(&records, &with_tests);
+    assert_eq!(row(&answer, "src/prod.rs").fan_out_files, 1);
+    assert_eq!(answer.test_only_import_edges, 0);
+}
