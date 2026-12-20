@@ -411,14 +411,18 @@ fn rust_imports_by_file<'r>(
     by_file
 }
 
+/// Splits a path at its last `src/` crate root: (`crates/x/`, `a/b.rs`) for
+/// `crates/x/src/a/b.rs`, (``, `a.rs`) for `src/a.rs`.
+fn split_src_root(path: &str) -> Option<(&str, &str)> {
+    path.rsplit_once("/src/")
+        .or_else(|| path.strip_prefix("src/").map(|rest| ("", rest)))
+}
+
 /// The `crate::`-relative module path of a Rust source file, when its path
 /// has a `src/` crate root: `src/a/b.rs` and `src/a/b/mod.rs` are `a::b`,
 /// `src/lib.rs` and `src/main.rs` are the root (empty).
 fn rust_module_path(path: &str) -> Option<String> {
-    let rest = path
-        .rsplit_once("/src/")
-        .map(|(_, rest)| rest)
-        .or_else(|| path.strip_prefix("src/"))?;
+    let (_, rest) = split_src_root(path)?;
     let stem = rest.strip_suffix(".rs")?;
     let stem = stem.strip_suffix("/mod").unwrap_or(stem);
     if stem == "lib" || stem == "main" {
@@ -468,10 +472,23 @@ fn use_names_module(raw: &str, module: &[&str]) -> UseMatch {
 /// Whether a file-level `IMPORTS` edge into `target_path` comes only from
 /// test-scoped `use` declarations: at least one test-scoped import
 /// definitely names the target module and no production import definitely
-/// or possibly does. Without a `src/` root the edge always counts: a
+/// or possibly does. Across crate roots, or without a `src/` root, the
+/// edge always counts: a
 /// dependency is never dropped on a guess.
-fn file_import_is_test_only(imports: Option<&Vec<ScopedImport<'_>>>, target_path: &str) -> bool {
-    let (Some(imports), Some(module)) = (imports, rust_module_path(target_path)) else {
+fn file_import_is_test_only(
+    imports: Option<&Vec<ScopedImport<'_>>>,
+    source_path: &str,
+    target_path: &str,
+) -> bool {
+    // `crate::` names the importer's own crate, so a test import can only
+    // explain an edge into the same crate root (Codex P2 on #657, round 4:
+    // two workspace crates can both hold `src/api.rs`).
+    let same_crate = matches!(
+        (split_src_root(source_path), split_src_root(target_path)),
+        (Some((a, _)), Some((b, _))) if a == b
+    );
+    let (true, Some(imports), Some(module)) = (same_crate, imports, rust_module_path(target_path))
+    else {
         return false;
     };
     let module: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
@@ -607,7 +624,7 @@ pub fn stability_files(
                     ..
                 }
             )
-            && file_import_is_test_only(imports.get(&from), to.1)
+            && file_import_is_test_only(imports.get(&from), from.1, to.1)
         {
             test_only_import_edges += 1;
             continue;
@@ -808,9 +825,17 @@ mod tests {
     #[test]
     fn test_only_import_needs_a_test_match_and_no_production_match() {
         let test_only = vec![("crate::api::Store", true), ("std::fmt", false)];
-        assert!(file_import_is_test_only(Some(&test_only), "src/api.rs"));
+        assert!(file_import_is_test_only(
+            Some(&test_only),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
         let both = vec![("crate::api::Store", true), ("crate::api", false)];
-        assert!(!file_import_is_test_only(Some(&both), "src/api.rs"));
+        assert!(!file_import_is_test_only(
+            Some(&both),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
         // Codex P2 on #657: a production re-export keeps its visibility prefix.
         for production in [
             "pub use crate::api::Store",
@@ -818,18 +843,30 @@ mod tests {
         ] {
             let reexport = vec![("crate::api::Store", true), (production, false)];
             assert!(
-                !file_import_is_test_only(Some(&reexport), "src/api.rs"),
+                !file_import_is_test_only(Some(&reexport), "src/prod.rs", "src/api.rs"),
                 "{production}"
             );
         }
         let aliased = vec![("crate::api as a", false), ("crate::api::Store", true)];
-        assert!(!file_import_is_test_only(Some(&aliased), "src/api.rs"));
+        assert!(!file_import_is_test_only(
+            Some(&aliased),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
         // `crate::apiary` is not under `api`.
         let near = vec![("crate::apiary::X", true)];
-        assert!(!file_import_is_test_only(Some(&near), "src/api.rs"));
+        assert!(!file_import_is_test_only(
+            Some(&near),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
         // A test import the lane cannot resolve never drops the edge.
         let unresolved = vec![("super::api::Store", true), ("crate::{api::Store}", true)];
-        assert!(!file_import_is_test_only(Some(&unresolved), "src/api.rs"));
+        assert!(!file_import_is_test_only(
+            Some(&unresolved),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
         // Codex P2 on #657 (round 3): a production group, crate-root group
         // or super:: import may name the module, so the edge stays.
         for production in [
@@ -840,17 +877,25 @@ mod tests {
         ] {
             let mixed = vec![("crate::api::Store", true), (production, false)];
             assert!(
-                !file_import_is_test_only(Some(&mixed), "src/api.rs"),
+                !file_import_is_test_only(Some(&mixed), "src/prod.rs", "src/api.rs"),
                 "{production}"
             );
         }
         // A production group under another module does not.
         let elsewhere = vec![("crate::api::Store", true), ("crate::other::{X}", false)];
-        assert!(file_import_is_test_only(Some(&elsewhere), "src/api.rs"));
+        assert!(file_import_is_test_only(
+            Some(&elsewhere),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
         // A test group import of the module counts as a test match.
         let grouped_test = vec![("crate::api::{Store, Row}", true)];
-        assert!(file_import_is_test_only(Some(&grouped_test), "src/api.rs"));
-        assert!(!file_import_is_test_only(None, "src/api.rs"));
+        assert!(file_import_is_test_only(
+            Some(&grouped_test),
+            "src/prod.rs",
+            "src/api.rs"
+        ));
+        assert!(!file_import_is_test_only(None, "src/prod.rs", "src/api.rs"));
     }
 
     #[test]

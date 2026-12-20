@@ -77,8 +77,10 @@ production group or crate-root group that is a prefix of `G`'s module
 (`crate::{api::Store}`), or any production `super::` / `self::` path, may
 name `G` and keeps the edge. An import is test-scoped only when every scope
 that declares it is test code (one ID can stand for two `use` lines, issue
-#623). A test import that cannot be resolved this way, or a target without a
-`src/` root, never drops an edge.
+#623). A test import that cannot be resolved this way, a target without a `src/`
+root, or a target under another crate root (`crate::` names the importer's
+own crate; two workspace crates can both hold `src/api.rs`) never drops an
+edge.
 
 ## SDP violations
 
