@@ -128,6 +128,7 @@ mod scan_logs;
 mod schema;
 mod schema_constraints;
 pub(crate) mod semantic;
+mod stability;
 mod subsystem;
 mod symbols;
 mod task;
@@ -279,6 +280,7 @@ pub(crate) use schema::*;
 pub(crate) use schema_constraints::*;
 #[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 pub(crate) use semantic::*;
+pub(crate) use stability::*;
 pub(crate) use subsystem::*;
 pub(crate) use symbols::*;
 pub(crate) use task::*;
@@ -2565,6 +2567,57 @@ pub(crate) enum QuerySubcommand {
         /// Dependent files listed per row (0..=50).
         #[arg(long, default_value_t = query::LOAD_BEARING_DEFAULT_DEPENDENTS_PER_ROW)]
         dependents_per_row: usize,
+        /// Force the HEAD-anchored view (the default over a scan-history
+        /// store; mutually exclusive with --all-history).
+        #[arg(long)]
+        at_head: bool,
+        /// Read the union of every commit snapshot.
+        #[arg(long)]
+        all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Martin's package metrics per file: instability `I = Ce / (Ca + Ce)`
+    /// from distinct cross-file code-dependency edges (the same labels and
+    /// resolution rule as `load-bearing`), abstractness `A` from the share of
+    /// trait / interface types among the file's types, distance from the main
+    /// sequence `D = |A + I - 1|` and a zone (`pain`, `uselessness`,
+    /// `main_sequence`, `isolated`). Also lists Stable Dependencies Principle
+    /// violations: dependencies from a more stable file onto a less stable
+    /// one, largest gap first. Test code is left out unless `--include-tests`.
+    /// HEAD-anchored by default over a scan-history store. Rows are leads,
+    /// never proof. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/stability.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound or conflicting corpus
+    /// flags; 2 no live `File` node in scope (`no_match`).
+    Stability {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict files to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Ranking key.
+        #[arg(long, value_enum, default_value_t = StabilityBy::Distance)]
+        by: StabilityBy,
+        /// Maximum ranked files (1..=500; the answer states whether it was truncated).
+        #[arg(long, default_value_t = query::STABILITY_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Maximum SDP violations listed (0..=500; all are still counted).
+        #[arg(long, default_value_t = query::STABILITY_DEFAULT_VIOLATIONS_LIMIT)]
+        violations_limit: usize,
+        /// Distance from the main sequence, in per-mille (1..=1000), at or
+        /// past which a file is placed in the zone of pain or uselessness.
+        #[arg(long, default_value_t = query::STABILITY_DEFAULT_ZONE_DISTANCE)]
+        zone_distance: u32,
+        /// Count test code as files, edge sources and types.
+        #[arg(long)]
+        include_tests: bool,
         /// Force the HEAD-anchored view (the default over a scan-history
         /// store; mutually exclusive with --all-history).
         #[arg(long)]
@@ -9630,6 +9683,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         Q::At { at, .. } => at.is_none(),
         Q::Symbols { all_history, .. }
         | Q::LoadBearing { all_history, .. }
+        | Q::Stability { all_history, .. }
         | Q::Context { all_history, .. }
         | Q::Subsystem { all_history, .. }
         | Q::Cycles { all_history, .. }
@@ -10686,6 +10740,32 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 dependents_per_row,
             };
             query_load_bearing_cmd(&records, &index, &options, at_head, all_history, format)
+        }
+        QuerySubcommand::Stability {
+            graph,
+            data_dir,
+            repo,
+            by,
+            limit,
+            violations_limit,
+            zone_distance,
+            include_tests,
+            at_head,
+            all_history,
+            format,
+        } => {
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::StabilityOptions {
+                repo_scope: selected.as_deref(),
+                by: by.into(),
+                limit,
+                violations_limit,
+                zone_distance_permille: zone_distance,
+                include_tests,
+            };
+            query_stability_cmd(&records, &index, &options, at_head, all_history, format)
         }
         QuerySubcommand::NearClones {
             graph,
