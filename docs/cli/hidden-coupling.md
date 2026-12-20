@@ -98,7 +98,7 @@ Every row is byte-identical across runs and record orders.
 | Out-of-range bound | `1` | `{"ok":false,"error":{"code":"invalid_limit","flag":...}}` |
 | Unknown or ambiguous `--repo` | `1` | stderr diagnostic |
 | No `Commit` node in scope | `2` | `{"ok":false,"error":{"code":"no_history",...}}` |
-| No live `File` node in scope at HEAD | `2` | `{"ok":false,"error":{"code":"no_match",...}}` |
+| No live `File` node in scope at HEAD (under `--repo` and `--under`) | `2` | `{"ok":false,"error":{"code":"no_match",...}}` |
 
 An empty answer always carries one diagnostic: `no_co_changing_pair` (no
 pair reached `--min-support`) or `every_co_changing_pair_is_linked` (pairs

@@ -350,7 +350,8 @@ struct PairTally<'r> {
 /// # Errors
 ///
 /// [`HiddenCouplingError::NoHistory`] with no `Commit` node in scope;
-/// [`HiddenCouplingError::NoMatch`] with no live `File` node in scope at HEAD.
+/// [`HiddenCouplingError::NoMatch`] with no live `File` node in scope at HEAD
+/// (within `repo_scope` and, when set, at or under `under`).
 #[allow(clippy::too_many_lines)]
 pub fn hidden_coupling(
     history: &[GraphRecord],
@@ -525,7 +526,10 @@ pub fn hidden_coupling(
                 .or_insert(id.as_str());
         }
     }
-    if live_files.is_empty() {
+    // `--under` is part of the scope: a prefix naming no live file is
+    // `no_match`, never an empty answer claiming no pair co-changed.
+    let in_under = |path: &str| options.under.is_none_or(|p| path_is_under_prefix(path, p));
+    if !live_files.keys().any(|key| in_under(key.1)) {
         return Err(HiddenCouplingError::NoMatch);
     }
     let mut links: BTreeMap<(FileKey<'_>, FileKey<'_>), BTreeSet<&'static str>> = BTreeMap::new();
@@ -564,11 +568,7 @@ pub fn hidden_coupling(
     }
 
     // ── join ─────────────────────────────────────────────────────────────────
-    let under_ok = |key: &FileKey<'_>| {
-        options
-            .under
-            .is_none_or(|prefix| path_is_under_prefix(key.1, prefix))
-    };
+    let under_ok = |key: &FileKey<'_>| in_under(key.1);
     let mut co_changing_pair_count = 0usize;
     let mut linked_pair_count = 0usize;
     let mut retired_pair_count = 0usize;
