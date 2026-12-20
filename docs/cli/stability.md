@@ -171,6 +171,9 @@ the terminal.
   a test import written as `super::…` or as a crate-root group still counts,
   and an out-of-line `#[cfg(test)] mod tests;` file counts unless the
   extractor stamped it `test`.
+  It derives a target's module path from its filename, so a `#[path]`
+  override that renames a module can mislead it (issue #659 proposes
+  carrying the scope on the edge at extraction instead).
 - Coupling sees only edges the extractors emit and resolve. Python,
   TypeScript and Go resolve fewer cross-file edges than Rust, so their files
   read more isolated. A wrongly resolved edge shows up as a coupling, and
