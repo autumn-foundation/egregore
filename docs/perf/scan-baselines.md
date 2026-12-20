@@ -530,3 +530,20 @@ Left on pydantic: `secret_anchors` itself is 2.5% (dense `_`, `=` and `-`
 hits in snake-case Python), and the env and email detectors still run over
 the large File-node texts that hold one real anchor (an `X_Y=` or `a@b`
 somewhere in the file).
+
+## Go: comment and literal exclusion in the same-file reference pass (2026-12-20)
+
+First Go profile: `eg scan` over caddy (`caddyserver/caddy` `e3716ae1`, 429
+`.go` files, 140k lines), trunk `3098485`, release build with line tables.
+Parsing is about half of all instructions (inherent). The largest piece of
+extraction that is not parsing is `common::reference_text`: **10.5%** of all
+instructions on caddy (4.0% on ripgrep). Every function and method body is
+walked node by node, punctuation included, only to find the few comment and
+string/rune literal nodes whose text the reference pass must blank out.
+
+### Before (trunk `3098485`)
+
+| Workload | Ir | allocs (DHAT blocks) | reference_text (incl.) | masked graph sha256 |
+|---|---|---|---|---|
+| caddy (Go) | 7,907,941,178 | 2,317,743 | 829,544,573 (10.49%) | `229754c0…c50f51fa3e9a50c3db84536abf` |
+| ripgrep (Rust) | 7,474,424,186 | | 300,894,644 (4.03%) | `eb2a7daf…5d03b937` |

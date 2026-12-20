@@ -23,6 +23,7 @@
 #   ripgrep     https://github.com/BurntSushi/ripgrep  3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
 #   serde_json  https://github.com/serde-rs/json       fb0e0849a5f39efdf2847519d762fd130ec9f290
 #   pydantic    https://github.com/pydantic/pydantic    779f9c03144d2732b0d7ec792b6a6507525ae098  (Python)
+#   caddy       https://github.com/caddyserver/caddy    e3716ae16d2b12a0a797f2d40e5e0d1b2411dc9f  (Go)
 #
 # Build the binary with line tables so callgrind_annotate can attribute cost:
 #   CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
