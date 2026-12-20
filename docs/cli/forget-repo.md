@@ -109,6 +109,17 @@ pinned `--transaction-time`.
    reached from exactly ONE repository is attributed to it; the walk never
    expands through another repository's seed node, so ownership never bleeds
    across repositories.
+   - **An agent's link never attributes its target.** A record in the
+     `agent_memory` domain (an observation, failure, decision or board post)
+     is reached from what it cites, so it is evicted with the repository it
+     cites. But the walk never goes on from it to a record it names with
+     `FAILED_ON`, `REFERENCES_TASK`, `SUPERSEDES`, `CONTRADICTS`,
+     `VALIDATED_BY` or `RELATES_TO`: any agent can write such a link, and the
+     named record (another agent's failure, a task no repository owns) is not
+     the repository's. Only the agent's own output, `PRODUCED_PATCH` and
+     `PRODUCED_EVIDENCE`, which importers mint for the same session, is
+     attributed through it. A record reached only that way stays
+     `unattributable`. Records of every other domain keep the undirected walk.
 3. Each attributed content record is tombstoned; the containment edges from the
    repository to its evicted content are tombstoned too.
 

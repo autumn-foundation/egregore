@@ -607,20 +607,45 @@ fn evidence_adjacency<'a>(
             ..
         } = record
             && is_evidence_edge(*label)
-            && node_records.contains_key(source.as_str())
+            && let Some(&source_record) = node_records.get(source.as_str())
             && node_records.contains_key(target.as_str())
         {
-            adjacency
-                .entry(source.as_str())
-                .or_default()
-                .push(target.as_str());
+            // A record that cites an owned record is about it, so attribution
+            // always flows from the target back to the citing source.
             adjacency
                 .entry(target.as_str())
                 .or_default()
                 .push(source.as_str());
+            if attributes_its_target(source_record, *label) {
+                adjacency
+                    .entry(source.as_str())
+                    .or_default()
+                    .push(target.as_str());
+            }
         }
     }
     adjacency
+}
+
+/// Whether an evidence edge from `source` hands the source's repository on to
+/// the edge's target.
+///
+/// An agent-authored source (the `agent_memory` domain) is an agent's claim,
+/// and any agent can write one: a `FAILED_ON` / `REFERENCES_TASK` /
+/// `SUPERSEDES` / `VALIDATED_BY` link names a record the agent did not write.
+/// So the claim is attributed to the repository it cites, but it never
+/// attributes its target, or one agent could make the eviction of a repository
+/// tombstone another agent's records and project records that no repository
+/// owns. The one exception is the agent's own output, `PRODUCED_PATCH` /
+/// `PRODUCED_EVIDENCE`: importers mint those links to the patch or command run
+/// of the same session, and no agent write tool can name another target.
+/// Records of every other domain keep the undirected walk.
+fn attributes_its_target(source: &GraphRecord, label: EdgeLabel) -> bool {
+    record_domain(source) != "agent_memory"
+        || matches!(
+            label,
+            EdgeLabel::ProducedPatch | EdgeLabel::ProducedEvidence
+        )
 }
 
 /// Walks the evidence subgraph from each repository's seed set, mapping each
@@ -1136,6 +1161,87 @@ mod tests {
         let (tid, ver) = eviction_tombstone_id(repo);
         assert!(tid.starts_with("codegraph:v6:"));
         assert_eq!(ver, 6);
+    }
+
+    fn domain_node(id: &str, kind: NodeKind, domain: &str) -> GraphRecord {
+        let version = match domain {
+            "project" => crate::ir::PROJECT_SCHEMA_VERSION,
+            _ => crate::ir::AGENT_MEMORY_SCHEMA_VERSION,
+        };
+        GraphRecord::node(id.to_owned(), kind, None, None, None, id.to_owned())
+            .with_domain(domain, version)
+    }
+
+    /// An agent-authored claim is reached from what it cites, but it never
+    /// hands a repository on to a record it merely names, unless that record
+    /// is its own produced output.
+    #[test]
+    fn an_agent_claim_attributes_only_its_produced_output() {
+        let symbol = stable_id(&["node", "symbol", "alpha"]);
+        let failure = agent_memory_stable_id(&["node", "failure", "mallory"]);
+        let task = "project:v1:task".to_owned();
+        let patch = agent_memory_stable_id(&["node", "patch", "mallory"]);
+        let symbol_node = GraphRecord::node(
+            symbol.clone(),
+            NodeKind::Symbol,
+            None,
+            None,
+            None,
+            "alpha".to_owned(),
+        );
+        let failure_node = domain_node(&failure, NodeKind::Failure, "agent_memory");
+        let task_node = domain_node(&task, NodeKind::Task, "project");
+        let patch_node = domain_node(&patch, NodeKind::PatchArtifact, "agent_memory");
+        let edges = [
+            GraphRecord::edge(
+                EdgeLabel::FailedOn,
+                failure.clone(),
+                symbol.clone(),
+                None,
+                String::new(),
+            ),
+            GraphRecord::edge(
+                EdgeLabel::ReferencesTask,
+                failure.clone(),
+                task.clone(),
+                None,
+                String::new(),
+            ),
+            GraphRecord::edge(
+                EdgeLabel::ProducedPatch,
+                failure.clone(),
+                patch.clone(),
+                None,
+                String::new(),
+            ),
+            GraphRecord::edge(
+                EdgeLabel::TouchesFile,
+                task.clone(),
+                symbol.clone(),
+                None,
+                String::new(),
+            ),
+        ];
+        let nodes: BTreeMap<&str, &GraphRecord> = [
+            (symbol.as_str(), &symbol_node),
+            (failure.as_str(), &failure_node),
+            (task.as_str(), &task_node),
+            (patch.as_str(), &patch_node),
+        ]
+        .into_iter()
+        .collect();
+        let edge_map: BTreeMap<&str, &GraphRecord> =
+            edges.iter().map(|edge| (edge.id(), edge)).collect();
+        let adjacency = evidence_adjacency(&nodes, &edge_map);
+        let from = |id: &str| adjacency.get(id).cloned().unwrap_or_default();
+
+        // The claim is reached from the symbol it cites.
+        assert!(from(&symbol).contains(&failure.as_str()));
+        // It reaches its produced patch, never the task it names.
+        assert_eq!(from(&failure), vec![patch.as_str()]);
+        // A project record keeps the undirected walk in both directions.
+        assert!(from(&task).contains(&symbol.as_str()));
+        assert!(from(&symbol).contains(&task.as_str()));
     }
 
     #[test]

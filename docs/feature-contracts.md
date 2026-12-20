@@ -1992,7 +1992,9 @@ repository id, deterministic id in a namespace distinct from #231) plus one doma
 tombstone per attributed record. Attribution SEEDS from `RepositoryIndex` (code containment,
 `SemanticDrift`, log `repository_id` #362) then EXTENDS by an undirected walk over the
 cross-domain evidence subgraph (exhaustive `EdgeLabel` match, no wildcard — the #247 completeness
-invariant): a record reached from exactly one repo is attributed; reached from ≥2 is SHARED and
+invariant), except that an agent-authored (`agent_memory`) source never hands its repository on to
+the record it names (only to its own `PRODUCED_PATCH` / `PRODUCED_EVIDENCE` output), so one agent's
+link cannot make an eviction tombstone another agent's records or an unowned task: a record reached from exactly one repo is attributed; reached from ≥2 is SHARED and
 NEVER evicted (`shared_cross_repo`); with no derivable attribution it is REPORTED under
 `unattributable` and NEVER evicted (legacy `log:v2:` empty `repository_id`, orphan artifact); a
 SURVIVING record citing an evicted handle is KEPT with its dangling link reported under
