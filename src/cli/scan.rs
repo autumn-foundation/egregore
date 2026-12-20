@@ -225,6 +225,7 @@ pub(crate) fn scan_history(
         repo_path,
         args.repo_id_override.as_deref(),
         &window,
+        crate::history::HistoryWalk::from_first_parent(args.first_parent),
         args.raw_literals,
         out,
         crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
@@ -269,6 +270,57 @@ fn scan_history_resumed(
     args: &ResolvedScanArgs,
     frontier_path: &Path,
 ) -> Result<()> {
+    let walk = crate::history::HistoryWalk::from_first_parent(args.first_parent);
+    // Issue #651: stream the frontier, so the resume holds a few fields
+    // per frontier record instead of every record. It writes the bytes of
+    // the in-memory resume below, which takes over only for a frontier the
+    // stream cannot resume exactly.
+    match crate::history::write_resumed_history_jsonl(
+        repo_path,
+        args.repo_id_override.as_deref(),
+        frontier_path,
+        walk,
+        args.raw_literals,
+        out,
+        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
+    ) {
+        Ok(crate::history::StreamedResume::Resumed { processed, skipped }) => {
+            if processed > 0 {
+                auto_build_sidecar_index_unless(out, args.no_index);
+            }
+            let report = serde_json::json!({
+                "processed": processed,
+                "skipped": skipped,
+            });
+            eprintln!("{}", serde_json::to_string(&report).unwrap_or_default());
+            return Ok(());
+        }
+        Ok(crate::history::StreamedResume::InMemory(_)) => {}
+        Err(CodegraphError::HistoryResume { code, message }) => {
+            exit_with_diagnostic(code, &message)
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to resume Git history scan for {}",
+                    repo_path.display()
+                )
+            });
+        }
+    }
+    scan_history_resumed_in_memory(repo_path, out, args, frontier_path, walk)
+}
+
+/// The in-memory resume: for a frontier of several repositories, one whose
+/// chains share a commit SHA, or one written with `--raw-literals` that this
+/// run redacts (`StreamedResume::InMemory`).
+fn scan_history_resumed_in_memory(
+    repo_path: &Path,
+    out: &Path,
+    args: &ResolvedScanArgs,
+    frontier_path: &Path,
+    walk: crate::history::HistoryWalk,
+) -> Result<()> {
     let repo_identity =
         identity::compute_repository_identity(repo_path, args.repo_id_override.as_deref());
     let (repository_id, _) = crate::repository_record_from_identity(&repo_identity);
@@ -298,30 +350,23 @@ fn scan_history_resumed(
             ),
         ),
     };
+    // The text is parsed: free it before the replay (issue #651). A
+    // frontier of a long history is gigabytes, and the resume point takes
+    // the parsed records without a copy.
+    drop(frontier);
 
-    let Some(resume) = crate::history_resume_point(&prior_records, &repository_id) else {
-        // A frontier that carries tips for *other* repositories is a foreign
-        // frontier, not a tipless one: report the identity mismatch rather
-        // than a missing resume point.
-        let tip_repos = crate::history_replay_tip_repository_ids(&prior_records);
-        if !tip_repos.is_empty() && !tip_repos.contains(&repository_id) {
-            exit_with_diagnostic(
-                "repository_identity_mismatch",
-                &format!(
-                    "resume frontier {} belongs to repository {}; current repository is {repository_id}; resume points never cross repository identities",
-                    frontier_path.display(),
-                    tip_repos.join(", "),
-                ),
-            );
-        }
-        exit_with_diagnostic(
-            "no_resume_point",
-            &format!(
-                "resume frontier {} has no history-replay tip for this repository; resume from a full scan-history output",
-                frontier_path.display(),
-            ),
-        );
+    let resume = match crate::into_history_resume_point(prior_records, &repository_id) {
+        Ok(resume) => resume,
+        Err(prior_records) => no_resume_point(&prior_records, &repository_id, frontier_path),
     };
+    // A resume continues the frontier's walk, or its output would not be
+    // the bytes of a fresh replay with these flags (issue #651).
+    if resume.walk != walk
+        && let CodegraphError::HistoryResume { code, message } =
+            crate::history::walk_mismatch(frontier_path, resume.walk, walk)
+    {
+        exit_with_diagnostic(code, &message);
+    }
 
     let outcome = match crate::scan_repository_history_resumed(
         repo_path,
@@ -368,6 +413,32 @@ fn scan_history_resumed(
     });
     eprintln!("{}", serde_json::to_string(&report).unwrap_or_default());
     Ok(())
+}
+
+/// Exits with the diagnostic for a frontier with no resume point for
+/// `repository_id`: a foreign frontier, or one with no tip at all.
+fn no_resume_point(prior_records: &[GraphRecord], repository_id: &str, frontier_path: &Path) -> ! {
+    // A frontier that carries tips for *other* repositories is a foreign
+    // frontier, not a tipless one: report the identity mismatch rather
+    // than a missing resume point.
+    let tip_repos = crate::history_replay_tip_repository_ids(prior_records);
+    if !tip_repos.is_empty() && !tip_repos.iter().any(|id| id == repository_id) {
+        exit_with_diagnostic(
+            "repository_identity_mismatch",
+            &format!(
+                "resume frontier {} belongs to repository {}; current repository is {repository_id}; resume points never cross repository identities",
+                frontier_path.display(),
+                tip_repos.join(", "),
+            ),
+        );
+    }
+    exit_with_diagnostic(
+        "no_resume_point",
+        &format!(
+            "resume frontier {} has no history-replay tip for this repository; resume from a full scan-history output",
+            frontier_path.display(),
+        ),
+    );
 }
 
 /// Redacts and delta-encodes a resumed replay's merged records, exactly as a

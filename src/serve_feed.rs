@@ -354,7 +354,8 @@ pub const fn effective_max_commits(
 pub struct HistoryWindowStatus {
     /// The newest commits the run replayed.
     pub max_commits: u32,
-    /// The commits the default branch holds.
+    /// The commits of the first-parent chain of the default branch: the
+    /// commits that a feed replays (issue #651).
     pub total_commits: u64,
 }
 
@@ -364,7 +365,8 @@ pub struct HistoryWindowStatus {
 pub struct HistoryProgress {
     /// The commits that the store holds now.
     pub replayed_commits: u64,
-    /// The commits the default branch holds.
+    /// The commits of the first-parent chain of the default branch: the
+    /// commits that a feed replays (issue #651).
     pub total_commits: u64,
 }
 
@@ -817,6 +819,22 @@ fn commit_count(request: &CodeFeedRequest, clone: &Path) -> Result<u64, String> 
     commit_count_at(request, clone, "HEAD")
 }
 
+/// The commits of the first-parent chain of `rev` in `clone`: the commits
+/// that a feed replay of `rev` replays (issue #651).
+fn trunk_count_at(request: &CodeFeedRequest, clone: &Path, rev: &str) -> Result<u64, String> {
+    let count = run(
+        git(request)
+            .arg("-C")
+            .arg(clone)
+            .args(["rev-list", "--first-parent", "--count", rev]),
+        "git rev-list",
+    )?;
+    count
+        .trim()
+        .parse()
+        .map_err(|error| format!("git rev-list: {error}"))
+}
+
 /// Runs `step` up to `tries` times, with `pause` between tries, and
 /// answers its first success or its last error.
 fn retried<T>(
@@ -1023,7 +1041,11 @@ fn scan_history(
         .arg(out)
         .arg("--repo-id-override")
         .arg(&request.repo)
-        .arg("--no-index");
+        .arg("--no-index")
+        // The trunk only: on a history of late merges from branches of an
+        // old trunk, a topo replay re-emits most of the tree at each merge
+        // and passes the memory cap (issue #651).
+        .arg("--first-parent");
     match replay {
         Replay::Full => {}
         Replay::Resume(frontier) => {
@@ -1050,7 +1072,7 @@ fn run_code_feed(
     let paths = FeedPaths::new(dir, slug);
 
     let head = sync_clone(request, &paths.clone, config.limits.step_commits)?;
-    let total_commits = commit_count(request, &paths.clone)?;
+    let total_commits = trunk_count_at(request, &paths.clone, "HEAD")?;
     // A stale output from a run that died must never pass for a new one.
     let _ = std::fs::remove_file(&paths.next);
     let window = max_commits
@@ -1181,7 +1203,7 @@ fn next_target(
     let (mut low, mut high) = (from, chain.len() - 1);
     while low < high {
         let middle = low + (high - low) / 2;
-        if commit_count_at(request, clone, &chain[middle])? >= goal {
+        if trunk_count_at(request, clone, &chain[middle])? >= goal {
             high = middle;
         } else {
             low = middle + 1;
@@ -1254,7 +1276,7 @@ fn replay_in_steps(
     }
     let step = u64::from(config.limits.step_commits.max(1));
     let mut covered = match &tip {
-        Some(tip) => commit_count_at(request, clone, tip)?,
+        Some(tip) => trunk_count_at(request, clone, tip)?,
         None => 0,
     };
     let mut sent = 0;
@@ -1274,7 +1296,7 @@ fn replay_in_steps(
         write_tip(paths, target)?;
         // The old frontier of a rewritten history served its one step.
         let _ = std::fs::remove_file(&paths.old);
-        covered = commit_count_at(request, clone, target)?;
+        covered = trunk_count_at(request, clone, target)?;
         steps += 1;
         if index + 1 == chain.len() {
             return Ok((sent, None));
@@ -1305,6 +1327,10 @@ fn write_tip(paths: &FeedPaths, commit: &str) -> Result<(), FeedFailure> {
 /// frontier when it has one, else a full replay. Sends the lines that
 /// `previous` lacks, and keeps the output as the frontier. Answers the
 /// records sent.
+///
+/// A resume streams its frontier, and a first-parent full replay holds one
+/// tree at a time, so neither grows with the history (issue #651). A
+/// failed resume, a limit included, falls back to the full replay.
 fn resume_or_replay(
     config: &FeedConfig,
     request: &CodeFeedRequest,
@@ -1314,25 +1340,19 @@ fn resume_or_replay(
 ) -> Result<usize, FeedFailure> {
     let clone = &paths.clone;
     let _ = std::fs::remove_file(&paths.next);
-    let mut resumed = false;
-    if paths.frontier.is_file() {
-        match scan_history(
+    // A rewritten history, a frontier of an older topo replay, or a limit
+    // fails the resume. A full replay is always right.
+    let resumed = paths.frontier.is_file()
+        && scan_history(
             config,
             request,
             clone,
             &paths.next,
             Replay::Resume(&paths.frontier),
-        ) {
-            Ok(()) => resumed = true,
-            // A resume that hit a limit must not try the full replay,
-            // which costs more.
-            Err(failure) if failure.is_limit() => return Err(failure),
-            Err(_) => {}
-        }
-    }
+        )
+        .is_ok();
     if !resumed {
-        // A rewritten history cannot resume. A full replay is always
-        // right.
+        let _ = std::fs::remove_file(&paths.next);
         scan_history(config, request, clone, &paths.next, Replay::Full)?;
     }
     if resumed && !paths.next.is_file() {

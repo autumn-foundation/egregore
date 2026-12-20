@@ -161,11 +161,69 @@ Rules:
   rewritten by a force-push or rebase — the run fails with
   `history_rewrite_detected`; resuming would fork the timeline, so the
   documented recovery is a full replay without `--resume-from`.
+* The run must walk the history as the frontier did: `--first-parent`
+  exactly when the frontier's tip says `first_parent: true`, or the run
+  fails with `history_walk_mismatch` (see below).
+* A first-parent frontier's tip must be on the first-parent chain of `HEAD`,
+  not only an ancestor of it, or the run fails with `history_tip_off_trunk`.
 
 Every failure prints exactly one machine-readable JSON line on stderr and
 exits 2 without writing partial output. The tip check (`merge-base
 --is-ancestor`) and the range replay (`rev-list <tip>..HEAD`) read only
 committed Git objects; the checkout is never mutated.
+
+## The first-parent walk (`--first-parent`, issue #651)
+
+By default the replay walks every commit reachable from `HEAD` in topo order
+and delta-encodes each commit against the commit it replayed just before
+(see "Per-commit deltas" below). On a history whose branches fork from an
+old trunk and merge late, as agent fleets make them, that commit is often
+not a parent: the replay jumps between unrelated trees, and each jump
+re-emits most of the tree. On `autumn-foundation/littleguy`, a 10-commit
+topo window wrote 600,853 records (693 MB) and peaked at 3.2 GiB; one merge
+alone wrote 213k records against a base that was its second parent, and a
+2-file merge wrote 28k.
+
+`--first-parent` replays only the first-parent chain of `HEAD`:
+
+```sh
+eg scan-history . --out trunk.jsonl --first-parent
+eg scan-history . --out recent.jsonl --first-parent --max-commits 50
+```
+
+* Each commit's delta base is its first parent, so a merge costs what it
+  brought into the trunk.
+* A merge's `Change` records are its diff against its first parent only.
+  The default walk lists its diff against every parent (`diff-tree -m`),
+  and against the second parent that is everything the trunk gained since
+  the branch forked.
+* Side-branch commits are not replayed. A merge's other parents get no
+  `PARENT_OF` edge (as a window's cut parents do); their SHAs stay on
+  `temporal.git_parent_commits`.
+* A window counts first-parent commits: `--max-commits 50` is the 50 newest
+  trunk commits.
+* The tip and any window node carry `"first_parent": true`, and a
+  first-parent window node has its own ID. A default replay writes no
+  `first_parent` key, so its bytes do not change.
+* The head commit's tree facts are the same under both walks (pinned by
+  `tests/integration/history_first_parent.rs`); only the per-commit history
+  between them differs.
+
+Measured on `littleguy` at `69ac3a68` (1,069 commits, 240 on the trunk),
+dev build, peak RSS from `getrusage`:
+
+| run | records | JSONL | peak RSS |
+| --- | ---: | ---: | ---: |
+| topo, `--max-commits 10` | 600,853 | 693 MB | 3,202 MiB |
+| `--first-parent --max-commits 10` | 289,098 | 304 MB | 2,824 MiB |
+| `--first-parent --max-commits 50` | 419,507 | 464 MB | 2,512 MiB |
+| `--first-parent`, all 240 trunk commits | 1,103,128 | 1,290 MB | 2,527 MiB |
+
+The peak stays at about one tree (one `littleguy` snapshot alone takes
+about 2–3 GiB), flat in the number of commits.
+
+The `eg serve` code feed always replays this way (see
+[`serve.md`](serve.md#the-code-feed-feedcode-and-feedstatus)).
 
 ## Failure diagnostics
 
@@ -187,6 +245,8 @@ $ echo $?
 | `invalid_window` | `--max-commits` is not a positive integer, or `--since` is not valid RFC 3339. |
 | `unresolvable_rev` | `--from` / `--to` does not resolve to a commit. |
 | `empty_window` | The window selects no commits (e.g. a `--since` in the future, or an empty range). |
+| `history_walk_mismatch` | `--resume-from` with a frontier of the other walk: `--first-parent` given for a topo frontier, or left out for a first-parent one. |
+| `history_tip_off_trunk` | `--first-parent --resume-from` with a frontier whose tip is not on the first-parent chain of `HEAD`: it was made on a branch that merged as a later parent. A fresh first-parent replay never visits that tip, so the recovery is a full replay. |
 
 The pre-existing `git_unavailable`, `not_a_git_repository`, and
 `git_history_unreadable` diagnostics are unchanged.
@@ -281,8 +341,20 @@ serialized twice.
 
 The streamed deltas, rebuilt to every commit's full state, are byte-identical
 to the in-memory replay → redact → sort for every window form (pinned by
-`tests/integration/history_streaming.rs`). `--resume-from` still merges the
-frontier in memory.
+`tests/integration/history_streaming.rs`).
+
+`--resume-from` streams too (issue #651). It reads the frontier three times:
+once for the tip, the delta chain (a few fields per record), the languages and
+a redaction check; once to fingerprint the records of the tip state; and once
+to stamp each prior record with the new producer into the external sort, with
+the new commits, replayed and delta-encoded one at a time, merged in. Its
+memory is the chain fields plus one new commit's tree, not the frontier: on
+`littleguy` a resume of 3 trunk commits from a 1.29 GB frontier peaked at
+2,753 MiB in 147 s, byte-identical to a fresh replay, where the in-memory
+resume passed 6,986 MiB before it finished parsing. Three frontiers still
+resume in memory, with the same bytes: one of several repositories, one whose
+delta chains share a commit SHA with an unmarked commit, and one written with
+`--raw-literals` that a run without it redacts.
 
 ## Determinism
 

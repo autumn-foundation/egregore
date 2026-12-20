@@ -459,6 +459,34 @@ Honest limits: the rebuilt view is held in memory by readers (interval-based lan
 are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
 routing limit.
 
+### First-parent history replay (#651)
+
+`scan-history --first-parent` replays only the first-parent chain of `HEAD`, so each
+commit's delta base is its first parent and a merge records only its diff against its
+first parent. The default topo-order walk encodes each commit against the commit
+replayed before it, which on a history of late merges from branches of an old trunk is
+often not a parent: on `littleguy` a 10-commit topo window wrote 600k records and one
+merge 213k. Side-branch commits are not replayed and get no `PARENT_OF` edge; a window
+counts trunk commits. The tip and window node carry an optional `first_parent: true`
+(additive, no `SCHEMA_VERSION` bump: a default replay writes no such key and keeps its
+bytes), a first-parent window node has its own ID, and `--resume-from` refuses a
+frontier of the other walk with `history_walk_mismatch` (exit 2, nothing written). The
+`eg serve` code feed always replays this way and counts first-parent commits; a topo
+frontier left by an older `eg serve` falls back to one full first-parent replay, as does
+any failed resume, a limit included. The head
+commit's tree facts are the same under both walks. Pinned by
+`tests/integration/history_first_parent.rs` and `tests/integration/serve_feed.rs`.
+`--resume-from` streams its frontier (`history::write_resumed_history_jsonl`): three reads
+keep a `ChainStub` per record, the tip state's fingerprints and one new commit at a time,
+and an external sort writes the bytes of a fresh replay. On `littleguy` it resumed 3 trunk
+commits from a 1.29 GB frontier at 2,753 MiB in 147 s, byte-identical to a fresh replay;
+the in-memory resume passed 6,986 MiB before it finished parsing. A frontier of several
+repositories, one whose chains share a commit SHA, or one written with `--raw-literals`
+that the run redacts resumes in memory (`StreamedResume::InMemory`). Pinned by
+`tests/integration/history_streamed_resume.rs` and the stub-state tests in
+`src/history_delta/tests.rs`. Honest limit: `eg refresh`'s history catch-up still resumes in
+memory.
+
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 
 The daemon refuses a request whose records do not all carry the ID prefix of the

@@ -719,6 +719,11 @@ pub struct HistoryReplayWindowPayload {
     pub oldest_commit_sha: String,
     /// Newest selected commit SHA.
     pub newest_commit_sha: String,
+    /// The window counts commits of the first-parent chain only
+    /// (`scan-history --first-parent`, issue #651). Absent (false) for the
+    /// default topo-order walk, so a default replay writes the same bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_parent: bool,
 }
 
 /// History-replay resume marker stamped on the single `HistoryReplayTip` node
@@ -744,6 +749,12 @@ pub struct HistoryReplayTipPayload {
     pub covered_commit_count: usize,
     /// Committer date of the tip commit, UTC `Z` RFC 3339.
     pub tip_committed_at: String,
+    /// The replay walked only the first-parent chain (`scan-history
+    /// --first-parent`, issue #651), so a resume must walk it too. Absent
+    /// (false) for the default topo-order walk, so a default replay writes
+    /// the same bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_parent: bool,
 }
 
 /// Per-commit delta marker stamped on every `Commit` node a delta-encoded

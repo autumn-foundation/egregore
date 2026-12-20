@@ -473,6 +473,17 @@ pub(crate) enum Commands {
         /// resume frontier.
         #[arg(long)]
         resume_from: Option<PathBuf>,
+        /// Replay only the first-parent chain of HEAD (issue #651).
+        ///
+        /// Each commit is then delta-encoded against its first parent, and
+        /// a merge records only its diff against its first parent. Side
+        /// branch commits are not replayed. On a history whose branches
+        /// fork from an old trunk and merge late, this keeps each merge as
+        /// small as what it brought in. The tip and any window node record
+        /// the walk, and `--resume-from` must give the same walk as the
+        /// frontier (`history_walk_mismatch` otherwise).
+        #[arg(long)]
+        first_parent: bool,
         /// Do not build the `<out>.idx` sidecar index after writing the
         /// graph. By default the sidecar is built so targeted
         /// `eg query … --graph` lanes seek instead of cold-scanning the
@@ -7656,6 +7667,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             from,
             to,
             resume_from,
+            first_parent,
             no_index,
         } => {
             let mut args = resolve_scan_args(repo_id_override, raw_literals);
@@ -7663,6 +7675,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             args.since = since;
             args.from_rev = from;
             args.to_rev = to;
+            args.first_parent = first_parent;
             args.no_index = no_index;
             scan_history(&repo_path, &out, &args, resume_from.as_deref())
         }

@@ -145,6 +145,17 @@ each commit's state (`history_delta::materialize`), and a v11 full-copy graph
 still reads unchanged. The paired incremental `CACHE_SCHEMA_VERSION` bumped 31 →
 32: the `SCHEMA_VERSION` bump changes every `codegraph:v<N>:` record-ID prefix.
 
+Issue #651 added the optional `first_parent` field on the
+`history_replay_tip` and `history_replay_window` payloads WITHOUT a version
+bump: `scan-history --first-parent` sets it to `true`, and the field is
+`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`, so a default
+replay writes no such key and keeps its bytes, and an older reader that meets
+it ignores it. It is never a record identity input, with one exception that
+leaves every existing ID unchanged: a first-parent window node folds
+`"first-parent"` into its ID preimage, so it stays distinct from a topo window
+of the same bounds. A first-parent store is a valid v12 delta graph: every
+delta base is a replayed commit.
+
 Issue #238 added the optional `role` field (`"test"` | `"production"`) on
 `Symbol` and `File` node records WITHOUT a version bump: the addition is
 `additive` — `#[serde(default, skip_serializing_if = "Option::is_none")]`, so

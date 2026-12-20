@@ -90,6 +90,7 @@ mod head_anchor_versions_558;
 mod head_anchored_span_529;
 mod history;
 mod history_deltas;
+mod history_first_parent;
 mod history_head_view;
 
 mod clone_divergence;
@@ -98,6 +99,7 @@ mod hidden_coupling;
 mod history_reappearing_edge;
 mod history_safety;
 mod history_source_memo;
+mod history_streamed_resume;
 mod history_streaming;
 mod history_unit_cache;
 mod history_window;
