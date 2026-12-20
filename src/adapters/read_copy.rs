@@ -266,8 +266,34 @@ mod tests {
     /// higher slot: the slot name reaches `AletheiaDB`'s stderr diagnostics,
     /// so a skipped slot made `semantic_index_unreadable`'s
     /// byte-identical-refusal test fail in CI (`…-0/` vs `…-1/`).
+    ///
+    /// Runs in a child copy of this test binary with nothing else running:
+    /// in the shared test process, other tests spawn processes, and a fork
+    /// briefly shares the open lock descriptions until its `exec`, which
+    /// holds a just-dropped slot lock for a moment (a process-wide effect of
+    /// `flock`, not the probe race this test is about).
     #[test]
     fn another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot() {
+        const CHILD: &str = "EGREGORE_READ_COPY_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "adapters::read_copy::tests::another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the isolated child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated run failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let temp = tempfile::tempdir().expect("temp");
         let copies = parent(&temp);
         let store = temp.path().join("store");
