@@ -46,7 +46,7 @@ use super::load_bearing::{
     FileKey, counted_edge_labels, counts_toward_fan_in, latest_live_versions, resolution_counts,
 };
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SymbolRole};
-use crate::languages::cross_file::strip_use_prefix;
+use crate::languages::cross_file::parse_import_segments;
 
 /// Default `--limit`.
 pub const STABILITY_DEFAULT_LIMIT: usize = 20;
@@ -427,41 +427,60 @@ fn rust_module_path(path: &str) -> Option<String> {
     Some(stem.replace('/', "::"))
 }
 
-/// Whether a `use` path names the module `module` or an item under it.
-/// Only `crate::` paths are matched; `super::`, `self::`, brace groups and
-/// external paths never match.
-fn use_names_module(raw: &str, module: &str) -> bool {
-    // The stored name keeps any `pub` / `pub(crate)` / `use` prefix; the
-    // resolver strips it with the same helper before minting the edge.
-    let Some(path) = strip_use_prefix(raw).strip_prefix("crate::") else {
-        return false;
+/// How a `use` declaration relates to one target module.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum UseMatch {
+    /// The path names the module or an item under it.
+    Definite,
+    /// The path may resolve to the module: a group or crate-root prefix of
+    /// it (`crate::{api::Store}`, `crate::a::{b::X}`), or a `super::` /
+    /// `self::` path this lane does not resolve.
+    Possible,
+    /// The path cannot name the module (another module, an external crate).
+    No,
+}
+
+/// Classifies a `use` path against `module` (its `::` segments, empty for
+/// the crate root), with the resolver's own segment reduction
+/// ([`parse_import_segments`]: visibility / `use` prefix, group leaves,
+/// globs and ` as ` renames stripped).
+fn use_names_module(raw: &str, module: &[&str]) -> UseMatch {
+    let segments = parse_import_segments(raw);
+    let Some((first, rest)) = segments.split_first() else {
+        return UseMatch::No;
     };
-    if path.contains('{') {
-        return false;
+    match first.as_str() {
+        "crate" => {
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            if rest.starts_with(module) {
+                UseMatch::Definite
+            } else if module.starts_with(&rest) {
+                UseMatch::Possible
+            } else {
+                UseMatch::No
+            }
+        }
+        "super" | "self" => UseMatch::Possible,
+        _ => UseMatch::No,
     }
-    module.is_empty()
-        || path == module
-        || path
-            .strip_prefix(module)
-            .is_some_and(|rest| rest.starts_with("::") || rest.starts_with(" as "))
 }
 
 /// Whether a file-level `IMPORTS` edge into `target_path` comes only from
-/// test-scoped `use` declarations: at least one test-scoped import names the
-/// target module and no production import does. When no import can be
-/// matched (an alias, `super::`, a brace group, no `src/` root), the edge
-/// keeps counting: a dependency is never dropped on a guess.
+/// test-scoped `use` declarations: at least one test-scoped import
+/// definitely names the target module and no production import definitely
+/// or possibly does. Without a `src/` root the edge always counts: a
+/// dependency is never dropped on a guess.
 fn file_import_is_test_only(imports: Option<&Vec<ScopedImport<'_>>>, target_path: &str) -> bool {
     let (Some(imports), Some(module)) = (imports, rust_module_path(target_path)) else {
         return false;
     };
+    let module: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
     let mut test_match = false;
     for (raw, test) in imports {
-        if use_names_module(raw, &module) {
-            if !test {
-                return false;
-            }
-            test_match = true;
+        match (use_names_module(raw, &module), test) {
+            (UseMatch::Definite | UseMatch::Possible, false) => return false,
+            (UseMatch::Definite, true) => test_match = true,
+            (UseMatch::Possible | UseMatch::No, true) | (UseMatch::No, false) => {}
         }
     }
     test_match
@@ -808,9 +827,29 @@ mod tests {
         // `crate::apiary` is not under `api`.
         let near = vec![("crate::apiary::X", true)];
         assert!(!file_import_is_test_only(Some(&near), "src/api.rs"));
-        // Unmatchable forms keep the edge.
-        let unmatched = vec![("super::api::Store", true), ("crate::{api::Store}", true)];
-        assert!(!file_import_is_test_only(Some(&unmatched), "src/api.rs"));
+        // A test import the lane cannot resolve never drops the edge.
+        let unresolved = vec![("super::api::Store", true), ("crate::{api::Store}", true)];
+        assert!(!file_import_is_test_only(Some(&unresolved), "src/api.rs"));
+        // Codex P2 on #657 (round 3): a production group, crate-root group
+        // or super:: import may name the module, so the edge stays.
+        for production in [
+            "crate::api::{Store}",
+            "crate::{api::Store}",
+            "pub use crate::{api, other}",
+            "super::api::Store",
+        ] {
+            let mixed = vec![("crate::api::Store", true), (production, false)];
+            assert!(
+                !file_import_is_test_only(Some(&mixed), "src/api.rs"),
+                "{production}"
+            );
+        }
+        // A production group under another module does not.
+        let elsewhere = vec![("crate::api::Store", true), ("crate::other::{X}", false)];
+        assert!(file_import_is_test_only(Some(&elsewhere), "src/api.rs"));
+        // A test group import of the module counts as a test match.
+        let grouped_test = vec![("crate::api::{Store, Row}", true)];
+        assert!(file_import_is_test_only(Some(&grouped_test), "src/api.rs"));
         assert!(!file_import_is_test_only(None, "src/api.rs"));
     }
 

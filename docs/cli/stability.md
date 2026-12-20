@@ -68,13 +68,17 @@ edge with the importing **File** as its source, so a `use` inside an inline
 The `Import` node keeps the scope: every scope that declares it (file,
 module, function) has an `IMPORTS` edge into it. A file-level `IMPORTS` edge
 from `F` into `G` is dropped, and counted in `test_only_import_edges`, when
-at least one test-scoped `use crate::…` line of `F` names `G`'s module path
-(after stripping a `pub` / `pub(…)` / `use` prefix, as the resolver does)
-(`src/a/b.rs` and `src/a/b/mod.rs` are `a::b`, `src/lib.rs` the root) and no
-production `use` line does. An import whose every declaring scope is test
-code is test-scoped (one ID can stand for two `use` lines, issue #623). An
-import that cannot be matched (`super::`, `self::`, a brace group, an alias,
-a path without a `src/` root) never drops an edge.
+at least one test-scoped `use crate::…` line of `F` definitely names `G`'s
+module path (`src/a/b.rs` and `src/a/b/mod.rs` are `a::b`, `src/lib.rs` the
+root) and no production `use` line definitely **or possibly** does. Paths
+are reduced with the resolver's own `parse_import_segments` (visibility and
+`use` prefixes, group leaves, globs and ` as ` renames stripped). A
+production group or crate-root group that is a prefix of `G`'s module
+(`crate::{api::Store}`), or any production `super::` / `self::` path, may
+name `G` and keeps the edge. An import is test-scoped only when every scope
+that declares it is test code (one ID can stand for two `use` lines, issue
+#623). A test import that cannot be resolved this way, or a target without a
+`src/` root, never drops an edge.
 
 ## SDP violations
 
@@ -162,7 +166,7 @@ the terminal.
   TypeScript `abstract class` are stored as `class` and count as concrete;
   a Rust file of generic functions over trait bounds counts as concrete.
 - The test-only `use` recovery matches `crate::` paths by module path only:
-  a test import written as `super::…` or inside a brace group still counts,
+  a test import written as `super::…` or as a crate-root group still counts,
   and an out-of-line `#[cfg(test)] mod tests;` file counts unless the
   extractor stamped it `test`.
 - Coupling sees only edges the extractors emit and resolve. Python,

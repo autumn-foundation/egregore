@@ -626,7 +626,7 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
     .unwrap();
     std::fs::write(
         root.join("src/lib.rs"),
-        "pub mod api;\npub mod prod;\npub mod user;\npub mod facade;\n",
+        "pub mod api;\npub mod prod;\npub mod user;\npub mod facade;\npub mod grouped;\n",
     )
     .unwrap();
     std::fs::write(
@@ -651,6 +651,12 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
         "pub use crate::api::Store;\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n",
     )
     .unwrap();
+    // Round 3: a production group import of the same module.
+    std::fs::write(
+        root.join("src/grouped.rs"),
+        "use crate::api::{Store};\n\npub fn read(s: &dyn Store) -> i32 {\n    s.get()\n}\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n",
+    )
+    .unwrap();
     let records = aletheia_egregore::scan_repository_at_with_override(
         root,
         "2026-12-20T00:00:00Z",
@@ -669,6 +675,11 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
     );
     let facade = row(&answer, "src/facade.rs");
     assert_eq!(facade.fan_out_files, 1, "re-export dropped: {facade:?}");
+    let grouped = row(&answer, "src/grouped.rs");
+    assert!(
+        grouped.fan_out_files >= 1,
+        "group import dropped: {grouped:?}"
+    );
     assert_eq!(answer.test_only_import_edges, 1, "{answer:?}");
 
     let mut with_tests = opts(StabilitySort::Distance);
