@@ -545,5 +545,28 @@ string/rune literal nodes whose text the reference pass must blank out.
 
 | Workload | Ir | allocs (DHAT blocks) | reference_text (incl.) | masked graph sha256 |
 |---|---|---|---|---|
-| caddy (Go) | 7,907,941,178 | 2,317,743 | 829,544,573 (10.49%) | `229754c0…c50f51fa3e9a50c3db84536abf` |
+| caddy (Go) | 7,907,941,178 | 2,317,743 | 829,544,573 (10.49%) | `229754c0…36abf` |
 | ripgrep (Rust) | 7,474,424,186 | | 300,894,644 (4.03%) | `eb2a7daf…5d03b937` |
+
+### After: excluded nodes found from trigger bytes
+
+Every Go and Rust excluded node holds a trigger byte: comments start with
+`/`, string literals contain `"` (or `` ` `` for Go raw strings), and rune or
+char literals `'`. `reference_text_by_trigger` scans the body's bytes for
+those, and per trigger not already inside a found range descends from the
+body to that byte with one cursor (`goto_first_child_for_byte`), stopping at
+the first excluded node on the way down: the same outermost node the walk
+finds, in the same order. A body with a syntax error keeps the full walk.
+Python and TypeScript keep the walk: their excluded nodes (`string_content`,
+`string_fragment`) hold no quote byte of their own. Tests
+`triggered_reference_text_matches_the_walk_in_go` and `…_in_rust` compare
+ranges and text at every node of the samples and every function of two
+large source files, and check the trigger contract on every excluded node.
+
+| Workload | Ir before | Ir after | Δ Ir | reference text (incl.) after | graph |
+|---|---|---|---|---|---|
+| caddy (Go) | 7,907,941,178 | 7,382,056,763 | −6.65% | 273,152,926 (3.70%; was 829,544,573) | masked sha identical |
+| ripgrep (Rust) | 7,474,424,186 | 7,221,423,757 | −3.38% | 63,057,043 (0.87%; was 300,894,644) | masked sha identical |
+
+DHAT on caddy: 2,317,743 → 2,315,300 blocks (flat; the walk already shared
+one cursor). A self-scan of this repository is also masked-sha identical.

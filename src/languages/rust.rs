@@ -19,7 +19,7 @@ use crate::{
     languages::{
         common::{
             SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges,
-            next_symbol_ordinal, node_name, path_segments, reference_text, span,
+            next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger, span,
         },
         cross_file::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
@@ -140,13 +140,18 @@ pub fn extract_file_source(
 
 /// Tree-sitter node kinds whose text never yields reference edges (issue #134):
 /// comment and literal content must not produce `CALLS`/`REFERENCES` matches.
-const REFERENCE_EXCLUDED_KINDS: &[&str] = &[
+pub(super) const REFERENCE_EXCLUDED_KINDS: &[&str] = &[
     "line_comment",
     "block_comment",
     "string_literal",
     "raw_string_literal",
     "char_literal",
 ];
+
+/// A byte every [`REFERENCE_EXCLUDED_KINDS`] node's text contains: comments start
+/// with `/`, string and raw string literals contain `"`, char literals `'` (the
+/// contract of [`reference_text_by_trigger`]).
+pub(super) const REFERENCE_TRIGGER_BYTES: &[u8] = b"/\"'";
 
 /// The closed panic-risk method-call set for issue #223: safe `.unwrap()` and
 /// `.expect(..)` method calls only. Unsafe variants such as
@@ -872,7 +877,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         self.symbol_bodies.push(SymbolBody {
             id,
             name: qualified_name,
-            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS),
+            text: reference_text_by_trigger(
+                node,
+                self.source,
+                REFERENCE_EXCLUDED_KINDS,
+                REFERENCE_TRIGGER_BYTES,
+            ),
         });
         let is_test_fn = self.has_test_attribute(&run);
         if is_test_fn {
