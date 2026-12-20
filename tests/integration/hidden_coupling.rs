@@ -295,6 +295,21 @@ fn under_keeps_pairs_touching_the_prefix() {
     );
 }
 
+/// Snag 2026-12-20: an `--under` prefix that names no live file is `no_match`
+/// (exit 2), never an exit-0 empty answer whose diagnostic claims no pair
+/// co-changed. Segment-aware: `src/ap` is not `src/api.rs`.
+#[test]
+fn under_naming_no_live_file_is_no_match() {
+    let (_temp, graph, _) = fixture();
+    for prefix in ["nosuch", "src/ap", ""] {
+        let output = run(&graph, &["--under", prefix]);
+        assert_eq!(output.status.code(), Some(2), "--under {prefix:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("stdout should be one JSON envelope");
+        assert_eq!(parsed["error"]["code"], "no_match", "--under {prefix:?}");
+    }
+}
+
 #[test]
 fn a_high_min_support_answers_an_explicit_empty_with_a_diagnostic() {
     let (_temp, graph, _) = fixture();
