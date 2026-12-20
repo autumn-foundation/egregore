@@ -78,6 +78,7 @@ mod feed_import;
 mod five_domain_context_join;
 mod forget;
 mod forget_repo;
+mod forget_repo_agent_links;
 #[cfg(feature = "embedded-aletheiadb")]
 mod forget_repo_history_lanes;
 mod freshness;
