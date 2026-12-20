@@ -445,6 +445,50 @@ pub(crate) fn load_symbol_records_from_jsonl(
     indexed().map_or_else(|| load_records_from_jsonl(graph), Ok)
 }
 
+/// Loads the records `eg query transitive-callers <handle> --graph` needs on
+/// the plain current-state, unscoped path.
+///
+/// Through a valid sidecar index (issue #447) this hydrates the handle's own
+/// closure (what `query deps` reads to resolve the same handle), every node
+/// whose path is the handle (handle resolution tries a file path before a
+/// symbol name), and the handle's whole inbound `CALLS`/`REFERENCES` reach
+/// ([`Selector::Callers`](crate::graph_index::Selector::Callers)). The read
+/// grows with the answer, not with the graph.
+///
+/// The targeted read is kept only when it resolves the handle to a target.
+/// Every other outcome reads the whole file, so its answer is the cold one:
+/// a task-shaped handle (resolved through task links no closure reaches), a
+/// miss (its `no_match` envelope lists qualified-name suggestions from the
+/// whole graph, and the source-handle step reads failure provenance), and a
+/// resolution error. Without a usable index, or over a history store, it
+/// cold-scans the whole file.
+pub(crate) fn load_transitive_callers_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::Selector;
+
+    let task_shaped = handle.starts_with("project:")
+        || !matches!(
+            crate::query::resolve_task_ids(&[], handle),
+            Err(crate::query::TaskResolveError::Unsupported { .. })
+        );
+    if task_shaped {
+        return load_records_from_jsonl(graph);
+    }
+    let selectors = [
+        super::symbol_handle_selector(handle),
+        Selector::ByPath(handle.to_owned()),
+        Selector::Callers(handle.to_owned()),
+    ];
+    let records = load_records_from_jsonl_selected_many(graph, &selectors)?;
+    let index = crate::query::RepositoryIndex::build(&records);
+    match crate::query::resolve_failure_handle(&records, handle, &index, None) {
+        Ok(target) if !target.is_empty() => Ok(records),
+        Ok(_) | Err(_) => load_records_from_jsonl(graph),
+    }
+}
+
 /// Loads the records `eg query drift --graph` needs (issue #120).
 ///
 /// Through a valid sidecar index it reads every `SemanticDrift` node, ranks
@@ -995,5 +1039,118 @@ mod tests {
         assert_eq!(read_snapshot_opens_for_test(), before);
         assert_eq!(records, vec![record]);
         assert_eq!(retired_nodes, RetiredCode::default());
+    }
+}
+
+#[cfg(test)]
+mod transitive_callers_read_tests {
+    use super::*;
+    use crate::graph_index::{GraphIndex, index_path_for};
+    use crate::ir::{EdgeLabel, Graph, NodeKind, SourceSpan, stable_id};
+
+    const fn span(line: usize) -> SourceSpan {
+        SourceSpan {
+            start_byte: 0,
+            end_byte: 10,
+            start_line: line,
+            end_line: line,
+            start_column: None,
+            end_column: None,
+        }
+    }
+
+    fn sym(graph: &mut Graph, name: &str, line: usize) -> String {
+        let id = stable_id(&["node", "Symbol", "src/lib.rs", name]);
+        graph.push(GraphRecord::syntax_node(
+            id.clone(),
+            NodeKind::Symbol,
+            "src/lib.rs".to_owned(),
+            span(line),
+            name.to_owned(),
+            "rust",
+            format!("fn {name}"),
+        ));
+        id
+    }
+
+    /// A repository with 300 unrelated symbols and one caller chain
+    /// `top -> mid -> leaf`, written with its sidecar index.
+    fn indexed_graph() -> (tempfile::TempDir, std::path::PathBuf, usize) {
+        let mut graph = Graph::new();
+        graph.push(GraphRecord::node(
+            stable_id(&["node", "Repository", "r"]),
+            NodeKind::Repository,
+            None,
+            None,
+            Some("r".to_owned()),
+            "Repository r".to_owned(),
+        ));
+        for n in 0..300 {
+            sym(&mut graph, &format!("unrelated_{n}"), n + 10);
+        }
+        let leaf = sym(&mut graph, "leaf", 1);
+        let mid = sym(&mut graph, "mid", 2);
+        let top = sym(&mut graph, "top", 3);
+        for (from, to) in [(&mid, &leaf), (&top, &mid)] {
+            graph.push(GraphRecord::edge(
+                EdgeLabel::Calls,
+                from.clone(),
+                to.clone(),
+                None,
+                "calls".to_owned(),
+            ));
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("graph.jsonl");
+        let text = graph.to_jsonl().expect("jsonl");
+        let total = text.lines().count();
+        std::fs::write(&path, text).expect("write graph");
+        GraphIndex::build(&path)
+            .expect("index builds")
+            .write_atomic(&index_path_for(&path))
+            .expect("index writes");
+        (dir, path, total)
+    }
+
+    fn names(records: &[GraphRecord]) -> Vec<&str> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    kind: NodeKind::Symbol,
+                    name: Some(name),
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn indexed_read_hydrates_only_the_inbound_reach() {
+        let (_dir, path, total) = indexed_graph();
+        let records =
+            load_transitive_callers_records_from_jsonl(&path, "leaf").expect("targeted read");
+        // The repository node, three symbols and two CALLS edges.
+        assert_eq!(records.len(), 6, "read {} of {total}", records.len());
+        assert_eq!(names(&records), ["leaf", "mid", "top"]);
+    }
+
+    #[test]
+    fn miss_task_handle_and_absent_index_read_the_whole_graph() {
+        let (_dir, path, total) = indexed_graph();
+        for handle in [
+            "no_such_symbol",
+            "crate::no::such",
+            "owner/repo#12",
+            "t.jsonl:1",
+        ] {
+            let records =
+                load_transitive_callers_records_from_jsonl(&path, handle).expect("cold read");
+            assert_eq!(records.len(), total, "{handle} reads the whole graph");
+        }
+        std::fs::remove_file(index_path_for(&path)).expect("drop index");
+        let records = load_transitive_callers_records_from_jsonl(&path, "leaf").expect("cold read");
+        assert_eq!(records.len(), total);
     }
 }

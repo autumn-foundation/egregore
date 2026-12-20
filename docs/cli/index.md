@@ -146,6 +146,14 @@ the cold scan because they need global topology or the commit timeline):
 - `eg query who-imports <module-path>`
 - `eg query drift` (unscoped): it reads the drift nodes, then only the closure
   of the top `--limit` rows.
+- `eg query transitive-callers <symbol>`: it reads the handle's closure (as
+  `deps` does), every node whose path is the handle, and the handle's whole
+  inbound `CALLS`/`REFERENCES` reach (the `Callers` closure), whatever
+  `--max-depth` is, because the lane counts the frontier past the bound. The
+  targeted read is kept only when it resolves the handle; a miss (its
+  `no_match` envelope suggests qualified names from the whole graph), a
+  task-shaped handle (`owner/repo#N`, a GitHub URL, `project:`, `x.jsonl:id`)
+  and a resolution error read the whole file.
 
 Every indexed load also hydrates every `Repository` node, because corpus-mode
 detection reads the `source_snapshot` they carry: without them a `ByKind`

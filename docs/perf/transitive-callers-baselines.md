@@ -58,3 +58,39 @@ Equivalence: 242 answers (18 handles x 6 flag sets x {r4, churn}, plus
 (no_match / stale), each row's scan-time `valid_time` masked. Indexed answers
 == cold answers; equivalence sha256
 `40ec2e8e8d2d7741058c7dc00e2ecc3299cbbc327f89b7e4e3d965aec027f4af`.
+
+## After: the `Callers` sidecar closure
+
+The lane now reads through `load_transitive_callers_records_from_jsonl`: the
+handle's own closure (as `deps`), every node whose path is the handle, and the
+handle's inbound `CALLS`/`REFERENCES` reach (`Selector::Callers`), kept only
+when it resolves the handle.
+
+| run | graph | rc | Ir | Δ Ir | lines | allocs | Δ allocs |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| narrow | r1 | 0 | 37,907,283 | −41.0% | 689 | 21,721 | −59.6% |
+| wide | r1 | 0 | 68,480,661 | +4.8% | 1,431 | 39,006 | −27.7% |
+| id | r1 | 0 | 68,721,918 | +4.3% | 1,429 | 38,862 | −27.9% |
+| narrow | r2 | 0 | 38,396,204 | −93.0% | 691 | 21,836 | −95.2% |
+| wide | r2 | 0 | 69,284,727 | −87.3% | 1,433 | 39,119 | −91.4% |
+| id | r2 | 0 | 69,522,095 | −87.5% | 1,431 | 38,975 | −91.4% |
+| narrow | r4 | 0 | 38,913,037 | −98.3% | 695 | 22,071 | −98.8% |
+| wide | r4 | 0 | 70,117,840 | −97.0% | 1,437 | 39,354 | −97.9% |
+| id | r4 | 0 | 70,367,188 | −97.1% | 1,435 | 39,210 | −98.0% |
+| wide | churn | 0 | 72,195,540 | −98.0% | 1,439 | 39,405 | −98.5% |
+
+dhat, `wide` over r4: 27,820,382 bytes in 48,140 blocks (−97.5% bytes, −97.5%
+blocks).
+
+Ir no longer grows with the graph: 37.9M / 38.4M / 38.9M for `narrow` over
+1.4k / 13k / 61k records (was 64M / 546M / 2,331M). `lines` counts the
+closure walk's decodes too (each walked node's incident edges, then the
+hydration), so it can exceed the hydrated record count. The one regression is
+`wide` / `id` over r1 (+4–5% Ir, allocations still −28%): there the inbound
+reach of `Identifier::is_empty` at depth 5 plus the handle closure's ancestry
+is the whole single-repository graph (1,431 decodes for 1,396 records), so the
+walk's extra decodes cost more than the index saves.
+
+Equivalence: the same 242 answers, sha256
+`40ec2e8e8d2d7741058c7dc00e2ecc3299cbbc327f89b7e4e3d965aec027f4af`,
+identical to the baseline, and indexed == cold for the new binary.

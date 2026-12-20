@@ -305,6 +305,40 @@ fn differential_deps() {
     assert_lane_identical(&graph, &["query", "deps", "does_not_exist"]);
 }
 
+/// `transitive-callers` hydrates the handle's closure plus its inbound reach
+/// through the index; every outcome matches the cold scan: a caller chain,
+/// a record-id handle, an ambiguous name, a tombstoned symbol, a callee with
+/// no callers, a miss, a file path, and every depth / corpus flag.
+#[test]
+fn differential_transitive_callers() {
+    let (_t, graph) = write_graph(&seed_graph());
+    let alpha = sym_id("src/a.rs", "alpha");
+    for handle in [
+        "beta",
+        "MyTrait",
+        "CONST_X",
+        "alpha",
+        alpha.as_str(),
+        "dup",
+        "gamma",
+        "does_not_exist",
+        "src/a.rs",
+        "owner/repo#12",
+    ] {
+        for flags in [
+            &[][..],
+            &["--max-depth", "1"][..],
+            &["--at-head"][..],
+            &["--all-history"][..],
+            &["--format", "text"][..],
+        ] {
+            let mut args = vec!["query", "transitive-callers", handle];
+            args.extend_from_slice(flags);
+            assert_lane_identical(&graph, &args);
+        }
+    }
+}
+
 #[test]
 fn differential_context() {
     let (_t, graph) = write_graph(&seed_graph());
