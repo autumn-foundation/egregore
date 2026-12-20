@@ -22,7 +22,9 @@
 //! (mode 0700 on Unix, refused if it is a symlink or someone else's):
 //! `<store hash>-<slot>.lock` (kept forever, zero bytes) and
 //! `<store hash>-<slot>/` (the copy, removed on drop or by the next claim).
-//! Lock files are never deleted: unlinking a lock file another process has
+//! `.claim.lock` serializes claims, so a reclaim probe of a slot lock never
+//! collides with another claim's try-lock of the same slot. Lock files are
+//! never deleted: unlinking a lock file another process has
 //! open would let two claimants lock two different inodes for one slot.
 
 use std::{
@@ -61,6 +63,12 @@ impl ReadCopyDir {
     /// [`Self::claim`] under an explicit parent directory (tests).
     pub fn claim_in(parent: &Path, data_dir: &Path) -> io::Result<Self> {
         ensure_private_parent(parent)?;
+        // Every slot-lock probe happens under this parent-wide lock, so a
+        // busy slot lock below always means a live read, never another
+        // claimant's reclaim probe (which made a sequential read skip to a
+        // higher slot and changed the path in stderr diagnostics). Held only
+        // for the claim; a live read holds just its own slot lock.
+        let _claiming = lock_claim_mutex(parent)?;
         reclaim_abandoned(parent);
         let stem = store_stem(data_dir);
         for slot in 0..SLOTS_PER_STORE {
@@ -175,6 +183,22 @@ fn ensure_private_parent(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Name of the parent-wide lock that serializes claims (never a slot: it has
+/// no `<hash>-<slot>` stem, and reclaim skips it).
+const CLAIM_LOCK: &str = ".claim.lock";
+
+/// Takes the parent-wide claim lock, waiting for any other claim to finish.
+fn lock_claim_mutex(parent: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(CLAIM_LOCK))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Opens and try-locks a slot's lock file. `Ok(None)` when a live read holds it.
 fn try_lock_slot(lock_path: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new()
@@ -206,7 +230,9 @@ fn reclaim_abandoned(parent: &Path) {
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "lock") {
+        if path.extension().is_none_or(|ext| ext != "lock")
+            || path.file_name().is_some_and(|name| name == CLAIM_LOCK)
+        {
             continue;
         }
         if let Ok(Some(_held)) = try_lock_slot(&path) {
@@ -233,6 +259,46 @@ mod tests {
         assert!(!first_path.exists(), "drop removes the copy");
         let second = ReadCopyDir::claim_in(&parent(&temp), &store).expect("claim");
         assert_eq!(second.path(), first_path);
+    }
+
+    /// Another store's claim probes every slot lock while reclaiming. That
+    /// probe must never make a sequential read of this store skip to a
+    /// higher slot: the slot name reaches `AletheiaDB`'s stderr diagnostics,
+    /// so a skipped slot made `semantic_index_unreadable`'s
+    /// byte-identical-refusal test fail in CI (`…-0/` vs `…-1/`).
+    #[test]
+    fn another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot() {
+        let temp = tempfile::tempdir().expect("temp");
+        let copies = parent(&temp);
+        let store = temp.path().join("store");
+        let expected = ReadCopyDir::claim_in(&copies, &store)
+            .expect("claim")
+            .path()
+            .to_path_buf();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prober = {
+            let (copies, other, stop) = (copies.clone(), temp.path().join("other"), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(ReadCopyDir::claim_in(&copies, &other).expect("other claim"));
+                }
+            })
+        };
+        let mut bumped = 0;
+        for _ in 0..2_000 {
+            let read = ReadCopyDir::claim_in(&copies, &store).expect("claim");
+            if read.path() != expected {
+                bumped += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        prober.join().expect("prober");
+        assert_eq!(
+            bumped,
+            0,
+            "sequential reads must all reuse {}",
+            expected.display()
+        );
     }
 
     #[test]
