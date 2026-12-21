@@ -175,7 +175,9 @@ fn is_separator(token: &str) -> bool {
 /// A long flag name: `--` followed by a lowercase word, so placeholders such
 /// as `--<flag>`, a bare `--` and prose dashes are not read as flags.
 fn long_flag(token: &str) -> Option<String> {
-    let token = token.trim_end_matches([',', ')', '.', ':']);
+    let token = token
+        .trim_start_matches(['[', '(', '{'])
+        .trim_end_matches([',', ')', '.', ':', ']', '}', '\'', '"']);
     let name = token.strip_prefix("--")?;
     let name = name.split('=').next().unwrap_or(name);
     is_word(name).then(|| name.to_string())
@@ -216,11 +218,14 @@ fn invocations(snippet: &str) -> Vec<Invocation> {
         // A flag inside a quoted argument value (`--command "cargo test
         // --workspace"`) belongs to another program, not to this command.
         let mut quote: Option<char> = None;
+        // Synopsis brackets (`[--at <C> | --as-of <T>]`): a `|` inside is an
+        // alternation, not a pipe.
+        let mut optional_depth = 0_usize;
         for token in &tokens[start + 1..] {
             if quote.is_none() {
                 // A separator or a bare `--` ends this command's own options,
-                // but only outside quotes: inside a quoted value it is text.
-                if is_separator(token) || *token == "--" {
+                // but only outside quotes and synopsis brackets.
+                if optional_depth == 0 && (is_separator(token) || *token == "--") {
                     break;
                 }
                 if let Some(flag) = long_flag(token) {
@@ -231,6 +236,8 @@ fn invocations(snippet: &str) -> Vec<Invocation> {
                 match quote {
                     Some(open) if c == open => quote = None,
                     None if c == '"' || c == '\'' => quote = Some(c),
+                    None if c == '[' => optional_depth += 1,
+                    None if c == ']' => optional_depth = optional_depth.saturating_sub(1),
                     _ => {}
                 }
             }
@@ -450,6 +457,13 @@ fn flag_extraction_skips_placeholders_and_end_of_options() {
     assert_eq!(
         found[0].flags,
         vec!["command".to_string(), "bogus".to_string()]
+    );
+    let found = invocations(
+        "eg query origin <S> --graph <P> [--at <C> | --as-of <T>] [--format json|text] [--bogus]",
+    );
+    assert_eq!(
+        found[0].flags,
+        ["graph", "at", "as-of", "format", "bogus"].map(String::from)
     );
     let found = invocations("eg scan . --out g.jsonl, --watch)");
     assert_eq!(found[0].flags, vec!["out".to_string(), "watch".to_string()]);
