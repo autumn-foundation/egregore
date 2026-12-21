@@ -340,6 +340,95 @@ fn identifier_runs(name: &str) -> impl Iterator<Item = &str> {
 pub fn reference_text(node: Node<'_>, source: &str, excluded_kinds: &[&str]) -> String {
     let mut excluded_ranges: Vec<(usize, usize)> = Vec::new();
     collect_excluded_ranges(node, excluded_kinds, &mut excluded_ranges);
+    splice_excluded_ranges(node, source, &excluded_ranges)
+}
+
+/// [`reference_text`] for a grammar whose excluded nodes each contain a
+/// trigger byte: the same string, found without walking every node.
+///
+/// Contract (the caller's, checked per language by tests): the text of every
+/// node whose kind is in `excluded_kinds` contains at least one byte of
+/// `triggers`. Go's comments start with `/`, its string literals with `"` or
+/// `` ` ``, and its rune literals with `'`; Rust's comments start with `/`,
+/// its string and raw string literals contain `"`, and its char literals `'`.
+///
+/// Instead of a pre-order walk over the whole body, this scans the body's
+/// bytes for triggers and, per trigger not already inside a found range,
+/// descends from `node` to that byte with one cursor, stopping at the first
+/// excluded node on the way down. That node is exactly the outermost excluded
+/// node the walk would have found there (sibling ranges are disjoint, and the
+/// walk never descends into an excluded node), and trigger bytes are visited
+/// in source order, so the ranges, and the text, are identical.
+///
+/// A body with a syntax error falls back to the full walk: error recovery
+/// can insert a zero-width MISSING literal, which holds no trigger byte.
+#[must_use]
+pub fn reference_text_by_trigger(
+    node: Node<'_>,
+    source: &str,
+    excluded_kinds: &[&str],
+    triggers: &[u8],
+) -> String {
+    if node.has_error() {
+        return reference_text(node, source, excluded_kinds);
+    }
+    let mut excluded_ranges: Vec<(usize, usize)> = Vec::new();
+    collect_triggered_excluded_ranges(node, source, excluded_kinds, triggers, &mut excluded_ranges);
+    splice_excluded_ranges(node, source, &excluded_ranges)
+}
+
+/// The outermost excluded nodes under `node` that contain a trigger byte, in
+/// source order. See [`reference_text_by_trigger`] for why this equals
+/// [`collect_excluded_ranges`] under the trigger contract.
+fn collect_triggered_excluded_ranges(
+    node: Node<'_>,
+    source: &str,
+    excluded_kinds: &[&str],
+    triggers: &[u8],
+    excluded_ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut is_trigger = [false; 256];
+    for &byte in triggers {
+        is_trigger[usize::from(byte)] = true;
+    }
+    let start = node.start_byte();
+    let end = node.end_byte();
+    let mut cursor = node.walk();
+    let mut at = start;
+    while at < end {
+        let Some(offset) = source.as_bytes()[at..end]
+            .iter()
+            .position(|&byte| is_trigger[usize::from(byte)])
+        else {
+            break;
+        };
+        let byte = at + offset;
+        at = byte + 1;
+        // Descend to `byte`; the cursor starts on `node`, which the walk
+        // never classifies itself.
+        cursor.reset(node);
+        while cursor.goto_first_child_for_byte(byte).is_some() {
+            let child = cursor.node();
+            if child.start_byte() > byte {
+                // `byte` falls between children: no descendant holds it.
+                break;
+            }
+            if excluded_kinds.contains(&child.kind()) {
+                excluded_ranges.push((child.start_byte(), child.end_byte()));
+                at = at.max(child.end_byte());
+                break;
+            }
+        }
+    }
+}
+
+/// Copies `node`'s text with each of `excluded_ranges` (ascending, from one
+/// of the collectors above) replaced by a single space.
+fn splice_excluded_ranges(
+    node: Node<'_>,
+    source: &str,
+    excluded_ranges: &[(usize, usize)],
+) -> String {
     let start = node.start_byte();
     let text = &source[start..node.end_byte()];
     if excluded_ranges.is_empty() {
@@ -347,7 +436,7 @@ pub fn reference_text(node: Node<'_>, source: &str, excluded_kinds: &[&str]) -> 
     }
     let mut result = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for (range_start, range_end) in excluded_ranges {
+    for &(range_start, range_end) in excluded_ranges {
         let relative_start = range_start - start;
         let relative_end = range_end - start;
         if relative_start > cursor {
@@ -1258,6 +1347,170 @@ mod tests {
                 assert_eq!(cursor.node(), tree.root_node(), "cursor is restored");
                 assert!(expected.len() > 10, "sample exercises a real tree");
             }
+        }
+    }
+
+    /// Every node of `tree` (each one a possible body root), compared between
+    /// the full walk and the trigger-byte descent. Returns how many excluded
+    /// ranges the walk found, so callers can assert the sample exercised them.
+    fn assert_triggered_matches_walk_at_every_node(
+        tree: &tree_sitter::Tree,
+        source: &str,
+        excluded_kinds: &[&str],
+        triggers: &[u8],
+    ) -> usize {
+        let mut nodes = Vec::new();
+        reference_preorder(tree.root_node(), false, &mut nodes);
+        nodes.push(tree.root_node());
+        let mut excluded = 0;
+        for node in nodes {
+            assert_triggered_matches_walk(node, source, excluded_kinds, triggers);
+            let mut ranges = Vec::new();
+            collect_excluded_ranges(node, excluded_kinds, &mut ranges);
+            excluded += ranges.len();
+        }
+        excluded
+    }
+
+    fn assert_triggered_matches_walk(
+        node: Node<'_>,
+        source: &str,
+        excluded_kinds: &[&str],
+        triggers: &[u8],
+    ) {
+        let mut walked = Vec::new();
+        collect_excluded_ranges(node, excluded_kinds, &mut walked);
+        if !node.has_error() {
+            // The descent itself, not only the guarded public entry point.
+            let mut descended = Vec::new();
+            collect_triggered_excluded_ranges(
+                node,
+                source,
+                excluded_kinds,
+                triggers,
+                &mut descended,
+            );
+            assert_eq!(descended, walked, "ranges for {:?}", node.kind());
+        }
+        assert_eq!(
+            reference_text_by_trigger(node, source, excluded_kinds, triggers),
+            reference_text(node, source, excluded_kinds),
+            "text for {:?} at {}",
+            node.kind(),
+            node.start_byte()
+        );
+    }
+
+    /// The trigger contract itself: every excluded node's text holds a
+    /// trigger byte.
+    fn assert_every_excluded_node_holds_a_trigger(
+        tree: &tree_sitter::Tree,
+        source: &str,
+        excluded_kinds: &[&str],
+        triggers: &[u8],
+    ) {
+        let mut nodes = Vec::new();
+        reference_preorder(tree.root_node(), false, &mut nodes);
+        for node in nodes {
+            if excluded_kinds.contains(&node.kind()) && !node.has_error() {
+                let text = &source.as_bytes()[node.start_byte()..node.end_byte()];
+                assert!(
+                    text.iter().any(|byte| triggers.contains(byte)),
+                    "{:?} node {:?} holds no trigger byte",
+                    node.kind(),
+                    String::from_utf8_lossy(text)
+                );
+            }
+        }
+    }
+
+    const GO_TRIGGER_SAMPLES: [&str; 3] = [
+        "package p\n\n// lead comment names g\nfunc f(x int) int {\n\
+         \ty := x / 2 // halve, call g(x)\n\
+         \ts := \"g(x) \\\" not a call\" + `raw g(x)\n multi` + string('g')\n\
+         \t/* block g(x) */ r := '\\''\n\
+         \tb := []byte(\"\")\n\
+         \treturn g(y) + len(s) + int(r) + len(b) + h(func() int { return 1 /* g */ })\n}\n\
+         func (w *W) M() string { return fmt.Sprintf(\"%d/%s\", 1, `a/b`) }\n\
+         var v = map[string]rune{\"k\": 'v'}\n",
+        "package p\nfunc empty() {}\nfunc slashes(a, b int) int { return a / b / (a/b) }\n",
+        // Syntax errors: unterminated literals and a broken body.
+        "package p\nfunc broken(x int) { s := \"unterminated\n y := `raw\n}\nfunc ok() { g(\"x\") }\n",
+    ];
+
+    const RUST_TRIGGER_SAMPLES: [&str; 3] = [
+        "// lead g()\n/// doc g()\nfn f<'a>(x: &'a str) -> u8 {\n\
+         \x20   let y = 4 / 2; // halve, g()\n\
+         \x20   let s = \"g() \\\" not a call\"; let r = r#\"raw \"g()\" \"#; let b = b\"g()\";\n\
+         \x20   let c = 'g'; let q = '\\''; let bc = b'/'; /* block /* nested */ g() */\n\
+         \x20   println!(\"{} {}\", g(), 'x'); m!(a / b, \"s\", 'c', // in tokens\n);\n\
+         \x20   h(|z| z / 2) + y as u8 + c as u8 + q as u8 + bc\n}\n\
+         impl<'b> T for S<'b> { fn m(&self) -> &'b str { \"/\" } }\n",
+        "fn empty() {}\nfn slashes(a: u8, b: u8) -> u8 { a / b / (a / b) }\n",
+        "fn broken() { let s = \"unterminated;\n let c = '; }\nfn ok() { g(\"x\") }\n",
+    ];
+
+    #[test]
+    fn triggered_reference_text_matches_the_walk_in_go() {
+        let language: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+        let kinds = super::super::go::REFERENCE_EXCLUDED_KINDS;
+        let triggers = super::super::go::REFERENCE_TRIGGER_BYTES;
+        let mut excluded = 0;
+        for source in GO_TRIGGER_SAMPLES {
+            let tree = parse_with(&language, source);
+            assert_every_excluded_node_holds_a_trigger(&tree, source, kinds, triggers);
+            excluded += assert_triggered_matches_walk_at_every_node(&tree, source, kinds, triggers);
+        }
+        assert!(
+            excluded > 20,
+            "samples exercise every excluded kind ({excluded})"
+        );
+        for fixture in [
+            "tests/fixtures/go_basic/widget/widget.go",
+            "tests/fixtures/go_basic/widget/widget_test.go",
+            "tests/fixtures/coverage_mixed/main.go",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
+            let source = std::fs::read_to_string(&path).expect("fixture is readable");
+            let tree = parse_with(&language, &source);
+            assert_every_excluded_node_holds_a_trigger(&tree, &source, kinds, triggers);
+            assert_triggered_matches_walk_at_every_node(&tree, &source, kinds, triggers);
+        }
+    }
+
+    #[test]
+    fn triggered_reference_text_matches_the_walk_in_rust() {
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        let kinds = super::super::rust::REFERENCE_EXCLUDED_KINDS;
+        let triggers = super::super::rust::REFERENCE_TRIGGER_BYTES;
+        let mut excluded = 0;
+        for source in RUST_TRIGGER_SAMPLES {
+            let tree = parse_with(&language, source);
+            assert_every_excluded_node_holds_a_trigger(&tree, source, kinds, triggers);
+            excluded += assert_triggered_matches_walk_at_every_node(&tree, source, kinds, triggers);
+        }
+        assert!(
+            excluded > 20,
+            "samples exercise every excluded kind ({excluded})"
+        );
+        // A large real corpus, compared at every function body: this crate's
+        // own extractors (every literal and comment shape they use).
+        for file in ["src/languages/rust.rs", "src/redaction.rs"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let source = std::fs::read_to_string(&path).expect("source is readable");
+            let tree = parse_with(&language, &source);
+            assert_every_excluded_node_holds_a_trigger(&tree, &source, kinds, triggers);
+            let mut nodes = Vec::new();
+            reference_preorder(tree.root_node(), true, &mut nodes);
+            let bodies: Vec<_> = nodes
+                .into_iter()
+                .filter(|node| node.kind() == "function_item")
+                .collect();
+            assert!(bodies.len() > 20, "{file} has real bodies");
+            for body in bodies {
+                assert_triggered_matches_walk(body, &source, kinds, triggers);
+            }
+            assert_triggered_matches_walk(tree.root_node(), &source, kinds, triggers);
         }
     }
 }
