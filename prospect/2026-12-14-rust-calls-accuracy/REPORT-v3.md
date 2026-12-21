@@ -48,7 +48,7 @@ Secondary (registered, not in the verdict):
    true calls; lanes that read any resolution are unchanged.
 3. Residual false positives, 29 total, 15 + 9 + 4 + 1 (was 1,332 in v2 incl. clap):
    - 15 path calls (`Config::default()`, `ParserBuilder::default()`) linked to `default` of a *different*
-     same-named type in another module (regex-automata has 8 `Config` types).
+     same-named type in another module (regex-automata defines 9 `pub struct Config` types).
    - 9 `self.m()` that picked a trait-impl or foreign-type method of the same name over the
      inherent/std one (`self.as_str()` in `impl … for String`, `self.stride2()`).
    - 4 local bindings resolved to an unrelated same-named fn: closures `let span = || …`,
