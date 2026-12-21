@@ -84,7 +84,7 @@ cp -a /secure/eg-store.key /backups/keys/
 # Restore: copy both back, then open normally.
 cp -a /backups/egregore-enc-2026-09-30 .egregore-enc
 # (key file back in place)
-eg inspect .egregore-enc --summary   # opens encrypted, no extra flags
+eg inspect --data-dir .egregore-enc   # opens encrypted, no extra flags
 ```
 
 ## Machine codes

@@ -105,7 +105,7 @@ observations of the same symbol at different commits never share a vector.
   with): read-only, always refuses rather than ranking across vector spaces.
   Re-embed is what an operator runs *after* deciding the store should move to
   the new model; the refusal itself never mutates anything.
-- **Source-edit refresh** (`eg scan --refresh`, issue #98): re-embeds only
+- **Source-edit refresh** (`eg refresh --embed`, issue #98): re-embeds only
   the nodes whose sources changed, under the *same* model. Re-embed
   re-embeds *every* previously-embedded node, under a *different* model.
 - **`--dry-run`**: plans the re-embed (candidate count, target model,

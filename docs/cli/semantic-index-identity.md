@@ -70,7 +70,7 @@ an existing kind in the existing `semantic` domain.
 
 Which identity a model records is decided in ONE place
 (`reembed::resolve_embedding_model`), shared by every `--embed` write path
-(`eg ingest`, `eg refresh`, `eg watch`, `eg init`, `eg scan --embed`),
+(`eg ingest`, `eg refresh`, `eg watch`, `eg init`),
 `eg re-embed`, and `eg query semantic --embed-model`. The split is by MODEL,
 never by command:
 

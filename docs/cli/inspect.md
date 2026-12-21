@@ -170,7 +170,7 @@ envelope, which additionally carries a `snapshot_timestamp`.
 ### ScanCoverage freshness on exported JSONL (issue #406)
 
 When reading an **exported** JSONL (`eg export`) that contains multiple physical
-`ScanCoverage` versions for the same repository, `eg inspect --graph` resolves
+`ScanCoverage` versions for the same repository, `eg inspect <GRAPH>` resolves
 the current version by `valid_time` at RFC 3339 **instant** precision, THEN — on
 a tie — by the record's full-precision `coverage_generation` instant. The
 full-scan path stamps `valid_time` at **seconds** precision, so two full scans of
