@@ -6,7 +6,7 @@ use super::*;
 /// propagating the error so that `main` does not emit a second human-readable line
 /// after the JSON envelope has already been written.
 pub(crate) fn write_evidence_error(e: &crate::evidence::ProvenanceError) -> ! {
-    eprintln!(r#"{{"code":"{}", "field":"{}"}}"#, e.code, e.field);
+    eprintln!("{}", e.to_json());
     process::exit(1);
 }
 
@@ -49,8 +49,10 @@ fn resolve_supersession_target(
         (None, Some(id)) => (id, EdgeLabel::Contradicts, "contradicts"),
         // Clap `conflicts_with` rejects this combination before we get here.
         (Some(_), Some(_)) => {
-            eprintln!(r#"{{"code":"invalid_field", "field":"supersedes"}}"#);
-            process::exit(1);
+            write_evidence_error(&crate::evidence::ProvenanceError::invalid(
+                "supersedes",
+                "either --supersedes or --contradicts, not both",
+            ));
         }
     };
     if target_id.is_empty() {
@@ -152,6 +154,7 @@ pub(crate) fn write_evidence(kind: WriteKind) -> Result<()> {
             if evidence_domain != "codegraph" && evidence_domain != "verification" {
                 write_evidence_error(&crate::evidence::ProvenanceError::invalid(
                     "evidence_domain",
+                    crate::evidence::one_of(crate::evidence::EVIDENCE_DOMAINS),
                 ));
             }
             let relation = if evidence_domain == "verification" {
@@ -400,6 +403,7 @@ pub(crate) fn write_evidence(kind: WriteKind) -> Result<()> {
             let Some(relation) = observation_relation(&evidence_domain) else {
                 write_evidence_error(&crate::evidence::ProvenanceError::invalid(
                     "evidence_domain",
+                    crate::evidence::one_of(crate::evidence::EVIDENCE_DOMAINS),
                 ));
             };
             let evidence_links =

@@ -330,6 +330,55 @@ fn forbidden_evidence_domain_is_rejected_before_daemon_contact() {
     assert_eq!(error.field, "evidence.target_domain");
 }
 
+#[test]
+fn invalid_field_payload_names_the_accepted_shape() {
+    // Wayfinder: the MCP envelope carries the same `expected` remedy as the
+    // CLI, both as its own field and inside `message`, without echoing the
+    // rejected value.
+    let args = valid_args(
+        Path::new("/tmp/unused"),
+        DANGLING_SYMBOL_ID,
+        "SENTINEL_DOMAIN",
+    );
+    let error = record_observation_request_from_args(&args)
+        .err()
+        .expect("unknown evidence domain must be rejected");
+    let payload = aletheia_egregore::mcp::provenance_error_payload(&error);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["error"]["code"], "invalid_field");
+    assert_eq!(payload["error"]["field"], "evidence.target_domain");
+    assert_eq!(
+        payload["error"]["expected"],
+        "one of: codegraph, verification"
+    );
+    assert_eq!(
+        payload["error"]["message"],
+        "evidence.target_domain is invalid: expected one of: codegraph, verification"
+    );
+    assert!(!payload.to_string().contains("SENTINEL_DOMAIN"));
+}
+
+#[test]
+fn missing_field_payload_is_unchanged() {
+    let mut args = valid_args(Path::new("/tmp/unused"), DANGLING_SYMBOL_ID, "codegraph");
+    args.agent_id = None;
+    let error = record_observation_request_from_args(&args)
+        .err()
+        .expect("missing agent_id must be rejected");
+    let payload = aletheia_egregore::mcp::provenance_error_payload(&error);
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "missing_field",
+                "field": "agent_id",
+                "message": "agent_id is required",
+            }
+        })
+    );
+}
+
 // ── Producer envelope: MCP origin distinguishable from CLI origin ─────────────
 
 #[test]

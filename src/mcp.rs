@@ -3926,7 +3926,12 @@ fn record_observation_evidence_link(
     let relation = match target_domain {
         "codegraph" => EdgeLabel::Observes.as_str(),
         "verification" => EdgeLabel::ValidatedBy.as_str(),
-        _ => return Err(ProvenanceError::invalid("evidence.target_domain")),
+        _ => {
+            return Err(ProvenanceError::invalid(
+                "evidence.target_domain",
+                crate::evidence::one_of(crate::evidence::EVIDENCE_DOMAINS),
+            ));
+        }
     };
     Ok(EvidenceLink {
         target_record_id: Some(target_record_id),
@@ -3936,7 +3941,12 @@ fn record_observation_evidence_link(
         as_of_commit: match target.as_of_commit.as_deref() {
             None => None,
             Some(commit) if !commit.is_empty() => Some(commit.to_owned()),
-            Some(_) => return Err(ProvenanceError::invalid("evidence.as_of_commit")),
+            Some(_) => {
+                return Err(ProvenanceError::invalid(
+                    "evidence.as_of_commit",
+                    "a non-empty commit SHA, or omit the field",
+                ));
+            }
         },
         target_repo_relative_path: None,
         target_span: None,
@@ -3947,21 +3957,33 @@ fn record_observation_evidence_link(
 /// Maps a [`ProvenanceError`] to the frozen structured error envelope.
 ///
 /// The envelope names the offending field but never echoes payload text: the
-/// message carries only the stable code and the field path.
+/// message carries only the stable code, the field path and, for
+/// `invalid_field`, the static `expected` shape (also its own field).
 #[must_use]
 pub fn provenance_error_payload(error: &ProvenanceError) -> Value {
-    let message = match error.code {
-        "missing_field" => format!("{} is required", error.field),
-        _ => format!("{} is invalid", error.field),
-    };
-    json!({
-        "ok": false,
-        "error": {
-            "code": error.code,
-            "field": error.field,
-            "message": message,
-        }
-    })
+    error.expected.as_ref().map_or_else(
+        || {
+            json!({
+                "ok": false,
+                "error": {
+                    "code": error.code,
+                    "field": error.field,
+                    "message": format!("{} is required", error.field),
+                }
+            })
+        },
+        |expected| {
+            json!({
+                "ok": false,
+                "error": {
+                    "code": error.code,
+                    "field": error.field,
+                    "message": format!("{} is invalid: expected {expected}", error.field),
+                    "expected": expected,
+                }
+            })
+        },
+    )
 }
 
 /// Structured error for a write the daemon refused after accepting the

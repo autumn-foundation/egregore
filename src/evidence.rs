@@ -78,14 +78,20 @@ pub struct EvidenceProvenance {
 /// Machine-readable provenance or field validation error.
 ///
 /// The `code` is always a stable, machine-parseable string (`"missing_field"` or
-/// `"invalid_field"`). The `field` names the exact field path. The error message
-/// **never echoes sensitive payload text**.
+/// `"invalid_field"`). The `field` names the exact field path. An
+/// `invalid_field` error also carries `expected`, the accepted shape of the
+/// field, so a caller can correct the value without a second lookup. The
+/// error **never echoes the rejected value or other payload text**: `expected`
+/// is built only from static text and the published closed vocabularies.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ProvenanceError {
     /// Stable error code: `"missing_field"` or `"invalid_field"`.
     pub code: &'static str,
     /// Dot-separated field path (e.g. `"agent_id"`, `"source_handle"`).
     pub field: String,
+    /// The accepted shape of an `invalid_field` value (`None` for
+    /// `missing_field`, whose remedy is to supply the field).
+    pub expected: Option<String>,
 }
 
 impl ProvenanceError {
@@ -95,22 +101,71 @@ impl ProvenanceError {
         Self {
             code: "missing_field",
             field: field.into(),
+            expected: None,
         }
     }
 
     /// Creates an `invalid_field` error for the named field.
+    ///
+    /// `expected` states the accepted shape (for example `"one of: pass,
+    /// fail"`). It must never contain the rejected value: pass static text
+    /// or [`one_of`] over a published vocabulary.
     #[must_use]
-    pub fn invalid(field: impl Into<String>) -> Self {
+    pub fn invalid(field: impl Into<String>, expected: impl Into<String>) -> Self {
         Self {
             code: "invalid_field",
             field: field.into(),
+            expected: Some(expected.into()),
         }
+    }
+
+    /// Renders the CLI's one-line JSON error envelope.
+    ///
+    /// The `code`/`field` prefix is the shipped byte shape
+    /// (`{"code":"missing_field", "field":"agent_id"}`); an `invalid_field`
+    /// error appends `, "expected":"…"`.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let field = serde_json::to_string(&self.field).unwrap_or_else(|_| "\"\"".to_owned());
+        self.expected.as_ref().map_or_else(
+            || format!(r#"{{"code":"{}", "field":{field}}}"#, self.code),
+            |expected| {
+                let expected =
+                    serde_json::to_string(expected).unwrap_or_else(|_| "\"\"".to_owned());
+                format!(
+                    r#"{{"code":"{}", "field":{field}, "expected":{expected}}}"#,
+                    self.code
+                )
+            },
+        )
     }
 }
 
+/// Formats a closed vocabulary as an `expected` remedy: `one of: a, b, c`.
+#[must_use]
+pub fn one_of(values: &[&str]) -> String {
+    format!("one of: {}", values.join(", "))
+}
+
+/// `expected` text for every RFC 3339 timestamp field.
+const RFC3339_EXPECTED: &str = "an RFC 3339 timestamp with a UTC offset, e.g. 2026-05-30T10:00:00Z";
+
+/// `expected` text for every confidence field.
+pub const CONFIDENCE_EXPECTED: &str = "a number in [0.0, 1.0]";
+
+/// Accepted evidence-target domains for observation and decision writes.
+pub const EVIDENCE_DOMAINS: &[&str] = &["codegraph", "verification"];
+
 impl fmt::Display for ProvenanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: field '{}' is required", self.code, self.field)
+        match &self.expected {
+            None => write!(f, "{}: field '{}' is required", self.code, self.field),
+            Some(expected) => write!(
+                f,
+                "{}: field '{}' must be {expected}",
+                self.code, self.field
+            ),
+        }
     }
 }
 
@@ -290,7 +345,7 @@ fn validate_provenance_base(prov: &EvidenceProvenance) -> Result<(), ProvenanceE
         return Err(ProvenanceError::missing("observed_at"));
     }
     if chrono::DateTime::parse_from_rfc3339(&prov.observed_at).is_err() {
-        return Err(ProvenanceError::invalid("observed_at"));
+        return Err(ProvenanceError::invalid("observed_at", RFC3339_EXPECTED));
     }
     Ok(())
 }
@@ -348,7 +403,10 @@ const VALID_AGENT_KINDS: &[&str] = &[
 /// Validates the `agent_kind` against the published enum.
 fn validate_agent_kind(prov: &EvidenceProvenance) -> Result<(), ProvenanceError> {
     if !VALID_AGENT_KINDS.contains(&effective_agent_kind(prov)) {
-        return Err(ProvenanceError::invalid("agent_kind"));
+        return Err(ProvenanceError::invalid(
+            "agent_kind",
+            one_of(VALID_AGENT_KINDS),
+        ));
     }
     Ok(())
 }
@@ -364,7 +422,10 @@ const VALID_VERIFICATION_STATUSES: &[&str] = &["pass", "fail", "skip", "error", 
 /// Validates the `evidence_quality` field against the agent-memory domain enum.
 fn validate_evidence_quality(quality: &str) -> Result<(), ProvenanceError> {
     if !VALID_EVIDENCE_QUALITY.contains(&quality) {
-        return Err(ProvenanceError::invalid("evidence_quality"));
+        return Err(ProvenanceError::invalid(
+            "evidence_quality",
+            one_of(VALID_EVIDENCE_QUALITY),
+        ));
     }
     Ok(())
 }
@@ -372,7 +433,10 @@ fn validate_evidence_quality(quality: &str) -> Result<(), ProvenanceError> {
 /// Validates the `evidence_quality` field against the verification domain enum.
 fn validate_verification_evidence_quality(quality: &str) -> Result<(), ProvenanceError> {
     if !VALID_VERIFICATION_EVIDENCE_QUALITY.contains(&quality) {
-        return Err(ProvenanceError::invalid("evidence_quality"));
+        return Err(ProvenanceError::invalid(
+            "evidence_quality",
+            one_of(VALID_VERIFICATION_EVIDENCE_QUALITY),
+        ));
     }
     Ok(())
 }
@@ -393,7 +457,10 @@ const EXIT_CODE_FAILURE_KINDS: &[&str] = &["command_failure", "patch_invalid"];
 /// Validates the `failure_kind` against the reserved closed set.
 fn validate_failure_kind(kind: &str) -> Result<(), ProvenanceError> {
     if !VALID_FAILURE_KINDS.contains(&kind) {
-        return Err(ProvenanceError::invalid("failure_kind"));
+        return Err(ProvenanceError::invalid(
+            "failure_kind",
+            one_of(VALID_FAILURE_KINDS),
+        ));
     }
     Ok(())
 }
@@ -405,7 +472,13 @@ fn validate_failure_kind(kind: &str) -> Result<(), ProvenanceError> {
 /// a schema violation, rejected rather than silently dropped.
 fn validate_failure_exit_code(kind: &str, exit_code: Option<i64>) -> Result<(), ProvenanceError> {
     if exit_code.is_some() && !EXIT_CODE_FAILURE_KINDS.contains(&kind) {
-        return Err(ProvenanceError::invalid("exit_code"));
+        return Err(ProvenanceError::invalid(
+            "exit_code",
+            format!(
+                "no exit code unless failure_kind is {}",
+                EXIT_CODE_FAILURE_KINDS.join(" or ")
+            ),
+        ));
     }
     Ok(())
 }
@@ -465,7 +538,12 @@ fn classify_failure_targets(
             Some(domain @ ("codegraph" | "artifact")) => {
                 code_targets.push((target.as_str(), domain));
             }
-            _ => return Err(ProvenanceError::invalid("failed_on")),
+            _ => {
+                return Err(ProvenanceError::invalid(
+                    "failed_on",
+                    "a canonical codegraph: or artifact: record ID",
+                ));
+            }
         }
     }
     let mut task_targets = Vec::with_capacity(req.references_task.len());
@@ -475,7 +553,12 @@ fn classify_failure_targets(
         }
         match canonical_id_domain(target) {
             Some("project") => task_targets.push(target.as_str()),
-            _ => return Err(ProvenanceError::invalid("references_task")),
+            _ => {
+                return Err(ProvenanceError::invalid(
+                    "references_task",
+                    "a canonical project: task record ID",
+                ));
+            }
         }
     }
     Ok((code_targets, task_targets))
@@ -1031,15 +1114,17 @@ pub(crate) fn validate_observation_request(
         return Err(ProvenanceError::missing("evidence_links"));
     }
     if !(0.0..=1.0).contains(&req.confidence) {
-        return Err(ProvenanceError::invalid("confidence"));
+        return Err(ProvenanceError::invalid("confidence", CONFIDENCE_EXPECTED));
     }
     for link in &req.evidence_links {
-        let c: f64 = link
-            .confidence
-            .parse()
-            .map_err(|_| ProvenanceError::invalid("evidence_links.confidence"))?;
+        let c: f64 = link.confidence.parse().map_err(|_| {
+            ProvenanceError::invalid("evidence_links.confidence", CONFIDENCE_EXPECTED)
+        })?;
         if !(0.0..=1.0).contains(&c) {
-            return Err(ProvenanceError::invalid("evidence_links.confidence"));
+            return Err(ProvenanceError::invalid(
+                "evidence_links.confidence",
+                CONFIDENCE_EXPECTED,
+            ));
         }
         if link.relation.is_empty() {
             return Err(ProvenanceError::missing("evidence_links.relation"));
@@ -1049,11 +1134,17 @@ pub(crate) fn validate_observation_request(
         }
         // Reject relation/domain mismatches the daemon would reject.
         if link.relation == EdgeLabel::Observes.as_str() && link.target_domain != "codegraph" {
-            return Err(ProvenanceError::invalid("evidence_links.relation"));
+            return Err(ProvenanceError::invalid(
+                "evidence_links.relation",
+                "OBSERVES with a codegraph target or VALIDATED_BY with a verification target",
+            ));
         }
         if link.relation == EdgeLabel::ValidatedBy.as_str() && link.target_domain != "verification"
         {
-            return Err(ProvenanceError::invalid("evidence_links.relation"));
+            return Err(ProvenanceError::invalid(
+                "evidence_links.relation",
+                "OBSERVES with a codegraph target or VALIDATED_BY with a verification target",
+            ));
         }
         // An explicitly-set but empty target_record_id is semantically invalid.
         if link.target_record_id.as_deref() == Some("") {
@@ -1068,7 +1159,10 @@ pub(crate) fn validate_observation_request(
     // `crate::supersede_write` at the CLI layer.
     if let Some(sup) = &req.supersession {
         if !matches!(sup.label, EdgeLabel::Supersedes | EdgeLabel::Contradicts) {
-            return Err(ProvenanceError::invalid("supersession"));
+            return Err(ProvenanceError::invalid(
+                "supersession",
+                "a SUPERSEDES or CONTRADICTS edge",
+            ));
         }
         if sup.target_record_id.is_empty() {
             return Err(ProvenanceError::missing("supersession"));
@@ -1166,7 +1260,10 @@ pub fn build_observation_records_with_producer(
     if let Some(sup) = &req.supersession
         && sup.target_record_id == obs_id
     {
-        return Err(ProvenanceError::invalid("supersession"));
+        return Err(ProvenanceError::invalid(
+            "supersession",
+            "a target other than the observation being written",
+        ));
     }
 
     // Build the observation node
@@ -1822,7 +1919,7 @@ pub fn build_command_evidence_records(
         return Err(ProvenanceError::missing("executed_at"));
     }
     if chrono::DateTime::parse_from_rfc3339(&req.executed_at).is_err() {
-        return Err(ProvenanceError::invalid("executed_at"));
+        return Err(ProvenanceError::invalid("executed_at", RFC3339_EXPECTED));
     }
 
     let agent_kind = effective_agent_kind(&req.provenance);
@@ -1834,14 +1931,24 @@ pub fn build_command_evidence_records(
         .as_deref()
         .is_some_and(|s| s.len() as u64 > INLINE_PAYLOAD_CEILING)
     {
-        return Err(ProvenanceError::invalid("stdout"));
+        return Err(ProvenanceError::invalid(
+            "stdout",
+            format!(
+                "at most {INLINE_PAYLOAD_CEILING} bytes after redaction; cite larger output by its source artifact path and hash"
+            ),
+        ));
     }
     if req
         .stderr
         .as_deref()
         .is_some_and(|s| s.len() as u64 > INLINE_PAYLOAD_CEILING)
     {
-        return Err(ProvenanceError::invalid("stderr"));
+        return Err(ProvenanceError::invalid(
+            "stderr",
+            format!(
+                "at most {INLINE_PAYLOAD_CEILING} bytes after redaction; cite larger output by its source artifact path and hash"
+            ),
+        ));
     }
 
     // Redact stdout/stderr before hashing or inline storage.
@@ -1853,13 +1960,23 @@ pub fn build_command_evidence_records(
         .as_deref()
         .is_some_and(|s| s.len() as u64 > INLINE_PAYLOAD_CEILING)
     {
-        return Err(ProvenanceError::invalid("stdout"));
+        return Err(ProvenanceError::invalid(
+            "stdout",
+            format!(
+                "at most {INLINE_PAYLOAD_CEILING} bytes after redaction; cite larger output by its source artifact path and hash"
+            ),
+        ));
     }
     if redacted_stderr
         .as_deref()
         .is_some_and(|s| s.len() as u64 > INLINE_PAYLOAD_CEILING)
     {
-        return Err(ProvenanceError::invalid("stderr"));
+        return Err(ProvenanceError::invalid(
+            "stderr",
+            format!(
+                "at most {INLINE_PAYLOAD_CEILING} bytes after redaction; cite larger output by its source artifact path and hash"
+            ),
+        ));
     }
     let stdout_redacted = redacted_stdout
         .as_deref()
@@ -2063,13 +2180,22 @@ pub fn build_artifact_records(
     validate_source_artifact_both(&req.source_artifact_path, &req.source_artifact_hash)?;
 
     if !PATCH_STATUS_VALUES.contains(&req.patch_status.as_str()) {
-        return Err(ProvenanceError::invalid("patch_status"));
+        return Err(ProvenanceError::invalid(
+            "patch_status",
+            one_of(PATCH_STATUS_VALUES),
+        ));
     }
     if req.patch_status == "invalid_syntax" && !req.target_files.is_empty() {
-        return Err(ProvenanceError::invalid("target_files"));
+        return Err(ProvenanceError::invalid(
+            "target_files",
+            "no target files when patch_status is invalid_syntax",
+        ));
     }
     if req.patch_status == "invalid_no_base" && req.base_commit.is_some() {
-        return Err(ProvenanceError::invalid("base_commit"));
+        return Err(ProvenanceError::invalid(
+            "base_commit",
+            "no base commit when patch_status is invalid_no_base",
+        ));
     }
     // Applied statuses imply a known base — unknown_base_reason is only for unverified/invalid.
     if APPLIED_STATUSES.contains(&req.patch_status.as_str())
@@ -2154,10 +2280,18 @@ pub fn build_artifact_records(
     let redacted_bytes_size = redacted_patch.len() as u64;
 
     if raw_bytes_size.max(redacted_bytes_size) > INLINE_PAYLOAD_CEILING {
-        return Err(ProvenanceError::invalid("patch_bytes"));
+        return Err(ProvenanceError::invalid(
+            "patch_bytes",
+            format!(
+                "a patch of at most {INLINE_PAYLOAD_CEILING} bytes, before and after redaction"
+            ),
+        ));
     }
     if redacted_bytes_size > raw_bytes_size {
-        return Err(ProvenanceError::invalid("patch_bytes"));
+        return Err(ProvenanceError::invalid(
+            "patch_bytes",
+            "a patch that redaction does not lengthen (remove secret-shaped values)",
+        ));
     }
     let patch_inline = Some(redacted_patch);
     let patch_handle = Box::new(PatchHandle {
@@ -2353,20 +2487,28 @@ pub fn build_verification_records(
         return Err(ProvenanceError::missing("executed_at"));
     }
     if chrono::DateTime::parse_from_rfc3339(&req.executed_at).is_err() {
-        return Err(ProvenanceError::invalid("executed_at"));
+        return Err(ProvenanceError::invalid("executed_at", RFC3339_EXPECTED));
     }
     if req.status.is_empty() {
         return Err(ProvenanceError::missing("status"));
     }
     if !VALID_VERIFICATION_STATUSES.contains(&req.status.as_str()) {
-        return Err(ProvenanceError::invalid("status"));
+        return Err(ProvenanceError::invalid(
+            "status",
+            one_of(VALID_VERIFICATION_STATUSES),
+        ));
     }
     if req
         .stdout
         .as_deref()
         .is_some_and(|s| s.len() as u64 > INLINE_PAYLOAD_CEILING)
     {
-        return Err(ProvenanceError::invalid("stdout"));
+        return Err(ProvenanceError::invalid(
+            "stdout",
+            format!(
+                "at most {INLINE_PAYLOAD_CEILING} bytes after redaction; cite larger output by its source artifact path and hash"
+            ),
+        ));
     }
 
     let agent_kind = effective_agent_kind(&req.provenance);
@@ -2378,7 +2520,12 @@ pub fn build_verification_records(
         .as_deref()
         .is_some_and(|s| s.len() as u64 > INLINE_PAYLOAD_CEILING)
     {
-        return Err(ProvenanceError::invalid("stdout"));
+        return Err(ProvenanceError::invalid(
+            "stdout",
+            format!(
+                "at most {INLINE_PAYLOAD_CEILING} bytes after redaction; cite larger output by its source artifact path and hash"
+            ),
+        ));
     }
     let stdout_hash = {
         let mut h = blake3::Hasher::new();
@@ -2560,7 +2707,10 @@ pub fn build_verification_records(
             return Err(ProvenanceError::missing("linked_command_evidence_id"));
         }
         if !cmd_id.starts_with("agent_memory:v1:") {
-            return Err(ProvenanceError::invalid("linked_command_evidence_id"));
+            return Err(ProvenanceError::invalid(
+                "linked_command_evidence_id",
+                "an agent_memory:v1: command-evidence record ID (the evidence_handle of a command-evidence write)",
+            ));
         }
         let has_evidence_edge = GraphRecord::agent_memory_edge(
             EdgeLabel::HasEvidence,
@@ -2577,4 +2727,57 @@ pub fn build_verification_records(
         record_id: ver_id,
         records,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_field_envelope_keeps_the_shipped_bytes() {
+        let e = ProvenanceError::missing("agent_id");
+        assert_eq!(e.expected, None);
+        assert_eq!(
+            e.to_json(),
+            r#"{"code":"missing_field", "field":"agent_id"}"#
+        );
+        assert_eq!(e.to_string(), "missing_field: field 'agent_id' is required");
+    }
+
+    #[test]
+    fn invalid_field_envelope_appends_expected_and_parses() {
+        let e = ProvenanceError::invalid("status", one_of(VALID_VERIFICATION_STATUSES));
+        let json = e.to_json();
+        assert!(json.starts_with(r#"{"code":"invalid_field", "field":"status", "expected":"#));
+        let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(v["expected"], "one of: pass, fail, skip, error, timeout");
+        // Display no longer calls an invalid value "required".
+        assert_eq!(
+            e.to_string(),
+            "invalid_field: field 'status' must be one of: pass, fail, skip, error, timeout"
+        );
+    }
+
+    #[test]
+    fn expected_text_is_escaped_as_json() {
+        let e = ProvenanceError::invalid("f", "a \"quoted\" \\ value");
+        let v: serde_json::Value = serde_json::from_str(&e.to_json()).expect("valid JSON");
+        assert_eq!(v["expected"], "a \"quoted\" \\ value");
+    }
+
+    #[test]
+    fn invalid_timestamp_names_rfc3339_without_echoing_the_value() {
+        let prov = EvidenceProvenance {
+            agent_id: "a".to_owned(),
+            agent_kind: "other".to_owned(),
+            session_id: "s".to_owned(),
+            observed_at: "SENTINEL-not-a-time".to_owned(),
+            source_handle: None,
+        };
+        let e = validate_provenance_base(&prov).expect_err("rejected");
+        assert_eq!(e.field, "observed_at");
+        assert!(!e.to_json().contains("SENTINEL"));
+        let expected = e.expected.expect("remedy");
+        assert!(expected.contains("RFC 3339"), "{expected}");
+    }
 }

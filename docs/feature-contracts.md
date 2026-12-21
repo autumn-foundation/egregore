@@ -2673,6 +2673,24 @@ auto-verifies, re-runs tests, or edits any status, and introduces no new graph
 domain, node kind, edge vocabulary, importer, trust model, or schema version. See
 `docs/cli/criteria-coverage.md`.
 
+### `eg write` rejections name the accepted shape (Wayfinder)
+
+Every `invalid_field` rejection from `eg write observation`, `command-evidence`,
+`artifact`, `verification`, `decision` and `failure`, and from the MCP
+`record_observation`, `record_decision` and `record_failure` tools, carries an additive `expected`
+field naming the accepted shape: an RFC 3339 example, a `[0.0, 1.0]` range, the
+closed vocabulary (`one of: pass, fail, …`, built from the same constant the
+validator checks), a size ceiling, or the conditional rule (`no exit code
+unless failure_kind is command_failure or patch_invalid`). Code, field, exit
+code `1`, the empty stdout and the `missing_field` envelope are unchanged
+byte for byte; the CLI appends `, "expected":"…"` to the shipped
+`{"code":"invalid_field", "field":"…"}` line, and the MCP `message` reads
+`<field> is invalid: expected <shape>`. `expected` is static text and never
+echoes the rejected value. Core: `ProvenanceError::invalid(field, expected)`
+and `ProvenanceError::to_json` in `src/evidence.rs`, so a new rejection cannot
+compile without a remedy. Tests: `tests/integration/write_error_remedy.rs`
+(19 CLI modes) and `tests/integration/mcp_record_observation.rs`.
+
 ## Importers, daemon, store
 
 ### `eg import-claude-code` command runs are agent memory (#591)
