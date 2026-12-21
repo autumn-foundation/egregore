@@ -257,3 +257,57 @@ fn brief_never_reads_an_untracked_symlink_out_of_the_repository() {
         "the untracked path is still listed"
     );
 }
+
+#[test]
+fn a_committed_doc_root_symlink_never_imports_docs_from_outside() {
+    // `eg import docs` already skips a symlinked entry INSIDE a doc root, but
+    // the root itself (`docs/adr`) was followed: a committed
+    // `docs/adr -> ../../elsewhere` imported every outside `.md` title under a
+    // repo-relative path.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let outside = temp.path().join("elsewhere");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    std::fs::write(
+        outside.join("0001-private.md"),
+        "# OUTSIDE_SENTINEL_TITLE\n\nStatus: Accepted\n\nSee `src/lib.rs`.\n",
+    )
+    .expect("write outside doc");
+
+    let origin = temp.path().join("origin");
+    init_repo(&origin);
+    std::fs::create_dir_all(origin.join("docs")).expect("mkdir docs");
+    std::fs::create_dir_all(origin.join("src")).expect("mkdir src");
+    std::fs::write(origin.join("src/lib.rs"), "pub fn a() {}\n").expect("write lib");
+    std::os::unix::fs::symlink("../../elsewhere", origin.join("docs/adr")).expect("symlink adr");
+    git(&origin, &["add", "-A"]);
+    git(&origin, &["commit", "-qm", "one"]);
+    let clone = temp.path().join("clone");
+    let output = Command::new("git")
+        .args(["-c", "core.symlinks=true", "clone", "-q"])
+        .arg(&origin)
+        .arg(&clone)
+        .stdin(Stdio::null())
+        .output()
+        .expect("git clone");
+    assert!(output.status.success(), "git clone failed");
+
+    let code_graph = temp.path().join("graph.jsonl");
+    scan(&clone, &code_graph);
+    let out = temp.path().join("docs.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_egregore"))
+        .args(["import", "docs", "--repo-root"])
+        .arg(&clone)
+        .arg("--code-graph")
+        .arg(&code_graph)
+        .arg("--out")
+        .arg(&out)
+        .stdin(Stdio::null())
+        .output()
+        .expect("egregore should execute");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let written = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        !written.contains("OUTSIDE_SENTINEL_TITLE") && !stdout.contains("OUTSIDE_SENTINEL_TITLE"),
+        "a document outside the repository was imported"
+    );
+}
