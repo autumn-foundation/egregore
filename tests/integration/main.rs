@@ -295,3 +295,5 @@ mod log_frame_host_paths;
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.
 mod git_config_command_exec;
+// Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
+mod write_error_remedy;
