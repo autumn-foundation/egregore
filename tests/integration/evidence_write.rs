@@ -9,9 +9,10 @@ use aletheia_egregore::{
     evidence::{
         ArtifactRequest, CommandEvidenceRequest, EvidenceProvenance, ObservationRequest,
         VerificationRequest, build_artifact_records, build_command_evidence_records,
-        build_observation_records, build_verification_records,
+        build_observation_records, build_observation_records_with_producer,
+        build_verification_records,
     },
-    ir::{Domain, EdgeLabel, EvidenceLink, NodeKind},
+    ir::{Domain, EdgeLabel, EvidenceLink, NodeKind, Producer, ProducerKind},
 };
 
 // ── Shared fixture helpers ──────────────────────────────────────────────────
@@ -949,8 +950,22 @@ fn repeated_observation_writes_produce_identical_session_nodes() {
         supersession: None,
     };
 
-    let out_a = build_observation_records(&make_req("observation one")).expect("a must succeed");
-    let out_b = build_observation_records(&make_req("observation two")).expect("b must succeed");
+    // The clock is pinned: `build_observation_records` stamps
+    // `producer_started_at` from the wall clock per call, so two builds that
+    // straddle a second boundary differ in that field alone (the CI flake
+    // this pin removes). The unpinned path is checked below against the
+    // store's own comparison form.
+    let producer = Producer {
+        egregore_version: env!("CARGO_PKG_VERSION").to_owned(),
+        egregore_git: None,
+        producer_kind: ProducerKind::ObservationWriter,
+        producer_components: std::collections::BTreeMap::new(),
+        producer_started_at: "2026-05-30T10:00:00Z".to_owned(),
+    };
+    let out_a = build_observation_records_with_producer(&make_req("observation one"), &producer)
+        .expect("a must succeed");
+    let out_b = build_observation_records_with_producer(&make_req("observation two"), &producer)
+        .expect("b must succeed");
 
     let session_a = out_a
         .records
@@ -992,6 +1007,32 @@ fn repeated_observation_writes_produce_identical_session_nodes() {
     assert_eq!(
         json_a, json_b,
         "AgentSession payloads must be identical across writes for the same session"
+    );
+
+    // Through the wall-clock CLI builder, the session node the store compares
+    // (`convergence_form`, which clears the per-run producer stamp) is the
+    // same, so a second observation never conflicts on its session node.
+    let session_node = |text: &str| {
+        build_observation_records(&make_req(text))
+            .expect("CLI builder must succeed")
+            .records
+            .into_iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    aletheia_egregore::ir::GraphRecord::Node {
+                        kind: NodeKind::AgentSession,
+                        ..
+                    }
+                )
+            })
+            .expect("session node must be in the batch")
+            .convergence_form()
+    };
+    assert_eq!(
+        session_node("observation one"),
+        session_node("observation two"),
+        "AgentSession convergence forms must match across wall-clock writes"
     );
 }
 

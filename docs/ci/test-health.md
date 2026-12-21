@@ -77,6 +77,31 @@ green only on its second attempt.
 
 No signature has recurred on `trunk` since its fix landed.
 
+### Census 2026-12-14 to 2026-12-21
+
+255 `CI` runs: 132 green, 112 cancelled by newer pushes, 11 failed, none
+re-run. Four failed runs were red in fmt/clippy or in every test cell (real
+branch failures). The seven single-cell failures, by signature:
+
+| Test | Failures seen | Signature | Mechanism | Status |
+| --- | --- | --- | --- | --- |
+| `semantic_index_unreadable::unreadable_refusal_is_byte_identical_across_runs` | 2 (one on trunk, `0463701`) | stderr path differs in the read-copy slot, `...-0/store` vs `...-1/store` | resource contention: another store's reclaim probe held a just-freed slot lock, so the second read took slot 1 | fixed by `7940c25` (claims serialized under `.claim.lock`) |
+| `adapters::read_copy::tests::another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot` | 1 (that fix's own branch) | slot bumped by a concurrent probe inside the test process | the fix's regression test shared the process with other lock users | fixed by `940936c` (runs in an isolated child) |
+| `capture_proof::version_probe_reads_stub_version` | 1 | `SpawnFailed` | ETXTBSY: a parallel test's fork inherited the stub's write fd | fixed by `bbebece` (spawn retried while `ExecutableFileBusy`); the failing commit predates it |
+| `supersede_write::five_identical_supersede_writes_are_byte_identical` | 1 (trunk, `45ee9d8`) | `producer_started_at` `16:06:32Z` vs `16:06:33Z` inside one test | wall clock: `build_observation_records` stamps the CLI writer's producer from `now` per call; five builds straddled a second | clock pinned in the test (this PR) |
+| `evidence_write::repeated_observation_writes_produce_identical_session_nodes` | 0 on CI | (found by the ticking-clock run below) | same wall-clock stamp on the compared `AgentSession` node | clock pinned; the unpinned builder is checked through `convergence_form` (this PR) |
+| `repair::successful_repair_leaves_daemon_start_working` | 1 (PR #657) | `daemon start failed`, ~10 s | resource contention: `daemon start` used the default port 37383, inside Linux's ephemeral range (32768-60999), so any loopback socket in the parallel suite could hold it | `--port 0` (this PR); the hidden cause is product issue #668 |
+
+Controlled-variable runs that locate the last two mechanisms (they replay
+the defect deterministically instead of waiting for a 1-in-100 run):
+
+- **Held port.** Bind `127.0.0.1:37383` in another process, then run the
+  repair test. Before `--port 0`: red 1/1 with exactly the CI signature
+  (`daemon failed to start`, 10.0 s). After: green.
+- **Ticking clock.** Temporarily make `evidence::evidence_producer` return a
+  different second on every call and run the whole integration binary. Before:
+  exactly two tests red (the two above), 4540 passed. After: green.
+
 ## Local measurements (2026-12-14, trunk `deb46ea`)
 
 Taken on a 4-core, 15 GB container, the same shape as the CI runner.
@@ -116,9 +141,9 @@ product bug. `#[ignore]` without an entry here is a test nobody is running.
 
 | Test | Ignored since | Reason in code | Owner | Diagnose by | Status |
 | --- | --- | --- | --- | --- | --- |
-| `semantic_index_identity::compatible_query_is_byte_identical_across_five_runs` | 2026-07-30 (`e412036`) | needs a local embedding model | Semaphore | 2026-12-21 | CI has the model cached and runs other model-backed tests; candidate to return to the suite once a CI rerun shows it green |
-| `trust_class::semantic_context_labels_the_match_anchor_and_every_section` | 2026-08-11 (`8a77ebd`) | needs a local embedding model | Semaphore | 2026-12-21 | same |
-| `citation_audit::semantic_workflow_enabled_over_embedded_store` | 2026-07-30 (`40df5a5`, repo import) | needs a local embedding model | Semaphore | 2026-12-21 | same |
+| `semantic_index_identity::compatible_query_is_byte_identical_across_five_runs` | 2026-07-30 (`e412036`) | needs a local embedding model | Semaphore | 2027-01-04 | reviewed 2026-12-21: not a flake, an offline-convention ignore (the model is fetched from the Hugging Face Hub). CI already caches the model and runs five other Hub tests unignored, so the open question is policy, not diagnosis: run these three on CI (unignore, or an `--ignored` step) or keep them manual. Needs a maintainer decision |
+| `trust_class::semantic_context_labels_the_match_anchor_and_every_section` | 2026-08-11 (`8a77ebd`) | needs a local embedding model | Semaphore | 2027-01-04 | same |
+| `citation_audit::semantic_workflow_enabled_over_embedded_store` | 2026-07-30 (`40df5a5`, repo import) | needs a local embedding model | Semaphore | 2027-01-04 | same |
 
 Not quarantine (opt-in by design, never part of the verdict):
 `graph_index::perf_deps_cold_vs_indexed` (a perf benchmark) and
