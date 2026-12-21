@@ -9,7 +9,7 @@ use super::*;
 /// names is read; nothing is fetched. A crate name is validated with Cargo's
 /// package-name rule before it becomes a path component, so a crafted graph
 /// name cannot walk out of the database directory.
-fn read_advisory_catalog<'n>(
+pub(super) fn read_advisory_catalog<'n>(
     db: &Path,
     crate_names: impl Iterator<Item = &'n str>,
 ) -> Result<query::AdvisoryCatalog> {
@@ -92,7 +92,7 @@ fn read_advisory_catalog<'n>(
 /// The checkout's commit, when the database is a Git work tree root. Read
 /// only (`rev-parse`), and only from a `.git` in the database directory
 /// itself, so an enclosing repository's HEAD is never reported.
-fn advisory_db_revision(db: &Path) -> Option<String> {
+pub(super) fn advisory_db_revision(db: &Path) -> Option<String> {
     if !db.join(".git").exists() {
         return None;
     }

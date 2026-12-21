@@ -1024,6 +1024,10 @@ cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/advisory-db
 cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/advisory-db --name zstd   # one crate
 cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/empty                     # non-zero (advisory_db_unrecognized)
 
+# Transitive lock packages with a known advisory, walked back to the direct dependency
+cargo run -- query advisory-paths --graph graph.jsonl --lockfile Cargo.lock --advisory-db /tmp/advisory-db   # exit 0, via_referenced_dependency first
+cargo run -- query advisory-paths --graph graph.jsonl --lockfile missing.lock --advisory-db /tmp/advisory-db # non-zero (lockfile_unreadable)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -2210,6 +2214,22 @@ for an answer, including a clean one (`no_affected_dependencies`); non-zero
 declarations are typed diagnostics (`skipped_advisory`, `version_unknown`). The database path is
 never echoed. Leads, never proof (`disclaimer`): transitive dependencies, features, method calls
 on values and macros are out of scope. See `docs/cli/advisories.md`.
+
+### `eg query advisory-paths`
+
+`eg query advisory-paths` covers what `advisories` leaves out: it parses the `Cargo.lock` named by
+`--lockfile` (never running cargo), matches every **transitive** package (neither a source-less
+root nor a root's direct dependency, the "head") against the same local advisory-db with the same
+version rules, and lists for each affected package every (root, head) that reaches it with the
+shortest chain (ties broken on the sorted (name, version, source) sequence; chains never pass
+through a root). Exposure: `via_referenced_dependency` > `via_unreferenced_dependency` >
+`via_undeclared_dependency`, from the head's code sites as `advisories` counts them. Ordering:
+exposure, kind, package, version, source, advisory id. Exit 0 for an answer, including
+`no_affected_transitive_packages`; non-zero `lockfile_unreadable` / `lockfile_unrecognized` /
+`advisory_db_*`. A wrong or stale lockfile is disclosed (`lockfile_roots_not_in_graph`,
+`lockfile_version_drift`), unresolvable dependency entries are `unresolved_lock_dependency`. No
+host path is echoed. Leads, never proof: targets, features and dependency kinds are not in a
+lockfile. See `docs/cli/advisory-paths.md`.
 
 ### `eg query producer-drift` (#234)
 

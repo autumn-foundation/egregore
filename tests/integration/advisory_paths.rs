@@ -1,0 +1,399 @@
+//! Tests for `eg query advisory-paths`: transitive `Cargo.lock` packages
+//! joined with a local RustSec advisory database, walked back to the direct
+//! dependencies that pull them in.
+//!
+//! The fixture workspace is scanned with the real extractor:
+//!
+//! - member `app` calls `ureq::get` (a referenced head) and declares `quiet`
+//!   without naming it (an unreferenced head) and `tester` as a
+//!   dev-dependency;
+//! - `ureq → rustls → webpki 0.103.0` (affected) and `ureq → zeta → webpki`
+//!   tie on length: the chain goes through `rustls`;
+//! - `vuln` is locked twice: `quiet → vuln 1.0.0` (affected) and
+//!   `ureq → vuln 2.0.0` (patched), so only the `quiet` path is a row;
+//! - `zstd` is a direct dependency with an advisory: `query advisories`'
+//!   row, never this lane's;
+//! - `old 0.1.0` (affected) is reached through the dev-dependency `tester`
+//!   (unreferenced) and through `ureq` (referenced): the strongest head wins.
+
+#![allow(missing_docs, clippy::doc_markdown)]
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use assert_cmd::Command;
+
+const APP_LIB: &str = r#"pub fn fetch() -> u8 {
+    ureq::get("x");
+    0
+}
+"#;
+
+fn advisory(id: &str, package: &str, extra: &str, versions: &str) -> String {
+    format!(
+        "```toml\n[advisory]\nid = \"{id}\"\npackage = \"{package}\"\ndate = \"2026-10-16\"\n{extra}\n[versions]\n{versions}\n```\n\n# {id} title\n\nBody.\n"
+    )
+}
+
+fn write(root: &Path, path: &str, body: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, body).unwrap();
+}
+
+const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+fn lock(packages: &[(&str, &str, bool, &[&str])]) -> String {
+    let mut text = String::from("version = 3\n");
+    for (name, version, registry, deps) in packages {
+        let _ = write!(
+            text,
+            "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"
+        );
+        if *registry {
+            let _ = writeln!(text, "source = \"{REGISTRY}\"");
+        }
+        if !deps.is_empty() {
+            let list: Vec<String> = deps.iter().map(|d| format!("\"{d}\"")).collect();
+            let _ = writeln!(text, "dependencies = [{}]", list.join(", "));
+        }
+    }
+    text
+}
+
+fn lock_packages(ureq_version: &str) -> String {
+    let ureq_entry = format!("ureq {ureq_version}");
+    lock(&[
+        (
+            "app",
+            "0.1.0",
+            false,
+            &["quiet", "tester", &ureq_entry, "zstd"],
+        ),
+        (
+            "ureq",
+            ureq_version,
+            true,
+            &["old", "rustls", "vuln 2.0.0", "zeta"],
+        ),
+        ("quiet", "1.0.0", true, &["vuln 1.0.0"]),
+        ("tester", "1.0.0", true, &["old"]),
+        ("old", "0.1.0", true, &[]),
+        ("rustls", "0.23.0", true, &["webpki"]),
+        ("zeta", "1.0.0", true, &["webpki"]),
+        ("webpki", "0.103.0", true, &[]),
+        ("vuln", "1.0.0", true, &[]),
+        ("vuln", "2.0.0", true, &[]),
+        ("zstd", "0.13.3", true, &[]),
+    ])
+}
+
+fn fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nureq = \"2\"\nquiet = \"1\"\nzstd = \"0.13\"\n\n[dev-dependencies]\ntester = \"1\"\n",
+    );
+    write(root, "src/lib.rs", APP_LIB);
+    write(root, "Cargo.lock", &lock_packages("2.0.0"));
+
+    let db = tempfile::tempdir().expect("tempdir");
+    let d = db.path();
+    write(
+        d,
+        "crates/webpki/RUSTSEC-2026-0001.md",
+        &advisory(
+            "RUSTSEC-2026-0001",
+            "webpki",
+            "",
+            "patched = [\">= 0.103.10\"]",
+        ),
+    );
+    write(
+        d,
+        "crates/vuln/RUSTSEC-2026-0002.md",
+        &advisory("RUSTSEC-2026-0002", "vuln", "", "patched = [\">= 2.0.0\"]"),
+    );
+    write(
+        d,
+        "crates/old/RUSTSEC-2026-0003.md",
+        &advisory(
+            "RUSTSEC-2026-0003",
+            "old",
+            "informational = \"unmaintained\"",
+            "patched = []",
+        ),
+    );
+    write(
+        d,
+        "crates/zstd/RUSTSEC-2026-0004.md",
+        &advisory("RUSTSEC-2026-0004", "zstd", "", "patched = [\">= 0.13.4\"]"),
+    );
+    (repo, db)
+}
+
+fn scan_to(root: &Path, out: &Path) {
+    Command::cargo_bin("eg")
+        .unwrap()
+        .args(["scan"])
+        .arg(root)
+        .arg("--out")
+        .arg(out)
+        .assert()
+        .success();
+}
+
+fn run(graph: &Path, lockfile: &Path, db: &Path, extra: &[&str]) -> (bool, String, String) {
+    let output = Command::cargo_bin("eg")
+        .unwrap()
+        .args(["query", "advisory-paths", "--graph"])
+        .arg(graph)
+        .arg("--lockfile")
+        .arg(lockfile)
+        .arg("--advisory-db")
+        .arg(db)
+        .args(extra)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn json(stdout: &str) -> serde_json::Value {
+    serde_json::from_str(stdout).expect("json")
+}
+
+/// `(exposure, advisory, package version, [root -> chain…  head_exposure])`
+fn rows(value: &serde_json::Value) -> Vec<String> {
+    value["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let heads: Vec<String> = f["heads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| {
+                    let chain: Vec<String> = h["chain"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| p["name"].as_str().unwrap().to_owned())
+                        .collect();
+                    format!(
+                        "{}>{} {}",
+                        h["root"]["name"].as_str().unwrap(),
+                        chain.join(">"),
+                        h["head_exposure"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            format!(
+                "{} {} {} {} [{}]",
+                f["exposure"].as_str().unwrap(),
+                f["advisory_id"].as_str().unwrap(),
+                f["package"].as_str().unwrap(),
+                f["version"].as_str().unwrap(),
+                heads.join("; ")
+            )
+        })
+        .collect()
+}
+
+fn codes(value: &serde_json::Value) -> Vec<String> {
+    value["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn transitive_advisories_are_walked_back_to_the_heads_that_pull_them_in() {
+    let (repo, db) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(repo.path(), &graph);
+    let (ok, stdout, stderr) = run(&graph, &repo.path().join("Cargo.lock"), db.path(), &[]);
+    assert!(ok, "{stderr}");
+    let value = json(&stdout);
+    assert_eq!(
+        rows(&value),
+        [
+            "via_referenced_dependency RUSTSEC-2026-0001 webpki 0.103.0 [app>ureq>rustls>webpki crate_referenced]",
+            "via_referenced_dependency RUSTSEC-2026-0003 old 0.1.0 [app>tester>old no_reference_seen; app>ureq>old crate_referenced]",
+            "via_unreferenced_dependency RUSTSEC-2026-0002 vuln 1.0.0 [app>quiet>vuln no_reference_seen]",
+        ]
+    );
+    let webpki = &value["findings"][0];
+    assert_eq!(webpki["hops"], 2);
+    let head = &webpki["heads"][0];
+    assert_eq!(head["crate_reference_count"], 1);
+    assert_eq!(head["sites"][0]["repo_relative_path"], "src/lib.rs");
+    assert_eq!(head["declaration"]["dependency_kind"], "normal");
+    assert_eq!(
+        value["findings"][1]["heads"][0]["declaration"]["dependency_kind"],
+        "dev"
+    );
+    assert_eq!(value["findings"][1]["hops"], 1);
+    assert_eq!(value["summary"]["lock_packages"], 11);
+    assert_eq!(value["summary"]["roots"], 1);
+    // rustls, zeta, webpki, vuln x2, old: never the heads or zstd.
+    assert_eq!(value["summary"]["transitive_checked"], 6);
+    assert_eq!(
+        value["summary"]["by_exposure"]["via_referenced_dependency"],
+        2
+    );
+    assert!(codes(&value).is_empty(), "{:?}", codes(&value));
+    assert!(
+        !stdout.contains(&*db.path().to_string_lossy()),
+        "host paths are never echoed"
+    );
+}
+
+#[test]
+fn output_is_byte_identical_and_independent_of_lockfile_order() {
+    let (repo, db) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(repo.path(), &graph);
+    let lockfile = repo.path().join("Cargo.lock");
+    let first = run(&graph, &lockfile, db.path(), &[]);
+    let second = run(&graph, &lockfile, db.path(), &[]);
+    assert_eq!(first, second);
+
+    // Reverse the [[package]] tables: same answer.
+    let text = std::fs::read_to_string(&lockfile).unwrap();
+    let mut blocks: Vec<&str> = text.split("\n[[package]]").collect();
+    let header = blocks.remove(0);
+    blocks.reverse();
+    let mut reversed = header.to_owned();
+    for block in blocks {
+        reversed.push_str("\n[[package]]");
+        reversed.push_str(block.trim_end());
+        reversed.push('\n');
+    }
+    let other = repo.path().join("reversed.lock");
+    std::fs::write(&other, reversed).unwrap();
+    assert_eq!(run(&graph, &other, db.path(), &[]), first);
+
+    let (ok, text_a, _) = run(&graph, &lockfile, db.path(), &["--format", "text"]);
+    assert!(ok);
+    assert!(
+        text_a.contains("via app 0.1.0 -> ureq 2.0.0 -> rustls 0.23.0 -> webpki 0.103.0"),
+        "{text_a}"
+    );
+    assert_eq!(
+        run(&graph, &lockfile, db.path(), &["--format", "text"]).1,
+        text_a
+    );
+}
+
+#[test]
+fn name_filter_and_typed_absence() {
+    let (repo, db) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(repo.path(), &graph);
+    let lockfile = repo.path().join("Cargo.lock");
+
+    let (ok, stdout, _) = run(&graph, &lockfile, db.path(), &["--name", "vuln"]);
+    assert!(ok);
+    let value = json(&stdout);
+    assert_eq!(rows(&value).len(), 1);
+    assert_eq!(value["summary"]["transitive_checked"], 2);
+
+    // A direct dependency is never a transitive match.
+    let (ok, stdout, _) = run(&graph, &lockfile, db.path(), &["--name", "zstd"]);
+    assert!(ok);
+    let value = json(&stdout);
+    assert!(rows(&value).is_empty());
+    assert_eq!(codes(&value), ["no_match_for_name"]);
+
+    // A patched-only package: clean answer with a typed diagnostic.
+    let (ok, stdout, _) = run(&graph, &lockfile, db.path(), &["--name", "zeta"]);
+    assert!(ok);
+    assert_eq!(codes(&json(&stdout)), ["no_affected_transitive_packages"]);
+}
+
+#[test]
+fn stale_or_foreign_lockfiles_are_disclosed() {
+    let (repo, db) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(repo.path(), &graph);
+
+    // The graph locked ureq 2.0.0; this lockfile says 2.1.0.
+    let drifted = repo.path().join("drifted.lock");
+    std::fs::write(&drifted, lock_packages("2.1.0")).unwrap();
+    let (ok, stdout, _) = run(&graph, &drifted, db.path(), &[]);
+    assert!(ok);
+    let value = json(&stdout);
+    let drift: Vec<&serde_json::Value> = value["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "lockfile_version_drift")
+        .collect();
+    assert_eq!(drift.len(), 1, "{stdout}");
+    assert_eq!(drift[0]["detail"], "ureq: graph 2.0.0, lockfile 2.1.0");
+    assert!(drift[0]["record_id"].as_str().is_some());
+
+    // A lockfile for another workspace: every head is undeclared.
+    let foreign = repo.path().join("foreign.lock");
+    std::fs::write(
+        &foreign,
+        lock(&[
+            ("other", "0.1.0", false, &["quiet"]),
+            ("quiet", "1.0.0", true, &["vuln"]),
+            ("vuln", "1.0.0", true, &[]),
+        ]),
+    )
+    .unwrap();
+    let (ok, stdout, _) = run(&graph, &foreign, db.path(), &[]);
+    assert!(ok);
+    let value = json(&stdout);
+    assert_eq!(
+        rows(&value),
+        ["via_undeclared_dependency RUSTSEC-2026-0002 vuln 1.0.0 [other>quiet>vuln undeclared]"]
+    );
+    assert_eq!(codes(&value), ["lockfile_roots_not_in_graph"]);
+}
+
+#[test]
+fn unreadable_inputs_fail_with_stable_codes() {
+    let (repo, db) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(repo.path(), &graph);
+
+    let (ok, _, stderr) = run(&graph, &repo.path().join("missing.lock"), db.path(), &[]);
+    assert!(!ok);
+    assert!(stderr.contains("lockfile_unreadable"), "{stderr}");
+
+    let (ok, _, stderr) = run(&graph, repo.path(), db.path(), &[]);
+    assert!(!ok, "a directory is not a lockfile");
+    assert!(stderr.contains("lockfile_unreadable"), "{stderr}");
+
+    let junk = repo.path().join("junk.lock");
+    std::fs::write(&junk, "version = 3\n").unwrap();
+    let (ok, _, stderr) = run(&graph, &junk, db.path(), &[]);
+    assert!(!ok);
+    assert!(stderr.contains("lockfile_unrecognized"), "{stderr}");
+
+    let (ok, _, stderr) = run(
+        &graph,
+        &repo.path().join("Cargo.lock"),
+        &repo.path().join("no-db"),
+        &[],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("advisory_db_unreadable"), "{stderr}");
+}

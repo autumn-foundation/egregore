@@ -15,7 +15,7 @@ sites behind it.
 
 > **Leads, never proof.** Exposure comes from parsed `use` and call sites. It never proves that a
 > vulnerability is reachable or exploitable, and `crate_referenced` / `no_reference_seen` never
-> prove safety. Transitive dependencies are not covered (see Honest limits).
+> prove safety. Transitive dependencies are covered by [`advisory-paths`](advisory-paths.md).
 
 ## Synopsis
 
@@ -147,8 +147,9 @@ The answer reads no clock; the database revision is reported so two answers can 
 ## Honest limits
 
 - **Direct dependencies only.** Transitive packages in `Cargo.lock` are not graph facts, so an
-  advisory against `rustls` reached through `ureq` is not reported. Run `cargo audit` or
-  `cargo deny` for the full lock; use this lane to triage which direct hits the code touches.
+  advisory against `rustls` reached through `ureq` is not reported here: run
+  [`advisory-paths`](advisory-paths.md) with `--lockfile` for the transitive packages and the
+  direct dependency that pulls each one in.
 - Method calls on a value (`decoder.with_context()`) and macro expansions are not call-path sites,
   so `affected_path_imported` is the strongest lead for them.
 - Cargo features, `[affected] arch` / `os`, and dynamic use are not modeled. A custom
