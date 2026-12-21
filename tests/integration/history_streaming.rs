@@ -19,7 +19,7 @@ use std::{
 };
 
 use aletheia_egregore::history::{
-    HistoryWindow, scan_repository_history_with_window, write_repository_history_jsonl,
+    HistoryWalk, HistoryWindow, scan_repository_history_with_window, write_repository_history_jsonl,
 };
 use aletheia_egregore::{Graph, GraphRecord, redaction::redact_code_graph};
 
@@ -155,8 +155,16 @@ fn streamed_jsonl(
 ) -> String {
     let out_dir = tempfile::tempdir().expect("out dir");
     let out = out_dir.path().join("history.jsonl");
-    let stats = write_repository_history_jsonl(repo, None, window, raw_literals, &out, budget)
-        .expect("streamed replay");
+    let stats = write_repository_history_jsonl(
+        repo,
+        None,
+        window,
+        HistoryWalk::Topo,
+        raw_literals,
+        &out,
+        budget,
+    )
+    .expect("streamed replay");
     let text = fs::read_to_string(&out).expect("read output");
     assert_eq!(stats.records, text.lines().count());
     // The spill directory is removed: only the output remains.

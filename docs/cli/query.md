@@ -17,6 +17,7 @@ eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--f
 eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query load-bearing     --graph <PATH>    [--repo <SELECTOR>] [--by load|lines|bytes|symbols|fan-in] [--limit N] [--dependents-per-row N] [--at-head | --all-history] [--format json|text]
+eg query stability        --graph <PATH>    [--repo <SELECTOR>] [--by distance|instability|fan-in|fan-out|sdp-violations] [--limit N] [--violations-limit N] [--zone-distance PERMILLE] [--include-tests] [--at-head | --all-history] [--format json|text]
 eg query near-clones      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--families] [--limit N] [--at-head | --all-history] [--format json|text]
 eg query rename-slips     --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-tokens N] [--min-corroboration N] [--limit N] [--at-head | --all-history] [--format json|text]
 eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--tx-as-of <RFC3339>] [--format json|text]
@@ -82,6 +83,8 @@ eg query hotspots         --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--f
 eg query hotspots         --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query clone-divergence --graph <PATH>   [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--limit N] [--format json|text]
 eg query clone-divergence --data-dir <DIR> [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--limit N] [--format json|text]
+eg query hidden-coupling  --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--max-commit-files N] [--include-linked] [--limit N] [--format json|text]
+eg query hidden-coupling  --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--max-commit-files N] [--include-linked] [--limit N] [--format json|text]
 eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
@@ -212,6 +215,14 @@ Evidence-backed audit subcommands have their own pages:
   bytes, symbols or fan-in instead. HEAD-anchored by default; rows are
   orientation leads, never proof of breakage
   ([load-bearing.md](load-bearing.md)).
+- `eg query stability` — **is the weight in the right place?** Martin's
+  package metrics per file: instability `Ce / (Ca + Ce)` from distinct
+  cross-file dependency edges, abstractness from the share of trait /
+  interface types, distance from the main sequence and a zone (`pain`,
+  `uselessness`, `main_sequence`, `isolated`), plus Stable Dependencies
+  Principle violations (a stable file depending on a less stable one).
+  HEAD-anchored by default; test code left out unless `--include-tests`;
+  rows are leads, never proof ([stability.md](stability.md)).
 - `eg query unreferenced` — symbols with **no recorded inbound reference
   edges**, as prune-triage leads with citable handles — never proof of dead
   code ([unreferenced.md](unreferenced.md), issue #113).
@@ -275,6 +286,12 @@ Evidence-backed audit subcommands have their own pages:
   with the pair similarity before and after each. A lone edit that split
   twins identical apart from their names ranks first; pairs edited only
   together are counted as lockstep ([clone-divergence.md](clone-divergence.md)).
+- `eg query hidden-coupling` — the **coupling the graph cannot show**: over
+  a `scan-history` store, file pairs that keep changing in the same commits
+  while no direct code edge links them at HEAD (a format and its parser, a
+  table and its mirror). Merges, root/window-start commits and bulk commits
+  are skipped and counted; ranked by Jaccard strength
+  ([hidden-coupling.md](hidden-coupling.md)).
 - `eg query complexity` — rank Rust callable symbols by **deterministic
   structural complexity** (`1 + decision points` in the item's own body),
   highest first, for hotspot triage. A source-derived code fact, never agent

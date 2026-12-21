@@ -1526,3 +1526,99 @@ fn a_targeted_read_keeps_other_producers_records_outside_its_commits() {
     })));
     assert!(!has_drift(window(CommitFilter::Latest(1))));
 }
+
+/// The tip state that the stub planner computes for a resume (issue #651),
+/// or the reason it gives way to the in-memory read.
+fn stub_state(records: &[GraphRecord], repository_id: &str, tip: &str) -> Option<DeltaState> {
+    let mut planner = HistoryReadPlanner::default();
+    for record in records {
+        planner.push(record);
+    }
+    match planner.resume_state(repository_id, tip) {
+        ResumeStatePlan::NoChain => None,
+        ResumeStatePlan::NeedsOwners => panic!("single-repository graphs need no owners"),
+        ResumeStatePlan::State(mut state) => {
+            for (index, record) in records.iter().enumerate() {
+                if state.wants(index) {
+                    state.push(index, record);
+                }
+            }
+            Some(state.finish())
+        }
+    }
+}
+
+#[test]
+fn the_stub_resume_state_is_the_chain_state_at_every_commit() {
+    let commits = history(REPO, &sample_trees());
+    let records = encoded(&commits);
+    for commit in &commits {
+        assert_eq!(
+            stub_state(&records, REPO, &commit.sha),
+            chain_state_at(&records, REPO, &commit.sha),
+            "commit {}",
+            commit.sha
+        );
+    }
+    // A full-copy frontier has no chain: the resume starts a new one.
+    assert_eq!(
+        stub_state(&full_copy(&commits), REPO, &commits[1].sha),
+        None
+    );
+    // A tip that no chain node names has no state either.
+    assert_eq!(stub_state(&records, REPO, "no-such-sha"), None);
+}
+
+#[test]
+fn the_stub_resume_state_matches_on_random_histories() {
+    let mut seed: u64 = 0x0651;
+    let mut next = move |bound: usize| -> usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap_or(0) % bound
+    };
+    let names = ["a", "b", "c", "d", "e"];
+    let bodies = ["v1", "v2", "v3"];
+    for _ in 0..100 {
+        let commit_count = 1 + next(7);
+        let mut trees = Vec::new();
+        for _ in 0..commit_count {
+            let kept: Vec<&str> = names.iter().copied().filter(|_| next(3) > 0).collect();
+            let symbols: Vec<(&str, &str)> = kept
+                .into_iter()
+                .map(|name| (name, bodies[next(3)]))
+                .collect();
+            let mut edges = Vec::new();
+            for (from, _) in &symbols {
+                for (to, _) in &symbols {
+                    if from != to && next(4) == 0 {
+                        edges.push((*from, *to));
+                    }
+                }
+            }
+            trees.push((symbols, edges));
+        }
+        let commits = history(REPO, &trees);
+        let records = encoded(&commits);
+        let tip = &commits[next(commit_count)].sha;
+        assert_eq!(
+            stub_state(&records, REPO, tip),
+            chain_state_at(&records, REPO, tip)
+        );
+    }
+}
+
+#[test]
+fn repositories_sharing_commit_shas_resume_in_memory() {
+    // Routing at a shared SHA walks every edge, which a stub does not keep.
+    let (records, _) = shared_sha_graphs();
+    let mut planner = HistoryReadPlanner::default();
+    for record in &records {
+        planner.push(record);
+    }
+    assert!(matches!(
+        planner.resume_state("repo:upstream", "shared-c2"),
+        ResumeStatePlan::NeedsOwners
+    ));
+}

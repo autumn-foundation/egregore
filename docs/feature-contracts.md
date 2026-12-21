@@ -459,6 +459,34 @@ Honest limits: the rebuilt view is held in memory by readers (interval-based lan
 are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
 routing limit.
 
+### First-parent history replay (#651)
+
+`scan-history --first-parent` replays only the first-parent chain of `HEAD`, so each
+commit's delta base is its first parent and a merge records only its diff against its
+first parent. The default topo-order walk encodes each commit against the commit
+replayed before it, which on a history of late merges from branches of an old trunk is
+often not a parent: on `littleguy` a 10-commit topo window wrote 600k records and one
+merge 213k. Side-branch commits are not replayed and get no `PARENT_OF` edge; a window
+counts trunk commits. The tip and window node carry an optional `first_parent: true`
+(additive, no `SCHEMA_VERSION` bump: a default replay writes no such key and keeps its
+bytes), a first-parent window node has its own ID, and `--resume-from` refuses a
+frontier of the other walk with `history_walk_mismatch` (exit 2, nothing written). The
+`eg serve` code feed always replays this way and counts first-parent commits; a topo
+frontier left by an older `eg serve` falls back to one full first-parent replay, as does
+any failed resume, a limit included. The head
+commit's tree facts are the same under both walks. Pinned by
+`tests/integration/history_first_parent.rs` and `tests/integration/serve_feed.rs`.
+`--resume-from` streams its frontier (`history::write_resumed_history_jsonl`): three reads
+keep a `ChainStub` per record, the tip state's fingerprints and one new commit at a time,
+and an external sort writes the bytes of a fresh replay. On `littleguy` it resumed 3 trunk
+commits from a 1.29 GB frontier at 2,753 MiB in 147 s, byte-identical to a fresh replay;
+the in-memory resume passed 6,986 MiB before it finished parsing. A frontier of several
+repositories, one whose chains share a commit SHA, or one written with `--raw-literals`
+that the run redacts resumes in memory (`StreamedResume::InMemory`). Pinned by
+`tests/integration/history_streamed_resume.rs` and the stub-state tests in
+`src/history_delta/tests.rs`. Honest limit: `eg refresh`'s history catch-up still resumes in
+memory.
+
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 
 The daemon refuses a request whose records do not all carry the ID prefix of the
@@ -3115,6 +3143,29 @@ Answers the self-orientation probe's "which files are largest" miss (#532).
 Rows are orientation leads, never proof of breakage. Read-only, byte-identical
 across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
 
+`eg query stability` computes Robert C. Martin's package metrics per file
+from the same counted, resolved, same-repository cross-file edges as
+`load-bearing` (an exhaustive `EdgeLabel` match, ambiguous/unresolved edges
+tallied in `skipped_unresolved_edges`): Ca (`fan_in_files`), Ce
+(`fan_out_files`), instability `I = Ce / (Ca + Ce)`, abstractness `A` =
+abstract / all type symbols by `symbol_kind` (`trait`, `interface` abstract;
+`struct`, `enum`, `union`, `class` concrete; `A = 0` with
+`abstractness_basis: "no_types"` when a file defines none), distance
+`D = |A + I - 1|` and a zone (`pain`, `uselessness`, `main_sequence`,
+`isolated`; `--zone-distance`, default 500 per-mille, inclusive). Every
+ratio is integer per-mille rounded half up: no float reaches the wire. SDP
+violations list each `from -> to` file pair with `I(to) > I(from)`, gap
+descending. Test-role files and test-role nodes are left out unless
+`--include-tests`, and so is a file-level `IMPORTS` edge that only
+test-scoped `use crate::…` lines explain (`test_only_import_edges`; Codex
+P2 on #657). `--by distance|instability|fan-in|fan-out|sdp-violations`
+(instability ascending, the rest descending; isolated files last; ties on
+fan-in, then path, then record ID). HEAD-anchored by default over a
+`scan-history` store (head-view eligible, ADR 0015). Exit 0 answer, 1
+`invalid_limit` / `unsupported_combination`, 2 `no_match`. Rows are leads,
+never proof. Read-only, byte-identical across runs and across
+`--graph`/`--data-dir`. See `docs/cli/stability.md`.
+
 `eg query clone-divergence` joins `near-clones` with `scan-history`: the
 twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
@@ -3132,6 +3183,25 @@ kinds only. Exit 0 answer (`no_lone_edits` when empty), 1 `invalid_limit` /
 load / `--repo` errors, 2 `no_history` / `no_match`. Rows are leads, never
 proof. Read-only and byte-identical across runs. See
 `docs/cli/clone-divergence.md`.
+
+`eg query hidden-coupling` joins `coupling`'s co-change signal with the code
+edges at HEAD, repository-wide: per counted commit, every pair of files it
+changed (`CHANGED_IN` plus `Change` records, so deletions count) gains one;
+merges, boundary commits (no parent in the store: the root or a window start)
+and commits changing more than `--max-commit-files` (default 30) files are
+skipped and counted. Pairs at `--min-support` (default 3) with both files live
+at HEAD are **linked** when a live HEAD-view edge labelled CALLS, CONSTRUCTS,
+CONTAINS, DEFINES, IMPLEMENTS, IMPORTS, MENTIONS, REFERENCES or
+REGISTERS_ROUTE (exhaustive `links_files`, #247; any call resolution) joins
+them directly, else **hidden**; only hidden pairs are listed unless
+`--include-linked`. Retired pairs are counted, never listed. Ranked by exact
+Jaccard (`jaccard_v1`), then co-changes, then paths. History lane: the commit
+side honors `--max-commits` / `--commits-since` / `--history-budget` and reads
+change record kinds only; the structure side reads the head view. Exit 0
+answer (`no_co_changing_pair` / `every_co_changing_pair_is_linked` when empty),
+1 `invalid_limit` / load / `--repo` errors, 2 `no_history` / `no_match`. Rows
+are leads, never proof. Read-only and byte-identical across runs and record
+orders. See `docs/cli/hidden-coupling.md`.
 
 `eg query rename-slips` points at the identifier a copy-paste forgot to
 rename (CP-Miner style). Over the `near-clones` corpus (live Rust

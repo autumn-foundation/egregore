@@ -90,13 +90,16 @@ mod head_anchor_versions_558;
 mod head_anchored_span_529;
 mod history;
 mod history_deltas;
+mod history_first_parent;
 mod history_head_view;
 
 mod clone_divergence;
+mod hidden_coupling;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;
 mod history_source_memo;
+mod history_streamed_resume;
 mod history_streaming;
 mod history_unit_cache;
 mod history_window;
@@ -194,6 +197,7 @@ mod query_unreferenced;
 mod query_unsafe_sites;
 mod rename_slips;
 mod scan_scope;
+mod stability;
 mod unsafe_reach;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
 mod query_suppressions;
@@ -286,6 +290,7 @@ mod text_render_control_chars;
 mod transcript_test_verification;
 // Warden: credential URLs in scan-logs input must be redacted (database_url).
 mod http_credential_redaction;
+mod log_frame_host_paths;
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.
 mod git_config_command_exec;

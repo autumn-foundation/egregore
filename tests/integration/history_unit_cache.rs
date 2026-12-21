@@ -17,7 +17,7 @@ use std::{
 };
 
 use aletheia_egregore::history::{
-    HistoryWindow, ReplayMode, write_repository_history_jsonl_with_mode,
+    HistoryWalk, HistoryWindow, ReplayMode, write_repository_history_jsonl_with_mode,
 };
 
 fn git(repo: &Path, args: &[&str]) {
@@ -79,6 +79,7 @@ fn assert_modes_agree(repo: &Path) {
                 repo,
                 None,
                 &HistoryWindow::Full,
+                HistoryWalk::Topo,
                 raw_literals,
                 &out,
                 64 * 1024 * 1024,

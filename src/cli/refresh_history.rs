@@ -142,6 +142,27 @@ pub(crate) fn catch_up_history(
     }
 }
 
+/// Replays the whole history of `repo_path` to `out`, as `eg scan-history`
+/// does by default (topo order). Answers the commits replayed.
+fn replay_full_history(
+    repo_path: &Path,
+    repo_id_override: Option<&str>,
+    raw_literals: bool,
+    out: &Path,
+) -> Result<usize> {
+    let replay = crate::history::write_repository_history_jsonl(
+        repo_path,
+        repo_id_override,
+        &crate::history::HistoryWindow::Full,
+        crate::history::HistoryWalk::Topo,
+        raw_literals,
+        out,
+        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
+    )
+    .context("failed to replay Git history")?;
+    Ok(replay.commits)
+}
+
 fn try_catch_up(
     repo_path: &Path,
     data_dir: &Path,
@@ -208,16 +229,8 @@ fn try_catch_up(
         }
     } else {
         eprintln!("refresh: no history frontier for this store; replaying the full history once");
-        let replay = crate::history::write_repository_history_jsonl(
-            repo_path,
-            repo_id_override,
-            &crate::history::HistoryWindow::Full,
-            raw_literals,
-            next.path(),
-            crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
-        )
-        .context("failed to replay Git history")?;
-        (HISTORY_BOOTSTRAPPED, replay.commits)
+        let commits = replay_full_history(repo_path, repo_id_override, raw_literals, next.path())?;
+        (HISTORY_BOOTSTRAPPED, commits)
     };
 
     let delta =

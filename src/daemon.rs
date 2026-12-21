@@ -18772,6 +18772,7 @@ mod tests {
             &repo,
             Some("ledger-test"),
             &crate::history::HistoryWindow::Full,
+            crate::history::HistoryWalk::Topo,
             false,
             &graph,
             1 << 20,

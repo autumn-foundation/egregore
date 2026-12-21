@@ -432,6 +432,114 @@ fn a_long_history_replays_in_steps_that_keep_their_progress() {
     assert_eq!(again["records_sent"], 0, "{again}");
 }
 
+/// The frontier of the code feed of `acme/widget`, as records.
+fn feed_frontier(index: &Index) -> Vec<Value> {
+    let mut path = feed_clone(index).into_os_string();
+    path.push(".history.jsonl");
+    std::fs::read_to_string(path)
+        .expect("frontier")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json"))
+        .collect()
+}
+
+fn rev_parse(repo: &Path, rev: &str) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", rev])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Adds a branch from the first commit, a trunk commit, and the late merge
+/// of the branch. Answers the branch commit.
+fn late_merge(repo: &Path) -> String {
+    git(repo, &["checkout", "-q", "-b", "side", "HEAD"]);
+    commit(repo, "src/side.rs", "pub fn side_probe() {}\n", "side");
+    let side = rev_parse(repo, "HEAD");
+    git(repo, &["checkout", "-q", "main"]);
+    commit(repo, "src/trunk.rs", "pub fn trunk_probe() {}\n", "trunk");
+    git(
+        repo,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    side
+}
+
+#[test]
+fn the_feed_replays_the_first_parent_chain() {
+    // A topo replay of late merges re-emits most of the tree at each merge
+    // and passed the memory cap on a real repository (issue #651).
+    let index = start();
+    let side = late_merge(&index.repo);
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    let frontier = feed_frontier(&index);
+    let commits: Vec<&str> = frontier
+        .iter()
+        .filter(|record| record["kind"] == "Commit")
+        .map(|record| record["name"].as_str().expect("sha"))
+        .collect();
+    assert_eq!(commits.len(), 3, "first, trunk and the merge: {commits:?}");
+    assert!(!commits.contains(&side.as_str()));
+    let tip = frontier
+        .iter()
+        .find(|record| record["kind"] == "HistoryReplayTip")
+        .expect("tip");
+    assert_eq!(tip["history_replay_tip"]["first_parent"], true);
+    // The merge brought the side branch in, so its symbol is found.
+    assert_eq!(symbol_context(&index, "side::side_probe")["ok"], true);
+
+    // A window counts trunk commits: three of them, not four.
+    let windowed = feed_body_and_wait(
+        &index,
+        &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": 2 }),
+    );
+    assert_eq!(
+        windowed["history_window"],
+        json!({ "max_commits": 2, "total_commits": 3 }),
+        "{windowed}"
+    );
+}
+
+#[test]
+fn a_topo_frontier_from_an_older_eg_gives_way_to_a_first_parent_replay() {
+    let index = start();
+    late_merge(&index.repo);
+    assert_eq!(feed_and_wait(&index)["state"], "done");
+    // Put a topo-order frontier where an older `eg serve` left one.
+    let mut frontier = feed_clone(&index).into_os_string();
+    frontier.push(".history.jsonl");
+    let status = Command::new(cargo_bin("egregore"))
+        .arg("scan-history")
+        .arg(feed_clone(&index))
+        .arg("--out")
+        .arg(&frontier)
+        .args(["--repo-id-override", "acme/widget", "--no-index"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("scan-history runs");
+    assert!(status.success());
+
+    commit(
+        &index.repo,
+        "src/later.rs",
+        "pub fn later_probe() {}\n",
+        "later",
+    );
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
+    let tip = feed_frontier(&index)
+        .into_iter()
+        .find(|record| record["kind"] == "HistoryReplayTip")
+        .expect("tip");
+    assert_eq!(tip["history_replay_tip"]["first_parent"], true, "{tip}");
+    assert_eq!(symbol_context(&index, "later::later_probe")["ok"], true);
+}
+
 #[test]
 fn a_history_of_exactly_one_step_clones_whole() {
     // The first step reaches the root commit, so a deepen brings nothing
