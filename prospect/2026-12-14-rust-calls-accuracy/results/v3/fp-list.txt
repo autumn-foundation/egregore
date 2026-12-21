@@ -1,0 +1,37 @@
+# resolved FP 22  FN(any) 1716
+FP meta::regex::Config::new@regex-automata/src/meta/regex.rs:2558 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP nfa::thompson::backtrack::Config::new@regex-automata/src/nfa/thompson/backtrack.rs:57 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP nfa::thompson::range_trie::Split::new@regex-automata/src/nfa/thompson/range_trie.rs:788 -> meta::strategy::new@regex-automata/src/meta/strategy.rs:81
+FP dfa::dense::Config::new@regex-automata/src/dfa/dense.rs:99 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP hybrid::dfa::Config::new@regex-automata/src/hybrid/dfa.rs:2903 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP nfa::thompson::backtrack::Builder::new@regex-automata/src/nfa/thompson/backtrack.rs:264 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP nfa::thompson::pikevm::Builder::new@regex-automata/src/nfa/thompson/pikevm.rs:247 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP dfa::onepass::Config::new@regex-automata/src/dfa/onepass.rs:76 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP dfa::dense::OwnedDFA::shuffle@regex-automata/src/dfa/dense.rs:2823 -> dfa::remapper::dense::Remappable for OwnedDFA::stride2@regex-automata/src/dfa/remapper.rs:202
+FP dfa::dense::OwnedDFA::shuffle@regex-automata/src/dfa/dense.rs:2823 -> dfa::remapper::dense::Remappable for OwnedDFA::state_len@regex-automata/src/dfa/remapper.rs:198
+FP nfa::thompson::compiler::Compiler::new@regex-automata/src/nfa/thompson/compiler.rs:735 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP parser::ParserBuilder::new@regex-syntax/src/parser.rs:32 -> ast::parse::Default for ParserBuilder::default@regex-syntax/src/ast/parse.rs:131
+FP ast::tests::no_stack_overflow_on_drop@regex-syntax/src/ast/mod.rs:1758 -> ast::parse::tests::span@regex-syntax/src/ast/parse.rs:2530
+FP dfa::dense::OwnedDFA::accelerate@regex-automata/src/dfa/dense.rs:2604 -> dfa::remapper::dense::Remappable for OwnedDFA::stride2@regex-automata/src/dfa/remapper.rs:202
+FP dfa::dense::OwnedDFA::accelerate@regex-automata/src/dfa/dense.rs:2604 -> dfa::remapper::dense::Remappable for OwnedDFA::state_len@regex-automata/src/dfa/remapper.rs:198
+FP util::captures::GroupInfo::memory_usage@regex-automata/src/util/captures.rs:2147 -> ast::parse::tests::s@regex-syntax/src/ast/parse.rs:2486
+FP nfa::thompson::pikevm::Config::new@regex-automata/src/nfa/thompson/pikevm.rs:73 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP nfa::thompson::compiler::Config::new@regex-automata/src/nfa/thompson/compiler.rs:41 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP hybrid::dfa::Builder::new@regex-automata/src/hybrid/dfa.rs:3999 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP dfa::dense::Builder::new@regex-automata/src/dfa/dense.rs:1142 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP meta::regex::Builder::new@regex-automata/src/meta/regex.rs:3510 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FP dfa::onepass::Builder::new@regex-automata/src/dfa/onepass.rs:343 -> util::syntax::Default for Config::default@regex-automata/src/util/syntax.rs:479
+FN re_bytes_macro@tests/misc.rs:152 -> regex::bytes::Regex::is_match@src/regex/bytes.rs:255
+# resolved FP 3  FN(any) 286
+FP uri::path::PartialOrd<PathAndQuery> for String::partial_cmp@src/uri/path.rs:396 -> header::map::as_header_name::Sealed for String::as_str@src/header/map.rs:4159
+FP uri::path::PartialEq<PathAndQuery> for String::eq@src/uri/path.rs:347 -> header::map::as_header_name::Sealed for String::as_str@src/header/map.rs:4159
+FP uri::authority::PartialEq<Authority> for String::eq@src/uri/authority.rs:265 -> header::map::as_header_name::Sealed for String::as_str@src/header/map.rs:4159
+FN remove_multiple_a@tests/header_map.rs:502 -> header::map::HeaderMap::new@src/header/map.rs:507
+# resolved FP 2  FN(any) 385
+FP bytes_mut::fmt::Write for BytesMut::write_str@src/bytes_mut.rs:1496 -> bytes_mut::unsafe impl BufMut for BytesMut::remaining_mut@src/bytes_mut.rs:1293
+FP bytes_mut::BytesMut::reserve_inner@src/bytes_mut.rs:631 -> bytes_mut::AsRef<[u8]> for BytesMut::as_ref@src/bytes_mut.rs:1399
+FN buf::buf_mut::unsafe impl BufMut for Vec<u8>::put@src/buf/buf_mut.rs:1641 -> buf::buf_impl::advance@src/buf/buf_impl.rs:256
+# resolved FP 2  FN(any) 3418
+FP cmd@clap_bench/benches/ripgrep.rs:288 -> startup::flag@clap_bench/benches/simple.rs:26
+FP builder::styling::Styles::styled@clap_builder/src/builder/styling.rs:52 -> builder::styling::Styles::plain@clap_builder/src/builder/styling.rs:37
+FN osstr_positional_user_override@tests/builder/default_vals.rs:169 -> parser::matches::arg_matches::ArgMatches::contains_id@clap_builder/src/parser/matches/arg_matches.rs:523

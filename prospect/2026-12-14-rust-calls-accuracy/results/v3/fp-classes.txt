@@ -1,0 +1,4 @@
+regex {'self.method': 4, 'path call': 15, 'bare/other': 3} total 22
+http {'self.method': 3} total 3
+bytes {'self.method': 2} total 2
+clap {'path call': 1, 'bare/other': 1} total 2
