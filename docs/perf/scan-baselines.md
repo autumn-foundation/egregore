@@ -570,3 +570,26 @@ large source files, and check the trigger contract on every excluded node.
 
 DHAT on caddy: 2,317,743 → 2,315,300 blocks (flat; the walk already shared
 one cursor). A self-scan of this repository is also masked-sha identical.
+
+## `eg scan-history`: every tree's cross-file facts cloned at every commit (2026-12-21)
+
+`eg scan-history --max-commits 10`, trunk `b8b8fd9`, release build with line
+tables, harness `scripts/perf/scan-callgrind.sh <repo> --history 10 --dhat`.
+Both replay pipelines (the unit-cached `history::native` replay and the full
+`replay_commit_sources` path) build the commit's `facts_by_file` map by
+cloning the memoized `FileFacts` of **every** source in the tree, then drop
+the whole map at the end of the commit, although only the files whose blob
+changed have new facts. Clone plus drop of `FileFacts`:
+
+### Before (trunk `b8b8fd9`)
+
+| Workload | Ir | allocs (DHAT blocks) | bytes | `FileFacts` clone + drop (Ir) | clone allocs | masked graph sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep x10 (Rust) | 13,448,386,921 | 7,307,213 | 2,699,085,233 | 417M + 332M (5.55%) | 1,450,812 (19.9%) | `5c79857b…c6afd9` |
+| serde_json x10 (Rust) | 7,907,208,342 | 4,880,170 | 1,266,300,708 | 564M + 426M (12.5%) | 1,965,883 (40.3%) | `9d743a48…c72299` |
+| caddy x10 (Go) | 10,678,503,034 | 4,170,664 | 1,782,058,658 | 0 (Go files carry no cross-file facts) | 0 | `c38f971e…d57d24a` |
+
+The replay runs its unit rebuilds on worker threads, so callgrind's total
+moves by up to ~0.4% between identical runs (ripgrep x10 measured
+13,504,236,296 and 13,448,386,921 on the same binary); DHAT block counts are
+the stable gate here.
