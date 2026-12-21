@@ -215,3 +215,45 @@ fn a_tracked_path_under_a_symlinked_directory_is_never_read() {
         "the repository's own file is still scanned"
     );
 }
+
+#[test]
+fn brief_never_reads_an_untracked_symlink_out_of_the_repository() {
+    // `eg brief` counts the lines of every untracked file. A shipped checkout
+    // can carry an untracked `zero.txt -> /dev/zero`: reading it through the
+    // link never ends and grows one line buffer until the allocation aborts.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join("lib.rs"), "pub fn inside() {}\n").expect("write lib");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    let graph = temp.path().join("graph.jsonl");
+    scan(&repo, &graph);
+    std::os::unix::fs::symlink("/dev/zero", repo.join("zero.txt")).expect("symlink zero");
+
+    // A 3 GB address-space cap turns the unbounded read into a fast abort
+    // instead of exhausting the test host.
+    let script = format!(
+        "ulimit -v 3000000; cd '{}' && exec '{}' brief --graph '{}'",
+        repo.display(),
+        env!("CARGO_BIN_EXE_egregore"),
+        graph.display()
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .output()
+        .expect("sh should execute");
+    assert!(
+        output.status.success(),
+        "eg brief did not survive an untracked symlink to /dev/zero: status {:?}, stderr {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("zero.txt"),
+        "the untracked path is still listed"
+    );
+}
