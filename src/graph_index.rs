@@ -104,6 +104,20 @@ pub enum Selector {
     Anchored(String),
     /// One record's versions, tombstones, and containment ancestry only.
     Lineage(String),
+    /// The inbound `CALLS`/`REFERENCES` reach of every node a symbol handle
+    /// names (a `codegraph:` record ID, else every node with that `name`),
+    /// walked to its fixpoint: each reached node's versions and tombstones,
+    /// every inbound `CALLS`/`REFERENCES` edge's versions and tombstones, and
+    /// each edge source, which is then walked the same way.
+    ///
+    /// It is the record set `query transitive-callers` reads after it has
+    /// resolved its anchor, whatever `--max-depth` is: the lane counts the
+    /// frontier past the bound, so the walk never stops at the bound. Sources
+    /// are walked whether or not they are live, so liveness is decided over
+    /// every write of each id, as the cold scan decides it. It carries no
+    /// containment ancestry and no handle resolution: pair it with the
+    /// handle's own [`Selector::ById`] / [`Selector::ByName`] closure.
+    Callers(String),
 }
 
 /// The in-memory form of a [`GraphIndex`]: sorted maps from lookup keys to
@@ -1074,6 +1088,14 @@ fn closure_offsets_in<V: IndexView>(view: &V, selector: &Selector) -> Option<Vec
             walk.add_id_versions(id);
             walk.climb_ancestry(id);
         }
+        Selector::Callers(handle) => {
+            let roots = if handle.starts_with("codegraph:") {
+                vec![handle.clone()]
+            } else {
+                walk.ids_at(Table::Name, handle)
+            };
+            walk.inbound_callers(roots);
+        }
     }
     Some(walk.offsets.into_iter().collect())
 }
@@ -1165,6 +1187,41 @@ impl<V: IndexView> Closure<'_, V> {
             }
         }
         self.climb_ancestry(id);
+    }
+
+    /// Walks the inbound `CALLS`/`REFERENCES` reach of `roots` to its fixpoint
+    /// (see [`Selector::Callers`]). Each id is walked once, so cycles end.
+    fn inbound_callers(&mut self, roots: Vec<String>) {
+        let mut walked: BTreeSet<String> = BTreeSet::new();
+        let mut stack = roots;
+        while let Some(node) = stack.pop() {
+            if !walked.insert(node.clone()) {
+                continue;
+            }
+            self.add_id_versions(&node);
+            for edge_offset in self.view.postings(Table::Adjacency, &node) {
+                let Some(GraphRecord::Edge {
+                    id: edge_id,
+                    label,
+                    source,
+                    target,
+                    ..
+                }) = self.view.record_at(edge_offset)
+                else {
+                    continue;
+                };
+                if target != node || !crate::query::TRANSITIVE_CALLER_LABELS.contains(&label) {
+                    continue;
+                }
+                // Every write of the edge id (a later version decides which
+                // one is live) and every tombstone that retracts it.
+                self.offsets.insert(edge_offset);
+                self.add_id_versions(&edge_id);
+                if !walked.contains(&source) {
+                    stack.push(source);
+                }
+            }
+        }
     }
 
     /// `true` when `id` names an `Import` node.
@@ -1344,7 +1401,7 @@ mod tests {
     #![allow(clippy::similar_names)]
 
     use super::*;
-    use crate::ir::{Graph, GraphRecord, NodeKind, SourceSpan, stable_id};
+    use crate::ir::{CallResolution, Graph, GraphRecord, NodeKind, SourceSpan, stable_id};
 
     const fn span(a: usize, b: usize) -> SourceSpan {
         SourceSpan {
@@ -2040,5 +2097,281 @@ mod tests {
             .set_modified(mtime)
             .expect("restore mtime");
         assert!(matches!(LazyGraphIndex::open(&path), Err(LoadError::Stale)));
+    }
+
+    /// Symbol names of the model graphs (`a` twice, so a name can be shared).
+    const NAMES: [&str; 4] = ["a", "b", "c", "a"];
+    /// Every call resolution an edge of a model graph can carry.
+    const RESOLUTIONS: [Option<CallResolution>; 4] = [
+        None,
+        Some(CallResolution::Resolved),
+        Some(CallResolution::Ambiguous),
+        Some(CallResolution::Unresolved),
+    ];
+
+    /// A deterministic xorshift stream for the bounded model test below (no
+    /// property-test crate: the stream and its seeds are the whole input).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n as u64)).expect("small")
+        }
+    }
+
+    /// One random append-only graph over a handful of symbols: shared names,
+    /// every edge label, every call resolution, dangling sources, node and
+    /// edge tombstones, revived nodes, re-versioned edges, an edge version
+    /// whose target moved under the same id, and a node sharing an edge's id
+    /// (issue #391).
+    fn random_call_graph(rng: &mut Rng) -> (Graph, Vec<String>) {
+        const LABELS: [EdgeLabel; 4] = [
+            EdgeLabel::Calls,
+            EdgeLabel::References,
+            EdgeLabel::Contains,
+            EdgeLabel::Implements,
+        ];
+        let mut graph = Graph::new();
+        let nodes = 2 + rng.below(5);
+        let ids: Vec<String> = (0..nodes)
+            .map(|n| sym_id(&format!("src/m{n}.rs"), NAMES[n % NAMES.len()]))
+            .collect();
+        for (n, id) in ids.iter().enumerate() {
+            graph.push(GraphRecord::syntax_node(
+                id.clone(),
+                NodeKind::Symbol,
+                format!("src/m{n}.rs"),
+                span(n + 1, n + 2),
+                NAMES[n % NAMES.len()].to_owned(),
+                "rust",
+                format!("fn {n}"),
+            ));
+        }
+        let dangling = sym_id("src/gone.rs", "gone");
+        let mut edges: Vec<GraphRecord> = Vec::new();
+        for _ in 0..rng.below(3 * nodes + 1) {
+            let source = if rng.below(10) == 0 {
+                dangling.clone()
+            } else {
+                ids[rng.below(nodes)].clone()
+            };
+            let target = ids[rng.below(nodes)].clone();
+            let edge = GraphRecord::edge(
+                LABELS[rng.below(LABELS.len())],
+                source,
+                target,
+                None,
+                "edge".to_owned(),
+            );
+            let edge = match RESOLUTIONS[rng.below(RESOLUTIONS.len())] {
+                Some(resolution) => edge.with_resolution(resolution),
+                None => edge,
+            };
+            graph.push(edge.clone());
+            edges.push(edge);
+        }
+        for step in 0..rng.below(6) {
+            push_churn(&mut graph, rng, step, &ids, &edges);
+        }
+        (graph, ids)
+    }
+
+    /// One churn step for [`random_call_graph`]: a node or edge tombstone, a
+    /// revived node, a re-versioned (or retargeted) edge, or a node written
+    /// under an edge's id (issue #391).
+    fn push_churn(
+        graph: &mut Graph,
+        rng: &mut Rng,
+        step: usize,
+        ids: &[String],
+        edges: &[GraphRecord],
+    ) {
+        let nodes = ids.len();
+        let tombstone_of = |deleted_id: String| GraphRecord::Tombstone {
+            id: stable_id(&["tomb", &deleted_id, &step.to_string()]),
+            schema_version: 1,
+            deleted_id,
+            summary: "retracted".to_owned(),
+            producer: None,
+        };
+        match rng.below(6) {
+            0 => graph.push(tombstone_of(ids[rng.below(nodes)].clone())),
+            1 if !edges.is_empty() => {
+                let edge = &edges[rng.below(edges.len())];
+                graph.push(tombstone_of(edge.id().to_owned()));
+            }
+            2 => {
+                // Revive: a node written again after its tombstone.
+                let n = rng.below(nodes);
+                graph.push(tombstone_of(ids[n].clone()));
+                graph.push(GraphRecord::syntax_node(
+                    ids[n].clone(),
+                    NodeKind::Symbol,
+                    format!("src/m{n}.rs"),
+                    span(n + 7, n + 9),
+                    NAMES[n % NAMES.len()].to_owned(),
+                    "rust",
+                    format!("fn {n} revived"),
+                ));
+            }
+            3 if !edges.is_empty() => {
+                // Re-version an edge, or move its target under one id.
+                let mut edge = edges[rng.below(edges.len())].clone();
+                if let GraphRecord::Edge {
+                    resolution, target, ..
+                } = &mut edge
+                {
+                    *resolution = RESOLUTIONS[rng.below(RESOLUTIONS.len())];
+                    if rng.below(2) == 0 {
+                        *target = ids[rng.below(nodes)].clone();
+                    }
+                }
+                graph.push(edge);
+            }
+            4 if !edges.is_empty() => {
+                // A node written under an edge's id (issue #391).
+                let edge_id = edges[rng.below(edges.len())].id().to_owned();
+                graph.push(GraphRecord::syntax_node(
+                    edge_id,
+                    NodeKind::Symbol,
+                    "src/shared.rs".to_owned(),
+                    span(1, 2),
+                    "shared".to_owned(),
+                    "rust",
+                    "node sharing an edge id".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    /// The walk answer as a comparable string: rows (id, hop, path,
+    /// resolution), truncation and diagnostics.
+    fn callers_answer(records: &[GraphRecord], anchor: &str, depth: usize) -> String {
+        crate::query::transitive_callers(records, anchor, depth).map_or_else(
+            || "none".to_owned(),
+            |ctx| {
+                let rows: Vec<String> = ctx
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "{:?} {} {:?} {:?}",
+                            row.record, row.hop, row.path, row.path_resolution
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{:?}|{rows:?}|{:?}|{:?}",
+                    ctx.anchor, ctx.truncation, ctx.diagnostics
+                )
+            },
+        )
+    }
+
+    /// The `Callers` closure carries every record `query::transitive_callers`
+    /// reads once its anchor is resolved: over 3,000 random append-only graphs,
+    /// every anchor id and every depth, the walk over the closure answers
+    /// exactly what the walk over the whole graph answers. A by-name closure
+    /// covers each id that carries the name.
+    #[test]
+    fn callers_closure_answers_the_walk_like_the_whole_graph() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut compared = 0usize;
+        for _ in 0..3_000 {
+            let (graph, ids) = random_call_graph(&mut rng);
+            let text = jsonl(&graph);
+            let index = GraphIndex::build_from_bytes(text.as_bytes()).expect("build");
+            let whole = cold_records(&text).expect("cold");
+            let hydrate = |selector: &Selector| -> Vec<GraphRecord> {
+                index
+                    .closure_offsets(selector, text.as_bytes())
+                    .expect("offsets")
+                    .into_iter()
+                    .filter_map(|o| read_record_at(text.as_bytes(), o))
+                    .collect()
+            };
+            for id in &ids {
+                let by_id = hydrate(&Selector::Callers(id.clone()));
+                let name = whole
+                    .iter()
+                    .find_map(|r| match r {
+                        GraphRecord::Node { id: node, name, .. } if node == id => name.clone(),
+                        _ => None,
+                    })
+                    .expect("named");
+                let by_name = hydrate(&Selector::Callers(name));
+                for depth in 1..=3 {
+                    let want = callers_answer(&whole, id, depth);
+                    assert_eq!(
+                        callers_answer(&by_id, id, depth),
+                        want,
+                        "by id {id} depth {depth}"
+                    );
+                    assert_eq!(
+                        callers_answer(&by_name, id, depth),
+                        want,
+                        "by name {id} depth {depth}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 10_000, "compared {compared}");
+    }
+
+    /// The closure grows with the inbound reach, not with the graph: a caller
+    /// chain hanging off a large unrelated graph hydrates only the chain.
+    #[test]
+    fn callers_closure_reads_only_the_inbound_reach() {
+        let mut graph = large_graph();
+        let leaf = sym_id("src/chain.rs", "leaf");
+        let mid = sym_id("src/chain.rs", "mid");
+        let top = sym_id("src/chain.rs", "top");
+        for (n, (id, name)) in [(&leaf, "leaf"), (&mid, "mid"), (&top, "top")]
+            .into_iter()
+            .enumerate()
+        {
+            graph.push(GraphRecord::syntax_node(
+                id.clone(),
+                NodeKind::Symbol,
+                "src/chain.rs".to_owned(),
+                span(n + 1, n + 2),
+                name.to_owned(),
+                "rust",
+                format!("fn {name}"),
+            ));
+        }
+        for (from, to) in [(&mid, &leaf), (&top, &mid)] {
+            graph.push(GraphRecord::edge(
+                EdgeLabel::Calls,
+                from.clone(),
+                to.clone(),
+                None,
+                "calls".to_owned(),
+            ));
+        }
+        // An outbound call from the leaf is not part of its inbound reach.
+        graph.push(GraphRecord::edge(
+            EdgeLabel::Calls,
+            leaf,
+            sym_id("src/big.rs", "symbol_number_00001"),
+            None,
+            "calls".to_owned(),
+        ));
+        let text = jsonl(&graph);
+        let index = GraphIndex::build_from_bytes(text.as_bytes()).expect("build");
+        let closure = index
+            .closure_offsets(&Selector::Callers("leaf".to_owned()), text.as_bytes())
+            .expect("offsets");
+        // leaf, mid, top and the two inbound CALLS edges.
+        assert_eq!(closure.len(), 5);
     }
 }

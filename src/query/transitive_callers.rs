@@ -4,10 +4,14 @@ use super::liveness::Liveness;
 use super::{MemoryAuditDiagnostic, ResolvedFailureTarget, record_node_kind};
 use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind};
 
-/// Edge labels the transitive-callers walk traverses inbound. `MENTIONS` and
-/// other weak/topology labels are excluded so the depth-1 result is exactly
+/// Edge labels the transitive-callers walk traverses inbound.
+///
+/// `MENTIONS` and other weak/topology labels are excluded so the depth-1 result is exactly
 /// the direct inbound `CALLS`/`REFERENCES` neighbor set of #122/#76.
-const TRANSITIVE_CALLER_LABELS: &[EdgeLabel] = &[EdgeLabel::Calls, EdgeLabel::References];
+///
+/// The sidecar index's [`Selector::Callers`](crate::graph_index::Selector::Callers)
+/// closure walks exactly these labels, so the two can never drift.
+pub const TRANSITIVE_CALLER_LABELS: &[EdgeLabel] = &[EdgeLabel::Calls, EdgeLabel::References];
 
 /// Borrowed 4-tuple used by the transitive walk's indexes: an inbound edge
 /// `(source_id, edge_id, label, resolution)` or a shortest-path discovery
