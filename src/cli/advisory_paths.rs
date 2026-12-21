@@ -177,12 +177,16 @@ fn render_advisory_paths_text(report: &query::AdvisoryPathReport<'_>, revision: 
         if let Some(title) = &f.advisory.title {
             text_line!("  {title}");
         }
-        let mut previous: Option<String> = None;
+        let mut previous: Option<(String, Vec<&str>)> = None;
         for head in &f.heads {
             // A normal and a dev declaration of one head share their sites:
-            // print them once per chain.
+            // print them once per chain. A build declaration owns other
+            // sites (build.rs only), so only an identical list is skipped.
             let chain = chain_text(head);
-            let repeat = previous.as_deref() == Some(chain.as_str());
+            let site_ids: Vec<&str> = head.sites.iter().map(|s| s.record_id).collect();
+            let repeat = previous
+                .as_ref()
+                .is_some_and(|(c, ids)| *c == chain && *ids == site_ids);
             let cite = head
                 .declaration
                 .map(|d| format!(" ({} {})", d.dependency_kind, d.record_id))
@@ -209,7 +213,7 @@ fn render_advisory_paths_text(report: &query::AdvisoryPathReport<'_>, revision: 
                     record_id = site.record_id,
                 );
             }
-            previous = Some(chain);
+            previous = Some((chain, site_ids));
         }
     }
     for d in &report.diagnostics {

@@ -117,7 +117,7 @@ Findings sort by exposure, advisory kind (`vulnerability`, `unsound`, `unmaintai
 
 Neither the lockfile path nor the database path is echoed (both are host paths). Text output
 prints one line per finding, one `via root -> head -> … -> package [exposure, N site(s)]` line per
-head with its declaration's kind and record ID, and the cited sites (once per chain).
+head with its declaration's kind and record ID, and the cited sites (a declaration whose site list repeats the previous one on the same chain, such as a normal and a dev declaration, prints them once).
 
 ## Exit codes and diagnostics
 

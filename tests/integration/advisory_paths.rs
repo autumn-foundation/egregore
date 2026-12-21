@@ -447,3 +447,45 @@ fn two_versions_of_one_head_match_their_own_declarations() {
     );
     assert!(codes(&value).is_empty(), "{:?}", codes(&value));
 }
+
+#[test]
+fn text_cites_each_declarations_own_sites() {
+    // A head declared as both a normal and a build dependency: the build
+    // declaration owns build.rs, the normal one src/. Text must cite both.
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nureq = \"2\"\n\n[build-dependencies]\nureq = \"2\"\n",
+    );
+    write(root, "src/lib.rs", APP_LIB);
+    write(root, "build.rs", "fn main() {\n    ureq::post(\"y\");\n}\n");
+    write(
+        root,
+        "Cargo.lock",
+        &lock(&[
+            ("app", "0.1.0", false, &["ureq"]),
+            ("ureq", "2.0.0", true, &["bad"]),
+            ("bad", "1.0.0", true, &[]),
+        ]),
+    );
+    let db = tempfile::tempdir().unwrap();
+    write(
+        db.path(),
+        "crates/bad/RUSTSEC-2026-0009.md",
+        &advisory("RUSTSEC-2026-0009", "bad", "", "patched = [\">= 2.0.0\"]"),
+    );
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(root, &graph);
+    let (ok, stdout, stderr) = run(
+        &graph,
+        &root.join("Cargo.lock"),
+        db.path(),
+        &["--format", "text"],
+    );
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("build.rs:2 ureq::post"), "{stdout}");
+    assert!(stdout.contains("src/lib.rs:2 ureq::get"), "{stdout}");
+}
