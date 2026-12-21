@@ -216,14 +216,16 @@ fn invocations(snippet: &str) -> Vec<Invocation> {
         // A flag inside a quoted argument value (`--command "cargo test
         // --workspace"`) belongs to another program, not to this command.
         let mut quote: Option<char> = None;
-        for token in tokens[start + 1..]
-            .iter()
-            .take_while(|t| !is_separator(t) && **t != "--")
-        {
-            if quote.is_none()
-                && let Some(flag) = long_flag(token)
-            {
-                flags.push(flag);
+        for token in &tokens[start + 1..] {
+            if quote.is_none() {
+                // A separator or a bare `--` ends this command's own options,
+                // but only outside quotes: inside a quoted value it is text.
+                if is_separator(token) || *token == "--" {
+                    break;
+                }
+                if let Some(flag) = long_flag(token) {
+                    flags.push(flag);
+                }
             }
             for c in token.chars() {
                 match quote {
@@ -441,6 +443,13 @@ fn flag_extraction_skips_placeholders_and_end_of_options() {
     assert_eq!(
         found[0].flags,
         vec!["text".to_string(), "exit-code".to_string()]
+    );
+    let found = invocations(
+        r#"eg capture-tests --command "cargo test -p c -- --format json | tee" --bogus 1"#,
+    );
+    assert_eq!(
+        found[0].flags,
+        vec!["command".to_string(), "bogus".to_string()]
     );
     let found = invocations("eg scan . --out g.jsonl, --watch)");
     assert_eq!(found[0].flags, vec!["out".to_string(), "watch".to_string()]);
