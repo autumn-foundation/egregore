@@ -127,8 +127,8 @@ fn a_committed_lockfile_symlink_never_reads_outside_the_repository() {
         "a dependency resolved against a lockfile outside the repository"
     );
     assert!(
-        graph.contains("\"name\":\"serde\""),
-        "the declaration itself is still recorded"
+        graph.contains("\"resolution\":\"lockfile_unreadable\""),
+        "a lockfile that resolves outside the repository reads as unreadable"
     );
 }
 

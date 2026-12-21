@@ -211,7 +211,10 @@ declared entry (manifest key):
   REPOSITORY — including outside the workspace directory — are normalized
   to root-relative member paths (the repo root is lexically absolutized and
   stripped, so `eg scan .` with a relative repo path recognizes them too;
-  symlinks are never resolved). Non-members and excluded
+  symlinks are never resolved). A `Cargo.lock` or `Cargo.toml` read by
+  name that resolves outside the repository (a committed symlink) is
+  refused: the lockfile reads as invalid, the manifest as unverifiable
+  (`docs/cli/scan.md`, "Nothing outside the repository is read"). Non-members and excluded
   members are standalone: their own directory's lockfile state applies —
   never a fabricated `locked` from an unrelated
   ancestor. Plain package manifests and stray lockfiles without a manifest
