@@ -58,6 +58,11 @@ reject cross-version mismatches with `unknown_schema_version` rather than
 silently coercing. No `migrating` one-way transform manifest is provided because
 the remedy is a **re-scan / re-ingest**: `eg scan-logs` regenerates every log
 record under the current identity deterministically from the source log.
+Re-ingest into a **fresh** `--data-dir`: re-ingested beside the old records, each logical record is stored twice (old and new prefix) and log
+queries report it twice
+([ADR 0017](../adr/0017-domain-id-prefixes-stay-coupled.md)). Every
+non-codegraph domain still formats its schema version into its ID prefix, so
+any bump re-keys that whole domain; ADR 0017 says what the bump PR decides.
 
 The `codegraph` domain (`SCHEMA_VERSION`) was bumped 5 → 6 by issue #135 (the
 `ScanCoverage` node), then 6 → 7 by issue #443: the `CONSTRUCTS` struct-literal

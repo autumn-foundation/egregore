@@ -18,6 +18,11 @@ prefix `log:v3:`. Version history, each a `breaking` bump per
 The version prefix flips (`log:v2:` → `log:v3:`), so v3 and v2 IDs for the same
 logical record never collide; **re-scan is the remedy** to regenerate every log
 record under v3 with attribution and per-occurrence timestamps populated.
+Re-scan into a **fresh** `--data-dir` (or a new `--graph` file): the hash tail
+does not change with the prefix, so a v3 re-scan ingested beside the old v2
+records is a second record for the same signature, and `eg query log-deltas`
+reports it twice (two rows, `log:v2:<hex>` and `log:v3:<hex>`, on both read
+paths; ADR 0017).
 
 The `scan-logs` command ([`docs/cli/scan-logs.md`](../cli/scan-logs.md)) is the
 producer. Records are deterministic, filesystem-local, and redaction-safe. Raw

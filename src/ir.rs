@@ -6493,6 +6493,90 @@ mod record_id_format_tests {
 }
 
 #[cfg(test)]
+mod domain_id_prefix_tests {
+    //! ADR 0017 fitness function: the seven non-codegraph domains still put
+    //! their schema version in every record ID, so a bump re-keys the whole
+    //! domain. This pin makes that bump PR fail here and read ADR 0017 first.
+    use super::{
+        AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, LOG_SCHEMA_VERSION,
+        PROJECT_SCHEMA_VERSION, SEMANTIC_SCHEMA_VERSION, USER_CONTEXT_SCHEMA_VERSION,
+        VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, artifact_stable_id, log_stable_id,
+        project_stable_id, semantic_stable_id, user_context_stable_id, verification_stable_id,
+    };
+
+    const REMEDY: &str = "a non-codegraph schema version changed, which re-keys every \
+         record of that domain (the prefix is the version). Read \
+         docs/adr/0017-domain-id-prefixes-stay-coupled.md: if the identity preimage is \
+         unchanged, freeze this domain's identity epoch in this PR (ADR 0014), then \
+         update this pin";
+
+    /// Each domain's minted prefix, beside the version recorded in ADR 0017.
+    fn domains() -> [(&'static str, String, u32, u32); 7] {
+        let parts = ["adr-0017-fixture"];
+        [
+            ("log", log_stable_id(&parts), LOG_SCHEMA_VERSION, 3),
+            (
+                "agent_memory",
+                agent_memory_stable_id(&parts),
+                AGENT_MEMORY_SCHEMA_VERSION,
+                1,
+            ),
+            (
+                "verification",
+                verification_stable_id(&parts),
+                VERIFICATION_SCHEMA_VERSION,
+                1,
+            ),
+            (
+                "artifact",
+                artifact_stable_id(&parts),
+                ARTIFACT_SCHEMA_VERSION,
+                1,
+            ),
+            (
+                "project",
+                project_stable_id(&parts),
+                PROJECT_SCHEMA_VERSION,
+                1,
+            ),
+            (
+                "semantic",
+                semantic_stable_id(&parts),
+                SEMANTIC_SCHEMA_VERSION,
+                1,
+            ),
+            (
+                "user_context",
+                user_context_stable_id(&parts),
+                USER_CONTEXT_SCHEMA_VERSION,
+                1,
+            ),
+        ]
+    }
+
+    #[test]
+    fn non_codegraph_schema_versions_are_pinned() {
+        for (domain, _, version, recorded) in domains() {
+            assert_eq!(version, recorded, "{domain}: {REMEDY}");
+        }
+    }
+
+    /// The prefix is still the schema version (coupled), and the hash tail
+    /// does not depend on it: a flip changes the prefix only, which is why a
+    /// re-scan into the same store reports each record twice (ADR 0017 spike).
+    #[test]
+    fn non_codegraph_ids_carry_their_schema_version_as_the_prefix() {
+        for (domain, id, version, _) in domains() {
+            let prefix = format!("{domain}:v{version}:");
+            assert!(id.starts_with(&prefix), "{domain}: {id} lacks {prefix}");
+            let tail = &id[prefix.len()..];
+            assert_eq!(tail.len(), 64, "{domain}: blake3 hex tail");
+            assert!(tail.bytes().all(|b| b.is_ascii_hexdigit()), "{domain}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod graph_record_deserialize_tests {
     //! The hand-written [`GraphRecord`] `Deserialize` (tag-first, unbuffered)
     //! must accept and refuse exactly what the derived internally tagged

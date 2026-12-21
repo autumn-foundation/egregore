@@ -17,3 +17,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0014: Codegraph Record IDs Carry an Identity Epoch, Not the Schema Version](0014-codegraph-id-prefix-epoch.md)
 - [0015: Current-State Lanes Read the Head View of History](0015-head-view-history-reads.md)
 - [0016: History Reads Are Windowed, Targeted and Budgeted](0016-history-windows-and-budgets.md)
+- [0017: Non-Codegraph ID Prefixes Stay Coupled to Their Schema Version, for Now](0017-domain-id-prefixes-stay-coupled.md)
