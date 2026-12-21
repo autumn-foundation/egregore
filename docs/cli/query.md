@@ -17,6 +17,7 @@ eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--f
 eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query load-bearing     --graph <PATH>    [--repo <SELECTOR>] [--by load|lines|bytes|symbols|fan-in] [--limit N] [--dependents-per-row N] [--at-head | --all-history] [--format json|text]
+eg query stability        --graph <PATH>    [--repo <SELECTOR>] [--by distance|instability|fan-in|fan-out|sdp-violations] [--limit N] [--violations-limit N] [--zone-distance PERMILLE] [--include-tests] [--at-head | --all-history] [--format json|text]
 eg query near-clones      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-similarity PERCENT] [--min-tokens N] [--rename-insensitive] [--families] [--limit N] [--at-head | --all-history] [--format json|text]
 eg query rename-slips     --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-tokens N] [--min-corroboration N] [--limit N] [--at-head | --all-history] [--format json|text]
 eg query semantic <QUERY> --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--under <PREFIX>] [--embed-model <MODEL>] [--tx-as-of <RFC3339>] [--format json|text]
@@ -214,6 +215,14 @@ Evidence-backed audit subcommands have their own pages:
   bytes, symbols or fan-in instead. HEAD-anchored by default; rows are
   orientation leads, never proof of breakage
   ([load-bearing.md](load-bearing.md)).
+- `eg query stability` — **is the weight in the right place?** Martin's
+  package metrics per file: instability `Ce / (Ca + Ce)` from distinct
+  cross-file dependency edges, abstractness from the share of trait /
+  interface types, distance from the main sequence and a zone (`pain`,
+  `uselessness`, `main_sequence`, `isolated`), plus Stable Dependencies
+  Principle violations (a stable file depending on a less stable one).
+  HEAD-anchored by default; test code left out unless `--include-tests`;
+  rows are leads, never proof ([stability.md](stability.md)).
 - `eg query unreferenced` — symbols with **no recorded inbound reference
   edges**, as prune-triage leads with citable handles — never proof of dead
   code ([unreferenced.md](unreferenced.md), issue #113).

@@ -536,16 +536,23 @@ fn successful_repair_leaves_daemon_start_working() {
 
     // After repair: daemon start must succeed in 100% of fixture runs
     // (use CLI binary — start_background calls current_exe() which is the test binary in tests)
-    let status = ProcessCommand::new(assert_cmd::cargo::cargo_bin("egregore"))
+    // stderr is kept so a failure names its cause (CI flake on PR #657:
+    // "daemon start failed" with no message, 0 of 20 local reruns).
+    let output = ProcessCommand::new(assert_cmd::cargo::cargo_bin("egregore"))
         .arg("daemon")
         .arg("start")
         .arg("--data-dir")
         .arg(&data_dir)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .expect("failed to execute daemon start");
-    assert!(status.success(), "daemon start failed");
+    assert!(
+        output.status.success(),
+        "daemon start failed ({:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Verify the daemon is actually running
     assert!(

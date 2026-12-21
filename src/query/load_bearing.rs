@@ -255,7 +255,7 @@ pub const fn counts_toward_fan_in(label: EdgeLabel) -> bool {
 /// Whether an edge's call resolution is firm enough to count.
 ///
 /// Exhaustive (#247): a new [`CallResolution`] must be classified here.
-const fn resolution_counts(resolution: Option<CallResolution>) -> bool {
+pub(super) const fn resolution_counts(resolution: Option<CallResolution>) -> bool {
     match resolution {
         None | Some(CallResolution::Resolved) => true,
         Some(
@@ -267,7 +267,7 @@ const fn resolution_counts(resolution: Option<CallResolution>) -> bool {
 }
 
 /// The counted labels, as sorted wire strings.
-fn counted_edge_labels() -> Vec<&'static str> {
+pub(super) fn counted_edge_labels() -> Vec<&'static str> {
     let mut labels: Vec<&'static str> = [
         EdgeLabel::Calls,
         EdgeLabel::References,
@@ -309,24 +309,19 @@ pub(super) fn supersedes(candidate: &GraphRecord, current: &GraphRecord) -> bool
     }
 }
 
-/// A file's identity for joins: (owning repository, path).
-type FileKey<'r> = (Option<&'r str>, &'r str);
+/// Record ID to the one version that speaks for it.
+pub(super) type LiveVersions<'r> = BTreeMap<&'r str, &'r GraphRecord>;
 
-/// Ranks live files by size x distinct dependent files.
+/// One live version per record ID, split into nodes and edges.
 ///
-/// `records` is the corpus to read (the CLI passes the HEAD-anchored view by
-/// default). When one record ID appears several times, the last-written
-/// version speaks for it; tombstoned IDs are dropped by the shared
-/// latest-write-wins gate.
-///
-/// # Errors
-///
-/// [`LoadBearingError::NoMatch`] when no live `File` node is in scope.
-pub fn load_bearing_files(
+/// Tombstoned IDs are dropped by the shared latest-write-wins gate. Temporal
+/// versions are picked by (valid_time, git_commit), never by slice position:
+/// the embedded store returns history versions in commit-SHA order, so a
+/// position rule would answer differently over `--graph` and `--data-dir`.
+/// Non-temporal rewrites keep last-write-wins.
+pub(super) fn latest_live_versions(
     records: &[GraphRecord],
-    index: &RepositoryIndex,
-    options: &LoadBearingOptions<'_>,
-) -> Result<LoadBearing, LoadBearingError> {
+) -> (LiveVersions<'_>, LiveVersions<'_>) {
     let liveness = Liveness::new(records);
     let tombstoned: BTreeSet<&str> = records
         .iter()
@@ -338,11 +333,6 @@ pub fn load_bearing_files(
         })
         .collect();
 
-    // One version per ID, for nodes and edges alike. Temporal versions are
-    // picked by (valid_time, git_commit), never by slice position: the
-    // embedded store returns history versions in commit-SHA order, so a
-    // position rule would answer differently over `--graph` and `--data-dir`.
-    // Non-temporal rewrites keep last-write-wins.
     let mut nodes: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     let mut edges: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     for record in records {
@@ -365,6 +355,28 @@ pub fn load_bearing_files(
             }
         }
     }
+    (nodes, edges)
+}
+
+/// A file's identity for joins: (owning repository, path).
+pub(super) type FileKey<'r> = (Option<&'r str>, &'r str);
+
+/// Ranks live files by size x distinct dependent files.
+///
+/// `records` is the corpus to read (the CLI passes the HEAD-anchored view by
+/// default). When one record ID appears several times, the last-written
+/// version speaks for it; tombstoned IDs are dropped by the shared
+/// latest-write-wins gate.
+///
+/// # Errors
+///
+/// [`LoadBearingError::NoMatch`] when no live `File` node is in scope.
+pub fn load_bearing_files(
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &LoadBearingOptions<'_>,
+) -> Result<LoadBearing, LoadBearingError> {
+    let (nodes, edges) = latest_live_versions(records);
 
     let key_of = |id: &str| -> Option<FileKey<'_>> {
         let GraphRecord::Node {

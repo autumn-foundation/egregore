@@ -3143,6 +3143,29 @@ Answers the self-orientation probe's "which files are largest" miss (#532).
 Rows are orientation leads, never proof of breakage. Read-only, byte-identical
 across runs and across `--graph`/`--data-dir`. See `docs/cli/load-bearing.md`.
 
+`eg query stability` computes Robert C. Martin's package metrics per file
+from the same counted, resolved, same-repository cross-file edges as
+`load-bearing` (an exhaustive `EdgeLabel` match, ambiguous/unresolved edges
+tallied in `skipped_unresolved_edges`): Ca (`fan_in_files`), Ce
+(`fan_out_files`), instability `I = Ce / (Ca + Ce)`, abstractness `A` =
+abstract / all type symbols by `symbol_kind` (`trait`, `interface` abstract;
+`struct`, `enum`, `union`, `class` concrete; `A = 0` with
+`abstractness_basis: "no_types"` when a file defines none), distance
+`D = |A + I - 1|` and a zone (`pain`, `uselessness`, `main_sequence`,
+`isolated`; `--zone-distance`, default 500 per-mille, inclusive). Every
+ratio is integer per-mille rounded half up: no float reaches the wire. SDP
+violations list each `from -> to` file pair with `I(to) > I(from)`, gap
+descending. Test-role files and test-role nodes are left out unless
+`--include-tests`, and so is a file-level `IMPORTS` edge that only
+test-scoped `use crate::…` lines explain (`test_only_import_edges`; Codex
+P2 on #657). `--by distance|instability|fan-in|fan-out|sdp-violations`
+(instability ascending, the rest descending; isolated files last; ties on
+fan-in, then path, then record ID). HEAD-anchored by default over a
+`scan-history` store (head-view eligible, ADR 0015). Exit 0 answer, 1
+`invalid_limit` / `unsupported_combination`, 2 `no_match`. Rows are leads,
+never proof. Read-only, byte-identical across runs and across
+`--graph`/`--data-dir`. See `docs/cli/stability.md`.
+
 `eg query clone-divergence` joins `near-clones` with `scan-history`: the
 twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
