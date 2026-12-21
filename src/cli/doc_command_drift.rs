@@ -96,6 +96,7 @@ fn code_snippets(text: &str) -> Vec<String> {
     let mut snippets = Vec::new();
     let mut in_fence = false;
     let mut paragraph = String::new();
+    let mut continued = String::new();
     let flush = |paragraph: &mut String, snippets: &mut Vec<String>| {
         // Odd-indexed pieces between backticks are inline code.
         for (index, piece) in paragraph.split('`').enumerate() {
@@ -109,6 +110,9 @@ fn code_snippets(text: &str) -> Vec<String> {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             flush(&mut paragraph, &mut snippets);
+            if !continued.is_empty() {
+                snippets.push(std::mem::take(&mut continued));
+            }
             in_fence = !in_fence;
             continue;
         }
@@ -118,7 +122,19 @@ fn code_snippets(text: &str) -> Vec<String> {
             } else {
                 line.split(" #").next().unwrap_or(line)
             };
-            snippets.push(code.to_string());
+            // A shell (`\`) or PowerShell (`` ` ``) line continuation joins
+            // the next line into the same logical command.
+            let trimmed_code = code.trim_end();
+            if let Some(head) = trimmed_code
+                .strip_suffix('\\')
+                .or_else(|| trimmed_code.strip_suffix('`'))
+            {
+                continued.push_str(head);
+                continued.push(' ');
+            } else {
+                continued.push_str(code);
+                snippets.push(std::mem::take(&mut continued));
+            }
         } else if trimmed.is_empty() {
             flush(&mut paragraph, &mut snippets);
         } else {
@@ -196,11 +212,27 @@ fn invocations(snippet: &str) -> Vec<Invocation> {
             .get(start + 1)
             .filter(|t| is_word(t))
             .map(ToString::to_string);
-        let flags = tokens[start + 1..]
+        let mut flags = Vec::new();
+        // A flag inside a quoted argument value (`--command "cargo test
+        // --workspace"`) belongs to another program, not to this command.
+        let mut quote: Option<char> = None;
+        for token in tokens[start + 1..]
             .iter()
             .take_while(|t| !is_separator(t) && **t != "--")
-            .filter_map(|t| long_flag(t))
-            .collect();
+        {
+            if quote.is_none()
+                && let Some(flag) = long_flag(token)
+            {
+                flags.push(flag);
+            }
+            for c in token.chars() {
+                match quote {
+                    Some(open) if c == open => quote = None,
+                    None if c == '"' || c == '\'' => quote = Some(c),
+                    _ => {}
+                }
+            }
+        }
         found.push(Invocation {
             first: (*first).to_string(),
             second,
@@ -405,8 +437,31 @@ fn snippet_extraction_reads_code_only() {
 fn flag_extraction_skips_placeholders_and_end_of_options() {
     let found = invocations("eg query deps --<flag> -- --not-a-flag");
     assert_eq!(found[0].flags, Vec::<String>::new());
+    let found = invocations(r#"eg write failure --text "cargo test --workspace" --exit-code 1"#);
+    assert_eq!(
+        found[0].flags,
+        vec!["text".to_string(), "exit-code".to_string()]
+    );
     let found = invocations("eg scan . --out g.jsonl, --watch)");
     assert_eq!(found[0].flags, vec!["out".to_string(), "watch".to_string()]);
+}
+
+#[test]
+fn continuation_lines_join_into_one_invocation() {
+    let text = "```sh\neg capture-bench \\\n  --input target/criterion \\\n  --bogus x\n\
+                eg scan . `\n  --out g.jsonl\n```\n";
+    let found: Vec<_> = code_snippets(text)
+        .iter()
+        .flat_map(|s| invocations(s))
+        .map(|inv| inv.flags)
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            vec!["input".to_string(), "bogus".to_string()],
+            vec!["out".to_string()],
+        ]
+    );
 }
 
 #[test]
