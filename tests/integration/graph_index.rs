@@ -12,7 +12,7 @@ use std::{fs, path::Path, path::PathBuf};
 
 use aletheia_egregore::{
     CallResolution, EdgeLabel, GraphRecord, NodeKind, SnapshotHead, SourceSnapshotPayload,
-    SourceSpan, TemporalMetadata,
+    SourceSpan, SymbolRole, TemporalMetadata,
     ir::{Graph, SCHEMA_VERSION, stable_id},
 };
 use assert_cmd::Command;
@@ -337,6 +337,90 @@ fn differential_transitive_callers() {
             assert_lane_identical(&graph, &args);
         }
     }
+}
+
+/// `query tests` hydrates the handle's closure plus its inbound reach through
+/// the index; every outcome matches the cold scan: a direct and a transitive
+/// test, a test that only `REFERENCES` the symbol (never reported), a
+/// tombstoned test, a symbol no test reaches, a record-id handle, an
+/// ambiguous name, a tombstoned symbol, a miss, a file path, a task-shaped
+/// handle, and every depth / format flag.
+#[test]
+fn differential_covering_tests() {
+    let mut graph = seed_graph();
+    let alpha = sym_id("src/a.rs", "alpha");
+    let beta = sym_id("src/b.rs", "beta");
+    file(
+        &mut graph,
+        &stable_id(&["node", "Repository", "r"]),
+        "tests/t.rs",
+    );
+    let test_sym = |graph: &mut Graph, name: &str, line: usize| {
+        let id = sym_id("tests/t.rs", name);
+        graph.push(
+            GraphRecord::syntax_node(
+                id.clone(),
+                NodeKind::Symbol,
+                "tests/t.rs".to_owned(),
+                span(line, line + 2),
+                name.to_owned(),
+                "rust",
+                format!("fn {name} in tests/t.rs"),
+            )
+            .with_role(SymbolRole::Test),
+        );
+        id
+    };
+    let direct = test_sym(&mut graph, "test_alpha", 1);
+    let helper = symbol(&mut graph, "tests/t.rs", "helper", (5, 6));
+    let via_helper = test_sym(&mut graph, "test_via_helper", 8);
+    let refs_only = test_sym(&mut graph, "test_refs_only", 12);
+    let gone = test_sym(&mut graph, "test_gone", 16);
+    edge(&mut graph, EdgeLabel::Calls, &direct, &alpha, "calls");
+    edge(&mut graph, EdgeLabel::Calls, &helper, &alpha, "calls");
+    edge(&mut graph, EdgeLabel::Calls, &via_helper, &helper, "calls");
+    edge(&mut graph, EdgeLabel::References, &refs_only, &beta, "refs");
+    edge(&mut graph, EdgeLabel::Calls, &gone, &beta, "calls");
+    graph.push(GraphRecord::Tombstone {
+        id: stable_id(&["tomb", &gone]),
+        schema_version: SCHEMA_VERSION,
+        deleted_id: gone.clone(),
+        summary: "test_gone deleted".to_owned(),
+        producer: None,
+    });
+    let (_t, path) = write_graph(&graph);
+    for handle in [
+        "alpha",
+        "beta",
+        "MyTrait",
+        "CONST_X",
+        "helper",
+        alpha.as_str(),
+        "dup",
+        "gamma",
+        "does_not_exist",
+        "src/a.rs",
+        "owner/repo#12",
+    ] {
+        for flags in [
+            &[][..],
+            &["--max-depth", "1"][..],
+            &["--format", "text"][..],
+            &["--repo", "r"][..],
+        ] {
+            let mut args = vec!["query", "tests", handle];
+            args.extend_from_slice(flags);
+            assert_lane_identical(&path, &args);
+        }
+    }
+    // The fixture exercises the rows, not only the failure envelopes.
+    let (out, code) = run_lane(&path, &["query", "tests", "alpha"]);
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("test_alpha") && out.contains("test_via_helper"),
+        "{out}"
+    );
 }
 
 #[test]

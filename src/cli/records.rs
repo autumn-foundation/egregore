@@ -489,6 +489,27 @@ pub(crate) fn load_transitive_callers_records_from_jsonl(
     }
 }
 
+/// Loads the records `eg query tests <handle> --graph` needs on the plain
+/// current-state, unscoped path.
+///
+/// `query tests` resolves the handle exactly as `transitive-callers` does
+/// (`resolve_failure_handle`) and then walks the inbound `CALLS` reach,
+/// which is contained in the inbound `CALLS`/`REFERENCES` reach the
+/// transitive-callers read hydrates, so it reads the same targeted record
+/// set: the handle's closure, every node whose path is the handle, and the
+/// [`Selector::Callers`](crate::graph_index::Selector::Callers) closure. The
+/// lane ignores the extra `REFERENCES` edges just as it does over the whole
+/// graph. The read is kept only when it resolves the handle to a target; a
+/// miss (its `no_match` envelope suggests names from the whole graph), a
+/// task-shaped handle and a resolution error read the whole file, and so
+/// does a graph without a usable index or with temporal history.
+pub(crate) fn load_covering_tests_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+) -> Result<Vec<GraphRecord>> {
+    load_transitive_callers_records_from_jsonl(graph, handle)
+}
+
 /// Loads the records `eg query drift --graph` needs (issue #120).
 ///
 /// Through a valid sidecar index it reads every `SemanticDrift` node, ranks
@@ -1134,6 +1155,38 @@ mod transitive_callers_read_tests {
         // The repository node, three symbols and two CALLS edges.
         assert_eq!(records.len(), 6, "read {} of {total}", records.len());
         assert_eq!(names(&records), ["leaf", "mid", "top"]);
+    }
+
+    #[test]
+    fn covering_tests_indexed_read_hydrates_only_the_inbound_reach() {
+        let (_dir, path, total) = indexed_graph();
+        for handle in ["leaf", "mid"] {
+            let records =
+                load_covering_tests_records_from_jsonl(&path, handle).expect("targeted read");
+            assert!(
+                records.len() < total,
+                "{handle}: read {} of {total}",
+                records.len()
+            );
+            assert!(names(&records).contains(&handle));
+            assert!(names(&records).iter().all(|n| !n.starts_with("unrelated_")));
+        }
+        // The anchor's whole inbound CALLS reach is present: `top` reaches
+        // `leaf` through `mid`.
+        let records = load_covering_tests_records_from_jsonl(&path, "leaf").expect("read");
+        assert_eq!(names(&records), ["leaf", "mid", "top"]);
+    }
+
+    #[test]
+    fn covering_tests_miss_task_handle_and_absent_index_read_the_whole_graph() {
+        let (_dir, path, total) = indexed_graph();
+        for handle in ["no_such_symbol", "owner/repo#12", "t.jsonl:1"] {
+            let records = load_covering_tests_records_from_jsonl(&path, handle).expect("cold");
+            assert_eq!(records.len(), total, "{handle} reads the whole graph");
+        }
+        std::fs::remove_file(index_path_for(&path)).expect("drop index");
+        let records = load_covering_tests_records_from_jsonl(&path, "leaf").expect("cold read");
+        assert_eq!(records.len(), total);
     }
 
     #[test]

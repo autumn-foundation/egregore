@@ -154,6 +154,8 @@ the cold scan because they need global topology or the commit timeline):
   `no_match` envelope suggests qualified names from the whole graph), a
   task-shaped handle (`owner/repo#N`, a GitHub URL, `project:`, `x.jsonl:id`)
   and a resolution error read the whole file.
+- `eg query tests <symbol>`: the same read as `transitive-callers` (its inbound
+  `CALLS` walk is contained in the `Callers` closure), with the same fallbacks.
 
 Every indexed load also hydrates every `Repository` node, because corpus-mode
 detection reads the `source_snapshot` they carry: without them a `ByKind`
