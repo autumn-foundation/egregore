@@ -130,7 +130,7 @@ cargo xtask test --config nova   # one config: default | no-default-features | n
 cargo xtask rerun --config nova    # same-commit rerun protocol + shuffle canary (20 runs); docs/ci/test-health.md
 ```
 
-Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
+Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. CI invokes them as `cargo --locked xtask <task>` and every task's cargo call passes `--locked`, so a manifest change pushed without its `Cargo.lock` fails instead of re-resolving; run `cargo --locked xtask lint` to check that locally. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
 
 CI (`.github/workflows/ci.yml`) runs these same tasks on every pull request and every push to trunk: `cargo xtask lint`, `cargo xtask test --config <name>` for each of the four configs, `cargo xtask query-latency` and `cargo xtask query-budget`, on `ubuntu-latest`. `release.yml` runs `cargo xtask dist` and `cargo xtask publish`. A new CI step is a task in `xtask/src`, not inline shell in a workflow. Running the matrix locally remains the pre-push practice — CI is the backstop, not a substitute.
 

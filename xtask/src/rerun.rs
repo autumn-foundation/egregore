@@ -41,6 +41,7 @@ pub fn build_args(config: TestConfig) -> Vec<String> {
         "test".to_owned(),
         "--all-targets".to_owned(),
         "--no-run".to_owned(),
+        crate::plan::LOCKED.to_owned(),
         "--color".to_owned(),
         "never".to_owned(),
     ];
@@ -261,11 +262,11 @@ mod tests {
     fn build_args_compile_every_test_binary_without_running() {
         assert_eq!(
             build_args(TestConfig::AllFeatures).join(" "),
-            "test --all-targets --no-run --color never --all-features"
+            "test --all-targets --no-run --locked --color never --all-features"
         );
         assert_eq!(
             build_args(TestConfig::Default).join(" "),
-            "test --all-targets --no-run --color never"
+            "test --all-targets --no-run --locked --color never"
         );
     }
 

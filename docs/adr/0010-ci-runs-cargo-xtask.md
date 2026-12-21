@@ -32,7 +32,11 @@ Linux.
   own tests), `test --config <name>` (one matrix cell; no `--config` runs
   all four), `query-latency`, `query-budget`, `ci` (every PR job in
   sequence), `dist` and `publish edge|version`.
-- Each workflow step is a single `cargo xtask <task>` line. Environment
+- Each workflow step is a single `cargo --locked xtask <task>` line. The
+  outer `--locked` stops the alias's own `cargo run --package xtask` build
+  from silently rewriting a stale `Cargo.lock` before any task runs, and
+  every dependency-resolving cargo call the tasks make passes `--locked` too
+  (`plan::LOCKED`). Two xtask unit tests hold both rules. Environment
   setup stays in YAML: checkout, caches, `apt-get install ripgrep`, and the
   GCC 13 toolchain for the release build.
 - The argument lists live in plain functions (`xtask/src/plan.rs`,

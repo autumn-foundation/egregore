@@ -64,6 +64,15 @@ impl TestConfig {
     }
 }
 
+/// The flag every dependency-resolving cargo call passes: fail, rather than
+/// rewrite `Cargo.lock`, when the lockfile is out of step with the manifests.
+///
+/// Without it a manifest edit committed without its lockfile still builds
+/// green: cargo re-resolves silently and CI tests a dependency graph nobody
+/// committed. `release::BUILD_ARGS` has carried it since the release job
+/// existed; the CI tasks now match.
+pub const LOCKED: &str = "--locked";
+
 /// Owned copies of `args`.
 pub fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
@@ -94,6 +103,7 @@ pub fn clippy_args() -> Vec<String> {
         "--workspace",
         "--all-targets",
         "--all-features",
+        LOCKED,
         "--",
         "-D",
         "warnings",
@@ -102,17 +112,27 @@ pub fn clippy_args() -> Vec<String> {
 
 /// The xtask's own unit tests.
 pub fn xtask_self_test_args() -> Vec<String> {
-    strings(&["test", "--package", "xtask"])
+    strings(&["test", "--package", "xtask", LOCKED])
 }
 
 /// `cargo test` for one config of the matrix.
 pub fn test_args(config: TestConfig, threads: u32, extra: &[String]) -> Vec<String> {
-    let mut args = strings(&["test", "--all-targets"]);
+    let mut args = strings(&["test", "--all-targets", LOCKED]);
     args.extend(strings(config.flags()));
     args.push("--".to_owned());
     args.push(format!("--test-threads={threads}"));
     args.extend(extra.iter().cloned());
     args
+}
+
+/// `cargo build --release` for the cold query-latency gate.
+pub fn release_build_args() -> Vec<String> {
+    strings(&["build", "--release", LOCKED])
+}
+
+/// `cargo build` (debug) for the query-budget and symbol-latency gates.
+pub fn debug_build_args() -> Vec<String> {
+    strings(&["build", LOCKED])
 }
 
 /// Where `cargo xtask orient` writes this repository's code graph, relative
@@ -122,7 +142,7 @@ pub const ORIENT_GRAPH: &str = "egregore/self.graph.jsonl";
 /// `cargo build` for the optimised `eg` the orientation step runs: a debug
 /// scan of this repository is several times slower.
 pub fn orient_build_args() -> Vec<String> {
-    strings(&["build", "--release", "--bin", "eg"])
+    strings(&["build", "--release", LOCKED, "--bin", "eg"])
 }
 
 /// `eg scan` of the repository root into `graph` (also writes `<graph>.idx`).
@@ -167,9 +187,18 @@ pub fn symbol_latency_args() -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// How every workflow step starts. `cargo xtask` is an alias for `cargo run
+    /// --package xtask`, and that build resolves the workspace before any task
+    /// runs, so the outer `--locked` is what stops it from repairing a stale
+    /// `Cargo.lock` first. `cargo --locked xtask lint` locally is the same check.
+    const WORKFLOW_CARGO: &str = "cargo --locked xtask ";
+
     #[test]
     fn orient_builds_release_eg_scans_the_root_and_prints_a_two_level_map() {
-        assert_eq!(orient_build_args().join(" "), "build --release --bin eg");
+        assert_eq!(
+            orient_build_args().join(" "),
+            "build --release --locked --bin eg"
+        );
         assert_eq!(
             orient_scan_args("g.jsonl").join(" "),
             "scan . --out g.jsonl"
@@ -209,11 +238,11 @@ mod tests {
     fn test_args_put_threads_after_the_separator() {
         assert_eq!(
             test_args(TestConfig::Nova, 2, &[]).join(" "),
-            "test --all-targets --features nova -- --test-threads=2"
+            "test --all-targets --locked --features nova -- --test-threads=2"
         );
         assert_eq!(
             test_args(TestConfig::Default, 2, &[]).join(" "),
-            "test --all-targets -- --test-threads=2"
+            "test --all-targets --locked -- --test-threads=2"
         );
     }
 
@@ -222,7 +251,7 @@ mod tests {
         let extra = strings(&["init::", "--nocapture"]);
         assert_eq!(
             test_args(TestConfig::AllFeatures, 1, &extra).join(" "),
-            "test --all-targets --all-features -- --test-threads=1 init:: --nocapture"
+            "test --all-targets --locked --all-features -- --test-threads=1 init:: --nocapture"
         );
     }
 
@@ -253,10 +282,57 @@ mod tests {
     }
 
     #[test]
+    fn every_resolving_cargo_call_refuses_to_rewrite_the_lockfile() {
+        let calls = [
+            clippy_args(),
+            xtask_self_test_args(),
+            test_args(TestConfig::Default, 4, &[]),
+            test_args(TestConfig::AllFeatures, 4, &strings(&["init::"])),
+            orient_build_args(),
+            release_build_args(),
+            debug_build_args(),
+            crate::rerun::build_args(TestConfig::Nova),
+            strings(&crate::release::BUILD_ARGS),
+        ];
+        for call in calls {
+            let before_separator = call.iter().take_while(|arg| *arg != "--");
+            assert!(
+                before_separator.into_iter().any(|arg| arg == LOCKED),
+                "every dependency-resolving cargo call must pass {LOCKED}: {call:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_workflow_cargo_step_is_locked() {
+        let workflows = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".github")
+            .join("workflows");
+        let mut cargo_lines = 0;
+        for name in ["ci.yml", "release.yml"] {
+            let text = std::fs::read_to_string(workflows.join(name))
+                .unwrap_or_else(|error| panic!("read {name}: {error}"));
+            for line in text.lines() {
+                let step = line.trim_start().trim_start_matches("run:").trim_start();
+                if step.starts_with("cargo ") {
+                    cargo_lines += 1;
+                    assert!(
+                        step.starts_with(WORKFLOW_CARGO),
+                        "{name}: a CI cargo step must start `{WORKFLOW_CARGO}` so the \
+                         alias's own build cannot rewrite Cargo.lock first: {line:?}"
+                    );
+                }
+            }
+        }
+        assert!(cargo_lines >= 7, "found only {cargo_lines} cargo steps");
+    }
+
+    #[test]
     fn clippy_covers_the_workspace_and_denies_warnings() {
         assert_eq!(
             clippy_args().join(" "),
-            "clippy --workspace --all-targets --all-features -- -D warnings"
+            "clippy --workspace --all-targets --all-features --locked -- -D warnings"
         );
     }
 }
