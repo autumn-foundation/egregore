@@ -156,7 +156,7 @@ pub use failure_history::*;
 pub use failure_hotspots::*;
 pub use file_at_point::*;
 pub use implementors::*;
-pub use inventory_scope::*;
+pub use inventory_scope::InventoryScopeError;
 pub use lifeline::*;
 pub use load_bearing::*;
 pub use locate::*;
