@@ -71,7 +71,11 @@ of a head is 1 hop).
 Each head carries its own `head_exposure` (`crate_referenced`, `no_reference_seen` or
 `undeclared`), its `crate_reference_count`, up to five cited sites, and its declaration (record ID,
 `dependency_kind`, manifest). A head declared as both a normal and a dev dependency appears once
-per declaration, so a dev-only path is visible as such. Site ownership and the build-script rule
+per declaration, so a dev-only path is visible as such. When a root locks two versions of one crate under two aliases
+(`foo_old = { package = "foo", version = "1" }`, `foo_new = { …, version = "2" }`), each head
+takes only the declarations the graph locked to its own version, so `foo_new`'s sites never vouch
+for a path through foo 1.x; a declaration locked to a version that no same-named head has is
+reported once as `lockfile_version_drift`. Site ownership and the build-script rule
 are the ones `advisories` documents.
 
 Findings sort by exposure, advisory kind (`vulnerability`, `unsound`, `unmaintained`, `notice`,

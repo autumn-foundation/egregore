@@ -416,6 +416,14 @@ pub fn advisory_paths<'a>(
                     continue;
                 }
                 chains.entry(head).or_insert_with(|| lock.chains_from(head));
+                // Versions of the same-named heads of this root: a
+                // declaration locked to one of the others belongs there.
+                let sibling_versions: BTreeSet<&str> = lock.edges[root]
+                    .iter()
+                    .map(|&other| &lock.packages[other])
+                    .filter(|other| other.name == lock.packages[head].name)
+                    .map(|other| other.version.as_str())
+                    .collect();
                 let facts = head_declarations(
                     records,
                     index,
@@ -425,6 +433,7 @@ pub fn advisory_paths<'a>(
                     &mut diagnostics,
                     &lock.packages[root],
                     &lock.packages[head],
+                    &sibling_versions,
                 );
                 head_facts.insert((root, head), facts);
             }
@@ -563,16 +572,29 @@ fn head_declarations<'a>(
     diagnostics: &mut Vec<AdvisoryDiagnostic<'a>>,
     root: &LockPackage,
     head: &LockPackage,
+    sibling_versions: &BTreeSet<&str>,
 ) -> Vec<HeadEntry<'a>> {
     let mut out = Vec::new();
     for decl in declarations
         .iter()
         .filter(|d| (d.declaring_package, d.name) == (root.name.as_str(), head.name.as_str()))
     {
-        if let Some(graph_version) = decl
+        let graph_version = decl
             .resolved_version
-            .filter(|_| decl.resolution == "locked")
+            .filter(|_| decl.resolution == "locked");
+        // A declaration locked to another same-named head of this root
+        // belongs to that head (aliases of two versions of one crate).
+        if let Some(version) = graph_version
+            && version != head.version
+            && sibling_versions.contains(version)
+        {
+            continue;
+        }
+        // Drift is reported once per declaration: at its root's first
+        // same-named head.
+        if let Some(graph_version) = graph_version
             && graph_version != head.version
+            && sibling_versions.first() == Some(&head.version.as_str())
         {
             diagnostics.push(AdvisoryDiagnostic {
                 code: "lockfile_version_drift",

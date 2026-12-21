@@ -397,3 +397,53 @@ fn unreadable_inputs_fail_with_stable_codes() {
     assert!(!ok);
     assert!(stderr.contains("advisory_db_unreadable"), "{stderr}");
 }
+
+#[test]
+fn two_versions_of_one_head_match_their_own_declarations() {
+    // `foo_old` locks foo 1.0.0 and `foo_new` foo 2.0.0; only `foo_new` is
+    // called. An advisory reached only through foo 1.0.0 must not borrow
+    // `foo_new`'s sites, and agreeing versions are never drift.
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfoo_old = { package = \"foo\", version = \"1\" }\nfoo_new = { package = \"foo\", version = \"2\" }\n",
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub fn go() {\n    foo_new::run();\n}\n",
+    );
+    write(
+        root,
+        "Cargo.lock",
+        &lock(&[
+            ("app", "0.1.0", false, &["foo 1.0.0", "foo 2.0.0"]),
+            ("foo", "1.0.0", true, &["bad"]),
+            ("foo", "2.0.0", true, &[]),
+            ("bad", "1.0.0", true, &[]),
+        ]),
+    );
+    let db = tempfile::tempdir().unwrap();
+    write(
+        db.path(),
+        "crates/bad/RUSTSEC-2026-0009.md",
+        &advisory("RUSTSEC-2026-0009", "bad", "", "patched = [\">= 2.0.0\"]"),
+    );
+    let out = tempfile::tempdir().unwrap();
+    let graph = out.path().join("graph.jsonl");
+    scan_to(root, &graph);
+    let (ok, stdout, stderr) = run(&graph, &root.join("Cargo.lock"), db.path(), &[]);
+    assert!(ok, "{stderr}");
+    let value = json(&stdout);
+    assert_eq!(
+        rows(&value),
+        ["via_unreferenced_dependency RUSTSEC-2026-0009 bad 1.0.0 [app>foo>bad no_reference_seen]"]
+    );
+    assert_eq!(
+        value["findings"][0]["heads"][0]["declaration"]["declared_as"],
+        "foo_old"
+    );
+    assert!(codes(&value).is_empty(), "{:?}", codes(&value));
+}
