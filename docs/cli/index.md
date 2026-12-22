@@ -156,6 +156,10 @@ the cold scan because they need global topology or the commit timeline):
   and a resolution error read the whole file.
 - `eg query tests <symbol>`: the same read as `transitive-callers` (its inbound
   `CALLS` walk is contained in the `Callers` closure), with the same fallbacks.
+- `eg query transitive-callees <symbol>`: the outbound mirror of the
+  `transitive-callers` read. It hydrates the handle's whole outbound
+  `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` reach (the `Callees` closure),
+  with the same fallbacks.
 
 Every indexed load also hydrates every `Repository` node, because corpus-mode
 detection reads the `source_snapshot` they carry: without them a `ByKind`

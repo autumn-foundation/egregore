@@ -273,7 +273,11 @@ pub fn import_docs(opts: &DocIngestOptions) -> Result<DocIngestResult> {
             continue;
         };
         let root_dir = opts.repo_root.join(root);
-        if !root_dir.is_dir() {
+        // A doc root that resolves outside the repository (a committed
+        // `docs/adr` symlink) is treated as absent: nothing outside the
+        // repository is imported under a repo-relative path.
+        let inside = crate::fs::resolves_within_repo(&opts.repo_root, &root_dir).unwrap_or(false);
+        if !inside || !root_dir.is_dir() {
             if using_defaults {
                 continue;
             }

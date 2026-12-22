@@ -230,8 +230,8 @@ source line — handle and hash ONLY, never exemplar text), and each
 (the #152/#134 precedent). Rows are ordered by `signature_id`.
 
 The exported `ErrorSignature` section rows are **log-text-scrubbed** before they
-are hashed (issue #340, Codex round-4 P2): `bundle::scrub_record` never touches
-the `log` payload, so a pack-side, log-aware scrub replaces the node's normalized
+are hashed (issue #340, Codex round-4 P2): the shared `bundle::scrub_record`, which
+`eg bundle export` uses too, replaces the node's normalized
 `template_excerpt` with its own BLAKE3 fingerprint (the exact value the summary
 carries as `template_hash`) and replaces each captured backtrace frame's
 `module_path`/`file_path` text with its BLAKE3 fingerprint (the structural
@@ -239,7 +239,10 @@ carries as `template_hash`) and replaces each captured backtrace frame's
 template text or readable frame path ever rides a hashed section row — only the
 redaction-safe fingerprints the summary already exposes. `LogEvent` exemplar
 `event_excerpt` text is likewise fingerprinted (exemplars ride the summary as
-content-addressed handles, never as section text).
+content-addressed handles, never as section text). The node's `summary`, which
+quotes the template in the store, becomes `ErrorSignature <record id>`. `verify`
+fails Safety on a row that keeps any of these texts raw, so a pack that an older
+`eg` assembled with log text in a summary must be assembled again.
 
 The section **co-locates each signature's `ErrorSignature --FRAME_RESOLVES_TO-->
 {Symbol|File|Diagnostic}` attribution edge** as a hash-bound row (issue #371),
