@@ -639,6 +639,43 @@ pub fn parse_import_segments(name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every path a `use` declaration names, with its groups expanded and its
+/// renames dropped: `crate::{a::X, b::{self, Y as Z}}` gives `crate::a::X`,
+/// `crate::b` and `crate::b::Y`. A glob keeps its `*` leaf.
+fn expand_import_paths(name: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    expand_use_tree("", strip_use_prefix(name), &mut paths);
+    paths
+}
+
+fn expand_use_tree(prefix: &str, tree: &str, paths: &mut Vec<String>) {
+    let Some((head, group)) = tree.split_once('{') else {
+        let leaf = tree.split(" as ").next().unwrap_or(tree).trim();
+        match leaf {
+            "" => {}
+            "self" => paths.push(prefix.trim_end_matches("::").to_owned()),
+            _ => paths.push(format!("{prefix}{leaf}")),
+        }
+        return;
+    };
+    let prefix = format!("{prefix}{}", head.trim());
+    let group = group.trim_end().strip_suffix('}').unwrap_or(group);
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (at, c) in group.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                expand_use_tree(&prefix, &group[start..at], paths);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    expand_use_tree(&prefix, &group[start..], paths);
+}
+
 /// Returns `true` for the file a crate-root group's imports resolve against:
 /// the single file the group's module tree hangs off. Prefix-aware, so
 /// workspace members (`crates/foo/src/lib.rs`) classify exactly like
@@ -851,6 +888,38 @@ impl ImportTargetIndex {
         stable_id(&["node", "file", self.repository_id.as_str(), path])
     }
 
+    /// Whether an import path starts from the importing module, which this
+    /// index cannot place in the module tree: `self::…`, `super::…`, or a bare
+    /// path whose first segment is a module `importer_path` itself declares
+    /// (`mod api; use api::Store;`).
+    fn is_module_relative(
+        &self,
+        importer_path: &str,
+        path: &str,
+        facts_by_file: &BTreeMap<String, FileFacts>,
+    ) -> bool {
+        let segments = parse_import_segments(path);
+        let Some(first) = segments.first() else {
+            return false;
+        };
+        match first.as_str() {
+            "self" | "super" => true,
+            "crate" => false,
+            _ => {
+                facts_by_file.get(importer_path).is_some_and(|facts| {
+                    facts
+                        .out_of_line_mods
+                        .iter()
+                        .any(|fact| fact.name == *first)
+                }) || self
+                    .inline_modules
+                    .range((importer_path.to_owned(), String::new())..)
+                    .take_while(|((file, _), _)| file == importer_path)
+                    .any(|((_, name), _)| name.rsplit("::").next() == Some(first.as_str()))
+            }
+        }
+    }
+
     /// Resolves one Rust import to its imported Module/File target, or `None`
     /// when any step is ungrounded. Fail-closed throughout: no edge is better
     /// than a wrong edge.
@@ -984,7 +1053,11 @@ impl ImportTargetIndex {
 /// Each edge carries an [`ImportScope`]: whether production code, test code or
 /// both declare the `use` lines it stands for (issue #659). A `use` is test
 /// code when its `Import` node's role is `Test` or when its file is only ever
-/// loaded through a `#[cfg(test)]` out-of-line module.
+/// loaded through a `#[cfg(test)]` out-of-line module. The scope reads every
+/// leaf of a grouped `use`, though the group itself mints one edge for its
+/// common prefix. An edge that only test code explains carries no scope when
+/// production code in the file also imports by a module-relative path: that
+/// path may name the target, and this pass cannot tell.
 ///
 /// Output is deterministic: edges are deduplicated by stable edge id
 /// (`edge/IMPORTS/source/target`) and returned sorted by id, so repeated scans
@@ -1018,9 +1091,13 @@ pub fn cross_file_import_target_edges_for(
     test_files: &BTreeSet<String>,
 ) -> Vec<GraphRecord> {
     let index = ImportTargetIndex::build(repository_id, records, facts_by_file, attribution);
-    // Edge id → record, deduplicating the repeat-import case (`use
-    // crate::a::X; use crate::a::Y;` in one file mints one edge).
-    let mut edges: BTreeMap<String, GraphRecord> = BTreeMap::new();
+    // Edge id → (importer, target id, record), deduplicating the repeat-import
+    // case (`use crate::a::X; use crate::a::Y;` in one file mints one edge).
+    let mut edges: BTreeMap<String, (&str, String, GraphRecord)> = BTreeMap::new();
+    // (importer, target id) → who imports it, over every group leaf.
+    let mut scopes: BTreeMap<(&str, String), ImportScope> = BTreeMap::new();
+    // Files whose production code imports by a module-relative path.
+    let mut relative_production: BTreeSet<&str> = BTreeSet::new();
     for record in records {
         let GraphRecord::Node {
             kind: NodeKind::Import,
@@ -1036,9 +1113,30 @@ pub fn cross_file_import_target_edges_for(
         if language.as_deref() != Some("rust") {
             continue;
         }
+        let scope = if *role == Some(SymbolRole::Test) || test_files.contains(importer_path) {
+            ImportScope::Test
+        } else {
+            ImportScope::Production
+        };
+        let mut note_scope = |target_id: String| {
+            scopes
+                .entry((importer_path, target_id))
+                .and_modify(|earlier| *earlier = earlier.union(scope))
+                .or_insert(scope);
+        };
+        for path in expand_import_paths(raw_name) {
+            if let Some(leaf) = index.resolve_import(importer_path, &path, facts_by_file) {
+                note_scope(leaf.target_id);
+            } else if scope == ImportScope::Production
+                && index.is_module_relative(importer_path, &path, facts_by_file)
+            {
+                relative_production.insert(importer_path);
+            }
+        }
         let Some(resolved) = index.resolve_import(importer_path, raw_name, facts_by_file) else {
             continue;
         };
+        note_scope(resolved.target_id.clone());
         let source = index.file_node_id(importer_path);
         let summary = format!(
             "{importer_path} imports {} (Rust import {raw_name})",
@@ -1047,22 +1145,25 @@ pub fn cross_file_import_target_edges_for(
         let edge = GraphRecord::edge(
             EdgeLabel::Imports,
             source,
-            resolved.target_id,
+            resolved.target_id.clone(),
             Some("1.0".to_owned()),
             summary,
         );
-        let scope = if *role == Some(SymbolRole::Test) || test_files.contains(importer_path) {
-            ImportScope::Test
-        } else {
-            ImportScope::Production
-        };
-        let scope = edges
-            .get(edge.id())
-            .and_then(GraphRecord::import_scope)
-            .map_or(scope, |earlier| earlier.union(scope));
-        edges.insert(edge.id().to_owned(), edge.with_import_scope(scope));
+        edges.insert(
+            edge.id().to_owned(),
+            (importer_path, resolved.target_id, edge),
+        );
     }
-    edges.into_values().collect()
+    edges
+        .into_values()
+        .map(
+            |(importer, target_id, edge)| match scopes.get(&(importer, target_id)) {
+                Some(ImportScope::Test) if relative_production.contains(importer) => edge,
+                Some(scope) => edge.with_import_scope(*scope),
+                None => edge,
+            },
+        )
+        .collect()
 }
 
 /// Marks panic-risk call sites inside out-of-line `#[cfg(test)]` modules as
@@ -7141,6 +7242,58 @@ mod tests {
                 "{consumer}"
             );
         }
+    }
+
+    #[test]
+    fn import_paths_expand_groups_renames_and_self() {
+        assert_eq!(expand_import_paths("crate::a as b"), ["crate::a"]);
+        assert_eq!(
+            expand_import_paths("pub use crate::{a::X, b::{self, Y as Z}, c::*,}"),
+            ["crate::a::X", "crate::b", "crate::b::Y", "crate::c::*"]
+        );
+        assert_eq!(
+            expand_import_paths("{crate::a, super::b}"),
+            ["crate::a", "super::b"]
+        );
+    }
+
+    /// Codex P2 on #705: a production import the edge-minting rule cannot
+    /// attribute to `src/b.rs` must not leave the edge test-only.
+    #[test]
+    fn production_import_in_another_form_is_never_hidden_by_a_test_import() {
+        const TEST_USE: &str = "#[cfg(test)]\nmod tests {\n    use crate::b::Row;\n}\n";
+        for (production, expected) in [
+            ("use crate::{b::Store};\n", Some(ImportScope::Both)),
+            ("use crate::{b::*, other};\n", Some(ImportScope::Both)),
+            ("use crate::{b::{self}};\n", Some(ImportScope::Both)),
+            ("use super::b::Store;\n", None),
+            ("use {super::b::Store};\n", None),
+            ("use crate::{other::X};\n", Some(ImportScope::Test)),
+            ("use std::fmt;\n", Some(ImportScope::Test)),
+        ] {
+            let consumer = format!("{production}{TEST_USE}");
+            let files = &[
+                (
+                    "src/lib.rs",
+                    "pub mod b;\npub mod consumer;\npub mod other;\n",
+                ),
+                ("src/b.rs", "pub struct Store;\npub struct Row;\n"),
+                ("src/other.rs", "pub struct X;\n"),
+                ("src/consumer.rs", consumer.as_str()),
+            ];
+            assert_eq!(
+                import_scope_into("src/consumer.rs", "src/b.rs", files),
+                expected,
+                "{production}"
+            );
+        }
+        // A bare path from the file that declares the module.
+        let root = format!("mod b;\nuse b::Store;\n{TEST_USE}");
+        let files = &[
+            ("src/lib.rs", root.as_str()),
+            ("src/b.rs", "pub struct Store;\npub struct Row;\n"),
+        ];
+        assert_eq!(import_scope_into("src/lib.rs", "src/b.rs", files), None);
     }
 
     #[test]

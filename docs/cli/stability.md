@@ -67,8 +67,9 @@ says itself which code wrote the `use` lines it stands for: `import_scope` is
 `production`, `test` or `both`
 ([test-production-roles.md](test-production-roles.md#import-scope)). A `test`
 edge is dropped and counted in `test_only_import_edges`. An edge without the
-field, from a graph written before issue #659, always counts: re-scan to get
-the split.
+field always counts: either the graph predates issue #659 (re-scan to get the
+split), or a production `super::` / `self::` import in the file may name the
+same target.
 
 ## SDP violations
 

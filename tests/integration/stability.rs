@@ -755,6 +755,27 @@ fn every_resolved_test_only_import_is_left_out() {
     assert_eq!(answer.test_only_import_edges, 2, "{answer:?}");
 }
 
+/// Codex P2 on #705: a braced or relative production import beside a direct
+/// test import is still a production dependency.
+#[test]
+fn grouped_and_relative_production_imports_keep_the_dependency() {
+    let test_use = "#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n";
+    let grouped = format!("use crate::{{api::Store}};\n{test_use}");
+    let relative = format!("use super::api::Store;\n{test_use}");
+    let records = scan_fixture(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod grouped;\npub mod relative;\n",
+        ),
+        ("src/api.rs", "pub struct Store;\n"),
+        ("src/grouped.rs", &grouped),
+        ("src/relative.rs", &relative),
+    ]);
+    let answer = run_with(&records, &opts(StabilitySort::Distance));
+    assert_eq!(row(&answer, "src/api.rs").fan_in_files, 2, "{answer:?}");
+    assert_eq!(answer.test_only_import_edges, 0);
+}
+
 /// A graph written before issue #659 has no scope on its edges: unknown is
 /// never read as test-only.
 #[test]

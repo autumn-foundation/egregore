@@ -2258,7 +2258,8 @@ pub enum GraphRecord {
         /// Which kind of code declares the `use` lines behind a file-level
         /// `IMPORTS` edge (issue #659); present only on the Rust
         /// `File -> Module|File` import-target edges. Absent on every other
-        /// edge and on records written before the field existed: unknown,
+        /// edge, on records written before the field existed, and where a
+        /// module-relative production import leaves it undecided: unknown,
         /// never a fabricated `production`. Never an identity input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         import_scope: Option<ImportScope>,

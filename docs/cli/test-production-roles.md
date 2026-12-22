@@ -54,7 +54,10 @@ wrote them:
 | `production` | Only production `use` lines resolve to the target. |
 | `test` | Only test `use` lines do: test-only coupling. |
 | `both` | At least one of each. |
-| absent | The edge predates issue #659, or is not a file-level import edge: unknown, never `production`. |
+| absent | Unknown, never `production`: the edge predates issue #659, is not a file-level import edge, or only test lines resolve to the target while a production line in the file imports by a module-relative path (`super::…`, `self::…`, or `mod api; use api::…`) that may name it too. |
+
+Every leaf of a grouped `use` is read, so `use crate::{api::Store};` counts as
+a production import of `api`.
 
 It never moves an edge ID. `eg query stability` reads it to leave test-only
 coupling out.

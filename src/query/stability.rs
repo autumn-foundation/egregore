@@ -453,7 +453,7 @@ pub fn stability_files(
             skipped_unresolved_edges += 1;
             continue;
         }
-        // An edge with no scope predates issue #659: unknown, so it counts.
+        // An edge with no scope is unknown, so it counts.
         if !options.include_tests && *import_scope == Some(ImportScope::Test) {
             test_only_import_edges += 1;
             continue;
