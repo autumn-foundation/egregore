@@ -20,8 +20,9 @@
 //! - `public_fn`: a `function` item on the public API surface, declared;
 //! - `reexported_fn`: a `function` reached only through a `pub use`;
 //! - `public_method`: a `method` whose visibility is exactly `pub`, whose
-//!   owner (its qualified name minus the last segment) is a `struct` / `enum` /
-//!   `trait` on the public API surface.
+//!   owner is a `struct` / `enum` / `trait` on the public API surface. The
+//!   owner is the type its `impl` block names, wherever that block sits (see
+//!   `method_owner`).
 //!
 //! Panic sites (closed set, production only):
 //!
@@ -45,6 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::liveness::Liveness;
+use super::method_owner::{MethodOwners, PublicTypes};
 use super::{RepositoryIndex, public_api_surface, risk_markers, unwrap_expect_sites};
 use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 
@@ -322,7 +324,7 @@ pub fn panic_reach(
     }
     let sites_by_symbol = group_sites_by_symbol(&sites, &owner_of_site);
     // ── entry points ─────────────────────────────────────────────────────────
-    let entries = entry_points(records, index, options.repo, nodes);
+    let entries = entry_points(records, index, options.repo, &graph);
     if entries.is_empty() {
         return Err(PanicReachError::NoEntryPoints);
     }
@@ -529,11 +531,12 @@ pub(super) fn entry_points<'a>(
     records: &'a [GraphRecord],
     index: &RepositoryIndex,
     repo: Option<&str>,
-    nodes: &BTreeMap<&'a str, &'a GraphRecord>,
+    graph: &ReachGraph<'a, '_>,
 ) -> Vec<Entry<'a>> {
+    let nodes = &graph.nodes;
     let surface = public_api_surface(records, index, repo);
     let mut functions: BTreeMap<&str, (&'static str, String)> = BTreeMap::new();
-    let mut public_types: BTreeMap<(Option<&str>, &str), String> = BTreeMap::new();
+    let mut public_types = PublicTypes::default();
     for item in &surface.items {
         let symbol_id = if item.via_reexport {
             item.target_record_id
@@ -574,11 +577,7 @@ pub(super) fn entry_points<'a>(
                 }
             }
             "struct" | "enum" | "trait" => {
-                let key = (index.owner_of(record.id()), name.as_str());
-                let slot = public_types.entry(key).or_insert_with(|| item.path.clone());
-                if item.path < *slot {
-                    slot.clone_from(&item.path);
-                }
+                public_types.insert(index.owner_of(record.id()), record.id(), name, &item.path);
             }
             _ => {}
         }
@@ -594,6 +593,7 @@ pub(super) fn entry_points<'a>(
             });
         }
     }
+    let owners = MethodOwners::new(records, index, graph);
     for (id, record) in nodes {
         let GraphRecord::Node {
             kind: NodeKind::Symbol,
@@ -622,8 +622,7 @@ pub(super) fn entry_points<'a>(
         let Some((owner, method)) = name.rsplit_once("::") else {
             continue;
         };
-        let owner = canonical_method_owner(owner);
-        if let Some(type_path) = public_types.get(&(index.owner_of(id), owner.as_str())) {
+        if let Some(type_path) = owners.public_type_path(id, owner, &public_types) {
             entries.push(Entry {
                 record,
                 basis: "public_method",
@@ -632,48 +631,6 @@ pub(super) fn entry_points<'a>(
         }
     }
     entries
-}
-
-/// Reduces a method's owner (its qualified name minus `::method`) to the
-/// qualified name of the type it belongs to.
-///
-/// The extractor keeps a generic impl header in the owner, so `impl<T> Gate<T>`
-/// in module `api` names its methods `api::impl<T> Gate<T>::open`. This drops
-/// the `impl<...>` generics, a `Trait for` prefix and the type's own generic
-/// arguments, and keeps the module prefix: `api::Gate`. A plain owner
-/// (`api::Gate`) is returned unchanged.
-fn canonical_method_owner(owner: &str) -> String {
-    let start = owner.match_indices("impl").map(|(at, _)| at).find(|&at| {
-        (at == 0 || owner[..at].ends_with("::"))
-            && matches!(owner[at + 4..].chars().next(), Some('<' | ' '))
-    });
-    let Some(start) = start else {
-        return owner.to_owned();
-    };
-    let (prefix, header) = owner.split_at(start);
-    let mut rest = &header[4..];
-    if rest.starts_with('<') {
-        let mut depth = 0usize;
-        let mut end = rest.len();
-        for (at, ch) in rest.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        end = at + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        rest = &rest[end..];
-    }
-    let rest = rest.rsplit(" for ").next().unwrap_or(rest).trim();
-    let base = rest.split('<').next().unwrap_or(rest).trim();
-    let leaf = base.rsplit("::").next().unwrap_or(base);
-    format!("{prefix}{leaf}")
 }
 
 /// The HEAD-anchored call graph a reach lane walks: the current node per ID
@@ -742,6 +699,29 @@ impl<'a, 'i> ReachGraph<'a, 'i> {
         )
     }
 
+    /// Whether `edge`, at append index `position`, is current and joins two
+    /// current nodes.
+    ///
+    /// Latest-write-wins applies to non-temporal rewrites only: history files
+    /// are not in commit order, and [`Self::current`] already picks the HEAD
+    /// version of a temporal edge.
+    pub(super) fn current_edge(&self, position: usize, edge: &GraphRecord) -> bool {
+        let GraphRecord::Edge {
+            id,
+            source,
+            target,
+            temporal,
+            ..
+        } = edge
+        else {
+            return false;
+        };
+        (temporal.is_some() || self.liveness.is_latest_edge_version(id, position))
+            && self.current(edge)
+            && self.nodes.contains_key(source.as_str())
+            && self.nodes.contains_key(target.as_str())
+    }
+
     /// Outbound `CALLS` adjacency between current nodes, each list sorted and
     /// deduplicated by `(target, edge)`.
     pub(super) fn outbound(
@@ -757,27 +737,17 @@ impl<'a, 'i> ReachGraph<'a, 'i> {
                 source,
                 target,
                 resolution: Some(resolution),
-                temporal,
                 ..
             } = record
             else {
                 continue;
             };
-            // Latest-write-wins applies to non-temporal rewrites only: history
-            // files are not in commit order, and `current` already picked the
-            // HEAD version of a temporal edge.
-            let latest = temporal.is_some() || self.liveness.is_latest_edge_version(id, position);
             let walk = match resolution {
                 CallResolution::Resolved => true,
                 CallResolution::Ambiguous => include_ambiguous,
                 CallResolution::Unresolved | CallResolution::UnresolvedDispatch => false,
             };
-            if !walk
-                || !self.current(record)
-                || !latest
-                || !self.nodes.contains_key(source.as_str())
-                || !self.nodes.contains_key(target.as_str())
-            {
+            if !walk || !self.current_edge(position, record) {
                 continue;
             }
             outbound.entry(source.as_str()).or_default().push((
@@ -944,24 +914,6 @@ mod tests {
         let walk = walk("a", &graph, 0);
         assert_eq!(walk.visited.len(), 1);
         assert!(walk.depth_capped);
-    }
-
-    #[test]
-    fn method_owners_reduce_to_the_type_they_belong_to() {
-        assert_eq!(canonical_method_owner("api::Gate"), "api::Gate");
-        assert_eq!(canonical_method_owner("Gate"), "Gate");
-        assert_eq!(canonical_method_owner("api::impl<T> Gate<T>"), "api::Gate");
-        assert_eq!(
-            canonical_method_owner("a::b::impl<T: x::Y<U>, U> Gate<T, U>"),
-            "a::b::Gate"
-        );
-        assert_eq!(canonical_method_owner("impl<T> Gate<T>"), "Gate");
-        assert_eq!(
-            canonical_method_owner("api::impl<T: Clone> Clone for Gate<T>"),
-            "api::Gate"
-        );
-        // A type whose name merely starts with `impl` is not an impl header.
-        assert_eq!(canonical_method_owner("api::implement"), "api::implement");
     }
 
     #[test]
