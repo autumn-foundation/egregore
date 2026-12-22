@@ -90,8 +90,8 @@ fn collect_markdown(path: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Code snippets of one markdown file: each fenced-block line (with a
-/// trailing shell `#` comment removed) and each inline code span (which may
-/// cross a single line break inside a paragraph).
+/// trailing shell `#` comment removed, and continuation lines joined) and each
+/// inline code span (which may cross a single line break inside a paragraph).
 fn code_snippets(text: &str) -> Vec<String> {
     let mut snippets = Vec::new();
     let mut in_fence = false;
@@ -131,12 +131,20 @@ fn code_snippets(text: &str) -> Vec<String> {
             {
                 continued.push_str(head);
                 continued.push(' ');
+            } else if continued.is_empty() && wraps_synopsis(code, snippets.last()) {
+                if let Some(synopsis) = snippets.last_mut() {
+                    synopsis.push_str(code);
+                }
             } else {
                 continued.push_str(code);
                 snippets.push(std::mem::take(&mut continued));
             }
         } else if trimmed.is_empty() {
             flush(&mut paragraph, &mut snippets);
+        } else if trimmed.starts_with('|') {
+            // A table row writes a literal `|` as `\|`, even in a code span.
+            paragraph.push_str(&line.replace("\\|", "|"));
+            paragraph.push('\n');
         } else {
             paragraph.push_str(line);
             paragraph.push('\n');
@@ -144,6 +152,16 @@ fn code_snippets(text: &str) -> Vec<String> {
     }
     flush(&mut paragraph, &mut snippets);
     snippets
+}
+
+/// Whether a fenced line carries on the synopsis above it without a shell
+/// continuation: it is indented and opens with a `[…]` or `(…)` group, and the
+/// line above names a command.
+fn wraps_synopsis(code: &str, above: Option<&String>) -> bool {
+    let trimmed = code.trim_start();
+    trimmed.len() < code.len()
+        && trimmed.starts_with(['[', '('])
+        && above.is_some_and(|above| !invocations(above).is_empty())
 }
 
 fn is_word(token: &str) -> bool {
@@ -175,12 +193,56 @@ fn is_separator(token: &str) -> bool {
 /// A long flag name: `--` followed by a lowercase word, so placeholders such
 /// as `--<flag>`, a bare `--` and prose dashes are not read as flags.
 fn long_flag(token: &str) -> Option<String> {
-    let token = token
-        .trim_start_matches(['[', '(', '{'])
-        .trim_end_matches([',', ')', '.', ':', ']', '}', '\'', '"']);
+    let token = token.trim_end_matches([',', '.', ':']);
     let name = token.strip_prefix("--")?;
     let name = name.split('=').next().unwrap_or(name);
     is_word(name).then(|| name.to_string())
+}
+
+/// Long flags among the tokens after an invocation's first command word, up to
+/// the separator or bare `--` that ends the command's own options.
+///
+/// Two kinds of text belong to another program and are skipped: quoted
+/// argument values (`--command "cargo test --workspace"`) and command
+/// substitutions (`$(git rev-parse --short HEAD)`).
+fn option_flags(tokens: &[&str]) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut quote: Option<char> = None;
+    // Open brackets, outermost first; `true` marks a `$(…)` substitution.
+    // Inside a synopsis group (`[--at <C> | --as-of <T>]`, `(… | …)`,
+    // `{… | …}`) a `|` is an alternation, not a pipe.
+    let mut groups: Vec<bool> = Vec::new();
+    for token in tokens {
+        if quote.is_none() && groups.is_empty() && (is_separator(token) || *token == "--") {
+            break;
+        }
+        // Brackets and `|` also split a token, so that alternatives written
+        // without spaces (`<path>|--data-dir`) are each read.
+        let mut piece = String::new();
+        let mut previous = None;
+        for c in token.chars() {
+            match quote {
+                Some(open) if c == open => quote = None,
+                Some(_) => {}
+                None if matches!(c, '"' | '\'') => quote = Some(c),
+                None if matches!(c, '[' | '(' | '{' | ']' | ')' | '}' | '|') => {
+                    flags.extend(long_flag(&std::mem::take(&mut piece)));
+                    match c {
+                        '|' => {}
+                        '[' | '(' | '{' => groups.push(c == '(' && previous == Some('$')),
+                        _ => {
+                            groups.pop();
+                        }
+                    }
+                }
+                None if groups.contains(&true) => {}
+                None => piece.push(c),
+            }
+            previous = Some(c);
+        }
+        flags.extend(long_flag(&piece));
+    }
+    flags
 }
 
 /// Invocations in a snippet: the first command word, the second when
@@ -214,38 +276,10 @@ fn invocations(snippet: &str) -> Vec<Invocation> {
             .get(start + 1)
             .filter(|t| is_word(t))
             .map(ToString::to_string);
-        let mut flags = Vec::new();
-        // A flag inside a quoted argument value (`--command "cargo test
-        // --workspace"`) belongs to another program, not to this command.
-        let mut quote: Option<char> = None;
-        // Synopsis brackets (`[--at <C> | --as-of <T>]`): a `|` inside is an
-        // alternation, not a pipe.
-        let mut optional_depth = 0_usize;
-        for token in &tokens[start + 1..] {
-            if quote.is_none() {
-                // A separator or a bare `--` ends this command's own options,
-                // but only outside quotes and synopsis brackets.
-                if optional_depth == 0 && (is_separator(token) || *token == "--") {
-                    break;
-                }
-                if let Some(flag) = long_flag(token) {
-                    flags.push(flag);
-                }
-            }
-            for c in token.chars() {
-                match quote {
-                    Some(open) if c == open => quote = None,
-                    None if c == '"' || c == '\'' => quote = Some(c),
-                    None if c == '[' => optional_depth += 1,
-                    None if c == ']' => optional_depth = optional_depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-        }
         found.push(Invocation {
             first: (*first).to_string(),
             second,
-            flags,
+            flags: option_flags(&tokens[start + 1..]),
         });
     }
     found
@@ -467,6 +501,90 @@ fn flag_extraction_skips_placeholders_and_end_of_options() {
     );
     let found = invocations("eg scan . --out g.jsonl, --watch)");
     assert_eq!(found[0].flags, vec!["out".to_string(), "watch".to_string()]);
+}
+
+/// Every flag of the only invocation in `snippet`.
+fn only_flags(snippet: &str) -> Vec<String> {
+    let mut found = invocations(snippet);
+    assert_eq!(found.len(), 1, "one invocation in {snippet:?}");
+    found.remove(0).flags
+}
+
+#[test]
+fn flag_extraction_reads_past_grouped_alternatives() {
+    // Parentheses, braces and nested groups are all synopsis alternations.
+    assert_eq!(
+        only_flags("eg brief [repo] (--graph <P> | --data-dir <D>) [--no-such-flag]"),
+        ["graph", "data-dir", "no-such-flag"]
+    );
+    assert_eq!(
+        only_flags("eg brief {--graph <P> | --data-dir <D>} --bogus"),
+        ["graph", "data-dir", "bogus"]
+    );
+    assert_eq!(
+        only_flags("eg brief ([--graph <P> | --at <C>] | --data-dir <D>) --bogus"),
+        ["graph", "at", "data-dir", "bogus"]
+    );
+    // Alternatives written without spaces are still separate flags.
+    assert_eq!(
+        only_flags("eg audit x --graph <g>|--data-dir <d> {--a|--b} --c[=N]"),
+        ["graph", "data-dir", "a", "b", "c"]
+    );
+    // After the group closes, a `|` is a pipe again.
+    assert_eq!(
+        only_flags("eg brief (--graph <P> | --data-dir <D>) | jq --raw-output"),
+        ["graph", "data-dir"]
+    );
+    // An unmatched close does not hide a later pipe or group.
+    assert_eq!(
+        only_flags("eg brief x) --staged (--graph <P> | --at <C>) | jq --raw-output"),
+        ["staged", "graph", "at"]
+    );
+}
+
+#[test]
+fn flag_extraction_skips_command_substitutions() {
+    // Flags in `$(…)` belong to the inner command, quoted or not.
+    for snippet in [
+        r#"eg query symbol x --at "$(git log --oneline | head --lines 1)" --bogus"#,
+        "eg query symbol x --at $(git log --oneline | head --lines 1) --bogus",
+        "eg query symbol x --at $(git log -- src | (head --lines 1)) --bogus",
+    ] {
+        assert_eq!(only_flags(snippet), ["at", "bogus"], "{snippet}");
+    }
+    // Brackets inside quotes do not open a group.
+    assert_eq!(
+        only_flags(r#"eg query semantic "a (b" --limit 3 | jq --raw-output"#),
+        ["limit"]
+    );
+}
+
+#[test]
+fn table_cells_unescape_pipes_in_code_spans() {
+    let text = "| Command | Note |\n| --- | --- |\n\
+                | `eg orient --graph g \\| head --lines 1` | pipe |\n\
+                | `eg brief (--graph <P> \\| --data-dir <D>) --bogus` | alternation |\n";
+    let found: Vec<_> = code_snippets(text).iter().map(|s| only_flags(s)).collect();
+    assert_eq!(found, [vec!["graph"], vec!["graph", "data-dir", "bogus"]]);
+}
+
+#[test]
+fn wrapped_synopsis_lines_join_into_one_invocation() {
+    let text = "```\neg query orient (--graph <P> | --data-dir <D>) [--repo <id>]\n    \
+                [--depth <N>] [--bogus]\n    (--at <C> | --as-of <T>)\n\
+                eg query since <A>\n\n    [--not-joined]\n```\n";
+    let found: Vec<_> = code_snippets(text)
+        .iter()
+        .flat_map(|s| invocations(s))
+        .map(|inv| inv.flags)
+        .collect();
+    assert_eq!(
+        found,
+        [
+            vec!["graph", "data-dir", "repo", "depth", "bogus", "at", "as-of"],
+            vec![],
+        ]
+    );
 }
 
 #[test]
