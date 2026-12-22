@@ -144,6 +144,7 @@ mod mentions_contract;
 mod near_clones;
 mod onramp_bounded_history;
 mod onramp_mcp_registration;
+mod onramp_skill_recipes;
 mod open_receiver_calls;
 mod panic_reach;
 mod phantom_call_edges;
