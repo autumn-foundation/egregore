@@ -458,6 +458,53 @@ pub fn by_local_type() {
 }
 
 #[test]
+fn a_path_written_with_spaces_is_read_like_any_other() {
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        "use std :: fs;\n\npub fn a() {\n    std :: fs :: read(\"x\").ok();\n    fs :: write(\"x\", \"y\").ok();\n}\n",
+    )]);
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    assert_eq!(
+        lines(&report),
+        ["fs_write a std::fs::write", "fs_read a std::fs::read"]
+    );
+    assert_eq!(report.rows[1].written_callee, "std :: fs :: read");
+}
+
+#[test]
+fn a_conflicting_alias_is_counted_by_what_it_could_name() {
+    // `Proc` and `slurp` appear in no catalog entry; what they are bound to
+    // does. `Other` is ambiguous too, but neither reading is an effect.
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        r#"mod one {
+    use std::process::Command as Proc;
+    use std::fs::read as slurp;
+    use alpha::Thing as Other;
+    pub fn a() {
+        Proc::new("x");
+        slurp("x").ok();
+        Other::new();
+    }
+}
+mod two {
+    use clap::Command as Proc;
+    use beta::slurp;
+    use beta::Thing as Other;
+}
+"#,
+    )]);
+    assert_eq!(
+        ask(&scan(dir.path()), &EffectsOptions::default()),
+        Err(EffectsError::NoEffects {
+            unproven_call_count: 2,
+            test_row_count: 0,
+            depth_capped: false,
+        })
+    );
+}
+
+#[test]
 fn a_super_glob_reads_the_parent_modules_imports() {
     // `cmd::run` and `cmd::deep::run` see the root's private `use std::fs`
     // through `use super::*`; `alone` has no glob, so its `fs` is unproven.

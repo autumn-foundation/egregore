@@ -508,7 +508,10 @@ fn read_imports<'a>(
         {
             let file = imports.entry((index.owner_of(id), path)).or_default();
             for (bound, target) in reader.bindings(name) {
-                file.names.entry(bound).or_default().insert(target);
+                file.names
+                    .entry(bound)
+                    .or_default()
+                    .insert(compact_path(&target));
             }
         }
     }
@@ -529,7 +532,7 @@ fn read_imports<'a>(
                 repo_relative_path: Some(path),
                 ..
             }) = graph.nodes.get(target.as_str())
-            && strip_use_prefix(name) == "super::*"
+            && compact_path(strip_use_prefix(name)) == "super::*"
             && graph.current_edge(record, position)
             && let Some(file) = imports.get_mut(&(index.owner_of(target), path.as_str()))
         {
@@ -592,26 +595,39 @@ enum Callee {
     Imported(String, &'static str),
     /// Nothing binds the first segment: the path stands as written.
     Unbound,
-    /// Two imports disagree about the first segment.
-    Conflicting,
+    /// Imports disagree about the first segment: every full path it could be.
+    Conflicting(Vec<String>),
+}
+
+/// A path without the whitespace Rust allows around `::` (`std :: fs`).
+fn compact_path(path: &str) -> String {
+    path.split("::")
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Callee {
     let (head, tail) = written.split_at(written.find("::").unwrap_or(written.len()));
     let (paths, through_glob) = bound_paths(imports, file, head);
-    let mut paths = paths.into_iter();
-    match (paths.next(), paths.next()) {
-        (Some(path), None) => {
-            let full = format!("{path}{tail}");
-            let basis = if through_glob {
+    let mut full: Vec<String> = paths
+        .iter()
+        .map(|path| format!("{path}{tail}").trim_start_matches("::").to_owned())
+        .collect();
+    match (full.len(), full.pop()) {
+        (1, Some(path)) => Callee::Imported(
+            path,
+            if through_glob {
                 "super_glob"
             } else {
                 "file_import"
-            };
-            Callee::Imported(full.trim_start_matches("::").to_owned(), basis)
+            },
+        ),
+        (_, Some(last)) => {
+            full.push(last);
+            Callee::Conflicting(full)
         }
-        (Some(_), Some(_)) => Callee::Conflicting,
-        (None, _) => Callee::Unbound,
+        (_, None) => Callee::Unbound,
     }
 }
 
@@ -791,23 +807,25 @@ pub fn effects(
             continue;
         }
         let file = (index.owner_of(call.caller), function.path);
-        let (api, path_basis) = match resolve_callee(written, &imports, file) {
+        let callee = compact_path(written);
+        let (api, path_basis) = match resolve_callee(&callee, &imports, file) {
             Callee::Imported(api, basis) => (api, basis),
-            Callee::Unbound => (written.trim_start_matches("::").to_owned(), "full_path"),
-            Callee::Conflicting => {
-                unproven += usize::from(could_be_cataloged(written));
+            Callee::Unbound => (callee.trim_start_matches("::").to_owned(), "full_path"),
+            Callee::Conflicting(paths) => {
+                let effect = |path: &String| classify(path, options.also).is_some();
+                unproven += usize::from(paths.iter().any(effect));
                 continue;
             }
         };
         let Some((kind, matched_by)) = classify(&api, options.also) else {
             // A name bound to one other path (`use crate::fs`) is settled and
             // is no effect; an unbound one might come from anywhere.
-            unproven += usize::from(path_basis == "full_path" && could_be_cataloged(written));
+            unproven += usize::from(path_basis == "full_path" && could_be_cataloged(&callee));
             continue;
         };
         // A bare name can be a local variable, the head of a path a local type.
-        let shadowed = match written.split_once("::") {
-            None => may_be_shadowed(function.body, written),
+        let shadowed = match callee.split_once("::") {
+            None => may_be_shadowed(function.body, &callee),
             Some((head, _)) => declares_type(function, head),
         };
         if shadowed {
