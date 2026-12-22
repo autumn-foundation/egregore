@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use super::liveness::Liveness;
+use super::inventory_scope::InventoryView;
 use super::{RepositoryIndex, path_is_under_prefix};
 use crate::ir::{GraphRecord, NodeKind};
 
@@ -61,128 +61,12 @@ pub fn unwrap_expect_sites<'a>(
     index: &RepositoryIndex,
     repo: Option<&str>,
 ) -> Result<UnwrapExpectInventory<'a>, UnwrapExpectScopeError> {
-    // 1. Prefix validation (mirrors the subsystem lane).
-    let normalized_prefix = match path_prefix {
-        Some(prefix) => {
-            let normalized = prefix.trim_end_matches('/');
-            if normalized.is_empty() {
-                return Err(UnwrapExpectScopeError::MalformedPrefix {
-                    prefix: prefix.to_owned(),
-                });
-            }
-            Some(normalized)
-        }
-        None => None,
-    };
-
-    let record_in_repo_scope = |record: &GraphRecord| -> bool {
-        let Some(repo_id) = repo else { return true };
-        match record {
-            GraphRecord::Node { id, .. } => index.owner_of(id) == Some(repo_id),
-            GraphRecord::Edge { source, target, .. } => {
-                index.owner_of(source) == Some(repo_id) || index.owner_of(target) == Some(repo_id)
-            }
-            GraphRecord::Tombstone { .. } => false,
-        }
-    };
-
-    // 2. Commit resolution (mirrors `eg query symbol --at` prefix handling,
-    //    repo-scoped so a prefix colliding only across the repository boundary
-    //    stays unambiguous within the selected repository).
-    let at_commit: Option<String> = match at {
-        None => None,
-        Some(selector) => {
-            let matching: BTreeSet<&str> = records
-                .iter()
-                .filter(|r| record_in_repo_scope(r))
-                .filter_map(|r| match r {
-                    GraphRecord::Node {
-                        temporal: Some(t), ..
-                    }
-                    | GraphRecord::Edge {
-                        temporal: Some(t), ..
-                    } if t.git_commit.starts_with(selector) => Some(t.git_commit.as_str()),
-                    _ => None,
-                })
-                .collect();
-            match matching.len() {
-                0 => {
-                    return Err(UnwrapExpectScopeError::UnknownCommit {
-                        commit: selector.to_owned(),
-                    });
-                }
-                1 => matching.iter().next().map(|c| (*c).to_owned()),
-                count => {
-                    return Err(UnwrapExpectScopeError::AmbiguousCommit {
-                        commit: selector.to_owned(),
-                        count,
-                    });
-                }
-            }
-        }
-    };
-
-    // Latest-write-wins liveness (issues #421/#432): over an append-only
-    // `--graph` a node re-ingested AFTER its own tombstone is live again,
-    // matching the embedded `--data-dir` current-state read. The shared gate
-    // reports a tombstone active only when it is the id's most recent write and
-    // preserves the history/temporal exemption, so the `tombstoned` set below
-    // retains a deleted_id only while its tombstone is still the latest write.
-    // See `super::liveness`.
-    let liveness = Liveness::new(records);
-    let tombstoned: BTreeSet<&str> = records
-        .iter()
-        .filter_map(|r| {
-            if let GraphRecord::Tombstone { deleted_id, .. } = r {
-                Some(deleted_id.as_str())
-            } else {
-                None
-            }
-        })
-        .filter(|&id| liveness.deleted(id))
-        .collect();
-
-    // A node participates in the selected valid-time view when it belongs to
-    // the pinned commit (`--at`), or — in the current view — when it is either
-    // history-backed or a live (non-tombstoned) current-tree record.
-    let in_selected_view = |record: &GraphRecord| -> bool {
-        let GraphRecord::Node { id, temporal, .. } = record else {
-            return false;
-        };
-        match (&at_commit, temporal) {
-            (Some(commit), Some(t)) => t.git_commit == *commit,
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (None, None) => !tombstoned.contains(id.as_str()),
-        }
-    };
-
-    // 3. Scope-existence honesty check: a prefix that matches no file-backed
-    //    record in the selected view is `scope_not_found`, never a silent
-    //    empty result.
-    if let Some(prefix) = normalized_prefix {
-        let scope_exists = records.iter().any(|r| {
-            let GraphRecord::Node {
-                kind,
-                repo_relative_path: Some(path),
-                ..
-            } = r
-            else {
-                return false;
-            };
-            matches!(
-                kind,
-                NodeKind::File | NodeKind::Symbol | NodeKind::PanicRiskSite
-            ) && record_in_repo_scope(r)
-                && in_selected_view(r)
-                && path_is_under_prefix(path.as_str(), prefix)
-        });
-        if !scope_exists {
-            return Err(UnwrapExpectScopeError::ScopeNotFound {
-                prefix: prefix.to_owned(),
-            });
-        }
-    }
+    // 1-3. Prefix validation, repository-scoped `--at` resolution, the
+    //      selected valid-time view, and the scope-existence check (issue
+    //      #196): one implementation for the marker-inventory lanes, see
+    //      `super::inventory_scope::InventoryView`.
+    let view = InventoryView::resolve(records, path_prefix, at, index, repo)?;
+    view.require_scope(records, NodeKind::PanicRiskSite)?;
 
     // 4. Symbol spans per path, for enclosing-symbol resolution.
     //
@@ -241,7 +125,7 @@ pub fn unwrap_expect_sites<'a>(
         };
         match (site_commit, symbol_commit) {
             (Some(site_sha), Some(symbol_sha)) => site_sha == symbol_sha,
-            (None, None) => !tombstoned.contains(symbol.id()),
+            (None, None) => !view.is_tombstoned(symbol.id()),
             _ => false,
         }
     };
@@ -286,10 +170,10 @@ pub fn unwrap_expect_sites<'a>(
         if temporal.is_none() && latest_nontemporal.get(id.as_str()) != Some(&record_index) {
             continue;
         }
-        if !record_in_repo_scope(record) || !in_selected_view(record) {
+        if !view.owned_by_repo(record) || !view.in_selected_view(record) {
             continue;
         }
-        if let Some(prefix) = normalized_prefix
+        if let Some(prefix) = view.prefix
             && !path_is_under_prefix(path.as_str(), prefix)
         {
             continue;
@@ -338,7 +222,10 @@ pub fn unwrap_expect_sites<'a>(
 
     sites.sort_by(|a, b| unwrap_expect_sort_key(a).cmp(&unwrap_expect_sort_key(b)));
 
-    Ok(UnwrapExpectInventory { sites, at_commit })
+    Ok(UnwrapExpectInventory {
+        sites,
+        at_commit: view.at_commit,
+    })
 }
 
 /// Deterministic ordering key for unwrap/expect site rows:

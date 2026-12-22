@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::liveness::Liveness;
+use super::inventory_scope::InventoryView;
 use super::{RepositoryIndex, path_is_under_prefix};
 use crate::ir::{GraphRecord, NodeKind};
 
@@ -140,104 +140,13 @@ pub fn risk_markers<'a>(
     index: &'a RepositoryIndex,
     repo: Option<&'a str>,
 ) -> Result<RiskMarkerInventory<'a>, RiskMarkerScopeError> {
-    // 1. Prefix validation (mirrors the subsystem lane).
-    let normalized_prefix = match path_prefix {
-        Some(prefix) => {
-            let normalized = prefix.trim_end_matches('/');
-            if normalized.is_empty() {
-                return Err(RiskMarkerScopeError::MalformedPrefix {
-                    prefix: prefix.to_owned(),
-                });
-            }
-            Some(normalized)
-        }
-        None => None,
-    };
-
-    // Strict owner-based repository filter, used for commit resolution: a
-    // commit that touched the repository always leaves temporal file/symbol
-    // records carrying repository topology, so the strict filter finds it.
-    let repo_filter_strict = |record: &GraphRecord| -> bool {
-        let Some(repo_id) = repo else { return true };
-        match record {
-            GraphRecord::Node { id, .. } => index.owner_of(id) == Some(repo_id),
-            GraphRecord::Edge { source, target, .. } => {
-                index.owner_of(source) == Some(repo_id) || index.owner_of(target) == Some(repo_id)
-            }
-            GraphRecord::Tombstone { .. } => false,
-        }
-    };
-
-    // 2. Commit resolution (mirrors `eg query symbol --at` prefix handling,
-    //    repo-scoped so a prefix colliding only across the repository boundary
-    //    stays unambiguous within the selected repository).
-    let at_commit: Option<String> = match at {
-        None => None,
-        Some(selector) => {
-            let matching: BTreeSet<&str> = records
-                .iter()
-                .filter(|r| repo_filter_strict(r))
-                .filter_map(|r| match r {
-                    GraphRecord::Node {
-                        temporal: Some(t), ..
-                    }
-                    | GraphRecord::Edge {
-                        temporal: Some(t), ..
-                    } if t.git_commit.starts_with(selector) => Some(t.git_commit.as_str()),
-                    _ => None,
-                })
-                .collect();
-            match matching.len() {
-                0 => {
-                    return Err(RiskMarkerScopeError::UnknownCommit {
-                        commit: selector.to_owned(),
-                    });
-                }
-                1 => matching.iter().next().map(|c| (*c).to_owned()),
-                count => {
-                    return Err(RiskMarkerScopeError::AmbiguousCommit {
-                        commit: selector.to_owned(),
-                        count,
-                    });
-                }
-            }
-        }
-    };
-
-    // Latest-write-wins liveness (issues #421/#432): over an append-only
-    // `--graph` a node re-ingested AFTER its own tombstone is live again,
-    // matching the embedded `--data-dir` current-state read. The shared gate
-    // reports a tombstone active only when it is the id's most recent write and
-    // preserves the history/temporal exemption, so the `tombstoned` set below
-    // retains a deleted_id only while its tombstone is still the latest write.
-    // See `super::liveness`.
-    let liveness = Liveness::new(records);
-    let tombstoned: BTreeSet<&str> = records
-        .iter()
-        .filter_map(|r| {
-            if let GraphRecord::Tombstone { deleted_id, .. } = r {
-                Some(deleted_id.as_str())
-            } else {
-                None
-            }
-        })
-        .filter(|&id| liveness.deleted(id))
-        .collect();
-
-    // A node participates in the selected valid-time view when it belongs to
-    // the pinned commit (`--at`), or — in the current view — when it is either
-    // history-backed or a live (non-tombstoned) current-tree record.
-    let in_selected_view = |record: &GraphRecord| -> bool {
-        let GraphRecord::Node { id, temporal, .. } = record else {
-            return false;
-        };
-        match (&at_commit, temporal) {
-            (Some(commit), Some(t)) => t.git_commit == *commit,
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (None, None) => !tombstoned.contains(id.as_str()),
-        }
-    };
+    // 1-2. Prefix validation, repository-scoped `--at` resolution and the
+    //      selected valid-time view (issue #196), shared with the other
+    //      marker-inventory lanes: see `super::inventory_scope::InventoryView`. Commit
+    //      resolution uses the strict owner filter: a commit that touched the
+    //      repository always leaves temporal file/symbol records carrying
+    //      repository topology, so the strict filter finds it.
+    let view = InventoryView::resolve(records, path_prefix, at, index, repo)?;
 
     // File-mediated repository membership. The scanner wires no containment
     // edges for `Diagnostic` nodes (`owner_of` is `None` for every marker),
@@ -248,7 +157,7 @@ pub fn risk_markers<'a>(
     // repositories in one store can share a path).
     let file_owners: BTreeMap<&str, BTreeSet<&str>> = {
         let mut map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for record in records.iter().filter(|r| in_selected_view(r)) {
+        for record in records.iter().filter(|r| view.in_selected_view(r)) {
             if let GraphRecord::Node {
                 kind: NodeKind::File,
                 id,
@@ -274,31 +183,29 @@ pub fn risk_markers<'a>(
         }
     };
 
+    // Owner-based membership, widened by the file-mediated attribution above
+    // for a path-bearing node.
     let record_in_repo_scope = |record: &GraphRecord| -> bool {
-        let Some(repo_id) = repo else { return true };
-        match record {
-            GraphRecord::Node {
-                id,
-                repo_relative_path: Some(path),
-                ..
-            } => {
-                index.owner_of(id) == Some(repo_id)
-                    || file_owners
+        view.owned_by_repo(record)
+            || repo.is_some_and(|repo_id| {
+                matches!(
+                    record,
+                    GraphRecord::Node {
+                        repo_relative_path: Some(path),
+                        ..
+                    } if file_owners
                         .get(path.as_str())
                         .is_some_and(|owners| owners.contains(repo_id))
-            }
-            GraphRecord::Node { id, .. } => index.owner_of(id) == Some(repo_id),
-            GraphRecord::Edge { source, target, .. } => {
-                index.owner_of(source) == Some(repo_id) || index.owner_of(target) == Some(repo_id)
-            }
-            GraphRecord::Tombstone { .. } => false,
-        }
+                )
+            })
     };
 
     // 3. Scope-existence honesty check: a prefix that matches no file-backed
     //    record in the selected view is `scope_not_found`, never a silent
     //    empty result.
-    if let Some(prefix) = normalized_prefix {
+    //    `risk-markers` keeps its own check: the file-mediated repository
+    //    scope above is what proves a `Diagnostic` path in scope.
+    if let Some(prefix) = view.prefix {
         let scope_exists = records.iter().any(|r| {
             let GraphRecord::Node {
                 kind,
@@ -312,7 +219,7 @@ pub fn risk_markers<'a>(
                 kind,
                 NodeKind::File | NodeKind::Symbol | NodeKind::Diagnostic
             ) && record_in_repo_scope(r)
-                && in_selected_view(r)
+                && view.in_selected_view(r)
                 && path_is_under_prefix(path.as_str(), prefix)
         });
         if !scope_exists {
@@ -378,7 +285,7 @@ pub fn risk_markers<'a>(
         };
         match (marker_commit, symbol_commit) {
             (Some(marker_sha), Some(symbol_sha)) => marker_sha == symbol_sha,
-            (None, None) => !tombstoned.contains(symbol.id()),
+            (None, None) => !view.is_tombstoned(symbol.id()),
             _ => false,
         }
     };
@@ -427,10 +334,10 @@ pub fn risk_markers<'a>(
         if temporal.is_none() && latest_nontemporal.get(id.as_str()) != Some(&record_index) {
             continue;
         }
-        if !record_in_repo_scope(record) || !in_selected_view(record) {
+        if !record_in_repo_scope(record) || !view.in_selected_view(record) {
             continue;
         }
-        if let Some(prefix) = normalized_prefix
+        if let Some(prefix) = view.prefix
             && !path_is_under_prefix(path.as_str(), prefix)
         {
             continue;
@@ -492,7 +399,10 @@ pub fn risk_markers<'a>(
 
     markers.sort_by(|a, b| risk_marker_sort_key(a).cmp(&risk_marker_sort_key(b)));
 
-    Ok(RiskMarkerInventory { markers, at_commit })
+    Ok(RiskMarkerInventory {
+        markers,
+        at_commit: view.at_commit,
+    })
 }
 
 /// Deterministic ordering key for risk-marker rows:
