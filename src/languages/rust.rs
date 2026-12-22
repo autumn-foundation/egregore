@@ -1064,9 +1064,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 // NARROW exception (issue #445): a route-registration macro
                 // in the closed set (`routes![…]`) contributes one
                 // route-registration reference per bare handler identifier.
-                // Every other macro is still skipped — no recursion into the
-                // token tree, no arbitrary-macro parsing.
                 self.collect_route_registrations(child, caller_id, caller_name);
+                self.collect_local_calls_in_macro(child, caller_id, caller_name);
             }
             "call_expression" => {
                 if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
@@ -1098,6 +1097,51 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
             }
             _ => self.collect_call_sites_at(cursor, caller_id, caller_name),
+        }
+    }
+
+    /// Records each `name(…)` in a macro's token tree whose `name` is a local
+    /// binding (issue #656). The textual pass reads macro tokens, so without
+    /// the fact `assert_eq!(walk(), 2)` on a closure `walk` would call a
+    /// same-file function `walk`. No other macro call is recorded.
+    fn collect_local_calls_in_macro(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "token_tree" {
+                self.collect_local_calls_in_macro(child, caller_id, caller_name);
+                continue;
+            }
+            let is_call = child.kind() == "identifier"
+                && child.next_sibling().is_some_and(|next| {
+                    next.kind() == "token_tree" && self.node_text(next).starts_with('(')
+                });
+            if !is_call {
+                continue;
+            }
+            let name = self.node_text(child);
+            let before = self.source[..child.start_byte()].trim_end();
+            let is_path_or_method =
+                before.ends_with("::") || (before.ends_with('.') && !before.ends_with(".."));
+            if is_path_or_method
+                || self.local_scopes.lookup_value(name) != Some(LocalName::Variable)
+            {
+                continue;
+            }
+            self.facts.call_sites.push(CallSiteFact {
+                caller_id: caller_id.to_owned(),
+                caller_name: caller_name.to_owned(),
+                callee_display: name.to_owned(),
+                callee_segments: vec![name.to_owned()],
+                call_kind: CallKind::Direct,
+                path_root: CallPathRoot::Unqualified,
+                receiver_owner: None,
+                receiver_type: None,
+                dispatch_trait: None,
+                callee_path: None,
+                self_form: None,
+                calls_local_binding: true,
+                span: span(child),
+            });
         }
     }
 

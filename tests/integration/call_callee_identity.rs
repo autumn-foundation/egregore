@@ -257,6 +257,16 @@ fn same_file_call_of_a_local_binding_has_no_edge() {
 }
 
 #[test]
+fn call_of_a_local_binding_inside_a_macro_has_no_edge() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn walk() -> i32 {\n    1\n}\n\npub fn checked() {\n    let walk = || 2;\n    assert_eq!(walk(), 2);\n}\n\npub fn real() {\n    assert_eq!(walk(), 1);\n}\n",
+    )]);
+    assert_eq!(scan.call("checked", "walk"), None);
+    assert_eq!(scan.call("real", "walk"), Some("unlabeled"));
+}
+
+#[test]
 fn import_names_the_callee_of_a_bare_call() {
     let scan = scan(&[
         ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),

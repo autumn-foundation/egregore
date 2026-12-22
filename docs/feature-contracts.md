@@ -642,8 +642,9 @@ type whose `impl` block holds the candidate:
   String`) or an alias, the type's own method wins; behind a reference, an
   `impl Trait for &mut T` is found first.
 - **Local bindings.** A bare call of a parameter, `let`, closure parameter or
-  pattern binding has no edge and no diagnostic. Rust's lexical scopes apply, so
-  a call before or outside the binding keeps its edge.
+  pattern binding has no edge and no diagnostic, also inside a macro's
+  arguments (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
+  before or outside the binding keeps its edge.
 - **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
   binds `a::f`, a `std` import binds nothing in the graph, and a path into a
   crate that the repository does not hold is at most `ambiguous`.
@@ -673,7 +674,9 @@ Honest limits: a type that only a glob import brings into scope is identified by
 its name when that name is unique in the crate, else not at all; an unknown crate
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
-are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+are invisible; a body that calls a same-file function only inside a macro and
+also calls a local of that name loses the function's edge, because edges are
+per caller and name there. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
 facts did, so `CACHE_SCHEMA_VERSION` went 34→35. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 
