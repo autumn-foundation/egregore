@@ -795,3 +795,34 @@ fn a_function_local_import_binds_only_inside_that_function() {
     ]);
     assert_eq!(paths, ["Gate::open", "Wide::module_import"]);
 }
+
+#[test]
+fn a_type_that_is_public_in_one_cfg_only_keeps_its_methods() {
+    // The extractor binds the impl to one of the two declarations; the type is
+    // on the surface when either is public.
+    let public = "#[cfg(feature = \"api\")]\npub struct Gate;\n";
+    let private = "#[cfg(not(feature = \"api\"))]\nstruct Gate;\n";
+    let body = "impl Gate { pub fn open(&self) { panic!() } }\n";
+    for lib in [
+        format!("{public}{private}{body}"),
+        format!("{private}{public}{body}"),
+    ] {
+        assert_eq!(
+            method_paths(&[("src/lib.rs", &lib)]),
+            ["Gate::open"],
+            "{lib}"
+        );
+    }
+}
+
+#[test]
+fn a_private_type_of_the_binary_never_lends_methods_to_the_library() {
+    let paths = method_paths(&[
+        ("src/lib.rs", "pub struct Gate;\n"),
+        (
+            "src/main.rs",
+            "struct Gate;\nimpl Gate { pub fn open(&self) { panic!() } }\nfn main() {}\n",
+        ),
+    ]);
+    assert_eq!(paths, Vec::<String>::new());
+}

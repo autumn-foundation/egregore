@@ -96,6 +96,8 @@ pub(super) struct MethodOwners<'a> {
     imports: BTreeMap<Scope<'a>, ScopeImports>,
     /// Every `struct` / `enum` the library declares, public or not.
     declared: BTreeSet<RepoName<'a>>,
+    /// `struct` / `enum` record to its qualified name and file.
+    declarations: BTreeMap<&'a str, (&'a str, &'a str)>,
 }
 
 impl<'a> MethodOwners<'a> {
@@ -116,6 +118,7 @@ impl<'a> MethodOwners<'a> {
             scope_of_impl: BTreeMap::new(),
             imports: BTreeMap::new(),
             declared: BTreeSet::new(),
+            declarations: BTreeMap::new(),
         };
         let mut functions = Functions::default();
         for (id, record) in &graph.nodes {
@@ -130,6 +133,9 @@ impl<'a> MethodOwners<'a> {
                 owners
                     .declared
                     .insert((index.owner_of(id), name.to_owned()));
+                if let Some((path, ..)) = location(record) {
+                    owners.declarations.insert(id, (name, path));
+                }
             }
         }
         for (position, record) in records.iter().enumerate() {
@@ -223,7 +229,30 @@ impl<'a> MethodOwners<'a> {
             },
             None => types.id_by_name.get(&(repo, owner.to_owned())).copied()?,
         };
-        types.path_by_id.get(type_id).map(String::as_str)
+        types
+            .path_by_id
+            .get(type_id)
+            .or_else(|| {
+                types
+                    .path_by_id
+                    .get(self.public_twin(repo, type_id, types)?)
+            })
+            .map(String::as_str)
+    }
+
+    /// The public declaration that shares `type_id`'s name and file: a type
+    /// declared once per `cfg` can be public in one of them only, and the
+    /// extractor binds the `impl` to a single declaration. The file must match
+    /// because `src/main.rs` and `src/lib.rs` each have their own crate root.
+    fn public_twin<'t>(
+        &self,
+        repo: Option<&str>,
+        type_id: &str,
+        types: &PublicTypes<'t>,
+    ) -> Option<&'t str> {
+        let (name, file) = self.declarations.get(type_id)?;
+        let twin = *types.id_by_name.get(&(repo, (*name).to_owned()))?;
+        (self.declarations.get(twin)?.1 == *file).then_some(twin)
     }
 
     /// Resolves an `impl` header the extractor left unbound.
