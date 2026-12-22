@@ -53,7 +53,8 @@ use super::dep_usage::dep_usage;
 use super::liveness::Liveness;
 use super::who_imports::{is_segment_prefix, who_imports};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
-use crate::languages::cross_file::strip_use_prefix;
+use crate::languages::cross_file::parse_import_segments;
+use crate::languages::rust::ImportBindingReader;
 
 /// Standing disclaimer on every `query advisories` response.
 pub const ADVISORIES_DISCLAIMER: &str = "Joins the locked versions of directly-declared Cargo dependencies with a local RustSec advisory database and the graph's import and call sites. Exposure is a lead from parsed sites, never proof that a vulnerability is reachable or exploitable; transitive dependencies are not covered.";
@@ -762,40 +763,13 @@ pub struct AdvisoryReport<'a> {
 }
 
 /// Expands one import's text into the full paths it names: a group
-/// `a::b::{C, D as E}` names `a::b::C` and `a::b::D`; a glob `a::b::*` names
-/// `a::b`; ` as ` renames are dropped. Nested groups reduce to their outer
-/// prefix (still a path the import names).
-fn import_paths(text: &str) -> Vec<Vec<String>> {
-    let text = strip_use_prefix(text)
-        .trim()
-        .trim_end_matches(';')
-        .trim()
-        .trim_start_matches("::");
-    let split = |path: &str| -> Vec<String> {
-        let path = path.find(" as ").map_or(path, |idx| &path[..idx]);
-        path.split("::")
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "*" && *s != "self")
-            .map(str::to_owned)
-            .collect()
-    };
-    let Some(brace) = text.find('{') else {
-        return vec![split(text)];
-    };
-    let prefix = split(&text[..brace]);
-    let inner = text[brace + 1..].trim_end_matches('}');
-    if inner.contains('{') {
-        return vec![prefix];
-    }
-    inner
-        .split(',')
-        .map(str::trim)
-        .filter(|leaf| !leaf.is_empty())
-        .map(|leaf| {
-            let mut path = prefix.clone();
-            path.extend(split(leaf));
-            path
-        })
+/// `a::{b::{self, C}, D as E}` names `a::b`, `a::b::C` and `a::D`; a glob
+/// `a::b::*` names `a::b`; ` as ` renames are dropped.
+fn import_paths(reader: &mut ImportBindingReader, text: &str) -> Vec<Vec<String>> {
+    reader
+        .named_paths(text)
+        .iter()
+        .map(|path| parse_import_segments(path))
         .collect()
 }
 
@@ -812,12 +786,16 @@ pub(super) fn crate_references<'a>(
     ident: &str,
     repository: Option<&str>,
 ) -> CrateReferences<'a> {
+    let mut reader = ImportBindingReader::new();
     let imports = who_imports(records, ident, None, index, repository)
         .map(|result| result.rows)
         .unwrap_or_default()
         .into_iter()
         .map(|row| {
-            let paths = import_paths(row.import_path);
+            let paths = reader
+                .as_mut()
+                .map(|reader| import_paths(reader, row.import_path))
+                .unwrap_or_default();
             (
                 CodeSite {
                     record_id: row.record_id,
@@ -1327,6 +1305,8 @@ Body.
 
     #[test]
     fn expands_import_groups_globs_and_renames() {
+        let mut reader = ImportBindingReader::new().expect("rust grammar");
+        let mut import_paths = |text| super::import_paths(&mut reader, text);
         assert_eq!(
             import_paths("zstd::stream::raw::{Decoder, Encoder as E}"),
             [
@@ -1340,9 +1320,14 @@ Body.
         );
         assert_eq!(import_paths("zstd as z"), [vec!["zstd"]]);
         assert_eq!(
-            import_paths("a::{b::{C, D}, E}"),
-            [vec!["a"]],
-            "nested groups reduce to the outer prefix"
+            import_paths("a::{b::{self, C as D, e::*}, F as _}"),
+            [
+                vec!["a", "b"],
+                vec!["a", "b", "C"],
+                vec!["a", "b", "e"],
+                vec!["a", "F"]
+            ],
+            "every leaf of a nested group is named in full"
         );
     }
 

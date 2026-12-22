@@ -67,6 +67,9 @@ every read-only lane.
 | `crate_referenced` | the crate is imported or called, but no affected path was seen (also every row of an advisory that lists no functions) | the first 5 crate sites |
 | `no_reference_seen` | no import or call site names the crate | none |
 
+How a `use` is grouped does not change the rank: every leaf of a nested group
+(`use zstd::{stream::{raw::{self, Decoder}}};`) is read under its full path.
+
 References count only for the package that owns them: a site's validated crate attribution (the
 manifest the scan resolved for its file), else the deepest declaring manifest whose directory
 encloses the file. Directory containment alone is not enough, because a root package's directory
