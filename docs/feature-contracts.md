@@ -2859,7 +2859,9 @@ different content. Before this it re-versioned every node: the store grew by one
 version per node per refresh. An unchanged node's current version keeps the
 `valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
 current-tree rows read "recorded since first seen". A committer-date or agent-set
-`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`valid_time` is compared exactly. A project node's `transaction_time`, the instant
+of its import, is cleared too (#639), so importing an unchanged project file again
+adds no row. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
 `reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
 `docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
 `docs/cli/refresh.md`.

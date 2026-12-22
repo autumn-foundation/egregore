@@ -835,6 +835,9 @@ fn a_redelivered_batch_adds_nothing_in_any_feed() {
         let (status, reply) = post_data(&index, path, body);
         assert_eq!(status, 200, "{path}: {reply}");
         let first = counts(&index);
+        // An importer stamps the second it runs in. The batch comes again in
+        // a later one.
+        thread::sleep(Duration::from_millis(1_100));
         let (status, reply) = post_data(&index, path, body);
         assert_eq!(status, 200, "{path}: {reply}");
         assert_eq!(counts(&index), first, "{path}");
