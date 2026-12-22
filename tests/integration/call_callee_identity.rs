@@ -292,6 +292,29 @@ fn macro_call_of_a_function_survives_a_local_of_the_same_name() {
 }
 
 #[test]
+fn qualified_macro_call_survives_a_local_of_the_same_name() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod m;\n\npub fn walk() -> bool {\n    true\n}\n\npub fn run() {\n    let walk = || false;\n    assert!(crate::walk());\n    walk();\n}\n\npub fn elsewhere() {\n    let walk = || false;\n    assert!(crate::m::walk());\n    walk();\n}\n",
+        ),
+        ("src/m.rs", "pub fn walk() -> bool {\n    true\n}\n"),
+    ]);
+    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("elsewhere", "walk"), None);
+}
+
+#[test]
+fn macro_call_of_a_function_survives_an_external_import_of_the_same_name() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn swap() -> bool {\n    true\n}\n\npub fn run() {\n    assert!(swap());\n    {\n        use std::mem::swap;\n        swap(&mut 1, &mut 2);\n    }\n}\n\npub fn external() {\n    use std::mem::swap;\n    assert_eq!(swap(&mut 1, &mut 2), ());\n    swap(&mut 1, &mut 2);\n}\n",
+    )]);
+    assert_eq!(scan.call("run", "swap"), Some("unlabeled"));
+    assert_eq!(scan.call("external", "swap"), None);
+}
+
+#[test]
 fn reexport_of_an_unknown_crate_is_not_a_certain_callee() {
     let scan = scan(&[
         (

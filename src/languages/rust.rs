@@ -327,7 +327,8 @@ struct RustExtractor<'graph, 'source> {
     /// Modules with a glob import, which can bind any name.
     glob_import_modules: BTreeSet<Vec<String>>,
     /// `(caller ID, name)` of every bare call inside a macro's arguments whose
-    /// name is not a local binding. Only the textual pass sees these calls.
+    /// name is neither a local binding nor an import from outside the
+    /// repository. Only the textual pass sees these calls.
     macro_calls: BTreeSet<(String, String)>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
@@ -353,6 +354,8 @@ struct UnboundPath {
 enum PathUser {
     Definition(usize),
     CallSite(usize),
+    /// A bare call inside a macro's arguments, by its caller's ID.
+    MacroCall(String),
 }
 
 /// The provable type of a receiver binding (issue #441).
@@ -1132,14 +1135,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             }
             let name = self.node_text(child);
             let before = self.source[..child.start_byte()].trim_end();
-            let is_path_or_method =
-                before.ends_with("::") || (before.ends_with('.') && !before.ends_with(".."));
-            if is_path_or_method {
+            if before.ends_with('.') && !before.ends_with("..") {
                 continue;
             }
-            if self.local_scopes.lookup_value(name) != Some(LocalName::Variable) {
-                self.macro_calls
-                    .insert((caller_id.to_owned(), name.to_owned()));
+            // `crate::walk()` skips every local binding. A path through
+            // another module does not name this body's `walk`.
+            let local = if let Some(qualifier) = before.strip_suffix("::") {
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                let last = qualifier.trim_end().rsplit(|c| !is_word(c)).next();
+                if !matches!(last, Some("crate" | "self" | "super")) {
+                    continue;
+                }
+                None
+            } else {
+                self.local_scopes.lookup_value(name)
+            };
+            if local != Some(LocalName::Variable) {
+                self.unbound_paths.push(UnboundPath {
+                    user: PathUser::MacroCall(caller_id.to_owned()),
+                    module_names: self.module_names.clone(),
+                    path: name.to_owned(),
+                    local,
+                    in_glob_block: self.local_scopes.has_glob_import(),
+                });
                 continue;
             }
             self.facts.call_sites.push(CallSiteFact {
@@ -1275,6 +1293,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 }
                 PathUser::CallSite(index) => {
                     self.facts.call_sites[index].callee_path = binding;
+                }
+                PathUser::MacroCall(caller_id) => {
+                    if binding != Some(PathBinding::External) {
+                        self.macro_calls.insert((caller_id, unbound.path));
+                    }
                 }
             }
         }
@@ -2919,9 +2942,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // (`CallSiteFact::suppresses_textual_edge`) are repo-wide owned: the cross-file pass emits those
         // pairs with their resolution labels (same-file included). The textual
         // pass stays silent for them so its unlabeled edges never collide with
-        // (shadow) the owning pass's stable edge IDs. A pair that only calls of
-        // a local binding suppress stays textual when a macro calls the
-        // function itself: no other pass sees that call.
+        // (shadow) the owning pass's stable edge IDs. A pair stays textual when
+        // a macro calls the function and no other call in the body can give the
+        // repo-wide pass that edge.
         let mut suppressed: BTreeSet<(String, String)> = BTreeSet::new();
         let mut repo_wide: BTreeSet<(String, String)> = BTreeSet::new();
         for call in &self.facts.call_sites {
@@ -2929,8 +2952,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 continue;
             };
             let pair = (call.caller_id.clone(), name.clone());
-            if !call.calls_local_binding
-                && (call.call_kind == CallKind::Direct || call.suppresses_textual_edge())
+            let has_no_callee = call.calls_local_binding
+                || (call.call_kind == CallKind::Direct
+                    && call.callee_path == Some(PathBinding::External));
+            if !has_no_callee
+                && (call.call_kind == CallKind::Direct || call.dispatch_trait.is_some())
             {
                 repo_wide.insert(pair.clone());
             }
