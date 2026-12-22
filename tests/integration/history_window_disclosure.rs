@@ -274,8 +274,6 @@ fn every_windowed_lane_discloses_the_window() {
         &["complexity"],
         &["origin", "b::beta"],
         &["who", "b::beta"],
-        &["deltas", &c2, &c2],
-        &["public-api-deltas", &c2, &c2],
         &["changes", &c2, &c2],
         &["symbol", "b::beta", "--all-history"],
         &["symbols", "*beta*", "--all-history"],
@@ -319,19 +317,25 @@ fn every_windowed_lane_discloses_the_window() {
     assert!(silent.is_empty(), "{}", silent.join("\n\n"));
 }
 
+/// A read of only the commits it names ignores the window (issue #627), so it
+/// neither discloses one nor changes its answer.
 #[test]
-fn a_window_that_keeps_nothing_or_does_not_apply_says_so() {
-    let (repo, ..) = two_commits();
+fn a_read_of_named_commits_has_no_window_to_disclose() {
+    let (repo, _, c2) = two_commits();
     let graph = repo.scan("scan-history", &[]);
-    let (code, answers) = query(
-        &graph,
-        &["churn", "--commits-since", "2030-01-01T00:00:00Z"],
-    );
-    assert_eq!(code, Some(2));
-    let window = &answers[0]["error"]["history_window"];
-    assert_eq!(window["commit_count"], 0, "{answers:?}");
-    assert_eq!(window["total_commit_count"], 2);
+    for lane in [
+        &["deltas", &c2, &c2][..],
+        &["public-api-deltas", &c2, &c2],
+        &["symbol", "b::beta", "--at", &c2],
+    ] {
+        let windowed = query(&graph, &[lane, &["--max-commits", "1"]].concat());
+        assert_eq!(windowed, query(&graph, lane), "{lane:?}");
+    }
+}
 
+#[test]
+fn a_window_that_does_not_apply_says_so() {
+    let (repo, ..) = two_commits();
     let snapshot = repo.scan("scan", &[]);
     let (_, answers) = query(&snapshot, &["churn", "--max-commits", "1"]);
     assert_eq!(answers[0]["error"]["history_window"]["applied"], false);

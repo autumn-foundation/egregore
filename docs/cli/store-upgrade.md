@@ -28,6 +28,12 @@ What 0.4.0 changes for Egregore:
   fail with `Temporal(InvalidTimeRange)` after a crash or hard stop (replay
   closed a later head at an earlier transaction time). Both are fixed upstream
   and need nothing from Egregore.
+- **A kill during an index persist could still swap stored strings.** 0.4.0
+  replaces the string table and the files that use it one after another. Egregore
+  now keeps the table append-only, so either order reads correctly
+  ([ADR 0018](../adr/0018-string-ids-stay-append-only.md), #613). For a store
+  that was damaged before, see
+  [`eg repair run --records`](repair.md#stored-record-repair-issue-613).
 - **Temporal vector snapshots are change records, not HNSWs** (upstream
   ADR-0072). Opening a copy for
   [`eg query semantic --tx-as-of`](semantic-index-identity.md#answering-for-the-stores-past---tx-as-of)
