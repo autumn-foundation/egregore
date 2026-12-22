@@ -648,3 +648,35 @@ passes, which are handed facts the call pass has already remapped.
 
 caddy and zod record no Rust call facts, so neither pass runs there; they are
 the controls.
+
+## `eg scan`: after: one call resolution and one helper remap per scan
+
+Same harness, machine and session. `cross_file_call_records_with_same_file`
+returns the CALLS records and the same-file statuses of one walk, and the scan
+stamps those statuses instead of resolving the tree again.
+`apply_crate_root_remap` borrows the facts when they already carry the remap,
+so the CONSTRUCTS and route passes no longer re-clone what the call pass hands
+them.
+
+| Workload | Ir before | Ir after | Δ Ir | DHAT allocs before → after | Δ allocs | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep | 6,968,682,939 | 6,572,433,943 | **−5.69%** | 3,019,972 → 2,707,283 | **−10.35%** | unchanged |
+| serde_json | 2,572,179,042 | 2,409,634,820 | **−6.32%** | 1,190,261 → 927,047 | **−22.11%** | unchanged |
+| caddy (control) | 6,880,335,015 | 6,879,648,149 | −0.01% | 2,315,151 → 2,315,144 | 0% | unchanged |
+| zod (control) | 7,597,332,742 | 7,598,741,752 | +0.02% | 2,871,263 → 2,871,263 | 0% | unchanged |
+
+Peak heap is unchanged on all four. `scan-history` already resolved calls once,
+but shares the helper remap, so a repository with a remapped helper gains there
+too:
+
+| Workload | Ir before | Ir after | Δ Ir | DHAT allocs before → after | Δ allocs | graph_sha256 |
+|---|---|---|---|---|---|---|
+| serde_json `--history 10` | 7,717,855,960 | 6,976,998,624 | −9.60% | 4,881,944 → 3,445,863 | −29.42% | unchanged (`9d743a48…2299`) |
+
+(A replay's Ir varies by about 0.4% between runs because it is multi-threaded.)
+A native `eg scan` of this repository (617,397 records, four languages) gives
+the same masked digest before and after. Tests:
+`incremental_matches_full_resolution_over_random_histories` compares the
+one-pass form with the two separate passes over random trees, and
+`single_includer_test_helper_is_reassigned_to_entry_crate_root` checks when the
+remap may borrow.

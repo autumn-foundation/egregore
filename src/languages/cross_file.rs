@@ -562,6 +562,21 @@ impl FileFacts {
             && self.macro_definitions.is_empty()
             && self.macro_invocations.is_empty()
     }
+
+    /// Whether every fact that carries a `crate_root` partition key already
+    /// carries `root`: exactly when [`apply_crate_root_remap`] to `root` would
+    /// change nothing in this file.
+    fn crate_roots_are(&self, root: &str) -> bool {
+        self.impl_targets.iter().all(|fact| fact.crate_root == root)
+            && self
+                .pending_impls
+                .iter()
+                .all(|fact| fact.crate_root == root)
+            && self
+                .impl_trait_relations
+                .iter()
+                .all(|fact| fact.crate_root == root)
+    }
 }
 
 // ── Import-path segment parsing ────────────────────────────────────────────
@@ -1795,10 +1810,22 @@ fn duplicate_multi_includer_helpers(
 /// partition key changes; qualified names, module paths, and imports are
 /// untouched, so this is a pure re-partition, deterministic and byte-identical
 /// across runs.
-fn apply_crate_root_remap(
-    facts_by_file: &BTreeMap<String, FileFacts>,
+///
+/// The facts are borrowed, not cloned, when the remap would change nothing: it
+/// is empty, or the facts already went through it (the call pass hands its
+/// remapped facts on to the CONSTRUCTS and route passes).
+fn apply_crate_root_remap<'facts>(
+    facts_by_file: &'facts BTreeMap<String, FileFacts>,
     remap: &BTreeMap<String, String>,
-) -> BTreeMap<String, FileFacts> {
+) -> Cow<'facts, BTreeMap<String, FileFacts>> {
+    let already_applied = remap.iter().all(|(path, new_root)| {
+        facts_by_file
+            .get(path)
+            .is_none_or(|facts| facts.crate_roots_are(new_root))
+    });
+    if already_applied {
+        return Cow::Borrowed(facts_by_file);
+    }
     let mut out = facts_by_file.clone();
     for (path, new_root) in remap {
         if let Some(facts) = out.get_mut(path) {
@@ -1817,7 +1844,7 @@ fn apply_crate_root_remap(
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The directory whose files are the declaring file's child modules:
@@ -1978,6 +2005,10 @@ fn emit_unresolved_records(
 /// deduplicated spans of its `Resolved` call sites.
 type EdgeEntry = (CallResolution, String, Vec<SourceSpan>);
 
+/// Same-file `(caller, target)` call pairs → the pair's strongest status and
+/// the deduplicated spans of its `Resolved` call sites (issues #134, #462).
+pub type SameFileCallResolutions = BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>;
+
 /// One file's share of call resolution: everything the CALLS pass
 /// ([`cross_file_call_records`]) and the same-file labeling pass
 /// ([`label_same_file_call_resolutions`]) derive from that file's call sites.
@@ -2001,7 +2032,7 @@ pub(crate) struct FileCallMaps {
     /// `(file, dispatch trait path, method, caller ID)` → caller name.
     dispatch_diagnostic_edges: BTreeMap<(String, String, String, String), String>,
     /// Same-file `(caller, target)` → status and resolved spans (issue #134).
-    same_file: BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
+    same_file: SameFileCallResolutions,
 }
 
 impl FileCallMaps {
@@ -2197,6 +2228,22 @@ pub fn cross_file_call_records(
     repository_id: &str,
     facts_by_file: &BTreeMap<String, FileFacts>,
 ) -> Vec<GraphRecord> {
+    cross_file_call_records_with_same_file(repository_id, facts_by_file).0
+}
+
+/// [`cross_file_call_records`] together with the same-file resolution map the
+/// same walk over the call sites computes, ready for
+/// [`apply_same_file_call_resolutions`].
+///
+/// A scan needs both over one tree. Taking them from one call resolves every
+/// call site once; calling [`label_same_file_call_resolutions`] after
+/// [`cross_file_call_records`] resolves the whole tree a second time for the
+/// same map.
+#[must_use]
+pub fn cross_file_call_records_with_same_file(
+    repository_id: &str,
+    facts_by_file: &BTreeMap<String, FileFacts>,
+) -> (Vec<GraphRecord>, SameFileCallResolutions) {
     // Reassign auxiliary-target helper modules (`tests/common/mod.rs`) to the
     // entry crate that `mod`-includes them, exactly as
     // [`cross_file_construct_records`] does (issue #475): a `crate::…` call in
@@ -2209,23 +2256,30 @@ pub fn cross_file_call_records(
     // `caller_crate_root`, looked up below). When nothing needs remapping the
     // borrowed facts are used directly, keeping output byte-identical.
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
-    let remapped;
-    let facts_by_file: &BTreeMap<String, FileFacts> = if remap.is_empty() {
-        facts_by_file
-    } else {
-        remapped = apply_crate_root_remap(facts_by_file, &remap);
-        &remapped
-    };
-    let index = DefinitionIndex::build(facts_by_file, remap.clone());
+    let remapped = apply_crate_root_remap(facts_by_file, &remap);
+    let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
+    let mut merged = resolve_tree_calls(facts_by_file, &remap);
+    let same_file = std::mem::take(&mut merged.same_file);
+    let records = call_records_from_maps(repository_id, merged, facts_by_file);
+    (records, same_file)
+}
+
+/// Resolves every call site of a tree and merges the per-file maps in path
+/// order. `resolved_facts` are the facts with `remap` applied.
+fn resolve_tree_calls(
+    resolved_facts: &BTreeMap<String, FileFacts>,
+    remap: &BTreeMap<String, String>,
+) -> FileCallMaps {
+    let index = DefinitionIndex::build(resolved_facts, remap.clone());
     let mut merged = FileCallMaps::default();
-    for (path, facts) in facts_by_file {
+    for (path, facts) in resolved_facts {
         let caller_crate_root = remap
             .get(path)
             .cloned()
             .unwrap_or_else(|| crate_root_id(path));
         merged.merge(&resolve_file_calls(&index, path, facts, &caller_crate_root));
     }
-    call_records_from_maps(repository_id, merged, facts_by_file)
+    merged
 }
 
 /// The cross-file CALLS records for a tree whose per-file call maps were
@@ -2397,13 +2451,8 @@ pub fn cross_file_route_records(
     // also partitions a helper's own handler definitions under the entry root
     // on the index side (issue #475), via the remap-aware [`DefinitionIndex`].
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
-    let remapped;
-    let facts_by_file: &BTreeMap<String, FileFacts> = if remap.is_empty() {
-        facts_by_file
-    } else {
-        remapped = apply_crate_root_remap(facts_by_file, &remap);
-        &remapped
-    };
+    let remapped = apply_crate_root_remap(facts_by_file, &remap);
+    let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
     let index = DefinitionIndex::build(facts_by_file, remap.clone());
 
     // (owner_id, handler_symbol_id) -> summary, collapsing repeated
@@ -2513,13 +2562,8 @@ pub fn cross_file_construct_records(
     // `caller_crate_root`, looked up below). When nothing needs remapping the
     // borrowed facts are used directly, keeping output byte-identical.
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
-    let remapped;
-    let facts_by_file: &BTreeMap<String, FileFacts> = if remap.is_empty() {
-        facts_by_file
-    } else {
-        remapped = apply_crate_root_remap(facts_by_file, &remap);
-        &remapped
-    };
+    let remapped = apply_crate_root_remap(facts_by_file, &remap);
+    let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
     let index = ImplTargetIndex::build(facts_by_file);
     let crate_name_roots = build_crate_name_roots(facts_by_file);
 
@@ -2646,13 +2690,8 @@ pub fn cross_file_implements_records(
     // is built. When nothing needs remapping the borrowed facts are used
     // directly, keeping output byte-identical.
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
-    let remapped;
-    let facts_by_file: &BTreeMap<String, FileFacts> = if remap.is_empty() {
-        facts_by_file
-    } else {
-        remapped = apply_crate_root_remap(facts_by_file, &remap);
-        &remapped
-    };
+    let remapped = apply_crate_root_remap(facts_by_file, &remap);
+    let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
     // Issue #401: a helper `mod`-included by 2+ entry crates is compiled once
     // per including test/example/bench target, so its facts are duplicated per
     // includer crate root before the index is built. Each duplicate resolves
@@ -3228,11 +3267,11 @@ pub fn label_same_file_call_resolutions(
 }
 
 /// [`label_same_file_call_resolutions`] with the resolution map already
-/// computed (by [`same_file_call_resolutions`] or, in a history replay, by
+/// computed (by [`cross_file_call_records_with_same_file`] or, in a history replay, by
 /// [`incremental::IncrementalCallResolver`]).
 pub fn apply_same_file_call_resolutions(
     records: &mut [GraphRecord],
-    resolutions: &BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
+    resolutions: &SameFileCallResolutions,
 ) {
     if resolutions.is_empty() {
         return;
@@ -3282,29 +3321,15 @@ pub fn apply_same_file_call_resolutions(
 /// per the #233 fabrication-guard discipline.
 fn same_file_call_resolutions(
     facts_by_file: &BTreeMap<String, FileFacts>,
-) -> BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)> {
+) -> SameFileCallResolutions {
     // Same aux-helper crate-root remap as the cross-file CALLS pass
     // (issue #475): a helper's call sites and definitions partition under the
     // including entry crate, so the repo-wide candidate count behind each
     // same-file label is computed under the true crate root.
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
-    let remapped;
-    let facts_by_file: &BTreeMap<String, FileFacts> = if remap.is_empty() {
-        facts_by_file
-    } else {
-        remapped = apply_crate_root_remap(facts_by_file, &remap);
-        &remapped
-    };
-    let index = DefinitionIndex::build(facts_by_file, remap.clone());
-    let mut merged = FileCallMaps::default();
-    for (path, facts) in facts_by_file {
-        let caller_crate_root = remap
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| crate_root_id(path));
-        merged.merge(&resolve_file_calls(&index, path, facts, &caller_crate_root));
-    }
-    merged.same_file
+    let remapped = apply_crate_root_remap(facts_by_file, &remap);
+    let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
+    resolve_tree_calls(facts_by_file, &remap).same_file
 }
 
 /// Records a lexically-scoped block-local call edge (issue #422), mirroring
@@ -5982,6 +6007,28 @@ mod tests {
         assert_eq!(helper.impl_targets[0].crate_root, "test:it");
         assert_eq!(helper.pending_impls[0].crate_root, "test:it");
         assert_eq!(helper.impl_trait_relations[0].crate_root, "test:it");
+        // Facts that already carry the remap (or need none) are not cloned
+        // again; one stale fact of any kind is enough to need the clone.
+        let remapped = remapped.into_owned();
+        assert_eq!(reassign_aux_helper_crate_roots(&remapped), remap);
+        assert!(matches!(
+            apply_crate_root_remap(&remapped, &remap),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            apply_crate_root_remap(&facts, &BTreeMap::new()),
+            Cow::Borrowed(_)
+        ));
+        let stale: [fn(&mut FileFacts); 3] = [
+            |facts| facts.impl_targets[0].crate_root = "test:common".to_owned(),
+            |facts| facts.pending_impls[0].crate_root = "test:common".to_owned(),
+            |facts| facts.impl_trait_relations[0].crate_root = "test:common".to_owned(),
+        ];
+        for make_stale in stale {
+            let mut facts = remapped.clone();
+            make_stale(facts.get_mut("tests/common/mod.rs").expect("helper"));
+            assert_eq!(*apply_crate_root_remap(&facts, &remap), remapped);
+        }
     }
 
     #[test]

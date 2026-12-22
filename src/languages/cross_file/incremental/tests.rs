@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::super::{
     BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, DefinitionFact, FileFacts,
     ImplTargetFact, ImplTraitRelationFact, OutOfLineModFact, cross_file_call_records,
-    same_file_call_resolutions,
+    cross_file_call_records_with_same_file, same_file_call_resolutions,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -256,6 +256,15 @@ fn incremental_matches_full_resolution_over_random_histories() {
                 resolver.same_file(),
                 &same_file_call_resolutions(&tree),
                 "same-file labels diverged for tree {tree:#?}"
+            );
+            // The one-pass form a plain scan uses gives both at once.
+            assert_eq!(
+                cross_file_call_records_with_same_file(REPO, &tree),
+                (
+                    cross_file_call_records(REPO, &tree),
+                    same_file_call_resolutions(&tree)
+                ),
+                "one-pass resolution diverged for tree {tree:#?}"
             );
             tree = next_tree(&mut rng, &tree);
         }
