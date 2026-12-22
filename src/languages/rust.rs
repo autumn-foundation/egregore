@@ -3440,6 +3440,77 @@ impl ImportBindingReader {
         }
         out
     }
+
+    /// Every path `import_name` names: groups expanded, renames and comments
+    /// dropped, a glob or a `self` leaf reduced to the module it stands in.
+    /// `None` when the declaration does not parse cleanly.
+    pub(crate) fn leaf_paths(&mut self, import_name: &str) -> Option<Vec<String>> {
+        // The line break ends a trailing line comment.
+        let source = format!(
+            "use {}\n;",
+            super::cross_file::strip_use_prefix(import_name)
+        );
+        let tree = self.parser.parse(&source, None)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let argument = root
+            .named_child(0)
+            .filter(|node| node.kind() == "use_declaration")?
+            .child_by_field_name("argument")?;
+        let mut out = Vec::new();
+        collect_use_leaf_paths(argument, &source, &[], &mut out);
+        Some(out)
+    }
+}
+
+/// Recursive worker for [`ImportBindingReader::leaf_paths`].
+fn collect_use_leaf_paths(node: Node<'_>, source: &str, prefix: &[String], out: &mut Vec<String>) {
+    let mut path = prefix.to_vec();
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(target) = node.child_by_field_name("path") {
+                collect_use_leaf_paths(target, source, prefix, out);
+            }
+        }
+        "scoped_use_list" => {
+            if let Some(head) = node.child_by_field_name("path") {
+                push_path_segments(head, source, &mut path);
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_use_leaf_paths(list, source, &path, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_use_leaf_paths(child, source, prefix, out);
+            }
+        }
+        "self" if !prefix.is_empty() => out.push(path.join("::")),
+        "line_comment" | "block_comment" => {}
+        // A plain path, or a glob, whose only path child is its module.
+        _ => {
+            push_path_segments(node, source, &mut path);
+            out.push(path.join("::"));
+        }
+    }
+}
+
+/// Appends the segments of a path node, reading its leaves so a comment
+/// between two segments never joins one.
+fn push_path_segments(node: Node<'_>, source: &str, path: &mut Vec<String>) {
+    match node.kind() {
+        "line_comment" | "block_comment" => {}
+        "scoped_identifier" | "use_wildcard" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                push_path_segments(child, source, path);
+            }
+        }
+        _ => path.push(node_source(node, source).trim().to_owned()),
+    }
 }
 
 /// Binds each bare `self` leaf of a use-tree group to the group's own path.
@@ -6157,6 +6228,32 @@ mod tests {
         let tree = parser.parse(source, None).expect("parse source");
         let use_node = find_use_declaration(tree.root_node()).expect("use_declaration present");
         use_bound_import_paths(use_node, source)
+    }
+
+    #[test]
+    fn leaf_paths_expand_groups_and_drop_comments() {
+        let mut reader = super::ImportBindingReader::new().expect("grammar loads");
+        for (name, expected) in [
+            ("crate::a as b", vec!["crate::a"]),
+            ("crate::a::*", vec!["crate::a"]),
+            (
+                "pub use crate::{a::X, b::{self, Y as Z}, c::*,}",
+                vec!["crate::a::X", "crate::b", "crate::b::Y", "crate::c"],
+            ),
+            ("{crate::a, super::b}", vec!["crate::a", "super::b"]),
+            ("self::a::{B}", vec!["self::a::B"]),
+            (
+                "crate::{ /* {x, y} */ a::X, // z\n b::/* q */Y }",
+                vec!["crate::a::X", "crate::b::Y"],
+            ),
+        ] {
+            assert_eq!(
+                reader.leaf_paths(name),
+                Some(expected.into_iter().map(str::to_owned).collect()),
+                "{name}"
+            );
+        }
+        assert_eq!(reader.leaf_paths("crate::{a::"), None);
     }
 
     #[test]

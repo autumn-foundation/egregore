@@ -49,7 +49,7 @@ use crate::ir::{
     CallResolution, EdgeLabel, GraphRecord, ImportScope, NodeKind, SourceSpan, SymbolRole,
     stable_id,
 };
-use crate::languages::rust::is_impl_target_kind;
+use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 
 pub mod incremental;
 
@@ -639,43 +639,6 @@ pub fn parse_import_segments(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every path a `use` declaration names, with its groups expanded and its
-/// renames dropped: `crate::{a::X, b::{self, Y as Z}}` gives `crate::a::X`,
-/// `crate::b` and `crate::b::Y`. A glob keeps its `*` leaf.
-fn expand_import_paths(name: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    expand_use_tree("", strip_use_prefix(name), &mut paths);
-    paths
-}
-
-fn expand_use_tree(prefix: &str, tree: &str, paths: &mut Vec<String>) {
-    let Some((head, group)) = tree.split_once('{') else {
-        let leaf = tree.split(" as ").next().unwrap_or(tree).trim();
-        match leaf {
-            "" => {}
-            "self" => paths.push(prefix.trim_end_matches("::").to_owned()),
-            _ => paths.push(format!("{prefix}{leaf}")),
-        }
-        return;
-    };
-    let prefix = format!("{prefix}{}", head.trim());
-    let group = group.trim_end().strip_suffix('}').unwrap_or(group);
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (at, c) in group.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                expand_use_tree(&prefix, &group[start..at], paths);
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    expand_use_tree(&prefix, &group[start..], paths);
-}
-
 /// Returns `true` for the file a crate-root group's imports resolve against:
 /// the single file the group's module tree hangs off. Prefix-aware, so
 /// workspace members (`crates/foo/src/lib.rs`) classify exactly like
@@ -1096,8 +1059,10 @@ pub fn cross_file_import_target_edges_for(
     let mut edges: BTreeMap<String, (&str, String, GraphRecord)> = BTreeMap::new();
     // (importer, target id) → who imports it, over every group leaf.
     let mut scopes: BTreeMap<(&str, String), ImportScope> = BTreeMap::new();
-    // Files whose production code imports by a module-relative path.
-    let mut relative_production: BTreeSet<&str> = BTreeSet::new();
+    // Files with a production `use` this pass cannot place: a module-relative
+    // path, or a declaration it cannot read.
+    let mut undecided_production: BTreeSet<&str> = BTreeSet::new();
+    let mut reader = ImportBindingReader::new();
     for record in records {
         let GraphRecord::Node {
             kind: NodeKind::Import,
@@ -1124,13 +1089,25 @@ pub fn cross_file_import_target_edges_for(
                 .and_modify(|earlier| *earlier = earlier.union(scope))
                 .or_insert(scope);
         };
-        for path in expand_import_paths(raw_name) {
+        // Only a group or a comment needs the parser; any other `use` is one
+        // path already.
+        let paths = if raw_name.contains(['{', '/']) {
+            reader
+                .as_mut()
+                .and_then(|reader| reader.leaf_paths(raw_name))
+        } else {
+            Some(vec![raw_name.clone()])
+        };
+        if paths.is_none() && scope == ImportScope::Production {
+            undecided_production.insert(importer_path);
+        }
+        for path in paths.unwrap_or_default() {
             if let Some(leaf) = index.resolve_import(importer_path, &path, facts_by_file) {
                 note_scope(leaf.target_id);
             } else if scope == ImportScope::Production
                 && index.is_module_relative(importer_path, &path, facts_by_file)
             {
-                relative_production.insert(importer_path);
+                undecided_production.insert(importer_path);
             }
         }
         let Some(resolved) = index.resolve_import(importer_path, raw_name, facts_by_file) else {
@@ -1158,7 +1135,7 @@ pub fn cross_file_import_target_edges_for(
         .into_values()
         .map(
             |(importer, target_id, edge)| match scopes.get(&(importer, target_id)) {
-                Some(ImportScope::Test) if relative_production.contains(importer) => edge,
+                Some(ImportScope::Test) if undecided_production.contains(importer) => edge,
                 Some(scope) => edge.with_import_scope(*scope),
                 None => edge,
             },
@@ -7244,19 +7221,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn import_paths_expand_groups_renames_and_self() {
-        assert_eq!(expand_import_paths("crate::a as b"), ["crate::a"]);
-        assert_eq!(
-            expand_import_paths("pub use crate::{a::X, b::{self, Y as Z}, c::*,}"),
-            ["crate::a::X", "crate::b", "crate::b::Y", "crate::c::*"]
-        );
-        assert_eq!(
-            expand_import_paths("{crate::a, super::b}"),
-            ["crate::a", "super::b"]
-        );
-    }
-
     /// Codex P2 on #705: a production import the edge-minting rule cannot
     /// attribute to `src/b.rs` must not leave the edge test-only.
     #[test]
@@ -7266,6 +7230,14 @@ mod tests {
             ("use crate::{b::Store};\n", Some(ImportScope::Both)),
             ("use crate::{b::*, other};\n", Some(ImportScope::Both)),
             ("use crate::{b::{self}};\n", Some(ImportScope::Both)),
+            (
+                "use crate::{ /* production */ b::Store };\n",
+                Some(ImportScope::Both),
+            ),
+            (
+                "use crate::{\n    // why: {a, b}\n    b::Store,\n};\n",
+                Some(ImportScope::Both),
+            ),
             ("use super::b::Store;\n", None),
             ("use {super::b::Store};\n", None),
             ("use crate::{other::X};\n", Some(ImportScope::Test)),
