@@ -184,6 +184,19 @@ explicitly. The summary envelope discloses `corpus_mode` / `corpus_mode_source` 
 each other and with `--at`/`--as-of` (exit `1`, `unsupported_combination`). See
 [Corpus scope for query lanes](corpus-modes.md).
 
+## Sidecar index (`--graph`)
+
+Over a plain `eg scan` graph with a valid `<graph>.idx` ([index.md](index.md)),
+the unscoped current-state query (no `--repo`, `--at` or `--as-of`) reads only
+the handle's closure, every node whose path is the handle, and the handle's
+whole outbound `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` reach, so the read
+grows with the answer, not with the graph. `--max-depth` does not shrink it:
+the lane counts the frontier past the bound for `truncation`. A miss, a
+task-shaped handle and a resolution error read the whole file, and so does a
+history graph. The answer is byte-identical either way
+(`tests/integration/graph_index.rs`,
+`scripts/perf/transitive-callees-callgrind.sh`).
+
 ## Example
 
 ```sh

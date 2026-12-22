@@ -339,6 +339,64 @@ fn differential_transitive_callers() {
     }
 }
 
+/// `transitive-callees` hydrates the handle's closure plus its outbound reach
+/// through the index; every outcome matches the cold scan: a callee chain, an
+/// `IMPLEMENTS`/`REFERENCES` target, an unresolved call and a target no record
+/// defines, a record-id handle, an ambiguous name, a tombstoned symbol, a
+/// symbol that reaches nothing, a miss, a file path, a task-shaped handle, and
+/// every depth / corpus / format flag.
+#[test]
+fn differential_transitive_callees() {
+    let mut graph = seed_graph();
+    let alpha = sym_id("src/a.rs", "alpha");
+    let beta = sym_id("src/b.rs", "beta");
+    let top = symbol(&mut graph, "src/b.rs", "top", (40, 42));
+    edge(&mut graph, EdgeLabel::Calls, &top, &alpha, "calls");
+    edge(&mut graph, EdgeLabel::References, &top, &beta, "refs");
+    let missing = sym_id("src/gone.rs", "missing");
+    edge(&mut graph, EdgeLabel::Calls, &top, &missing, "dangling");
+    let marker = sym_id("src/b.rs", "unresolved: nowhere");
+    graph.push(GraphRecord::syntax_node(
+        marker.clone(),
+        NodeKind::Diagnostic,
+        "src/b.rs".to_owned(),
+        span(41, 41),
+        "nowhere".to_owned(),
+        "rust",
+        "unresolved call".to_owned(),
+    ));
+    graph.push(
+        GraphRecord::edge(EdgeLabel::Calls, top, marker, None, "unresolved".to_owned())
+            .with_resolution(CallResolution::Unresolved),
+    );
+    let (_t, path) = write_graph(&graph);
+    for handle in [
+        "top",
+        "alpha",
+        alpha.as_str(),
+        "beta",
+        "MyTrait",
+        "CONST_X",
+        "dup",
+        "gamma",
+        "does_not_exist",
+        "src/a.rs",
+        "owner/repo#12",
+    ] {
+        for flags in [
+            &[][..],
+            &["--max-depth", "1"][..],
+            &["--at-head"][..],
+            &["--all-history"][..],
+            &["--format", "text"][..],
+        ] {
+            let mut args = vec!["query", "transitive-callees", handle];
+            args.extend_from_slice(flags);
+            assert_lane_identical(&path, &args);
+        }
+    }
+}
+
 /// `query tests` hydrates the handle's closure plus its inbound reach through
 /// the index; every outcome matches the cold scan: a direct and a transitive
 /// test, a test that only `REFERENCES` the symbol (never reported), a

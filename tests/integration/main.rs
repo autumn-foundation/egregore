@@ -29,6 +29,7 @@ mod brief;
 mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
+mod bundle_prose_scrub;
 mod capture_bench;
 mod capture_command_redaction;
 mod capture_coverage;
@@ -97,6 +98,7 @@ mod history_head_view;
 mod history_window_disclosure;
 
 mod clone_divergence;
+mod effects;
 mod hidden_coupling;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
@@ -145,6 +147,7 @@ mod mentions_contract;
 mod near_clones;
 mod onramp_bounded_history;
 mod onramp_mcp_registration;
+mod onramp_skill_recipes;
 mod open_receiver_calls;
 mod panic_reach;
 mod phantom_call_edges;
@@ -297,5 +300,7 @@ mod log_frame_host_paths;
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.
 mod git_config_command_exec;
+// Warden: eg scan never reads a file outside the repository through a symlink.
+mod scan_symlink_escape;
 // Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
 mod write_error_remedy;
