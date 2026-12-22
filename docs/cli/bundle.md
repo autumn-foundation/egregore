@@ -11,6 +11,16 @@ The `bundle` command provides utilities to export, verify, and inspect redaction
 
 Importantly, bundles do **not** contain raw sensitive payloads (such as prose transcripts, inline tool inputs/outputs, or patch hunks). These fields are scrubbed (set to `None`), while their BLAKE3 hashes and byte counts are preserved for audit verification.
 
+Three more places hold raw text in the store and are scrubbed on export:
+
+| Field | In the bundle |
+|---|---|
+| `decision_text`, `rationale_summary` of a `Decision` | Absent. |
+| `summary` of `Observation`, `Failure`, `Decision`, `AcceptanceCriterion`, `CommandRun`, `CommandEvidence`, `Verification`, `ErrorSignature` and `LogEvent` | `<kind> <record id>`. In the store this line quotes the prose, the command line or the log line. The typed fields (agent, status, severity, counts, times) stay. |
+| `log.template_excerpt`, `log.event_excerpt`, and the `module_path` / `file_path` of `log.frames` | The BLAKE3 hash of the text. |
+
+The titles of tasks and design documents, the subject line of a commit, and code facts (names, signatures, doc comments) stay readable, with secrets masked.
+
 Git author identity on `Commit` records (issue #116) is treated as redaction-eligible PII on export: the `author_email` field is always replaced with a `<REDACTED:email:hash_prefix>` marker (the prefix is a BLAKE3 hash prefix of the raw address, preserved for audit correlation), and `author_name` passes through the redaction detection policy — an exported bundle contains zero raw author email addresses, while a local store retains them (see [`docs/schema/redaction.md`](../schema/redaction.md)).
 
 ---
@@ -43,7 +53,7 @@ eg bundle export --root-selector <selector> --graph <path> --out <path>
 - **Citation Coverage Gate**: Validation will fail and abort the export (exiting with code `1` and a JSON error) if the exported set does not meet:
   - **Code/topology records**: At least **95%** must carry a valid citation handle or documented absent-handle rule.
   - **Non-code records**: **100%** must carry a valid source/evidence/protected handle.
-- **Redaction/Scrubbing**: Clears all raw prose fields (e.g. `text`, `valid_time_source`) and inline payload buffers (e.g. `stdout_handle.inline`, `arguments_handle.inline`), leaving only the stable hash and byte count.
+- **Redaction/Scrubbing**: Clears all raw prose fields (e.g. `text`, `decision_text`) and inline payload buffers (e.g. `stdout_handle.inline`, `arguments_handle.inline`), leaving only the stable hash and byte count.
 
 ---
 
@@ -64,7 +74,7 @@ eg bundle verify <path> [--format <json|text>]
 
 - **Integrity**: Parses the bundle JSON, recalculates the BLAKE3 hashes of every scrubbed record, and verifies they match the hashes in the bundle. Also checks that the records are in canonical sorting order.
 - **Coverage**: Audits that the selected roots and links meet the minimum citation thresholds (95% for code, 100% for non-code).
-- **Safety**: Verifies that no raw sensitive classes (e.g. secret keys or unredacted credentials) appear in the exported records or in the verifier output.
+- **Safety**: Verifies that no raw sensitive classes (e.g. secret keys or unredacted credentials) appear in the exported records or in the verifier output, and that every scrubbed field is in its scrubbed form. A bundle that an older `eg` exported with raw prose or log text in it fails here and names the field, never the text: export it again.
 
 If any verdict fails, the command exits with code `1`. If all pass, it exits with code `0`. If the verification process fails due to syntax errors (e.g. malformed JSON) or file load errors (e.g. file not found), the command exits with code `2`.
 

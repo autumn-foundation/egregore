@@ -1,5 +1,5 @@
 use crate::error::{CodegraphError, Result};
-use crate::ir::{GraphRecord, NodeKind, SnapshotHead};
+use crate::ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, SnapshotHead, StackFrame};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -216,10 +216,170 @@ fn find_root_records(records: &[GraphRecord], selector: &str) -> Result<Vec<Grap
     Ok(roots)
 }
 
+/// Whether the producers of this node kind quote raw text in its `summary`.
+///
+/// `eg write` puts the first words of an observation, a failure or a decision
+/// there, a task importer the text of an acceptance criterion, a transcript
+/// importer the command line of a run, and `scan-logs` the log line of
+/// a signature. The `summary` is a required field, so for these kinds
+/// [`scrub_record`] replaces it with [`scrubbed_summary`] instead of clearing it.
+/// The match has no wildcard arm, so a new kind must be classified.
+const fn summary_quotes_raw_text(kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Observation
+        | NodeKind::Failure
+        | NodeKind::Decision
+        | NodeKind::AcceptanceCriterion
+        | NodeKind::CommandRun
+        | NodeKind::CommandEvidence
+        | NodeKind::Verification
+        | NodeKind::ErrorSignature
+        | NodeKind::LogEvent => true,
+        NodeKind::Repository
+        | NodeKind::File
+        | NodeKind::Module
+        | NodeKind::Symbol
+        | NodeKind::Import
+        | NodeKind::Diagnostic
+        | NodeKind::PanicRiskSite
+        | NodeKind::DebtMarker
+        | NodeKind::UnsafeSite
+        | NodeKind::LintSuppression
+        | NodeKind::DependencyDeclaration
+        | NodeKind::ScanCoverage
+        | NodeKind::HistoryReplayWindow
+        | NodeKind::HistoryReplayTip
+        | NodeKind::Commit
+        | NodeKind::Change
+        | NodeKind::SemanticDrift
+        | NodeKind::EmbeddingModel
+        | NodeKind::EmbeddingVector
+        | NodeKind::Agent
+        | NodeKind::AgentSession
+        | NodeKind::Task
+        | NodeKind::ExternalLink
+        | NodeKind::Product
+        | NodeKind::Project
+        | NodeKind::Plan
+        | NodeKind::GitHubIssue
+        | NodeKind::PR
+        | NodeKind::Review
+        | NodeKind::ExternalIdentity
+        | NodeKind::ReviewStateTransition
+        | NodeKind::LocalTask
+        | NodeKind::Artifact
+        | NodeKind::AgentRun
+        | NodeKind::AgentTurn
+        | NodeKind::ToolCall
+        | NodeKind::FileEdit
+        | NodeKind::PatchArtifact
+        | NodeKind::Adr
+        | NodeKind::Prd
+        | NodeKind::PlanDoc
+        | NodeKind::TestRun
+        | NodeKind::CIStatus
+        | NodeKind::BenchmarkRun
+        | NodeKind::CoverageReport
+        | NodeKind::ProofResult
+        | NodeKind::PromoteCandidate
+        | NodeKind::PromotionPrompt
+        | NodeKind::PromotionDecision
+        | NodeKind::Preference
+        | NodeKind::WorkflowRule
+        | NodeKind::NamingDecision
+        | NodeKind::Constraint
+        | NodeKind::CostUsage
+        | NodeKind::Retraction
+        | NodeKind::RetirementReceipt
+        | NodeKind::ReinstatementReceipt
+        | NodeKind::LogSource
+        | NodeKind::LogOccurrenceBucket
+        | NodeKind::SpanSignature
+        | NodeKind::SpanBucket => false,
+    }
+}
+
+/// The structural `summary` an exported node carries when its own summary would
+/// quote raw text: the kind and the record ID, which the row holds anyway.
+fn scrubbed_summary(kind: NodeKind, id: &str) -> String {
+    format!("{} {id}", kind.as_str())
+}
+
+/// Replaces the text of a log payload with its BLAKE3 fingerprint: the excerpt
+/// of a signature or an event, and the paths of each backtrace frame. The
+/// fingerprint of `template_excerpt` is the `template_hash` that an evidence
+/// pack binds (issue #340). Numbers and handles stay.
+fn scrub_log_payload(payload: &mut LogPayload) {
+    match payload {
+        LogPayload::ErrorSignature(p) => {
+            p.template_excerpt = blake3::hash(p.template_excerpt.as_bytes()).to_string();
+            if let Some(frames) = p.frames.as_mut() {
+                scrub_frame_text(frames);
+            }
+        }
+        LogPayload::LogEvent(p) => {
+            p.event_excerpt = blake3::hash(p.event_excerpt.as_bytes()).to_string();
+        }
+        LogPayload::LogSource(_)
+        | LogPayload::LogOccurrenceBucket(_)
+        | LogPayload::SpanSignature(_)
+        | LogPayload::SpanBucket(_) => {}
+    }
+}
+
+/// Replaces the `module_path` / `file_path` text of each backtrace frame with
+/// its BLAKE3 fingerprint. An evidence pack derives `frame_chain_hash` from the
+/// same form, so the summary hash and the exported node agree (issue #340).
+pub(crate) fn scrub_frame_text(frames: &mut [StackFrame]) {
+    for frame in frames {
+        for path in [&mut frame.module_path, &mut frame.file_path] {
+            if let Some(text) = path {
+                *text = blake3::hash(text.as_bytes()).to_string();
+            }
+        }
+    }
+}
+
+/// The first field of a log payload that is not the fingerprint
+/// [`scrub_log_payload`] leaves behind.
+fn first_unscrubbed_log_field(payload: &LogPayload) -> Option<&'static str> {
+    let is_fingerprint = |text: &str| blake3::Hash::from_hex(text).is_ok();
+    match payload {
+        LogPayload::ErrorSignature(p) => {
+            if !is_fingerprint(&p.template_excerpt) {
+                return Some("log.template_excerpt");
+            }
+            let raw_frame = p.frames.iter().flatten().any(|frame| {
+                [&frame.module_path, &frame.file_path]
+                    .into_iter()
+                    .flatten()
+                    .any(|path| !is_fingerprint(path))
+            });
+            raw_frame.then_some("log.frames")
+        }
+        LogPayload::LogEvent(p) => {
+            (!is_fingerprint(&p.event_excerpt)).then_some("log.event_excerpt")
+        }
+        LogPayload::LogSource(_)
+        | LogPayload::LogOccurrenceBucket(_)
+        | LogPayload::SpanSignature(_)
+        | LogPayload::SpanBucket(_) => None,
+    }
+}
+
 /// Scrubs raw protected payloads and sensitive prose fields from a `GraphRecord`.
+///
+/// This is the one scrub of every shared artifact: `eg bundle export` and
+/// `eg audit evidence-pack assemble` both call it once per record. It is not
+/// idempotent, because log text becomes a fingerprint of itself.
 #[must_use]
 pub fn scrub_record(mut record: GraphRecord) -> GraphRecord {
     if let GraphRecord::Node {
+        id,
+        kind,
+        log,
+        decision_text,
+        rationale_summary,
         text,
         validation_summary,
         arguments_summary,
@@ -242,6 +402,11 @@ pub fn scrub_record(mut record: GraphRecord) -> GraphRecord {
         *text = None;
         *validation_summary = None;
         *arguments_summary = None;
+        *decision_text = None;
+        *rationale_summary = None;
+        if let Some(payload) = log {
+            scrub_log_payload(payload);
+        }
 
         // 2. Scrub inline handle content
         if let Some(h) = arguments_handle {
@@ -290,35 +455,60 @@ pub fn scrub_record(mut record: GraphRecord) -> GraphRecord {
         if let Some(name) = author_name {
             *name = crate::redaction::redact_value(name);
         }
-        *summary = crate::redaction::redact_value(summary);
+        *summary = if summary_quotes_raw_text(*kind) {
+            scrubbed_summary(*kind, id)
+        } else {
+            crate::redaction::redact_value(summary)
+        };
     }
 
-    // Also scrub Edge summaries
-    if let GraphRecord::Edge { summary, .. } = &mut record {
-        *summary = crate::redaction::redact_value(summary);
+    // Also scrub Edge summaries. A frame edge may carry raw backtrace text from
+    // an older or hand-written importer, so its summary is cleared (issue #371).
+    if let GraphRecord::Edge { label, summary, .. } = &mut record {
+        if *label == EdgeLabel::FrameResolvesTo {
+            summary.clear();
+        } else {
+            *summary = crate::redaction::redact_value(summary);
+        }
     }
 
     record
 }
 
-/// Returns the name of the first field that [`scrub_record`] clears to `None`
-/// but which is still populated in `record`, or `None` when every such field is
-/// cleared.
+/// Returns the name of the first field that [`scrub_record`] clears or replaces
+/// but which still holds its raw form in `record`, or `None` when there is none.
 ///
 /// This is the shared Safety predicate for offline scrub verification. It MUST
 /// stay in lockstep with [`scrub_record`]: every field that function nulls —
-/// the top-level prose (`text`, `validation_summary`, `arguments_summary`), the
-/// inline handle payloads, and the nested `user_context` prose fields — is
-/// asserted here. Any new field added to [`scrub_record`]'s clearing set must be
-/// added here too. Redaction transforms (`author_email`, `title`,
-/// `author_name`, `summary`) are not cleared to `None`, so they are not checked
-/// here; unredacted secrets are covered separately by the secret scan.
+/// the top-level prose (`text`, `validation_summary`, `arguments_summary`,
+/// `decision_text`, `rationale_summary`), the inline handle payloads, and the
+/// nested `user_context` prose fields — is asserted here. So is every field it
+/// replaces with a checkable form: log text must be a fingerprint, the `summary`
+/// of a kind that quotes raw text must be the structural one, and the summary of
+/// a frame edge must be empty. Any new field added to [`scrub_record`]'s set must
+/// be added here too. Redaction transforms (`author_email`, `title`,
+/// `author_name`, any other `summary`) are not checked here; unredacted secrets
+/// are covered separately by the secret scan.
 ///
 /// The returned name is redaction-safe: it is a static field label, never a
 /// record value.
 #[must_use]
 pub fn first_unscrubbed_field(record: &GraphRecord) -> Option<&'static str> {
+    if let GraphRecord::Edge {
+        label: EdgeLabel::FrameResolvesTo,
+        summary,
+        ..
+    } = record
+    {
+        return (!summary.is_empty()).then_some("summary");
+    }
     let GraphRecord::Node {
+        id,
+        kind,
+        summary,
+        log,
+        decision_text,
+        rationale_summary,
         text,
         validation_summary,
         arguments_summary,
@@ -345,6 +535,18 @@ pub fn first_unscrubbed_field(record: &GraphRecord) -> Option<&'static str> {
     }
     if arguments_summary.is_some() {
         return Some("arguments_summary");
+    }
+    if decision_text.is_some() {
+        return Some("decision_text");
+    }
+    if rationale_summary.is_some() {
+        return Some("rationale_summary");
+    }
+    if summary_quotes_raw_text(*kind) && *summary != scrubbed_summary(*kind, id) {
+        return Some("summary");
+    }
+    if let Some(field) = log.as_deref().and_then(first_unscrubbed_log_field) {
+        return Some(field);
     }
 
     // 2. Inline handle payloads nulled by scrub_record.
