@@ -31,9 +31,11 @@ pub fn window_anchors<'r>(
         return tips;
     }
     for record in records {
+        // Every scan and refresh writes a coverage summary, even over a tree
+        // with no indexed file. History replay writes none.
         if let GraphRecord::Node {
             id,
-            kind: NodeKind::File,
+            kind: NodeKind::File | NodeKind::ScanCoverage,
             temporal: None,
             ..
         } = record

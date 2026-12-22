@@ -176,3 +176,26 @@ fn a_working_tree_scan_beside_a_window_still_speaks_for_the_checkout() {
         "the checkout has gone() again:\n{gone}"
     );
 }
+
+/// A checkout with no source file left still speaks for itself: its scan holds
+/// no `File`, and the older window must not make the deleted code live again.
+#[test]
+fn a_scan_of_an_emptied_checkout_keeps_the_window_code_deleted() {
+    let fx = fixture();
+    let repo = fx.root.join("repo");
+    git(&repo, &["rm", "-q", "-r", "."], DAY);
+    git(&repo, &["commit", "-q", "-m", "c5"], DAY);
+    let window = replay(&fx, "window.jsonl", &["--to", "HEAD~1"]);
+    let tree = fx.root.join("tree.jsonl");
+    eg(&["scan", utf8(&repo), "--out", utf8(&tree)]);
+    let tree = fs::read_to_string(&tree).expect("tree");
+    assert!(!tree.contains("\"kind\":\"File\""), "{tree}");
+    let both = fx.root.join("both.jsonl");
+    fs::write(&both, fs::read_to_string(&window).expect("window") + &tree).expect("write");
+
+    let leaf = run_on(&fx, &["symbol", "leaf"], &["--graph", utf8(&both)], false);
+    assert!(
+        leaf.contains("\"status\":\"deleted\""),
+        "the checkout has no leaf:\n{leaf}"
+    );
+}
