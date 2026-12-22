@@ -102,6 +102,10 @@ those parent SHAs stay on each commit's `temporal.git_parent_commits` field,
 and the window node above records where history was cut. A full replay keeps
 every parent edge and is unchanged.
 
+A window may end before the checkout HEAD (`--to v1.3.0`). Current-state
+queries over it answer for the window's newest commit, not for the checkout:
+see [`corpus-modes.md`](corpus-modes.md#a-window-that-leaves-head-out).
+
 The payload carries no paths or PII (window kind, counts, SHAs, revs, one
 UTC instant), so the node is redaction-exempt deterministic code-graph data,
 classified `SourceDerived` for trust and `CodeGraph` for blind-spot analysis.

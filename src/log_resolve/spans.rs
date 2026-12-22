@@ -124,7 +124,7 @@ pub fn resolve_spans(records: &[GraphRecord]) -> Vec<SpanResolution<'_>> {
         return Vec::new();
     }
     let index = RepositoryIndex::build(records);
-    let inputs = ViewInputs::new(records);
+    let inputs = ViewInputs::new(records, &index);
 
     // The latest live write of each span signature. Latest-write-wins, so a
     // signature written again after its tombstone is live again, as the

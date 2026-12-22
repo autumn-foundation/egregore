@@ -820,7 +820,9 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 `subsystem`, `symbol`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers`) expose
 `--all-history` (union) / `--at-head` (force head), mutually exclusive with each other and with
 `--at`/`--as-of` where offered (exit 1 `unsupported_combination`); `symbol` discloses the corpus
-per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
+per NDJSON row rather than on an envelope. History-analysis lanes are union by design. When a
+`scan-history` window leaves the stamped HEAD out, HEAD-anchored lanes read the newest indexed
+commit instead, unless the store also holds working-tree records (issue #616). The full
 contract is documented once in `docs/cli/corpus-modes.md`.
 
 ```powershell

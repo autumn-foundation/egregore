@@ -558,6 +558,45 @@ fn module_only_frame_under_at_resolves_against_commit_view() {
     );
 }
 
+/// A `scan-history` window that ends before the stamped HEAD holds no version
+/// at that HEAD: the current-state view is the window's newest commit (#616).
+#[test]
+fn module_only_frame_resolves_at_the_window_tip_when_head_is_not_indexed() {
+    let (id_a, sym_a) = at_symbol("handler", "src/a.rs", C1, T1_377);
+    let (id_b, sym_b) = at_symbol("handler", "src/b.rs", C2, T2_377);
+    let (repo_id, repo) = at_repo_node("head-outside-the-window");
+    let (sig_id, sig) = at_signature("handler-boom", vec![name_only_frame("app::handler")]);
+    let window_id = stable_id(&["node", "history-replay-window", AT_REPO]);
+    let window = GraphRecord::node(
+        window_id.clone(),
+        NodeKind::HistoryReplayWindow,
+        None,
+        None,
+        None,
+        "window".to_owned(),
+    );
+    let commits = [at_commit_node(C1, T1_377), at_commit_node(C2, T2_377)];
+    let mut records = vec![
+        repo,
+        contains(&repo_id, &window_id),
+        window,
+        contains(&repo_id, commits[0].id()),
+        contains(&repo_id, commits[1].id()),
+        contains(&repo_id, &id_a),
+        contains(&repo_id, &id_b),
+        sym_a,
+        sym_b,
+        sig,
+    ];
+    records.extend(commits);
+
+    let resolved = log_resolve::resolve_frames(&records, None);
+    assert_eq!(
+        frame_targets(&resolved.records, &sig_id),
+        vec![(id_b, FrameResolution::Resolved)],
+    );
+}
+
 #[test]
 fn enrichment_preserves_signature_repository_id() {
     // #362: resolve-frames enriches an ErrorSignature with FRAME_RESOLVES_TO

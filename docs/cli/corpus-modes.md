@@ -30,6 +30,21 @@ emits three fields in its summary envelope:
 | `commit_pinned` | A single commit's snapshot, selected by `--at <sha>` or `--as-of <instant>`. |
 | `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. |
 
+#### A window that leaves HEAD out
+
+`eg scan-history --to v1.3.0` (or any `--to` behind the checkout) stamps the
+checkout HEAD, which `eg freshness` needs, but never replays that commit. No
+history version can match it, so for such a repository "HEAD" in every
+`head_anchored` lane means its **newest indexed commit** (issue #616): the
+commit no other indexed commit descends from, latest committer date first when
+there are several. The answers are those of the same window replayed with that
+commit checked out, and deleted code is marked against that commit.
+
+The stamped HEAD still applies when it is indexed, and when the store also
+holds working-tree records of that repository (`eg scan`, `eg init`,
+`eg refresh`): those describe the checkout, so an older window beside them
+never brings back code the checkout no longer has.
+
 ### `corpus_mode_source` values
 
 | Value | Meaning |

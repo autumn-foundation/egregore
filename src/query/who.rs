@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::DateTime;
 
+use super::window_anchor::{window_anchors, window_lineage_tips};
 use super::{
     CommitOrder, RepositoryIndex, resolve_as_of_symbols, resolve_head_symbols, symbols_at_commit,
 };
@@ -114,6 +115,27 @@ pub fn who_last_changed<'records>(
             resolve_head_symbols(records, symbol_name, index, repo)
         };
 
+        // First stamped HEAD per repository, moved to the newest indexed
+        // commit when a `scan-history` window leaves that HEAD out.
+        let mut repo_heads: HashMap<&str, &str> = HashMap::new();
+        for record in records {
+            if let GraphRecord::Node {
+                kind: NodeKind::Repository,
+                id,
+                source_snapshot: Some(snapshot),
+                ..
+            } = record
+                && let SnapshotHead::Commit { sha } = &snapshot.head
+            {
+                repo_heads.entry(id).or_insert(sha);
+            }
+        }
+        repo_heads.extend(if as_of_time.is_some() {
+            window_lineage_tips(records, index)
+        } else {
+            window_anchors(records, index)
+        });
+
         // Filter matches to only include live symbols in their repository lineage at as_of
         matches.retain(|r| {
             let Some(repo_id) = index.owner_of(r.id()) else {
@@ -128,25 +150,7 @@ pub fn who_last_changed<'records>(
                 return true;
             };
 
-            // Find HEAD commit of repo_id
-            let mut head_sha = None;
-            for record in records {
-                if let GraphRecord::Node {
-                    kind: NodeKind::Repository,
-                    id,
-                    source_snapshot: Some(snapshot),
-                    ..
-                } = record
-                {
-                    if id == repo_id {
-                        if let SnapshotHead::Commit { sha } = &snapshot.head {
-                            head_sha = Some(sha.as_str());
-                        }
-                        break;
-                    }
-                }
-            }
-
+            let head_sha = repo_heads.get(repo_id).copied();
             let Some(start_sha) = head_sha else {
                 return true; // no git context/head commit, keep it
             };

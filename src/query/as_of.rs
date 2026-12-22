@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use chrono::DateTime;
 
 use super::RepositoryIndex;
+use super::window_anchor::{window_anchors, window_lineage_tips};
 use crate::ir::{GraphRecord, NodeKind, SnapshotHead, TemporalMetadata};
 
 // ---------------------------------------------------------------------------
@@ -20,8 +21,10 @@ use crate::ir::{GraphRecord, NodeKind, SnapshotHead, TemporalMetadata};
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum CorpusMode {
     /// Records filtered to those current at each repository's stamped HEAD
-    /// commit (`source_snapshot`, issue #82). A dependency removed at HEAD does
-    /// not appear. This is the new default when a snapshot exists.
+    /// commit (`source_snapshot`, issue #82), or at its newest indexed commit
+    /// when a `scan-history` window leaves that HEAD out (issue #616). A
+    /// dependency removed at HEAD does not appear. This is the new default when
+    /// a snapshot exists.
     HeadAnchored,
     /// The union of all commit snapshots — no head anchoring. An edge or target
     /// removed at a later commit can still appear. Opt-in via `--all-history`.
@@ -51,8 +54,9 @@ impl CorpusMode {
     pub const fn disclaimer(self) -> &'static str {
         match self {
             Self::HeadAnchored => {
-                "Corpus: records current at each repository's stamped HEAD commit; \
-                 an edge or target removed at HEAD is excluded. Pass --all-history \
+                "Corpus: records current at each repository's stamped HEAD commit \
+                 (its newest indexed commit when a scan-history window leaves HEAD \
+                 out); an edge or target removed at HEAD is excluded. Pass --all-history \
                  for the union of all commit snapshots."
             }
             Self::Union => {
@@ -160,7 +164,7 @@ pub fn head_current_versions<'records>(
     records: &'records [GraphRecord],
     index: &RepositoryIndex,
 ) -> Vec<&'records GraphRecord> {
-    let repo_heads = collect_repo_heads(records);
+    let repo_heads = collect_anchor_heads(records, index);
     let retired = if repo_heads.is_empty() {
         HashSet::new()
     } else {
@@ -261,6 +265,24 @@ pub(super) fn worktree_retired_code_ids(records: &[GraphRecord]) -> HashSet<&str
         .into_iter()
         .filter(|id| id.starts_with("codegraph:"))
         .collect()
+}
+
+/// The commit each live repository's current state is read at: its stamped
+/// HEAD, or its newest indexed commit when a `scan-history` window left that
+/// HEAD out (issue #616).
+pub(super) fn collect_anchor_heads<'r>(
+    records: &'r [GraphRecord],
+    index: &RepositoryIndex,
+) -> HashMap<&'r str, &'r str> {
+    let mut repo_heads = collect_repo_heads(records);
+    if !repo_heads.is_empty() {
+        for (repo, tip) in window_anchors(records, index) {
+            if let Some(head) = repo_heads.get_mut(repo) {
+                *head = tip;
+            }
+        }
+    }
+    repo_heads
 }
 
 /// The stamped HEAD commit SHA of each live repository (`source_snapshot`,
@@ -383,7 +405,7 @@ pub fn non_head_current_record_ids(
     records: &[GraphRecord],
     index: &RepositoryIndex,
 ) -> HashSet<String> {
-    let repo_heads = collect_repo_heads(records);
+    let repo_heads = collect_anchor_heads(records, index);
     // Fallback (b): snapshot-less store keeps everything (keep-last-per-id).
     if repo_heads.is_empty() {
         return HashSet::new();
@@ -443,7 +465,7 @@ pub(super) fn committed_at_head_ids<'r>(
     records: &'r [GraphRecord],
     index: &RepositoryIndex,
 ) -> HashSet<&'r str> {
-    let repo_heads = collect_repo_heads(records);
+    let repo_heads = collect_anchor_heads(records, index);
     records
         .iter()
         .filter(|record| {
@@ -536,6 +558,7 @@ pub fn resolve_head_symbols<'records>(
             }
         }
     }
+    repo_heads.extend(window_anchors(records, index));
 
     let retired = if repo_heads.is_empty() {
         HashSet::new()
@@ -696,6 +719,7 @@ pub fn resolve_as_of_symbols<'records>(
             }
         }
     }
+    repo_heads.extend(window_lineage_tips(records, index));
 
     // For each repository owner, compute its filtered lineage (ancestors of HEAD as of as_of_dt)
     let mut repo_lineages = HashMap::new();

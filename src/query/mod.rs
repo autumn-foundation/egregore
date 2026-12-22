@@ -98,6 +98,7 @@ mod unsafe_sites;
 mod unwrap_expect;
 mod verification_coverage;
 mod who;
+pub(crate) mod window_anchor;
 // Appended (issue #225); kept at the end to minimize cross-lane merge conflicts.
 mod path;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
