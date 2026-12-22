@@ -385,6 +385,27 @@ fn a_super_glob_reads_the_parent_modules_imports() {
 }
 
 #[test]
+fn a_super_glob_inside_an_inline_module_does_not_reach_the_parent_file() {
+    // `mod tests { use super::*; }` opens `own.rs` itself, not the crate root,
+    // so the root's `use std::fs` says nothing about `fs` in `own.rs`.
+    let dir = fixture_repo(&[
+        ("src/lib.rs", "use std::fs;\n\npub mod own;\n"),
+        (
+            "src/own.rs",
+            "pub fn run() {\n    fs::write(\"x\", \"y\").ok();\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        ask(&scan(dir.path()), &EffectsOptions::default()),
+        Err(EffectsError::NoEffects {
+            unproven_call_count: 1,
+            test_row_count: 0,
+            depth_capped: false,
+        })
+    );
+}
+
+#[test]
 fn under_narrows_to_a_path_prefix() {
     let dir = default_fixture();
     let records = scan(dir.path());

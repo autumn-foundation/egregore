@@ -476,13 +476,18 @@ type FileKey<'a> = (Option<&'a str>, &'a str);
 struct FileImports {
     /// Each bound name with every distinct path it is bound to.
     names: BTreeMap<String, BTreeSet<String>>,
-    /// The file has a `use super::*`.
+    /// The file's own module has a `use super::*`. One inside an inline
+    /// `mod` opens this file, not the module above it.
     super_glob: bool,
 }
 
 type Imports<'a> = BTreeMap<FileKey<'a>, FileImports>;
 
-fn read_imports<'a>(graph: &ReachGraph<'a, '_>, index: &'a RepositoryIndex) -> Imports<'a> {
+fn read_imports<'a>(
+    records: &'a [GraphRecord],
+    graph: &ReachGraph<'a, '_>,
+    index: &'a RepositoryIndex,
+) -> Imports<'a> {
     let mut imports: Imports<'a> = BTreeMap::new();
     let Some(mut reader) = ImportBindingReader::new() else {
         return imports;
@@ -498,10 +503,33 @@ fn read_imports<'a>(graph: &ReachGraph<'a, '_>, index: &'a RepositoryIndex) -> I
             && language == "rust"
         {
             let file = imports.entry((index.owner_of(id), path)).or_default();
-            file.super_glob |= strip_use_prefix(name) == "super::*";
             for (bound, target) in reader.bindings(name) {
                 file.names.entry(bound).or_default().insert(target);
             }
+        }
+    }
+    for (position, record) in records.iter().enumerate() {
+        if let GraphRecord::Edge {
+            label: EdgeLabel::Imports,
+            source,
+            target,
+            ..
+        } = record
+            && let Some(GraphRecord::Node {
+                kind: NodeKind::File,
+                ..
+            }) = graph.nodes.get(source.as_str())
+            && let Some(GraphRecord::Node {
+                kind: NodeKind::Import,
+                name: Some(name),
+                repo_relative_path: Some(path),
+                ..
+            }) = graph.nodes.get(target.as_str())
+            && strip_use_prefix(name) == "super::*"
+            && graph.current_edge(record, position)
+            && let Some(file) = imports.get_mut(&(index.owner_of(target), path.as_str()))
+        {
+            file.super_glob = true;
         }
     }
     imports
@@ -525,9 +553,9 @@ fn parent_module_files(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every path `name` is bound to in `file`, or, when the file binds it nowhere
-/// but has a `use super::*`, in the module above it (a private `use` is
-/// visible to child modules). The flag says the glob was needed.
+/// Every path `name` is bound to in `file`. When the file binds it nowhere but
+/// has a `use super::*`, the module above it is read instead: a private `use`
+/// is visible to child modules. The flag says the glob was needed.
 fn bound_paths(imports: &Imports<'_>, file: FileKey<'_>, name: &str) -> (BTreeSet<String>, bool) {
     let (repo, path) = file;
     let mut files = vec![path.to_owned()];
@@ -646,7 +674,7 @@ pub fn effects(
     // ── unresolved calls of functions in scope ───────────────────────────────
     let calls = unresolved_calls(records, &graph, &functions);
     let first_callers = first_call_owners(&calls, &graph, &functions);
-    let imports = read_imports(&graph, index);
+    let imports = read_imports(records, &graph, index);
 
     let mut tests_skipped = 0;
     let mut unproven = 0;

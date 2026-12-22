@@ -69,7 +69,7 @@ dependency: `--also network=ureq --also clock=chrono::Utc::now`. Those rows say
 | --- | --- |
 | `full_path` | written out at the call: `std::fs::write(..)` |
 | `file_import` | a `use` in the same file binds the first segment, through groups, renames and `{self}` |
-| `super_glob` | the file has `use super::*`, and a parent module's file binds it |
+| `super_glob` | the file's own module has `use super::*`, and a parent module's file binds it |
 
 Import facts are per file, not per module. When two `use` declarations in one
 file bind the name to different paths, or none binds it, the lane does not
