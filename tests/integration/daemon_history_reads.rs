@@ -135,17 +135,30 @@ fn facts_of_records(result: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A one-object answer without what only one transport prints: the local
-/// `resolve` also discloses its corpus, and a refusal is worded differently.
-fn answer((code, stdout): (Option<i32>, String)) -> (Option<i32>, Value) {
-    let mut value: Value = serde_json::from_str(&stdout).unwrap_or(Value::String(stdout));
-    if let Some(error) = value.get("error") {
-        return (code, error["code"].clone());
-    }
-    if let Some(fields) = value.as_object_mut() {
-        fields.retain(|key, _| !key.starts_with("corpus_"));
-    }
-    (code, value)
+/// An answer, value by value, without what only one transport prints: the
+/// local lanes disclose their corpus, the local `resolve` repeats the current
+/// coordinates of a `valid` record, a refusal is worded differently, and an
+/// absent field may print as `null`.
+fn answer((code, stdout): (Option<i32>, String)) -> (Option<i32>, Vec<Value>) {
+    let values = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<Value>()
+        .map(|value| {
+            let mut value = value.expect("JSON output");
+            if let Some(error) = value.get("error") {
+                return error["code"].clone();
+            }
+            let valid = value["verdict"] == "valid";
+            if let Some(fields) = value.as_object_mut() {
+                fields.retain(|key, field| {
+                    let local_only =
+                        key.starts_with("corpus_") || (valid && key.starts_with("current_"));
+                    !(field.is_null() || local_only)
+                });
+            }
+            value
+        })
+        .collect();
+    (code, values)
 }
 
 const SYMBOLS: &[&str] = &[
