@@ -169,10 +169,13 @@ use crate::{
 /// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
 /// first byte outside the URL-safe/base64 alphabet, so a cache written before
 /// the fix would replay the unmasked head or tail; caches must rebuild.
+/// 34 -> 35: call facts carry what the callee's written path refers to, and
+/// mark calls of local bindings (issues #667, #656). A cache written before
+/// would resolve calls without them and keep the same-named wrong callees.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 34;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 35;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

@@ -50,7 +50,10 @@ use crate::ir::{
 };
 use crate::languages::rust::is_impl_target_kind;
 
+mod callee_owner;
 pub mod incremental;
+
+pub use callee_owner::{PathBinding, SelfForm};
 
 /// A callable definition exported by a per-file extractor for repo-wide
 /// resolution.
@@ -77,6 +80,17 @@ pub struct DefinitionFact {
     /// never invoke a trait method). Defaults to `false`.
     #[serde(default)]
     pub is_trait_method: bool,
+    /// True for a method written in an `impl Trait for Type` block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_trait_impl: bool,
+    /// For a method, what the `impl` header's type path refers to; `None` when
+    /// the file does not decide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_path: Option<PathBinding>,
+    /// How the method takes `self`; `None` for an associated function and for
+    /// a typed receiver (`self: Box<Self>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_form: Option<SelfForm>,
     /// Repo-relative path of the defining file.
     pub repo_relative_path: String,
 }
@@ -239,8 +253,38 @@ pub struct CallSiteFact {
     /// with `None` (today's method fan-out, unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_trait: Option<String>,
+    /// What the path that names the callee refers to (issue #667): the
+    /// imported function of a bare call, the type or module before the last
+    /// segment of a path call, the `impl` type of a `self` call, the type in
+    /// `receiver_type`. `None` when
+    /// the file does not decide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee_path: Option<PathBinding>,
+    /// How the caller holds the receiver: `self` in a `self.method()` call, or
+    /// the binding that `receiver_type` types.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_form: Option<SelfForm>,
+    /// True when a bare call names a parameter, `let` or pattern binding
+    /// (issue #656). Its callee is a value, never a graph symbol, so the site
+    /// yields no edge; the fact stays so that both same-file passes know not to
+    /// match it by name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub calls_local_binding: bool,
     /// Source span of the call expression.
     pub span: SourceSpan,
+}
+
+impl CallSiteFact {
+    /// Whether the per-file textual pass must leave this call's (caller, name)
+    /// pair to the repo-wide pass, because matching it by name alone is wrong:
+    /// a trait dispatch (issue #267), a call of a local binding (issue #656),
+    /// or a bare call of a function imported from outside the repository.
+    pub(crate) fn suppresses_textual_edge(&self) -> bool {
+        self.dispatch_trait.is_some()
+            || self.calls_local_binding
+            || (self.call_kind == CallKind::Direct
+                && self.callee_path == Some(PathBinding::External))
+    }
 }
 
 /// A syntactic struct-literal construction site `Type { … }` found inside a
@@ -1869,9 +1913,9 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-/// Per-body set of simple callee names with a trait-dispatch call site
-/// (issue #267). The per-file textual pass suppresses its own CALLS edge for
-/// these names (the repo-wide pass owns dispatch pairs now, same-file
+/// Per-body set of simple callee names whose textual match is suppressed
+/// ([`CallSiteFact::suppresses_textual_edge`]). The per-file textual pass suppresses its own CALLS edge for
+/// these names (the repo-wide pass owns those pairs, same-file
 /// included), so the cross-file pass must emit the same-file pairs it would
 /// otherwise skip — for the dispatch sites AND for any static site in the same
 /// body that the textual pass no longer covers. Rebuilt from facts alone so
@@ -1880,7 +1924,7 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
 fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>> {
     let mut suppressed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for call in &facts.call_sites {
-        if call.dispatch_trait.is_some()
+        if call.suppresses_textual_edge()
             && let Some(simple_name) = call.callee_segments.last()
         {
             suppressed
@@ -2110,6 +2154,9 @@ fn resolve_file_calls(
         let Some(simple_name) = call.callee_segments.last() else {
             continue;
         };
+        if call.calls_local_binding {
+            continue;
+        }
         // Lexically-scoped block-local recall (issue #422): an in-scope
         // block-local def shadows the flat pool for this call — a bare call in
         // the enclosing body binds the block-local, never a same-named
@@ -2428,6 +2475,9 @@ pub fn cross_file_route_records(
                 CallKind::Path
             };
             let synthetic = CallSiteFact {
+                callee_path: None,
+                self_form: None,
+                calls_local_binding: false,
                 caller_id: site.owner_id.clone(),
                 caller_name: site.owner_name.clone(),
                 callee_display: site.handler_display.clone(),
@@ -3163,6 +3213,22 @@ fn use_path_first_segment_is_extern_prelude(path: &str) -> bool {
         path.split("::").next().unwrap_or(path),
         "std" | "core" | "alloc" | "proc_macro" | "test"
     )
+}
+
+/// What a path refers to where a `use` item, or a multi-segment path in code,
+/// writes it in `module_names`. `None` for a `super::` chain that leaves the
+/// crate.
+pub(crate) fn bind_import_path(path: &str, module_names: &[String]) -> Option<PathBinding> {
+    if use_path_is_in_repo_rooted(path) {
+        return normalize_absolute_trait_path(path, module_names).map(PathBinding::InCrate);
+    }
+    // `::std::mem` starts at the crate list, like `std::mem`.
+    let path = path.trim_start_matches("::");
+    Some(if use_path_first_segment_is_extern_prelude(path) {
+        PathBinding::External
+    } else {
+        PathBinding::Named(path.to_owned())
+    })
 }
 
 /// Normalizes an absolute `crate::`/`self::`/`super::` trait path to the
@@ -4080,8 +4146,10 @@ impl<'facts> DefinitionIndex<'facts> {
     /// Reports whether the call site's syntax pins its lone in-repo
     /// `candidate` as the callee.
     ///
-    /// `Direct` and `Path` calls name the callee itself. A `self.m()` call is
-    /// narrowed to its enclosing owner. A `Method` call on another receiver
+    /// A `Direct` call names the callee itself, unless its import leads to an
+    /// unknown crate. `Path` and `self.m()` calls name the callee's owner,
+    /// which must be the candidate's
+    /// ([`owner_pins_callee`](Self::owner_pins_callee)). A `Method` call on another receiver
     /// pins its callee only when the receiver is provably typed: trait-typed
     /// through `dyn` or a bound (issue #267), a unique local non-trait type
     /// (issue #441), or a unique local trait named as a type whose own method
@@ -4096,8 +4164,12 @@ impl<'facts> DefinitionIndex<'facts> {
         caller_crate_root: &str,
     ) -> bool {
         match call.call_kind {
-            CallKind::Direct | CallKind::Path => true,
-            CallKind::SelfMethod => call.receiver_owner.is_some(),
+            CallKind::Direct => self.import_pins_callee(call, candidate, caller_crate_root),
+            CallKind::Path => self.owner_pins_callee(call, candidate, caller_crate_root),
+            CallKind::SelfMethod => {
+                call.receiver_owner.is_some()
+                    && self.owner_pins_callee(call, candidate, caller_crate_root)
+            }
             CallKind::Method => {
                 if call.dispatch_trait.is_some() {
                     return true;
@@ -4109,7 +4181,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     .resolve_receiver_type_owner(caller_crate_root, receiver_type)
                     .is_some()
                 {
-                    return true;
+                    return self.owner_pins_callee(call, candidate, caller_crate_root);
                 }
                 self.resolve_dispatch_trait(caller_crate_root, receiver_type)
                     .is_some_and(|trait_name| {
@@ -4149,6 +4221,11 @@ impl<'facts> DefinitionIndex<'facts> {
         simple_name: &str,
         caller_crate_root: &str,
     ) -> Vec<&'facts DefinitionFact> {
+        if call.call_kind == CallKind::Direct
+            && let Some(functions) = self.imported_functions(call, caller_crate_root)
+        {
+            return functions;
+        }
         self.note_read(|| incremental::ReadKey::Pool(simple_name.to_owned()));
         let Some(pool) = self.by_simple_name.get(simple_name) else {
             return Vec::new();
@@ -4193,6 +4270,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     && let Some(owner) =
                         self.resolve_receiver_type_owner(caller_crate_root, receiver_type)
                 {
+                    let methods = self.retain_callee_owner(call, caller_crate_root, methods);
                     return self.narrow_methods_to_owner(
                         &owner,
                         methods,
@@ -4229,6 +4307,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     // owner `T` narrows to `T::read` only; an unrelated `U::read`
                     // (`[.., "U", "read"]`) fails the `[T, read]` suffix.
                     Some(owner) => {
+                        let methods = self.retain_callee_owner(call, caller_crate_root, methods);
                         self.narrow_methods_to_owner(owner, methods, simple_name, caller_crate_root)
                     }
                     // A `self` call with no resolvable owner cannot be narrowed;
@@ -4246,6 +4325,9 @@ impl<'facts> DefinitionIndex<'facts> {
                         .copied()
                         .filter(|definition| is_free_function(definition))
                         .collect();
+                }
+                if Self::names_external_module(call) {
+                    return Vec::new();
                 }
                 // Determine WHICH crate's definitions this qualified path may
                 // bind, and the crate-relative segments to suffix-match, from
@@ -4277,14 +4359,16 @@ impl<'facts> DefinitionIndex<'facts> {
                 };
                 // `target_root == None` is the legacy repo-wide match (no crate
                 // confinement); `Some(root)` confines to that crate root.
-                pool.iter()
+                let named = pool
+                    .iter()
                     .copied()
                     .filter(|definition| {
                         target_root
                             .is_none_or(|root| self.definition_crate_root(definition) == *root)
                             && segments_end_with(&definition.match_segments, segments)
                     })
-                    .collect()
+                    .collect();
+                self.retain_callee_owner(call, caller_crate_root, named)
             }
         }
     }
@@ -4327,6 +4411,9 @@ mod tests {
 
     fn definition(id: &str, kind: &str, path: &str, segments: &[&str]) -> DefinitionFact {
         DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             id: id.to_owned(),
             qualified_name: segments.join("::"),
             simple_name: segments.last().expect("segments").to_owned().to_owned(),
@@ -4346,6 +4433,9 @@ mod tests {
     /// trait name as the owner segment (e.g. `["a", "Device", "read"]`).
     fn trait_method_definition(id: &str, path: &str, segments: &[&str]) -> DefinitionFact {
         DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             is_trait_method: true,
             ..definition(id, "function", path, segments)
         }
@@ -4376,6 +4466,9 @@ mod tests {
         span: SourceSpan,
     ) -> CallSiteFact {
         CallSiteFact {
+            callee_path: None,
+            self_form: None,
+            calls_local_binding: false,
             caller_id: caller_id.to_owned(),
             caller_name: caller_id.to_owned(),
             callee_display: display.to_owned(),
