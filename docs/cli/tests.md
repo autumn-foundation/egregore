@@ -106,6 +106,21 @@ human view; its exact format is unstable by contract.
 | 1 | Malformed handle, invalid `--max-depth`, ambiguous symbol name, unsupported (non-symbol) handle, or unsupported combination; machine-readable JSON on stderr. |
 | 2 | Handle resolves to no live record (`no_match` / `stale_handle`), or `--at`/`--as-of` names no resolvable commit; machine-readable envelope on stdout. |
 
+## Sidecar index (`--graph`)
+
+Over a plain `eg scan` graph with a valid `<graph>.idx` ([index.md](index.md)),
+the unscoped current-state query (no `--repo`, `--at` or `--as-of`) reads the
+same targeted record set as
+[`transitive-callers`](transitive-callers.md#sidecar-index---graph): the
+handle's closure, every node whose path is the handle, and the handle's whole
+inbound `CALLS`/`REFERENCES` reach, which contains the inbound `CALLS` reach
+this lane walks. The read grows with the answer, not with the graph, and
+`--max-depth` does not shrink it (the lane counts the frontier past the bound
+for `truncation`). A miss, a task-shaped handle and a resolution error read
+the whole file, and so does a history graph. The answer is byte-identical
+either way (`tests/integration/graph_index.rs`,
+`scripts/perf/covering-tests-callgrind.sh`).
+
 ## Daemon verb
 
 The equivalent daemon verb is `tests_for_symbol`

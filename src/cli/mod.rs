@@ -11651,6 +11651,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     load_records_from_db_history_readonly(dir)?
                 }
                 (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                // Sidecar-index fast path (issue #447), as `transitive-callers`
+                // takes it: the plain current-state, unscoped query reads the
+                // handle's inbound reach; `--repo`/`--at`/`--as-of` stay cold.
+                (Some(graph_path), None) if repo.is_none() && at.is_none() && as_of.is_none() => {
+                    load_covering_tests_records_from_jsonl(graph_path, &handle)?
+                }
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
