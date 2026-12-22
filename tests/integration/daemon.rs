@@ -1546,6 +1546,14 @@ fn share_repeated_ids(graph: &str) -> String {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("record should parse"))
         .collect();
+    // A scan orders records by ID, which varies with the temp dir. The old scan
+    // kept the copies of one ID in source order.
+    records.sort_by_key(|record| {
+        (
+            record["record_type"] == "edge",
+            record["span"]["start_line"].as_u64(),
+        )
+    });
     let mut first_ids = std::collections::BTreeMap::<String, String>::new();
     let mut shared = std::collections::BTreeMap::<String, String>::new();
     for record in &mut records {
