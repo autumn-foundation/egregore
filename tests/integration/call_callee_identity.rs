@@ -292,6 +292,23 @@ fn macro_call_of_a_function_survives_a_local_of_the_same_name() {
 }
 
 #[test]
+fn reexport_of_an_unknown_crate_is_not_a_certain_callee() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/api.rs", "pub use vendor::read as exported;\n"),
+        ("src/other.rs", "pub fn read() {}\n"),
+        (
+            "src/user.rs",
+            "use crate::api::exported as invoke;\n\npub fn go() {\n    invoke();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "other::read"), Some("ambiguous"));
+}
+
+#[test]
 fn receiver_type_is_read_where_the_binding_is_declared() {
     let scan = scan(&[
         ("src/lib.rs", "pub mod a;\npub mod b;\npub mod user;\n"),

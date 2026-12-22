@@ -324,6 +324,28 @@ impl<'facts> DefinitionIndex<'facts> {
         ))
     }
 
+    /// The path that `binding` names and the crate it starts in, seen from
+    /// `crate_root`. The crate is `None` when the path starts at a child module
+    /// or at a crate that the facts do not name. `None` outside the repository.
+    fn path_and_root<'path>(
+        &'path self,
+        binding: &'path PathBinding,
+        crate_root: &'path str,
+    ) -> Option<(&'path str, Option<&'path str>)> {
+        match binding {
+            PathBinding::External => None,
+            PathBinding::InCrate(path) => Some((path, Some(crate_root))),
+            PathBinding::Named(path) => Some(
+                path.split_once("::")
+                    .and_then(|(head, rest)| {
+                        self.workspace_crate_root(head)
+                            .map(|root| (rest, Some(root)))
+                    })
+                    .unwrap_or((path, None)),
+            ),
+        }
+    }
+
     /// The free functions at `binding`, seen from `crate_root`: the definition
     /// at that path, else what a re-export at that path names, else every
     /// function with the path's simple name (a glob re-export or a macro can
@@ -334,15 +356,8 @@ impl<'facts> DefinitionIndex<'facts> {
         crate_root: &str,
         hops: usize,
     ) -> Vec<&'facts DefinitionFact> {
-        let (path, root) = match binding {
-            PathBinding::External => return Vec::new(),
-            PathBinding::InCrate(path) => (path.as_str(), Some(crate_root)),
-            PathBinding::Named(path) => match path.split_once("::") {
-                Some((head, rest)) => self
-                    .workspace_crate_root(head)
-                    .map_or((path.as_str(), None), |root| (rest, Some(root))),
-                None => (path.as_str(), None),
-            },
+        let Some((path, root)) = self.path_and_root(binding, crate_root) else {
+            return Vec::new();
         };
         let leaf = qualified_leaf(path);
         self.note_read(|| incremental::ReadKey::Pool(leaf.to_owned()));
@@ -384,7 +399,8 @@ impl<'facts> DefinitionIndex<'facts> {
 
     /// The imports that bind the name at `path`. `root` is the crate that
     /// `path` starts in, or `None` when `path` starts at a child module or at
-    /// a crate name that the facts do not hold.
+    /// a crate name that the facts do not hold. In an auxiliary target that
+    /// name is read as the package's own library ([`own_library_root`]).
     fn reexports_at(
         &self,
         path: &str,
@@ -404,7 +420,9 @@ impl<'facts> DefinitionIndex<'facts> {
                     || {
                         (import_root == crate_root
                             && (import.path == path || import.path.ends_with(&format!("::{path}"))))
-                            || (*import_root == library && after_head == Some(import.path.as_str()))
+                            || (library != crate_root
+                                && *import_root == library
+                                && after_head == Some(import.path.as_str()))
                     },
                     |root| import_root == root && import.path == path,
                 )
@@ -422,18 +440,40 @@ impl<'facts> DefinitionIndex<'facts> {
         candidate: &DefinitionFact,
         caller_crate_root: &str,
     ) -> bool {
-        let Some(PathBinding::Named(path)) = &call.callee_path else {
-            return true;
+        call.callee_path.as_ref().is_none_or(|binding| {
+            self.binding_pins(binding, candidate, caller_crate_root, MAX_REEXPORT_HOPS)
+        })
+    }
+
+    /// [`Self::import_pins_callee`] for `binding` seen from `crate_root`. It
+    /// follows the re-exports that [`Self::functions_at`] follows, so an
+    /// unknown crate behind one stays unknown.
+    fn binding_pins(
+        &self,
+        binding: &PathBinding,
+        candidate: &DefinitionFact,
+        crate_root: &str,
+        hops: usize,
+    ) -> bool {
+        let Some((path, root)) = self.path_and_root(binding, crate_root) else {
+            return false;
         };
         let segments: Vec<&str> = path.split("::").collect();
-        segments_end_with(&candidate.match_segments, &segments)
-            || self.workspace_crate_root(segments[0]).is_some()
-            || {
-                let library = own_library_root(caller_crate_root);
-                self.definition_crate_root(candidate) == library
-                    && (library != caller_crate_root
-                        || own_module_holds(path, &candidate.match_segments.join("::")))
-            }
+        if segments_end_with(&candidate.match_segments, &segments) {
+            return true;
+        }
+        let reexports = self.reexports_at(path, root, crate_root);
+        if hops > 0 && !reexports.is_empty() {
+            return reexports.iter().any(|(import_root, import)| {
+                self.binding_pins(&import.target, candidate, import_root, hops - 1)
+            });
+        }
+        root.is_some() || {
+            let library = own_library_root(crate_root);
+            self.definition_crate_root(candidate) == library
+                && (library != crate_root
+                    || own_module_holds(path, &candidate.match_segments.join("::")))
+        }
     }
 
     /// Whether a path call starts at a module imported from outside the
