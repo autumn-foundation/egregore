@@ -4641,8 +4641,12 @@ fn pattern_attribute_has_adjacent_comment(pattern: Node<'_>, attribute: Node<'_>
     // The nearest non-blanked neighbour on each side, as for a real sibling.
     let mut previous = None;
     let mut next = None;
-    let mut cursor = pattern.walk();
-    for child in pattern.children(&mut cursor) {
+    // The attribute can sit in a pattern nested in this one.
+    let innermost = pattern
+        .descendant_for_byte_range(attribute.start_byte(), attribute.end_byte())
+        .unwrap_or(pattern);
+    let mut cursor = innermost.walk();
+    for child in innermost.children(&mut cursor) {
         if child.end_byte() <= attribute.start_byte() {
             previous = Some(child);
         } else if child.start_byte() >= attribute.end_byte() {
@@ -7193,6 +7197,27 @@ mod tests {
         assert_eq!(facts.lints, ["unused_variables"]);
         assert!(facts.has_justification);
         assert_eq!(span.start_line, 9);
+    }
+
+    #[test]
+    fn nested_struct_pattern_suppressions_keep_their_own_comments() {
+        let graph = extract_records(
+            "fn f(o: O) {\n    let O {\n        inner: I {\n            \
+             // Used on Windows only.\n            #[allow(unused_variables)]\n            a,\n\n            \
+             #[allow(dead_code)]\n            b,\n        },\n    } = o;\n}\n",
+        );
+        let found: Vec<_> = graph
+            .records()
+            .iter()
+            .filter_map(|r| match r {
+                GraphRecord::Node {
+                    lint_suppression: Some(facts),
+                    ..
+                } => Some((facts.lints[0].as_str(), facts.has_justification)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, [("unused_variables", true), ("dead_code", false)]);
     }
 
     #[test]
