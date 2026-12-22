@@ -11585,6 +11585,21 @@ fn owner_through_retired_parents<'a>(
 
 // ── Verb handler: symbol_at_commit ────────────────────────────────────────────
 
+/// Whether `repo` owns the node, or an endpoint of the edge.
+fn record_touches_repository(
+    record: &GraphRecord,
+    repo: &str,
+    index: &graph_query::RepositoryIndex,
+) -> bool {
+    match record {
+        GraphRecord::Node { id, .. } => index.owner_of(id) == Some(repo),
+        GraphRecord::Edge { source, target, .. } => {
+            index.owner_of(source) == Some(repo) || index.owner_of(target) == Some(repo)
+        }
+        GraphRecord::Tombstone { .. } => false,
+    }
+}
+
 fn handle_verb_symbol_at_commit(
     request_id: &str,
     params: &serde_json::Value,
@@ -11629,17 +11644,9 @@ fn handle_verb_symbol_at_commit(
         .iter()
         .filter(|r| record_id_matches_domain(r.id(), domain))
         .filter(|r| {
-            let Some(repo) = selected_repo.as_deref() else {
-                return true;
-            };
-            match r {
-                GraphRecord::Node { id, .. } => repo_index.owner_of(id) == Some(repo),
-                GraphRecord::Edge { source, target, .. } => {
-                    repo_index.owner_of(source) == Some(repo)
-                        || repo_index.owner_of(target) == Some(repo)
-                }
-                GraphRecord::Tombstone { .. } => false,
-            }
+            selected_repo
+                .as_deref()
+                .is_none_or(|repo| record_touches_repository(r, repo, repo_index))
         })
         .filter_map(|r| match r {
             GraphRecord::Node {
@@ -11704,6 +11711,11 @@ fn handle_verb_symbol_at_commit(
         .take(limit)
         .collect::<Vec<_>>();
     attach_repository_fields(&mut result_records, repo_index);
+
+    // The rebuild above can cross the deadline on a large history.
+    if let Err(e) = check_query_budget(started, budget) {
+        return HttpResponse::error_with_id(request_id, e);
+    }
 
     HttpResponse::success(
         Some(request_id),

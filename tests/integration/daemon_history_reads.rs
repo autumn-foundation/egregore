@@ -11,15 +11,16 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-use aletheia_egregore::daemon::DaemonClient;
+use aletheia_egregore::daemon::{DaemonClient, DaemonQueryRejection};
 use assert_cmd::Command;
 use serde_json::{Value, json};
 
 use crate::{
     history_head_view::{Fixture, fixture, git},
-    mcp_symbol_at::{RunningDaemon, start_daemon},
+    mcp_symbol_at::{RunningDaemon, start_daemon, start_daemon_with_env},
 };
 
 struct Served {
@@ -44,6 +45,10 @@ fn utf8(path: &Path) -> &str {
 
 /// Ingests the fixture history, runs `prepare` on the store, then serves it.
 fn serve(prepare: impl FnOnce(&Fixture, &Path)) -> Served {
+    serve_with_env(&[], prepare)
+}
+
+fn serve_with_env(envs: &[(&str, &str)], prepare: impl FnOnce(&Fixture, &Path)) -> Served {
     let fx = fixture();
     let data_dir = fx.root.join("store");
     let ingest = eg(&[
@@ -57,7 +62,7 @@ fn serve(prepare: impl FnOnce(&Fixture, &Path)) -> Served {
     ]);
     assert!(ingest.status.success(), "ingest failed: {ingest:?}");
     prepare(&fx, &data_dir);
-    let daemon = start_daemon(&data_dir);
+    let daemon = start_daemon_with_env(&data_dir, envs);
     let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client");
     Served {
         fx,
@@ -422,4 +427,59 @@ fn clone_classes_hold_only_the_code_at_head() {
         "{report}"
     );
     assert_eq!(paths.len(), 2, "one version per symbol: {report}");
+}
+
+#[test]
+fn a_rebuild_that_outlasts_the_budget_is_a_query_timeout() {
+    const DELAY_MS: u64 = 900;
+    const BUDGET_MS: u64 = 600;
+    let served = serve_with_env(
+        &[(
+            "EGREGORE_TEST_PARTIAL_REBUILD_DELAY_MS",
+            &DELAY_MS.to_string(),
+        )],
+        |_, _| {},
+    );
+    // Fills the kept read, so the timed requests below only rebuild.
+    let user = served.verb("symbol_by_name", &json!({ "name": "user" }));
+    let head = served.commits().pop().expect("a head commit");
+    let instant = json!({ "valid_time": "2027-01-01T00:00:00Z" });
+    for (verb, params, as_of) in [
+        (
+            "symbol_at_commit",
+            json!({ "name": "user", "commit": head }),
+            None,
+        ),
+        (
+            "resolve_record",
+            json!({ "record_id": user["records"][0]["record_id"], "at": head }),
+            None,
+        ),
+        (
+            "symbol_by_name",
+            json!({ "name": "user", "all_history": true }),
+            None,
+        ),
+        ("symbol_by_name", json!({ "name": "user" }), Some(&instant)),
+        (
+            "file_defines",
+            json!({ "repo_relative_path": "src/lib.rs" }),
+            Some(&instant),
+        ),
+    ] {
+        let start = Instant::now();
+        let error = served
+            .client
+            .query_verb_raw_with_budget(verb, &params, as_of, Some(BUDGET_MS))
+            .expect_err("the rebuild outlasts the budget");
+        // A timeout before the rebuild would come back sooner than its delay.
+        assert!(
+            start.elapsed() >= Duration::from_millis(DELAY_MS),
+            "{verb} {params} never reached the rebuild"
+        );
+        let rejection = error
+            .downcast_ref::<DaemonQueryRejection>()
+            .unwrap_or_else(|| panic!("{verb} {params}: {error:#}"));
+        assert_eq!(rejection.code, "query_timeout", "{verb} {params}");
+    }
 }

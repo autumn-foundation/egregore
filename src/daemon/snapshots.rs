@@ -102,6 +102,16 @@ impl StoredRecords {
         &self,
         wanted: impl Fn(&GraphRecord) -> bool,
     ) -> Vec<GraphRecord> {
+        // Test hook, compiled out of release binaries: makes the rebuild slow
+        // so a test can prove that each verb checks its deadline after it
+        // (`a_rebuild_that_outlasts_the_budget_is_a_query_timeout`).
+        #[cfg(debug_assertions)]
+        if let Some(delay) = std::env::var("EGREGORE_TEST_PARTIAL_REBUILD_DELAY_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         self.history().map_or_else(
             || self.records.iter().filter(|r| wanted(r)).cloned().collect(),
             |history| history.rebuild(&self.records, &HistoryView::EveryCommit, &wanted),
