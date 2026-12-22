@@ -30,11 +30,15 @@ cannot mutate the working tree.
 # Replay history into a temporal JSONL graph (reads Git objects only)
 eg scan-history . --out history.graph.jsonl
 
-# Import GitHub state into the same store (offline afterwards)
-eg import github --data-dir .egregore --repo acme/widget ...
+# Import GitHub state as a JSONL handoff (the only networked step)
+eg import github acme/widget --out github.graph.jsonl
+
+# Load both into one store (offline from here on)
+eg ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+eg ingest github.graph.jsonl --adapter embedded --data-dir .egregore
 
 # Which commit introduced this symbol, and which PR merged as that commit?
-eg query origin parse_header --graph history.graph.jsonl
+eg query origin parse_header --data-dir .egregore
 ```
 
 ## Output contract

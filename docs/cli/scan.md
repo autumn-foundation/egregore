@@ -185,7 +185,7 @@ per-extension skip groups use a sorted map, so their order is stable (#135 AC5).
 
 The auto-stamped scan `valid_time`/`transaction_time` is at **seconds**
 precision. When an exported JSONL (`eg export`) holds multiple `ScanCoverage`
-versions for the same repository, `eg inspect --graph` picks the current one by
+versions for the same repository, `eg inspect <GRAPH>` picks the current one by
 `valid_time` instant, then — on a same-UTC-second tie — by the record's
 full-precision `coverage_generation` instant (a nanosecond RFC 3339 timestamp
 captured at scan time; non-identity, additive per schema-versioning §2), so the
