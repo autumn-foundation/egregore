@@ -8,11 +8,12 @@ use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 pub(super) enum BodyStep {
     /// The commit changed the body, or introduced the symbol.
     Changed,
-    /// Every parent snapshot found has the same body.
+    /// Every parent commit is indexed, and every parent snapshot found has the
+    /// same body.
     Unchanged,
-    /// No parent snapshot was found and a parent commit is not in the
+    /// No parent snapshot found differs, and a parent commit is not in the
     /// indexed history (a `--max-commits` / `--commits-since` window, or a
-    /// windowed `scan-history`): the symbol may be older than this commit.
+    /// windowed `scan-history`): the commit may or may not be a change.
     Unknown,
 }
 
@@ -31,10 +32,10 @@ pub(super) fn body_step<'a>(
             return BodyStep::Changed;
         }
     }
-    if saw_parent_snapshot {
-        BodyStep::Unchanged
-    } else if parents.iter().any(|parent| !indexed(parent)) {
+    if parents.iter().any(|parent| !indexed(parent)) {
         BodyStep::Unknown
+    } else if saw_parent_snapshot {
+        BodyStep::Unchanged
     } else {
         BodyStep::Changed
     }

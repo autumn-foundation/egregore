@@ -405,6 +405,61 @@ fn windows_never_contradict_the_full_history() {
     assert!(bounded > 0, "some window bounds a change");
 }
 
+/// A merge that agrees with its newer parent may still differ from the older
+/// one the window left out (Codex review on PR 694).
+#[test]
+fn a_merge_with_a_parent_outside_the_window_may_be_the_last_change() {
+    let repo = Repo::new();
+    repo.commit(&[("src/a.rs", ONE)], 1);
+    repo.git(&["checkout", "-q", "-b", "side"], 1);
+    repo.commit(&[("src/c.rs", "pub fn gamma() {}\n")], 2);
+    repo.git(&["checkout", "-q", "trunk"], 2);
+    repo.commit(&[("src/a.rs", &ONE.replace('1', "9"))], 4);
+    repo.git(&["merge", "-q", "--no-ff", "-m", "m", "side"], 6);
+    let merge = repo.head();
+    repo.commit(&[("src/d.rs", "pub fn delta() {}\n")], 7);
+    let graph = repo.scan("scan-history", &[]);
+
+    let (_, full) = query(&graph, &["recency"]);
+    let truth = recency_row(&full[0], "a::alpha");
+    assert_eq!(truth["last_change_commit"], merge.as_str(), "{truth}");
+    // The window holds the merge and its trunk parent, not its side parent.
+    let (_, answers) = query(&graph, &["recency", "--max-commits", "3"]);
+    let row = recency_row(&answers[0], "a::alpha");
+    assert_eq!(
+        row["last_change_at_or_before_commit"],
+        merge.as_str(),
+        "{row}"
+    );
+    assert_eq!(row["dormancy_days"], truth["dormancy_days"], "{row}");
+}
+
+/// The mirror case for `who`: a merge that differs from the parent the window
+/// kept may have taken its version from the one it left out.
+#[test]
+fn who_does_not_blame_a_merge_whose_other_parent_is_outside_the_window() {
+    let repo = Repo::new();
+    repo.commit(&[("src/a.rs", ONE)], 1);
+    repo.git(&["checkout", "-q", "-b", "side"], 1);
+    repo.commit(&[("src/a.rs", &ONE.replace('1', "9"))], 2);
+    let side = repo.head();
+    repo.git(&["checkout", "-q", "trunk"], 2);
+    repo.commit(&[("src/c.rs", "pub fn gamma() {}\n")], 4);
+    repo.git(&["merge", "-q", "--no-ff", "-m", "m", "side"], 6);
+    let merge = repo.head();
+    repo.commit(&[("src/d.rs", "pub fn delta() {}\n")], 7);
+    let graph = repo.scan("scan-history", &[]);
+
+    let (_, full) = query(&graph, &["who", "a::alpha"]);
+    assert_eq!(full[0]["commit_sha"], side.as_str(), "{full:?}");
+    let (_, answers) = query(&graph, &["who", "a::alpha", "--max-commits", "3"]);
+    assert_eq!(answers[0]["commit_sha"], merge.as_str(), "{answers:?}");
+    assert_eq!(
+        answers[0]["last_change_basis"], "at_or_before_window_start",
+        "{answers:?}"
+    );
+}
+
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn a_store_discloses_the_window_as_a_graph_does() {

@@ -14,7 +14,7 @@ pub struct LastChange<'records> {
     pub symbol: &'records GraphRecord,
     /// The `Commit` node.
     pub commit: &'records GraphRecord,
-    /// The commit changed the symbol's file, but its parent is outside the
+    /// The commit changed the symbol's file, but a parent is outside the
     /// indexed history, so the symbol itself may have last changed earlier.
     pub at_window_start: bool,
 }
@@ -717,16 +717,15 @@ pub fn who_last_changed<'records>(
             } => t.git_parent_commits.as_slice(),
             _ => &[],
         };
-        let compared = parents
-            .iter()
-            .any(|parent| get_symbol_node(parent).is_some());
+        // A parent that is not indexed may hold this very version, which would
+        // make an older commit the last change.
         let parent_outside_history = parents
             .iter()
             .any(|parent| !commit_nodes.contains_key(parent.as_str()));
         LastChange {
             symbol: symbol_node,
             commit,
-            at_window_start: !compared && parent_outside_history,
+            at_window_start: parent_outside_history,
         }
     }))
 }

@@ -62,8 +62,9 @@ A symbol can already be present at a commit whose parent is **not in the
 indexed history**: at the start of a `--max-commits` / `--commits-since` window
 ([history windows](corpus-modes.md#history-windows-and-budgets-adr-0016)), or in
 a graph that `eg scan-history` replayed with a window. That commit may have
-changed the symbol, or only be the first one read. Recency does not guess
-(issue #628). When no known change ranks after such a commit, the row:
+changed the symbol, or only be the first one read. A merge with one parent left
+out is the same, even when the symbol matches the parent that was read. Recency
+does not guess (issue #628). When no known change ranks after such a commit, the row:
 
 - has `last_change_basis: "at_or_before_window_start"`;
 - has `last_change_at_or_before_commit` and
