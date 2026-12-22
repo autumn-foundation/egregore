@@ -1,5 +1,5 @@
 use super::*;
-use crate::history_delta::HistoryView;
+use crate::history_delta::{CommitFilter, CommitSelector, HistoryView, RecordKind, WindowGap};
 
 pub(crate) fn load_query_records(
     graph: Option<&Path>,
@@ -40,6 +40,8 @@ pub(crate) fn load_head_view_records(
     select_history_read(HistoryRead {
         view: HistoryView::Head,
         budget: usize::MAX,
+        window: None,
+        over_budget_advice: "",
     });
     let loaded = load_query_records(graph, data_dir);
     if let Ok(mut selected) = HISTORY_READ.lock() {
@@ -57,7 +59,156 @@ pub(crate) struct HistoryRead {
     /// The most records the rebuild may emit; past it the read is refused
     /// before anything is built ([`HistoryReadOverBudget`]).
     pub budget: usize,
+    /// The window flag to check against the store before the rebuild.
+    pub window: Option<WindowCheck>,
+    /// How to make an over-budget read fit, for its refusal message.
+    pub over_budget_advice: &'static str,
 }
+
+/// A window flag, and what the query needs the window to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowCheck {
+    /// The commits the window keeps.
+    pub commits: CommitFilter,
+    /// The flag that set the window, without its dashes.
+    pub flag: &'static str,
+    /// The flag's value.
+    pub value: String,
+    /// The commits the query names.
+    pub selector: Option<CommitSelector>,
+    /// The query's `--repo` selector, not yet resolved.
+    pub repo: Option<String>,
+    /// Whether the read already rebuilds only the commits the query names,
+    /// so the window flag saves nothing.
+    pub targeted: bool,
+}
+
+impl WindowCheck {
+    /// Refuses the read when `gap` finds stored commits the window leaves out
+    /// and the query needs. `records` must hold every stored `Repository`
+    /// node and tombstone when `--repo` was given. An unknown or ambiguous
+    /// `--repo` passes: the lane reports it.
+    fn run(
+        &self,
+        records: &[GraphRecord],
+        gap: impl FnOnce(
+            &CommitFilter,
+            Option<&CommitSelector>,
+            bool,
+            Option<&str>,
+        ) -> Option<WindowGap>,
+    ) -> Result<()> {
+        let index;
+        let repository = match &self.repo {
+            None => None,
+            Some(selector) => {
+                index = query::RepositoryIndex::build(records);
+                match index.resolve_selector(selector) {
+                    Ok(id) => Some(id),
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        if let Some(gap) = gap(
+            &self.commits,
+            self.selector.as_ref(),
+            self.targeted,
+            repository,
+        ) {
+            return Err(HistoryWindowGap {
+                gap,
+                flag: self.flag,
+                value: self.value.clone(),
+                targeted: self.targeted,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether [`WindowCheck::run`] reads records of `kind` to resolve `--repo`.
+const fn names_a_repository(kind: RecordKind) -> bool {
+    matches!(
+        kind,
+        RecordKind::Node(crate::NodeKind::Repository) | RecordKind::Tombstone
+    )
+}
+
+/// A windowed read refused because its answer would call stored commits
+/// absent (issue #627). Nothing was built; the query dispatch prints
+/// [`Self::envelope`] and exits 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryWindowGap {
+    gap: WindowGap,
+    flag: &'static str,
+    value: String,
+    targeted: bool,
+}
+
+impl HistoryWindowGap {
+    /// The refusal's JSON envelope.
+    pub(crate) fn envelope(&self) -> serde_json::Value {
+        let mut error = serde_json::json!({
+            "code": self.code(),
+            "flag": self.flag,
+            "message": self.to_string(),
+        });
+        match &self.gap {
+            WindowGap::Empty { newest } => error["newest_commit"] = newest.as_str().into(),
+            WindowGap::CommitsOutside(commits) => error["commits"] = commits.as_slice().into(),
+        }
+        serde_json::json!({ "ok": false, "error": error })
+    }
+
+    const fn code(&self) -> &'static str {
+        match self.gap {
+            WindowGap::Empty { .. } => "empty_history_window",
+            WindowGap::CommitsOutside(_) => "commit_outside_history_window",
+        }
+    }
+}
+
+impl std::fmt::Display for HistoryWindowGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::embeddings::sanitized_handle as safe;
+
+        let (code, flag, value) = (self.code(), self.flag, &self.value);
+        match &self.gap {
+            WindowGap::Empty { newest } => write!(
+                f,
+                "{code}: the store has commits, but none is in the --{flag} {value} window; \
+                 the newest is {}",
+                safe(newest)
+            ),
+            WindowGap::CommitsOutside(commits) => {
+                write!(
+                    f,
+                    "{code}: the store has {}",
+                    safe(commits.first().map_or("", String::as_str))
+                )?;
+                if commits.len() > 1 {
+                    write!(
+                        f,
+                        " and {} more commit(s) this query needs",
+                        commits.len() - 1
+                    )?;
+                }
+                write!(f, ", outside the --{flag} {value} window; ")?;
+                if self.targeted {
+                    write!(
+                        f,
+                        "drop --{flag}: this read rebuilds only the commits it names"
+                    )
+                } else {
+                    write!(f, "widen the window or drop --{flag}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for HistoryWindowGap {}
 
 /// The read selected for this command by the query dispatch
 /// ([`select_history_read`]). `None` (any other reader) keeps the
@@ -97,6 +248,8 @@ pub(crate) struct HistoryReadOverBudget {
     pub emitted: usize,
     /// The budget it was checked against.
     pub budget: usize,
+    /// How to make this read fit.
+    pub advice: &'static str,
 }
 
 impl std::fmt::Display for HistoryReadOverBudget {
@@ -104,9 +257,8 @@ impl std::fmt::Display for HistoryReadOverBudget {
         write!(
             f,
             "history_read_over_budget: rebuilding this history read would emit {} records, \
-             over the budget of {}; narrow it with --max-commits <N> or --commits-since \
-             <RFC 3339>, or raise --history-budget",
-            self.emitted, self.budget
+             over the budget of {}; {}",
+            self.emitted, self.budget, self.advice
         )
     }
 }
@@ -118,10 +270,28 @@ fn check_budget(emitted: usize, read: &HistoryRead) -> Result<()> {
         return Err(HistoryReadOverBudget {
             emitted,
             budget: read.budget,
+            advice: read.over_budget_advice,
         }
         .into());
     }
     Ok(())
+}
+
+/// Runs the window check of `read`, if any, over the stored `records`.
+fn check_window(records: &[GraphRecord], read: &HistoryRead) -> Result<()> {
+    read.window.as_ref().map_or(Ok(()), |check| {
+        check.run(records, |window, selector, targeted, repository| {
+            crate::history_delta::window_gap(records, window, selector, targeted, repository)
+        })
+    })
+}
+
+/// The window check of this command's read, for the store reads that load
+/// every stored version whatever the window: they refuse the windows a
+/// `--graph` read refuses.
+#[cfg(feature = "embedded-aletheiadb")]
+fn check_selected_window(records: &[GraphRecord]) -> Result<()> {
+    selected_history_read().map_or(Ok(()), |read| check_window(records, &read))
 }
 
 pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
@@ -228,6 +398,7 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
     let whole = || -> Result<Vec<GraphRecord>> {
         let jsonl = fs::read_to_string(graph).with_context(read_error)?;
         let records = crate::adapters::records_from_jsonl(&jsonl).map_err(parse_error)?;
+        check_window(&records, read)?;
         check_budget(
             crate::history_delta::planned_emission(&records, &read.view),
             read,
@@ -246,10 +417,24 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
     }
     let mut planner = HistoryReadPlanner::default();
     let mut stored = 0usize;
+    let scoped_window = read
+        .window
+        .as_ref()
+        .is_some_and(|check| check.repo.is_some());
+    let mut repositories = Vec::new();
     let mut lines = open()?;
     while let Some((line, number)) = lines.next_record().with_context(read_error)? {
-        planner.push_line(line, number).map_err(parse_error)?;
+        let kind = planner.push_line(line, number).map_err(parse_error)?;
         stored += 1;
+        if scoped_window && names_a_repository(kind) {
+            repositories
+                .push(crate::adapters::record_from_jsonl_line(line, number).map_err(parse_error)?);
+        }
+    }
+    if let Some(check) = &read.window {
+        check.run(&repositories, |window, selector, targeted, repository| {
+            planner.window_gap(window, selector, targeted, repository)
+        })?;
     }
     let Some(plan) = planner.plan(&read.view) else {
         // No delta chain after all, or chains the streaming plan cannot
@@ -286,6 +471,7 @@ fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
         return sink.read_all_records().map_err(read_err);
     };
     let physical = sink.read_all_records_physical().map_err(read_err)?;
+    check_window(&physical, &read)?;
     check_budget(
         crate::history_delta::planned_emission(&physical, &read.view),
         &read,
@@ -820,8 +1006,11 @@ pub(crate) fn load_records_from_db_log_retained(data_dir: &Path) -> Result<Vec<G
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records_log_retained()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records_log_retained()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        check_selected_window(&records)?;
+        Ok(records)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
@@ -887,8 +1076,11 @@ pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphR
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records_including_superseded()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records_including_superseded()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        check_selected_window(&records)?;
+        Ok(records)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
@@ -935,8 +1127,11 @@ pub(crate) fn load_records_from_db_history_log_retained(
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records_including_superseded_log_retained()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records_including_superseded_log_retained()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        check_selected_window(&records)?;
+        Ok(records)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {

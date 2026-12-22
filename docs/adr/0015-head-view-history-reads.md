@@ -68,7 +68,9 @@ fields a plan reads: `record_type`, `id`, `kind` or `label`, `domain`,
 `source`, `target`, `deleted_id`, `temporal` and `history_delta`. A fault
 there fails the read with the error and line number of a whole-file read
 (`HistoryReadPlanner::push_line` decodes such a line whole, for its error).
-The second pass checks every field of the lines it keeps.
+The second pass checks every field of the lines it keeps. A window scoped with
+`--repo` also reads `Repository` nodes and tombstones whole, to resolve the
+name.
 
 So a mistyped or missing field that no plan reads (a `summary`, a `span`), on
 a line the view drops, does not fail the read. `eg validate` is the complete

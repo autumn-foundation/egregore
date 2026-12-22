@@ -153,11 +153,34 @@ A read that is not the head view rebuilds only what it needs:
   `history_window_not_applicable`; both flags at once with
   `conflicting_history_window`; a malformed value with
   `invalid_history_window` (exit 2).
+- A window never hides a commit the query names (issue #627). When `--at`,
+  `--as-of` or a `base..head` range needs a stored commit the window leaves
+  out, the read is refused with exit 2 and
+  `{"ok":false,"error":{"code":"commit_outside_history_window","flag":"max-commits","commits":["<sha>"],"message":"…"}}`;
+  `commits` lists the full SHAs. When the window holds every named commit, a
+  lane that reads only those commits (`symbol`, `file`, `deps`, `deltas` and
+  the other lanes in the first bullet) answers exactly as without the flag, so
+  the flag does not make such a read smaller. `coupling`, `ownership`,
+  `origin`, `who`, `diagram`, `resolve`, `bench` and `changes` still answer
+  about the window. A commit the store does not have stays the lane's own
+  `no_match` / `missing_commit`.
+- A window that holds none of the store's commits is refused with exit 2 and
+  `{"ok":false,"error":{"code":"empty_history_window","flag":"commits-since","newest_commit":"<sha>","message":"…"}}`,
+  not reported as a store with no history. With `--repo`, both checks look at
+  that repository only. Without it, a window that is empty for one repository
+  and not for another is not refused. For `--as-of`, a lane that reads only the
+  commits it names is then answered when one repository's commit is in the
+  window; `coupling` and the other lanes that answer about the window are
+  refused if any repository's commit is outside it. Pass `--repo` to settle it.
+- Some `--data-dir` reads load every stored version (`since`, `log-deltas`,
+  `error-context`, and a pinned lane such as `deps --at`). They refuse the same
+  windows, but a window they accept does not narrow them.
 - Before rebuilding, the read counts the records it would emit. Past
   `--history-budget` (default 1,000,000, about 9 GB) it is refused with exit 2
   and `{"ok":false,"error":{"code":"history_read_over_budget","emitted":N,"budget":B,…}}`;
-  narrow it with a window or raise the budget. The head view is never
-  budgeted.
+  the message says what makes that read smaller (a window for a history lane, a
+  shorter range for `deltas`, `--at <sha>` for `--as-of`), or raise the budget.
+  The head view is never budgeted.
 
 ```powershell
 eg query churn --graph history.jsonl --max-commits 50

@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use super::*;
 
 #[cfg(feature = "embedded-aletheiadb")]
+use crate::adapters::{StoredRecordRepairReport, StoredRecordScan};
+#[cfg(feature = "embedded-aletheiadb")]
 use crate::repair::{PreflightReport, RepairOptions, RepairSessionReport};
 
 /// Handles `eg repair preflight` and `eg repair run`.
@@ -29,6 +31,7 @@ pub(crate) fn repair_cmd(action: RepairCliAction) -> Result<()> {
             dry_run,
             quarantine,
             receipts,
+            records,
             format,
             transaction_time,
         } => {
@@ -40,6 +43,7 @@ pub(crate) fn repair_cmd(action: RepairCliAction) -> Result<()> {
                     quarantine,
                     transaction_time,
                     receipts,
+                    records,
                 },
             )?;
             match format {
@@ -151,6 +155,9 @@ fn render_run_text(report: &RepairSessionReport) -> String {
             );
         }
     }
+    if let Some(records) = &report.stored_record_report {
+        render_stored_records(&mut out, records);
+    }
     if !report.refusal_reasons.is_empty() {
         let _ = writeln!(
             out,
@@ -159,6 +166,40 @@ fn render_run_text(report: &RepairSessionReport) -> String {
         );
     }
     out
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn render_stored_records(out: &mut String, report: &StoredRecordRepairReport) {
+    let mut summary = |name: &str, scan: &StoredRecordScan| {
+        let _ = writeln!(
+            out,
+            "  {name}: {} nodes, {} edges scanned, {} undecodable, {} attached edges, \
+             {} unknown versions, {} foreign",
+            scan.scanned_nodes,
+            scan.scanned_edges,
+            scan.undecodable.len(),
+            scan.attached_edges,
+            scan.unknown_versions,
+            scan.foreign_entities
+        );
+    };
+    summary("stored_records", &report.scan);
+    if let Some(post_scan) = &report.post_scan {
+        summary("stored_records_after", post_scan);
+    }
+    for row in &report.scan.undecodable {
+        let _ = writeln!(
+            out,
+            "  undecodable: {} {} record={} domain={} reason={} property={} action={}",
+            enum_str(&row.record_type),
+            row.storage_id,
+            row.record_id.as_deref().unwrap_or("unknown"),
+            row.domain.unwrap_or("unknown"),
+            enum_str(&row.reason),
+            row.property.as_deref().unwrap_or("unknown"),
+            enum_str(&row.action)
+        );
+    }
 }
 
 /// Renders any `#[serde(rename_all = "snake_case")]` unit enum as its stable
