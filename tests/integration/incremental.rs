@@ -3,7 +3,9 @@
 use std::fs;
 
 use aletheia_egregore::incremental::{scan_repository_incremental, scan_repository_incremental_at};
-use aletheia_egregore::{EdgeLabel, GraphRecord, NodeKind, SCHEMA_VERSION, SourceSpan, stable_id};
+use aletheia_egregore::{
+    EdgeLabel, GraphRecord, ImportScope, NodeKind, SCHEMA_VERSION, SourceSpan, stable_id,
+};
 
 #[test]
 fn incremental_reuses_unchanged_files_and_tombstones_removed_files() {
@@ -437,4 +439,39 @@ fn import_target_edge_ids(records: &[GraphRecord]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Issue #659: the scope on an import-target edge follows the source file,
+/// under one edge ID, whether the importer was rebuilt or reused.
+#[test]
+fn incremental_import_scope_follows_the_use_line() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    let src = repo.join("src");
+    fs::create_dir_all(&src).expect("fixture src dir should be created");
+    fs::write(src.join("lib.rs"), "pub mod api;\npub mod user;\n").expect("write");
+    fs::write(src.join("api.rs"), "pub struct Store;\n").expect("write");
+    let user = src.join("user.rs");
+    let test_use = "#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n";
+    fs::write(&user, test_use).expect("write");
+    let cache = temp.path().join("cache.json");
+    let scoped = || {
+        let scan = scan_repository_incremental(&repo, &cache).expect("scan should work");
+        let edges: Vec<(String, ImportScope)> = scan
+            .graph
+            .records()
+            .iter()
+            .filter_map(|record| Some((record.id().to_owned(), record.import_scope()?)))
+            .collect();
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        edges.into_iter().next().expect("one edge")
+    };
+
+    let (id, scope) = scoped();
+    assert_eq!(scope, ImportScope::Test);
+    assert_eq!(scoped(), (id.clone(), ImportScope::Test), "reused importer");
+    fs::write(&user, format!("use crate::api::Store;\n{test_use}")).expect("write");
+    assert_eq!(scoped(), (id.clone(), ImportScope::Both));
+    fs::write(&user, "use crate::api::Store;\n").expect("write");
+    assert_eq!(scoped(), (id, ImportScope::Production));
 }

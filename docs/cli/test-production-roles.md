@@ -38,6 +38,27 @@ a module file also loaded by a non-test declaration still compiles into the
 production build, so it — and the symbols it defines — keeps `production`.
 Marking it `test` would hide production risk behind a test label.
 
+### Import scope
+
+Rust `Import` records carry a `role` too (issue #659), by signals (b) and (c),
+the body of a test function (signal (a) on the enclosing `fn`), and one more:
+an exact `#[cfg(test)]` on the `use` line itself, which compiles it for tests
+only. Out-of-line test modules mark their `Import` records like their symbols.
+
+Every `use` in a file that resolves to one module shares a single file-level
+`File —IMPORTS→ Module|File` edge. Its optional `import_scope` field says who
+wrote them:
+
+| `import_scope` | Meaning |
+|---|---|
+| `production` | Only production `use` lines resolve to the target. |
+| `test` | Only test `use` lines do: test-only coupling. |
+| `both` | At least one of each. |
+| absent | The edge predates issue #659, or is not a file-level import edge: unknown, never `production`. |
+
+It never moves an edge ID. `eg query stability` reads it to leave test-only
+coupling out.
+
 ### What `role` is not
 
 - **Not** a confidence: `role` is a `TrustClass::SourceDerived` code-graph

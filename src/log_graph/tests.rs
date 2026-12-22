@@ -180,6 +180,7 @@ fn frame_resolves_to_schema_tuple_is_known() {
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: "frame resolves to symbol".to_owned(),
         producer: None,

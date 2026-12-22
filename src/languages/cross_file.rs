@@ -46,7 +46,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::crate_attribution::CrateAttributionIndex;
 use crate::ir::{
-    CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan, SymbolRole, stable_id,
+    CallResolution, EdgeLabel, GraphRecord, ImportScope, NodeKind, SourceSpan, SymbolRole,
+    stable_id,
 };
 use crate::languages::rust::is_impl_target_kind;
 
@@ -980,6 +981,11 @@ impl ImportTargetIndex {
 /// deepest resolvable module wins, external/unresolvable/ambiguous paths
 /// mint nothing, and groups without exactly one entry file resolve nothing.
 ///
+/// Each edge carries an [`ImportScope`]: whether production code, test code or
+/// both declare the `use` lines it stands for (issue #659). A `use` is test
+/// code when its `Import` node's role is `Test` or when its file is only ever
+/// loaded through a `#[cfg(test)]` out-of-line module.
+///
 /// Output is deterministic: edges are deduplicated by stable edge id
 /// (`edge/IMPORTS/source/target`) and returned sorted by id, so repeated scans
 /// of an unchanged tree are byte-identical.
@@ -989,6 +995,27 @@ pub fn cross_file_import_target_edges(
     records: &[GraphRecord],
     facts_by_file: &BTreeMap<String, FileFacts>,
     attribution: &CrateAttributionIndex,
+) -> Vec<GraphRecord> {
+    let test_files =
+        out_of_line_test_files(facts_by_file, &known_file_paths(records, facts_by_file));
+    cross_file_import_target_edges_for(
+        repository_id,
+        records,
+        facts_by_file,
+        attribution,
+        &test_files,
+    )
+}
+
+/// [`cross_file_import_target_edges`] for a precomputed
+/// [`out_of_line_test_files`] set.
+#[must_use]
+pub fn cross_file_import_target_edges_for(
+    repository_id: &str,
+    records: &[GraphRecord],
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    attribution: &CrateAttributionIndex,
+    test_files: &BTreeSet<String>,
 ) -> Vec<GraphRecord> {
     let index = ImportTargetIndex::build(repository_id, records, facts_by_file, attribution);
     // Edge id → record, deduplicating the repeat-import case (`use
@@ -1000,6 +1027,7 @@ pub fn cross_file_import_target_edges(
             name: Some(raw_name),
             repo_relative_path: Some(importer_path),
             language,
+            role,
             ..
         } = record
         else {
@@ -1023,7 +1051,16 @@ pub fn cross_file_import_target_edges(
             Some("1.0".to_owned()),
             summary,
         );
-        edges.insert(edge.id().to_owned(), edge);
+        let scope = if *role == Some(SymbolRole::Test) || test_files.contains(importer_path) {
+            ImportScope::Test
+        } else {
+            ImportScope::Production
+        };
+        let scope = edges
+            .get(edge.id())
+            .and_then(GraphRecord::import_scope)
+            .map_or(scope, |earlier| earlier.union(scope));
+        edges.insert(edge.id().to_owned(), edge.with_import_scope(scope));
     }
     edges.into_values().collect()
 }
@@ -1084,7 +1121,7 @@ pub fn apply_test_scope_for(records: &mut [GraphRecord], test_files: &BTreeSet<S
     }
 }
 
-/// Stamps the test-vs-production role on `File` AND `Symbol` records for
+/// Stamps the test-vs-production role on `File`, `Symbol` AND `Import` records for
 /// out-of-line `#[cfg(test)]`-gated modules (issue #238).
 ///
 /// The per-file extractor stamps each `File` record's role from its path
@@ -1118,7 +1155,7 @@ pub fn apply_test_roles_for(records: &mut [GraphRecord], test_files: &BTreeSet<S
 
     for record in records.iter_mut() {
         if let GraphRecord::Node {
-            kind: NodeKind::File | NodeKind::Symbol,
+            kind: NodeKind::File | NodeKind::Symbol | NodeKind::Import,
             repo_relative_path: Some(path),
             role,
             ..
@@ -7054,6 +7091,68 @@ mod tests {
                 stable_id(&["node", "module", "repo", "src/lib.rs", "helpers"])
             )],
             "two imports of the same module must mint exactly one edge"
+        );
+    }
+
+    /// The scope stamped on the edge from `importer` into `target_file`.
+    fn import_scope_into(
+        importer: &str,
+        target_file: &str,
+        files: &[(&str, &str)],
+    ) -> Option<ImportScope> {
+        let (records, facts_by_file) = import_edge_fixture(files);
+        let from = stable_id(&["node", "file", "repo", importer]);
+        let to = stable_id(&["node", "file", "repo", target_file]);
+        cross_file_import_target_edges("repo", &records, &facts_by_file, &unattributed())
+            .iter()
+            .find(|record| {
+                matches!(record, GraphRecord::Edge { source, target, .. }
+                    if *source == from && *target == to)
+            })
+            .expect("the import must resolve")
+            .import_scope()
+    }
+
+    #[test]
+    fn import_edge_carries_the_scope_of_its_use_lines() {
+        const TEST_USE: &str = "#[cfg(test)]\nmod tests {\n    use crate::b::Row;\n}\n";
+        let both = format!("use crate::b::Store;\n{TEST_USE}");
+        // One path written in both scopes is one `Import` ID (issue #623).
+        let same_path = format!("use crate::b::Row;\n{TEST_USE}");
+        for (consumer, expected) in [
+            ("use crate::b;\n", ImportScope::Production),
+            (TEST_USE, ImportScope::Test),
+            ("#[cfg(test)]\nuse crate::b;\n", ImportScope::Test),
+            (
+                "#[test]\nfn t() {\n    use crate::b::Row;\n}\n",
+                ImportScope::Test,
+            ),
+            (both.as_str(), ImportScope::Both),
+            (same_path.as_str(), ImportScope::Both),
+        ] {
+            let files = &[
+                ("src/lib.rs", "pub mod b;\npub mod consumer;\n"),
+                ("src/b.rs", "pub struct Store;\npub struct Row;\n"),
+                ("src/consumer.rs", consumer),
+            ];
+            assert_eq!(
+                import_scope_into("src/consumer.rs", "src/b.rs", files),
+                Some(expected),
+                "{consumer}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_from_an_out_of_line_test_module_is_test_scoped() {
+        let files = &[
+            ("src/lib.rs", "pub mod b;\n#[cfg(test)]\nmod checks;\n"),
+            ("src/b.rs", "pub fn f() {}\n"),
+            ("src/checks.rs", "use crate::b;\n"),
+        ];
+        assert_eq!(
+            import_scope_into("src/checks.rs", "src/b.rs", files),
+            Some(ImportScope::Test)
         );
     }
 

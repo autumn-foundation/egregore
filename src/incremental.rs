@@ -169,10 +169,14 @@ use crate::{
 /// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
 /// first byte outside the URL-safe/base64 alphabet, so a cache written before
 /// the fix would replay the unmasked head or tail; caches must rebuild.
+/// 34 -> 35: #659 import scope. Rust `Import` records now carry a `role`, and
+/// the import-target pass reads it to stamp each `IMPORTS` edge's
+/// `import_scope`. A cache written before would replay `Import` records with
+/// no role and call every test-only import production; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 34;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 35;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

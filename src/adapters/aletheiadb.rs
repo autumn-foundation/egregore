@@ -4573,6 +4573,7 @@ impl EmbeddedAletheiaSink {
             basis,
             call_site_spans,
             is_exhaustive,
+            import_scope,
             temporal,
             summary,
             producer,
@@ -4609,6 +4610,12 @@ impl EmbeddedAletheiaSink {
         // Struct-literal exhaustiveness marker on `CONSTRUCTS` edges (issue #443).
         let is_exhaustive_str = is_exhaustive.map(|value| if value { "true" } else { "false" });
         builder = insert_optional(builder, "is_exhaustive", is_exhaustive_str);
+        // Declaring scope of a file-level `IMPORTS` edge (issue #659).
+        builder = insert_optional(
+            builder,
+            "import_scope",
+            import_scope.map(crate::ir::ImportScope::as_str),
+        );
         // Retained per-call-site spans on resolved `CALLS` edges (issue #462),
         // stored as a JSON array of `SourceSpan`s, mirroring `producer_json`.
         let call_site_spans_json = call_site_spans
@@ -6341,6 +6348,18 @@ impl EmbeddedAletheiaSink {
                 )?
                 .as_deref(),
             )?,
+            import_scope: optional_str_property(
+                record_id,
+                "import_scope",
+                edge.get_property("import_scope"),
+            )?
+            .as_deref()
+            .map(|value| {
+                crate::ir::ImportScope::from_wire(value).ok_or_else(|| {
+                    read_back_error(record_id, format!("import_scope invalid: {value}"))
+                })
+            })
+            .transpose()?,
             call_site_spans: optional_str_property(
                 record_id,
                 "call_site_spans_json",
@@ -9035,6 +9054,44 @@ mod tests {
                 expected,
                 "role must survive the embedded round trip for {id}"
             );
+        }
+    }
+
+    #[test]
+    fn import_scope_round_trips_through_the_embedded_store() {
+        // Issue #659: the scope survives the store, and an edge written before
+        // the field existed reads back as unknown.
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("import-scope-round-trip-store");
+        let importer = stable_id(&["node", "file", "src/importer.rs"]);
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        sink.write_record(&file_record(&importer, "importer"))
+            .expect("importer should write");
+        for scope in [
+            Some(crate::ir::ImportScope::Production),
+            Some(crate::ir::ImportScope::Test),
+            Some(crate::ir::ImportScope::Both),
+            None,
+        ] {
+            let target = stable_id(&["node", "file", &format!("src/{scope:?}.rs")]);
+            sink.write_record(&file_record(&target, "target"))
+                .expect("target should write");
+            let mut edge = GraphRecord::edge(
+                EdgeLabel::Imports,
+                importer.clone(),
+                target,
+                Some("1.0".to_owned()),
+                "imports".to_owned(),
+            );
+            if let Some(scope) = scope {
+                edge = edge.with_import_scope(scope);
+            }
+            sink.write_record(&edge).expect("edge should write");
+            let read_back = sink
+                .read_back(edge.id())
+                .expect("read should succeed")
+                .expect("edge should be found");
+            assert_eq!(read_back.import_scope(), scope);
         }
     }
 
@@ -12052,6 +12109,7 @@ mod tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 producer,
                 ..
@@ -12068,6 +12126,7 @@ mod tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 summary: text.to_owned(),
                 producer,
@@ -12131,6 +12190,7 @@ mod bulk_tests {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: "edge".to_owned(),
             producer: None,
@@ -12792,6 +12852,7 @@ mod bulk_tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 producer,
                 ..
@@ -12808,6 +12869,7 @@ mod bulk_tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 summary: new_summary.to_owned(),
                 producer,

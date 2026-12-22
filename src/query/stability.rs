@@ -41,12 +41,10 @@
 use std::collections::BTreeMap;
 
 use super::RepositoryIndex;
-use super::load_bearing::LiveVersions;
 use super::load_bearing::{
     FileKey, counted_edge_labels, counts_toward_fan_in, latest_live_versions, resolution_counts,
 };
-use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SymbolRole};
-use crate::languages::cross_file::parse_import_segments;
+use crate::ir::{GraphRecord, ImportScope, NodeKind, SymbolRole};
 
 /// Default `--limit`.
 pub const STABILITY_DEFAULT_LIMIT: usize = 20;
@@ -242,9 +240,9 @@ pub struct Stability {
     pub include_tests: bool,
     /// Live in-scope test-role `File` nodes left out.
     pub excluded_test_files: usize,
-    /// File-level `IMPORTS` edges left out because only test-scoped `use`
-    /// declarations of the source file name the target module (see
-    /// [`file_import_is_test_only`]). Always 0 under `include_tests`.
+    /// File-level `IMPORTS` edges left out because only test code in the source
+    /// file imports the target ([`ImportScope::Test`]). Always 0 under
+    /// `include_tests`, and for a graph written before the scope existed.
     pub test_only_import_edges: usize,
     /// Counted-label cross-file edges left out because their resolution is
     /// `ambiguous`, `unresolved` or `unresolved_dispatch`.
@@ -348,161 +346,6 @@ const fn is_test(record: &GraphRecord) -> bool {
     )
 }
 
-/// One Rust `use` declaration of a file: its `crate::`-relative path and
-/// whether a test-role scope declares it.
-type ScopedImport<'r> = (&'r str, bool);
-
-/// Every Rust `Import` node, grouped by its file, with its scope.
-///
-/// The extractor mints a resolved file-level `IMPORTS` edge with the
-/// importing **File** as its source, so a `use` inside an inline
-/// `#[cfg(test)] mod tests` loses its test provenance on that edge. The
-/// `Import` node keeps it: each scope that declares it (`File`, `Module` or
-/// `Symbol`) is the source of an `IMPORTS` edge into it, and carries the
-/// role. An import is test-scoped only when every declaring scope is test
-/// code.
-fn rust_imports_by_file<'r>(
-    nodes: &LiveVersions<'r>,
-    edges: &LiveVersions<'r>,
-    key_of: &impl Fn(&str) -> Option<(FileKey<'r>, &'r GraphRecord)>,
-) -> BTreeMap<FileKey<'r>, Vec<ScopedImport<'r>>> {
-    // Import id -> whether every declaring scope is test code. One id can
-    // stand for two `use` lines (issue #623), so a single production scope
-    // makes the import production.
-    let mut test_scoped: BTreeMap<&str, bool> = BTreeMap::new();
-    for edge in edges.values() {
-        if let GraphRecord::Edge {
-            label: EdgeLabel::Imports,
-            source,
-            target,
-            ..
-        } = edge
-            && let Some(scope) = nodes.get(source.as_str())
-        {
-            let test = is_test(scope);
-            test_scoped
-                .entry(target.as_str())
-                .and_modify(|all_test| *all_test &= test)
-                .or_insert(test);
-        }
-    }
-    let mut by_file: BTreeMap<FileKey<'r>, Vec<ScopedImport<'r>>> = BTreeMap::new();
-    for (&id, record) in nodes {
-        let GraphRecord::Node {
-            kind: NodeKind::Import,
-            name: Some(name),
-            language,
-            ..
-        } = record
-        else {
-            continue;
-        };
-        if language.as_deref() != Some("rust") {
-            continue;
-        }
-        let Some((file, _)) = key_of(id) else {
-            continue;
-        };
-        by_file
-            .entry(file)
-            .or_default()
-            .push((name.as_str(), test_scoped.get(id).copied().unwrap_or(false)));
-    }
-    by_file
-}
-
-/// Splits a path at its last `src/` crate root: (`crates/x/`, `a/b.rs`) for
-/// `crates/x/src/a/b.rs`, (``, `a.rs`) for `src/a.rs`.
-fn split_src_root(path: &str) -> Option<(&str, &str)> {
-    path.rsplit_once("/src/")
-        .or_else(|| path.strip_prefix("src/").map(|rest| ("", rest)))
-}
-
-/// The `crate::`-relative module path of a Rust source file, when its path
-/// has a `src/` crate root: `src/a/b.rs` and `src/a/b/mod.rs` are `a::b`,
-/// `src/lib.rs` and `src/main.rs` are the root (empty).
-fn rust_module_path(path: &str) -> Option<String> {
-    let (_, rest) = split_src_root(path)?;
-    let stem = rest.strip_suffix(".rs")?;
-    let stem = stem.strip_suffix("/mod").unwrap_or(stem);
-    if stem == "lib" || stem == "main" {
-        return Some(String::new());
-    }
-    Some(stem.replace('/', "::"))
-}
-
-/// How a `use` declaration relates to one target module.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum UseMatch {
-    /// The path names the module or an item under it.
-    Definite,
-    /// The path may resolve to the module: a group or crate-root prefix of
-    /// it (`crate::{api::Store}`, `crate::a::{b::X}`), or a `super::` /
-    /// `self::` path this lane does not resolve.
-    Possible,
-    /// The path cannot name the module (another module, an external crate).
-    No,
-}
-
-/// Classifies a `use` path against `module` (its `::` segments, empty for
-/// the crate root), with the resolver's own segment reduction
-/// ([`parse_import_segments`]: visibility / `use` prefix, group leaves,
-/// globs and ` as ` renames stripped).
-fn use_names_module(raw: &str, module: &[&str]) -> UseMatch {
-    let segments = parse_import_segments(raw);
-    let Some((first, rest)) = segments.split_first() else {
-        return UseMatch::No;
-    };
-    match first.as_str() {
-        "crate" => {
-            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-            if rest.starts_with(module) {
-                UseMatch::Definite
-            } else if module.starts_with(&rest) {
-                UseMatch::Possible
-            } else {
-                UseMatch::No
-            }
-        }
-        "super" | "self" => UseMatch::Possible,
-        _ => UseMatch::No,
-    }
-}
-
-/// Whether a file-level `IMPORTS` edge into `target_path` comes only from
-/// test-scoped `use` declarations: at least one test-scoped import
-/// definitely names the target module and no production import definitely
-/// or possibly does. Across crate roots, or without a `src/` root, the
-/// edge always counts: a
-/// dependency is never dropped on a guess.
-fn file_import_is_test_only(
-    imports: Option<&Vec<ScopedImport<'_>>>,
-    source_path: &str,
-    target_path: &str,
-) -> bool {
-    // `crate::` names the importer's own crate, so a test import can only
-    // explain an edge into the same crate root (Codex P2 on #657, round 4:
-    // two workspace crates can both hold `src/api.rs`).
-    let same_crate = matches!(
-        (split_src_root(source_path), split_src_root(target_path)),
-        (Some((a, _)), Some((b, _))) if a == b
-    );
-    let (true, Some(imports), Some(module)) = (same_crate, imports, rust_module_path(target_path))
-    else {
-        return false;
-    };
-    let module: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
-    let mut test_match = false;
-    for (raw, test) in imports {
-        match (use_names_module(raw, &module), test) {
-            (UseMatch::Definite | UseMatch::Possible, false) => return false,
-            (UseMatch::Definite, true) => test_match = true,
-            (UseMatch::Possible | UseMatch::No, true) | (UseMatch::No, false) => {}
-        }
-    }
-    test_match
-}
-
 /// Computes per-file Martin metrics and Stable Dependencies violations.
 ///
 /// `records` is the corpus to read (the CLI passes the HEAD-anchored view by
@@ -574,12 +417,6 @@ pub fn stability_files(
         return Err(StabilityError::NoMatch);
     }
 
-    let imports = if options.include_tests {
-        BTreeMap::new()
-    } else {
-        rust_imports_by_file(&nodes, &edges, &key_of)
-    };
-
     // from -> to -> counted edges.
     let mut test_only_import_edges = 0usize;
     let mut depends: BTreeMap<FileKey<'_>, BTreeMap<FileKey<'_>, usize>> = BTreeMap::new();
@@ -590,6 +427,7 @@ pub fn stability_files(
             resolution,
             source,
             target,
+            import_scope,
             ..
         } = edge
         else {
@@ -615,17 +453,8 @@ pub fn stability_files(
             skipped_unresolved_edges += 1;
             continue;
         }
-        if !options.include_tests
-            && *label == EdgeLabel::Imports
-            && matches!(
-                source_node,
-                GraphRecord::Node {
-                    kind: NodeKind::File,
-                    ..
-                }
-            )
-            && file_import_is_test_only(imports.get(&from), from.1, to.1)
-        {
+        // An edge with no scope predates issue #659: unknown, so it counts.
+        if !options.include_tests && *import_scope == Some(ImportScope::Test) {
             test_only_import_edges += 1;
             continue;
         }
@@ -809,93 +638,6 @@ mod tests {
         assert_eq!(zone(0, Some(501), 500), (Some(499), "main_sequence"));
         // Isolated.
         assert_eq!(zone(0, None, 500), (None, "isolated"));
-    }
-
-    #[test]
-    fn rust_module_paths_follow_the_crate_root() {
-        assert_eq!(rust_module_path("src/api.rs").as_deref(), Some("api"));
-        assert_eq!(rust_module_path("src/a/b.rs").as_deref(), Some("a::b"));
-        assert_eq!(rust_module_path("src/a/mod.rs").as_deref(), Some("a"));
-        assert_eq!(rust_module_path("src/lib.rs").as_deref(), Some(""));
-        assert_eq!(rust_module_path("crates/x/src/q.rs").as_deref(), Some("q"));
-        assert_eq!(rust_module_path("build.rs"), None);
-        assert_eq!(rust_module_path("src/app.py"), None);
-    }
-
-    #[test]
-    fn test_only_import_needs_a_test_match_and_no_production_match() {
-        let test_only = vec![("crate::api::Store", true), ("std::fmt", false)];
-        assert!(file_import_is_test_only(
-            Some(&test_only),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        let both = vec![("crate::api::Store", true), ("crate::api", false)];
-        assert!(!file_import_is_test_only(
-            Some(&both),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        // Codex P2 on #657: a production re-export keeps its visibility prefix.
-        for production in [
-            "pub use crate::api::Store",
-            "pub(crate) use crate::api::Store",
-        ] {
-            let reexport = vec![("crate::api::Store", true), (production, false)];
-            assert!(
-                !file_import_is_test_only(Some(&reexport), "src/prod.rs", "src/api.rs"),
-                "{production}"
-            );
-        }
-        let aliased = vec![("crate::api as a", false), ("crate::api::Store", true)];
-        assert!(!file_import_is_test_only(
-            Some(&aliased),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        // `crate::apiary` is not under `api`.
-        let near = vec![("crate::apiary::X", true)];
-        assert!(!file_import_is_test_only(
-            Some(&near),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        // A test import the lane cannot resolve never drops the edge.
-        let unresolved = vec![("super::api::Store", true), ("crate::{api::Store}", true)];
-        assert!(!file_import_is_test_only(
-            Some(&unresolved),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        // Codex P2 on #657 (round 3): a production group, crate-root group
-        // or super:: import may name the module, so the edge stays.
-        for production in [
-            "crate::api::{Store}",
-            "crate::{api::Store}",
-            "pub use crate::{api, other}",
-            "super::api::Store",
-        ] {
-            let mixed = vec![("crate::api::Store", true), (production, false)];
-            assert!(
-                !file_import_is_test_only(Some(&mixed), "src/prod.rs", "src/api.rs"),
-                "{production}"
-            );
-        }
-        // A production group under another module does not.
-        let elsewhere = vec![("crate::api::Store", true), ("crate::other::{X}", false)];
-        assert!(file_import_is_test_only(
-            Some(&elsewhere),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        // A test group import of the module counts as a test match.
-        let grouped_test = vec![("crate::api::{Store, Row}", true)];
-        assert!(file_import_is_test_only(
-            Some(&grouped_test),
-            "src/prod.rs",
-            "src/api.rs"
-        ));
-        assert!(!file_import_is_test_only(None, "src/prod.rs", "src/api.rs"));
     }
 
     #[test]

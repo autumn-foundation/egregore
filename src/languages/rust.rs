@@ -622,6 +622,14 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // import — two versions with differing bodies never share an ID for
         // evidence-freshness to compare within. Such a change surfaces as a
         // handle-identity change (`unresolved`/removed), not `drifted` (#206).
+        let run = leading_attribute_run(node);
+        // A `#[cfg(test)]` on the `use` itself compiles it for tests only, so
+        // it is test code even where the enclosing scope is not (issue #659).
+        let role = if self.in_test_context() || self.has_cfg_test_attribute(&run) {
+            SymbolRole::Test
+        } else {
+            SymbolRole::Production
+        };
         let mut record = GraphRecord::syntax_node(
             id.clone(),
             NodeKind::Import,
@@ -630,11 +638,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             name.clone(),
             "rust",
             format!("Rust import {name}"),
-        );
+        )
+        .with_role(role);
         // Doc comments above a `use` declaration attach to the item rustdoc
         // exposes at the re-export site (issue #257); capture them as the
         // import's doc fact. Additive, never an identity input.
-        let run = leading_attribute_run(node);
         if let Some(doc) = self.symbol_doc(&run) {
             record = record
                 .with_declaration_surface(None, None, Some(doc))

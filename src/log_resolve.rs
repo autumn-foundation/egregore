@@ -330,6 +330,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: format!(
                 "backtrace frame {} of {} resolves ({}) to {}",

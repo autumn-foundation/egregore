@@ -1679,6 +1679,7 @@ fn make_edge(
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: summary.to_owned(),
         producer: None,

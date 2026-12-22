@@ -493,6 +493,7 @@ fn symbol_context_edge_linked_node_backing_evidence_is_classified() {
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: "obs mentions edge_backed_fn".to_owned(),
         producer: None,

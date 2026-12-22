@@ -2255,6 +2255,13 @@ pub enum GraphRecord {
         /// collapsed site used `..base`. Absent on every non-`CONSTRUCTS` edge.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_exhaustive: Option<bool>,
+        /// Which kind of code declares the `use` lines behind a file-level
+        /// `IMPORTS` edge (issue #659); present only on the Rust
+        /// `File -> Module|File` import-target edges. Absent on every other
+        /// edge and on records written before the field existed: unknown,
+        /// never a fabricated `production`. Never an identity input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        import_scope: Option<ImportScope>,
         /// Git and bitemporal provenance for history-backed records.
         #[serde(skip_serializing_if = "Option::is_none")]
         temporal: Option<TemporalMetadata>,
@@ -3025,6 +3032,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3055,6 +3063,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3092,6 +3101,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3124,6 +3134,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3213,6 +3224,26 @@ impl GraphRecord {
     pub const fn construct_is_exhaustive(&self) -> Option<bool> {
         match self {
             Self::Edge { is_exhaustive, .. } => *is_exhaustive,
+            Self::Node { .. } | Self::Tombstone { .. } => None,
+        }
+    }
+
+    /// Attaches the declaring scope to a file-level `IMPORTS` edge record
+    /// (issue #659). No-op on node and tombstone records.
+    #[must_use]
+    pub const fn with_import_scope(mut self, scope: ImportScope) -> Self {
+        if let Self::Edge { import_scope, .. } = &mut self {
+            *import_scope = Some(scope);
+        }
+        self
+    }
+
+    /// Returns the declaring scope of a file-level `IMPORTS` edge; `None` on
+    /// every other record and on edges written before issue #659.
+    #[must_use]
+    pub const fn import_scope(&self) -> Option<ImportScope> {
+        match self {
+            Self::Edge { import_scope, .. } => *import_scope,
             Self::Node { .. } | Self::Tombstone { .. } => None,
         }
     }
@@ -3572,7 +3603,7 @@ impl GraphRecord {
         }
     }
 
-    /// Attaches a test-vs-production role to a `Symbol` or `File` node
+    /// Attaches a test-vs-production role to a `Symbol`, `File`, `Module` or Rust `Import` node
     /// (issue #238). The value is additive metadata per
     /// `docs/schema/schema-versioning.md` §2 and MUST NOT contribute to
     /// stable ID composition. No-op on non-node records.
@@ -5435,6 +5466,60 @@ impl SymbolRole {
         match self {
             Self::Test => "test",
             Self::Production => "production",
+        }
+    }
+}
+
+/// Which kind of code declares the `use` lines that one file-level `IMPORTS`
+/// edge stands for (issue #659).
+///
+/// Every `use` in a file that resolves to one module collapses into a single
+/// `File -> Module|File` edge, so the edge has to say whether production code,
+/// test code or both wrote them. Test scope follows [`SymbolRole`]'s rules,
+/// plus a `#[cfg(test)]` on the `use` line itself.
+///
+/// Additive per `docs/schema/schema-versioning.md` §2, and **never an identity
+/// input**.
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportScope {
+    /// Only production code imports the target.
+    Production,
+    /// Only test code imports the target.
+    Test,
+    /// Production code and test code both import the target.
+    Both,
+}
+
+impl ImportScope {
+    /// The stable wire string: `"production"`, `"test"` or `"both"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Test => "test",
+            Self::Both => "both",
+        }
+    }
+
+    /// Parses [`Self::as_str`]'s wire string.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "production" => Some(Self::Production),
+            "test" => Some(Self::Test),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// The scope of an edge that stands for both operands' `use` lines.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Production, Self::Production) => Self::Production,
+            (Self::Test, Self::Test) => Self::Test,
+            _ => Self::Both,
         }
     }
 }
