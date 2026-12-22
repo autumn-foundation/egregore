@@ -376,6 +376,7 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::TrackRecord { repo, .. }
         | Q::Uses { repo, .. }
         | Q::Suppressions { repo, .. }
+        | Q::Effects { repo, .. }
         | Q::Since { repo, .. } => repo.as_ref(),
         Q::Similar { .. }
         | Q::Context { .. }
