@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -22,6 +22,10 @@ use chrono::DateTime;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+mod receipts;
+
+use receipts::{IdempotencyEntry, IdempotencyFile, IdempotencyStore};
 
 use crate::{
     adapters::{
@@ -65,6 +69,17 @@ const CLIENT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// rewrites every index, and a batch holds up to 20,000 records. The caller
 /// bounds the whole ingest, as `eg serve` does with `--feed-timeout-secs`.
 const CLIENT_LONG_OPERATION_TIMEOUT: Duration = Duration::from_mins(10);
+/// How much sooner than its client the daemon stops waiting for an admitted
+/// write, so its answer arrives before the client gives up on the socket.
+const WRITE_WAIT_MARGIN: Duration = Duration::from_secs(5);
+/// How long a write request waits for its write when it names no `wait_ms`.
+const DEFAULT_WRITE_WAIT: Duration = CLIENT_OPERATION_TIMEOUT.saturating_sub(WRITE_WAIT_MARGIN);
+/// The longest `wait_ms` a write request may name.
+const MAX_WRITE_WAIT: Duration = CLIENT_LONG_OPERATION_TIMEOUT.saturating_sub(WRITE_WAIT_MARGIN);
+/// Connections the daemon serves at once beyond the writes its queue holds.
+/// A waiting write keeps its connection, so without this headroom a full
+/// queue would leave no connection for `GET /v1/health`.
+const CONNECTION_HEADROOM: usize = 64;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_LIMIT: usize = 1024 * 1024 * 32;
 const INLINE_PAYLOAD_CEILING: u64 = 16 * 1024;
@@ -246,89 +261,6 @@ impl DaemonIngestResponse {
             inserted: report.inserted,
             unchanged: report.unchanged,
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum IdempotencyEntry {
-    Pending {
-        payload_hash: String,
-        record_ids: Vec<String>,
-        records: Vec<GraphRecord>,
-    },
-    Committed {
-        payload_hash: String,
-        response: DaemonIngestResponse,
-    },
-}
-
-impl IdempotencyEntry {
-    fn payload_hash(&self) -> &str {
-        match self {
-            Self::Pending { payload_hash, .. } | Self::Committed { payload_hash, .. } => {
-                payload_hash
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct IdempotencyFile {
-    entries: BTreeMap<String, IdempotencyEntry>,
-}
-
-struct IdempotencyStore {
-    path: PathBuf,
-    entries: BTreeMap<String, IdempotencyEntry>,
-}
-
-impl IdempotencyStore {
-    fn load(path: PathBuf) -> Result<Self> {
-        reject_runtime_symlink_components(&path, "runtime file")?;
-        // On Windows, enforce a private ACL on any pre-existing idempotency file
-        // before reading its contents.  A new file is created with correct
-        // permissions by `persist_entries` -> `atomic_write`.
-        #[cfg(windows)]
-        if path.exists() {
-            enforce_runtime_file_permissions(&path)?;
-        }
-        let mut created = false;
-        let entries = match fs::read_to_string(&path) {
-            Ok(contents) => {
-                serde_json::from_str::<IdempotencyFile>(&contents)
-                    .with_context(|| format!("failed to parse {}", path.display()))?
-                    .entries
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                created = true;
-                BTreeMap::new()
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        let store = Self { path, entries };
-        if created {
-            store.persist_entries(&store.entries)?;
-        }
-        Ok(store)
-    }
-
-    fn set_entry_durably(&mut self, key: String, entry: IdempotencyEntry) -> Result<()> {
-        let mut entries = self.entries.clone();
-        entries.insert(key, entry);
-        self.persist_entries(&entries)?;
-        self.entries = entries;
-        Ok(())
-    }
-
-    fn persist_entries(&self, entries: &BTreeMap<String, IdempotencyEntry>) -> Result<()> {
-        let file = IdempotencyFile {
-            entries: entries.clone(),
-        };
-        let json = serde_json::to_vec_pretty(&file)?;
-        atomic_write(&self.path, &json)
     }
 }
 
@@ -697,7 +629,200 @@ struct WriteCommand {
     /// rewrites every index of the store, so a persist per batch makes a long
     /// ingest quadratic. The WAL keeps each batch durable either way.
     persist_indexes: bool,
+    /// Shared with the request that waits for this write.
+    ticket: Arc<WriteTicket>,
     response_tx: mpsc::Sender<WriteResult>,
+}
+
+/// Settles, once, whether a queued write runs or its request gave up on it.
+///
+/// The write worker calls [`Self::start`] and the waiting request calls
+/// [`Self::expire`]. Exactly one of the two succeeds, so a request that
+/// expired its write can say that nothing was written, and the worker never
+/// runs a write that nobody waits for.
+#[derive(Debug)]
+struct WriteTicket {
+    state: AtomicU8,
+    queued_at: Instant,
+}
+
+impl WriteTicket {
+    const QUEUED: u8 = 0;
+    const STARTED: u8 = 1;
+    const EXPIRED: u8 = 2;
+
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::QUEUED),
+            queued_at: Instant::now(),
+        }
+    }
+
+    /// Claims the write for the worker. `false`: the request gave up first.
+    fn start(&self) -> bool {
+        self.leave_queue(Self::STARTED)
+    }
+
+    /// Gives the write up. `false`: the worker already started it.
+    fn expire(&self) -> bool {
+        self.leave_queue(Self::EXPIRED)
+    }
+
+    fn leave_queue(&self, to: u8) -> bool {
+        self.state
+            .compare_exchange(Self::QUEUED, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+/// One stage of a write, timed for `write_stages` in `GET /v1/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteStage {
+    /// From admission until the worker takes the write.
+    QueueWait,
+    /// The checks before the write, and the edges made from evidence links.
+    Validate,
+    /// Writing the idempotency receipts, before and after the write.
+    Receipt,
+    /// Writing the records, with the wait for the store lock.
+    Ingest,
+    /// Persisting the store indexes, which runs after the writer's answer.
+    IndexPersist,
+}
+
+impl WriteStage {
+    const ALL: [Self; 5] = [
+        Self::QueueWait,
+        Self::Validate,
+        Self::Receipt,
+        Self::Ingest,
+        Self::IndexPersist,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueWait => "queue_wait",
+            Self::Validate => "validate",
+            Self::Receipt => "receipt",
+            Self::Ingest => "ingest",
+            Self::IndexPersist => "index_persist",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StageTiming {
+    count: u64,
+    last: Duration,
+    max: Duration,
+    total: Duration,
+}
+
+/// The time the write path spent in each [`WriteStage`] since the daemon
+/// started.
+#[derive(Debug, Default)]
+struct WriteTimings {
+    stages: Mutex<[StageTiming; WriteStage::ALL.len()]>,
+}
+
+impl WriteTimings {
+    fn record(&self, stage: WriteStage, took: Duration) {
+        let mut stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = stages[stage as usize];
+        stages[stage as usize] = StageTiming {
+            count: before.count + 1,
+            last: took,
+            max: before.max.max(took),
+            total: before.total + took,
+        };
+        drop(stages);
+    }
+
+    /// Times `stage` until the clock drops, so a stage that fails counts too.
+    fn time(&self, stage: WriteStage) -> StageClock<'_> {
+        StageClock {
+            timings: self,
+            stage,
+            started: Instant::now(),
+        }
+    }
+
+    fn snapshot_json(&self) -> serde_json::Value {
+        let stages = *self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ms = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        WriteStage::ALL
+            .iter()
+            .zip(stages)
+            .map(|(stage, timing)| {
+                (
+                    stage.as_str().to_owned(),
+                    json!({
+                        "count": timing.count,
+                        "last_ms": ms(timing.last),
+                        "max_ms": ms(timing.max),
+                        "total_ms": ms(timing.total),
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+}
+
+struct StageClock<'a> {
+    timings: &'a WriteTimings,
+    stage: WriteStage,
+    started: Instant,
+}
+
+impl Drop for StageClock<'_> {
+    fn drop(&mut self) {
+        self.timings.record(self.stage, self.started.elapsed());
+    }
+}
+
+/// The connections the daemon serves at once.
+///
+/// At the cap the accept loop takes no new connection, so the next one waits
+/// in the listen backlog and holds no thread and no request body.
+struct ConnectionSlots {
+    open: Arc<AtomicUsize>,
+    capacity: usize,
+}
+
+impl ConnectionSlots {
+    fn new(capacity: usize) -> Self {
+        Self {
+            open: Arc::new(AtomicUsize::new(0)),
+            capacity,
+        }
+    }
+
+    /// A slot, held until the guard drops, or `None` at the cap.
+    ///
+    /// Only the accept loop takes slots, so the check and the take need not
+    /// be one step.
+    fn take(&self) -> Option<ConnectionSlot> {
+        if self.open.load(Ordering::SeqCst) >= self.capacity {
+            return None;
+        }
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Some(ConnectionSlot(Arc::clone(&self.open)))
+    }
+}
+
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Retry-after hint (milliseconds) returned with every `queue_full` rejection.
@@ -710,6 +835,9 @@ const QUEUE_FULL_RETRY_AFTER_MS: u64 = 500;
 /// Retry-after hint (milliseconds) returned with every `shutdown_in_progress`
 /// rejection.
 const SHUTDOWN_RETRY_AFTER_MS: u64 = 2_000;
+
+/// Retry-after hint (milliseconds) returned with every `write_pending` answer.
+const WRITE_PENDING_RETRY_AFTER_MS: u64 = 2_000;
 
 /// Maximum number of recent pressure-transition events retained for operator
 /// inspection. The buffer is bounded so diagnostics never grow without limit.
@@ -789,6 +917,10 @@ struct PressureEvent {
 struct PressureTracker {
     capacity: usize,
     inflight: AtomicUsize,
+    /// When each in-flight write was admitted (Unix milliseconds), oldest
+    /// first. The one worker finishes writes in the order they came.
+    admitted_at: Mutex<VecDeque<u64>>,
+    timings: WriteTimings,
     saturated: AtomicBool,
     total_rejections: AtomicU64,
     saturation_transitions: AtomicU64,
@@ -802,6 +934,8 @@ impl PressureTracker {
         Self {
             capacity: capacity.max(1),
             inflight: AtomicUsize::new(0),
+            admitted_at: Mutex::new(VecDeque::new()),
+            timings: WriteTimings::default(),
             saturated: AtomicBool::new(false),
             total_rejections: AtomicU64::new(0),
             saturation_transitions: AtomicU64::new(0),
@@ -811,13 +945,21 @@ impl PressureTracker {
         }
     }
 
+    fn admitted_at(&self) -> std::sync::MutexGuard<'_, VecDeque<u64>> {
+        self.admitted_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Records that a write was admitted to the bounded queue.
     fn on_enqueue(&self) {
+        self.admitted_at().push_back(unix_ms_u64());
         self.inflight.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Undoes an `on_enqueue` for a write that was never admitted to the queue.
     fn rollback_enqueue(&self) {
+        self.admitted_at().pop_back();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -829,6 +971,7 @@ impl PressureTracker {
 
     /// Records that the worker finished a write, draining one queue slot.
     fn on_complete(&self) {
+        self.admitted_at().pop_front();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         self.maybe_recover();
     }
@@ -919,11 +1062,16 @@ impl PressureTracker {
             .lock()
             .map(|events| events.iter().map(pressure_event_json).collect())
             .unwrap_or_default();
+        let oldest_pending = self.admitted_at().front().copied();
         let mut block = json!({
             "state": state.as_str(),
             "alive": true,
             "queue_capacity": self.capacity,
             "queue_depth": self.inflight.load(Ordering::SeqCst),
+            "oldest_pending": oldest_pending.map(|start| json!({
+                "start_time_unix_ms": start,
+                "age_ms": unix_ms_u64().saturating_sub(start),
+            })),
             "total_rejections": self.total_rejections.load(Ordering::SeqCst),
             "saturation_transitions": self.saturation_transitions.load(Ordering::SeqCst),
             "last_saturated_at_unix_ms": optional_unix_ms(&self.last_saturated_at_unix_ms),
@@ -1114,6 +1262,9 @@ enum ErrorCode {
     NotFound,
     PayloadTooLarge,
     QueueFull,
+    /// Added by #639: the write worker started the write, and it still runs
+    /// when the request's wait ends. The write may yet commit.
+    WritePending,
     QueryTimeout,
     InternalError,
     NotImplemented,
@@ -1228,6 +1379,7 @@ impl ErrorCode {
             Self::NotFound => "not_found",
             Self::PayloadTooLarge => "payload_too_large",
             Self::QueueFull => "queue_full",
+            Self::WritePending => "write_pending",
             Self::QueryTimeout => "query_timeout",
             Self::InternalError => "internal_error",
             Self::NotImplemented => "not_implemented",
@@ -1287,6 +1439,7 @@ impl ErrorCode {
             Self::InternalError | Self::RuntimePermissionsUnsafe => 500,
             Self::NotImplemented => 501,
             Self::ShutdownInProgress => 503,
+            Self::WritePending => 504,
             Self::RedactionRequired
             | Self::UnresolvedEvidenceTarget
             | Self::LocalPathIdentityUnsupported
@@ -1438,6 +1591,26 @@ impl ApiError {
             partial_result: None,
             candidates: None,
             details: None,
+        }
+    }
+
+    /// A write that left the queue unstarted because its request's wait
+    /// ended. It is the same backpressure as a full queue: nothing was
+    /// written, and the same request may come again.
+    fn expired_in_queue() -> Self {
+        Self {
+            message: "write waited too long in the queue; nothing was written".into(),
+            ..Self::overloaded()
+        }
+    }
+
+    fn write_pending() -> Self {
+        Self {
+            retry_after_ms: Some(WRITE_PENDING_RETRY_AFTER_MS),
+            ..Self::new(
+                ErrorCode::WritePending,
+                "the write is accepted and still running; send it again with the same idempotency key for its result",
+            )
         }
     }
 
@@ -1654,6 +1827,18 @@ struct IngestPayload {
     /// its last. Default `true`.
     #[serde(default)]
     persist_indexes: Option<bool>,
+    /// Optional: how long the caller waits for the answer, in milliseconds.
+    /// See [`DEFAULT_WRITE_WAIT`] and [`MAX_WRITE_WAIT`].
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+impl IngestPayload {
+    fn wait(&self) -> Duration {
+        self.wait_ms
+            .map_or(DEFAULT_WRITE_WAIT, Duration::from_millis)
+            .min(MAX_WRITE_WAIT)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1997,7 +2182,7 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     let worker = spawn_write_worker(
         write_rx,
         sink,
-        shared.idempotency,
+        Arc::clone(&shared.idempotency),
         shared.pressure,
         shared.snapshots,
     );
@@ -2010,6 +2195,11 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         .map(|ttl_ms| started_at_unix_ms + u128::from(ttl_ms));
     let mut unpublished_rotation = false;
 
+    let slots = ConnectionSlots::new(
+        config
+            .write_queue_capacity
+            .saturating_add(CONNECTION_HEADROOM),
+    );
     while !shutdown.load(Ordering::SeqCst) {
         maybe_rotate_token(
             config,
@@ -2019,10 +2209,15 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
             &mut next_rotation_at_unix_ms,
             &mut unpublished_rotation,
         );
+        let Some(slot) = slots.take() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
         match listener.accept() {
             Ok((stream, _)) => {
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
+                    let _slot = slot;
                     // A call that runs past a second holds the Sprite.
                     let _busy = crate::sprite_task::soon();
                     handle_connection(stream, state);
@@ -2037,6 +2232,15 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
 
     drop(state);
     let _ = worker.join();
+    // A daemon that stops leaves every committed receipt in one file.
+    let folded = shared
+        .idempotency
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fold_journal();
+    if let Err(error) = folded {
+        eprintln!("egregored: write receipt fold failed: {error:#}");
+    }
     let stopped_metadata = DaemonMetadata {
         state: DaemonState::Stopped,
         ..metadata
@@ -2408,6 +2612,25 @@ impl DaemonBusy {
             code,
             retry_after_ms,
         })
+    }
+}
+
+/// A write the daemon accepted and was still running when it had to answer
+/// (HTTP 504 `write_pending`).
+///
+/// The write may yet commit. The same request, with the same idempotency
+/// key, gets its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the daemon accepted the write and is still running it; it may still commit")]
+pub struct DaemonWritePending;
+
+impl DaemonWritePending {
+    /// Whether a daemon response is the `write_pending` answer. A bare 504
+    /// without the daemon's error envelope is not.
+    fn is_answer(status: u16, body: &str) -> bool {
+        status == ErrorCode::WritePending.http_status()
+            && serde_json::from_str::<serde_json::Value>(body)
+                .is_ok_and(|body| body["error"]["code"] == ErrorCode::WritePending.as_str())
     }
 }
 
@@ -3025,10 +3248,12 @@ impl DaemonClient {
                 "records": records,
                 "dangling_citation_policy": dangling_citation_policy.as_str(),
                 "persist_indexes": persist_indexes,
+                "wait_ms": u64::try_from(timeout.saturating_sub(WRITE_WAIT_MARGIN).as_millis())
+                    .unwrap_or(u64::MAX),
             },
         });
         let request = body;
-        let mut waited = Duration::ZERO;
+        let started = Instant::now();
         let mut attempt = 0;
         let (status, body) = loop {
             let (status, body) = self.request_with_rotation_retry(
@@ -3039,11 +3264,11 @@ impl DaemonClient {
                 true,
             )?;
             if let Some(busy) = DaemonBusy::from_response(status, &body)
-                && let Some(wait) = queue_full_wait(busy, attempt, waited, self.queue_full_budget)
+                && let Some(wait) =
+                    queue_full_wait(busy, attempt, started.elapsed(), self.queue_full_budget)
             {
                 // The daemon wrote nothing of this request: send it again.
                 thread::sleep(wait);
-                waited += wait;
                 attempt += 1;
                 continue;
             }
@@ -3055,6 +3280,9 @@ impl DaemonClient {
             }
             if let Some(busy) = DaemonBusy::from_response(status, &body) {
                 return Err(busy.into());
+            }
+            if DaemonWritePending::is_answer(status, &body) {
+                return Err(DaemonWritePending.into());
             }
             return Err(anyhow!("daemon ingest failed with HTTP {status}: {body}"));
         }
@@ -3458,16 +3686,27 @@ fn spawn_write_worker(
                 Ok(command) => command,
                 // The queue went quiet with a persist due: run it now.
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    persist.run(&sink);
+                    persist.run(&sink, &pressure.timings);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            if !command.ticket.start() {
+                // Its request gave up and said that nothing was written.
+                pressure.on_complete();
+                if persist.overdue(Instant::now()) {
+                    persist.run(&sink, &pressure.timings);
+                }
+                continue;
+            }
+            pressure
+                .timings
+                .record(WriteStage::QueueWait, command.ticket.queued_at.elapsed());
             // The worker persists the indexes itself, after it replies.
             let wants_persist = std::mem::replace(&mut command.persist_indexes, false);
             // A write that runs past a second holds the Sprite.
             let busy = crate::sprite_task::soon();
-            let result = apply_write(&command, &sink, &idempotency, &snapshots);
+            let result = apply_write(&command, &sink, &idempotency, &snapshots, &pressure.timings);
             // The write is visible before the generation moves, and the
             // generation moves before the writer hears back, so a client
             // never reads a snapshot older than its own write. A failed
@@ -3483,12 +3722,12 @@ fn spawn_write_worker(
             pressure.on_complete();
             let _ = command.response_tx.send(result);
             if persist.overdue(Instant::now()) {
-                persist.run(&sink);
+                persist.run(&sink, &pressure.timings);
             }
         }
         // A daemon that stops leaves its indexes persisted.
         if persist.is_due() {
-            persist.run(&sink);
+            persist.run(&sink, &pressure.timings);
         }
     })
 }
@@ -3542,12 +3781,14 @@ impl DeferredPersist {
     /// Persists the indexes under the read lock. A failure is logged and
     /// tried again at the next due point: every write it covers is already
     /// durable in the WAL.
-    fn run(&mut self, sink: &RwLock<EmbeddedAletheiaSink>) {
+    fn run(&mut self, sink: &RwLock<EmbeddedAletheiaSink>, timings: &WriteTimings) {
         let busy = crate::sprite_task::soon();
+        let clock = timings.time(WriteStage::IndexPersist);
         let outcome = sink_read(sink).and_then(|sink| {
             sink.persist_indexes()
                 .map_err(|error| ApiError::internal(error.to_string()))
         });
+        drop(clock);
         drop(busy);
         match outcome {
             Ok(()) => self.due_since = None,
@@ -3583,7 +3824,7 @@ fn recover_pending_write_pre_validation(
         let store = idempotency
             .lock()
             .map_err(|_| ApiError::internal("idempotency store lock poisoned"))?;
-        match store.entries.get(&command.idempotency_key) {
+        match store.get(&command.idempotency_key) {
             Some(IdempotencyEntry::Pending { record_ids, .. }) => record_ids.clone(),
             _ => return Ok(None),
         }
@@ -3638,7 +3879,9 @@ fn apply_write(
     sink: &Arc<RwLock<EmbeddedAletheiaSink>>,
     idempotency: &Arc<Mutex<IdempotencyStore>>,
     snapshots: &StoreSnapshots,
+    timings: &WriteTimings,
 ) -> WriteResult {
+    let validating = timings.time(WriteStage::Validate);
     validate_unique_recovery_keys(&command.records)?;
 
     // Consult the idempotency cache BEFORE running schema/evidence-link validation so that
@@ -3649,7 +3892,7 @@ fn apply_write(
         let store = idempotency
             .lock()
             .map_err(|_| ApiError::internal("idempotency store lock poisoned"))?;
-        if let Some(entry) = store.entries.get(&command.idempotency_key) {
+        if let Some(entry) = store.get(&command.idempotency_key) {
             if entry.payload_hash() != command.payload_hash {
                 return Err(ApiError::conflict(
                     "idempotency key reused with different payload",
@@ -3730,7 +3973,10 @@ fn apply_write(
         .map(|record| record.id().to_owned())
         .collect::<Vec<_>>();
 
+    drop(validating);
+
     if !is_pending {
+        let _receipt = timings.time(WriteStage::Receipt);
         let mut store = idempotency
             .lock()
             .map_err(|_| ApiError::internal("idempotency store lock poisoned"))?;
@@ -3762,6 +4008,7 @@ fn apply_write(
     }
 
     let report = {
+        let _ingest = timings.time(WriteStage::Ingest);
         let mut sink = sink
             .write()
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
@@ -3774,6 +4021,7 @@ fn apply_write(
         report
     };
     let response = DaemonIngestResponse::from_report(report, record_ids, false);
+    let _receipt = timings.time(WriteStage::Receipt);
     complete_idempotency_entry(
         &command.idempotency_key,
         &command.payload_hash,
@@ -9541,21 +9789,14 @@ pub fn idempotency_file_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join(IDEMPOTENCY_FILE)
 }
 
-/// Reads and parses the idempotency file directly (never creating it).
+/// Reads the write receipts directly (never creating a file).
 ///
-/// Returns `Ok(None)` when the file does not exist.
+/// Returns `Ok(None)` when there are none.
 fn read_idempotency_file_direct(
     path: &Path,
 ) -> std::result::Result<Option<IdempotencyFile>, WriteReceiptRepairError> {
-    match fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str::<IdempotencyFile>(&contents)
-            .map(Some)
-            .map_err(|error| WriteReceiptRepairError::IdempotencyFileUnreadable(error.to_string())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(WriteReceiptRepairError::IdempotencyFileUnreadable(
-            error.to_string(),
-        )),
-    }
+    receipts::read(path)
+        .map_err(|error| WriteReceiptRepairError::IdempotencyFileUnreadable(format!("{error:#}")))
 }
 
 /// BLAKE3 hex of a receipt entry's canonical serialized bytes (internal only).
@@ -10137,7 +10378,7 @@ fn handle_status(state: &ServerState) -> HttpResponse {
         Err(_) => return HttpResponse::error(ApiError::internal("agents lock poisoned")),
     };
     let idempotency_store_size = match state.idempotency.lock() {
-        Ok(store) => store.entries.len(),
+        Ok(store) => store.len(),
         Err(_) => return HttpResponse::error(ApiError::internal("idempotency lock poisoned")),
     };
     HttpResponse::json(
@@ -10153,6 +10394,7 @@ fn handle_status(state: &ServerState) -> HttpResponse {
             "oldest_active_job": oldest_active_job,
             "error_counts": state.error_counters.snapshot_json(),
             "pressure": state.pressure.snapshot_json(),
+            "write_stages": state.pressure.timings.snapshot_json(),
             "store_generation": state.snapshots.generation(),
             "token_rotation": state.tokens.status_json(),
             "storage_mode": state.storage_mode.as_str(),
@@ -10617,6 +10859,7 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         Ok(policy) => policy,
         Err(response) => return response,
     };
+    let wait = payload.wait();
     match enqueue_write_with_persist(
         state,
         scoped_key,
@@ -10624,6 +10867,7 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         &request_id,
         citation_policy,
         payload.persist_indexes.unwrap_or(true),
+        Some(wait),
     ) {
         Ok(response) => HttpResponse::success(Some(&request_id), 200, json!(response)),
         Err(error) => HttpResponse::error_with_id(&request_id, error),
@@ -14898,6 +15142,7 @@ fn handle_agent_register(request: &HttpRequest, state: &ServerState) -> HttpResp
         records,
         &request_id,
         DanglingCitationPolicy::default(),
+        Some(DEFAULT_WRITE_WAIT),
     ) {
         Ok(response) => HttpResponse::success(
             Some(&request_id),
@@ -15057,7 +15302,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
 
     // Check persisted idempotency first to handle post-restart replays.
     let persisted = match state.idempotency.lock() {
-        Ok(store) => store.entries.get(&scoped_key).cloned(),
+        Ok(store) => store.get(&scoped_key).cloned(),
         Err(_) => {
             return HttpResponse::error_with_id(
                 &request_id,
@@ -15118,6 +15363,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
                         records_clone,
                         &request_id_thread,
                         DanglingCitationPolicy::default(),
+                        None,
                     );
                     match response {
                         Ok(report) => update_job(
@@ -15200,6 +15446,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
             payload.records,
             &request_id_for_thread,
             DanglingCitationPolicy::default(),
+            None,
         );
         match response {
             Ok(report) => update_job(
@@ -15259,7 +15506,11 @@ fn handle_checkpoint(state: &ServerState) -> HttpResponse {
     let Ok(sink) = state.sink.read() else {
         return HttpResponse::error(ApiError::internal("embedded sink lock poisoned"));
     };
-    match sink.persist_indexes() {
+    let persisted = {
+        let _persist = state.pressure.timings.time(WriteStage::IndexPersist);
+        sink.persist_indexes()
+    };
+    match persisted {
         Ok(()) => HttpResponse::success(None, 200, json!({ "status": "checkpointed" })),
         Err(error) => HttpResponse::error(ApiError::internal(error.to_string())),
     }
@@ -15271,6 +15522,7 @@ fn enqueue_write(
     records: Vec<GraphRecord>,
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
+    wait: Option<Duration>,
 ) -> WriteResult {
     enqueue_write_with_persist(
         state,
@@ -15279,11 +15531,18 @@ fn enqueue_write(
         request_id,
         dangling_citation_policy,
         true,
+        wait,
     )
 }
 
 /// Enqueues a write like [`enqueue_write`], and says whether the write
 /// persists the store indexes after it commits.
+///
+/// `wait` bounds the time from admission to the answer. When it ends, a
+/// write that the worker has not started is given up (`queue_full`, nothing
+/// written), and a write that runs is left to finish (`write_pending`).
+/// `None` waits for the result: for a background job, which no client
+/// waits on.
 fn enqueue_write_with_persist(
     state: &ServerState,
     idempotency_key: String,
@@ -15291,25 +15550,52 @@ fn enqueue_write_with_persist(
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
     persist_indexes: bool,
+    wait: Option<Duration>,
 ) -> WriteResult {
     let payload_hash =
         records_hash(&records).map_err(|error| ApiError::internal(error.to_string()))?;
     let (response_tx, response_rx) = mpsc::channel();
+    let ticket = Arc::new(WriteTicket::new());
     let command = WriteCommand {
         idempotency_key,
         payload_hash,
         records,
         dangling_citation_policy,
         persist_indexes,
+        ticket: Arc::clone(&ticket),
         response_tx,
     };
     // Count the in-flight write before the worker can observe it, so the
     // worker's matching `on_complete` can never underflow the depth counter.
     state.pressure.on_enqueue();
     match state.write_tx.try_send(command) {
-        Ok(()) => response_rx.recv().map_err(|_| {
-            ApiError::internal(format!("write worker dropped request {request_id}"))
-        })?,
+        Ok(()) => {
+            let answer = wait.map_or_else(
+                || {
+                    response_rx
+                        .recv()
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                },
+                |wait| response_rx.recv_timeout(wait),
+            );
+            match answer {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) if ticket.expire() => {
+                    // The command keeps its queue slot until the worker
+                    // drops it, so the depth is not rolled back here.
+                    state.pressure.on_reject("records/ingest", request_id);
+                    state.error_counters.record_overload();
+                    Err(ApiError::expired_in_queue())
+                }
+                // The write may have finished as the wait ended.
+                Err(mpsc::RecvTimeoutError::Timeout) => response_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Err(ApiError::write_pending())),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(ApiError::internal(format!(
+                    "write worker dropped request {request_id}"
+                ))),
+            }
+        }
         Err(mpsc::TrySendError::Full(_)) => {
             state
                 .pressure
@@ -15602,6 +15888,8 @@ const fn status_text(status: u16) -> &'static str {
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Unknown",
     }
 }
@@ -16401,8 +16689,8 @@ mod busy_tests {
     use std::time::Duration;
 
     use super::{
-        ApiError, BusyCode, DaemonBusy, HttpResponse, QUEUE_FULL_MAX_WAIT, QUEUE_FULL_RETRY_BUDGET,
-        queue_full_wait,
+        ApiError, BusyCode, DaemonBusy, DaemonWritePending, HttpResponse, QUEUE_FULL_MAX_WAIT,
+        QUEUE_FULL_RETRY_BUDGET, queue_full_wait,
     };
 
     const FULL: DaemonBusy = DaemonBusy {
@@ -16412,6 +16700,15 @@ mod busy_tests {
 
     /// A full queue is waited out: the daemon's wait first, then double,
     /// up to the longest single wait.
+    #[test]
+    fn only_the_daemon_envelope_reads_as_a_pending_write() {
+        let sent = HttpResponse::error(ApiError::write_pending());
+        let body = sent.body.to_string();
+        assert!(DaemonWritePending::is_answer(sent.status, &body), "{body}");
+        assert!(!DaemonWritePending::is_answer(504, "gateway timeout"));
+        assert!(!DaemonWritePending::is_answer(500, &body));
+    }
+
     #[test]
     fn a_full_queue_waits_longer_each_time() {
         let wait =
@@ -17231,16 +17528,16 @@ mod tests {
             inserted: 1,
             unchanged: 0,
         };
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::from([(
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::from([(
                 "committed-key".to_owned(),
                 IdempotencyEntry::Committed {
                     payload_hash: payload_hash.clone(),
                     response: cached_response,
                 },
             )]),
-        }));
+        )));
         let (response_tx, response_rx) = mpsc::channel();
         let command = WriteCommand {
             idempotency_key: "committed-key".to_owned(),
@@ -17248,11 +17545,18 @@ mod tests {
             records: vec![record],
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         };
 
-        let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
-            .map_err(|error| anyhow!(error.message))?;
+        let response = apply_write(
+            &command,
+            &sink,
+            &idempotency,
+            &StoreSnapshots::default(),
+            &WriteTimings::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
 
         assert_eq!(response.succeeded, 1);
         assert!(response.idempotent);
@@ -17281,10 +17585,10 @@ mod tests {
             .map_err(|error| anyhow!(error.to_string()))?;
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17391,10 +17695,10 @@ mod tests {
 
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17519,10 +17823,10 @@ mod tests {
 
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17649,10 +17953,10 @@ mod tests {
 
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17814,10 +18118,10 @@ mod tests {
         let sink = Arc::new(RwLock::new(
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?,
         ));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let record = GraphRecord::node(
             "codegraph:v3:cross-key-current-node".to_owned(),
             NodeKind::Repository,
@@ -17835,10 +18139,17 @@ mod tests {
                 records: vec![record.clone()],
                 dangling_citation_policy: DanglingCitationPolicy::default(),
                 persist_indexes: true,
+                ticket: Arc::new(WriteTicket::new()),
                 response_tx,
             };
-            let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
-                .map_err(|error| anyhow!(error.message))?;
+            let response = apply_write(
+                &command,
+                &sink,
+                &idempotency,
+                &StoreSnapshots::default(),
+                &WriteTimings::default(),
+            )
+            .map_err(|error| anyhow!(error.message))?;
             assert_eq!(response.succeeded, 1);
             drop(response_rx);
         }
@@ -17862,10 +18173,10 @@ mod tests {
         let sink = Arc::new(RwLock::new(
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?,
         ));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let file_id = "codegraph:v3:cross-key-edge-file".to_owned();
         let symbol_id = "codegraph:v3:cross-key-edge-symbol".to_owned();
         let edge = GraphRecord::edge(
@@ -17903,10 +18214,17 @@ mod tests {
                 records: records.clone(),
                 dangling_citation_policy: DanglingCitationPolicy::default(),
                 persist_indexes: true,
+                ticket: Arc::new(WriteTicket::new()),
                 response_tx,
             };
-            let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
-                .map_err(|error| anyhow!(error.message))?;
+            let response = apply_write(
+                &command,
+                &sink,
+                &idempotency,
+                &StoreSnapshots::default(),
+                &WriteTimings::default(),
+            )
+            .map_err(|error| anyhow!(error.message))?;
             assert_eq!(response.succeeded, 3);
             drop(response_rx);
         }
@@ -17934,10 +18252,10 @@ mod tests {
             EmbeddedAletheiaSink::open(temp).map_err(|error| anyhow!(error.to_string()))?,
         ));
         let (write_tx, write_rx) = mpsc::sync_channel(capacity);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp),
@@ -17981,6 +18299,7 @@ mod tests {
             records: Vec::new(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         }
     }
@@ -18145,6 +18464,7 @@ mod tests {
             vec![record],
             "req-overload",
             DanglingCitationPolicy::default(),
+            None,
         )
         .expect_err("overloaded write must be rejected");
         assert_eq!(rejection.code, ErrorCode::QueueFull);
@@ -18314,6 +18634,7 @@ mod tests {
             Vec::new(),
             "req-oflow",
             DanglingCitationPolicy::default(),
+            None,
         )
         .expect_err("overloaded write must be rejected");
         assert_eq!(rejection.code, ErrorCode::QueueFull);
@@ -18421,6 +18742,7 @@ mod tests {
             "storage_mode",
             "store_generation",
             "token_rotation",
+            "write_stages",
         ];
         let actual: Vec<String> = keys.iter().map(|k| (*k).clone()).collect();
         assert!(body["store_generation"].is_u64(), "a count");
@@ -18461,6 +18783,184 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_write_ticket_settles_once() {
+        let worker_first = WriteTicket::new();
+        assert!(worker_first.start());
+        assert!(!worker_first.expire(), "a started write cannot be given up");
+        assert!(!worker_first.start());
+
+        let request_first = WriteTicket::new();
+        assert!(request_first.expire());
+        assert!(!request_first.start(), "a write given up never runs");
+        assert!(!request_first.expire());
+    }
+
+    #[test]
+    fn a_write_wait_ends_before_the_client_gives_up() {
+        let wait = |wait_ms: serde_json::Value| {
+            serde_json::from_value::<IngestPayload>(json!({"records": [], "wait_ms": wait_ms}))
+                .expect("payload")
+                .wait()
+        };
+        assert_eq!(wait(serde_json::Value::Null), DEFAULT_WRITE_WAIT);
+        assert_eq!(wait(json!(1_500)), Duration::from_millis(1_500));
+        assert_eq!(wait(json!(u64::MAX)), MAX_WRITE_WAIT);
+        assert!(DEFAULT_WRITE_WAIT < CLIENT_OPERATION_TIMEOUT);
+        assert!(MAX_WRITE_WAIT < CLIENT_LONG_OPERATION_TIMEOUT);
+    }
+
+    /// Issue #639: a write that waits past its deadline before the worker
+    /// takes it answers `queue_full`, and the worker never writes it.
+    #[test]
+    fn a_write_that_expires_in_the_queue_is_never_written() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, write_tx, write_rx) = build_pressure_test_state(temp.path(), 4)?;
+        // No worker runs yet, so the write cannot start.
+        let refused = enqueue_write(
+            &state,
+            "expired".to_owned(),
+            vec![rotation_probe_record("codegraph:v3:expired")],
+            "req-expired",
+            DanglingCitationPolicy::default(),
+            Some(Duration::ZERO),
+        )
+        .expect_err("the wait ends");
+        assert_eq!(refused.code, ErrorCode::QueueFull);
+        assert_eq!(refused.status, 429);
+        assert!(refused.retry_after_ms.is_some());
+        assert_eq!(
+            state.error_counters.snapshot_json()["retryable_overload"],
+            1
+        );
+        let pressure = state.pressure.snapshot_json();
+        assert_eq!(pressure["total_rejections"], 1);
+        assert_eq!(pressure["queue_depth"], 1, "the slot is held until drained");
+
+        let worker = spawn_write_worker(
+            write_rx,
+            Arc::clone(&state.sink),
+            Arc::clone(&state.idempotency),
+            Arc::clone(&state.pressure),
+            Arc::clone(&state.snapshots),
+        );
+        // The same request sent again is the first that is written.
+        let written = enqueue_write(
+            &state,
+            "expired".to_owned(),
+            vec![rotation_probe_record("codegraph:v3:expired")],
+            "req-again",
+            DanglingCitationPolicy::default(),
+            None,
+        )
+        .map_err(|error| anyhow!(error.message))?;
+        assert!(!written.idempotent, "the expired write wrote nothing");
+        assert_eq!(written.inserted, 1);
+        assert_eq!(state.snapshots.generation(), 1, "one write ran, not two");
+        assert_eq!(state.pressure.snapshot_json()["queue_depth"], 0);
+
+        drop(write_tx);
+        drop(state);
+        worker.join().expect("the worker stops");
+        Ok(())
+    }
+
+    /// Issue #639: a write that already runs when its wait ends answers
+    /// `write_pending`, commits, and gives its result to the same request
+    /// sent again.
+    #[test]
+    fn a_write_that_outlives_its_wait_answers_pending_and_commits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, write_tx, write_rx) = build_pressure_test_state(temp.path(), 4)?;
+        let worker = spawn_write_worker(
+            write_rx,
+            Arc::clone(&state.sink),
+            Arc::clone(&state.idempotency),
+            Arc::clone(&state.pressure),
+            Arc::clone(&state.snapshots),
+        );
+        let records = vec![rotation_probe_record("codegraph:v3:pending")];
+        let enqueue = |request_id: &str, wait| {
+            enqueue_write(
+                &state,
+                "pending".to_owned(),
+                records.clone(),
+                request_id,
+                DanglingCitationPolicy::default(),
+                wait,
+            )
+        };
+        let pending = thread::scope(|scope| {
+            // A held store lock keeps the write running. The request ends
+            // its wait only after the worker has taken the write.
+            let reader = state.sink.read().expect("the store lock");
+            let request = scope.spawn(|| enqueue("req-1", Some(Duration::from_secs(2))));
+            let answer = request.join().expect("the request ends");
+            drop(reader);
+            answer
+        })
+        .expect_err("the write still runs");
+        assert_eq!(pending.code, ErrorCode::WritePending);
+        assert_eq!(pending.status, 504);
+        assert!(pending.retry_after_ms.is_some());
+
+        let again = enqueue("req-2", None).map_err(|error| anyhow!(error.message))?;
+        assert!(again.idempotent, "the pending write committed: {again:?}");
+        assert_eq!(
+            state.error_counters.snapshot_json()["retryable_overload"],
+            0
+        );
+
+        // Each stage of the write that ran is timed.
+        let stages = state.pressure.timings.snapshot_json();
+        for stage in ["queue_wait", "validate", "receipt", "ingest"] {
+            assert!(
+                stages[stage]["count"].as_u64() > Some(0),
+                "{stage}: {stages}"
+            );
+        }
+        assert!(
+            stages["ingest"]["max_ms"].as_u64() > Some(1_000),
+            "the wait for the store lock counts as ingest: {stages}"
+        );
+        drop(write_tx);
+        drop(state);
+        worker.join().expect("the worker stops");
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_names_the_oldest_pending_write() {
+        let tracker = PressureTracker::new(4);
+        assert!(tracker.snapshot_json()["oldest_pending"].is_null());
+        tracker.on_enqueue();
+        tracker.on_enqueue();
+        *tracker.admitted_at() = VecDeque::from([1_000, 2_000]);
+        let oldest = |tracker: &PressureTracker| {
+            tracker.snapshot_json()["oldest_pending"]["start_time_unix_ms"].clone()
+        };
+        assert_eq!(oldest(&tracker), 1_000);
+        // A write that was not admitted leaves the oldest one in place.
+        tracker.on_enqueue();
+        tracker.on_reject_after_rollback("records/ingest", "req");
+        assert_eq!(oldest(&tracker), 1_000);
+        tracker.on_complete();
+        assert_eq!(oldest(&tracker), 2_000);
+        assert!(tracker.snapshot_json()["oldest_pending"]["age_ms"].is_u64());
+        tracker.on_complete();
+        assert!(tracker.snapshot_json()["oldest_pending"].is_null());
+    }
+
+    #[test]
+    fn connection_slots_stop_at_the_cap_and_come_back() {
+        let slots = ConnectionSlots::new(2);
+        let first = slots.take().expect("a free slot");
+        let _second = slots.take().expect("a free slot");
+        assert!(slots.take().is_none(), "the cap holds");
+        drop(first);
+        assert!(slots.take().is_some(), "a closed connection frees its slot");
+    }
+
     /// AC1 composition: the new job/error fields coexist with the #45 pressure
     /// block. After a real overload rejection the status body simultaneously
     /// exposes non-zero pressure rejections, retry guidance, the incremented
@@ -18484,6 +18984,7 @@ mod tests {
             Vec::new(),
             "req-compose",
             DanglingCitationPolicy::default(),
+            None,
         )
         .expect_err("overloaded write must be rejected");
 
@@ -18602,6 +19103,7 @@ mod tests {
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         })
     }
@@ -18656,7 +19158,7 @@ mod tests {
         let (_temp, sink) = empty_daemon_sink()?;
         let mut persist = DeferredPersist::default();
         persist.mark(Instant::now());
-        persist.run(&sink);
+        persist.run(&sink, &WriteTimings::default());
         assert!(!persist.is_due());
         Ok(())
     }
@@ -19002,10 +19504,10 @@ mod tests {
         let report = ingest_records(std::slice::from_ref(&observation), &mut raw_sink);
         assert!(report.is_success(), "{report:?}");
         let sink = Arc::new(RwLock::new(raw_sink));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
 
         let forget_command = retraction_write_command("forget-331", &[event, tombstone])?;
         let response = apply_write(
@@ -19013,6 +19515,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         assert_eq!(
@@ -19104,16 +19607,17 @@ mod tests {
         let report = ingest_records(std::slice::from_ref(&observation), &mut raw_sink);
         assert!(report.is_success(), "{report:?}");
         let sink = Arc::new(RwLock::new(raw_sink));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let pair = [event, tombstone];
         apply_write(
             &retraction_write_command("forget-331-a", &pair)?,
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         // A distinct idempotency key forces re-validation and re-ingest of the
@@ -19123,6 +19627,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         let records = {
@@ -21405,6 +21910,7 @@ mod tests {
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         })
     }
@@ -21416,10 +21922,10 @@ mod tests {
         // daemon refused the whole request; dropping the edges client-side
         // lost the criterion's link. The daemon now takes a restated edge.
         let (temp, sink) = empty_daemon_sink()?;
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let records = criterion_link_project_records(temp.path())?;
         let handles: Vec<(String, String)> = records
             .iter()
@@ -21448,6 +21954,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         assert_eq!(first.failed, 0, "{:?}", first.failures);
@@ -21478,6 +21985,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         assert_eq!((again.failed, again.inserted), (0, 0), "{again:?}");

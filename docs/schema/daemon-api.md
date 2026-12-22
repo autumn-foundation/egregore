@@ -116,6 +116,7 @@ All error codes are snake\_case identifiers. String literals at call sites in
 | `not_found`           | 404  | no        | no               | records/{id}, jobs/{id} |
 | `payload_too_large`   | 413  | no        | no               | ingest, jobs/ingest |
 | `queue_full`          | 429  | yes       | yes              | ingest |
+| `write_pending`       | 504  | yes (same key) | yes         | ingest, agents/register |
 | `query_timeout`       | 408  | yes       | no               | query  |
 | `internal_error`      | 500  | yes       | no               | all    |
 | `not_implemented`     | 501  | no        | no               | reserved |
@@ -194,8 +195,8 @@ Scope: `(agent_id, route, idempotency_key)`.
 - **Retention**: at least 24 hours after first commit.
 - **Replay, same payload**: returns the original `result` with HTTP 200.
 - **Replay, different payload**: returns `idempotency_conflict` (HTTP 409).
-- **Persistence**: state survives daemon restart via `idempotency.json` in the
-  daemon runtime directory.
+- **Persistence**: state survives daemon restart via the `idempotency.*` files
+  in the daemon runtime directory (`docs/schema/daemon-runtime.md`).
 - **Health reporting**: `GET /v1/status` reports `"idempotency_store_size"` so
   operators can size retention.
 
@@ -268,12 +269,20 @@ Any request including `tx_as_of` or `tx_since` fields must receive a
     "alive": true,
     "queue_capacity": <integer>,
     "queue_depth": <integer>,
+    "oldest_pending": { "start_time_unix_ms": <integer>, "age_ms": <integer> } or null,
     "total_rejections": <integer>,
     "saturation_transitions": <integer>,
     "last_saturated_at_unix_ms": <integer or null>,
     "last_recovered_at_unix_ms": <integer or null>,
     "recent_events": [ <PressureEvent...> ],
     "retry_after_ms": <integer, only present while saturated>
+  },
+  "write_stages": {
+    "queue_wait":    { "count": <integer>, "last_ms": <integer>, "max_ms": <integer>, "total_ms": <integer> },
+    "validate":      { ... },
+    "receipt":       { ... },
+    "ingest":        { ... },
+    "index_persist": { ... }
   },
   "store_generation": <integer>
 }
@@ -303,6 +312,9 @@ liveness-vs-operational distinction are documented for operators in
   `timeout` (`query_timeout`), `auth` (`unauthorized`), and `schema_validation`
   (`unknown_schema_version`). Counters only ever increase; a status read never
   resets or mutates them.
+
+- `write_stages` — where the time of a write goes, since this daemon started
+  (issue #639). See [Write stages](#write-stages).
 
 - `store_generation` — the writes the write worker has finished since this
   daemon started. It moves after each write is visible, failed writes
@@ -337,6 +349,20 @@ Optional payload fields:
   sends `false` on each batch and one checkpoint after the last, because a
   persist rewrites every index and a persist per batch makes a long ingest
   quadratic. The field is not part of the idempotency payload hash.
+- `wait_ms`: how long the caller waits for the answer, in milliseconds.
+  Default 25,000; the most the daemon waits is 595,000. When the wait ends
+  first, the answer says what became of the write (issue #639):
+  - `429 queue_full`: the worker had not started the write. The daemon gave
+    it up and wrote nothing. Send the same request again.
+  - `504 write_pending`: the worker is running the write, and it may still
+    commit. Send the same request again, with the same `idempotency_key`,
+    for its result.
+
+  `DaemonClient` names 5 seconds less than its own socket timeout, so the
+  answer always comes before the client gives up on the connection. Before,
+  the daemon waited with no bound: the client saw a dropped read, and the
+  write stayed in the queue with nobody waiting for it. A background job
+  (`POST /v1/jobs/ingest`) has no waiting client and no bound.
 
 Success result:
 
@@ -579,7 +605,9 @@ HTTP/1.1 429 Too Many Requests
 
 Every `queue_full` rejection echoes the caller's `request_id`, carries a
 positive `retry_after_ms`, and never echoes graph records, command output,
-secrets, or any other submitted payload text. The message is a fixed string.
+secrets, or any other submitted payload text. The message is one of two fixed
+strings: the queue was full, or the write waited too long in it. The caller
+does the same for both.
 
 ---
 
@@ -609,9 +637,46 @@ batch made the queue fill (`queue_full`). Now:
   adapter's edge index.
 - The index persist is deferred (`persist_indexes` above).
 
-The same write takes 0.4 seconds. `GET /v1/records` and the query verbs
+The same write took 0.4 seconds after that. `GET /v1/records` and the query verbs
 read the store through the same snapshot, so the store lock is held for a
 full read at most once between two writes.
+
+### Write stages
+
+`write_stages` in `GET /v1/status` times each stage of the write path. Each
+stage carries `count`, `last_ms`, `max_ms` and `total_ms`, since the daemon
+started. A stage that fails counts too.
+
+| Stage | What it covers |
+|-------|----------------|
+| `queue_wait` | From admission until the worker takes the write. |
+| `validate` | The checks before the write, and the edges made from evidence links. |
+| `receipt` | Writing the idempotency receipts: once before the write and once after. |
+| `ingest` | Writing the records, with the wait for the store lock. |
+| `index_persist` | Persisting the store indexes: after the answer, on a checkpoint, and at stop. |
+
+Average milliseconds per write of 20 new records, release build, before and
+after the receipts became a journal (`docs/schema/daemon-runtime.md`,
+section 2):
+
+| Records in the store | `validate` | `receipt` before | `receipt` after | `ingest` | one `index_persist` |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 0.1 | 6.7 | 1.5 | 4.5 | 6 |
+| 30,600 | 2.3 | 28.5 | 2.4 | 7.0 | 398 |
+| 101,200 | 5.7 | 125.3 | 1.8 | 7.1 | 1,243 |
+
+With the persist deferred, the receipts were what still grew: the daemon
+rewrote the receipt of every earlier write, twice for each new one. The
+persist still grows with the store, but it runs after the answer, once for a
+burst of writes, and only holds up a write that arrives while it runs.
+
+### Connections
+
+The daemon serves at most `write_queue_capacity` + 64 connections at once,
+each on its own thread. A waiting write keeps its connection, so even a full
+queue leaves 64 for reads and `GET /v1/health`. At the cap the daemon takes
+no new connection: the next one waits in the listen backlog, where it holds
+no thread and no request body.
 
 ### Pressure states
 
@@ -632,7 +697,11 @@ actually recovers, so a saturated daemon never looks idle.
 - `alive` — always `true`; pressure is backpressure, never a liveness signal.
 - `queue_capacity` — the bounded write-queue capacity.
 - `queue_depth` — writes currently admitted but not yet completed.
-- `total_rejections` — monotonic count of `queue_full` rejections.
+- `oldest_pending` — when the oldest of those writes was admitted, and its
+  age. `null` when none is pending. An age that climbs while `queue_depth`
+  stays above zero means one write is slow or stuck.
+- `total_rejections` — monotonic count of `queue_full` rejections, a write
+  given up in the queue included.
 - `saturation_transitions` — count of distinct entries into saturation.
 - `last_saturated_at_unix_ms` / `last_recovered_at_unix_ms` — transition
   timestamps, or `null` if the transition has not occurred.
@@ -677,7 +746,7 @@ actually recovers, so a saturated daemon never looks idle.
 Egregore's own client (`DaemonClient`, behind `eg ingest --adapter daemon`,
 the `eg serve` feeds and the MCP write tools) does this itself: on
 `queue_full` it waits `retry_after_ms`, doubling each time up to 5 seconds,
-and sends the same request again, for up to 30 seconds in all
+and sends the same request again, until 30 seconds have passed
 (`QUEUE_FULL_RETRY_BUDGET`). Only then does the busy answer reach its
 caller. `shutdown_in_progress` comes back at once.
 

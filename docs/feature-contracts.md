@@ -2850,7 +2850,15 @@ counted at the single write-admission reject site so background job-path
 rejections count too), `timeout` (`query_timeout`), `auth` (`unauthorized`), and
 `schema_validation` (`unknown_schema_version`). The existing `pressure` block
 (#45) and scalar fields are unchanged; a status read is strictly read-only and
-never mutates jobs or counters. Every field is a count/age/timestamp/code — safe
+never mutates jobs or counters. Issue #639 adds `pressure.oldest_pending` (the
+admission time and age of the oldest pending write) and `write_stages` (count and
+last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
+`index_persist`). A write request waits for its result at most `wait_ms` (default
+25 s, below the client's own timeout): a write the worker has not started by then is
+given up as `429 queue_full` with nothing written, and one that runs answers
+`504 write_pending` and may still commit. A receipt is appended to a
+journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2). The daemon serves at most
+`write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
 to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
 operational triage. See `docs/cli/daemon-status.md` and
 `docs/schema/daemon-api.md`.

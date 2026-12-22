@@ -1832,8 +1832,9 @@ fn a_mixed_graph_over_the_batch_bound_goes_whole_per_domain() {
     assert!(stdout.contains("failed: 0\n"), "{stdout}");
     let retry = daemon_ingest_stdout(&code_and_log, &data_dir, "batched", &batched);
     assert!(retry.contains("idempotent: true\n"), "{retry}");
-    let receipts = fs::read_to_string(runtime_dir_for_data_dir(&data_dir).join("idempotency.json"))
-        .expect("daemon receipts should be readable");
+    let receipts =
+        fs::read_to_string(runtime_dir_for_data_dir(&data_dir).join("idempotency.journal.jsonl"))
+            .expect("daemon receipts should be readable");
     assert!(
         receipts.contains("batched:codegraph\"")
             && receipts.contains("batched:log\"")
@@ -2813,8 +2814,8 @@ fn daemon_does_not_commit_when_idempotency_receipt_reservation_fails() {
         "daemon should be healthy, got: {health}"
     );
 
-    let idempotency_path = runtime_dir(&data_dir).join("idempotency.json");
-    let blocked_tmp_path = idempotency_path.with_extension(format!("tmp.{}", metadata.pid));
+    let blocked_tmp_path =
+        runtime_dir(&data_dir).join(format!("idempotency.pending.tmp.{}", metadata.pid));
     fs::create_dir(&blocked_tmp_path).expect("idempotency temp path should be blocked");
     let record = GraphRecord::node(
         "codegraph:v3:test-node".to_owned(),
@@ -3101,10 +3102,9 @@ fn daemon_reports_error_when_committed_receipt_cannot_be_persisted() {
     write_graph(&graph_path, &records);
     write_pending_idempotency(&data_dir, "blocked-commit-receipt", &records);
     let mut daemon = start_daemon(&data_dir);
-    let metadata = read_metadata(&data_dir);
-    let idempotency_path = runtime_dir(&data_dir).join("idempotency.json");
-    let blocked_tmp_path = idempotency_path.with_extension(format!("tmp.{}", metadata.pid));
-    fs::create_dir(&blocked_tmp_path).expect("idempotency temp path should be blocked");
+    // A committed receipt goes to the journal.
+    let blocked_tmp_path = runtime_dir(&data_dir).join("idempotency.journal.jsonl");
+    fs::create_dir(&blocked_tmp_path).expect("the receipt journal should be blocked");
 
     Command::cargo_bin("egregore")
         .expect("binary should run")
