@@ -1842,7 +1842,7 @@ fn package_workspace_pointer(
         candidate.push(segment);
     }
     candidate.push("Cargo.toml");
-    let pointer = std::fs::read_to_string(&candidate)
+    let pointer = crate::fs::read_repo_file(repo_root, &candidate)
         .ok()
         .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
         .and_then(|doc| {
@@ -1940,7 +1940,9 @@ fn lockfile_in_dir(
         candidate.push(segment);
     }
     candidate.push("Cargo.lock");
-    let status = match std::fs::read_to_string(&candidate) {
+    // A lockfile that resolves outside the repository (a committed symlink)
+    // is refused, never read: it reads as present but unreadable.
+    let status = match crate::fs::read_repo_file(repo_root, &candidate) {
         Ok(text) => {
             LockfileIndex::parse(&text).map_or(LockfileStatus::Invalid, LockfileStatus::Found)
         }
@@ -1969,7 +1971,8 @@ fn workspace_facts_in_dir(
         candidate.push(segment);
     }
     candidate.push("Cargo.toml");
-    let facts = match std::fs::read_to_string(&candidate) {
+    // A manifest that resolves outside the repository is unverifiable.
+    let facts = match crate::fs::read_repo_file(repo_root, &candidate) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => WorkspaceFacts::NoManifest,
         Err(_) => WorkspaceFacts::Unverifiable,
         Ok(text) => parse_workspace_facts(&text, repo_root, &dir_key),
@@ -2167,7 +2170,7 @@ fn path_dependency_closure(
             manifest.push(segment);
         }
         manifest.push("Cargo.toml");
-        let Ok(text) = std::fs::read_to_string(&manifest) else {
+        let Ok(text) = crate::fs::read_repo_file(repo_root, &manifest) else {
             continue;
         };
         let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
@@ -2219,6 +2222,10 @@ fn seed_member_pattern(
         if !prefix_rel.is_empty() && anchor_path.join("Cargo.toml").is_file() {
             push_candidate(&prefix_rel, pattern, exclude, queue);
         }
+        return;
+    }
+    // An anchor that resolves outside the repository is never enumerated.
+    if !crate::fs::resolves_within_repo(repo_root, &anchor_path).unwrap_or(false) {
         return;
     }
     for sub in manifest_dirs_under(&anchor_path) {
@@ -2608,7 +2615,14 @@ fn members_are_loadable(
             continue;
         }
         let mut matched_any = false;
-        for sub in all_dirs_under(&anchor_path) {
+        // An anchor that resolves outside the repository is never enumerated:
+        // it reads as a directory with no subdirectories.
+        let subs = if crate::fs::resolves_within_repo(repo_root, &anchor_path).unwrap_or(false) {
+            all_dirs_under(&anchor_path)
+        } else {
+            Vec::new()
+        };
+        for sub in subs {
             let candidate = if prefix_rel.is_empty() {
                 sub.clone()
             } else {

@@ -589,6 +589,26 @@ or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those two
 commands on a working tree whose `.git/config` you have not read.
 
+### A repository's symlinks never make a read leave it (Warden)
+
+A committed symlink is an ordinary `git clone` result, so `eg scan`, `refresh`,
+`init`, `import docs` and `brief` never read a file that resolves outside the
+repository root. Discovery skips a tracked path whose directory resolves
+outside the root (a shipped checkout's `vendor -> /elsewhere`); the manifest
+reader refuses a `Cargo.lock` or `Cargo.toml` it opens by name when it resolves
+outside (the lockfile reads as `lockfile_unreadable`, the manifest as
+unverifiable); `import docs` treats an outside doc root as absent; and `brief`
+counts zero lines for an untracked path that resolves outside or is not a
+regular file (`/dev/zero` used to grow one line buffer until the allocation
+aborted). The shared check is `crate::fs::resolves_within_repo` /
+`read_repo_file`; symlinks that stay inside the repository are followed as
+before. `tests/integration/scan_symlink_escape.rs` drives each case through the
+binary. See `docs/cli/scan.md`, "Nothing outside the repository is read".
+
+Honest limit: the check resolves a path, then reads it. A local process that
+swaps a directory for a symlink between the two can still race it; the threat
+model here is repository content, not a concurrent local attacker.
+
 ### Receiver method calls with an unproven type are `ambiguous` (#589)
 
 A `CALLS` edge is labeled `resolved` (confidence `1.0`, with call-site spans)

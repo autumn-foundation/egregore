@@ -296,5 +296,7 @@ mod log_frame_host_paths;
 mod scan_logs_credential_urls;
 // Warden: a repository's .git/config never makes a read command run a program.
 mod git_config_command_exec;
+// Warden: eg scan never reads a file outside the repository through a symlink.
+mod scan_symlink_escape;
 // Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
 mod write_error_remedy;
