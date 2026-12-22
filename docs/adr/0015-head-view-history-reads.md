@@ -54,13 +54,32 @@ lane reads every commit until it is added with an equivalence test.
 
 A `--graph` read of a history graph never holds the file. A byte scan looks
 for a delta marker; without one the file is read as before. Otherwise a first
-pass parses and validates every line exactly as before (same errors) and keeps
-a few fields per record (`ChainStub`); the same chain logic, made generic over
-`ChainRecord`, plans the view (`HeadViewPlanner`); a second pass parses only
-the lines the plan keeps. Graphs whose chains share commit SHAs across
+pass decodes a few fields per record (`ChainStub`); the same chain logic, made
+generic over `ChainRecord`, plans the view (`HistoryReadPlanner`); a second
+pass decodes only the lines the plan keeps. Graphs whose chains share commit SHAs across
 repositories need ownership routing over every edge and fall back to the
 in-memory head view. A `--data-dir` read applies the same view to the store's
 physical records (`read_all_records_with_view`).
+
+### What each pass checks
+
+The first pass checks every line for JSON syntax, its schema version, and the
+fields a plan reads: `record_type`, `id`, `kind` or `label`, `domain`,
+`source`, `target`, `deleted_id`, `temporal` and `history_delta`. A fault
+there fails the read with the error and line number of a whole-file read
+(`HistoryReadPlanner::push_line` decodes such a line whole, for its error).
+The second pass checks every field of the lines it keeps.
+
+So a mistyped or missing field that no plan reads (a `summary`, a `span`), on
+a line the view drops, does not fail the read. `eg validate` is the complete
+check of a graph file.
+
+*Amended 2026-12-22 (issue #652).* At first the first pass decoded and
+validated every record in full, to report the same errors as a whole-file
+read. That was more than half of the instructions of an answer, about 90% of
+it spent on records the view then dropped, and it grew with the length of the
+history while the answer grows with the tree. A dropped record's other fields
+never reach an answer, so checking them bought nothing but the error.
 
 ### Invariants
 
@@ -75,6 +94,9 @@ physical records (`read_all_records_with_view`).
 - **I3 (streaming = in memory).** The streaming plan equals the in-memory head
   view, record for record and in order
   (`the_streaming_plan_equals_the_in_memory_head_view`).
+- **I4 (stub from line = stub from record).** The stub read from a line equals
+  the stub of the record it decodes to, for every node kind and edge label
+  (`a_stub_read_from_a_line_equals_the_stub_of_its_record`).
 
 Two lanes did not meet I1 at first, because they did not HEAD-anchor at all:
 `orient` counted every commit's copy of every symbol (37 symbols in a file
