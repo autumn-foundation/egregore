@@ -10,24 +10,18 @@ Before refactoring a function or changing a public API:
 # 1. Find the symbol's stable record ID and location
 egregore query symbol daemon::handle_query --data-dir .egregore --format json
 
-# 2. Grep the JSONL for CALLS edges that target this symbol
-#    (the graph captures direct callers)
-grep '"label":"CALLS"' graph.jsonl | grep "daemon::handle_query" \
-  | grep -o '"summary":"[^"]*"'
+# 2. Who calls or references it directly? (raise --max-depth for indirect callers)
+egregore query transitive-callers daemon::handle_query --max-depth 1 --data-dir .egregore --format text
 
-# 3. Check what the function itself calls (its dependency surface)
-grep '"summary":"daemon::handle_query calls' graph.jsonl \
-  | grep -o '"summary":"[^"]*"'
-
-# 4. Check what types/constants it references
-grep '"summary":"daemon::handle_query mentions' graph.jsonl \
-  | grep -o '"summary":"[^"]*"'
+# 3. What does it call, and which types and constants does it use?
+egregore query deps daemon::handle_query --data-dir .egregore --format text
 ```
 
 Reading results:
 - **Callers** = scope of breakage if the signature changes
 - **Callees** = what your refactor must preserve behavior for
 - **References** = constants, types, and error constructors your implementation depends on (non-call code uses)
+- **`resolution=ambiguous`** = the name matched several definitions; open the call site before you rely on it
 
 ---
 
@@ -36,16 +30,15 @@ Reading results:
 Before starting a refactor, establish the full contact surface:
 
 ```powershell
-# Everything that touches the target module
-grep '"src/daemon.rs"' graph.jsonl | grep '"label":"IMPORTS"' \
-  | grep -o '"summary":"[^"]*"'
+# Which files import the target module? (`use` lines only; a full-path call
+# such as crate::daemon::f() shows up in transitive-callers instead)
+egregore query who-imports crate::daemon --data-dir .egregore --format text
 
 # All symbols the module defines (the public API)
 egregore query file src/daemon.rs --data-dir .egregore --format text
 
 # Semantic neighbors (related concepts that might need updating too)
-egregore query semantic "daemon request handling" \
-  --data-dir .egregore-semantic --format text --limit 15
+egregore query semantic "daemon request handling" --data-dir .egregore-semantic --format text --limit 15
 ```
 
 Combine structural (exact imports/callers) with semantic (related concepts) to avoid missing implicit dependencies.
@@ -58,20 +51,16 @@ When exploring an unfamiliar codebase without knowing the symbol names:
 
 ```powershell
 # Find rate limiting / throttling code
-egregore query semantic "rate limiting request throttling" \
-  --data-dir .egregore-semantic --format text
+egregore query semantic "rate limiting request throttling" --data-dir .egregore-semantic --format text
 
 # Find error recovery / retry logic
-egregore query semantic "retry backoff error recovery" \
-  --data-dir .egregore-semantic --format text
+egregore query semantic "retry backoff error recovery" --data-dir .egregore-semantic --format text
 
 # Find authentication / authorization
-egregore query semantic "authentication token verification" \
-  --data-dir .egregore-semantic --format text
+egregore query semantic "authentication token verification" --data-dir .egregore-semantic --format text
 
 # Find database write path
-egregore query semantic "persist write commit transaction" \
-  --data-dir .egregore-semantic --format text
+egregore query semantic "persist write commit transaction" --data-dir .egregore-semantic --format text
 ```
 
 Once you have candidate symbol names from semantic search, use `query symbol` for exact location and `query file` to see their siblings.
@@ -81,43 +70,35 @@ Once you have candidate symbol names from semantic search, use `query symbol` fo
 ## Architecture Exploration — "How is this codebase structured?"
 
 ```powershell
-# See all files and their top-level module structure
+# See the directories, files and entry points
+egregore query orient --data-dir .egregore --format text
+
+# See what the crate root defines
 egregore query file src/lib.rs --data-dir .egregore --format text
 
-# Find all modules (broad sweep)
-grep '"kind":"Module"' graph.jsonl | grep -o '"name":"[^"]*"' | sort -u
-
-# Find all public trait definitions
-grep '"symbol_kind":"Trait"' graph.jsonl | grep -o '"summary":"[^"]*"' | head -20
+# Find the public API (Rust): traits, types and functions, each with its `kind`
+egregore query public-api --data-dir .egregore
 
 # Find all error types
-egregore query semantic "error type definition" \
-  --data-dir .egregore-semantic --format text --limit 10
+egregore query semantic "error type definition" --data-dir .egregore-semantic --format text --limit 10
 ```
 
 ---
 
 ## Cross-Commit Comparison — "How did X change?"
 
-Requires a history graph (`scan-history`) and a store ingested from it.
+Requires a store with history, which `egregore init` builds. `--at` and `deltas` take a SHA, so let Git resolve `HEAD~5`.
 
 ```powershell
 # What did this symbol look like 5 commits ago?
-egregore query symbol daemon::handle_query \
-  --data-dir .egregore --at HEAD~5
+egregore query symbol daemon::handle_query --data-dir .egregore --at $(git rev-parse HEAD~5)
 
 # What does it look like now?
-egregore query symbol daemon::handle_query \
-  --data-dir .egregore --at HEAD
+egregore query symbol daemon::handle_query --data-dir .egregore --at $(git rev-parse HEAD)
 
-# Which symbols drifted most semantically across the history?
-egregore query drift --data-dir .egregore --limit 20 --format text
+# Which symbols and files changed over those 5 commits?
+egregore query deltas $(git rev-parse HEAD~5) $(git rev-parse HEAD) --data-dir .egregore
 ```
-
-Drift score interpretation:
-- **> 0.4**: Major semantic change — logic or responsibility likely shifted
-- **0.2–0.4**: Moderate change — worth reviewing what changed
-- **< 0.2**: Minor change — likely renaming, formatting, or small additions
 
 ---
 
@@ -140,7 +121,7 @@ This pattern gives an agent precise, bounded context (36 lines) instead of an en
 
 ## Keeping the Index Fresh
 
-Egregore is snapshot-based — re-run scan + ingest when code changes significantly.
+Egregore is snapshot-based — refresh the store when code changes. Do not re-run `scan` + `ingest` for this: an ingest only adds, so renamed and deleted code keeps answering as live.
 
 Suggested triggers:
 - After a branch merge or large PR
@@ -148,27 +129,25 @@ Suggested triggers:
 - After any change to a module's public API
 
 ```powershell
-# Quick refresh (structural only, ~seconds)
-egregore scan . --out graph.jsonl
-egregore ingest graph.jsonl --adapter embedded --data-dir .egregore
+# Structural store: changed files, deletions and new commits (~seconds)
+egregore refresh . --data-dir .egregore
 
-# Full refresh with semantic (downloads model from cache, ~minutes for large repos)
-egregore ingest graph.jsonl --adapter embedded --data-dir .egregore-semantic --embed
+# Semantic store: also re-embeds what changed (loads the model from cache)
+egregore refresh . --data-dir .egregore-semantic --embed
 ```
 
-For CI integration, run `scan` + `ingest` (structural only) on every PR and store the result as an artifact. Semantic ingest on merge to trunk.
+For CI integration, run `egregore init . --data-dir .egregore --no-embed` on every PR and store the result as an artifact. Semantic ingest on merge to trunk.
 
 ---
 
 ## Gitignore
 
-Keep the stores out of version control:
+Keep the stores, their runtime directories and the graphs' `.idx` sidecars out of version control:
 
 ```gitignore
-.egregore/
-.egregore-semantic/
-graph.jsonl
-history.graph.jsonl
+.egregore*/
+graph.jsonl*
+history.graph.jsonl*
 ```
 
-The JSONL files are fully reproducible from the repo; the stores are derived from the JSONL.
+The JSONL files and the stores are fully reproducible from the repo.

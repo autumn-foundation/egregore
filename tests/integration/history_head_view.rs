@@ -247,6 +247,7 @@ const LANES: &[&[&str]] = &[
     &["file", "src/shapes.rs", "--format", "text"],
     &["load-bearing"],
     &["stability"],
+    &["effects"],
     &["context", "user"],
     &["context", "legacy"],
     &["subsystem", "src"],

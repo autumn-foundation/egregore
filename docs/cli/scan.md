@@ -114,6 +114,29 @@ appear in `skipped_by_extension`, so coverage percentages are not diluted:
 A file tracked under `target/` is excluded exactly like an untracked one: it
 never enters `files_walked` or the skip tally, and never becomes a graph node.
 
+### Nothing outside the repository is read
+
+A repository's content is attacker-controlled, and `git clone` checks a
+committed symlink out as a symlink. So the scan never reads a file that
+resolves outside the scanned root (`crate::fs::resolves_within_repo`):
+
+* A symlinked source file is not walked (it is not a regular file).
+* A tracked path whose directory resolves outside the root (a shipped
+  checkout whose index lists `vendor/lib.rs` while `vendor` is a symlink out)
+  is not walked either. Git never tracks a path beneath a symlink, so such a
+  path is an index/working-tree mismatch, never a real source file.
+* `Cargo.lock` and the `Cargo.toml` files the manifest reader opens by name
+  (workspace roots, `package.workspace` pointers, path-dependency closures,
+  member globs) are refused when they resolve outside the root. A refused
+  lockfile reads as present but unreadable (`lockfile_unreadable`), never as
+  `locked`; a refused workspace manifest is unverifiable.
+* `eg import docs` treats a doc root (`docs/adr`, …) that resolves outside
+  the root as absent, and `eg brief` counts zero lines for an untracked path
+  that resolves outside the root or is not a regular file (`/dev/zero`, a
+  FIFO).
+
+A symlink that stays inside the repository is followed as before.
+
 ### Operator scan scope (`[scan] include` / `exclude`)
 
 `egregore.toml` can pin which tracked paths are in scope. A repository often
