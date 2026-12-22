@@ -647,6 +647,37 @@ pub(crate) fn load_transitive_callers_records_from_jsonl(
 ) -> Result<Vec<GraphRecord>> {
     use crate::graph_index::Selector;
 
+    load_reach_records_from_jsonl(graph, handle, Selector::Callers(handle.to_owned()))
+}
+
+/// Loads the records `eg query transitive-callees <handle> --graph` needs on
+/// the plain current-state, unscoped path.
+///
+/// The outbound mirror of [`load_transitive_callers_records_from_jsonl`]: the
+/// lane resolves its handle the same way, then walks the outbound
+/// `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` reach that
+/// [`Selector::Callees`](crate::graph_index::Selector::Callees) hydrates. The
+/// same outcomes read the whole file.
+pub(crate) fn load_transitive_callees_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::Selector;
+
+    load_reach_records_from_jsonl(graph, handle, Selector::Callees(handle.to_owned()))
+}
+
+/// The targeted read behind the reach lanes: `reach` plus what
+/// `resolve_failure_handle` needs to resolve `handle` as the whole graph does.
+/// See [`load_transitive_callers_records_from_jsonl`] for the outcomes that
+/// read the whole file instead.
+fn load_reach_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+    reach: crate::graph_index::Selector,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::Selector;
+
     let task_shaped = handle.starts_with("project:")
         || !matches!(
             crate::query::resolve_task_ids(&[], handle),
@@ -658,7 +689,7 @@ pub(crate) fn load_transitive_callers_records_from_jsonl(
     let selectors = [
         super::symbol_handle_selector(handle),
         Selector::ByPath(handle.to_owned()),
-        Selector::Callers(handle.to_owned()),
+        reach,
     ];
     let records = load_records_from_jsonl_selected_many(graph, &selectors)?;
     let index = crate::query::RepositoryIndex::build(&records);
@@ -1343,6 +1374,32 @@ mod transitive_callers_read_tests {
         // The repository node, three symbols and two CALLS edges.
         assert_eq!(records.len(), 6, "read {} of {total}", records.len());
         assert_eq!(names(&records), ["leaf", "mid", "top"]);
+    }
+
+    #[test]
+    fn callees_indexed_read_hydrates_only_the_outbound_reach() {
+        let (_dir, path, total) = indexed_graph();
+        let records =
+            load_transitive_callees_records_from_jsonl(&path, "top").expect("targeted read");
+        // The repository node, three symbols and two CALLS edges.
+        assert_eq!(records.len(), 6, "read {} of {total}", records.len());
+        assert_eq!(names(&records), ["leaf", "mid", "top"]);
+        // `leaf` calls nothing, so its read stays its own neighbourhood.
+        let records =
+            load_transitive_callees_records_from_jsonl(&path, "leaf").expect("targeted read");
+        assert!(records.len() <= 6, "read {} of {total}", records.len());
+    }
+
+    #[test]
+    fn callees_miss_task_handle_and_absent_index_read_the_whole_graph() {
+        let (_dir, path, total) = indexed_graph();
+        for handle in ["no_such_symbol", "owner/repo#12", "t.jsonl:1"] {
+            let records = load_transitive_callees_records_from_jsonl(&path, handle).expect("cold");
+            assert_eq!(records.len(), total, "{handle} reads the whole graph");
+        }
+        std::fs::remove_file(index_path_for(&path)).expect("drop index");
+        let records = load_transitive_callees_records_from_jsonl(&path, "top").expect("cold read");
+        assert_eq!(records.len(), total);
     }
 
     #[test]

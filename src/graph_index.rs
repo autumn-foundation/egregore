@@ -22,11 +22,12 @@
 //! discipline but none of its code.
 
 use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::Write,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use crate::{
@@ -118,6 +119,34 @@ pub enum Selector {
     /// containment ancestry and no handle resolution: pair it with the
     /// handle's own [`Selector::ById`] / [`Selector::ByName`] closure.
     Callers(String),
+    /// The outbound `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` reach of every
+    /// node a symbol handle names: the mirror of [`Selector::Callers`], and the
+    /// record set `query transitive-callees` reads after it has resolved its
+    /// anchor, whatever `--max-depth` is. An edge target is hydrated even when
+    /// the lane reports it as `unresolved` and never walks it; a target no
+    /// record defines contributes nothing, so the lane still reports
+    /// `missing_target`. Pair it with the handle's own closure in the same way.
+    Callees(String),
+}
+
+/// Which way a reach walk follows an edge (see [`Selector::Callers`] and
+/// [`Selector::Callees`]).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Reach {
+    /// From an edge's target to its source.
+    Inbound,
+    /// From an edge's source to its target.
+    Outbound,
+}
+
+impl Reach {
+    /// The labels the matching query lane walks, so the two can never drift.
+    const fn labels(self) -> &'static [EdgeLabel] {
+        match self {
+            Self::Inbound => crate::query::TRANSITIVE_CALLER_LABELS,
+            Self::Outbound => crate::query::TRANSITIVE_CALLEE_LABELS,
+        }
+    }
 }
 
 /// The in-memory form of a [`GraphIndex`]: sorted maps from lookup keys to
@@ -567,7 +596,7 @@ impl FileTable<'_> {
 /// What the closure walk needs from an index: posting lists and record reads.
 trait IndexView {
     fn postings(&self, table: Table, key: &str) -> Vec<u64>;
-    fn record_at(&self, offset: u64) -> Option<GraphRecord>;
+    fn record_at(&self, offset: u64) -> Option<Rc<GraphRecord>>;
 }
 
 /// An index body plus the graph bytes, both in memory.
@@ -581,8 +610,8 @@ impl IndexView for MemView<'_> {
         self.body.map(table).get(key).cloned().unwrap_or_default()
     }
 
-    fn record_at(&self, offset: u64) -> Option<GraphRecord> {
-        read_record_at(self.bytes, offset)
+    fn record_at(&self, offset: u64) -> Option<Rc<GraphRecord>> {
+        read_record_at(self.bytes, offset).map(Rc::new)
     }
 }
 
@@ -593,6 +622,12 @@ struct FileView {
     graph: fs::File,
     tables: [(u64, u64); TABLE_COUNT],
     failed: Cell<bool>,
+    /// Every record the current closure walk has decoded, by line offset. A
+    /// walk meets an edge from both of its ends and hydration then needs it
+    /// again, so without this a reach that spans most of a repository decodes
+    /// more lines than the cold scan. [`LazyGraphIndex::hydrate_many`] empties
+    /// it, so it never outlives one read.
+    decoded: RefCell<HashMap<u64, Rc<GraphRecord>>>,
 }
 
 impl FileView {
@@ -614,14 +649,19 @@ impl IndexView for FileView {
         })
     }
 
-    fn record_at(&self, offset: u64) -> Option<GraphRecord> {
-        let record = read_record_in_file(&self.graph, offset).unwrap_or(None);
-        if record.is_none() {
+    fn record_at(&self, offset: u64) -> Option<Rc<GraphRecord>> {
+        if let Some(record) = self.decoded.borrow().get(&offset) {
+            return Some(Rc::clone(record));
+        }
+        let Some(record) = read_record_in_file(&self.graph, offset).unwrap_or(None) else {
             // A validated index only points at lines that parsed at build
             // time, so a miss means damage or a changed graph.
             self.failed.set(true);
-        }
-        record
+            return None;
+        };
+        let record = Rc::new(record);
+        self.decoded.borrow_mut().insert(offset, Rc::clone(&record));
+        Some(record)
     }
 }
 
@@ -982,6 +1022,7 @@ impl LazyGraphIndex {
                 graph: graph_file,
                 tables: header.tables,
                 failed: Cell::new(false),
+                decoded: RefCell::default(),
             },
             has_temporal_history: header.has_temporal_history,
         })
@@ -1003,8 +1044,8 @@ impl LazyGraphIndex {
         self.view.table(Table::Kind).keys()
     }
 
-    /// Hydrates the closure for a selector by reading exactly one line per
-    /// offset, reproducing the records the cold path would produce.
+    /// Hydrates the closure for a selector by decoding each line it needs
+    /// once, reproducing the records the cold path would produce.
     ///
     /// Returns `None` for [`Selector::Whole`] (the caller cold-scans).
     ///
@@ -1027,18 +1068,24 @@ impl LazyGraphIndex {
         selectors: &[Selector],
     ) -> std::io::Result<Option<Vec<GraphRecord>>> {
         let mut offsets: BTreeSet<u64> = BTreeSet::new();
+        self.view.decoded.take();
         for selector in selectors {
             let Some(closure) = closure_offsets_in(&self.view, selector) else {
                 return Ok(None);
             };
             offsets.extend(closure);
         }
+        let mut decoded = self.view.decoded.take();
         if self.view.failed.get() {
             return Err(corrupt("index read failed"));
         }
         let mut records = Vec::with_capacity(offsets.len());
         for offset in offsets {
-            match read_record_in_file(&self.view.graph, offset)? {
+            let record = match decoded.remove(&offset) {
+                Some(record) => Some(Rc::unwrap_or_clone(record)),
+                None => read_record_in_file(&self.view.graph, offset)?,
+            };
+            match record {
                 Some(record) => records.push(record),
                 None => {
                     return Err(corrupt(&format!(
@@ -1088,14 +1135,8 @@ fn closure_offsets_in<V: IndexView>(view: &V, selector: &Selector) -> Option<Vec
             walk.add_id_versions(id);
             walk.climb_ancestry(id);
         }
-        Selector::Callers(handle) => {
-            let roots = if handle.starts_with("codegraph:") {
-                vec![handle.clone()]
-            } else {
-                walk.ids_at(Table::Name, handle)
-            };
-            walk.inbound_callers(roots);
-        }
+        Selector::Callers(handle) => walk.reach(handle, Reach::Inbound),
+        Selector::Callees(handle) => walk.reach(handle, Reach::Outbound),
     }
     Some(walk.offsets.into_iter().collect())
 }
@@ -1154,10 +1195,10 @@ impl<V: IndexView> Closure<'_, V> {
                 source,
                 target,
                 ..
-            }) = self.view.record_at(edge_offset)
+            }) = self.view.record_at(edge_offset).as_deref()
             {
-                self.add_edge(edge_offset, &edge_id);
-                let other = if source == id { &target } else { &source };
+                self.add_edge(edge_offset, edge_id);
+                let other = if source == id { target } else { source };
                 self.add_id_versions(other);
                 self.offsets
                     .extend(self.view.postings(Table::Adjacency, other));
@@ -1178,47 +1219,57 @@ impl<V: IndexView> Closure<'_, V> {
                 source,
                 target,
                 ..
-            }) = self.view.record_at(edge_offset)
+            }) = self.view.record_at(edge_offset).as_deref()
             {
-                self.add_edge(edge_offset, &edge_id);
+                self.add_edge(edge_offset, edge_id);
                 let other = if source == id { target } else { source };
-                self.add_id_versions(&other);
-                self.climb_ancestry(&other);
+                self.add_id_versions(other);
+                self.climb_ancestry(other);
             }
         }
         self.climb_ancestry(id);
     }
 
-    /// Walks the inbound `CALLS`/`REFERENCES` reach of `roots` to its fixpoint
-    /// (see [`Selector::Callers`]). Each id is walked once, so cycles end.
-    fn inbound_callers(&mut self, roots: Vec<String>) {
+    /// Walks the reach of every node `handle` names to its fixpoint (see
+    /// [`Selector::Callers`] and [`Selector::Callees`]). Each id is walked
+    /// once, so cycles end.
+    fn reach(&mut self, handle: &str, reach: Reach) {
+        let mut stack = if handle.starts_with("codegraph:") {
+            vec![handle.to_owned()]
+        } else {
+            self.ids_at(Table::Name, handle)
+        };
         let mut walked: BTreeSet<String> = BTreeSet::new();
-        let mut stack = roots;
         while let Some(node) = stack.pop() {
             if !walked.insert(node.clone()) {
                 continue;
             }
             self.add_id_versions(&node);
             for edge_offset in self.view.postings(Table::Adjacency, &node) {
+                let record = self.view.record_at(edge_offset);
                 let Some(GraphRecord::Edge {
                     id: edge_id,
                     label,
                     source,
                     target,
                     ..
-                }) = self.view.record_at(edge_offset)
+                }) = record.as_deref()
                 else {
                     continue;
                 };
-                if target != node || !crate::query::TRANSITIVE_CALLER_LABELS.contains(&label) {
+                let (near, far) = match reach {
+                    Reach::Inbound => (target, source),
+                    Reach::Outbound => (source, target),
+                };
+                if *near != node || !reach.labels().contains(label) {
                     continue;
                 }
                 // Every write of the edge id (a later version decides which
                 // one is live) and every tombstone that retracts it.
                 self.offsets.insert(edge_offset);
-                self.add_id_versions(&edge_id);
-                if !walked.contains(&source) {
-                    stack.push(source);
+                self.add_id_versions(edge_id);
+                if !walked.contains(far) {
+                    stack.push(far.clone());
                 }
             }
         }
@@ -1237,7 +1288,7 @@ impl<V: IndexView> Closure<'_, V> {
             .filter_map(|o| self.view.record_at(o))
             .any(|record| {
                 matches!(
-                    record,
+                    *record,
                     GraphRecord::Node {
                         kind: NodeKind::Import,
                         ..
@@ -1263,13 +1314,14 @@ impl<V: IndexView> Closure<'_, V> {
                 continue;
             }
             for edge_offset in self.view.postings(Table::Adjacency, &node) {
+                let record = self.view.record_at(edge_offset);
                 let Some(GraphRecord::Edge {
                     id: edge_id,
                     label,
                     source,
                     target,
                     ..
-                }) = self.view.record_at(edge_offset)
+                }) = record.as_deref()
                 else {
                     continue;
                 };
@@ -1278,18 +1330,18 @@ impl<V: IndexView> Closure<'_, V> {
                 // shape (`File —IMPORTS→ Import`); the issue-#444 module-target
                 // edge (`File —IMPORTS→ Module|File`) is a dependency edge and
                 // must not climb.
-                let is_parent_edge = target == node
+                let is_parent_edge = *target == node
                     && match label {
                         EdgeLabel::Contains | EdgeLabel::Defines => true,
                         EdgeLabel::Imports => self.node_is_import_kind(&node),
                         _ => false,
                     };
                 if is_parent_edge {
-                    self.add_edge(edge_offset, &edge_id);
-                    self.add_id_versions(&source);
+                    self.add_edge(edge_offset, edge_id);
+                    self.add_id_versions(source);
                     self.offsets
-                        .extend(self.view.postings(Table::Adjacency, &source));
-                    stack.push(source);
+                        .extend(self.view.postings(Table::Adjacency, source));
+                    stack.push(source.clone());
                 }
             }
         }
@@ -2325,6 +2377,138 @@ mod tests {
             }
         }
         assert!(compared > 10_000, "compared {compared}");
+    }
+
+    /// One read decodes a line once however often its walk meets the record,
+    /// and leaves nothing behind for the next read of the same index.
+    #[test]
+    fn a_read_decodes_each_line_once_and_keeps_nothing() {
+        let mut graph = Graph::new();
+        let ids: Vec<String> = ["a", "b"].map(|n| sym_id("src/x.rs", n)).to_vec();
+        for (n, id) in ids.iter().enumerate() {
+            graph.push(GraphRecord::syntax_node(
+                id.clone(),
+                NodeKind::Symbol,
+                "src/x.rs".to_owned(),
+                span(n + 1, n + 2),
+                format!("f{n}"),
+                "rust",
+                format!("fn f{n}"),
+            ));
+        }
+        graph.push(GraphRecord::edge(
+            EdgeLabel::Calls,
+            ids[0].clone(),
+            ids[1].clone(),
+            None,
+            "calls".to_owned(),
+        ));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("graph.jsonl");
+        fs::write(&path, jsonl(&graph)).expect("write graph");
+        GraphIndex::build(&path)
+            .expect("build")
+            .write_atomic(&index_path_for(&path))
+            .expect("write index");
+        let index = LazyGraphIndex::open(&path).expect("open");
+
+        let edge = index.view.postings(Table::Adjacency, &ids[0])[0];
+        let first = index.view.record_at(edge).expect("record");
+        let second = index.view.record_at(edge).expect("record");
+        assert!(Rc::ptr_eq(&first, &second), "the second read is the first");
+
+        let selector = Selector::Callees(ids[0].clone());
+        let read = index.hydrate(&selector).expect("read").expect("targeted");
+        assert_eq!(read, cold_records(&jsonl(&graph)).expect("cold"));
+        assert!(index.view.decoded.borrow().is_empty());
+        let again = index.hydrate(&selector).expect("read").expect("targeted");
+        assert_eq!(again, read);
+    }
+
+    /// Adds what an outbound walk can meet beyond [`random_call_graph`]:
+    /// `IMPORTS` edges, a `Diagnostic` unresolved-call marker and a target no
+    /// record defines.
+    fn push_outbound_targets(graph: &mut Graph, rng: &mut Rng, ids: &[String]) {
+        let marker = sym_id("src/m0.rs", "unresolved call: nowhere");
+        graph.push(GraphRecord::syntax_node(
+            marker.clone(),
+            NodeKind::Diagnostic,
+            "src/m0.rs".to_owned(),
+            span(1, 1),
+            "nowhere".to_owned(),
+            "rust",
+            "unresolved call".to_owned(),
+        ));
+        let missing = sym_id("src/gone.rs", "missing");
+        for _ in 0..rng.below(4) {
+            let source = ids[rng.below(ids.len())].clone();
+            let (label, target) = match rng.below(3) {
+                0 => (EdgeLabel::Calls, marker.clone()),
+                1 => (EdgeLabel::Calls, missing.clone()),
+                _ => (EdgeLabel::Imports, ids[rng.below(ids.len())].clone()),
+            };
+            let edge = GraphRecord::edge(label, source, target, None, "edge".to_owned());
+            graph.push(match RESOLUTIONS[rng.below(RESOLUTIONS.len())] {
+                Some(resolution) => edge.with_resolution(resolution),
+                None => edge,
+            });
+        }
+    }
+
+    /// The outbound walk's answer as a comparable string.
+    fn callees_answer(records: &[GraphRecord], anchor: &str, depth: usize) -> String {
+        crate::query::transitive_callees(records, anchor, depth)
+            .map_or_else(|| "none".to_owned(), |ctx| format!("{ctx:?}"))
+    }
+
+    /// The `Callees` closure carries every record `query::transitive_callees`
+    /// reads once its anchor is resolved: over 3,000 random append-only graphs,
+    /// every anchor id and every depth, the walk over the closure answers
+    /// exactly what the walk over the whole graph answers, reachable rows,
+    /// unresolved rows and truncation alike.
+    #[test]
+    fn callees_closure_answers_the_walk_like_the_whole_graph() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let (mut compared, mut unresolved, mut truncated) = (0usize, 0usize, 0usize);
+        for _ in 0..3_000 {
+            let (mut graph, ids) = random_call_graph(&mut rng);
+            push_outbound_targets(&mut graph, &mut rng, &ids);
+            let text = jsonl(&graph);
+            let index = GraphIndex::build_from_bytes(text.as_bytes()).expect("build");
+            let whole = cold_records(&text).expect("cold");
+            let hydrate = |selector: &Selector| -> Vec<GraphRecord> {
+                index
+                    .closure_offsets(selector, text.as_bytes())
+                    .expect("offsets")
+                    .into_iter()
+                    .filter_map(|o| read_record_at(text.as_bytes(), o))
+                    .collect()
+            };
+            for (n, id) in ids.iter().enumerate() {
+                let by_id = hydrate(&Selector::Callees(id.clone()));
+                let by_name = hydrate(&Selector::Callees(NAMES[n % NAMES.len()].to_owned()));
+                for depth in 1..=3 {
+                    let want = callees_answer(&whole, id, depth);
+                    assert_eq!(
+                        callees_answer(&by_id, id, depth),
+                        want,
+                        "by id {id} depth {depth}"
+                    );
+                    assert_eq!(
+                        callees_answer(&by_name, id, depth),
+                        want,
+                        "by name {id} depth {depth}"
+                    );
+                    compared += 1;
+                    unresolved += usize::from(want.contains("UnresolvedCalleeRow"));
+                    truncated += usize::from(want.contains("TransitiveCalleeTruncation"));
+                }
+            }
+        }
+        // The corpus reaches the shapes the closure has to preserve.
+        assert!(compared > 10_000, "compared {compared}");
+        assert!(unresolved > 1_000, "unresolved {unresolved}");
+        assert!(truncated > 100, "truncated {truncated}");
     }
 
     /// The closure grows with the inbound reach, not with the graph: a caller

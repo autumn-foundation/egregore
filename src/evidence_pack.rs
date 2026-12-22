@@ -2153,17 +2153,15 @@ pub fn derive_review_coverage(
 
 /// Scrubs, hashes, and canonically orders a set of records for a section.
 ///
-/// Applies the shared bundle scrub (prose/handles/PII) and, for log-graph nodes,
-/// the pack-side log-aware text scrub (issue #340, Codex round-4 P2), so no raw
-/// runtime log content — the normalized `template_excerpt`, exemplar
-/// `event_excerpt`, or backtrace-frame path text — rides a section's hashed rows.
-/// `bundle::scrub_record` never touches the `log` payload, so this is the pack's
-/// only defense for those fields.
+/// Applies the shared bundle scrub (`bundle::scrub_record`: prose, handles, PII
+/// and log text), so no raw runtime log content — the normalized
+/// `template_excerpt`, exemplar `event_excerpt`, backtrace-frame path text, or
+/// the `summary` that quotes them — rides a section's hashed rows (issue #340).
 fn build_section_records(records: Vec<GraphRecord>) -> Vec<BundleRecord> {
     let mut rows: Vec<BundleRecord> = records
         .into_iter()
         .map(|r| {
-            let scrubbed = scrub_log_node_text(scrub_record(r));
+            let scrubbed = scrub_record(r);
             let json = serde_json::to_string(&scrubbed).unwrap_or_default();
             let hash = blake3::hash(json.as_bytes()).to_string();
             BundleRecord {
@@ -2176,86 +2174,6 @@ fn build_section_records(records: Vec<GraphRecord>) -> Vec<BundleRecord> {
     rows
 }
 
-/// Pack-side, log-aware text scrub for one exported log node (issue #340, Codex
-/// round-4 P2). Strips raw runtime log content from an `ErrorSignature` /
-/// `LogEvent` node before it enters a hashed section row, WITHOUT weakening the
-/// derived summary's Integrity binding:
-///
-/// * `ErrorSignature.template_excerpt` (the normalized log-line text) is REPLACED
-///   by its own BLAKE3 fingerprint — the exact value the summary carries as
-///   `template_hash`. `bind_error_signature_rows` then binds the summary's
-///   `template_hash` to this stored fingerprint directly, so the per-node bind
-///   still catches a forged fingerprint even with the whole-summary hash
-///   recomputed, but no raw template text survives.
-/// * Each backtrace `StackFrame`'s `module_path` / `file_path` (redaction-safe by
-///   construction, but still frame text) is REPLACED by its BLAKE3 fingerprint,
-///   preserving the `frame_chain_hash` fingerprint's discriminating power while
-///   removing the readable path. `frame_index` / `line` (non-text) are retained.
-/// * `LogEvent.event_excerpt` is REPLACED by its fingerprint (exemplars already
-///   ride the summary as content-addressed handles, never as section text).
-///
-/// It also clears the free-text `summary` of a co-located `FRAME_RESOLVES_TO`
-/// edge (issue #371, Codex P2 Safety/redaction): that required field is
-/// synthesized safely by `eg resolve-frames`, but an older/hand-authored
-/// importer could populate it with raw backtrace/log text, and neither
-/// `bundle::scrub_record` (SECRET-redacts an edge summary only) nor `pack_safety`
-/// (secret + Node-only scrubbed-field checks) strips non-secret text, so it would
-/// otherwise ride the hashed section row while Safety still passes. The #371 bind
-/// recomputes each row's `frame_resolution` / `frame_index` / endpoint IDs from
-/// the edge's typed fields — never its summary — so clearing it is round-trip
-/// safe. Centralized here because every co-located section row (including these
-/// frame edges) flows through `build_section_records` -> `scrub_log_node_text`.
-///
-/// A no-op for every non-log node (`log: None`) and for `LogSource` /
-/// `LogOccurrenceBucket` payloads, which carry no free-text field.
-fn scrub_log_node_text(mut record: GraphRecord) -> GraphRecord {
-    match &mut record {
-        GraphRecord::Node {
-            log: Some(payload), ..
-        } => match payload.as_mut() {
-            crate::ir::LogPayload::ErrorSignature(p) => {
-                p.template_excerpt = blake3::hash(p.template_excerpt.as_bytes()).to_string();
-                if let Some(frames) = p.frames.as_mut() {
-                    redact_frame_text_in_place(frames);
-                }
-            }
-            crate::ir::LogPayload::LogEvent(p) => {
-                p.event_excerpt = blake3::hash(p.event_excerpt.as_bytes()).to_string();
-            }
-            crate::ir::LogPayload::LogSource(_)
-            | crate::ir::LogPayload::LogOccurrenceBucket(_)
-            | crate::ir::LogPayload::SpanSignature(_)
-            | crate::ir::LogPayload::SpanBucket(_) => {}
-        },
-        GraphRecord::Edge {
-            label: crate::ir::EdgeLabel::FrameResolvesTo,
-            summary,
-            ..
-        } => {
-            summary.clear();
-        }
-        _ => {}
-    }
-    record
-}
-
-/// Replaces each backtrace frame's `module_path` / `file_path` text with its
-/// BLAKE3 fingerprint in place (issue #340, Codex round-4 P2). Shared by the
-/// section-node scrub and the `frame_chain_hash` derivation so the exported node
-/// and the summary hash bind against an identical, redaction-safe frame chain.
-fn redact_frame_text_in_place(frames: &mut [crate::ir::StackFrame]) {
-    for f in frames.iter_mut() {
-        f.module_path = f
-            .module_path
-            .as_deref()
-            .map(|m| blake3::hash(m.as_bytes()).to_string());
-        f.file_path = f
-            .file_path
-            .as_deref()
-            .map(|p| blake3::hash(p.as_bytes()).to_string());
-    }
-}
-
 /// The redaction-safe frame chain a signature's `frame_chain_hash` binds: the
 /// captured frames with their path text replaced by fingerprints (issue #340,
 /// Codex round-4 P2). Derived from the ORIGINAL node, it is byte-identical to the
@@ -2263,7 +2181,7 @@ fn redact_frame_text_in_place(frames: &mut [crate::ir::StackFrame]) {
 /// `frame_chain_hash` and `bind_error_signature_rows`' node recompute agree.
 fn redacted_frame_chain(frames: &[crate::ir::StackFrame]) -> Vec<crate::ir::StackFrame> {
     let mut cloned = frames.to_vec();
-    redact_frame_text_in_place(&mut cloned);
+    crate::bundle::scrub_frame_text(&mut cloned);
     cloned
 }
 
@@ -2675,7 +2593,7 @@ fn build_error_signature_rows(
         let signature_id = sig.id().to_owned();
         let template_hash = blake3::hash(payload.template_excerpt.as_bytes()).to_string();
         // Fingerprint the REDACTED frame chain (path text -> BLAKE3), the exact
-        // frames the exported section node carries after `scrub_log_node_text`, so
+        // frames the exported section node carries after `bundle::scrub_record`, so
         // the summary's `frame_chain_hash` and `bind_error_signature_rows`' node
         // recompute bind against identical, redaction-safe bytes (issue #340,
         // Codex round-4 P2).
@@ -4050,7 +3968,7 @@ pub fn assemble_pack(
     // its frame edges (if any) are appended. The bind reads only edge identity +
     // label + `frame_index` + endpoint IDs; the edge's REQUIRED free-text `summary`
     // is not read here, but an older/hand-authored importer could populate it with
-    // raw backtrace/log text, so `scrub_log_node_text` clears a FRAME_RESOLVES_TO
+    // raw backtrace/log text, so `bundle::scrub_record` clears a FRAME_RESOLVES_TO
     // edge's summary in `build_section_records` before it enters a hashed row —
     // preserving the zero-raw-log Safety invariant (issue #371, Codex P2).
     {
@@ -4091,7 +4009,7 @@ pub fn assemble_pack(
     // included in-window signature, co-locate every `CAPTURED_FROM` edge it sources
     // plus the de-duped target `LogSource` node (a source may back multiple
     // signatures — append each unique `LogSource` once). `LogSource` maps to no
-    // evidence class, so it never auto-enters a section; `scrub_log_node_text`
+    // evidence class, so it never auto-enters a section; `bundle::scrub_record`
     // no-ops it, keeping the redaction-safe path + hash (no log text ever enters).
     // Buckets need no separate loop: a bucket resolves provenance by hopping
     // `bucket --AGGREGATES--> signature --CAPTURED_FROM--> LogSource`, and
@@ -4944,39 +4862,15 @@ fn pack_safety(rows: &[BundleRecord]) -> (bool, String) {
         // the #68 bundle verify Safety check (`first_unscrubbed_field`) so the
         // pack and bundle scrub contracts can never drift — this covers the
         // top-level prose, inline handle payloads, AND the nested user_context
-        // prose fields (prompt_text, rule_text, decision_rationale, …). A
+        // prose fields (prompt_text, rule_text, decision_rationale, …), log text
+        // that is not a fingerprint, and the summary of a co-located
+        // `FRAME_RESOLVES_TO` edge, which nothing else binds (issue #371). A
         // tampered row that restores any such field fails Safety even when its
         // row hash was recomputed so Integrity passes.
         if let Some(field) = crate::bundle::first_unscrubbed_field(&br.record) {
             return (
                 false,
                 format!("record {record_id} retains scrubbed field '{field}'"),
-            );
-        }
-        // Co-located `FRAME_RESOLVES_TO` attribution edges (issue #371) carry a
-        // required free-text `summary` that `scrub_log_node_text` clears at
-        // assemble time. But `verify_pack` reads `section.records` AS-IS and never
-        // re-runs that scrub, the frame binding derives only
-        // `frame_index`/`resolution`/`target_id` (never `summary`), and the checks
-        // above only catch secrets (`detect_secret`) and Node scrubbed fields
-        // (`first_unscrubbed_field` is a no-op for edges). So a NON-secret raw
-        // backtrace placed in this summary — with the row hash recomputed so
-        // Integrity passes — would otherwise verify clean. Treat a nonempty
-        // co-located frame-edge summary as an unscrubbed field so verify FAILS
-        // Safety, mirroring the assemble-side scrub discipline.
-        if let GraphRecord::Edge {
-            label: crate::ir::EdgeLabel::FrameResolvesTo,
-            summary,
-            ..
-        } = &br.record
-            && !summary.is_empty()
-        {
-            return (
-                false,
-                format!(
-                    "record {record_id} retains scrubbed field 'summary' \
-                     (co-located FRAME_RESOLVES_TO edge)"
-                ),
             );
         }
     }
@@ -13805,10 +13699,7 @@ mod pack340_tests {
     /// edge's REQUIRED free-text `summary` must never carry raw log/backtrace text
     /// into a hashed `error_signatures` row. `resolve-frames` synthesizes a safe
     /// summary, but an older/hand-authored importer can populate that field with
-    /// anything; `bundle::scrub_record` only SECRET-redacts an edge summary and
-    /// `scrub_log_node_text` is a Node-only no-op for edges, so non-secret raw
-    /// text would otherwise ride the hashed row while Safety (secret + Node
-    /// scrubbed-field checks) still passes. The #371 binding recomputes from
+    /// anything, so `bundle::scrub_record` clears it. The #371 binding recomputes from
     /// `frame_resolution` + `frame_index` + endpoint IDs only, so clearing the
     /// summary preserves the assemble->verify round-trip.
     #[test]
@@ -13866,13 +13757,11 @@ mod pack340_tests {
     /// Issue #371 (Codex P2 verify-side follow-on): the assemble-side scrub clears
     /// a co-located `FRAME_RESOLVES_TO` edge's free-text `summary`, but
     /// `verify_pack` reads `section.records` AS-IS and never re-runs
-    /// `scrub_log_node_text`. The frame binding derives only
+    /// `bundle::scrub_record`. The frame binding derives only
     /// `frame_index`/`resolution`/`target_id` and ignores `summary`, and pack
-    /// Safety only runs `detect_secret` + a Node-only `first_unscrubbed_field`, so
-    /// a NON-secret raw backtrace injected into such an edge summary — with the
-    /// row hash recomputed so Integrity passes — would verify clean without an
-    /// explicit verify-side check. Safety must reject a nonempty co-located
-    /// frame-edge summary.
+    /// Safety is the only check that reads it: `first_unscrubbed_field` must
+    /// reject a nonempty co-located frame-edge summary even when the row hash was
+    /// recomputed so Integrity passes.
     #[test]
     fn verify_rejects_raw_text_in_co_located_frame_edge_summary() {
         const RAW_FRAME_SENTINEL: &str = "RAW_FRAME_SENTINEL_backtrace_line";
@@ -15538,7 +15427,7 @@ mod pack340_tests {
                     crate::ir::FrameResolution::Unresolved,
                     0,
                 );
-                let scrubbed = scrub_log_node_text(scrub_record(relabeled));
+                let scrubbed = scrub_record(relabeled);
                 let json = serde_json::to_string(&scrubbed).unwrap();
                 let hash = blake3::hash(json.as_bytes()).to_string();
                 sec.records.push(BundleRecord {
@@ -15559,7 +15448,7 @@ mod pack340_tests {
                     crate::ir::FrameResolution::Resolved,
                     0,
                 );
-                let scrubbed = scrub_log_node_text(scrub_record(edge));
+                let scrubbed = scrub_record(edge);
                 let json = serde_json::to_string(&scrubbed).unwrap();
                 let hash = blake3::hash(json.as_bytes()).to_string();
                 sec.records.push(BundleRecord {
@@ -15609,7 +15498,7 @@ mod pack340_tests {
         // `log:v1:sig1`; inject a SECOND `AGGREGATES` edge naming a DIFFERENT real
         // signature (`log:v1:sig2`).
         let edge = super::fixture::aggregates("log:v1:b1-00", "log:v1:sig2");
-        let scrubbed = scrub_log_node_text(scrub_record(edge));
+        let scrubbed = scrub_record(edge);
         let json = serde_json::to_string(&scrubbed).unwrap();
         let hash = blake3::hash(json.as_bytes()).to_string();
         sec.records.push(BundleRecord {
