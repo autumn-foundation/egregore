@@ -7,6 +7,8 @@
 //!   `public-api-deltas` range rebuilds only those commits;
 //! - history lanes rebuild only the record kinds they read;
 //! - `--max-commits` / `--commits-since` cut any history read to a window;
+//! - a window that leaves out a commit the query names, or every commit, is
+//!   refused, never answered as if the store had no such commit (issue #627);
 //! - a read past `--history-budget` records is refused before it is built.
 //!
 //! The first two must not change an answer: each lane here runs twice, as
@@ -315,10 +317,217 @@ fn malformed_or_misplaced_window_flags_are_typed_refusals() {
             args.join(" ")
         );
     }
-    // Pinned lanes take a window too: it replaces the targeted read.
+    // A union read takes a window.
     let (code, _) = query(
         &fx,
         &["symbol", "user", "--all-history", "--max-commits", "2"],
     );
     assert_eq!(code, Some(0));
+}
+
+/// Full 40-digit SHAs of the fixture's commits, oldest first.
+fn full_shas(fx: &Fixture) -> Vec<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(fx.root.join("repo"))
+        .args(["rev-list", "--reverse", "HEAD"])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Exit code, JSON envelope and stderr of `eg query <args> <source>`.
+fn refusal(args: &[&str], source: &[&str]) -> (Option<i32>, serde_json::Value, String) {
+    let output = CargoCommand::cargo_bin("egregore")
+        .expect("binary builds")
+        .arg("query")
+        .args(args)
+        .args(source)
+        .env_remove("EGREGORE_HISTORY_VIEW")
+        .output()
+        .expect("eg runs");
+    (
+        output.status.code(),
+        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Every lane that names a commit, naming one the newest-commit window
+/// leaves out, with the commits the refusal must list.
+fn assert_refuses_outside_commits(fx: &Fixture, source: &[&str]) {
+    let c = full_shas(fx);
+    let (c1, c4) = (c[0].as_str(), c[3].as_str());
+    let early = "2026-03-01T12:00:00Z";
+    for args in [
+        &["symbol", "user", "--at", c1][..],
+        &["symbol", "user", "--at", &c1[..12], "--format", "text"],
+        &["symbol", "user", "--as-of", early],
+        &["file", "src/lib.rs", "--at", c1],
+        &["deps", "user", "--at", c1],
+        &["transitive-callers", "leaf", "--as-of", early],
+        &["at", "src/lib.rs:20", "--at", c1],
+        &["debt-markers", "--at", c1],
+        &["who", "user", "--at", c1],
+        &["origin", "user", "--at", c1],
+        &["ownership", "--at", c1],
+        &["coupling", "src/lib.rs", "--at", c1],
+        &["coupling", "src/lib.rs", "--as-of", early],
+        &["coupling", "src/lib.rs", "--base", c1, "--head", c4],
+        &["deltas", c1, c4],
+        &["public-api-deltas", c1, c4],
+        &["changes", c1, c4],
+        &["bench", "parse", "--at", c1],
+    ] {
+        for (flag, value) in [
+            ("max-commits", "1"),
+            ("commits-since", "2026-03-04T00:00:00Z"),
+        ] {
+            let window = format!("--{flag}");
+            let mut windowed = args.to_vec();
+            windowed.extend([window.as_str(), value]);
+            let (code, envelope, stderr) = refusal(&windowed, source);
+            let shown = windowed.join(" ");
+            assert_eq!(code, Some(2), "eg query {shown}: {envelope} {stderr}");
+            assert_eq!(envelope["ok"], false, "eg query {shown}");
+            let error = &envelope["error"];
+            assert_eq!(
+                error["code"], "commit_outside_history_window",
+                "eg query {shown}: {envelope}"
+            );
+            assert_eq!(error["flag"], flag, "eg query {shown}");
+            assert_eq!(error["commits"], serde_json::json!([c1]), "{shown}");
+            assert!(stderr.contains("commit_outside_history_window"), "{stderr}");
+        }
+    }
+}
+
+/// Every history lane under a window newer than the newest commit.
+fn assert_refuses_an_empty_window(fx: &Fixture, source: &[&str]) {
+    let newest = full_shas(fx).pop().expect("a commit");
+    let root_commit = full_shas(fx).swap_remove(0);
+    for args in [
+        &["churn"][..],
+        &["churn", "--format", "text"],
+        &["recency"],
+        &["lifeline", "user"],
+        &["ownership"],
+        &["coupling", "src/lib.rs"],
+        &["hidden-coupling"],
+        &["hotspots"],
+        &["symbols", "*e*", "--all-history"],
+        &["symbol", "user", "--at", &newest],
+        &["churn", "--repo", &root_commit],
+    ] {
+        let mut windowed = args.to_vec();
+        windowed.extend(["--commits-since", "2027-01-01T00:00:00Z"]);
+        let (code, envelope, stderr) = refusal(&windowed, source);
+        let shown = windowed.join(" ");
+        assert_eq!(code, Some(2), "eg query {shown}: {envelope} {stderr}");
+        assert_eq!(
+            envelope["error"]["code"], "empty_history_window",
+            "eg query {shown}: {envelope} {stderr}"
+        );
+        assert_eq!(envelope["error"]["newest_commit"], newest.as_str());
+        assert!(!stderr.contains("run `eg scan-history`"), "{stderr}");
+    }
+}
+
+/// Issue #627: the window used to drop the named commit, and the lane then
+/// answered `no_match` / `missing_commit` for a commit the store has.
+#[test]
+fn a_window_that_leaves_out_a_named_commit_is_refused() {
+    let fx = fixture();
+    let graph = ["--graph", fx.graph.to_str().expect("utf-8")];
+    assert_refuses_outside_commits(&fx, &graph);
+    assert_refuses_an_empty_window(&fx, &graph);
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn a_window_that_leaves_out_a_named_commit_is_refused_over_a_store() {
+    let fx = fixture();
+    let data_dir = fx.root.join("store");
+    CargoCommand::cargo_bin("egregore")
+        .expect("binary builds")
+        .args([
+            "ingest",
+            fx.graph.to_str().expect("utf-8"),
+            "--adapter",
+            "embedded",
+            "--data-dir",
+            data_dir.to_str().expect("utf-8"),
+        ])
+        .assert()
+        .success();
+    let store = ["--data-dir", data_dir.to_str().expect("utf-8")];
+    assert_refuses_outside_commits(&fx, &store);
+    assert_refuses_an_empty_window(&fx, &store);
+}
+
+/// A window that holds the commits a targeted lane names never changes its
+/// answer, not even for code the window's other commits no longer have.
+#[test]
+fn a_window_holding_the_named_commits_answers_as_no_window() {
+    let fx = fixture();
+    let c = shas(&fx);
+    for args in [
+        &["symbol", "user", "--at", &c[2]][..],
+        &["symbol", "user", "--at", &c[2][..3]],
+        &["symbol", "gone", "--at", &c[2]],
+        &["file", "src/old.rs", "--at", &c[3]],
+        // Deleted before the window, last seen at the first commit.
+        &["symbol", "gone", "--as-of", "2026-03-03T12:00:00Z"],
+        &["deltas", &c[2], &c[3]],
+        &["public-api-deltas", &c[2], &c[3], "--callers"],
+        &["coupling", "src/lib.rs", "--base", &c[2], "--head", &c[3]],
+        // Commits the store does not have stay the lane's to report.
+        &["symbol", "user", "--at", "ffffffffffff"],
+        &["deltas", "ffffffffffff", &c[3]],
+        &["deltas", "HEAD~1", &c[3]],
+        &["symbol", "user", "--as-of", "2026-01-01T00:00:00Z"],
+        &["churn", "--repo", "no-such-repo"],
+        // Here `--as-of` bounds benchmark run times and names no commit
+        // (Codex review on PR 690).
+        &["bench", "parse", "--as-of", "2026-03-01T12:00:00Z"],
+    ] {
+        let mut windowed = args.to_vec();
+        windowed.extend(["--max-commits", "2"]);
+        assert_eq!(
+            run(&fx, &windowed, false),
+            run(&fx, args, false),
+            "eg query {}",
+            args.join(" ")
+        );
+    }
+}
+
+/// The over-budget refusal suggests a window only to a read one can narrow:
+/// a pinned read that followed the old advice was answered wrongly.
+#[test]
+fn the_budget_refusal_suggests_what_works_for_the_read() {
+    let fx = fixture();
+    let c = shas(&fx);
+    for (args, expected, window) in [
+        (&["churn"][..], "--max-commits <N>", true),
+        (&["symbol", "user", "--at", &c[0]], "raise", false),
+        (
+            &["symbol", "user", "--as-of", "2026-03-04T00:00:00Z"],
+            "--at <sha>",
+            false,
+        ),
+        (&["deltas", &c[0], &c[3]], "shorter range", false),
+    ] {
+        let mut limited = args.to_vec();
+        limited.extend(["--history-budget", "1"]);
+        let (code, envelope) = query(&fx, &limited);
+        assert_eq!(code, Some(2));
+        assert_eq!(envelope["error"]["code"], "history_read_over_budget");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(message.contains("--max-commits"), window, "{message}");
+    }
 }
