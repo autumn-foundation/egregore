@@ -1682,6 +1682,10 @@ pub enum GraphRecord {
         ///
         /// Present on `Symbol` nodes. This is an identity component for symbols,
         /// but `span` is not; see `docs/adr/0004-symbol-identity.md`.
+        ///
+        /// Also present on a `Module` or `Import` node that repeats an earlier
+        /// one in its file, where it is at least 1; see
+        /// `docs/adr/0018-repeated-import-and-module-identity.md`.
         #[serde(skip_serializing_if = "Option::is_none")]
         disambiguator: Option<u64>,
         // ── Declaration-surface fields (issues #124 / #213 / #257) ────────────
@@ -3517,6 +3521,16 @@ impl GraphRecord {
             } => lint_suppression.as_ref(),
             Self::Edge { .. } | Self::Tombstone { .. } => None,
         }
+    }
+
+    /// Stamps the source-order ordinal of a `Module` or `Import` node that
+    /// repeats an earlier one in its file. `None` leaves the record unchanged.
+    #[must_use]
+    pub(crate) const fn with_repeat_ordinal(mut self, ordinal: Option<u64>) -> Self {
+        if let (Self::Node { disambiguator, .. }, Some(ordinal)) = (&mut self, ordinal) {
+            *disambiguator = Some(ordinal);
+        }
+        self
     }
 
     /// Attaches the conditional-compilation gate chain to a `Symbol`,

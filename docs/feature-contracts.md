@@ -1381,7 +1381,7 @@ bare `use`) keyword prefix the extractor leaves on a re-export node's `name`
 (`pub use crate::internal::Widget`) is stripped before matching, so `crate::…` re-export sites
 are found (issue #449). Liveness follows the shared
 latest-write-wins `Liveness` gate so `--graph` and `--data-dir` agree on tombstoned/revived
-imports. This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
+imports. An import repeated in one file gives one row per site (issue #623, ADR 0018). This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
 `scan-history` graph the lane now defaults to the HEAD-anchored corpus (imports current at each
 repository's stamped HEAD), flipping the pre-#427 default that read the UNION of all commit
 snapshots (history replay never tombstones a later-removed import, so under the old default an

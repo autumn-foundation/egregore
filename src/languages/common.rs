@@ -9,7 +9,7 @@ use tree_sitter::{Node, TreeCursor};
 
 use crate::{
     error::{CodegraphError, Result},
-    ir::{EdgeLabel, Graph, GraphRecord, SourceSpan},
+    ir::{EdgeLabel, Graph, GraphRecord, SourceSpan, stable_id},
 };
 
 /// Deepest syntax-tree nesting the extractors walk on the CALLER's stack.
@@ -177,6 +177,30 @@ pub fn next_symbol_ordinal(
     let current = *slot;
     *slot += 1;
     current
+}
+
+/// Returns the stable ID of a `Module` or `Import` node, and its source-order
+/// ordinal when an earlier node of the same file already took the plain ID.
+///
+/// `identity` is the plain preimage. The first occurrence keeps the ID of that
+/// preimage, so an ID that never collides is unaffected; a repeat (the same
+/// import in two scopes, one module under two `cfg` gates) appends its ordinal
+/// (`1`, `2`, …). See `docs/adr/0018-repeated-import-and-module-identity.md`.
+pub fn repeatable_node_id(
+    ordinals: &mut BTreeMap<String, u64>,
+    identity: &[&str],
+) -> (String, Option<u64>) {
+    let plain = stable_id(identity);
+    let slot = ordinals.entry(plain.clone()).or_default();
+    let ordinal = *slot;
+    *slot += 1;
+    if ordinal == 0 {
+        return (plain, None);
+    }
+    let ordinal_part = ordinal.to_string();
+    let mut parts = identity.to_vec();
+    parts.push(&ordinal_part);
+    (stable_id(&parts), Some(ordinal))
 }
 
 /// Emits `Calls` / `References` edges between symbol bodies and the

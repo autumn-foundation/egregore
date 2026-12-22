@@ -227,6 +227,7 @@ mod refresh;
 mod refresh_watch;
 mod reingest_noop;
 mod repair;
+mod repeated_imports;
 mod repo_catalog;
 mod repo_scope;
 mod resolve_frames;

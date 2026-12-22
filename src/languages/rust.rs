@@ -19,7 +19,8 @@ use crate::{
     languages::{
         common::{
             SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges,
-            next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger, span,
+            next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger,
+            repeatable_node_id, span,
         },
         cross_file::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
@@ -255,6 +256,8 @@ struct RustExtractor<'graph, 'source> {
     pending_impl_edges: Vec<PendingImplEdge>,
     symbol_bodies: Vec<SymbolBody>,
     symbol_ordinals: BTreeMap<(String, String), u64>,
+    /// Occurrences so far of each plain `Import` / `Module` ID.
+    repeat_ordinals: BTreeMap<String, u64>,
     diagnostic_ordinals: BTreeMap<String, u64>,
     debt_marker_ordinals: BTreeMap<String, u64>,
     facts: FileFacts,
@@ -358,6 +361,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             pending_impl_edges: Vec::new(),
             symbol_bodies: Vec::new(),
             symbol_ordinals: BTreeMap::new(),
+            repeat_ordinals: BTreeMap::new(),
             diagnostic_ordinals: BTreeMap::new(),
             debt_marker_ordinals: BTreeMap::new(),
             facts: FileFacts::default(),
@@ -417,13 +421,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         let qualified_name = self.qualify(&local_name);
         // One prev-sibling walk serves every attribute/doc reader below.
         let run = leading_attribute_run(node);
-        let id = stable_id(&[
-            "node",
-            "module",
-            self.repository_id,
-            &self.file.repo_relative_path,
-            &qualified_name,
-        ]);
+        let (id, repeat) = repeatable_node_id(
+            &mut self.repeat_ordinals,
+            &[
+                "node",
+                "module",
+                self.repository_id,
+                &self.file.repo_relative_path,
+                &qualified_name,
+            ],
+        );
         // Module records carry the declaration visibility class so
         // reachability queries (issue #213) can resolve the module chain
         // without re-parsing source. Additive per
@@ -437,6 +444,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             "rust",
             format!("Rust module {qualified_name}"),
         )
+        .with_repeat_ordinal(repeat)
         .with_declaration_surface(Some(self.symbol_visibility(node).to_owned()), None, None)
         // Test-vs-production role (issue #238): a `#[cfg(test)] mod`
         // declaration is itself the lexical gate, so the Module record
@@ -607,13 +615,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             }
         }
         let name = import_name(self.node_text(node));
-        let id = stable_id(&[
-            "node",
-            "import",
-            self.repository_id,
-            &self.file.repo_relative_path,
-            &name,
-        ]);
+        let (id, repeat) = repeatable_node_id(
+            &mut self.repeat_ordinals,
+            &[
+                "node",
+                "import",
+                self.repository_id,
+                &self.file.repo_relative_path,
+                &name,
+            ],
+        );
         // Imports carry NO `content_signature`: the import stable ID already
         // encodes the full `use ...;` declaration (via `import_name`, the whole
         // trimmed path — not the bound leaf), so any body change (glob
@@ -630,7 +641,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             name.clone(),
             "rust",
             format!("Rust import {name}"),
-        );
+        )
+        .with_repeat_ordinal(repeat);
         // Doc comments above a `use` declaration attach to the item rustdoc
         // exposes at the re-export site (issue #257); capture them as the
         // import's doc fact. Additive, never an identity input.

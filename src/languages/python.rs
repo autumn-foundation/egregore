@@ -10,7 +10,7 @@ use crate::{
     ir::{EdgeLabel, Graph, GraphRecord, NodeKind, stable_id},
     languages::common::{
         SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges, identifier_text,
-        next_symbol_ordinal, node_name, path_segments, reference_text, span,
+        next_symbol_ordinal, node_name, path_segments, reference_text, repeatable_node_id, span,
     },
 };
 
@@ -113,6 +113,8 @@ struct PythonExtractor<'graph, 'source> {
     definitions: BTreeMap<String, String>,
     symbol_bodies: Vec<SymbolBody>,
     symbol_ordinals: BTreeMap<(String, String), u64>,
+    /// Occurrences so far of each plain `Import` / `Module` ID.
+    repeat_ordinals: BTreeMap<String, u64>,
 }
 
 impl<'graph, 'source> PythonExtractor<'graph, 'source> {
@@ -134,6 +136,7 @@ impl<'graph, 'source> PythonExtractor<'graph, 'source> {
             definitions: BTreeMap::new(),
             symbol_bodies: Vec::new(),
             symbol_ordinals: BTreeMap::new(),
+            repeat_ordinals: BTreeMap::new(),
         }
     }
 
@@ -163,22 +166,28 @@ impl<'graph, 'source> PythonExtractor<'graph, 'source> {
         if name.is_empty() {
             return;
         }
-        let id = stable_id(&[
-            "node",
-            "import",
-            self.repository_id,
-            &self.file.repo_relative_path,
-            &name,
-        ]);
-        self.graph.push(GraphRecord::syntax_node(
-            id.clone(),
-            NodeKind::Import,
-            self.file.repo_relative_path.clone(),
-            span(node),
-            name.clone(),
-            "python",
-            format!("Python import {name}"),
-        ));
+        let (id, repeat) = repeatable_node_id(
+            &mut self.repeat_ordinals,
+            &[
+                "node",
+                "import",
+                self.repository_id,
+                &self.file.repo_relative_path,
+                &name,
+            ],
+        );
+        self.graph.push(
+            GraphRecord::syntax_node(
+                id.clone(),
+                NodeKind::Import,
+                self.file.repo_relative_path.clone(),
+                span(node),
+                name.clone(),
+                "python",
+                format!("Python import {name}"),
+            )
+            .with_repeat_ordinal(repeat),
+        );
         self.add_edge(
             EdgeLabel::Imports,
             self.owner_id(),
