@@ -300,6 +300,7 @@ fn commit_selector(subcommand: &QuerySubcommand) -> Option<CommitSelector> {
 /// The `--repo` selector of `subcommand`, so the window check looks at the
 /// commits of the repository the lane is scoped to. No wildcard arm: a new
 /// lane fails to compile until it is listed.
+#[allow(clippy::too_many_lines)]
 const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
     use QuerySubcommand as Q;
     match subcommand {
@@ -315,9 +316,6 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::RenameSlips { repo, .. }
         | Q::Drift { repo, .. }
         | Q::Clones { repo, .. }
-        | Q::Semantic { repo, .. }
-        | Q::SemanticContext { repo, .. }
-        | Q::SemanticMemory { repo, .. }
         | Q::Policy { repo, .. }
         | Q::BeliefTimeline { repo, .. }
         | Q::Changes { repo, .. }
@@ -378,8 +376,13 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::Suppressions { repo, .. }
         | Q::Effects { repo, .. }
         | Q::Since { repo, .. } => repo.as_ref(),
-        Q::Similar { .. }
-        | Q::Context { .. }
+        #[cfg(feature = "embeddings")]
+        Q::Semantic { repo, .. }
+        | Q::SemanticContext { repo, .. }
+        | Q::SemanticMemory { repo, .. } => repo.as_ref(),
+        #[cfg(feature = "embeddings")]
+        Q::Similar { .. } => None,
+        Q::Context { .. }
         | Q::Bench { .. }
         | Q::Task { .. }
         | Q::TaskReady { .. }
