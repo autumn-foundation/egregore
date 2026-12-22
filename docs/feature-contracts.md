@@ -277,6 +277,20 @@ installable observability seam, so the engine's own reason cannot be quoted; and
 there is NO automatic repair — the remedy is a fresh `--data-dir`. See
 `docs/cli/semantic-index-identity.md` and `docs/cli/store-upgrade.md`.
 
+### `eg repair run --records` (#613)
+
+Finds stored records that no longer decode and, under `--confirm`, takes them
+out in one transaction under the store lease. List by default, from a private
+copy. A tombstone with only its producer damaged is rewritten in place of
+retired, so a deletion is never undone. Records of an unknown schema version and
+entities that Egregore did not write are counted and never changed. Rows carry a
+record ID only when it has the form of a known domain, and never a stored value.
+Every decode error names the record's domain, its storage ID and this command.
+HONEST LIMITS: a wrong string that still decodes is not found, and content comes
+back only by ingesting the source again. The cause, a kill between the renames of
+the string table and the graph file, is prevented by ADR 0018. See
+`docs/cli/repair.md`.
+
 ## Runtime logs
 
 ### `eg scan-logs` (#319/#320/#321)

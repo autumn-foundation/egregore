@@ -18,7 +18,9 @@
 //!   `stale_no_owner` verdict; a healthy `stopped` store reports "no repair
 //!   needed" and is never touched.
 //! - Repairs are structural only: stale runtime metadata is removed (default) or
-//!   quarantined (`--quarantine`, recoverable). Content is never guessed.
+//!   quarantined (`--quarantine`, recoverable). Content is never guessed: a
+//!   stored record that does not decode is taken out (`--records --confirm`),
+//!   not filled in.
 //! - A live or ambiguous owner is refused before any work; the confirmed-apply
 //!   path re-acquires the exclusive store lease for the mutation window.
 //! - A confirmed apply writes a redaction-safe per-action manifest (action,
@@ -37,6 +39,9 @@ use std::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::{
+    AdapterError, StoredRecordRepairReport, repair_stored_records, scan_stored_records,
+};
 use crate::daemon::{
     DAEMON_RUNTIME_SCHEMA_VERSION, DaemonMetadata, DaemonState, StoreLease,
     WriteReceiptRepairError, WriteReceiptRepairOptions, WriteReceiptRepairReport, active_metadata,
@@ -104,6 +109,11 @@ pub enum RepairAction {
     /// Apply the provably-safe write-receipt (idempotency) repairs
     /// (issue #460 / #72 AC6).
     WriteReceiptRepairApply,
+    /// List the stored records that do not decode (issue #613).
+    StoredRecordRepairEnumerate,
+    /// Take the stored records that do not decode out of the store
+    /// (issue #613).
+    StoredRecordRepairApply,
 }
 
 /// Stable machine-readable result of a single manifest action.
@@ -166,6 +176,10 @@ pub struct RepairOptions {
     /// AC5/AC6) instead of the runtime-metadata repair. Enumerate by default;
     /// apply under `confirm`.
     pub receipts: bool,
+    /// Find the stored records that do not decode instead of running the
+    /// runtime-metadata repair (issue #613). Lists them by default; takes
+    /// them out of the store under `confirm`.
+    pub records: bool,
 }
 
 /// Snapshot of daemon state for before/after comparison in repair reports.
@@ -319,6 +333,10 @@ pub struct RepairSessionReport {
     /// on deserialize (the report round-trips without it).
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub write_receipt_report: Option<WriteReceiptRepairReport>,
+    /// Stored-record repair report, present only for a `--records` session
+    /// (issue #613). Skipped on deserialize, like `write_receipt_report`.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub stored_record_report: Option<StoredRecordRepairReport>,
 }
 
 // ---------------------------------------------------------------------------
@@ -414,8 +432,9 @@ pub fn run_repair(data_dir: &Path, dry_run: bool, confirm: bool) -> Result<Repai
 /// `dry_run` and `confirm` are mutually exclusive at the CLI. With neither, the
 /// `stale_no_owner` path refuses with [`RepairRefusalCode::ConfirmationRequired`].
 ///
-/// Graph-record deletion, store rewrites, compaction, migration, and raw payload
-/// export are unsupported and never attempted.
+/// Only a `records` session changes graph records, and only the ones that do
+/// not decode. Compaction, migration, and raw payload export are unsupported and
+/// never attempted.
 ///
 /// # Errors
 ///
@@ -430,6 +449,9 @@ pub fn run_repair_with(data_dir: &Path, opts: &RepairOptions) -> Result<RepairSe
     // runtime-metadata verdict branches below.
     if opts.receipts {
         return run_receipt_repair_phase(data_dir, opts, runtime_dir, started_at);
+    }
+    if opts.records {
+        return run_record_repair_phase(data_dir, opts, runtime_dir, started_at);
     }
 
     let VerdictOutcome {
@@ -560,7 +582,7 @@ fn run_receipt_repair_phase(
 ) -> Result<RepairSessionReport> {
     let ownership_verdict =
         determine_verdict(data_dir).map_or(OwnershipVerdict::Ambiguous, |outcome| outcome.verdict);
-    let ctx = ReceiptPhaseContext {
+    let ctx = SidePhaseContext {
         data_dir: data_dir.to_path_buf(),
         runtime_dir,
         ownership_verdict,
@@ -574,8 +596,8 @@ fn run_receipt_repair_phase(
     }
 }
 
-/// Threaded context for the write-receipt repair phase.
-struct ReceiptPhaseContext {
+/// Threaded context for the write-receipt and stored-record repair phases.
+struct SidePhaseContext {
     data_dir: PathBuf,
     runtime_dir: PathBuf,
     ownership_verdict: OwnershipVerdict,
@@ -584,12 +606,12 @@ struct ReceiptPhaseContext {
 }
 
 /// Apply path (AC6): lease-aware, mutates only the provably-safe subset.
-fn receipt_apply_phase(data_dir: &Path, ctx: ReceiptPhaseContext) -> Result<RepairSessionReport> {
+fn receipt_apply_phase(data_dir: &Path, ctx: SidePhaseContext) -> Result<RepairSessionReport> {
     let report = match repair_write_receipts(data_dir, &WriteReceiptRepairOptions { confirm: true })
     {
         Ok(report) => report,
         Err(WriteReceiptRepairError::StoreContended { .. }) => {
-            return Ok(receipt_report(ReceiptReport {
+            return Ok(side_phase_report(SidePhaseReport {
                 ctx,
                 dry_run: false,
                 result: RepairSessionResult::Refused,
@@ -598,6 +620,7 @@ fn receipt_apply_phase(data_dir: &Path, ctx: ReceiptPhaseContext) -> Result<Repa
                 changed_file_paths: vec![],
                 refusal_reasons: vec![RepairRefusalCode::LiveDaemonActive],
                 receipt: None,
+                records: None,
             }));
         }
         Err(error) => return Err(anyhow::anyhow!("write-receipt repair failed: {error}")),
@@ -632,7 +655,7 @@ fn receipt_apply_phase(data_dir: &Path, ctx: ReceiptPhaseContext) -> Result<Repa
     } else {
         RepairSessionResult::NoRepairNeeded
     };
-    Ok(receipt_report(ReceiptReport {
+    Ok(side_phase_report(SidePhaseReport {
         ctx,
         dry_run: false,
         result,
@@ -641,14 +664,12 @@ fn receipt_apply_phase(data_dir: &Path, ctx: ReceiptPhaseContext) -> Result<Repa
         changed_file_paths,
         refusal_reasons: vec![],
         receipt: Some(report),
+        records: None,
     }))
 }
 
 /// Enumerate path (AC5): read-only scan, zero mutation, no lease.
-fn receipt_enumerate_phase(
-    data_dir: &Path,
-    ctx: ReceiptPhaseContext,
-) -> Result<RepairSessionReport> {
+fn receipt_enumerate_phase(data_dir: &Path, ctx: SidePhaseContext) -> Result<RepairSessionReport> {
     let scan = scan_write_receipts(data_dir)
         .map_err(|error| anyhow::anyhow!("write-receipt scan failed: {error}"))?;
     let manifest = scan
@@ -670,7 +691,7 @@ fn receipt_enumerate_phase(
     } else {
         vec![RepairAction::WriteReceiptRepairEnumerate]
     };
-    Ok(receipt_report(ReceiptReport {
+    Ok(side_phase_report(SidePhaseReport {
         ctx,
         dry_run: true,
         result: RepairSessionResult::DryRun,
@@ -684,12 +705,13 @@ fn receipt_enumerate_phase(
             mutated: false,
             post_scan: None,
         }),
+        records: None,
     }))
 }
 
-/// Inputs for a write-receipt-phase report.
-struct ReceiptReport {
-    ctx: ReceiptPhaseContext,
+/// Inputs for a write-receipt or stored-record phase report.
+struct SidePhaseReport {
+    ctx: SidePhaseContext,
     dry_run: bool,
     result: RepairSessionResult,
     attempted_actions: Vec<RepairAction>,
@@ -697,10 +719,12 @@ struct ReceiptReport {
     changed_file_paths: Vec<PathBuf>,
     refusal_reasons: Vec<RepairRefusalCode>,
     receipt: Option<WriteReceiptRepairReport>,
+    records: Option<StoredRecordRepairReport>,
 }
 
-/// Builds a [`RepairSessionReport`] for the write-receipt repair phase.
-fn receipt_report(r: ReceiptReport) -> RepairSessionReport {
+/// Builds a [`RepairSessionReport`] for the write-receipt or stored-record
+/// repair phase.
+fn side_phase_report(r: SidePhaseReport) -> RepairSessionReport {
     RepairSessionReport {
         schema_version: REPAIR_SCHEMA_VERSION,
         data_dir: r.ctx.data_dir,
@@ -721,7 +745,109 @@ fn receipt_report(r: ReceiptReport) -> RepairSessionReport {
         after_ownership_verdict: None,
         refusal_reasons: r.refusal_reasons,
         write_receipt_report: r.receipt,
+        stored_record_report: r.records,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stored-record repair phase (issue #613)
+// ---------------------------------------------------------------------------
+
+/// Lists the stored records that do not decode, or takes them out of the
+/// store under `confirm`.
+fn run_record_repair_phase(
+    data_dir: &Path,
+    opts: &RepairOptions,
+    runtime_dir: PathBuf,
+    started_at: String,
+) -> Result<RepairSessionReport> {
+    if !data_dir.is_dir() {
+        anyhow::bail!("embedded store {} is not a directory", data_dir.display());
+    }
+    let ctx = SidePhaseContext {
+        data_dir: data_dir.to_path_buf(),
+        runtime_dir,
+        ownership_verdict: determine_verdict(data_dir)
+            .map_or(OwnershipVerdict::Ambiguous, |outcome| outcome.verdict),
+        started_at,
+        idempotency_path: crate::daemon::idempotency_file_path(data_dir),
+    };
+    let report = if opts.confirm {
+        match repair_stored_records(data_dir) {
+            Ok(report) => report,
+            Err(AdapterError::Contended { .. }) => {
+                return Ok(side_phase_report(SidePhaseReport {
+                    ctx,
+                    dry_run: false,
+                    result: RepairSessionResult::Refused,
+                    attempted_actions: vec![],
+                    manifest: vec![],
+                    changed_file_paths: vec![],
+                    refusal_reasons: vec![RepairRefusalCode::LiveDaemonActive],
+                    receipt: None,
+                    records: None,
+                }));
+            }
+            Err(error) => return Err(anyhow::anyhow!("stored-record repair failed: {error}")),
+        }
+    } else {
+        StoredRecordRepairReport {
+            scan: scan_stored_records(data_dir)
+                .map_err(|error| anyhow::anyhow!("stored-record scan failed: {error}"))?,
+            mutated: false,
+            post_scan: None,
+        }
+    };
+
+    let (action, action_result) = if opts.confirm {
+        (
+            RepairAction::StoredRecordRepairApply,
+            RepairActionResult::Applied,
+        )
+    } else {
+        (
+            RepairAction::StoredRecordRepairEnumerate,
+            RepairActionResult::Planned,
+        )
+    };
+    let (attempted_actions, manifest) = if report.scan.undecodable.is_empty() {
+        (vec![], vec![])
+    } else {
+        let row = RepairManifestEntry {
+            action,
+            action_time: ctx.started_at.clone(),
+            result: action_result,
+            original_path: ctx.data_dir.clone(),
+            quarantine_path: None,
+            before_metadata_hash: None,
+            after_metadata_hash: None,
+            skipped_reason: None,
+        };
+        (vec![action], vec![row])
+    };
+    let result = if !opts.confirm {
+        RepairSessionResult::DryRun
+    } else if report.mutated {
+        RepairSessionResult::Success
+    } else {
+        RepairSessionResult::NoRepairNeeded
+    };
+    let changed_file_paths = if report.mutated {
+        vec![ctx.data_dir.clone()]
+    } else {
+        vec![]
+    };
+    Ok(side_phase_report(SidePhaseReport {
+        ctx,
+        dry_run: !opts.confirm,
+        result,
+        attempted_actions,
+        manifest,
+        changed_file_paths,
+        refusal_reasons: vec![],
+        receipt: None,
+        records: Some(report),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +918,7 @@ fn non_mutating_report(r: NonMutatingReport) -> RepairSessionReport {
         after_ownership_verdict: r.after_ownership_verdict,
         refusal_reasons: vec![],
         write_receipt_report: None,
+        stored_record_report: None,
     }
 }
 
@@ -820,6 +947,7 @@ fn refused_report(r: RefusedReport) -> RepairSessionReport {
         after_ownership_verdict: None,
         refusal_reasons: r.refusal_reasons,
         write_receipt_report: None,
+        stored_record_report: None,
     }
 }
 
@@ -897,6 +1025,7 @@ fn run_confirmed_repair(ctx: SessionContext) -> Result<RepairSessionReport> {
         after_ownership_verdict: Some(after_ownership_verdict),
         refusal_reasons: vec![],
         write_receipt_report: None,
+        stored_record_report: None,
     };
 
     fs::create_dir_all(&runtime_dir).map_err(|e| {

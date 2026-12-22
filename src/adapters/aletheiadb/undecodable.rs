@@ -1,0 +1,421 @@
+//! Finds stored records whose properties no longer decode, and takes them out
+//! of the store (issue #613). Surfaced as `eg repair run --records`
+//! (`docs/cli/repair.md`).
+
+use std::{collections::BTreeSet, path::Path};
+
+use ::aletheiadb::{EdgeId, Node, NodeId, PropertyValue, api::transaction::WriteOps};
+use serde::Serialize;
+
+use super::{
+    AdapterError, AdapterResult, EmbeddedAletheiaSink, acquire_write_lease, classify_store_error,
+    copy_store_for_read, read_back_error, temporal_read_key_from_properties,
+};
+use crate::{daemon::IngestDomain, schema_constraints::TOMBSTONE_LABEL};
+
+/// Whether a stored record is a graph node, an edge or a tombstone.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredRecordType {
+    /// A graph node record.
+    Node,
+    /// A deletion marker, stored as a node.
+    Tombstone,
+    /// A graph edge record.
+    Edge,
+}
+
+/// Why a stored record does not decode.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndecodableReason {
+    /// The record has no readable record ID.
+    MissingRecordId,
+    /// A property is missing or holds a value that no Egregore build writes.
+    UndecodableProperty,
+}
+
+/// What `--confirm` does with an undecodable record.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordRepairAction {
+    /// Delete the stored version. Ingesting its source again restores it.
+    Retire,
+    /// Drop the tombstone's damaged producer and keep the rest in place, so
+    /// what it deleted stays deleted.
+    RewriteTombstone,
+}
+
+/// One stored record that does not decode. Holds no stored text apart from a
+/// record ID of a known domain.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct UndecodableRecord {
+    /// Node, edge or tombstone.
+    pub record_type: StoredRecordType,
+    /// The storage engine's own ID. Node and edge IDs are separate sequences.
+    pub storage_id: u64,
+    /// The stored record ID, when it is an ID of a known domain. Damage can
+    /// swap one stored string for another, so this can name the wrong record.
+    pub record_id: Option<String>,
+    /// The domain of `record_id`.
+    pub domain: Option<&'static str>,
+    /// Why the record does not decode.
+    pub reason: UndecodableReason,
+    /// The property that failed first, when the failure names one.
+    pub property: Option<String>,
+    /// What `--confirm` does with the record.
+    pub action: RecordRepairAction,
+}
+
+/// The result of reading every stored record once.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
+pub struct StoredRecordScan {
+    /// Nodes and tombstones read.
+    pub scanned_nodes: usize,
+    /// Edges read.
+    pub scanned_edges: usize,
+    /// Nodes and edges with no Egregore property at all. Never changed.
+    pub foreign_entities: usize,
+    /// Records of a schema version this build does not know. Never changed.
+    pub unknown_versions: usize,
+    /// Readable edges that go away with an undecodable node at an end of them.
+    pub attached_edges: usize,
+    /// The undecodable records, nodes before edges, by storage ID.
+    pub undecodable: Vec<UndecodableRecord>,
+}
+
+/// The report of one `eg repair run --records` session.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct StoredRecordRepairReport {
+    /// The store before any change.
+    pub scan: StoredRecordScan,
+    /// Whether the store was changed.
+    pub mutated: bool,
+    /// The store after the change, read again from disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_scan: Option<StoredRecordScan>,
+}
+
+/// Reads every record of a private copy of the store. Changes nothing.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be copied or opened.
+pub fn scan_stored_records(data_dir: &Path) -> AdapterResult<StoredRecordScan> {
+    let (_copy, root) = copy_store_for_read(data_dir)?;
+    EmbeddedAletheiaSink::open_unindexed(&root, None, None)?.scan_undecodable()
+}
+
+/// Takes every undecodable record out of the store, in one transaction, under
+/// the store's write lease.
+///
+/// # Errors
+///
+/// Returns [`AdapterError::Contended`] when another writer or a daemon owns
+/// the store, and an error when the store cannot be opened or written.
+pub fn repair_stored_records(data_dir: &Path) -> AdapterResult<StoredRecordRepairReport> {
+    if !data_dir.is_dir() {
+        return Err(AdapterError::Rejected {
+            record_id: "embedded-store".to_owned(),
+            message: format!("embedded store {} is not a directory", data_dir.display()),
+        });
+    }
+    if let Some(message) = crate::repair::embedded_open_repair_gate(data_dir) {
+        return Err(AdapterError::Contended {
+            data_dir: data_dir.display().to_string(),
+            message,
+        });
+    }
+    let lease = acquire_write_lease(data_dir)?;
+    let sink = EmbeddedAletheiaSink::open_unindexed(data_dir, Some(lease), None)?;
+    let scan = sink.scan_undecodable()?;
+    if scan.undecodable.is_empty() {
+        return Ok(StoredRecordRepairReport {
+            scan,
+            mutated: false,
+            post_scan: None,
+        });
+    }
+    sink.retire_undecodable(&scan)?;
+    sink.persist_indexes()?;
+    drop(sink);
+    let post_scan = scan_stored_records(data_dir)?;
+    Ok(StoredRecordRepairReport {
+        scan,
+        mutated: true,
+        post_scan: Some(post_scan),
+    })
+}
+
+/// What one stored record reads as.
+enum Verdict {
+    Readable,
+    Foreign,
+    UnknownVersion,
+    Undecodable {
+        record_id: Option<String>,
+        reason: UndecodableReason,
+        property: Option<String>,
+    },
+}
+
+impl Verdict {
+    fn of<'a>(
+        get: impl Fn(&str) -> Option<&'a PropertyValue>,
+        decode: impl FnOnce(&str) -> AdapterResult<bool>,
+    ) -> Self {
+        let Some(record_id) = get("codegraph_id").and_then(PropertyValue::as_str) else {
+            return if RECORD_PROPERTIES.iter().any(|key| get(key).is_some()) {
+                Self::Undecodable {
+                    record_id: None,
+                    reason: UndecodableReason::MissingRecordId,
+                    property: Some("codegraph_id".to_owned()),
+                }
+            } else {
+                Self::Foreign
+            };
+        };
+        match decode(record_id) {
+            Ok(true) => Self::Readable,
+            Ok(false) => Self::UnknownVersion,
+            Err(error) => Self::Undecodable {
+                record_id: known_record_id(record_id).map(str::to_owned),
+                reason: UndecodableReason::UndecodableProperty,
+                property: match &error {
+                    AdapterError::ReadBack { message, .. } => failed_property(message),
+                    _ => None,
+                },
+            },
+        }
+    }
+}
+
+/// Properties that only an Egregore write puts on a node or an edge. One of
+/// them on an entity without a record ID marks a damaged record; an entity
+/// with none belongs to another user of the same `AletheiaDB` store.
+const RECORD_PROPERTIES: [&str; 3] = ["record_type", "egregore_seq", "producer_json"];
+
+impl StoredRecordScan {
+    fn count(
+        &mut self,
+        verdict: Verdict,
+        record_type: StoredRecordType,
+        storage_id: u64,
+        action: RecordRepairAction,
+    ) {
+        match verdict {
+            Verdict::Readable => {}
+            Verdict::Foreign => self.foreign_entities += 1,
+            Verdict::UnknownVersion => self.unknown_versions += 1,
+            Verdict::Undecodable {
+                record_id,
+                reason,
+                property,
+            } => self.undecodable.push(UndecodableRecord {
+                record_type,
+                storage_id,
+                domain: record_id
+                    .as_deref()
+                    .and_then(IngestDomain::of_id)
+                    .map(IngestDomain::as_str),
+                record_id,
+                reason,
+                property,
+                action,
+            }),
+        }
+    }
+}
+
+impl EmbeddedAletheiaSink {
+    fn scan_undecodable(&self) -> AdapterResult<StoredRecordScan> {
+        let mut scan = StoredRecordScan::default();
+        let mut node_ids = self.view_node_ids();
+        node_ids.sort_unstable();
+        let mut edge_ids = BTreeSet::new();
+        for node_id in node_ids {
+            edge_ids.extend(self.view_outgoing_edges(node_id));
+            let node = self
+                .view_node(node_id)
+                .map_err(|error| read_back_error("embedded-store", error.to_string()))?;
+            let is_tombstone = node.has_label_str(TOMBSTONE_LABEL)
+                || text(&node, "record_type") == Some("tombstone");
+            let verdict = Verdict::of(
+                |key| node.get_property(key),
+                |record_id| self.node_decodes(record_id, node_id, &node, is_tombstone),
+            );
+            let (record_type, action) = if !is_tombstone {
+                (StoredRecordType::Node, RecordRepairAction::Retire)
+            } else if deletes_without_producer(&node) {
+                (
+                    StoredRecordType::Tombstone,
+                    RecordRepairAction::RewriteTombstone,
+                )
+            } else {
+                (StoredRecordType::Tombstone, RecordRepairAction::Retire)
+            };
+            scan.scanned_nodes += 1;
+            scan.count(verdict, record_type, node_id.as_u64(), action);
+        }
+
+        let retired_nodes: BTreeSet<u64> = scan
+            .undecodable
+            .iter()
+            .filter(|row| row.action == RecordRepairAction::Retire)
+            .map(|row| row.storage_id)
+            .collect();
+        for edge_id in edge_ids {
+            let edge = self
+                .view_edge(edge_id)
+                .map_err(|error| read_back_error("embedded-store", error.to_string()))?;
+            let verdict = Verdict::of(
+                |key| edge.get_property(key),
+                |record_id| {
+                    let version = Self::edge_record_version_from_properties(&edge, record_id)?;
+                    if !crate::schema_version::is_known_record_version(&version) {
+                        return Ok(false);
+                    }
+                    self.read_edge_record_internal(record_id, edge_id)?;
+                    Ok(true)
+                },
+            );
+            if !matches!(verdict, Verdict::Undecodable { .. })
+                && (retired_nodes.contains(&edge.source.as_u64())
+                    || retired_nodes.contains(&edge.target.as_u64()))
+            {
+                scan.attached_edges += 1;
+            }
+            scan.scanned_edges += 1;
+            scan.count(
+                verdict,
+                StoredRecordType::Edge,
+                edge_id.as_u64(),
+                RecordRepairAction::Retire,
+            );
+        }
+        Ok(scan)
+    }
+
+    /// Whether the node reads as a record of a known version (`false`: of an
+    /// unknown one). Checks what an open reads as well as what a query reads.
+    fn node_decodes(
+        &self,
+        record_id: &str,
+        node_id: NodeId,
+        node: &Node,
+        is_tombstone: bool,
+    ) -> AdapterResult<bool> {
+        let record_type = if is_tombstone { "tombstone" } else { "node" };
+        let version =
+            Self::node_record_version_from_properties(node, record_id, Some(record_type))?;
+        if !crate::schema_version::is_known_record_version(&version) {
+            return Ok(false);
+        }
+        if text(node, "record_type") != Some(record_type) {
+            return Err(read_back_error(record_id, "record_type invalid"));
+        }
+        if is_tombstone {
+            self.read_tombstone_record_internal(record_id, node_id)?;
+        } else {
+            temporal_read_key_from_properties(record_id, |key| node.get_property(key))?;
+            self.read_node_record_internal(record_id, node_id)?;
+        }
+        Ok(true)
+    }
+
+    fn retire_undecodable(&self, scan: &StoredRecordScan) -> AdapterResult<()> {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut rewrites = Vec::new();
+        for row in &scan.undecodable {
+            let invalid = |error: ::aletheiadb::core::Error| {
+                read_back_error("embedded-store", error.to_string())
+            };
+            if row.record_type == StoredRecordType::Edge {
+                edges.push(EdgeId::new(row.storage_id).map_err(|e| invalid(e.into()))?);
+                continue;
+            }
+            let node_id = NodeId::new(row.storage_id).map_err(|e| invalid(e.into()))?;
+            match row.action {
+                RecordRepairAction::Retire => nodes.push(node_id),
+                RecordRepairAction::RewriteTombstone => rewrites.push(node_id),
+            }
+        }
+        // The cascade below deletes the damaged edges of a damaged node, and
+        // one transaction must not delete an edge twice.
+        let doomed: BTreeSet<NodeId> = nodes.iter().copied().collect();
+        let mut loose_edges = Vec::new();
+        for edge_id in edges {
+            let edge = self
+                .view_edge(edge_id)
+                .map_err(|error| read_back_error("embedded-store", error.to_string()))?;
+            if !doomed.contains(&edge.source) && !doomed.contains(&edge.target) {
+                loose_edges.push(edge_id);
+            }
+        }
+        self.db
+            .write(|tx| {
+                for edge_id in loose_edges {
+                    tx.delete_edge(edge_id)?;
+                }
+                for node_id in nodes {
+                    tx.delete_node_cascade(node_id)?;
+                }
+                for node_id in rewrites {
+                    tx.remove_node_property(node_id, "producer_json")?;
+                }
+                Ok(())
+            })
+            .map_err(|error: ::aletheiadb::core::Error| {
+                classify_store_error("embedded-store", error.to_string())
+            })
+    }
+}
+
+/// Whether the tombstone still says what it deleted, and when, so that
+/// dropping its producer makes it readable. No reader needs the producer.
+fn deletes_without_producer(node: &Node) -> bool {
+    let is_record_id = |key| text(node, key).and_then(known_record_id).is_some();
+    is_record_id("codegraph_id")
+        && is_record_id("deleted_id")
+        && text(node, "record_type") == Some("tombstone")
+        && text(node, "summary").is_some()
+        && text(node, "egregore_seq").is_some_and(|seq| seq.parse::<u64>().is_ok())
+        && node
+            .get_property("schema_version")
+            .and_then(PropertyValue::as_int)
+            .is_some_and(|version| u32::try_from(version).is_ok())
+}
+
+fn text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
+    node.get_property(key).and_then(PropertyValue::as_str)
+}
+
+/// `value` when it has the form of a record ID of a known domain. Any other
+/// value can be stored free text that damage put in the place of the ID, so
+/// no diagnostic repeats it.
+pub(super) fn known_record_id(value: &str) -> Option<&str> {
+    let is_handle = value.chars().all(|c| !c.is_control() && !c.is_whitespace());
+    (is_handle && IngestDomain::of_id(value).is_some()).then_some(value)
+}
+
+/// The property that a read-back message of this adapter names. Never returns
+/// the rest of the message, which can repeat the stored value.
+fn failed_property(message: &str) -> Option<String> {
+    let words: Vec<&str> = message.split_whitespace().collect();
+    let name = match words.as_slice() {
+        ["unknown", "embedded", "node", "kind", ..] => "kind",
+        ["unknown", "embedded", "edge", "label", ..] => "label",
+        [name, "invalid" | "invalid:" | "parse", ..] => name,
+        _ => {
+            let at = words.iter().position(|word| *word == "property")?;
+            words.get(at + 1)?
+        }
+    };
+    name.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        .then(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests;

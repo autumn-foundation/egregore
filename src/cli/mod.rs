@@ -6727,6 +6727,11 @@ pub(crate) enum RepairCliAction {
         /// applies the provably-safe subset under `--confirm`.
         #[arg(long)]
         receipts: bool,
+        /// Find stored graph records that no longer decode, instead of runtime
+        /// metadata (issue #613). Lists them by default (read-only, from a
+        /// private copy); takes them out of the store under `--confirm`.
+        #[arg(long, conflicts_with_all = ["receipts", "quarantine"])]
+        records: bool,
         /// Output format: `json` (default, machine-readable) or `text`.
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
