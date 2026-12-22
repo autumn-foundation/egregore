@@ -10,8 +10,6 @@ use aletheia_egregore::{
     EdgeLabel, GraphRecord, NodeKind, scan_repository_at_with_override,
     scan_repository_history_with_override, stable_id,
 };
-use assert_cmd::Command;
-use serde_json::Value;
 
 const FIXED_TIME: &str = "2026-05-19T00:00:00Z";
 const RUST: &str = "\
@@ -184,36 +182,6 @@ fn repeated_imports_keep_every_site_in_the_other_languages() {
 }
 
 #[test]
-fn an_embedded_store_returns_both_import_sites() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let repo = dir.path().join("repo");
-    write_files(&repo, &[("src/lib.rs", RUST)]);
-    let graph = dir.path().join("graph.jsonl");
-    let store = dir.path().join("store");
-    eg(&["scan", text(&repo), "--out", text(&graph)]);
-    eg(&[
-        "ingest",
-        text(&graph),
-        "--adapter",
-        "embedded",
-        "--data-dir",
-        text(&store),
-    ]);
-
-    let query = ["query", "who-imports", "std::sync::atomic"];
-    let from_graph = eg(&[&query[..], &["--graph", text(&graph)]].concat());
-    let from_store = eg(&[&query[..], &["--data-dir", text(&store)]].concat());
-    for output in [&from_graph, &from_store] {
-        let lines: Vec<u64> = output
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("json row"))
-            .filter_map(|row| row.pointer("/span/start_line").and_then(Value::as_u64))
-            .collect();
-        assert_eq!(lines, [7, 12], "{output}");
-    }
-}
-
-#[test]
 fn history_replay_gives_each_repeat_its_own_id() {
     let dir = tempfile::tempdir().expect("temp dir");
     write_files(dir.path(), &[("src/lib.rs", RUST)]);
@@ -248,20 +216,61 @@ fn history_replay_gives_each_repeat_its_own_id() {
     assert_eq!(nodes(graph.records(), NodeKind::Module).len(), 2);
 }
 
-fn text(path: &Path) -> &str {
-    path.to_str().expect("utf-8 path")
-}
+/// The embedded adapter exists only in builds with the `embedded-aletheiadb` feature.
+#[cfg(feature = "embedded-aletheiadb")]
+mod embedded {
+    use std::path::Path;
 
-fn eg(args: &[&str]) -> String {
-    let output = Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .args(args)
-        .output()
-        .expect("eg runs");
-    assert!(
-        output.status.success(),
-        "eg {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("utf-8")
+    use assert_cmd::Command;
+    use serde_json::Value;
+
+    use super::{RUST, write_files};
+
+    #[test]
+    fn an_embedded_store_returns_both_import_sites() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        write_files(&repo, &[("src/lib.rs", RUST)]);
+        let graph = dir.path().join("graph.jsonl");
+        let store = dir.path().join("store");
+        eg(&["scan", text(&repo), "--out", text(&graph)]);
+        eg(&[
+            "ingest",
+            text(&graph),
+            "--adapter",
+            "embedded",
+            "--data-dir",
+            text(&store),
+        ]);
+
+        let query = ["query", "who-imports", "std::sync::atomic"];
+        let from_graph = eg(&[&query[..], &["--graph", text(&graph)]].concat());
+        let from_store = eg(&[&query[..], &["--data-dir", text(&store)]].concat());
+        for output in [&from_graph, &from_store] {
+            let lines: Vec<u64> = output
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("json row"))
+                .filter_map(|row| row.pointer("/span/start_line").and_then(Value::as_u64))
+                .collect();
+            assert_eq!(lines, [7, 12], "{output}");
+        }
+    }
+
+    fn text(path: &Path) -> &str {
+        path.to_str().expect("utf-8 path")
+    }
+
+    fn eg(args: &[&str]) -> String {
+        let output = Command::cargo_bin("egregore")
+            .expect("binary should run")
+            .args(args)
+            .output()
+            .expect("eg runs");
+        assert!(
+            output.status.success(),
+            "eg {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf-8")
+    }
 }
