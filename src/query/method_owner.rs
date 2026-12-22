@@ -67,7 +67,12 @@ impl<'a> PublicTypes<'a> {
     }
 }
 
-/// The `use` imports of one file or module.
+/// Where a `use` or an `impl` sits: its file or module record, and the
+/// innermost function around it, if any. The extractor hangs both on the file
+/// or module even inside a function body, so the function comes from spans.
+type Scope<'a> = (&'a str, Option<&'a str>);
+
+/// The `use` imports of one scope.
 #[derive(Default)]
 struct ScopeImports {
     /// Imported name to every path it is bound to (`cfg`-gated imports can bind
@@ -86,10 +91,9 @@ pub(super) struct MethodOwners<'a> {
     impl_names: BTreeMap<&'a str, &'a str>,
     /// `impl` record to the `struct` / `enum` the extractor bound it to.
     type_of_impl: BTreeMap<&'a str, &'a str>,
-    /// `impl` record to the file or module record that contains it.
-    scope_of_impl: BTreeMap<&'a str, &'a str>,
-    /// Imports per file or module record.
-    imports: BTreeMap<&'a str, ScopeImports>,
+    /// `impl` record to the scope that contains it.
+    scope_of_impl: BTreeMap<&'a str, Scope<'a>>,
+    imports: BTreeMap<Scope<'a>, ScopeImports>,
     /// Every `struct` / `enum` the library declares, public or not.
     declared: BTreeSet<RepoName<'a>>,
 }
@@ -113,12 +117,15 @@ impl<'a> MethodOwners<'a> {
             imports: BTreeMap::new(),
             declared: BTreeSet::new(),
         };
+        let mut functions = Functions::default();
         for (id, record) in &graph.nodes {
             let Some((kind, name)) = symbol(record) else {
                 continue;
             };
             if kind == "impl" {
                 owners.impl_names.insert(id, name);
+            } else if matches!(kind, "function" | "method" | "test") {
+                functions.insert(index.owner_of(id), id, record);
             } else if is_nominal(kind) && in_library(record) {
                 owners
                     .declared
@@ -136,7 +143,7 @@ impl<'a> MethodOwners<'a> {
                 continue;
             };
             if graph.current_edge(record, position) && graph.nodes.contains_key(source.as_str()) {
-                owners.add_edge(*label, source, target, graph);
+                owners.add_edge(*label, source, target, graph, &functions);
             }
         }
         owners
@@ -148,9 +155,14 @@ impl<'a> MethodOwners<'a> {
         source: &'r str,
         target: &'r str,
         graph: &ReachGraph<'r, '_>,
+        functions: &Functions<'a>,
     ) {
         let Some(target_node) = graph.nodes.get(target).copied() else {
             return;
+        };
+        let scope = || {
+            let function = functions.innermost(self.index.owner_of(target), target_node);
+            (source, function)
         };
         if label == EdgeLabel::Imports {
             if let GraphRecord::Node {
@@ -160,7 +172,7 @@ impl<'a> MethodOwners<'a> {
             } = target_node
             {
                 let bindings = import_bindings(text);
-                let scope = self.imports.entry(source).or_default();
+                let scope = self.imports.entry(scope()).or_default();
                 for (visible, path) in bindings.named {
                     scope.named.entry(visible).or_default().insert(path);
                 }
@@ -174,7 +186,8 @@ impl<'a> MethodOwners<'a> {
                 &mut self.impl_of_method
             }
             Some(("impl", _)) if !from_impl && label == EdgeLabel::Defines => {
-                &mut self.scope_of_impl
+                self.scope_of_impl.insert(target, scope());
+                return;
             }
             Some((kind, _)) if from_impl && label == EdgeLabel::Implements && is_nominal(kind) => {
                 &mut self.type_of_impl
@@ -253,11 +266,18 @@ impl<'a> MethodOwners<'a> {
             }
             lookup(&join_use_path(module, path)).or_else(|| lookup(path))
         };
-        let imports = self
+        // The function's own imports shadow its module's.
+        let scopes: Vec<&ScopeImports> = self
             .scope_of_impl
             .get(impl_id)
-            .and_then(|scope| self.imports.get(scope));
-        if let Some(paths) = imports.and_then(|imports| imports.named.get(head)) {
+            .into_iter()
+            .flat_map(|&(container, function)| {
+                let local = function.map(|id| (container, Some(id)));
+                local.into_iter().chain([(container, None)])
+            })
+            .filter_map(|scope| self.imports.get(&scope))
+            .collect();
+        if let Some(paths) = scopes.iter().find_map(|scope| scope.named.get(head)) {
             // Two `cfg`-gated bindings: never pick one.
             let mut paths = paths.iter();
             return match (paths.next(), paths.next()) {
@@ -268,9 +288,9 @@ impl<'a> MethodOwners<'a> {
         if let Some(found) = lookup(&join_use_path(module, &path)) {
             return found;
         }
-        let globbed: BTreeSet<&str> = imports
-            .into_iter()
-            .flat_map(|imports| &imports.globs)
+        let globbed: BTreeSet<&str> = scopes
+            .iter()
+            .flat_map(|scope| &scope.globs)
             .filter_map(|stem| relative(&join_use_path(stem, &path)).flatten())
             .collect();
         let mut globbed = globbed.into_iter();
@@ -278,6 +298,49 @@ impl<'a> MethodOwners<'a> {
             (Some(only), None) => Some(only),
             _ => None,
         }
+    }
+}
+
+/// Start byte, end byte and record ID of one function.
+type FunctionRange<'a> = (usize, usize, &'a str);
+
+/// The functions in each file.
+#[derive(Default)]
+struct Functions<'a> {
+    by_file: BTreeMap<(Option<&'a str>, &'a str), Vec<FunctionRange<'a>>>,
+}
+
+impl<'a> Functions<'a> {
+    fn insert(&mut self, repo: Option<&'a str>, id: &'a str, record: &'a GraphRecord) {
+        if let Some((path, start, end)) = location(record) {
+            self.by_file
+                .entry((repo, path))
+                .or_default()
+                .push((start, end, id));
+        }
+    }
+
+    /// The smallest function whose body holds `record`.
+    fn innermost(&self, repo: Option<&'a str>, record: &'a GraphRecord) -> Option<&'a str> {
+        let (path, start, end) = location(record)?;
+        self.by_file
+            .get(&(repo, path))?
+            .iter()
+            .filter(|(from, to, _)| *from <= start && end <= *to)
+            .min_by_key(|(from, to, id)| (to - from, *id))
+            .map(|(_, _, id)| *id)
+    }
+}
+
+/// `(repo-relative path, start byte, end byte)` of a record with a span.
+fn location(record: &GraphRecord) -> Option<(&str, usize, usize)> {
+    match record {
+        GraphRecord::Node {
+            repo_relative_path: Some(path),
+            span: Some(span),
+            ..
+        } => Some((path, span.start_byte, span.end_byte)),
+        _ => None,
     }
 }
 

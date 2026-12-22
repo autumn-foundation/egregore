@@ -769,3 +769,29 @@ fn a_cross_module_impl_is_read_at_head_only() {
     let report = run(&load(&history), &PanicReachOptions::default());
     assert_eq!(report.entry_point_count, 1, "{report:#?}");
 }
+
+#[test]
+fn a_function_local_import_binds_only_inside_that_function() {
+    // The extractor hangs a block-local `use` on the file, so its scope has to
+    // come from its span.
+    let paths = method_paths(&[
+        (
+            "src/lib.rs",
+            "mod hidden;\nmod ext;\npub struct Gate<T>(T);\npub struct Wide<T>(T);\n\
+             impl<T> Gate<T> { pub fn open(&self) { panic!() } }\n\
+             fn helper() { use crate::hidden::Gate; }\n",
+        ),
+        (
+            "src/hidden.rs",
+            "pub struct Gate<T>(T);\npub struct Wide<T>(T);\n",
+        ),
+        (
+            "src/ext.rs",
+            "use crate::Wide;\n\
+             impl<T> Wide<T> { pub fn module_import(&self) { panic!() } }\n\
+             fn local() {\n    use crate::hidden::Wide;\n    \
+             impl<T> Wide<T> { pub fn local_import(&self) { panic!() } }\n}\n",
+        ),
+    ]);
+    assert_eq!(paths, ["Gate::open", "Wide::module_import"]);
+}
