@@ -40,6 +40,7 @@ use super::{RepositoryIndex, path_is_under_prefix};
 use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 use crate::languages::cross_file::strip_use_prefix;
 use crate::languages::rust::ImportBindingReader;
+use crate::languages::rust_parse::parse_rust;
 
 /// Default `--limit` for `eg query effects`.
 pub const EFFECTS_DEFAULT_LIMIT: usize = 200;
@@ -639,10 +640,10 @@ fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Ca
 /// so does a body that is missing or does not parse.
 fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
     let Some(body) = body else { return true };
-    let Some(tree) = rust_parser().and_then(|mut parser| parser.parse(body, None)) else {
+    let Some(syntax) = rust_parser().and_then(|mut parser| parse_rust(&mut parser, body)) else {
         return true;
     };
-    let root = tree.root_node();
+    let root = syntax.tree.root_node();
     if root.has_error() {
         return true;
     }
@@ -698,10 +699,10 @@ fn declares_type(function: &Function<'_>, name: &str) -> bool {
     let Some(body) = function.body else {
         return false;
     };
-    let Some(tree) = rust_parser().and_then(|mut parser| parser.parse(body, None)) else {
+    let Some(syntax) = rust_parser().and_then(|mut parser| parse_rust(&mut parser, body)) else {
         return false;
     };
-    let mut pending = vec![tree.root_node()];
+    let mut pending = vec![syntax.tree.root_node()];
     while let Some(node) = pending.pop() {
         let declared = match node.kind() {
             "type_parameter"
@@ -1118,6 +1119,14 @@ mod tests {
         assert_eq!(catalog_kind("tokio::env::var"), None);
         assert_eq!(catalog_kind("clap::Command::new"), None);
         assert_eq!(catalog_kind("fs::write"), None);
+    }
+
+    /// Issue #680: such a body used to count as one that does not parse.
+    #[test]
+    fn a_struct_pattern_field_attribute_does_not_hide_the_calls() {
+        let body = "fn f(s: S) { let S { #[cfg(x)] a } = s; spawn(a) }";
+        assert!(!may_be_shadowed(Some(body), "spawn"));
+        assert!(may_be_shadowed(Some(body), "a"));
     }
 
     #[test]
