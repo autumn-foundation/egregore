@@ -169,10 +169,13 @@ use crate::{
 /// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
 /// first byte outside the URL-safe/base64 alphabet, so a cache written before
 /// the fix would replay the unmasked head or tail; caches must rebuild.
+/// 34 -> 35: calls to a local binding (issue #656). `CallSiteFact.call_kind`
+/// gained `local_binding`; a cache written before it holds those calls as
+/// `direct`, and would replay the false `CALLS` edge to a same-named function.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 34;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 35;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

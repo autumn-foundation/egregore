@@ -124,6 +124,7 @@ mod link_evidence;
 mod link_logs;
 mod lint_suppression_embedded;
 mod load_bearing;
+mod local_binding_calls;
 mod local_project;
 mod local_project_jsonl_doc;
 mod log_deltas;

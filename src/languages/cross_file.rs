@@ -172,6 +172,10 @@ pub enum CallKind {
     Method,
     /// Method call on `self`: `self.render()`.
     SelfMethod,
+    /// Bare call to a parameter, `let`, or pattern binding in scope at the call
+    /// (issue #656): `f()` in `fn run(f: impl FnOnce())`. Its target has no
+    /// graph symbol, so it matches no definition and is always `unresolved`.
+    LocalBinding,
 }
 
 /// How a path-qualified call names its leading crate scope (issue #440).
@@ -241,6 +245,18 @@ pub struct CallSiteFact {
     pub dispatch_trait: Option<String>,
     /// Source span of the call expression.
     pub span: SourceSpan,
+}
+
+impl CallSiteFact {
+    /// `true` when the per-file textual pass must emit no `CALLS` edge for this
+    /// site's (caller, simple callee name) pair, because text alone picks the
+    /// wrong target: a trait-dispatch call (issue #267) or a call to a local
+    /// binding (issue #656). The repo-wide pass then emits every same-file edge
+    /// of the pair.
+    #[must_use]
+    pub fn suppresses_textual_edge(&self) -> bool {
+        self.dispatch_trait.is_some() || self.call_kind == CallKind::LocalBinding
+    }
 }
 
 /// A syntactic struct-literal construction site `Type { … }` found inside a
@@ -1869,18 +1885,16 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-/// Per-body set of simple callee names with a trait-dispatch call site
-/// (issue #267). The per-file textual pass suppresses its own CALLS edge for
-/// these names (the repo-wide pass owns dispatch pairs now, same-file
-/// included), so the cross-file pass must emit the same-file pairs it would
-/// otherwise skip — for the dispatch sites AND for any static site in the same
-/// body that the textual pass no longer covers. Rebuilt from facts alone so
+/// Per-body set of simple callee names whose textual CALLS edge is suppressed
+/// ([`CallSiteFact::suppresses_textual_edge`]). The cross-file pass must emit
+/// the same-file pairs it would otherwise skip — for the suppressing sites AND
+/// for any static site in the same body that the textual pass no longer covers. Rebuilt from facts alone so
 /// history replay and the incremental cache agree with the extractor's
 /// suppression.
-fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>> {
+fn textually_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>> {
     let mut suppressed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for call in &facts.call_sites {
-        if call.dispatch_trait.is_some()
+        if call.suppresses_textual_edge()
             && let Some(simple_name) = call.callee_segments.last()
         {
             suppressed
@@ -2105,11 +2119,21 @@ fn resolve_file_calls(
     caller_crate_root: &str,
 ) -> FileCallMaps {
     let mut maps = FileCallMaps::default();
-    let dispatch_suppressed = dispatch_suppressed_names(facts);
+    let textually_suppressed = textually_suppressed_names(facts);
     for call in &facts.call_sites {
         let Some(simple_name) = call.callee_segments.last() else {
             continue;
         };
+        if call.call_kind == CallKind::LocalBinding {
+            record_unresolved(
+                path,
+                call,
+                simple_name,
+                &mut maps.diagnostics,
+                &mut maps.diagnostic_edges,
+            );
+            continue;
+        }
         // Lexically-scoped block-local recall (issue #422): an in-scope
         // block-local def shadows the flat pool for this call — a bare call in
         // the enclosing body binds the block-local, never a same-named
@@ -2134,11 +2158,11 @@ fn resolve_file_calls(
         let candidates = index.candidates(call, simple_name, caller_crate_root);
         let is_dispatch = call.dispatch_trait.is_some();
         // Same-file pairs are emitted by the per-file textual pass for
-        // ordinary names; for dispatch-suppressed names that pass stays
+        // ordinary names; for textually suppressed names that pass stays
         // silent, so this pass emits them — dispatch sites always, and static
-        // sites in a dispatch-suppressed body too.
+        // sites in a suppressed body too.
         let emit_same_file = is_dispatch
-            || dispatch_suppressed
+            || textually_suppressed
                 .get(call.caller_id.as_str())
                 .is_some_and(|names| names.contains(simple_name.as_str()));
         match index.call_resolution(call, &candidates, caller_crate_root) {
@@ -3389,7 +3413,7 @@ fn record_candidate_edge(
     // the per-file textual pass already covers those and re-emitting would
     // duplicate stable edge IDs. `true` for trait-dispatch call sites (issue
     // #267 — dispatch pairs are repo-wide owned, same-file included) and for
-    // static sites in a dispatch-suppressed body (whose textual edge the
+    // static sites in a suppressed body (whose textual edge the
     // per-file pass suppressed).
     allow_same_file: bool,
     edges: &mut BTreeMap<(String, String), (CallResolution, String, Vec<SourceSpan>)>,
@@ -4097,6 +4121,7 @@ impl<'facts> DefinitionIndex<'facts> {
     ) -> bool {
         match call.call_kind {
             CallKind::Direct | CallKind::Path => true,
+            CallKind::LocalBinding => false,
             CallKind::SelfMethod => call.receiver_owner.is_some(),
             CallKind::Method => {
                 if call.dispatch_trait.is_some() {
@@ -4154,6 +4179,7 @@ impl<'facts> DefinitionIndex<'facts> {
             return Vec::new();
         };
         match call.call_kind {
+            CallKind::LocalBinding => Vec::new(),
             CallKind::Direct => pool
                 .iter()
                 .copied()

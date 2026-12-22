@@ -301,6 +301,10 @@ struct RustExtractor<'graph, 'source> {
     /// dropped. Set/restored with `type_env` so `call_site_fact` can stamp
     /// `dispatch_trait` on `x.method()` when `x` is in this map.
     dispatch_trait_env: BTreeMap<String, String>,
+    /// The names in scope at the current node of the call-site walk, innermost
+    /// last (issue #656). Empty outside
+    /// [`collect_call_sites`](Self::collect_call_sites).
+    local_names: Vec<LocalName<'source>>,
     /// Symbol IDs of the lexically-enclosing functions/methods/tests currently
     /// being extracted (issue #422). Pushed on entering `extract_function`,
     /// popped on exit, so a block-local `fn` can record its enclosing scope's
@@ -313,6 +317,15 @@ struct RustExtractor<'graph, 'source> {
     /// invocation site can record its invoking scope's human-readable name
     /// alongside the ID.
     enclosing_fn_names: Vec<String>,
+}
+
+/// One entry of [`RustExtractor::local_names`].
+#[derive(Clone, Copy)]
+struct LocalName<'source> {
+    name: &'source str,
+    /// `true` for a parameter, `let`, or pattern binding; `false` for a `fn` or
+    /// `use` in an inner block, which hides an outer binding of that name.
+    is_binding: bool,
 }
 
 /// The callee-side components of a [`CallSiteFact`]: everything the callee
@@ -374,6 +387,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 .is_some_and(|segment| segment == "tests" || segment == "benches"),
             type_env: BTreeMap::new(),
             dispatch_trait_env: BTreeMap::new(),
+            local_names: Vec::new(),
             enclosing_fn_ids: Vec::new(),
             enclosing_fn_names: Vec::new(),
         }
@@ -936,13 +950,23 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     ///
     /// Recursion stops at nested definition scopes (`fn`, `impl`, `trait`,
     /// `mod`) — those register their own symbols and collect their own calls —
-    /// and never enters macro token trees, comments, or string literals
-    /// (Tree-sitter parses none of them as `call_expression`).
+    /// and never enters comments or string literals. Macro token trees are read
+    /// only for route registrations and for calls to a local binding
+    /// (Tree-sitter parses none of their contents as `call_expression`).
+    ///
+    /// The walk keeps [`Self::local_names`] equal to the bindings Rust has in
+    /// scope at each node, so a bare call to one is never matched against the
+    /// functions of that name (issue #656).
     fn collect_call_sites(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
+        self.local_names.clear();
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            self.bind_pattern(parameters);
+        }
         // One cursor for the whole body: a `node.walk()` plus a collected
         // child `Vec` per level allocated twice for every node visited.
         let mut cursor = node.walk();
         self.collect_call_sites_at(&mut cursor, caller_id, caller_name);
+        self.local_names.clear();
     }
 
     /// [`Self::collect_call_sites`] for the node `cursor` is on; leaves
@@ -953,19 +977,22 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         caller_id: &str,
         caller_name: &str,
     ) {
+        let node = cursor.node();
+        let node_scope = self.local_names.len();
         super::common::for_each_child(cursor, true, |cursor| {
             let child = cursor.node();
+            let child_scope = self.local_names.len();
             match child.kind() {
                 "function_item" | "impl_item" | "trait_item" | "mod_item" | "macro_definition" => {}
                 "macro_invocation" => {
-                    // Macro token trees are otherwise never walked (Tree-sitter
-                    // parses none of their contents as `call_expression`). A
-                    // NARROW exception (issue #445): a route-registration macro
-                    // in the closed set (`routes![…]`) contributes one
-                    // route-registration reference per bare handler identifier.
-                    // Every other macro is still skipped — no recursion into the
-                    // token tree, no arbitrary-macro parsing.
+                    // A NARROW exception to not reading token trees (issue
+                    // #445): a route-registration macro in the closed set
+                    // (`routes![…]`) contributes one route-registration
+                    // reference per bare handler identifier.
                     self.collect_route_registrations(child, caller_id, caller_name);
+                    if self.local_names.iter().any(|local| local.is_binding) {
+                        self.collect_local_calls_in_macro(child, caller_id, caller_name);
+                    }
                 }
                 "call_expression" => {
                     if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
@@ -983,9 +1010,132 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     }
                     self.collect_call_sites_at(cursor, caller_id, caller_name);
                 }
+                // A `let` binds only after its own initializer and `else`
+                // block. The name then stays in scope until the enclosing
+                // block, `if`, `while`, or match arm ends.
+                "let_declaration" | "let_condition" => {
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+                    if let Some(pattern) = child.child_by_field_name("pattern") {
+                        self.bind_pattern(pattern);
+                    }
+                }
+                "match_pattern" => {
+                    self.bind_pattern(child);
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+                }
+                "block" => {
+                    if node.kind() == "for_expression"
+                        && let Some(pattern) = node.child_by_field_name("pattern")
+                    {
+                        self.bind_pattern(pattern);
+                    }
+                    self.hide_bindings_behind_block_items(child);
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+                    self.local_names.truncate(child_scope);
+                }
+                "closure_expression" => {
+                    if let Some(parameters) = child.child_by_field_name("parameters") {
+                        self.bind_pattern(parameters);
+                    }
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+                    self.local_names.truncate(child_scope);
+                }
+                "if_expression" | "while_expression" | "match_arm" => {
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+                    self.local_names.truncate(child_scope);
+                }
+                "else_clause" => {
+                    // The bindings of an `if let` condition end at its `else`.
+                    self.local_names.truncate(node_scope);
+                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+                }
                 _ => self.collect_call_sites_at(cursor, caller_id, caller_name),
             }
         });
+    }
+
+    /// Brings every name `pattern` binds into scope.
+    fn bind_pattern(&mut self, pattern: Node<'_>) {
+        let mut names = Vec::new();
+        collect_pattern_idents(pattern, self.source, &mut names);
+        self.local_names
+            .extend(names.into_iter().map(|name| LocalName {
+                name,
+                is_binding: true,
+            }));
+    }
+
+    /// Hides each outer binding whose name a `fn` or `use` directly in `block`
+    /// takes over. Items are in scope in the whole block, whatever their order.
+    fn hide_bindings_behind_block_items(&mut self, block: Node<'_>) {
+        if self.local_names.is_empty() {
+            return;
+        }
+        let mut cursor = block.walk();
+        for item in block.named_children(&mut cursor) {
+            let names = match item.kind() {
+                "function_item" => node_name(item, self.source).into_iter().collect(),
+                "use_declaration" => use_bound_names(item, self.source),
+                _ => continue,
+            };
+            for name in names {
+                if let Some(hidden) = self.local_names.iter().find(|local| local.name == name) {
+                    self.local_names.push(LocalName {
+                        name: hidden.name,
+                        is_binding: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `true` when a bare `name` at the current node of the call-site walk is
+    /// a local binding: the innermost scope that has the name decides.
+    fn is_local_binding(&self, name: &str) -> bool {
+        self.local_names
+            .iter()
+            .rev()
+            .find(|local| local.name == name)
+            .is_some_and(|local| local.is_binding)
+    }
+
+    /// Records each `name(…)` in a macro's token tree whose `name` is a local
+    /// binding, so the same-file textual pass does not read it as a call to a
+    /// function of that name (issue #656).
+    fn collect_local_calls_in_macro(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "token_tree" {
+                self.collect_local_calls_in_macro(child, caller_id, caller_name);
+                continue;
+            }
+            if child.kind() != "identifier"
+                || !child.next_sibling().is_some_and(|next| {
+                    next.kind() == "token_tree" && self.node_text(next).starts_with('(')
+                })
+            {
+                continue;
+            }
+            let name = self.node_text(child);
+            let before = self.source[..child.start_byte()].trim_end();
+            let is_qualified =
+                before.ends_with("::") || (before.ends_with('.') && !before.ends_with(".."));
+            if is_qualified || !is_simple_ident(name) || !self.is_local_binding(name) {
+                continue;
+            }
+            self.facts.call_sites.push(CallSiteFact {
+                caller_id: caller_id.to_owned(),
+                caller_name: caller_name.to_owned(),
+                callee_display: name.to_owned(),
+                callee_segments: vec![name.to_owned()],
+                call_kind: CallKind::LocalBinding,
+                path_root: CallPathRoot::Unqualified,
+                receiver_owner: None,
+                receiver_type: None,
+                dispatch_trait: None,
+                span: span(child),
+            });
+        }
     }
 
     /// Classifies one `call_expression` into a [`CallSiteFact`], or `None`
@@ -1004,10 +1154,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         let callee = match function.kind() {
             "identifier" => {
                 let name = self.node_text(function).trim().to_owned();
+                let call_kind = if self.is_local_binding(&name) {
+                    CallKind::LocalBinding
+                } else {
+                    CallKind::Direct
+                };
                 CallCallee {
                     display: name.clone(),
                     segments: vec![name],
-                    call_kind: CallKind::Direct,
+                    call_kind,
                     receiver_owner: None,
                     path_root: CallPathRoot::Unqualified,
                     receiver_type: None,
@@ -1235,7 +1390,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 let mut idents = Vec::new();
                 collect_pattern_idents(pattern, self.source, &mut idents);
                 for ident in &idents {
-                    *binder_counts.entry(ident.clone()).or_default() += 1;
+                    *binder_counts.entry((*ident).to_owned()).or_default() += 1;
                 }
                 if pattern.kind() != "identifier" {
                     continue;
@@ -1401,7 +1556,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     let mut idents = Vec::new();
                     collect_pattern_idents(pattern, self.source, &mut idents);
                     for ident in &idents {
-                        *binder_counts.entry(ident.clone()).or_default() += 1;
+                        *binder_counts.entry((*ident).to_owned()).or_default() += 1;
                     }
                     if pattern.kind() == "identifier"
                         && let Some(type_node) = node.child_by_field_name("type")
@@ -1425,7 +1580,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     let mut idents = Vec::new();
                     collect_pattern_idents(pattern, self.source, &mut idents);
                     for ident in &idents {
-                        *binder_counts.entry(ident.clone()).or_default() += 1;
+                        *binder_counts.entry((*ident).to_owned()).or_default() += 1;
                     }
                 }
             }
@@ -1434,7 +1589,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     let mut idents = Vec::new();
                     collect_pattern_idents(params, self.source, &mut idents);
                     for ident in &idents {
-                        *binder_counts.entry(ident.clone()).or_default() += 1;
+                        *binder_counts.entry((*ident).to_owned()).or_default() += 1;
                     }
                 }
             }
@@ -2493,16 +2648,17 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     }
 
     fn emit_reference_edges(&mut self) {
-        // Issue #267: (body ID, simple callee name) pairs with a trait-dispatch
-        // call site are repo-wide owned — the cross-file pass emits those
-        // pairs with their resolution labels (same-file included). The textual
-        // pass stays silent for them so its unlabeled edges never collide with
-        // (shadow) the owning pass's stable edge IDs.
+        // (body ID, simple callee name) pairs with a trait-dispatch (issue
+        // #267) or local-binding (issue #656) call site are repo-wide owned —
+        // the cross-file pass emits those pairs with their resolution labels
+        // (same-file included). The textual pass stays silent for them so its
+        // unlabeled edges never collide with (shadow) the owning pass's stable
+        // edge IDs, and never name a function a local binding hides.
         let suppressed: BTreeSet<(String, String)> = self
             .facts
             .call_sites
             .iter()
-            .filter(|call| call.dispatch_trait.is_some())
+            .filter(|call| call.suppresses_textual_edge())
             .filter_map(|call| {
                 call.callee_segments
                     .last()
@@ -4042,34 +4198,32 @@ fn single_trait_bound_path(bounds: Node<'_>, source: &str) -> Option<String> {
         .flatten()
 }
 
-/// Collects every binding identifier a pattern introduces (issue #441), for the
-/// shadowing veto. Pushes `identifier` and `shorthand_field_identifier` nodes;
-/// for `tuple_struct_pattern`/`struct_pattern` the constructor/type path (the
-/// `type` field) is skipped so the enum/struct NAME is never miscounted as a
-/// binder. Type names inside patterns are `type_identifier`/`field_identifier`
-/// nodes (never `identifier`), so they are naturally excluded elsewhere.
-fn collect_pattern_idents(node: Node<'_>, source: &str, out: &mut Vec<String>) {
-    match node.kind() {
+/// Collects every name a pattern introduces, for the shadowing veto (issue
+/// #441) and the call-site scopes (issue #656). Also accepts a parameter list,
+/// a `parameter` (its type is skipped), and a `match_pattern` (its guard is
+/// skipped). Paths, constructor names, and range bounds name existing items,
+/// so they bind nothing.
+fn collect_pattern_idents<'source>(
+    node: Node<'_>,
+    source: &'source str,
+    out: &mut Vec<&'source str>,
+) {
+    let skipped_field = match node.kind() {
         "identifier" | "shorthand_field_identifier" => {
-            out.push(node_source(node, source).trim().to_owned());
+            out.push(node_source(node, source).trim());
+            return;
         }
-        "tuple_struct_pattern" | "struct_pattern" => {
-            let type_field = node.child_by_field_name("type");
-            let mut cursor = node.walk();
-            let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-            for child in children {
-                if Some(child) == type_field {
-                    continue;
-                }
-                collect_pattern_idents(child, source, out);
-            }
-        }
-        _ => {
-            let mut cursor = node.walk();
-            let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-            for child in children {
-                collect_pattern_idents(child, source, out);
-            }
+        "scoped_identifier" | "generic_pattern" | "range_pattern" | "const_block"
+        | "macro_invocation" | "attribute_item" => return,
+        "tuple_struct_pattern" | "struct_pattern" | "parameter" => Some("type"),
+        "match_pattern" => Some("condition"),
+        _ => None,
+    };
+    let skipped = skipped_field.and_then(|field| node.child_by_field_name(field));
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if Some(child) != skipped {
+            collect_pattern_idents(child, source, out);
         }
     }
 }
