@@ -64,6 +64,16 @@ impl Scan {
             })
             .map(|edge| edge["resolution"].as_str().unwrap_or("unlabeled"))
     }
+
+    /// Whether `from` has an `unresolved` CALLS edge.
+    fn has_unresolved_call(&self, from: &str) -> bool {
+        let source = self.id(from);
+        self.0.iter().any(|record| {
+            record["label"] == "CALLS"
+                && record["source"] == source
+                && record["resolution"] == "unresolved"
+        })
+    }
 }
 
 const SYNTAX_CONFIG: &str = "pub struct Config;\n\nimpl Default for Config {\n    fn default() -> Config {\n        Config\n    }\n}\n\nimpl Config {\n    pub fn new() -> Config {\n        Config::default()\n    }\n}\n";
@@ -218,6 +228,10 @@ fn call_of_a_local_binding_has_no_edge() {
             None,
             "{caller}"
         );
+        assert!(
+            scan.has_unresolved_call(&format!("b::{caller}")),
+            "{caller}"
+        );
     }
 }
 
@@ -263,6 +277,7 @@ fn call_of_a_local_binding_inside_a_macro_has_no_edge() {
         "pub fn walk() -> i32 {\n    1\n}\n\npub fn checked() {\n    let walk = || 2;\n    assert_eq!(walk(), 2);\n}\n\npub fn real() {\n    assert_eq!(walk(), 1);\n}\n",
     )]);
     assert_eq!(scan.call("checked", "walk"), None);
+    assert!(scan.has_unresolved_call("checked"));
     assert_eq!(scan.call("real", "walk"), Some("unlabeled"));
 }
 

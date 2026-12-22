@@ -642,8 +642,9 @@ type whose `impl` block holds the candidate:
   String`) or an alias, the type's own method wins; behind a reference, an
   `impl Trait for &mut T` is found first.
 - **Local bindings.** A bare call of a parameter, `let`, closure parameter or
-  pattern binding has no edge and no diagnostic, also inside a macro's
-  arguments (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
+  pattern binding is `unresolved`, because its callee is a value and never a
+  graph symbol. The same holds inside a macro's arguments
+  (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
   before or outside the binding keeps its edge.
 - **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
   binds `a::f`, a `std` import binds nothing in the graph, and a path into a

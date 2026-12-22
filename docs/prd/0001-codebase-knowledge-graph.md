@@ -166,7 +166,7 @@ The resolution scope is a documented contract, not folklore:
   `resolved` (issue #589: measured against rust-analyzer, 97% of the false
   `resolved` edges on real crates had this shape).
 - A bare call of a parameter, `let`, closure or pattern binding calls a value, not
-  a graph symbol, so it yields no edge and no diagnostic (issue #656).
+  a graph symbol, so it is `unresolved` (issue #656).
 - **Out of scope:** cross-crate resolution into external dependency source, trait
   dynamic dispatch, macro-expanded call sites, generic monomorphization, and
   cross-language resolution. Method calls with no in-repo candidate and

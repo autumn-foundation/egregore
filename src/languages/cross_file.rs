@@ -266,8 +266,8 @@ pub struct CallSiteFact {
     pub self_form: Option<SelfForm>,
     /// True when a bare call names a parameter, `let` or pattern binding
     /// (issue #656). Its callee is a value, never a graph symbol, so the site
-    /// yields no edge; the fact stays so that both same-file passes know not to
-    /// match it by name.
+    /// is `unresolved`; the fact keeps both same-file passes from matching it
+    /// by name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub calls_local_binding: bool,
     /// Source span of the call expression.
@@ -2155,6 +2155,13 @@ fn resolve_file_calls(
             continue;
         };
         if call.calls_local_binding {
+            record_unresolved(
+                path,
+                call,
+                simple_name,
+                &mut maps.diagnostics,
+                &mut maps.diagnostic_edges,
+            );
             continue;
         }
         // Lexically-scoped block-local recall (issue #422): an in-scope
