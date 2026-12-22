@@ -96,6 +96,7 @@ mod history_first_parent;
 mod history_head_view;
 
 mod clone_divergence;
+mod effects;
 mod hidden_coupling;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;

@@ -1,0 +1,632 @@
+//! Tests for `eg query effects`: which functions touch the world outside the
+//! process (child processes, sockets, files, environment, clock, exit), and
+//! which of those effects one named function can reach.
+//!
+//! The fixture crate is scanned with the real extractor. Its imports cover
+//! the forms the lane must read through: a nested group, `{self, ..}`, a
+//! rename, a full path without an import, and a local module that shadows a
+//! `std` name.
+
+#![allow(missing_docs, clippy::doc_markdown)]
+
+use std::path::Path;
+
+use aletheia_egregore::{
+    GraphRecord,
+    query::{
+        EFFECTS_DISCLAIMER, EffectKind, EffectRule, EffectsError, EffectsOptions, EffectsReport,
+        RepositoryIndex, effects,
+    },
+};
+use assert_cmd::Command;
+
+const LIB: &str = "pub mod api;\nmod store;\nmod shadow;\nmod fs;\npub mod net;\n";
+
+/// `run` (process, nested group), `load` (reaches `store::read_all`), `pure`.
+const API: &str = r#"use std::{
+    path::Path,
+    process::{Command as Proc, Stdio},
+};
+
+pub fn run() -> bool {
+    Proc::new("git").stdin(Stdio::null()).status().is_ok()
+}
+
+pub fn load(path: &Path) -> String {
+    let text = crate::store::read_all(path);
+    crate::store::save(path, &text);
+    text
+}
+
+pub fn pure(x: u8) -> u8 {
+    x + 1
+}
+
+pub fn quit() {
+    std::process::exit(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawns() {
+        Proc::new("true").status().ok();
+    }
+}
+"#;
+
+/// `std::fs::{self, File}`: `fs::..` binds through `self`.
+const STORE: &str = r#"use std::fs::{self, File};
+use std::path::Path;
+
+pub fn read_all(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+pub fn read_twice(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+pub fn save(path: &Path, text: &str) {
+    mark(path);
+    fs::write(path, text).ok();
+}
+
+fn mark(path: &Path) {
+    File::create(path).ok();
+    std::env::var("MARK").ok();
+    std::time::SystemTime::now();
+}
+"#;
+
+/// The crate's own `fs` module: `fs::missing(..)` is not `std::fs`, and
+/// `fs::read` here names a path that `use crate::fs` binds.
+const SHADOW: &str = r"use crate::fs;
+
+pub fn own() {
+    fs::read(1);
+}
+";
+
+const OWN_FS: &str = "pub fn present() -> u8 {\n    1\n}\n";
+
+const NET: &str = r#"use tokio::net::TcpStream;
+
+pub async fn dial() {
+    TcpStream::connect("127.0.0.1:1").await.ok();
+}
+
+pub fn fetch() {
+    ureq::get("http://localhost").call().ok();
+}
+"#;
+
+fn fixture_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"efix\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    for (path, body) in files {
+        std::fs::write(root.join(path), body).unwrap();
+    }
+    dir
+}
+
+fn default_fixture() -> tempfile::TempDir {
+    fixture_repo(&[
+        ("src/lib.rs", LIB),
+        ("src/api.rs", API),
+        ("src/store.rs", STORE),
+        ("src/shadow.rs", SHADOW),
+        ("src/fs.rs", OWN_FS),
+        ("src/net.rs", NET),
+    ])
+}
+
+fn scan(root: &Path) -> Vec<GraphRecord> {
+    aletheia_egregore::scan_repository_at_with_override(
+        root,
+        "2026-12-22T00:00:00Z",
+        Some("effects-fixture"),
+    )
+    .expect("scan")
+    .into_records()
+}
+
+fn ask(
+    records: &[GraphRecord],
+    options: &EffectsOptions<'_>,
+) -> Result<EffectsReport, EffectsError> {
+    effects(records, &RepositoryIndex::build(records), options)
+}
+
+/// `kind function api` per row, in answer order.
+fn lines(report: &EffectsReport) -> Vec<String> {
+    report
+        .rows
+        .iter()
+        .map(|r| format!("{} {} {}", r.kind, r.symbol_name, r.api))
+        .collect()
+}
+
+#[test]
+fn lists_every_production_effect_by_kind_through_every_import_form() {
+    let dir = default_fixture();
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    assert_eq!(
+        lines(&report),
+        [
+            "process api::run std::process::Command::new",
+            "network net::dial tokio::net::TcpStream::connect",
+            "fs_write store::save std::fs::write",
+            "fs_write store::mark std::fs::File::create",
+            "fs_read store::read_all std::fs::read_to_string",
+            "fs_read store::read_twice std::fs::read_to_string",
+            "env store::mark std::env::var",
+            "clock store::mark std::time::SystemTime::now",
+            "exit api::quit std::process::exit",
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(report.disclaimer, EFFECTS_DISCLAIMER);
+    assert_eq!(report.corpus_mode, "head_anchored");
+    assert_eq!(report.total_row_count, 9);
+    assert!(!report.truncated);
+    assert_eq!(report.kind_counts.get("fs_read"), Some(&2));
+    let run = &report.rows[0];
+    assert_eq!(run.written_callee, "Proc::new");
+    assert_eq!(run.repo_relative_path, "src/api.rs");
+    assert_eq!(run.matched_by, "std_catalog");
+    assert_eq!(run.path_basis, "file_import");
+    assert_eq!(report.rows[8].path_basis, "full_path");
+    assert_eq!(run.call_span.map(|s| s.start_line), Some(7));
+    assert!(run.reach.is_none(), "no --from, no witness");
+}
+
+#[test]
+fn a_call_site_shared_by_two_functions_is_cited_only_where_it_is() {
+    // The graph keeps one marker per (file, written callee), placed at the
+    // first call. `read_twice` makes the second call, so it must not cite the
+    // line inside `read_all`.
+    let dir = default_fixture();
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    let row = |name: &str| {
+        report
+            .rows
+            .iter()
+            .find(|r| r.symbol_name == name)
+            .expect("row")
+    };
+    let first = row("store::read_all");
+    assert_eq!(first.call_span.map(|s| s.start_line), Some(5));
+    assert!(first.call_span_absent_reason.is_none());
+    let second = row("store::read_twice");
+    assert!(second.call_span.is_none());
+    assert_eq!(
+        second.call_span_absent_reason,
+        Some("first_call_site_is_in_another_function")
+    );
+    assert_eq!(second.span.map(|s| s.start_line), Some(8));
+}
+
+#[test]
+fn test_code_is_left_out_unless_asked_for() {
+    let dir = default_fixture();
+    let records = scan(dir.path());
+    let options = EffectsOptions {
+        kinds: &[EffectKind::Process],
+        ..EffectsOptions::default()
+    };
+    let production = ask(&records, &options).expect("answer");
+    assert_eq!(
+        lines(&production),
+        ["process api::run std::process::Command::new"]
+    );
+    assert_eq!(production.test_row_count, 1, "the skipped row is counted");
+    let all = ask(
+        &records,
+        &EffectsOptions {
+            include_tests: true,
+            ..options
+        },
+    )
+    .expect("answer");
+    assert_eq!(all.rows.len(), 2);
+    assert_eq!(all.rows[1].role, Some("test"));
+}
+
+#[test]
+fn from_walks_the_call_graph_and_cites_a_witness() {
+    let dir = default_fixture();
+    let records = scan(dir.path());
+    let options = EffectsOptions {
+        from: Some("api::load"),
+        ..EffectsOptions::default()
+    };
+    let report = ask(&records, &options).expect("answer");
+    assert_eq!(
+        lines(&report),
+        [
+            "fs_write store::save std::fs::write",
+            "fs_write store::mark std::fs::File::create",
+            "fs_read store::read_all std::fs::read_to_string",
+            "env store::mark std::env::var",
+            "clock store::mark std::time::SystemTime::now",
+        ],
+        "neither run's process nor read_twice is reachable: {report:#?}"
+    );
+    let from = report.from.as_ref().expect("resolved anchor");
+    assert_eq!(from.symbol_name, "api::load");
+    assert!(!from.depth_capped);
+    let mark = report.rows[1].reach.as_ref().expect("witness");
+    assert_eq!(mark.hop, 2);
+    assert_eq!(mark.path_resolution, "resolved");
+    let chain: Vec<&str> = mark
+        .witness
+        .iter()
+        .map(|s| s.symbol_name.as_str())
+        .collect();
+    assert_eq!(chain, ["api::load", "store::save", "store::mark"]);
+
+    // The bound cuts `mark` off and says so.
+    let near = ask(
+        &records,
+        &EffectsOptions {
+            max_depth: 1,
+            ..options
+        },
+    )
+    .expect("answer");
+    assert_eq!(near.rows.len(), 2);
+    assert!(near.from.expect("anchor").depth_capped);
+}
+
+#[test]
+fn also_adds_third_party_calls_and_marks_them() {
+    let dir = default_fixture();
+    let records = scan(dir.path());
+    let rules = [EffectRule::parse("network=ureq").expect("rule")];
+    let report = ask(
+        &records,
+        &EffectsOptions {
+            kinds: &[EffectKind::Network],
+            also: &rules,
+            ..EffectsOptions::default()
+        },
+    )
+    .expect("answer");
+    assert_eq!(
+        lines(&report),
+        [
+            "network net::dial tokio::net::TcpStream::connect",
+            "network net::fetch ureq::get",
+        ]
+    );
+    assert_eq!(report.rows[1].matched_by, "also");
+
+    for bad in [
+        "ureq",
+        "wire=ureq",
+        "network=",
+        "network=a::",
+        "network=a b",
+    ] {
+        assert!(EffectRule::parse(bad).is_err(), "{bad} must be refused");
+    }
+}
+
+#[test]
+fn an_import_that_does_not_prove_std_is_counted_not_claimed() {
+    // One file binds `fs` twice: to `std::fs` and, in a nested module, to the
+    // crate's own `fs`. Import facts are per file, so neither reading is
+    // proven. A bare `fs::read` with no import at all is unproven too.
+    let dir = fixture_repo(&[
+        ("src/lib.rs", "mod fs;\npub mod two;\npub mod bare;\n"),
+        ("src/fs.rs", OWN_FS),
+        (
+            "src/two.rs",
+            "use std::fs;\n\npub fn a() {\n    fs::read(\"x\").ok();\n    std::fs::write(\"x\", \"y\").ok();\n}\n\npub mod inner {\n    use crate::fs;\n    pub fn b() {\n        fs::present();\n    }\n}\n",
+        ),
+        (
+            "src/bare.rs",
+            "use super::two::*;\n\npub fn c() {\n    fs::copy(\"a\", \"b\").ok();\n}\n",
+        ),
+    ]);
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    assert_eq!(lines(&report), ["fs_write two::a std::fs::write"]);
+    assert_eq!(report.unproven_call_count, 2, "{report:#?}");
+}
+
+#[test]
+fn a_super_glob_reads_the_parent_modules_imports() {
+    // `cmd::run` and `cmd::deep::run` see the root's private `use std::fs`
+    // through `use super::*`; `alone` has no glob, so its `fs` is unproven.
+    let dir = fixture_repo(&[
+        (
+            "src/lib.rs",
+            "use std::fs;\n\npub mod alone;\npub mod cmd;\n\npub fn root() {\n    fs::remove_file(\"x\").ok();\n}\n",
+        ),
+        (
+            "src/cmd.rs",
+            "use super::*;\n\npub mod deep;\n\npub fn run() {\n    fs::write(\"x\", \"y\").ok();\n}\n",
+        ),
+        (
+            "src/alone.rs",
+            "pub fn run() {\n    fs::write(\"x\", \"y\").ok();\n}\n",
+        ),
+    ]);
+    std::fs::create_dir_all(dir.path().join("src/cmd")).unwrap();
+    std::fs::write(
+        dir.path().join("src/cmd/deep.rs"),
+        "use super::*;\n\npub fn run() {\n    fs::copy(\"x\", \"y\").ok();\n}\n",
+    )
+    .unwrap();
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    let bases: Vec<String> = report
+        .rows
+        .iter()
+        .map(|r| format!("{} {} {}", r.symbol_name, r.api, r.path_basis))
+        .collect();
+    assert_eq!(
+        bases,
+        [
+            "cmd::run std::fs::write super_glob",
+            "cmd::deep::run std::fs::copy super_glob",
+            "root std::fs::remove_file file_import",
+        ]
+    );
+    assert_eq!(report.unproven_call_count, 1, "alone::run");
+}
+
+#[test]
+fn under_narrows_to_a_path_prefix() {
+    let dir = default_fixture();
+    let records = scan(dir.path());
+    let under = |prefix| {
+        ask(
+            &records,
+            &EffectsOptions {
+                under: Some(prefix),
+                ..EffectsOptions::default()
+            },
+        )
+    };
+    assert_eq!(under("src/api.rs").expect("answer").rows.len(), 2);
+    assert_eq!(
+        under("src/nope"),
+        Err(EffectsError::ScopeNotFound {
+            prefix: "src/nope".to_owned()
+        })
+    );
+    assert!(matches!(
+        under("src/fs.rs"),
+        Err(EffectsError::NoEffects { .. })
+    ));
+}
+
+#[test]
+fn absences_are_typed() {
+    let records = scan(default_fixture().path());
+    let from = |handle| {
+        ask(
+            &records,
+            &EffectsOptions {
+                from: Some(handle),
+                ..EffectsOptions::default()
+            },
+        )
+    };
+    assert!(matches!(
+        from("api::pure"),
+        Err(EffectsError::NoEffects { .. })
+    ));
+    assert_eq!(
+        from("api::absent"),
+        Err(EffectsError::SymbolNotFound {
+            handle: "api::absent".to_owned()
+        })
+    );
+    let empty = fixture_repo(&[("src/lib.rs", "pub struct S;\n")]);
+    assert_eq!(
+        ask(&scan(empty.path()), &EffectsOptions::default()),
+        Err(EffectsError::NoRustFunctions)
+    );
+}
+
+#[test]
+fn an_ambiguous_from_name_lists_its_candidates() {
+    let dir = fixture_repo(&[
+        (
+            "src/lib.rs",
+            "pub fn main_like() {\n    std::process::exit(1)\n}\n",
+        ),
+        (
+            "src/main.rs",
+            "fn main_like() {\n    std::process::exit(2)\n}\n\nfn main() {}\n",
+        ),
+    ]);
+    let records = scan(dir.path());
+    let options = EffectsOptions {
+        from: Some("main_like"),
+        ..EffectsOptions::default()
+    };
+    let Err(EffectsError::AmbiguousSymbol { candidates, .. }) = ask(&records, &options) else {
+        panic!("two functions share the name");
+    };
+    assert_eq!(candidates.len(), 2);
+    // A candidate's record ID selects it.
+    let picked = ask(
+        &records,
+        &EffectsOptions {
+            from: Some(&candidates[0]),
+            ..options
+        },
+    )
+    .expect("answer");
+    assert_eq!(picked.rows.len(), 1);
+}
+
+#[test]
+fn ambiguous_edges_are_walked_only_on_request() {
+    let dir = fixture_repo(&[
+        ("src/lib.rs", "pub mod beta;\nmod alpha;\nmod delta;\n"),
+        (
+            "src/alpha.rs",
+            "pub fn dupe() {\n    std::process::exit(1)\n}\n",
+        ),
+        ("src/delta.rs", "pub fn dupe() {}\n"),
+        ("src/beta.rs", "pub fn calls_dupe() {\n    dupe()\n}\n"),
+    ]);
+    let records = scan(dir.path());
+    let options = EffectsOptions {
+        from: Some("beta::calls_dupe"),
+        ..EffectsOptions::default()
+    };
+    assert!(matches!(
+        ask(&records, &options),
+        Err(EffectsError::NoEffects { .. })
+    ));
+    let report = ask(
+        &records,
+        &EffectsOptions {
+            include_ambiguous: true,
+            ..options
+        },
+    )
+    .expect("answer");
+    let reach = report.rows[0].reach.as_ref().expect("witness");
+    assert_eq!(reach.path_resolution, "ambiguous");
+}
+
+#[test]
+fn answer_is_independent_of_record_order_and_limit_is_disclosed() {
+    let dir = default_fixture();
+    let mut records = scan(dir.path());
+    let options = EffectsOptions {
+        limit: 3,
+        ..EffectsOptions::default()
+    };
+    let forward = ask(&records, &options).expect("answer");
+    assert_eq!(forward.rows.len(), 3);
+    assert_eq!(forward.total_row_count, 9);
+    assert!(forward.truncated);
+    records.reverse();
+    let backward = ask(&records, &options).expect("answer");
+    assert_eq!(
+        serde_json::to_string(&forward).unwrap(),
+        serde_json::to_string(&backward).unwrap()
+    );
+}
+
+fn eg_scan(command: &str, repo: &Path, out: &Path) {
+    Command::cargo_bin("eg")
+        .unwrap()
+        .arg(command)
+        .arg(repo)
+        .arg("--out")
+        .arg(out)
+        .assert()
+        .success();
+}
+
+fn eg_effects(extra: &[&str], graph: &Path) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("eg")
+        .unwrap()
+        .args(["query", "effects"])
+        .args(extra)
+        .arg("--graph")
+        .arg(graph)
+        .assert()
+}
+
+fn stdout_json(assert: &assert_cmd::assert::Assert) -> serde_json::Value {
+    serde_json::from_slice(&assert.get_output().stdout).expect("json stdout")
+}
+
+#[test]
+fn cli_answers_are_byte_identical_and_exit_codes_hold() {
+    let dir = default_fixture();
+    let out = tempfile::tempdir().expect("tempdir");
+    let graph = out.path().join("g.jsonl");
+    eg_scan("scan", dir.path(), &graph);
+    let first = eg_effects(&[], &graph).success();
+    let second = eg_effects(&[], &graph).success();
+    assert_eq!(first.get_output().stdout, second.get_output().stdout);
+    let json = stdout_json(&first);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["result"]["total_row_count"], 9);
+
+    let text = eg_effects(
+        &[
+            "--from",
+            "api::load",
+            "--kind",
+            "env,clock",
+            "--format",
+            "text",
+        ],
+        &graph,
+    );
+    let text = String::from_utf8_lossy(&text.success().get_output().stdout).into_owned();
+    assert!(text.contains("std::env::var"), "{text}");
+    assert!(text.contains("load -> "), "{text}");
+    assert!(text.contains("Leads, not proof"), "{text}");
+
+    let missing = eg_effects(&["--from", "api::absent"], &graph).code(2);
+    assert_eq!(stdout_json(&missing)["error"]["code"], "no_match");
+    let clean = eg_effects(&["--from", "api::pure"], &graph).code(2);
+    assert_eq!(stdout_json(&clean)["error"]["code"], "no_effects");
+    eg_effects(&["--limit", "0"], &graph).code(1);
+    eg_effects(&["--from", "api::load", "--max-depth", "33"], &graph).code(1);
+    eg_effects(&["--also", "wire=ureq"], &graph).code(1);
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn history_graphs_answer_for_head_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn gone() {\n    std::process::exit(1)\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "nova@example.invalid"]);
+    git(&repo, &["config", "user.name", "Nova"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn kept() {\n    std::env::var(\"X\").ok();\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "two"]);
+    let graph = dir.path().join("g.jsonl");
+    eg_scan("scan-history", &repo, &graph);
+    let json = stdout_json(&eg_effects(&[], &graph).success());
+    let rows = json["result"]["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{json}");
+    assert_eq!(rows[0]["symbol_name"], "kept");
+}

@@ -3385,6 +3385,87 @@ fn collect_use_tree_paths(
     }
 }
 
+/// Reads the `(bound name, full path)` pairs out of an `Import` node's stored
+/// `name` (a `use` declaration without its keyword and semicolon).
+///
+/// The name is parsed back with Tree-sitter and walked by
+/// [`use_bound_import_paths`], so nested groups and renames read exactly as
+/// they did at extraction. `{self}` leaves, which that walk leaves out, bind
+/// their group's path here: `std::fs::{self, File}` gives `fs` and `File`.
+pub(crate) struct ImportBindingReader {
+    parser: Parser,
+}
+
+impl ImportBindingReader {
+    /// A reader, or `None` when the Rust grammar does not load.
+    pub(crate) fn new() -> Option<Self> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .ok()?;
+        Some(Self { parser })
+    }
+
+    /// The names `import_name` binds, in declaration order; a glob binds none.
+    pub(crate) fn bindings(&mut self, import_name: &str) -> Vec<(String, String)> {
+        let path = super::cross_file::strip_use_prefix(import_name);
+        let source = format!("use {path};");
+        let Some(tree) = self.parser.parse(&source, None) else {
+            return Vec::new();
+        };
+        let Some(node) = tree
+            .root_node()
+            .child(0)
+            .filter(|node| node.kind() == "use_declaration")
+        else {
+            return Vec::new();
+        };
+        let mut out = use_bound_import_paths(node, &source);
+        for (_, path) in &mut out {
+            // `{self as f}` is joined as `std::fs::self`.
+            if let Some(module) = path.strip_suffix("::self") {
+                *path = module.to_owned();
+            }
+        }
+        if let Some(argument) = node.child_by_field_name("argument") {
+            collect_self_leaves(argument, &source, "", &mut out);
+        }
+        out
+    }
+}
+
+/// Binds each bare `self` leaf of a use-tree group to the group's own path.
+fn collect_self_leaves(
+    node: Node<'_>,
+    source: &str,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    match node.kind() {
+        "scoped_use_list" => {
+            let prefix = node.child_by_field_name("path").map_or_else(
+                || prefix.to_owned(),
+                |path| join_use_path(prefix, node_source(path, source).trim()),
+            );
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_self_leaves(list, source, &prefix, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_self_leaves(child, source, prefix, out);
+            }
+        }
+        "self" => {
+            if let Some(name) = prefix.rsplit("::").next().filter(|name| !name.is_empty()) {
+                out.push((name.to_owned(), prefix.to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Reports whether a `use_declaration` is a MODULE ITEM — a direct child of the
 /// `source_file` root or of a `mod_item`'s `declaration_list` body — as opposed
 /// to a `use` nested inside a function body, `block`, or expression. Only a
@@ -6068,6 +6149,34 @@ mod tests {
         let tree = parser.parse(source, None).expect("parse source");
         let use_node = find_use_declaration(tree.root_node()).expect("use_declaration present");
         use_bound_import_paths(use_node, source)
+    }
+
+    #[test]
+    fn import_binding_reader_reads_stored_import_names() {
+        let mut reader = ImportBindingReader::new().expect("rust grammar");
+        let mut read = |name: &str| {
+            let mut pairs: Vec<String> = reader
+                .bindings(name)
+                .into_iter()
+                .map(|(bound, path)| format!("{bound}={path}"))
+                .collect();
+            pairs.sort();
+            pairs.join(" ")
+        };
+        assert_eq!(read("std::fs"), "fs=std::fs");
+        assert_eq!(read("std::fs as disk"), "disk=std::fs");
+        assert_eq!(
+            read("std::fs::{self, File}"),
+            "File=std::fs::File fs=std::fs"
+        );
+        assert_eq!(read("std::{fs::{self as f}}"), "f=std::fs");
+        assert_eq!(
+            read("std::{\n    fs,\n    process::{Child, Command as Proc},\n}"),
+            "Child=std::process::Child Proc=std::process::Command fs=std::fs"
+        );
+        assert_eq!(read("pub(crate) use std::env"), "env=std::env");
+        assert_eq!(read("std::fs::*"), "");
+        assert_eq!(read(""), "");
     }
 
     #[test]

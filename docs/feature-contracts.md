@@ -2198,6 +2198,25 @@ nearest hop ascending, then path, name, record ID. HEAD-anchored over history. E
 `no_match`. Leads, never proof (`disclaimer`): soundness, dependencies, macros and dynamic dispatch
 are out of scope. See `docs/cli/unsafe-reach.md`.
 
+### `eg query effects`
+
+`eg query effects` lists Rust functions that call into the world outside the process. It joins the
+current unresolved `CALLS` edges with the file's `Import` nodes (parsed back with Tree-sitter) and
+matches the resulting path against a closed catalog of `std` entry points, plus their `tokio` /
+`async_std` twins in `fs`, `net` and `process`. Kinds, in answer order: `process`, `network`,
+`fs_write`, `fs_read`, `env`, `clock`, `exit`; `--also KIND=PATH` adds a dependency's entry points
+(`matched_by: also`). One row is one (function, written callee) pair with `path_basis`
+(`full_path` / `file_import` / `super_glob`). A call whose import is missing or conflicting is
+counted in `unproven_call_count`, never guessed; a test-code call is counted in `test_row_count`
+unless `--include-tests`. `call_span` is present only on the function that holds the file's first
+call with that spelling, else `call_span_absent_reason`. `--from <name | record ID>` keeps what one
+function reaches over resolved `CALLS` (shared walk with `panic-reach`), with hop, witness and
+`depth_capped`. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `invalid_also` / `ambiguous_symbol` / bad `--repo`; 2 `no_rust_functions` /
+`scope_not_found` / `no_match` (`--from` names nothing) / `no_effects`. Leads, never proof
+(`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
+dependencies are out of scope. See `docs/cli/effects.md`.
+
 ### `eg query advisories`
 
 `eg query advisories` joins the locked versions of directly-declared Cargo dependencies
