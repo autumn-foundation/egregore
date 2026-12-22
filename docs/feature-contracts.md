@@ -3211,7 +3211,10 @@ twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
 the first `fn`, the twin's own name, is masked), and every co-live commit
 (both twins present, at least one parent where both were present) sorts body
-changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+changes, judged against those co-live parents only, into co-edits and lone
+edits. A fix merged in from a line without the other twin is a lone edit at
+the merge, with `merged_in` {`parent_commit`, `introduced_by_commit`} (#648).
+Lone edits
 carry similarity before/after and `twin_split` (parent bodies identical apart
 from the names). Only pairs with a lone edit are listed; identical pairs at
 HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in
