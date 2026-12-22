@@ -25,7 +25,7 @@ use chrono::DateTime;
 
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
 
-use super::{ChainRecord, Chains};
+use super::{ChainNode, ChainRecord, Chains, collect_chain_nodes};
 
 /// The kind of one record, as a window's [`RecordClasses`] sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,38 +232,7 @@ pub(super) fn resolve<'a, R: ChainRecord>(
     records: &'a [R],
 ) -> ResolvedWindow<'a> {
     let nodes = &chains.nodes;
-    let time = |node: usize| unix_seconds(&nodes[node].temporal.valid_time);
-    let mut selected = vec![false; nodes.len()];
-    match &window.commits {
-        CommitFilter::All => selected.fill(true),
-        CommitFilter::Since(since) => {
-            for (node, keep) in selected.iter_mut().enumerate() {
-                *keep = time(node).is_some_and(|t| t >= *since);
-            }
-        }
-        CommitFilter::Latest(count) => {
-            for group in by_repository(chains).values() {
-                let mut newest = group.clone();
-                newest.sort_by(|&a, &b| {
-                    (time(b), nodes[b].sha.as_str()).cmp(&(time(a), nodes[a].sha.as_str()))
-                });
-                for &node in newest.iter().take(*count) {
-                    selected[node] = true;
-                }
-            }
-        }
-        CommitFilter::AsOf(as_of) => {
-            for (node, keep) in selected.iter_mut().enumerate() {
-                *keep = time(node).is_some_and(|t| t <= *as_of);
-            }
-        }
-        CommitFilter::Pinned(prefixes) => {
-            for (node, keep) in selected.iter_mut().enumerate() {
-                *keep = matches_any(&nodes[node].sha, prefixes);
-            }
-        }
-        CommitFilter::Range { base, head } => select_range(chains, base, head, &mut selected),
-    }
+    let selected = select(&window.commits, nodes);
     let unselected = nodes
         .iter()
         .zip(&selected)
@@ -289,9 +258,46 @@ pub(super) fn resolve<'a, R: ChainRecord>(
     }
 }
 
-fn by_repository(chains: &Chains) -> HashMap<&str, Vec<usize>> {
+/// Whether `filter` selects each of `nodes`.
+fn select(filter: &CommitFilter, nodes: &[ChainNode]) -> Vec<bool> {
+    let time = |node: usize| commit_time(&nodes[node]);
+    let mut selected = vec![false; nodes.len()];
+    match filter {
+        CommitFilter::All => selected.fill(true),
+        CommitFilter::Since(since) => {
+            for (node, keep) in selected.iter_mut().enumerate() {
+                *keep = time(node).is_some_and(|t| t >= *since);
+            }
+        }
+        CommitFilter::Latest(count) => {
+            for group in by_repository(nodes).values() {
+                let mut newest = group.clone();
+                newest.sort_by(|&a, &b| {
+                    (time(b), nodes[b].sha.as_str()).cmp(&(time(a), nodes[a].sha.as_str()))
+                });
+                for &node in newest.iter().take(*count) {
+                    selected[node] = true;
+                }
+            }
+        }
+        CommitFilter::AsOf(as_of) => {
+            for (node, keep) in selected.iter_mut().enumerate() {
+                *keep = time(node).is_some_and(|t| t <= *as_of);
+            }
+        }
+        CommitFilter::Pinned(prefixes) => {
+            for (node, keep) in selected.iter_mut().enumerate() {
+                *keep = matches_any(&nodes[node].sha, prefixes);
+            }
+        }
+        CommitFilter::Range { base, head } => select_range(nodes, base, head, &mut selected),
+    }
+    selected
+}
+
+fn by_repository(nodes: &[ChainNode]) -> HashMap<&str, Vec<usize>> {
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (index, node) in chains.nodes.iter().enumerate() {
+    for (index, node) in nodes.iter().enumerate() {
         groups
             .entry(node.repository.as_str())
             .or_default()
@@ -307,64 +313,216 @@ fn matches_any(sha: &str, prefixes: &[String]) -> bool {
         .any(|prefix| !prefix.is_empty() && sha.starts_with(&prefix.to_ascii_lowercase()))
 }
 
-/// Selects `base..head` within each repository on its own: two repositories
-/// of one shared store can carry the same SHAs, and a lane scoped to one of
-/// them (`--repo`) still needs that repository's whole range.
-fn select_range(chains: &Chains, base: &str, head: &str, selected: &mut [bool]) {
-    let nodes = &chains.nodes;
-    let by_sha: HashMap<(&str, &str), usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(index, node)| ((node.repository.as_str(), node.sha.as_str()), index))
-        .collect();
-    let parents = |node: usize| -> Vec<usize> {
-        nodes[node]
-            .temporal
+/// Parent links between chain nodes, each within its own repository: two
+/// repositories of one shared store can carry the same SHAs.
+struct Ancestry<'a> {
+    nodes: &'a [ChainNode],
+    by_sha: HashMap<(&'a str, &'a str), usize>,
+}
+
+impl<'a> Ancestry<'a> {
+    fn new(nodes: &'a [ChainNode]) -> Self {
+        let by_sha = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| ((node.repository.as_str(), node.sha.as_str()), index))
+            .collect();
+        Self { nodes, by_sha }
+    }
+
+    fn parents(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+        let node = &self.nodes[node];
+        node.temporal
             .git_parent_commits
             .iter()
-            .filter_map(|sha| by_sha.get(&(nodes[node].repository.as_str(), sha.as_str())))
+            .filter_map(|sha| self.by_sha.get(&(node.repository.as_str(), sha.as_str())))
             .copied()
-            .collect()
-    };
-    let ancestors = |start: usize| -> HashSet<usize> {
+    }
+
+    /// `start` and every ancestor of it.
+    fn ancestors(&self, start: usize) -> HashSet<usize> {
         let mut seen = HashSet::from([start]);
         let mut queue = vec![start];
         while let Some(node) = queue.pop() {
-            for parent in parents(node) {
+            for parent in self.parents(node) {
                 if seen.insert(parent) {
                     queue.push(parent);
                 }
             }
         }
         seen
-    };
-    let mut repositories: Vec<(&str, Vec<usize>)> = by_repository(chains).into_iter().collect();
-    repositories.sort_unstable();
-    for (_, members) in repositories {
-        let find = |prefix: &str| -> Vec<usize> {
-            members
-                .iter()
-                .copied()
-                .filter(|&node| matches_any(&nodes[node].sha, &[prefix.to_owned()]))
-                .collect()
-        };
-        let (bases, heads) = (find(base), find(head));
+    }
+}
+
+/// The nodes among `members` whose SHA starts with `prefix`.
+fn matching(nodes: &[ChainNode], members: &[usize], prefix: &str) -> Vec<usize> {
+    let prefixes = [prefix.to_owned()];
+    members
+        .iter()
+        .copied()
+        .filter(|&node| matches_any(&nodes[node].sha, &prefixes))
+        .collect()
+}
+
+/// Selects `base..head` within each repository on its own, so a lane scoped
+/// to one repository (`--repo`) still gets that repository's whole range.
+fn select_range(nodes: &[ChainNode], base: &str, head: &str, selected: &mut [bool]) {
+    let ancestry = Ancestry::new(nodes);
+    for members in by_repository(nodes).values() {
+        let bases = matching(nodes, members, base);
+        let heads = matching(nodes, members, head);
         let ([base], [head]) = (bases.as_slice(), heads.as_slice()) else {
             for node in bases.into_iter().chain(heads) {
                 selected[node] = true;
             }
             continue;
         };
-        let below_base = ancestors(*base);
+        let below_base = ancestry.ancestors(*base);
         selected[*base] = true;
         selected[*head] = true;
-        for node in ancestors(*head) {
+        for node in ancestry.ancestors(*head) {
             if !below_base.contains(&node) {
                 selected[node] = true;
-                for parent in parents(node) {
+                for parent in ancestry.parents(node) {
                     selected[parent] = true;
                 }
             }
         }
     }
+}
+
+/// The commits a query names itself (`--at`, `--as-of`, a `base..head`
+/// range), which a window flag must not cut away (issue #627).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitSelector {
+    /// The commit whose SHA starts with this prefix.
+    Commit(String),
+    /// The newest commit at or before this Unix time.
+    AsOf(i64),
+    /// The commits of `base..head`, and both endpoints.
+    Range {
+        /// Base commit prefix.
+        base: String,
+        /// Head commit prefix.
+        head: String,
+    },
+}
+
+/// Why a window cannot answer a query: it leaves out stored commits the
+/// query needs, so the answer would call them absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowGap {
+    /// The store has commits, and the window holds none of them.
+    Empty {
+        /// The newest stored commit left out.
+        newest: String,
+    },
+    /// The query names these stored commits (full SHAs, sorted) and the
+    /// window leaves them out.
+    CommitsOutside(Vec<String>),
+}
+
+/// What the window `filter` leaves out of `records` that a query naming
+/// `selector` needs; `None` when the window can answer it.
+///
+/// `repository` (a `Repository` record ID) limits the check to one
+/// repository's commits. A selector that names no stored commit is not a gap:
+/// the lane reports it. A `targeted` read rebuilds every commit it names
+/// whatever the window, so with several repositories in scope one whose named
+/// commits are all in the window is enough: the query may be about that one.
+/// Commits stored with no delta marker are never cut by
+/// a window, so they are never outside it.
+pub(super) fn gap<R: ChainRecord>(
+    records: &[R],
+    filter: &CommitFilter,
+    selector: Option<&CommitSelector>,
+    targeted: bool,
+    repository: Option<&str>,
+) -> Option<WindowGap> {
+    let found = collect_chain_nodes(records)?;
+    let nodes = &found.nodes;
+    let in_scope = |owner: &str| repository.is_none_or(|scope| scope == owner);
+    let selected = select(filter, nodes);
+    let scoped: Vec<usize> = (0..nodes.len())
+        .filter(|&node| in_scope(&nodes[node].repository))
+        .collect();
+    if !scoped.iter().any(|&node| selected[node])
+        && !found.unmarked_owners.iter().any(|owner| in_scope(owner))
+    {
+        // No stored commit in scope at all: the lane reports that itself.
+        return newest(nodes, &scoped).map(|node| WindowGap::Empty {
+            newest: nodes[node].sha.clone(),
+        });
+    }
+    let selector = selector?;
+    let ancestry = Ancestry::new(nodes);
+    let mut outside: Vec<String> = Vec::new();
+    for (_, members) in by_repository(nodes)
+        .into_iter()
+        .filter(|(owner, _)| in_scope(owner))
+    {
+        let named = named_by(selector, nodes, &selected, &ancestry, &members);
+        let before = outside.len();
+        outside.extend(
+            named
+                .iter()
+                .filter(|&&node| !selected[node])
+                .map(|&node| nodes[node].sha.clone()),
+        );
+        if targeted && !named.is_empty() && outside.len() == before {
+            return None;
+        }
+    }
+    outside.sort_unstable();
+    outside.dedup();
+    (!outside.is_empty()).then_some(WindowGap::CommitsOutside(outside))
+}
+
+/// The commits of one repository (`members`) that `selector` names. For a
+/// range, its endpoints, and the commits between them when the window holds
+/// both endpoints: a window orders commits by time, so with skewed clocks it
+/// can still miss one between them.
+fn named_by(
+    selector: &CommitSelector,
+    nodes: &[ChainNode],
+    selected: &[bool],
+    ancestry: &Ancestry<'_>,
+    members: &[usize],
+) -> Vec<usize> {
+    match selector {
+        CommitSelector::Commit(prefix) => matching(nodes, members, prefix),
+        CommitSelector::AsOf(as_of) => {
+            let mut members = members.to_vec();
+            members.retain(|&node| commit_time(&nodes[node]).is_some_and(|t| t <= *as_of));
+            newest(nodes, &members).into_iter().collect()
+        }
+        CommitSelector::Range { base, head } => {
+            let bases = matching(nodes, members, base);
+            let heads = matching(nodes, members, head);
+            let mut named: Vec<usize> = bases.iter().chain(&heads).copied().collect();
+            if named.iter().any(|&node| !selected[node]) {
+                return named;
+            }
+            for &head in &heads {
+                let below_head = ancestry.ancestors(head);
+                for &base in bases.iter().filter(|base| below_head.contains(base)) {
+                    let below_base = ancestry.ancestors(base);
+                    named.extend(below_head.difference(&below_base).copied());
+                }
+            }
+            named
+        }
+    }
+}
+
+fn commit_time(node: &ChainNode) -> Option<i64> {
+    unix_seconds(&node.temporal.valid_time)
+}
+
+/// The newest of `members`, ordered as [`CommitFilter::Latest`] orders them.
+fn newest(nodes: &[ChainNode], members: &[usize]) -> Option<usize> {
+    members
+        .iter()
+        .copied()
+        .max_by_key(|&node| (commit_time(&nodes[node]), nodes[node].sha.as_str()))
 }
