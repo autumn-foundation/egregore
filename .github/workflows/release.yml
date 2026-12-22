@@ -50,14 +50,14 @@ jobs:
       # Builds `eg --release --locked`, copies it to dist/$ASSET, writes
       # dist/$ASSET.sha256 in `sha256sum` format and runs `--version` on it.
       - name: Build the release binary and its SHA-256
-        run: cargo xtask dist --asset "$ASSET"
+        run: cargo --locked xtask dist --asset "$ASSET"
       - name: Replace the edge prerelease
         if: github.ref == 'refs/heads/trunk'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask publish edge --sha "$GITHUB_SHA"
+        run: cargo --locked xtask publish edge --sha "$GITHUB_SHA"
       - name: Publish the version release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xtask publish version --tag "$GITHUB_REF_NAME"
+        run: cargo --locked xtask publish version --tag "$GITHUB_REF_NAME"
