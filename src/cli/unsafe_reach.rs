@@ -27,7 +27,7 @@ pub(crate) fn query_unsafe_reach_cmd(
     match format {
         OutputFormat::Json => {
             let envelope = serde_json::json!({ "ok": true, "result": report });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
         }
         OutputFormat::Text => print_unsafe_reach_text(&report),
     }

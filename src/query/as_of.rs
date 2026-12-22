@@ -26,6 +26,9 @@ pub enum CorpusMode {
     /// The union of all commit snapshots — no head anchoring. An edge or target
     /// removed at a later commit can still appear. Opt-in via `--all-history`.
     Union,
+    /// The union of the commit snapshots inside a `--max-commits` /
+    /// `--commits-since` window that left older commits out (ADR 0016).
+    WindowedUnion,
     /// A single commit's snapshot selected by `--at`/`--as-of`.
     CommitPinned,
     /// A snapshot-less store (plain `scan`): keep-last-per-id current state.
@@ -40,6 +43,7 @@ impl CorpusMode {
         match self {
             Self::HeadAnchored => "head_anchored",
             Self::Union => "union",
+            Self::WindowedUnion => "windowed_union",
             Self::CommitPinned => "commit_pinned",
             Self::SingleSnapshot => "single_snapshot",
         }
@@ -58,6 +62,11 @@ impl CorpusMode {
             Self::Union => {
                 "Corpus: the union of all commit snapshots; an edge or target removed \
                  at a later commit still appears in the corpus."
+            }
+            Self::WindowedUnion => {
+                "Corpus: the union of the commit snapshots inside the --max-commits / \
+                 --commits-since window; older commits were not read, so a fact dated to \
+                 the window's first commits may be older."
             }
             Self::CommitPinned => "Corpus: the single-commit snapshot selected by --at/--as-of.",
             Self::SingleSnapshot => {

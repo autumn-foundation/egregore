@@ -56,6 +56,24 @@ eg query recency --graph history.graph.jsonl --limit 10 --format text
 - This reads committed history only — live working-tree edits and uncommitted
   changes are invisible to the ranking.
 
+## A last change the history cannot date
+
+A symbol can already be present at a commit whose parent is **not in the
+indexed history**: at the start of a `--max-commits` / `--commits-since` window
+([history windows](corpus-modes.md#history-windows-and-budgets-adr-0016)), or in
+a graph that `eg scan-history` replayed with a window. That commit may have
+changed the symbol, or only be the first one read. Recency does not guess
+(issue #628). When no known change ranks after such a commit, the row:
+
+- has `last_change_basis: "at_or_before_window_start"`;
+- has `last_change_at_or_before_commit` and
+  `last_change_at_or_before_valid_time`, the latest commit that can be the last
+  change, in place of `last_change_commit` and `last_change_valid_time`;
+- has dormancy fields that are a **lower bound**, measured from that commit.
+
+A wider window, or the full history, dates the change. In text the row reads
+`dormant>=12d last_change<=<sha>`.
+
 ## Dormancy
 
 For each ranked symbol:
@@ -73,7 +91,7 @@ raw strings, and the anchor is the owning repository's newest indexed commit.
 Rows are sorted by:
 
 1. `dormancy_seconds` descending — most dormant first;
-2. the last-change commit's **topological rank** ascending;
+2. the last-change commit's (or its bound's) **topological rank** ascending;
 3. `repo_relative_path` ascending;
 4. `record_id` ascending.
 
@@ -125,9 +143,12 @@ the one-JSON-object-per-line contract of [`query.md`](query.md):
 | `repo_relative_path` | string | yes | Repository-relative file handle at the last-change commit. |
 | `span` | object | when recorded | Syntax source span at the last-change commit. Absent for symbols with no recorded span. |
 | `absent_span_reason` | string | when span absent | The documented reason the span is absent (e.g. `no_span_module_level`), rather than silently omitting it. |
-| `last_change_commit` | string | yes | The commit SHA at which the symbol last changed. |
-| `last_change_valid_time` | string | yes | The valid time of the last-change commit. |
-| `dormancy_seconds` | number | yes | Anchor valid time − last-change valid time, in whole seconds. |
+| `last_change_commit` | string | when known | The commit SHA at which the symbol last changed. |
+| `last_change_valid_time` | string | when known | The valid time of the last-change commit. |
+| `last_change_basis` | string | when not known | `at_or_before_window_start`: see [above](#a-last-change-the-history-cannot-date). |
+| `last_change_at_or_before_commit` | string | when not known | The latest commit that can be the last change. |
+| `last_change_at_or_before_valid_time` | string | when not known | Its valid time. |
+| `dormancy_seconds` | number | yes | Anchor valid time − last-change valid time, in whole seconds. A lower bound when `last_change_basis` is present. |
 | `dormancy_days` | number | yes | `dormancy_seconds / 86_400` (whole days). |
 | `repository_id` | string | when attributable | Stable `Repository` record ID owning the row. |
 | `repository` | string | when attributable | Human-usable repository identity handle. |

@@ -207,7 +207,7 @@ pub(crate) fn query_deps_cmd(
             err @ (query::FailureHandleError::Ambiguous { .. }
             | query::FailureHandleError::Unsupported { .. }),
         ) => {
-            eprintln!("{}", serde_json::to_string(&err)?);
+            eprintln!("{}", history_window::to_json(&err)?);
             std::process::exit(1);
         }
     };
@@ -223,7 +223,7 @@ pub(crate) fn query_deps_cmd(
                 target.kind.as_str()
             ),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
     if matches!(target.kind, query::FailureTargetKind::File) {
@@ -233,7 +233,7 @@ pub(crate) fn query_deps_cmd(
                       (use `eg query file` for a file's defined symbols)"
                 .to_owned(),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
     if let Some(kind) = query::symbol_dependencies_non_symbol_anchor_kind(records, &target) {
@@ -243,7 +243,7 @@ pub(crate) fn query_deps_cmd(
                 "handle resolved to a {kind:?} node; deps accepts only symbol handles"
             ),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
 
@@ -258,7 +258,7 @@ pub(crate) fn query_deps_cmd(
             "error": { "code": code, "handle": handle },
         });
         add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -271,7 +271,7 @@ pub(crate) fn query_deps_cmd(
             handle: handle.to_owned(),
             candidates: target.anchor_ids.iter().cloned().collect(),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
     let anchor_id = target
@@ -285,7 +285,7 @@ pub(crate) fn query_deps_cmd(
             "ok": false,
             "error": { "code": "no_match", "handle": handle },
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     };
 
@@ -357,7 +357,7 @@ pub(crate) fn query_deps_cmd(
         OutputFormat::Json => {
             println!(
                 "{}",
-                serde_json::to_string(&header).context("failed to serialize deps header")?
+                history_window::to_json(&header).context("failed to serialize deps header")?
             );
             for row in &rows_json {
                 println!(

@@ -152,7 +152,7 @@ fn check_file_scope(
         });
         println!(
             "{}",
-            serde_json::to_string(&envelope).context("failed to serialize scope error")?
+            history_window::to_json(&envelope).context("failed to serialize scope error")?
         );
         std::process::exit(2);
     }
@@ -262,7 +262,7 @@ pub(crate) fn query_diagnostics_cmd(
                 });
                 println!(
                     "{}",
-                    serde_json::to_string(&marker).context("failed to serialize empty result")?
+                    history_window::to_json(&marker).context("failed to serialize empty result")?
                 );
             }
             OutputFormat::Text => {

@@ -293,7 +293,7 @@ fn resolve_symbol_or_candidate<'a>(
                 "candidates": candidates,
             }
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(1);
     }
     if ctx.is_no_match() {
@@ -315,7 +315,7 @@ fn resolve_symbol_or_candidate<'a>(
             None,
             CONTEXT_NAME_SUGGESTION_HINT,
         );
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
     Ok((ctx, symbol_name))
@@ -330,7 +330,7 @@ fn emit_no_match_candidate(selector: &str) -> Result<()> {
             "candidate": selector,
         }
     });
-    println!("{}", serde_json::to_string(&envelope)?);
+    println!("{}", history_window::to_json(&envelope)?);
     Ok(())
 }
 
@@ -470,7 +470,8 @@ pub(crate) fn query_context_cmd(
         store_coverage,
     };
 
-    let output = serde_json::to_string_pretty(&response).context("failed to serialize context")?;
+    let output =
+        history_window::to_json_pretty(&response).context("failed to serialize context")?;
     println!("{output}");
     Ok(())
 }

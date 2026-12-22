@@ -112,7 +112,7 @@ pub(crate) fn query_who_imports_cmd(
                 "message": "no live import declares this module path as a segment-aware prefix",
             },
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -131,7 +131,8 @@ pub(crate) fn query_who_imports_cmd(
         OutputFormat::Json => {
             println!(
                 "{}",
-                serde_json::to_string(&header).context("failed to serialize who-imports header")?
+                history_window::to_json(&header)
+                    .context("failed to serialize who-imports header")?
             );
             for row in &rows_json {
                 println!(

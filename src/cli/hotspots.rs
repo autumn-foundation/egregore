@@ -24,7 +24,7 @@ pub(crate) fn query_hotspots_cmd(
     match format {
         OutputFormat::Json => {
             let envelope = serde_json::json!({ "ok": true, "result": report });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
         }
         OutputFormat::Text => {
             println!(
@@ -70,7 +70,11 @@ pub(crate) fn query_hotspots_cmd(
                     query::HOTSPOTS_MAX_LIMIT
                 );
             }
-            println!("corpus: {}", report.corpus_mode);
+            println!(
+                "corpus: {}",
+                history_window::corpus_label(report.corpus_mode)
+            );
+            history_window::print_text();
             println!("{}", report.disclaimer);
         }
     }
@@ -85,9 +89,15 @@ fn hotspots_error_exit(err: &query::HotspotError, code: &str, format: OutputForm
                 "ok": false,
                 "error": { "code": code, "message": err.to_string() }
             });
-            println!("{envelope}");
+            println!(
+                "{}",
+                history_window::to_json(&envelope).expect("error envelope must serialize")
+            );
         }
-        OutputFormat::Text => eprintln!("Error: {err}"),
+        OutputFormat::Text => {
+            eprintln!("Error: {err}");
+            history_window::eprint_text();
+        }
     }
     std::process::exit(2);
 }

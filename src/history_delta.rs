@@ -1232,6 +1232,7 @@ impl HistoryReadPlanner {
         let placements = plan_placements(&self.stubs, &chains, view);
         Some(HistoryReadPlan {
             placements,
+            coverage: coverage_of(&chains, view),
             temporals: chains.nodes.into_iter().map(|node| node.temporal).collect(),
         })
     }
@@ -1350,9 +1351,17 @@ impl ResumeState {
 pub struct HistoryReadPlan {
     placements: Vec<Placement>,
     temporals: Vec<TemporalMetadata>,
+    coverage: Option<Vec<RepositoryCoverage>>,
 }
 
 impl HistoryReadPlan {
+    /// What a [`HistoryView::Window`] read keeps of each repository's
+    /// commits; `None` for the other views.
+    #[must_use]
+    pub fn window_coverage(&self) -> Option<&[RepositoryCoverage]> {
+        self.coverage.as_deref()
+    }
+
     /// How many records the read emits: one per stored record kept as is,
     /// plus one per commit a routed record is stamped at. A reader checks
     /// it against its budget before building anything.
@@ -1445,8 +1454,30 @@ pub fn planned_emission(records: &[GraphRecord], view: &HistoryView) -> usize {
     HistoryReadPlan {
         placements: plan_placements(records, &chains, view),
         temporals: Vec::new(),
+        coverage: None,
     }
     .emitted()
+}
+
+/// What a [`HistoryView::Window`] read of `records` keeps of each
+/// repository's commits. `None` for the other views, and for a graph with no
+/// delta chain: a window cuts nothing out of one.
+#[must_use]
+pub fn window_coverage(
+    records: &[GraphRecord],
+    view: &HistoryView,
+) -> Option<Vec<RepositoryCoverage>> {
+    if !matches!(view, HistoryView::Window(_)) {
+        return None;
+    }
+    coverage_of(&Chains::build(records)?, view)
+}
+
+fn coverage_of(chains: &Chains, view: &HistoryView) -> Option<Vec<RepositoryCoverage>> {
+    match view {
+        HistoryView::Window(window) => Some(window::coverage(window, chains)),
+        HistoryView::EveryCommit | HistoryView::Head => None,
+    }
 }
 
 /// The `git_commit` of the placeholder [`TemporalMetadata`] a record is
@@ -2179,7 +2210,9 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
 
 mod window;
 
-pub use window::{CommitFilter, HistoryWindow, RecordClasses, RecordKind, unix_seconds};
+pub use window::{
+    CommitFilter, HistoryWindow, RecordClasses, RecordKind, RepositoryCoverage, unix_seconds,
+};
 
 #[cfg(test)]
 mod tests;

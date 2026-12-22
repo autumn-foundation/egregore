@@ -2155,6 +2155,12 @@ Works over `--graph` and `--data-dir`, honors `--repo` scoping with per-reposito
 cross-repo bleed), and rejects `--limit` outside 1..=500 (`invalid_limit`, exit 1). Read-only,
 deterministic, `--format text` view available. See `docs/cli/recency.md`.
 
+A window (`--max-commits` / `--commits-since`) is never silent (#628): every windowed answer
+carries `history_window`, and one that left commits out reads `corpus_mode: windowed_union`. A
+commit whose parent is not indexed is a bound, not a change: `recency` and `who` say
+`last_change_basis: at_or_before_window_start`, `lifeline` says `in_window_at_start`, and
+`origin` exits 2 with `introduced_before_history`. See `docs/cli/corpus-modes.md`.
+
 ### `eg query hotspots`
 
 `eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at

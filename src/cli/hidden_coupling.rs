@@ -41,9 +41,12 @@ pub(crate) fn query_hidden_coupling_cmd(
             match format {
                 OutputFormat::Json => {
                     let envelope = serde_json::json!({ "ok": true, "result": answer });
-                    println!("{}", serde_json::to_string(&envelope)?);
+                    println!("{}", history_window::to_json(&envelope)?);
                 }
-                OutputFormat::Text => print!("{}", render_hidden_coupling_text(&answer)),
+                OutputFormat::Text => {
+                    print!("{}", render_hidden_coupling_text(&answer));
+                    history_window::print_text();
+                }
             }
             Ok(())
         }
@@ -52,7 +55,7 @@ pub(crate) fn query_hidden_coupling_cmd(
                 "ok": false,
                 "error": { "code": err.code(), "message": err.to_string() },
             });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
             std::process::exit(err.exit_code());
         }
     }
@@ -94,7 +97,7 @@ pub(crate) fn render_hidden_coupling_text(answer: &query::HiddenCoupling) -> Str
         answer.boundary_commits_skipped,
         answer.large_commits_skipped,
         answer.max_commit_files,
-        answer.corpus_mode,
+        history_window::corpus_label(answer.corpus_mode),
         answer.structure_corpus_mode,
     );
     for pair in &answer.pairs {

@@ -225,16 +225,58 @@ pub fn unix_seconds(instant: &str) -> Option<i64> {
         .map(|time| time.timestamp())
 }
 
-/// Resolves `window` against `chains`.
-pub(super) fn resolve<'a, R: ChainRecord>(
-    window: &HistoryWindow,
-    chains: &'a Chains,
-    records: &'a [R],
-) -> ResolvedWindow<'a> {
+/// What a window kept of one repository's recorded commits.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RepositoryCoverage {
+    /// `Repository` record ID.
+    pub repository_id: String,
+    /// Commits inside the window.
+    pub commit_count: usize,
+    /// Commits recorded for the repository.
+    pub total_commit_count: usize,
+    /// Oldest commit inside the window (committer time, ties by SHA); absent
+    /// when the window keeps no commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_commit: Option<String>,
+    /// Newest commit inside the window, by the same order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest_commit: Option<String>,
+}
+
+/// What `window` keeps of each repository, sorted by repository ID.
+pub(super) fn coverage(window: &HistoryWindow, chains: &Chains) -> Vec<RepositoryCoverage> {
+    let selected = select_commits(&window.commits, chains);
+    let mut out: Vec<RepositoryCoverage> = by_repository(chains)
+        .into_iter()
+        .map(|(repository, members)| {
+            let mut kept: Vec<(Option<i64>, &str)> = members
+                .iter()
+                .filter(|&&node| selected[node])
+                .map(|&node| {
+                    let node = &chains.nodes[node];
+                    (unix_seconds(&node.temporal.valid_time), node.sha.as_str())
+                })
+                .collect();
+            kept.sort_unstable();
+            RepositoryCoverage {
+                repository_id: repository.to_owned(),
+                commit_count: kept.len(),
+                total_commit_count: members.len(),
+                oldest_commit: kept.first().map(|(_, sha)| (*sha).to_owned()),
+                newest_commit: kept.last().map(|(_, sha)| (*sha).to_owned()),
+            }
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| a.repository_id.cmp(&b.repository_id));
+    out
+}
+
+/// Whether each chain node is one of the commits `filter` selects.
+fn select_commits(filter: &CommitFilter, chains: &Chains) -> Vec<bool> {
     let nodes = &chains.nodes;
     let time = |node: usize| unix_seconds(&nodes[node].temporal.valid_time);
     let mut selected = vec![false; nodes.len()];
-    match &window.commits {
+    match filter {
         CommitFilter::All => selected.fill(true),
         CommitFilter::Since(since) => {
             for (node, keep) in selected.iter_mut().enumerate() {
@@ -264,6 +306,17 @@ pub(super) fn resolve<'a, R: ChainRecord>(
         }
         CommitFilter::Range { base, head } => select_range(chains, base, head, &mut selected),
     }
+    selected
+}
+
+/// Resolves `window` against `chains`.
+pub(super) fn resolve<'a, R: ChainRecord>(
+    window: &HistoryWindow,
+    chains: &'a Chains,
+    records: &'a [R],
+) -> ResolvedWindow<'a> {
+    let nodes = &chains.nodes;
+    let selected = select_commits(&window.commits, chains);
     let unselected = nodes
         .iter()
         .zip(&selected)

@@ -208,31 +208,43 @@ fn query(fx: &Fixture, args: &[&str]) -> (Option<i32>, serde_json::Value) {
 #[test]
 fn a_window_keeps_only_its_commits() {
     let fx = fixture();
-    // The newest commit, by count and by time, is the same window.
-    let newest = run(&fx, &["churn", "--max-commits", "1"], false);
+    // The newest commit, by count and by time, is the same window: only the
+    // echoed flag differs.
+    let churn = |args: &[&str]| {
+        let (_, mut answer) = query(&fx, args);
+        if let Some(window) = answer["result"]["history_window"].as_object_mut() {
+            window.remove("selector");
+            window.remove("value");
+        }
+        answer
+    };
+    let newest = churn(&["churn", "--max-commits", "1"]);
     assert_eq!(
         newest,
-        run(
-            &fx,
-            &["churn", "--commits-since", "2026-03-04T00:00:00Z"],
-            false
-        )
+        churn(&["churn", "--commits-since", "2026-03-04T00:00:00Z"])
     );
     assert_ne!(
-        newest,
-        run(&fx, &["churn"], false),
+        newest["result"]["files"],
+        churn(&["churn"])["result"]["files"],
         "a window narrows churn"
     );
-    // A window that covers every commit answers as no window.
+    // A window that covers every commit answers as no window, and says so.
     for args in [&["churn"][..], &["recency"], &["lifeline", "user"]] {
         let mut windowed: Vec<&str> = args.to_vec();
         windowed.extend(["--max-commits", "100"]);
-        assert_eq!(
-            run(&fx, &windowed, false),
-            run(&fx, args, true),
-            "eg query {}",
-            args.join(" ")
-        );
+        let (_, mut answer) = query(&fx, &windowed);
+        let (_, unwindowed) = query(&fx, args);
+        let holder = if answer["result"].is_object() {
+            &mut answer["result"]
+        } else {
+            &mut answer
+        };
+        let window = holder
+            .as_object_mut()
+            .and_then(|answer| answer.remove("history_window"))
+            .expect("a windowed answer discloses its window");
+        assert_eq!(window["commit_count"], window["total_commit_count"]);
+        assert_eq!(answer, unwindowed, "eg query {}", args.join(" "));
     }
     // `gone` is deleted at the second commit and comes back at the third; a
     // window of the newest commit sees neither event.

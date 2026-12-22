@@ -99,7 +99,8 @@ pub struct CouplingTarget<'a> {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CouplingScope<'a> {
     /// Stable selector label: `full_history` / `commit_range` / `at_commit`
-    /// / `as_of`.
+    /// / `as_of`. The CLI says `window_latest` / `window_since` in place of
+    /// `full_history` when a history window left commits out.
     pub selector: &'static str,
     /// Resolved full SHA of the range base (commit_range only).
     #[serde(skip_serializing_if = "Option::is_none")]

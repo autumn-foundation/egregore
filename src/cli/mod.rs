@@ -8686,7 +8686,11 @@ pub(crate) fn resolve_current_state_corpus(
         } else {
             None
         };
-    Ok((corpus_mode, corpus_mode_source, filtered))
+    Ok((
+        history_window::windowed_corpus(corpus_mode),
+        corpus_mode_source,
+        filtered,
+    ))
 }
 
 /// The HEAD-anchored corpus of a `scan-history` store (one version per live
@@ -8895,6 +8899,11 @@ pub(crate) struct WhoResult<'a> {
     /// Optional store-freshness code.
     #[serde(skip_serializing_if = "Option::is_none")]
     freshness: Option<&'a str>,
+    /// `at_or_before_window_start` when the commit changed the file but its
+    /// parent is outside the indexed history, so the symbol itself may have
+    /// last changed earlier. Absent when the last change is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
     /// `--at`/`--as-of`, otherwise `head_anchored` over a scan-history store
     /// carrying a `source_snapshot`, `single_snapshot` over a plain scan.
@@ -9766,6 +9775,7 @@ fn run_query(
             std::process::exit(2);
         }
     };
+    history_window::note_requested(window);
     select_history_read(read);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
@@ -10510,7 +10520,11 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &index,
                 selected,
             ) {
-                Ok(Some((symbol_node, commit_node))) => {
+                Ok(Some(query::LastChange {
+                    symbol: symbol_node,
+                    commit: commit_node,
+                    at_window_start,
+                })) => {
                     let (author_name, author_email) = if let GraphRecord::Node {
                         author_name,
                         author_email,
@@ -10568,6 +10582,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
+                        last_change_basis: at_window_start
+                            .then_some(query::RECENCY_BASIS_WINDOW_START),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,
@@ -10577,6 +10593,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 }
                 Ok(None) => {
                     eprintln!("error: no match found for symbol `{name}`");
+                    history_window::eprint_text();
                     std::process::exit(2);
                 }
                 Err(e) => {
@@ -11500,7 +11517,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     all_history,
                 },
             );
-            println!("{payload}");
+            println!("{}", history_window::to_json(&payload)?);
             if code != 0 {
                 std::process::exit(code);
             }

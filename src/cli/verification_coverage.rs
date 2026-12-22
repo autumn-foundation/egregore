@@ -217,7 +217,7 @@ pub(crate) fn query_verification_coverage_cmd(
                 "message": "no public code item in the selected store slice matches this scope handle",
             }
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -294,7 +294,7 @@ pub(crate) fn query_verification_coverage_cmd(
                 corpus_mode_source,
                 corpus_disclaimer,
             };
-            let output = serde_json::to_string_pretty(&response)
+            let output = history_window::to_json_pretty(&response)
                 .context("failed to serialize verification-coverage report")?;
             println!("{output}");
         }
