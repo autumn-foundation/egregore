@@ -380,6 +380,7 @@ fn assert_refuses_outside_commits(fx: &Fixture, source: &[&str]) {
         &["deltas", c1, c4],
         &["public-api-deltas", c1, c4],
         &["changes", c1, c4],
+        &["bench", "parse", "--at", c1],
     ] {
         for (flag, value) in [
             ("max-commits", "1"),
@@ -489,6 +490,9 @@ fn a_window_holding_the_named_commits_answers_as_no_window() {
         &["deltas", "HEAD~1", &c[3]],
         &["symbol", "user", "--as-of", "2026-01-01T00:00:00Z"],
         &["churn", "--repo", "no-such-repo"],
+        // Here `--as-of` bounds benchmark run times and names no commit
+        // (Codex review on PR 690).
+        &["bench", "parse", "--as-of", "2026-03-01T12:00:00Z"],
     ] {
         let mut windowed = args.to_vec();
         windowed.extend(["--max-commits", "2"]);

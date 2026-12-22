@@ -237,8 +237,8 @@ const fn is_targeted(subcommand: &QuerySubcommand) -> bool {
 /// The commits `subcommand` names, for every lane that takes a commit;
 /// `None` when it names none, or names them badly (the lane reports that).
 ///
-/// `failure-hotspots`, `retirement` and `error-context` also take `--as-of`,
-/// but there it bounds memory or log times, not commits.
+/// `bench`, `failure-hotspots`, `retirement` and `error-context` also take
+/// `--as-of`, but there it bounds run, memory or log times, not commits.
 fn commit_selector(subcommand: &QuerySubcommand) -> Option<CommitSelector> {
     use QuerySubcommand as Q;
     let range = |base: &str, head: &str| {
@@ -271,7 +271,6 @@ fn commit_selector(subcommand: &QuerySubcommand) -> Option<CommitSelector> {
         Q::Symbol { at, as_of, .. }
         | Q::Who { at, as_of, .. }
         | Q::File { at, as_of, .. }
-        | Q::Bench { at, as_of, .. }
         | Q::Diagram { at, as_of, .. }
         | Q::Ownership { at, as_of, .. }
         | Q::Origin { at, as_of, .. }
@@ -290,6 +289,7 @@ fn commit_selector(subcommand: &QuerySubcommand) -> Option<CommitSelector> {
         | Q::RiskMarkers { at, .. }
         | Q::UnsafeSites { at, .. }
         | Q::Suppressions { at, .. }
+        | Q::Bench { at, .. }
         | Q::ErrorContext { at, .. }
         | Q::VerificationCoverage { at, .. }
         | Q::At { at, .. } => pinned(at.as_ref(), None),
