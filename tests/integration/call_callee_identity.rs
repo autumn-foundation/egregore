@@ -292,6 +292,35 @@ fn macro_call_of_a_function_survives_a_local_of_the_same_name() {
 }
 
 #[test]
+fn receiver_type_is_read_where_the_binding_is_declared() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\npub mod user;\n"),
+        (
+            "src/a.rs",
+            "pub struct Config;\n\nimpl Config {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct Other;\n\nimpl Other {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::a::Config;\n\npub fn parameter(x: Config) {\n    use crate::b::Other as Config;\n    x.go();\n}\n\npub fn outer_let() {\n    let x: Config = make();\n    {\n        use crate::b::Other as Config;\n        x.go();\n    }\n}\n\npub fn inner_let() {\n    use crate::b::Other as Config;\n    let x: Config = make();\n    x.go();\n}\n",
+        ),
+    ]);
+    for caller in ["parameter", "outer_let"] {
+        let from = format!("user::{caller}");
+        assert_eq!(
+            scan.call(&from, "a::Config::go"),
+            Some("resolved"),
+            "{caller}"
+        );
+        assert_eq!(scan.call(&from, "b::Other::go"), None, "{caller}");
+    }
+    assert_eq!(scan.call("user::inner_let", "a::Config::go"), None);
+}
+
+#[test]
 fn import_of_a_reexport_calls_what_the_reexport_names() {
     let scan = scan(&[
         (

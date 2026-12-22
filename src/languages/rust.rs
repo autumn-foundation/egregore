@@ -362,6 +362,11 @@ struct TypedBinding {
     type_path: String,
     /// Whether the binding holds the type by value or behind a reference.
     form: SelfForm,
+    /// What the type's first segment names in the blocks around the
+    /// declaration. A block-level `use` around a later call does not change it.
+    local: Option<LocalName>,
+    /// Whether one of those blocks has a glob import.
+    in_glob_block: bool,
 }
 
 /// The callee-side components of a [`CallSiteFact`]: everything the callee
@@ -1073,7 +1078,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             }
             "call_expression" => {
                 if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
-                    self.record_call_site(fact);
+                    self.record_call_site(fact, child);
                 }
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
             }
@@ -1088,6 +1093,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
                 if let Some(pattern) = child.child_by_field_name("pattern") {
                     self.local_scopes.bind_pattern(pattern, self.source);
+                    if child.child_by_field_name("type").is_some() {
+                        self.bind_receiver_type(self.node_text(pattern).trim());
+                    }
                 }
             }
             "struct_expression" => {
@@ -1199,7 +1207,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     }
 
     /// Records a call site and queues the path that names its callee.
-    fn record_call_site(&mut self, mut fact: CallSiteFact) {
+    fn record_call_site(&mut self, mut fact: CallSiteFact, call: Node<'_>) {
         let written = match fact.call_kind {
             CallKind::Direct => Some(fact.callee_display.clone()),
             CallKind::Path => fact
@@ -1221,12 +1229,25 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         if let Some((path, from_impl_header)) = path {
             // The `impl` header is outside the body's scopes.
             let head = path.split("::").next().unwrap_or_default().trim();
-            let local = if from_impl_header {
-                None
-            } else if fact.call_kind == CallKind::Direct {
-                self.local_scopes.lookup_value(head)
+            let in_glob_block = self.local_scopes.has_glob_import();
+            let (local, in_glob_block) = if from_impl_header {
+                (None, false)
             } else {
-                self.local_scopes.lookup_type(head)
+                match fact.call_kind {
+                    CallKind::Direct => (self.local_scopes.lookup_value(head), in_glob_block),
+                    // The receiver's type was written at its declaration.
+                    CallKind::Method => call
+                        .child_by_field_name("function")
+                        .and_then(|function| {
+                            let function =
+                                function.child_by_field_name("function").unwrap_or(function);
+                            self.receiver_binding(function)
+                        })
+                        .map_or((None, false), |binding| {
+                            (binding.local.clone(), binding.in_glob_block)
+                        }),
+                    _ => (self.local_scopes.lookup_type(head), in_glob_block),
+                }
             };
             if fact.call_kind == CallKind::Direct && local == Some(LocalName::Variable) {
                 fact.calls_local_binding = true;
@@ -1236,7 +1257,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     module_names: self.module_names.clone(),
                     path,
                     local,
-                    in_glob_block: !from_impl_header && self.local_scopes.has_glob_import(),
+                    in_glob_block,
                 });
             }
         }
@@ -1415,6 +1436,24 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         })
     }
 
+    /// The typed binding that a `field_expression` callee is called on.
+    fn receiver_binding(&self, function: Node<'_>) -> Option<&TypedBinding> {
+        function
+            .child_by_field_name("value")
+            .filter(|value| value.kind() == "identifier")
+            .and_then(|value| self.type_env.get(self.node_text(value).trim()))
+    }
+
+    /// Records what the declared type of `name` refers to in the current
+    /// blocks.
+    fn bind_receiver_type(&mut self, name: &str) {
+        if let Some(binding) = self.type_env.get_mut(name) {
+            let head = binding.type_path.split("::").next().unwrap_or_default();
+            binding.local = self.local_scopes.lookup_type(head.trim());
+            binding.in_glob_block = self.local_scopes.has_glob_import();
+        }
+    }
+
     /// Resolves the callee components of a `field_expression` call
     /// (`receiver.method()`): the method name plus the receiver-derived
     /// narrowing facts — the `self`-receiver owner (issue #390), the provable
@@ -1461,12 +1500,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // type's own method. A `self` receiver keeps `receiver_owner`
         // only; a receiver that is not a bare identifier, or whose name
         // is not a provable binding, gets `None` (today's fan-out).
-        let receiver_type = (!receiver_is_self)
-            .then(|| receiver_value.filter(|value| value.kind() == "identifier"))
-            .flatten()
-            .and_then(|value| self.type_env.get(self.node_text(value).trim()).cloned());
-        let (receiver_type, receiver_form) = receiver_type
-            .map(|binding| (binding.type_path, binding.form))
+        let (receiver_type, receiver_form) = self
+            .receiver_binding(function)
+            .map(|binding| (binding.type_path.clone(), binding.form))
             .unzip();
         // Provable trait-dispatch binding (issue #267): for a
         // non-`self` receiver that is a simple `identifier` binding
@@ -1614,6 +1650,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                         TypedBinding {
                             type_path: reduced.clone(),
                             form: held_form(type_node),
+                            local: None,
+                            in_glob_block: false,
                         },
                     );
                     // A generic type-parameter receiver (`fn g<T: Trait>(t: T)`
@@ -1781,6 +1819,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                                 TypedBinding {
                                     type_path: reduced.clone(),
                                     form: held_form(type_node),
+                                    local: None,
+                                    in_glob_block: false,
                                 },
                             );
                             if let Some(bound) = type_param_bounds.get(reduced.as_str()) {
