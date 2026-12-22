@@ -53,7 +53,7 @@ use crate::languages::rust::is_impl_target_kind;
 mod callee_owner;
 pub mod incremental;
 
-pub use callee_owner::{PathBinding, SelfForm};
+pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm};
 
 /// A callable definition exported by a per-file extractor for repo-wide
 /// resolution.
@@ -565,6 +565,10 @@ pub struct FileFacts {
     /// `IMPLEMENTS` resolution (issue #393).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub use_trait_imports: Vec<UseImportFact>,
+    /// Module-level imports of names that can be functions. Other files reach
+    /// a re-exported function through them (issue #667).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_imports: Vec<ModuleImportFact>,
     /// Comprehensive `impl Trait for Type` relations, for the IMPLEMENTS-gated
     /// self-dispatch call-resolution join (issue #414).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -602,6 +606,7 @@ impl FileFacts {
             && self.impl_targets.is_empty()
             && self.pending_impls.is_empty()
             && self.use_trait_imports.is_empty()
+            && self.module_imports.is_empty()
             && self.impl_trait_relations.is_empty()
             && self.macro_definitions.is_empty()
             && self.macro_invocations.is_empty()
@@ -3688,6 +3693,9 @@ struct DefinitionIndex<'facts> {
     /// [`crate_root_id`]; the aux-helper remap is still applied on top by
     /// [`Self::definition_crate_root`].
     path_crate_roots: BTreeMap<&'facts str, String>,
+    /// Bound name -> the module-level imports that bind it, each with the
+    /// crate root of its file, in path order.
+    imports_by_name: callee_owner::ImportsByName<'facts>,
     /// When set, every keyed lookup a resolution makes is recorded in the
     /// calling thread's read log ([`incremental::with_read_log`]), so an
     /// incremental replay can tell which index entries a file's result
@@ -3845,6 +3853,7 @@ impl<'facts> DefinitionIndex<'facts> {
         }
 
         Self {
+            imports_by_name: callee_owner::imports_by_name(facts_by_file, &aux_helper_roots),
             by_simple_name,
             block_locals_by_name,
             implemented,

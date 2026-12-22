@@ -647,7 +647,7 @@ type whose `impl` block holds the candidate:
   (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
   before or outside the binding keeps its edge.
 - **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
-  binds `a::f`, a `std` import binds nothing in the graph, and a path into a
+  binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
   crate that the repository does not hold is at most `ambiguous`.
 
 Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
@@ -658,7 +658,7 @@ rust-analyzer judged its call site; before = trunk `481faa9`):
 | regex `fde4946` | 2709 / 2731 | 3065 / 3065 | 81.3%, unchanged |
 | http `e8e7ef1` | 365 / 368 | 388 / 388 | 71.8%, unchanged |
 | bytes `67edc2b` | 284 / 286 | 285 / 285 | 64.9%, unchanged |
-| clap `275db34e` | 1289 / 1291 | 1289 / 1290 | 69.4%, unchanged |
+| clap `275db34e` | 1289 / 1291 | 1296 / 1297 | 69.4%, unchanged |
 | ripgrep `3e85c6c` | 1456 / 1463 | 1458 / 1458 | 76.3%, unchanged |
 | serde_json `fb0e084` | 389 / 392 | 384 / 386 | 66.9%, unchanged |
 | semver `9e60e4c` | 131 / 131 | 131 / 131 | 87.8%, unchanged |
@@ -675,9 +675,7 @@ Honest limits: a type that only a glob import brings into scope is identified by
 its name when that name is unique in the crate, else not at all; an unknown crate
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
-are invisible; a body that calls a same-file function only inside a macro and
-also calls a local of that name loses the function's edge, because edges are
-per caller and name there. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
 facts did, so `CACHE_SCHEMA_VERSION` went 34→35. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 

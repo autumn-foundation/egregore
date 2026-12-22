@@ -282,6 +282,49 @@ fn call_of_a_local_binding_inside_a_macro_has_no_edge() {
 }
 
 #[test]
+fn macro_call_of_a_function_survives_a_local_of_the_same_name() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn walk() -> i32 {\n    1\n}\n\npub fn run() {\n    assert_eq!(walk(), 1);\n    {\n        let walk = || 2;\n        walk();\n    }\n}\n\npub fn labeled() {\n    assert_eq!(walk(), 1);\n    walk();\n    {\n        let walk = || 2;\n        walk();\n    }\n}\n",
+    )]);
+    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("labeled", "walk"), Some("resolved"));
+}
+
+#[test]
+fn import_of_a_reexport_calls_what_the_reexport_names() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod api;\npub mod front;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/a.rs", "pub fn original() {}\n"),
+        (
+            "src/api.rs",
+            "pub use crate::a::original as exported;\npub use std::mem::swap;\n",
+        ),
+        ("src/front.rs", "pub use crate::api::exported as shown;\n"),
+        (
+            "src/other.rs",
+            "pub fn exported() {}\n\npub fn shown() {}\n\npub fn swap() {}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::api::exported as invoke;\nuse crate::api::swap;\nuse crate::front::shown;\nuse crate::other::exported;\n\npub fn renamed() {\n    invoke();\n}\n\npub fn two_hops() {\n    shown();\n}\n\npub fn external() {\n    swap();\n}\n\npub fn direct() {\n    exported();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::renamed", "a::original"), Some("resolved"));
+    assert_eq!(scan.call("user::renamed", "other::exported"), None);
+    assert_eq!(scan.call("user::two_hops", "a::original"), Some("resolved"));
+    assert_eq!(scan.call("user::two_hops", "other::shown"), None);
+    assert_eq!(scan.call("user::external", "other::swap"), None);
+    assert_eq!(
+        scan.call("user::direct", "other::exported"),
+        Some("resolved")
+    );
+}
+
+#[test]
 fn import_names_the_callee_of_a_bare_call() {
     let scan = scan(&[
         ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),

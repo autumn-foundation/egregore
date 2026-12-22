@@ -27,7 +27,7 @@ use crate::{
         cross_file::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
             DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, MacroDefinitionFact,
-            MacroInvocationFact, OutOfLineModFact, PathBinding, PendingImplFact,
+            MacroInvocationFact, ModuleImportFact, OutOfLineModFact, PathBinding, PendingImplFact,
             RouteRegistrationFact, SelfForm, UseImportFact, bind_import_path, crate_root_id,
         },
     },
@@ -326,6 +326,9 @@ struct RustExtractor<'graph, 'source> {
     module_imports: BTreeMap<Vec<String>, BTreeMap<String, BTreeSet<String>>>,
     /// Modules with a glob import, which can bind any name.
     glob_import_modules: BTreeSet<Vec<String>>,
+    /// `(caller ID, name)` of every bare call inside a macro's arguments whose
+    /// name is not a local binding. Only the textual pass sees these calls.
+    macro_calls: BTreeSet<(String, String)>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
     inherent_impl_types: BTreeSet<String>,
@@ -426,6 +429,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             local_scopes: LocalScopes::default(),
             module_imports: BTreeMap::new(),
             glob_import_modules: BTreeSet::new(),
+            macro_calls: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
         }
@@ -1103,7 +1107,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// Records each `name(…)` in a macro's token tree whose `name` is a local
     /// binding (issue #656). The textual pass reads macro tokens, so without
     /// the fact `assert_eq!(walk(), 2)` on a closure `walk` would call a
-    /// same-file function `walk`. No other macro call is recorded.
+    /// same-file function `walk`. Any other name goes to `macro_calls` alone.
     fn collect_local_calls_in_macro(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -1122,9 +1126,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             let before = self.source[..child.start_byte()].trim_end();
             let is_path_or_method =
                 before.ends_with("::") || (before.ends_with('.') && !before.ends_with(".."));
-            if is_path_or_method
-                || self.local_scopes.lookup_value(name) != Some(LocalName::Variable)
-            {
+            if is_path_or_method {
+                continue;
+            }
+            if self.local_scopes.lookup_value(name) != Some(LocalName::Variable) {
+                self.macro_calls
+                    .insert((caller_id.to_owned(), name.to_owned()));
                 continue;
             }
             self.facts.call_sites.push(CallSiteFact {
@@ -1248,6 +1255,25 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 PathUser::CallSite(index) => {
                     self.facts.call_sites[index].callee_path = binding;
                 }
+            }
+        }
+        for (module, imports) in &self.module_imports {
+            for (name, paths) in imports {
+                // Functions are lowercase; two paths depend on a `cfg`.
+                if name.starts_with(char::is_uppercase) || paths.len() != 1 {
+                    continue;
+                }
+                let Some(target) = paths
+                    .first()
+                    .and_then(|path| bind_import_path(path, module))
+                else {
+                    continue;
+                };
+                let path = module.iter().chain([name]).cloned().collect::<Vec<_>>();
+                self.facts.module_imports.push(ModuleImportFact {
+                    path: path.join("::"),
+                    target,
+                });
             }
         }
     }
@@ -2850,21 +2876,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
 
     fn emit_reference_edges(&mut self) {
         // (body ID, simple callee name) pairs that a name match would get wrong
-        // (`CallSiteFact::suppresses_textual_edge`) are repo-wide owned — the cross-file pass emits those
+        // (`CallSiteFact::suppresses_textual_edge`) are repo-wide owned: the cross-file pass emits those
         // pairs with their resolution labels (same-file included). The textual
         // pass stays silent for them so its unlabeled edges never collide with
-        // (shadow) the owning pass's stable edge IDs.
-        let suppressed: BTreeSet<(String, String)> = self
-            .facts
-            .call_sites
-            .iter()
-            .filter(|call| call.suppresses_textual_edge())
-            .filter_map(|call| {
-                call.callee_segments
-                    .last()
-                    .map(|name| (call.caller_id.clone(), name.clone()))
-            })
-            .collect();
+        // (shadow) the owning pass's stable edge IDs. A pair that only calls of
+        // a local binding suppress stays textual when a macro calls the
+        // function itself: no other pass sees that call.
+        let mut suppressed: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut repo_wide: BTreeSet<(String, String)> = BTreeSet::new();
+        for call in &self.facts.call_sites {
+            let Some(name) = call.callee_segments.last() else {
+                continue;
+            };
+            let pair = (call.caller_id.clone(), name.clone());
+            if !call.calls_local_binding
+                && (call.call_kind == CallKind::Direct || call.suppresses_textual_edge())
+            {
+                repo_wide.insert(pair.clone());
+            }
+            if call.suppresses_textual_edge() {
+                suppressed.insert(pair);
+            }
+        }
+        suppressed.retain(|pair| repo_wide.contains(pair) || !self.macro_calls.contains(pair));
         // A block-local `fn` shadows its bare simple name for the enclosing
         // body (issue #422): the text pass must not emit an edge from the
         // enclosing body to the shadowed module-level definition — the bare

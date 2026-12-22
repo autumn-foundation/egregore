@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::super::{
     BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, DefinitionFact, FileFacts,
-    ImplTargetFact, ImplTraitRelationFact, OutOfLineModFact, PathBinding, SelfForm,
-    cross_file_call_records, same_file_call_resolutions,
+    ImplTargetFact, ImplTraitRelationFact, ModuleImportFact, OutOfLineModFact, PathBinding,
+    SelfForm, cross_file_call_records, same_file_call_resolutions,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -162,6 +162,17 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             module_names: module.clone(),
         });
     }
+    for _ in 0..rng.below(3) {
+        let mut bound = module.clone();
+        bound.push(rng.pick(NAMES).to_owned());
+        let named = rng.pick(NAMES);
+        if let Some(target) = random_binding(rng, named) {
+            facts.module_imports.push(ModuleImportFact {
+                path: bound.join("::"),
+                target,
+            });
+        }
+    }
     if path == "tests/it.rs" && rng.below(2) == 0 {
         facts.out_of_line_mods.push(OutOfLineModFact {
             name: "common".to_owned(),
@@ -245,7 +256,7 @@ fn next_tree(rng: &mut Rng, tree: &BTreeMap<String, FileFacts>) -> BTreeMap<Stri
     for _ in 0..=rng.below(2) {
         let path = rng.pick(PATHS);
         let fresh = random_facts(rng, path);
-        match rng.below(8) {
+        match rng.below(9) {
             0 => {
                 next.remove(path);
             }
@@ -260,6 +271,7 @@ fn next_tree(rng: &mut Rng, tree: &BTreeMap<String, FileFacts>) -> BTreeMap<Stri
                     4 => facts.impl_targets = fresh.impl_targets,
                     5 => facts.impl_trait_relations = fresh.impl_trait_relations,
                     6 => facts.out_of_line_mods = fresh.out_of_line_mods,
+                    7 => facts.module_imports = fresh.module_imports,
                     _ => facts.call_sites = fresh.call_sites,
                 }
                 next.insert(path.to_owned(), facts);

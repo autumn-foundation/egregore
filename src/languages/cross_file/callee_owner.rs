@@ -7,11 +7,13 @@
 //! path means where it is written ([`PathBinding`]), and this module turns
 //! both ends of a call into a [`TypeIdentity`] that can be compared.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CallKind, CallPathRoot, CallSiteFact, DefinitionFact, DefinitionIndex, incremental,
-    is_free_function, qualified_leaf, segments_end_with,
+    CallKind, CallPathRoot, CallSiteFact, DefinitionFact, DefinitionIndex, FileFacts,
+    crate_root_id, incremental, is_free_function, qualified_leaf, segments_end_with,
 };
 
 /// What a path as written refers to, decided from the file that holds it: the
@@ -29,6 +31,45 @@ pub enum PathBinding {
     /// prelude type (`String`) that nothing in scope shadows.
     External,
 }
+
+/// A module-level import, which other modules can use as a path to its target
+/// (`pub use a::original as exported;` in `api` makes `api::exported`).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModuleImportFact {
+    /// Crate-root-relative path of the bound name (`api::exported`).
+    pub path: String,
+    /// What the import names.
+    pub target: PathBinding,
+}
+
+/// Bound name -> the module-level imports that bind it, each with the crate
+/// root of its file.
+pub(super) type ImportsByName<'facts> =
+    BTreeMap<&'facts str, Vec<(String, &'facts ModuleImportFact)>>;
+
+/// Indexes every module-level import by the name it binds, in path order.
+pub(super) fn imports_by_name<'facts>(
+    facts_by_file: &'facts BTreeMap<String, FileFacts>,
+    aux_helper_roots: &BTreeMap<String, String>,
+) -> ImportsByName<'facts> {
+    let mut by_name = ImportsByName::new();
+    for (path, facts) in facts_by_file {
+        for import in &facts.module_imports {
+            let crate_root = aux_helper_roots
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| crate_root_id(path));
+            by_name
+                .entry(qualified_leaf(&import.path))
+                .or_default()
+                .push((crate_root, import));
+        }
+    }
+    by_name
+}
+
+/// How many re-exports a lookup follows; it also ends import cycles.
+const MAX_REEXPORT_HOPS: usize = 8;
 
 /// How a method takes `self`, or how a caller holds it.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -276,9 +317,26 @@ impl<'facts> DefinitionIndex<'facts> {
         call: &CallSiteFact,
         caller_crate_root: &str,
     ) -> Option<Vec<&'facts DefinitionFact>> {
-        let (path, root) = match call.callee_path.as_ref()? {
-            PathBinding::External => return Some(Vec::new()),
-            PathBinding::InCrate(path) => (path.as_str(), Some(caller_crate_root)),
+        Some(self.functions_at(
+            call.callee_path.as_ref()?,
+            caller_crate_root,
+            MAX_REEXPORT_HOPS,
+        ))
+    }
+
+    /// The free functions at `binding`, seen from `crate_root`: the definition
+    /// at that path, else what a re-export at that path names, else every
+    /// function with the path's simple name (a glob re-export or a macro can
+    /// stand there).
+    fn functions_at(
+        &self,
+        binding: &PathBinding,
+        crate_root: &str,
+        hops: usize,
+    ) -> Vec<&'facts DefinitionFact> {
+        let (path, root) = match binding {
+            PathBinding::External => return Vec::new(),
+            PathBinding::InCrate(path) => (path.as_str(), Some(crate_root)),
             PathBinding::Named(path) => match path.split_once("::") {
                 Some((head, rest)) => self
                     .workspace_crate_root(head)
@@ -301,14 +359,58 @@ impl<'facts> DefinitionIndex<'facts> {
             .iter()
             .copied()
             .filter(|definition| {
-                self.definition_crate_root(definition) == root.unwrap_or(caller_crate_root)
+                self.definition_crate_root(definition) == root.unwrap_or(crate_root)
                     && segments_end_with(&definition.match_segments, &segments)
                     && (root.is_none() || definition.match_segments.len() == segments.len())
             })
             .collect();
-        // Nothing defined at the path itself: a re-export stands there, and
-        // the function it names keeps its simple name.
-        Some(if exact.is_empty() { functions } else { exact })
+        if !exact.is_empty() {
+            return exact;
+        }
+        let reexports = self.reexports_at(path, root, crate_root);
+        if hops == 0 || reexports.is_empty() {
+            return functions;
+        }
+        let mut targets: Vec<&DefinitionFact> = Vec::new();
+        for (import_root, import) in reexports {
+            for function in self.functions_at(&import.target, import_root, hops - 1) {
+                if !targets.iter().any(|known| known.id == function.id) {
+                    targets.push(function);
+                }
+            }
+        }
+        targets
+    }
+
+    /// The imports that bind the name at `path`. `root` is the crate that
+    /// `path` starts in, or `None` when `path` starts at a child module or at
+    /// a crate name that the facts do not hold.
+    fn reexports_at(
+        &self,
+        path: &str,
+        root: Option<&str>,
+        crate_root: &str,
+    ) -> Vec<(&str, &'facts ModuleImportFact)> {
+        let leaf = qualified_leaf(path);
+        self.note_read(|| incremental::ReadKey::Import(leaf.to_owned()));
+        let library = own_library_root(crate_root);
+        let after_head = path.split_once("::").map(|(_, rest)| rest);
+        self.imports_by_name
+            .get(leaf)
+            .into_iter()
+            .flatten()
+            .filter(|(import_root, import)| {
+                root.map_or_else(
+                    || {
+                        (import_root == crate_root
+                            && (import.path == path || import.path.ends_with(&format!("::{path}"))))
+                            || (*import_root == library && after_head == Some(import.path.as_str()))
+                    },
+                    |root| import_root == root && import.path == path,
+                )
+            })
+            .map(|(import_root, import)| (import_root.as_str(), *import))
+            .collect()
     }
 
     /// Whether the import that binds a bare call's name leads to `candidate`.
