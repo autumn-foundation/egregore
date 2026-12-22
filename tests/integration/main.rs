@@ -29,6 +29,7 @@ mod brief;
 mod broken_pipe;
 mod bulk_ingest;
 mod bundle;
+mod bundle_prose_scrub;
 mod capture_bench;
 mod capture_command_redaction;
 mod capture_coverage;
