@@ -234,7 +234,7 @@ fn try_open_store(
     let opened = if leased {
         crate::adapters::EmbeddedAletheiaSink::open(store_root)
     } else {
-        crate::adapters::EmbeddedAletheiaSink::open_unleased(store_root)
+        crate::adapters::EmbeddedAletheiaSink::open_private_copy(store_root)
     };
     opened.map_err(|error| {
         // A lease held by another live writer is its own documented condition

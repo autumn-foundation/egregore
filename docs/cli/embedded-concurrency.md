@@ -93,9 +93,10 @@ into the directory it opened. Before this rule, a query that opened the live
 directory while an ingest, refresh, or daemon was writing it had two processes
 rewriting the same index files, and a store left that way failed every later
 read with `read-back verification failed`. The copy is taken under the write
-lease when it is free (best effort, never blocking); the read then replays and
-persists only inside its own temporary directory, which is deleted when the
-read ends. `tests/integration/read_snapshot.rs` pins that a query over a store
+lease when it is free (best effort, never blocking); the read then replays only
+inside its own temporary directory, which is deleted when the read ends.
+Closing that copy leaves its index files as copied, so a read does not write
+the index set a second time (issue #645). `tests/integration/read_snapshot.rs` pins that a query over a store
 with an un-replayed WAL tail leaves every store byte unchanged.
 
 A store path that does not exist reads as an empty store and is not created.

@@ -187,7 +187,7 @@ pub(crate) fn inspect(
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn inspect_embedded_store(data_dir: &Path, format: OutputFormat) -> Result<()> {
     let (store_root, _readonly_guard) = readonly_audit_store(data_dir)?;
-    let sink = EmbeddedAletheiaSink::open_unleased(&store_root)
+    let sink = EmbeddedAletheiaSink::open_private_copy(&store_root)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
     let report = sink.inspect_all_records().map_err(|error| {
         anyhow::anyhow!(

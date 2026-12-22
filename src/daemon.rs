@@ -9764,7 +9764,7 @@ pub fn scan_write_receipts(
                 let copy_root = temp.path().join("store");
                 crate::adapters::read_copy::copy_store_tree(data_dir, &copy_root)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
-                let sink = EmbeddedAletheiaSink::open_unleased(&copy_root)
+                let sink = EmbeddedAletheiaSink::open_private_copy(&copy_root)
                     .map_err(|error| WriteReceiptRepairError::StoreUnreadable(error.to_string()))?;
                 classify_all_receipts(file, &sink)?
             } else {
