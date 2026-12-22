@@ -10,8 +10,11 @@
 use std::fs;
 
 use aletheia_egregore::{
-    evidence::{EvidenceProvenance, ObservationRequest, build_observation_records},
-    ir::{EdgeLabel, EvidenceLink, GraphRecord, NodeKind},
+    evidence::{
+        EvidenceProvenance, ObservationRequest, build_observation_records,
+        build_observation_records_with_producer,
+    },
+    ir::{EdgeLabel, EvidenceLink, GraphRecord, NodeKind, Producer, ProducerKind},
     query::memory_audit_context,
     supersede_write::{
         SupersessionError, SupersessionTarget, build_supersession_edge,
@@ -365,6 +368,24 @@ fn same_key_different_target_is_a_conflict() {
 
 // ── Determinism ─────────────────────────────────────────────────────────────
 
+/// The CLI observation writer's envelope with its clock pinned.
+///
+/// `build_observation_records` stamps `producer_started_at` from the wall
+/// clock on every call (the documented CLI-writer default), so five in-process
+/// builds that straddle a second boundary differ in that one field. CI caught
+/// exactly that (2026-12-15, `16:06:32Z` vs `16:06:33Z` within one test). The
+/// determinism claim is about identical *inputs*, so the clock is an input
+/// here, pinned like every other one.
+fn pinned_cli_producer() -> Producer {
+    Producer {
+        egregore_version: env!("CARGO_PKG_VERSION").to_owned(),
+        egregore_git: None,
+        producer_kind: ProducerKind::ObservationWriter,
+        producer_components: std::collections::BTreeMap::new(),
+        producer_started_at: "2026-09-26T12:00:00Z".to_owned(),
+    }
+}
+
 #[test]
 fn five_identical_supersede_writes_are_byte_identical() {
     let target = prior_observation_id();
@@ -375,7 +396,8 @@ fn five_identical_supersede_writes_are_byte_identical() {
             target_record_id: target.clone(),
             label: EdgeLabel::Supersedes,
         });
-        let outcome = build_observation_records(&req).expect("write should build");
+        let outcome = build_observation_records_with_producer(&req, &pinned_cli_producer())
+            .expect("write should build");
         let batch: Vec<String> = outcome
             .records
             .iter()

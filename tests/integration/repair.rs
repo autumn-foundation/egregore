@@ -538,11 +538,17 @@ fn successful_repair_leaves_daemon_start_working() {
     // (use CLI binary — start_background calls current_exe() which is the test binary in tests)
     // stderr is kept so a failure names its cause (CI flake on PR #657:
     // "daemon start failed" with no message, 0 of 20 local reruns).
+    // `--port 0`: the default port 37383 sits inside Linux's ephemeral range
+    // (32768-60999), so any loopback socket another test (or a developer's
+    // real daemon) holds on it made the child's bind fail and `daemon start`
+    // time out after 10 s with "daemon failed to start" (CI flake on PR #657).
     let output = ProcessCommand::new(assert_cmd::cargo::cargo_bin("egregore"))
         .arg("daemon")
         .arg("start")
         .arg("--data-dir")
         .arg(&data_dir)
+        .arg("--port")
+        .arg("0")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
