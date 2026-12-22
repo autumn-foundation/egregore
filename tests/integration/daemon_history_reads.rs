@@ -1,0 +1,412 @@
+//! Daemon reads of a `scan-history` store (issue #638, ADR 0018).
+//!
+//! The daemon answers current-state verbs from the store's HEAD view and
+//! past-commit verbs from a rebuild of only the records or commits they name.
+//! These tests serve the head-view fixture history (code that is edited,
+//! deleted, re-added, and later retired by a refresh) and compare each verb
+//! with the local lane that reads the same store.
+#![allow(missing_docs, clippy::doc_markdown)]
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use aletheia_egregore::daemon::DaemonClient;
+use assert_cmd::Command;
+use serde_json::{Value, json};
+
+use crate::{
+    history_head_view::{Fixture, fixture, git},
+    mcp_symbol_at::{RunningDaemon, start_daemon},
+};
+
+struct Served {
+    fx: Fixture,
+    data_dir: PathBuf,
+    client: DaemonClient,
+    _daemon: RunningDaemon,
+}
+
+fn eg(args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("egregore")
+        .expect("binary builds")
+        .args(args)
+        .env_remove("EGREGORE_HISTORY_VIEW")
+        .output()
+        .expect("eg runs")
+}
+
+fn utf8(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+/// Ingests the fixture history, runs `prepare` on the store, then serves it.
+fn serve(prepare: impl FnOnce(&Fixture, &Path)) -> Served {
+    let fx = fixture();
+    let data_dir = fx.root.join("store");
+    let ingest = eg(&[
+        "ingest",
+        utf8(&fx.graph),
+        "--adapter",
+        "embedded",
+        "--data-dir",
+        utf8(&data_dir),
+        "--no-index",
+    ]);
+    assert!(ingest.status.success(), "ingest failed: {ingest:?}");
+    prepare(&fx, &data_dir);
+    let daemon = start_daemon(&data_dir);
+    let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client");
+    Served {
+        fx,
+        data_dir,
+        client,
+        _daemon: daemon,
+    }
+}
+
+impl Served {
+    fn verb(&self, verb: &str, params: &Value) -> Value {
+        self.client
+            .query_verb_raw(verb, params, None)
+            .unwrap_or_else(|e| panic!("{verb} {params}: {e:#}"))
+    }
+
+    /// `eg query <args>` against the store, through the daemon or locally.
+    fn query(&self, args: &[&str], daemon: bool) -> (Option<i32>, String) {
+        let mut full = vec!["query"];
+        full.extend(args);
+        full.extend(["--data-dir", utf8(&self.data_dir)]);
+        if daemon {
+            full.push("--daemon");
+        }
+        let output = eg(&full);
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).expect("utf-8 output"),
+        )
+    }
+
+    /// Commit SHAs of the fixture, oldest first.
+    fn commits(&self) -> Vec<String> {
+        let output = std::process::Command::new("git")
+            .args(["-C", utf8(&self.fx.root.join("repo"))])
+            .args(["rev-list", "--reverse", "HEAD"])
+            .output()
+            .expect("git runs");
+        String::from_utf8(output.stdout)
+            .expect("utf-8")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// What a symbol row says, without the fields only one transport carries.
+fn row_facts(row: &Value) -> String {
+    json!({
+        "record_id": row["record_id"],
+        "commit": row["git_commit"],
+        "path": row["repo_relative_path"],
+        "span": row["span"],
+        "status": row["status"],
+        "deletion": row["deletion"],
+    })
+    .to_string()
+}
+
+fn facts_of_lines(stdout: &str) -> BTreeSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row.get("record_id").is_some())
+        .map(|row| row_facts(&row))
+        .collect()
+}
+
+fn facts_of_records(result: &Value) -> Vec<String> {
+    result["records"]
+        .as_array()
+        .expect("records array")
+        .iter()
+        .map(row_facts)
+        .collect()
+}
+
+/// A one-object answer without what only one transport prints: the local
+/// `resolve` also discloses its corpus, and a refusal is worded differently.
+fn answer((code, stdout): (Option<i32>, String)) -> (Option<i32>, Value) {
+    let mut value: Value = serde_json::from_str(&stdout).unwrap_or(Value::String(stdout));
+    if let Some(error) = value.get("error") {
+        return (code, error["code"].clone());
+    }
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|key, _| !key.starts_with("corpus_"));
+    }
+    (code, value)
+}
+
+const SYMBOLS: &[&str] = &[
+    "user",
+    "leaf",
+    "gone",
+    "old::legacy",
+    "shapes::Widget",
+    "shapes::total",
+    "no::such",
+];
+
+#[test]
+fn a_plain_lookup_returns_head_once_and_marks_deleted_symbols() {
+    let served = serve(|_, _| {});
+    for name in SYMBOLS {
+        let result = served.verb("symbol_by_name", &json!({ "name": name }));
+        assert_eq!(result["corpus_mode"], "head_anchored", "{name}");
+        let rows = facts_of_records(&result);
+        let local = facts_of_lines(&served.query(&["symbol", name], false).1);
+        assert_eq!(rows.len(), local.len(), "{name}: one row per symbol");
+        assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), local, "{name}");
+    }
+
+    let user = served.verb("symbol_by_name", &json!({ "name": "user" }));
+    let rows = user["records"].as_array().expect("records");
+    assert_eq!(rows.len(), 1, "one row, not one per commit: {user}");
+    assert_eq!(rows[0].get("status"), None, "a live row has no status");
+
+    let legacy = served.verb("symbol_by_name", &json!({ "name": "old::legacy" }));
+    let rows = legacy["records"].as_array().expect("records");
+    assert_eq!(rows.len(), 1, "{legacy}");
+    let head = served.commits().pop().expect("a head commit");
+    assert_eq!(rows[0]["status"], "deleted");
+    assert_eq!(rows[0]["deletion"]["basis"], "commit");
+    assert_eq!(rows[0]["deletion"]["deleted_in_commit"], json!(head));
+
+    let (code, text) = served.query(&["symbol", "old::legacy", "--format", "text"], true);
+    assert_eq!(code, Some(0));
+    assert!(
+        text.contains("\n  status: DELETED (commit)\n")
+            && text.contains(&format!("\n  deleted in commit: {head} at ")),
+        "the text row marks the deletion: {text}"
+    );
+}
+
+#[test]
+fn all_history_returns_every_commit_and_rejects_bad_requests() {
+    let served = serve(|_, _| {});
+    for name in SYMBOLS {
+        let result = served.verb(
+            "symbol_by_name",
+            &json!({ "name": name, "all_history": true }),
+        );
+        assert_eq!(result["corpus_mode"], "union", "{name}");
+        let rows = facts_of_records(&result);
+        let local = facts_of_lines(&served.query(&["symbol", name, "--all-history"], false).1);
+        assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), local, "{name}");
+    }
+    let user = served.verb(
+        "symbol_by_name",
+        &json!({ "name": "user", "all_history": true }),
+    );
+    assert_eq!(
+        user["records"].as_array().map(Vec::len),
+        Some(served.commits().len()),
+        "`user` lives at every commit"
+    );
+
+    let not_a_bool = served
+        .client
+        .query_verb_raw(
+            "symbol_by_name",
+            &json!({ "name": "user", "all_history": "yes" }),
+            None,
+        )
+        .expect_err("a string is not a flag");
+    assert!(
+        format!("{not_a_bool:#}").contains("all_history"),
+        "{not_a_bool:#}"
+    );
+    let pinned = served
+        .client
+        .query_verb_raw(
+            "symbol_by_name",
+            &json!({ "name": "user", "all_history": true }),
+            Some("2026-03-02T00:00:00Z"),
+        )
+        .expect_err("every commit and one instant contradict");
+    assert!(format!("{pinned:#}").contains("as_of"), "{pinned:#}");
+}
+
+#[test]
+fn past_commit_reads_match_the_local_lane() {
+    let served = serve(|_, _| {});
+    let commits = served.commits();
+    let user_id =
+        served.verb("symbol_by_name", &json!({ "name": "user" }))["records"][0]["record_id"]
+            .as_str()
+            .expect("record id")
+            .to_owned();
+    let mut pins: Vec<[&str; 2]> = commits.iter().map(|sha| ["--at", sha.as_str()]).collect();
+    pins.extend([
+        ["--as-of", "2026-02-01T00:00:00Z"],
+        ["--as-of", "2026-03-02T12:00:00Z"],
+        ["--as-of", "2027-01-01T00:00:00Z"],
+    ]);
+    for pin in &pins {
+        for name in SYMBOLS {
+            let args = ["symbol", name, pin[0], pin[1]];
+            let (code, local) = served.query(&args, false);
+            let (daemon_code, daemon) = served.query(&args, true);
+            assert_eq!(daemon_code, code, "{args:?}");
+            assert_eq!(facts_of_lines(&daemon), facts_of_lines(&local), "{args:?}");
+        }
+        for lane in [
+            &["resolve", user_id.as_str()][..],
+            &["locate", "src/lib.rs:29"],
+        ] {
+            let mut args = lane.to_vec();
+            args.extend(pin);
+            assert_eq!(
+                answer(served.query(&args, true)),
+                answer(served.query(&args, false)),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unpinned_lanes_match_the_local_lane() {
+    let served = serve(|_, _| {});
+    for path in ["src/lib.rs", "src/shapes.rs", "src/old.rs", "src/none.rs"] {
+        let result = served.verb("file_defines", &json!({ "repo_relative_path": path }));
+        let rows = facts_of_records(&result);
+        let live_local: BTreeSet<String> =
+            facts_of_lines(&served.query(&["file", path, "--at-head"], false).1)
+                .into_iter()
+                .filter(|row| !row.contains("\"deleted\""))
+                .collect();
+        assert_eq!(
+            rows.into_iter().collect::<BTreeSet<_>>(),
+            live_local,
+            "{path}"
+        );
+    }
+    let lib = served.verb(
+        "file_defines",
+        &json!({ "repo_relative_path": "src/lib.rs" }),
+    );
+    assert_eq!(lib["corpus_mode"], "head_anchored");
+    assert!(
+        lib["records"].as_array().is_some_and(|r| r.len() > 1),
+        "a history store has file listings: {lib}"
+    );
+    for args in [&["locate", "src/lib.rs:29"][..], &["tests", "leaf"]] {
+        assert_eq!(
+            answer(served.query(args, true)),
+            answer(served.query(args, false)),
+            "{args:?}"
+        );
+    }
+
+    let context = served.verb("observations_for_symbol", &json!({ "name": "user" }));
+    let anchors = context.to_string();
+    let head = served.commits().pop().expect("a head commit");
+    assert!(anchors.contains(&head), "{context}");
+    for old in &served.commits()[..1] {
+        assert!(
+            !anchors.contains(old.as_str()),
+            "a current answer cites no superseded version: {context}"
+        );
+    }
+}
+
+#[test]
+fn a_symbol_retired_by_a_refresh_stays_searchable() {
+    let served = serve(|fx, data_dir| {
+        let repo = fx.root.join("repo");
+        let lib = fs::read_to_string(repo.join("src/lib.rs")).expect("read lib");
+        fs::write(
+            repo.join("src/lib.rs"),
+            lib.replace("pub fn gone()", "pub fn renamed()"),
+        )
+        .expect("edit lib");
+        let refresh = eg(&["refresh", utf8(&repo), "--data-dir", utf8(data_dir)]);
+        assert!(refresh.status.success(), "refresh failed: {refresh:?}");
+    });
+    for name in ["gone", "renamed", "user", "old::legacy"] {
+        let result = served.verb("symbol_by_name", &json!({ "name": name }));
+        let rows = facts_of_records(&result);
+        let local = facts_of_lines(&served.query(&["symbol", name], false).1);
+        assert!(!rows.is_empty(), "{name} stays searchable");
+        assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), local, "{name}");
+    }
+}
+
+#[test]
+fn clone_classes_hold_only_the_code_at_head() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src dir");
+    let body = "pub fn compute(n: u32) -> u32 {\n    let m = n * 2;\n    m + 1\n}\n";
+    let date = "2026-03-01T00:00:00Z";
+    git(&repo, &["init", "-q", "-b", "trunk"], date);
+    git(&repo, &["config", "commit.gpgsign", "false"], date);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub mod c;\n",
+    )
+    .expect("write lib");
+    for module in ["a", "b", "c"] {
+        fs::write(repo.join(format!("src/{module}.rs")), body).expect("write module");
+    }
+    git(&repo, &["add", "-A"], date);
+    git(&repo, &["commit", "-q", "-m", "three copies"], date);
+    fs::write(repo.join("src/lib.rs"), "pub mod a;\npub mod b;\n").expect("write lib");
+    fs::remove_file(repo.join("src/c.rs")).expect("remove module");
+    let date = "2026-03-02T00:00:00Z";
+    git(&repo, &["add", "-A"], date);
+    git(&repo, &["commit", "-q", "-m", "drop one copy"], date);
+
+    let graph = dir.path().join("history.jsonl");
+    let store = dir.path().join("store");
+    for args in [
+        &[
+            "scan-history",
+            utf8(&repo),
+            "--out",
+            utf8(&graph),
+            "--no-index",
+        ][..],
+        &[
+            "ingest",
+            utf8(&graph),
+            "--adapter",
+            "embedded",
+            "--data-dir",
+            utf8(&store),
+            "--no-index",
+        ],
+    ] {
+        let output = eg(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    let _daemon = start_daemon(&store);
+    let local = eg(&["query", "clones", "--data-dir", utf8(&store)]);
+    let served = eg(&["query", "clones", "--data-dir", utf8(&store), "--daemon"]);
+    assert_eq!(local.stdout, served.stdout, "both transports agree");
+    let report: Value = serde_json::from_slice(&local.stdout).expect("one JSON envelope");
+    let paths: Vec<&str> = report["result"]["classes"][0]["members"]
+        .as_array()
+        .expect("a class")
+        .iter()
+        .filter_map(|member| member["repo_relative_path"].as_str())
+        .collect();
+    assert_eq!(
+        paths.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["src/a.rs", "src/b.rs"]),
+        "{report}"
+    );
+    assert_eq!(paths.len(), 2, "one version per symbol: {report}");
+}

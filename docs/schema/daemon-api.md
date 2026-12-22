@@ -603,7 +603,7 @@ batch made the queue fill (`queue_full`). Now:
   drift node.
 - Every evidence link and retraction of a batch checks against one shared
   read, the snapshot that readers use while no write lands
-  (`StoreSnapshots` in `src/daemon.rs`).
+  (`StoreSnapshots` in `src/daemon/snapshots.rs`).
 - The shared-store check finds the `Repository` nodes through the label
   index of `AletheiaDB`, and edges outside the codegraph domain through the
   adapter's edge index.

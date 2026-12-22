@@ -58,6 +58,9 @@ eg query clones --graph graph.jsonl --min-size 3 --limit 10 --format text
 - Tombstoned symbols are excluded via latest-write-wins liveness, and a
   symbol re-scanned with an edited body contributes only its newest write —
   matching the embedded current-state read on both transports.
+- Over a `scan-history` store the classes hold the code at each repository's
+  HEAD, one version per symbol: a body that was edited or deleted before HEAD is
+  not a live copy. `--daemon` answers the same (issue #638).
 - In an unscoped multi-repository store, members from different repositories
   can share one class (identical bodies are identical bodies). Members emit
   only the citable handle (`record_id`, `repo_relative_path`, `span`,

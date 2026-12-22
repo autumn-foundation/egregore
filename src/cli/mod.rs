@@ -9737,6 +9737,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::ManifestDeps { .. }
         | Q::Undocumented { .. }
         | Q::DeadCode { .. }
+        | Q::Clones { .. }
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. } => true,
@@ -10979,7 +10980,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     .expect("clap requires --data-dir with --daemon");
                 return query_clones_via_daemon(dir, min_size, limit, repo.as_deref(), format);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Over a `scan-history` store a clone class holds the code at HEAD:
+            // a deleted or superseded body is not a live copy (issue #638).
+            let records = head_anchor_snapshot_store(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_clones_cmd(&records, selected.as_deref(), min_size, limit, format)

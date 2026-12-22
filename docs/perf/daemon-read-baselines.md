@@ -108,3 +108,41 @@ lock is free during the rebuild.
 Equivalence sha256, trunk f6adc22 and branch:
 `d90263b732a1f7f59f878bc1a32dfba361d62a2624aa5dea07e8de657ddc770b` (unchanged
 from the first baseline).
+
+## After: head view and partial rebuilds (#638, ADR 0018)
+
+The daemon keeps the stored records and their head view per write generation,
+and rebuilds only the records or commits a past-commit request names. Every
+harness request goes to a freshly started daemon, so each one below is the
+first read after a write, the case the kept snapshot of #646 did not help.
+Trunk is dfff906. `mat_ir` on the branch is `StoreHistory::of` plus
+`StoreHistory::rebuild`. The third verb, `at`, is `symbol_at_commit` 20 commits
+before HEAD.
+
+| size | verb | request Ir trunk → branch | Δ | mat_ir trunk → branch | allocs trunk → branch |
+| --- | --- | --- | ---: | --- | --- |
+| h50 | symbol | 3.217G → 1.113G | −65.4% | 1.516G → 0.220G | 4,319,985 → 1,047,182 |
+| h50 | obs | 3.814G → 1.229G | −67.8% | 1.516G → 0.219G | 4,358,344 → 1,087,809 |
+| h50 | at | 3.216G → 0.742G | −76.9% | 1.517G → 0.008G | 4,316,373 → 601,562 |
+| h100 | symbol | 5.780G → 1.313G | −77.3% | 3.006G → 0.254G | 8,124,881 → 1,231,275 |
+| h100 | obs | 6.889G → 1.427G | −79.3% | 3.005G → 0.254G | 8,174,541 → 1,271,933 |
+| h100 | at | 5.777G → 0.909G | −84.3% | 3.006G → 0.012G | 8,117,568 → 763,088 |
+| h300 | symbol | 15.021G → 2.209G | −85.3% | 8.335G → 0.400G | 21,442,767 → 2,027,106 |
+| h300 | obs | 18.077G → 2.310G | −87.2% | 8.335G → 0.401G | 21,537,263 → 2,067,691 |
+| h300 | at | 15.012G → 1.665G | −88.9% | 8.335G → 0.034G | 21,421,394 → 1,465,483 |
+
+`guard_ir` equals `phys_ir` on both sides and does not change (1.46G at h300):
+the store lock is held for the store read alone.
+
+Scaling: from h50 to h300 the request grew by 11.8G instructions on trunk and
+by 1.1G on the branch, of which the store read is 0.8G. What is left of the
+rebuild grows with the stored records, not with commits times tree size.
+
+Answers: `symbol_at_commit`, pinned and as-of `locate`, pinned
+`tests_for_symbol`, and `symbol_by_name` with `all_history: true` (trunk ignores
+the parameter and always answers so) are byte-identical at the three sizes, with
+`snapshot` and `corpus_mode` masked: sha256
+`97412b5764412a122110d84a406c0ffbdf55b2990c8ec84aae77da386184ab4c`. The
+unpinned answers changed on purpose: `symbol_by_name` for a live symbol returns
+1 row instead of 1 per commit, and `file_defines` returns the 9 symbols of
+`src/eval.rs` instead of none.

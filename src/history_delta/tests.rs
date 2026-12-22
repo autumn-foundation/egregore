@@ -1622,3 +1622,66 @@ fn repositories_sharing_commit_shas_resume_in_memory() {
         ResumeStatePlan::NeedsOwners
     ));
 }
+
+/// [`StoreHistory::rebuild`] of some records is the matching subsequence of
+/// the full rebuild, under every view, with a plain scan and an unrelated
+/// record written between two replays (issue #638).
+#[test]
+fn a_partial_store_rebuild_is_a_subsequence_of_the_full_one() {
+    let mut next = lcg(0x0638);
+    for round in 0..200 {
+        let commits = history(REPO, &random_trees(&mut next));
+        let mut encoder = DeltaEncoder::new();
+        let split = next(commits.len() + 1);
+        let mut stored = Vec::new();
+        for (index, commit) in commits.iter().enumerate() {
+            if index == split {
+                for id in ["sym:a", "project:v1:task"] {
+                    stored.push(GraphRecord::node(
+                        id.to_owned(),
+                        NodeKind::Symbol,
+                        None,
+                        None,
+                        Some("a".to_owned()),
+                        "unstamped".to_owned(),
+                    ));
+                }
+            }
+            stored.extend(encoder.encode_commit(&commit.sha, commit.records.clone()));
+        }
+        let (mut records, edges): (Vec<GraphRecord>, Vec<GraphRecord>) = stored
+            .into_iter()
+            .partition(|record| !matches!(record, GraphRecord::Edge { .. }));
+        records.extend(edges);
+
+        let plan = StoreHistory::of(&records).expect("a delta-encoded history");
+        let views = [
+            HistoryView::EveryCommit,
+            HistoryView::Head,
+            HistoryView::Window(HistoryWindow {
+                commits: CommitFilter::Pinned(vec![commits[next(commits.len())].sha.clone()]),
+                classes: None,
+            }),
+        ];
+        for view in &views {
+            let full = materialize_in_store_order_with(records.clone(), view);
+            assert_eq!(plan.rebuild(&records, view, |_| true), full);
+            let is_v1 = |record: &GraphRecord| matches!(record, GraphRecord::Node { summary, .. } if summary.contains("v1"));
+            let is_a = |record: &GraphRecord| record.id() == "sym:a";
+            let is_edge = |record: &GraphRecord| matches!(record, GraphRecord::Edge { .. });
+            let filters: [&dyn Fn(&GraphRecord) -> bool; 3] = [&is_v1, &is_a, &is_edge];
+            for (filter, wanted) in filters.iter().enumerate() {
+                let want: Vec<GraphRecord> = full
+                    .iter()
+                    .filter(|record| wanted(record))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    plan.rebuild(&records, view, wanted),
+                    want,
+                    "round {round}, filter {filter}, {view:?}"
+                );
+            }
+        }
+    }
+}

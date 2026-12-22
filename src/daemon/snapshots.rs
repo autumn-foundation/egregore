@@ -1,0 +1,337 @@
+//! The full store reads the daemon keeps between writes.
+//!
+//! The daemon keeps the records as they are *stored*, plus the HEAD view of
+//! them, and rebuilds anything else from the stored records on demand. Over a
+//! `scan-history` ingest the stored records are deltas; the state at every
+//! commit is one copy of the tree per commit, which cost most of every read
+//! and stayed resident (issue #638). No reader needs all of it:
+//!
+//! - a current-state verb answers from the HEAD view ([`CurrentState`]);
+//! - a verb about one name, path or record ID at past commits rebuilds only
+//!   the records it names ([`StoredRecords::at_every_commit`]);
+//! - a verb pinned to a commit rebuilds that commit
+//!   ([`StoredRecords::under`]).
+
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, OnceLock, RwLockReadGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use super::{ApiError, Deadline};
+use crate::{
+    adapters::{AdapterResult, EmbeddedAletheiaSink, InspectStoreReport},
+    history_delta::{CommitFilter, HistoryView, HistoryWindow, StoreHistory},
+    ir::GraphRecord,
+    query::{self as graph_query, CorpusMode, RepositoryIndex},
+};
+
+/// The records of the store as they are stored: a delta-encoded history is
+/// not rebuilt.
+#[derive(Debug)]
+pub(super) struct StoredRecords {
+    records: Vec<GraphRecord>,
+    /// The last version of each code node that `eg refresh` retired, which
+    /// `records` leaves out.
+    retired_nodes: Vec<GraphRecord>,
+    /// The containment parents of tombstoned records, to attribute a retired
+    /// node to its repository. Empty when no code node is retired.
+    retired_parents: BTreeMap<String, String>,
+    history: OnceLock<Option<StoreHistory>>,
+    index: OnceLock<RepositoryIndex>,
+}
+
+impl StoredRecords {
+    /// Reads the store. The caller holds the store lock; everything derived
+    /// from the read is worked out later, without the lock.
+    pub(super) fn read(sink: &EmbeddedAletheiaSink) -> AdapterResult<Self> {
+        let records = sink.read_all_records_physical()?;
+        let retired_nodes = sink.read_retired_code_nodes()?;
+        let retired_parents = if retired_nodes.is_empty() {
+            BTreeMap::new()
+        } else {
+            sink.tombstoned_record_parents()?
+        };
+        Ok(Self {
+            records,
+            retired_nodes,
+            retired_parents,
+            history: OnceLock::new(),
+            index: OnceLock::new(),
+        })
+    }
+
+    /// The stored records. A record that did not change between two commits
+    /// is here once, stamped with the commit that wrote it.
+    pub(super) fn records(&self) -> &[GraphRecord] {
+        &self.records
+    }
+
+    pub(super) fn retired_nodes(&self) -> &[GraphRecord] {
+        &self.retired_nodes
+    }
+
+    pub(super) const fn retired_parents(&self) -> &BTreeMap<String, String> {
+        &self.retired_parents
+    }
+
+    /// The repository index of the store.
+    ///
+    /// The stored records give the same index as the rebuilt ones: a rebuilt
+    /// copy adds no ID, no edge and no endpoint, and the store read puts
+    /// every tombstone after all nodes and before all edges, so no copy moves
+    /// across one.
+    pub(super) fn index(&self) -> &RepositoryIndex {
+        self.index
+            .get_or_init(|| RepositoryIndex::build(&self.records))
+    }
+
+    fn history(&self) -> Option<&StoreHistory> {
+        self.history
+            .get_or_init(|| StoreHistory::of(&self.records))
+            .as_ref()
+    }
+
+    /// The `wanted` records at every commit they are live at: what
+    /// `EmbeddedAletheiaSink::read_all_records` holds of them, in the same
+    /// order. `wanted` must not look at `temporal`.
+    pub(super) fn at_every_commit(
+        &self,
+        wanted: impl Fn(&GraphRecord) -> bool,
+    ) -> Vec<GraphRecord> {
+        self.history().map_or_else(
+            || self.records.iter().filter(|r| wanted(r)).cloned().collect(),
+            |history| history.rebuild(&self.records, &HistoryView::EveryCommit, &wanted),
+        )
+    }
+
+    /// Every record at the commits `commits` selects, plus every commit's
+    /// topology (ADR 0016). Borrowed when the store holds no delta-encoded
+    /// history.
+    pub(super) fn under(&self, commits: CommitFilter) -> Cow<'_, [GraphRecord]> {
+        self.history().map_or_else(
+            || Cow::Borrowed(self.records.as_slice()),
+            |history| {
+                let view = HistoryView::Window(HistoryWindow {
+                    commits,
+                    classes: None,
+                });
+                Cow::Owned(history.rebuild(&self.records, &view, |_| true))
+            },
+        )
+    }
+}
+
+/// The store at HEAD, for the current-state verbs.
+#[derive(Debug)]
+pub(super) struct CurrentState {
+    stored: Arc<StoredRecords>,
+    /// The head view (ADR 0015); `None` when the store holds no
+    /// delta-encoded history, so the stored records are it.
+    head: Option<Vec<GraphRecord>>,
+}
+
+impl CurrentState {
+    pub(super) fn of(stored: Arc<StoredRecords>) -> Self {
+        let head = stored
+            .history()
+            .map(|history| history.rebuild(&stored.records, &HistoryView::Head, |_| true));
+        // Worked out here, before the first query needs it.
+        stored.index();
+        Self { stored, head }
+    }
+
+    /// The state at HEAD plus the last version of everything deleted before
+    /// it. Use [`Self::anchored`] for the state at HEAD alone.
+    pub(super) fn records(&self) -> &[GraphRecord] {
+        self.head.as_deref().unwrap_or(&self.stored.records)
+    }
+
+    pub(super) fn stored(&self) -> &StoredRecords {
+        &self.stored
+    }
+
+    pub(super) fn index(&self) -> &RepositoryIndex {
+        self.stored.index()
+    }
+
+    /// The corpus a current-state verb answers from, as `eg query` picks it:
+    /// one HEAD version per live ID when the store knows its HEAD, else every
+    /// stored record.
+    pub(super) fn anchored(&self) -> (CorpusMode, Cow<'_, [GraphRecord]>) {
+        let records = self.records();
+        if graph_query::store_has_source_snapshot(records) {
+            let anchored = graph_query::head_anchored_view(records, self.index());
+            (
+                CorpusMode::HeadAnchored,
+                Cow::Owned(anchored.into_iter().cloned().collect()),
+            )
+        } else {
+            (CorpusMode::SingleSnapshot, Cow::Borrowed(records))
+        }
+    }
+}
+
+/// A kept read and the write count it was read at.
+type Kept<T> = Option<(u64, Arc<T>)>;
+
+/// The write count of the store and the full reads kept under it.
+///
+/// A full read of the store walks every node under the store read lock,
+/// and the one write worker waits for that lock. A read of 140,000 records
+/// takes seconds, so readers that each read the store, and writes that each
+/// read it to check their evidence links, kept the writer waiting and
+/// filled the write queue (`queue_full`). A snapshot here is read once per
+/// write and shared, so the lock is held for a full read at most once
+/// between two writes, by whoever asks first.
+///
+/// The generation moves after each write is visible and before its writer
+/// hears back (`spawn_write_worker`). A snapshot read under the lock at
+/// generation `g` holds every write that `g` counts, and a client that saw
+/// its write succeed asks at a later generation, so it never gets a
+/// snapshot without that write.
+///
+/// Lock order: the `head` slot, then another snapshot slot, then the store
+/// lock. Never take a slot while holding the store lock: a reader that holds
+/// a slot waits for the store lock.
+#[derive(Default)]
+pub(super) struct StoreSnapshots {
+    generation: AtomicU64,
+    stored: Mutex<Kept<StoredRecords>>,
+    /// Built from `stored`; a write that only checks its evidence never
+    /// builds it.
+    head: Mutex<Kept<CurrentState>>,
+    /// [`EmbeddedAletheiaSink::inspect_current_records`].
+    current: Mutex<Kept<InspectStoreReport>>,
+}
+
+impl StoreSnapshots {
+    /// The writes the write worker has finished since the daemon started.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// The generation of the kept stored records, if any.
+    #[cfg(test)]
+    pub(super) fn kept_stored_at(&self) -> Option<u64> {
+        self.hold_stored().as_ref().map(|(at, _)| *at)
+    }
+
+    /// Whether a head view is kept, at any generation.
+    #[cfg(test)]
+    pub(super) fn keeps_head(&self) -> bool {
+        self.head
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Holds the stored-records slot, as a read in progress does.
+    #[cfg(test)]
+    pub(super) fn hold_stored(&self) -> std::sync::MutexGuard<'_, Kept<StoredRecords>> {
+        self.stored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts one finished write. The write worker calls it once the write
+    /// is visible.
+    pub(super) fn wrote(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The stored records, read with `read` under the store lock from `lock`
+    /// unless they are kept, and the generation they were read at.
+    pub(super) fn stored<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<StoredRecords, ApiError>,
+    ) -> Result<(u64, Arc<StoredRecords>), ApiError> {
+        self.snapshot(&self.stored, deadline, lock, read)
+    }
+
+    /// The store at HEAD, from [`Self::stored`].
+    ///
+    /// Building the head view is pure work over the stored records, so it
+    /// runs after the store lock is released: the write worker does not wait
+    /// for it.
+    pub(super) fn head<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<StoredRecords, ApiError>,
+    ) -> Result<Arc<CurrentState>, ApiError> {
+        self.head_built_by(deadline, lock, read, CurrentState::of)
+    }
+
+    /// [`Self::head`] with the build step supplied by the caller, so a test
+    /// can observe the store lock while it runs.
+    pub(super) fn head_built_by<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<StoredRecords, ApiError>,
+        build: impl FnOnce(Arc<StoredRecords>) -> CurrentState,
+    ) -> Result<Arc<CurrentState>, ApiError> {
+        let mut kept = deadline.lock(&self.head)?;
+        if let Some((at, state)) = kept.as_ref()
+            && *at == self.generation()
+        {
+            return Ok(Arc::clone(state));
+        }
+        // Let go of the old view (and the stored records it holds) before
+        // the store is read again.
+        *kept = None;
+        let (at, stored) = self.stored(deadline, lock, read)?;
+        let state = Arc::new(build(stored));
+        *kept = Some((at, Arc::clone(&state)));
+        drop(kept);
+        Ok(state)
+    }
+
+    /// The current view of the store, as `inspect_current_records` reads it.
+    pub(super) fn current_records<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<InspectStoreReport, ApiError>,
+    ) -> Result<Arc<InspectStoreReport>, ApiError> {
+        self.snapshot(&self.current, deadline, lock, read)
+            .map(|(_, report)| report)
+    }
+
+    /// The kept snapshot of `slot` when no write landed since it was read,
+    /// else a new one read with `read` under the store lock from `lock`.
+    /// Callers that come during a read wait for it and share it, until
+    /// their `deadline`.
+    fn snapshot<'a, T>(
+        &self,
+        slot: &Mutex<Kept<T>>,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<T, ApiError>,
+    ) -> Result<(u64, Arc<T>), ApiError> {
+        let mut kept = deadline.lock(slot)?;
+        if let Some((at, snapshot)) = kept.as_ref()
+            && *at == self.generation()
+        {
+            return Ok((*at, Arc::clone(snapshot)));
+        }
+        // Let go of the old snapshot before the new one is read.
+        *kept = None;
+        let sink = lock()?;
+        // Read under the lock: every write this count names is visible.
+        let at = self.generation();
+        let snapshot = Arc::new(read(&sink)?);
+        drop(sink);
+        *kept = Some((at, Arc::clone(&snapshot)));
+        // The slot is held through the read on purpose: a caller that comes
+        // meanwhile waits for this read instead of making its own.
+        drop(kept);
+        Ok((at, snapshot))
+    }
+}
