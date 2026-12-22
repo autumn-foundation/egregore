@@ -848,6 +848,11 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
 contract is documented once in `docs/cli/corpus-modes.md`.
 
+History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
+commit look absent. A window that leaves out a commit named by `--at`, `--as-of` or a range is
+refused with `commit_outside_history_window`, and a window that holds no stored commit with
+`empty_history_window` (both exit 2, JSON envelope on stdout in every `--format`).
+
 ```powershell
 # Symbol-level cross-domain context
 cargo run -- query context <symbol_name> --graph graph.jsonl
