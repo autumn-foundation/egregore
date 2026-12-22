@@ -283,7 +283,8 @@ Finds stored records that no longer decode and, under `--confirm`, takes them
 out in one transaction under the store lease. List by default, from a private
 copy. A tombstone with only its producer damaged is rewritten in place of
 retired, so a deletion is never undone. Records of an unknown schema version and
-entities that Egregore did not write are counted and never changed. Rows carry a
+entities that Egregore did not write are counted and never changed; a damaged
+node with such an edge is kept (`keep_protected_edge`). Rows carry a
 record ID only when it has the form of a known domain, and never a stored value.
 Every decode error names the record's domain, its storage ID and this command.
 HONEST LIMITS: a wrong string that still decodes is not found, and content comes

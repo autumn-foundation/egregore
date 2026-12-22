@@ -90,6 +90,9 @@ pub enum RepairRefusalCode {
     /// The runtime metadata declares a daemon schema version this build does not
     /// understand; repair refuses rather than risk deleting a newer daemon's state.
     UnsupportedRuntimeSchema,
+    /// Every undecodable record is a node with an edge that this repair must
+    /// not change (issue #613).
+    ProtectedEdges,
 }
 
 /// Stable machine-readable repair action identifiers.
@@ -799,10 +802,17 @@ fn run_record_repair_phase(
         }
     };
 
+    // A confirmed session that found damage and changed nothing met only
+    // nodes with protected edges.
+    let is_blocked = opts.confirm && !report.mutated && !report.scan.undecodable.is_empty();
     let (action, action_result) = if opts.confirm {
         (
             RepairAction::StoredRecordRepairApply,
-            RepairActionResult::Applied,
+            if is_blocked {
+                RepairActionResult::Skipped
+            } else {
+                RepairActionResult::Applied
+            },
         )
     } else {
         (
@@ -821,7 +831,7 @@ fn run_record_repair_phase(
             quarantine_path: None,
             before_metadata_hash: None,
             after_metadata_hash: None,
-            skipped_reason: None,
+            skipped_reason: is_blocked.then(|| "protected_edges".to_owned()),
         };
         (vec![action], vec![row])
     };
@@ -829,6 +839,8 @@ fn run_record_repair_phase(
         RepairSessionResult::DryRun
     } else if report.mutated {
         RepairSessionResult::Success
+    } else if is_blocked {
+        RepairSessionResult::Refused
     } else {
         RepairSessionResult::NoRepairNeeded
     };
@@ -844,7 +856,11 @@ fn run_record_repair_phase(
         attempted_actions,
         manifest,
         changed_file_paths,
-        refusal_reasons: vec![],
+        refusal_reasons: if is_blocked {
+            vec![RepairRefusalCode::ProtectedEdges]
+        } else {
+            vec![]
+        },
         receipt: None,
         records: Some(report),
     }))

@@ -313,6 +313,82 @@ fn entities_that_egregore_did_not_write_and_newer_records_stay() {
     assert!(!report.mutated);
 }
 
+/// Deleting the damaged node would delete the edge with it, and no ingest
+/// brings that edge back.
+#[test]
+fn a_damaged_node_with_a_protected_edge_is_kept() {
+    let foreign = ::aletheiadb::PropertyMapBuilder::new()
+        .insert("since", "2020")
+        .build();
+    let newer = super::super::base_properties(
+        "codegraph:v12:newer",
+        "edge",
+        SCHEMA_VERSION + 1,
+        "of a later build",
+    )
+    .insert("label", "LABEL_OF_A_LATER_BUILD")
+    .build();
+    for properties in [foreign, newer] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let sink = store(&temp);
+        let (kept, target) = (node_id(&sink, KEPT), node_id(&sink, TARGET));
+        sink.db
+            .create_edge(kept, target, "KNOWS", properties)
+            .expect("protected edge");
+        set_node(&sink, target, "producer_json", "91");
+        drop(sink);
+
+        let report = repair_stored_records(temp.path()).expect("repair runs");
+
+        assert_eq!(
+            report.scan.undecodable[0].action,
+            RecordRepairAction::KeepProtectedEdge
+        );
+        assert_eq!(report.scan.attached_edges, 0);
+        assert!(!report.mutated);
+        let after = scan_stored_records(temp.path()).expect("scan runs");
+        assert_eq!((after.scanned_nodes, after.scanned_edges), (4, 2));
+    }
+}
+
+/// Only the lookup-index rebuild of an open reads the write sequence.
+#[test]
+fn a_write_sequence_that_blocks_the_open_is_found_and_repaired() {
+    let damage = || {
+        ::aletheiadb::PropertyMapBuilder::new()
+            .insert("egregore_seq", 7_i64)
+            .build()
+    };
+    for record_id in [TARGET, TOMBSTONE, EDGE] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let sink = store(&temp);
+        sink.db
+            .write(|tx| {
+                if record_id == EDGE {
+                    tx.update_edge(sink.edge_ids_by_record[EDGE][0], damage())
+                } else {
+                    tx.update_node(node_id(&sink, record_id), damage())
+                }
+            })
+            .expect("damage the record");
+        drop(sink);
+        assert!(EmbeddedAletheiaSink::open(temp.path()).is_err());
+
+        let report = repair_stored_records(temp.path()).expect("repair runs");
+
+        assert_eq!(report.scan.undecodable.len(), 1, "{record_id}");
+        assert_eq!(
+            report.scan.undecodable[0].property.as_deref(),
+            Some("egregore_seq")
+        );
+        let sink = EmbeddedAletheiaSink::open(temp.path()).expect("the repaired store opens");
+        assert!(
+            !read_ids(&sink).contains(&DELETED.to_owned()),
+            "{record_id}"
+        );
+    }
+}
+
 #[test]
 fn a_store_with_a_live_writer_is_refused() {
     let temp = tempfile::tempdir().expect("temp dir");

@@ -236,7 +236,8 @@ that was taken out, and every readable edge that ended at it
 | `action` | Applies to | Effect of `--confirm` |
 | --- | --- | --- |
 | `retire` | a node, an edge, or a tombstone that cannot be rewritten | Deletes the stored version, with the edges of a node. Transaction-time history before the repair keeps it. |
-| `rewrite_tombstone` | a tombstone with only its producer damaged | Drops the producer and keeps the rest in place, so what it deleted stays deleted. |
+| `rewrite_tombstone` | a tombstone with only its producer or write sequence damaged | Drops them and keeps the rest in place, so what it deleted stays deleted. |
+| `keep_protected_edge` | a node with an edge from a newer `eg`, or one that Egregore did not write | Nothing, because the edge would go away with the node. If no other record can be repaired, the session is refused with `protected_edges`. Build a fresh store from the sources. |
 
 A `tombstone` row with action `retire` no longer names what it deleted. Run the
 `eg forget` or `eg forget-repo` that wrote it again.

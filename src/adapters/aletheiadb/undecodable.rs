@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::{
     AdapterError, AdapterResult, EmbeddedAletheiaSink, acquire_write_lease, classify_store_error,
-    copy_store_for_read, read_back_error, temporal_read_key_from_properties,
+    copy_store_for_read, optional_str_property, read_back_error, temporal_read_key_from_properties,
 };
 use crate::{daemon::IngestDomain, schema_constraints::TOMBSTONE_LABEL};
 
@@ -41,9 +41,12 @@ pub enum UndecodableReason {
 pub enum RecordRepairAction {
     /// Delete the stored version. Ingesting its source again restores it.
     Retire,
-    /// Drop the tombstone's damaged producer and keep the rest in place, so
-    /// what it deleted stays deleted.
+    /// Drop the tombstone's damaged producer and write sequence and keep the
+    /// rest in place, so what it deleted stays deleted.
     RewriteTombstone,
+    /// Nothing: an edge that this repair must not change (of a newer build, or
+    /// not written by Egregore) ends at the node, and would go away with it.
+    KeepProtectedEdge,
 }
 
 /// One stored record that does not decode. Holds no stored text apart from a
@@ -129,7 +132,9 @@ pub fn repair_stored_records(data_dir: &Path) -> AdapterResult<StoredRecordRepai
     let lease = acquire_write_lease(data_dir)?;
     let sink = EmbeddedAletheiaSink::open_unindexed(data_dir, Some(lease), None)?;
     let scan = sink.scan_undecodable()?;
-    if scan.undecodable.is_empty() {
+    let is_repairable =
+        |row: &UndecodableRecord| row.action != RecordRepairAction::KeepProtectedEdge;
+    if !scan.undecodable.iter().any(is_repairable) {
         return Ok(StoredRecordRepairReport {
             scan,
             mutated: false,
@@ -264,6 +269,8 @@ impl EmbeddedAletheiaSink {
             .filter(|row| row.action == RecordRepairAction::Retire)
             .map(|row| row.storage_id)
             .collect();
+        let mut kept_nodes = BTreeSet::new();
+        let mut readable_edges = Vec::new();
         for edge_id in edge_ids {
             let edge = self
                 .view_edge(edge_id)
@@ -276,14 +283,17 @@ impl EmbeddedAletheiaSink {
                         return Ok(false);
                     }
                     self.read_edge_record_internal(record_id, edge_id)?;
+                    write_seq_is_text(record_id, edge.get_property("egregore_seq"))?;
                     Ok(true)
                 },
             );
-            if !matches!(verdict, Verdict::Undecodable { .. })
-                && (retired_nodes.contains(&edge.source.as_u64())
-                    || retired_nodes.contains(&edge.target.as_u64()))
-            {
-                scan.attached_edges += 1;
+            let ends = [edge.source.as_u64(), edge.target.as_u64()];
+            match verdict {
+                Verdict::Readable => readable_edges.push(ends),
+                Verdict::Foreign | Verdict::UnknownVersion => {
+                    kept_nodes.extend(ends.into_iter().filter(|id| retired_nodes.contains(id)));
+                }
+                Verdict::Undecodable { .. } => {}
             }
             scan.scanned_edges += 1;
             scan.count(
@@ -293,6 +303,16 @@ impl EmbeddedAletheiaSink {
                 RecordRepairAction::Retire,
             );
         }
+        for row in &mut scan.undecodable {
+            if row.record_type != StoredRecordType::Edge && kept_nodes.contains(&row.storage_id) {
+                row.action = RecordRepairAction::KeepProtectedEdge;
+            }
+        }
+        let is_retired = |id: &u64| retired_nodes.contains(id) && !kept_nodes.contains(id);
+        scan.attached_edges = readable_edges
+            .iter()
+            .filter(|ends| ends.iter().any(is_retired))
+            .count();
         Ok(scan)
     }
 
@@ -320,6 +340,7 @@ impl EmbeddedAletheiaSink {
             temporal_read_key_from_properties(record_id, |key| node.get_property(key))?;
             self.read_node_record_internal(record_id, node_id)?;
         }
+        write_seq_is_text(record_id, node.get_property("egregore_seq"))?;
         Ok(true)
     }
 
@@ -339,6 +360,7 @@ impl EmbeddedAletheiaSink {
             match row.action {
                 RecordRepairAction::Retire => nodes.push(node_id),
                 RecordRepairAction::RewriteTombstone => rewrites.push(node_id),
+                RecordRepairAction::KeepProtectedEdge => {}
             }
         }
         // The cascade below deletes the damaged edges of a damaged node, and
@@ -353,6 +375,15 @@ impl EmbeddedAletheiaSink {
                 loose_edges.push(edge_id);
             }
         }
+        let mut damaged_seqs = BTreeSet::new();
+        for &node_id in &rewrites {
+            let node = self
+                .view_node(node_id)
+                .map_err(|error| read_back_error("embedded-store", error.to_string()))?;
+            if write_seq_is_text("", node.get_property("egregore_seq")).is_err() {
+                damaged_seqs.insert(node_id);
+            }
+        }
         self.db
             .write(|tx| {
                 for edge_id in loose_edges {
@@ -363,6 +394,9 @@ impl EmbeddedAletheiaSink {
                 }
                 for node_id in rewrites {
                     tx.remove_node_property(node_id, "producer_json")?;
+                    if damaged_seqs.contains(&node_id) {
+                        tx.remove_node_property(node_id, "egregore_seq")?;
+                    }
                 }
                 Ok(())
             })
@@ -373,18 +407,24 @@ impl EmbeddedAletheiaSink {
 }
 
 /// Whether the tombstone still says what it deleted, and when, so that
-/// dropping its producer makes it readable. No reader needs the producer.
+/// dropping its producer and write sequence makes it readable. Without the
+/// sequence, readers order it by its storage ID.
 fn deletes_without_producer(node: &Node) -> bool {
     let is_record_id = |key| text(node, key).and_then(known_record_id).is_some();
     is_record_id("codegraph_id")
         && is_record_id("deleted_id")
         && text(node, "record_type") == Some("tombstone")
         && text(node, "summary").is_some()
-        && text(node, "egregore_seq").is_some_and(|seq| seq.parse::<u64>().is_ok())
         && node
             .get_property("schema_version")
             .and_then(PropertyValue::as_int)
             .is_some_and(|version| u32::try_from(version).is_ok())
+}
+
+/// Fails as the lookup-index rebuild of an open does. No record read looks at
+/// the write sequence, so a scan of those alone would call the record readable.
+fn write_seq_is_text(record_id: &str, value: Option<&PropertyValue>) -> AdapterResult<()> {
+    optional_str_property(record_id, "egregore_seq", value).map(|_| ())
 }
 
 fn text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
