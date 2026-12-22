@@ -34,7 +34,10 @@ eg write decision \
 | `--out` | The JSONL file to write. |
 
 A missing field prints `{"code":"missing_field","field":...}` on stderr,
-exits nonzero and writes no file. Messages never echo the decision text.
+exits nonzero and writes no file. A malformed value prints `invalid_field`
+plus an `expected` field naming the accepted shape (for `--confidence 2`:
+`{"code":"invalid_field", "field":"confidence", "expected":"a number in [0.0, 1.0]"}`).
+Messages never echo the decision text or the rejected value.
 
 ## The record
 

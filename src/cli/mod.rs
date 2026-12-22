@@ -1510,7 +1510,8 @@ pub(crate) enum Commands {
     /// Use `eg ingest` for batch importers that already produce well-formed JSONL.
     ///
     /// Rejected writes exit with code 1 and print a machine-readable error to stderr:
-    ///   `{"code":"missing_field","field":"agent_id"}`
+    ///   `{"code":"missing_field","field":"agent_id"}`; a malformed value adds the
+    ///   accepted shape: `{"code":"invalid_field","field":"confidence","expected":"a number in [0.0, 1.0]"}`
     ///
     /// Example (accepted observation):
     ///   eg write observation \
@@ -6771,7 +6772,7 @@ pub(crate) enum WriteKind {
         /// At least one is required.
         #[arg(long, num_args = 0..)]
         evidence_target: Vec<String>,
-        /// Domain of the evidence targets (`codegraph`, `verification`, etc.).
+        /// Domain of the evidence targets: `codegraph` (`OBSERVES`) or `verification` (`VALIDATED_BY`).
         #[arg(long, default_value = "codegraph")]
         evidence_domain: String,
         /// Supersede a prior observation-class record (issue #184): authors a
@@ -6926,7 +6927,8 @@ pub(crate) enum WriteKind {
         /// Source artifact hash.
         #[arg(long, default_value = "")]
         source_artifact_hash: String,
-        /// Stable ID of a `CommandRun` record that produced this result.
+        /// Stable `agent_memory:v1:` ID of the command evidence that produced this result: the
+        /// `evidence_handle` that `eg write command-evidence` printed.
         #[arg(long)]
         linked_command_evidence_id: Option<String>,
         /// Output JSONL path for the produced records.

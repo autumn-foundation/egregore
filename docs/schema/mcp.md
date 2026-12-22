@@ -785,6 +785,8 @@ Every error shares one stable envelope:
 | `ambiguous_handle` | Handle matched >1 task | `handle`, `candidates` (array of IDs) | Caller must disambiguate |
 | `unsupported_handle` | Handle format unrecognized | `handle`, `message` | Caller bug |
 | `missing_argument` | Required argument empty | `field`, `message` | Caller bug |
+| `missing_field` | Required provenance field or evidence target absent (`record_observation`, `record_decision`, `record_failure`) | `field`, `message` (`<field> is required`) | Caller bug — supply the field |
+| `invalid_field` | Field present but malformed (`record_observation`, `record_decision`, `record_failure`) | `field`, `expected` (the accepted shape, never the rejected value), `message` (`<field> is invalid: expected <shape>`) | Caller bug — correct the value to `expected` |
 | `daemon_not_running` | No live daemon for the data dir | `message` | **Store missing or unreadable** — retry after `eg daemon` |
 | `daemon_stale` | Daemon metadata stale | `message` | **Store missing or unreadable** — restart the daemon |
 | `stale_handle` | Handle named only tombstoned records | `handle` | The entity was deleted — never silently treat as `no_match` |
