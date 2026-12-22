@@ -1,5 +1,7 @@
 use crate::error::{CodegraphError, Result};
-use crate::ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, SnapshotHead, StackFrame};
+use crate::ir::{
+    EdgeLabel, GraphRecord, LogPayload, NodeKind, SnapshotHead, StackFrame, UserContextFields,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -332,10 +334,9 @@ fn scrub_log_payload(payload: &mut LogPayload) {
 /// same form, so the summary hash and the exported node agree (issue #340).
 pub(crate) fn scrub_frame_text(frames: &mut [StackFrame]) {
     for frame in frames {
-        for path in [&mut frame.module_path, &mut frame.file_path] {
-            if let Some(text) = path {
-                *text = blake3::hash(text.as_bytes()).to_string();
-            }
+        let paths = [&mut frame.module_path, &mut frame.file_path];
+        for text in paths.into_iter().flatten() {
+            *text = blake3::hash(text.as_bytes()).to_string();
         }
     }
 }
@@ -578,7 +579,14 @@ pub fn first_unscrubbed_field(record: &GraphRecord) -> Option<&'static str> {
         return Some("diff_hunk_handle.inline");
     }
 
-    // 3. Nested user_context prose fields cleared by scrub_record.
+    first_unscrubbed_user_context_field(user_context)
+}
+
+/// The first nested `user_context` prose field that [`scrub_record`] clears and
+/// that is still populated.
+const fn first_unscrubbed_user_context_field(
+    user_context: &UserContextFields,
+) -> Option<&'static str> {
     if user_context.proposed_rule_text.is_some() {
         return Some("user_context.proposed_rule_text");
     }

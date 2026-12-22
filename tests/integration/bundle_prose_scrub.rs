@@ -99,8 +99,8 @@ fn leaks(text: &str, sentinels: &[&str]) -> Vec<String> {
     let mut found = Vec::new();
     for sentinel in sentinels {
         for (at, _) in text.match_indices(sentinel) {
-            let before: Vec<char> = text[..at].chars().rev().take(70).collect();
-            let before: String = before.into_iter().rev().collect();
+            let skip = text[..at].chars().count().saturating_sub(70);
+            let before: String = text[..at].chars().skip(skip).collect();
             let after: String = text[at..].chars().take(60).collect();
             found.push(format!("{before}{after}"));
         }
@@ -276,7 +276,7 @@ fn a_bundle_never_carries_a_transcript_command_line() {
         json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-03-05T10:00:01Z","content":"WardenReplySentinel","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test WardenCommandSentinel","Cwd":"."}}]}),
         json!({"step_index":2,"source":"MODEL","type":"RUN_COMMAND","status":"DONE","created_at":"2026-03-05T10:00:02Z","content":"test result: ok. 3 passed; 0 failed WardenOutputSentinel"}),
     ];
-    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let body = lines.map(|line| line.to_string()).join("\n");
     fs::write(&transcript, body).expect("transcript writes");
     let graph = dir.join("session.jsonl");
     eg().arg("import-antigravity")
@@ -315,7 +315,7 @@ fn a_bundle_never_carries_acceptance_criterion_text() {
         json!({"kind":"task","local_id":"t1","title":"Rotate keys","body":"WardenBodySentinel","status":"open","priority":"normal","assignees":[],"labels":[],"created_at":TX,"updated_at":TX}),
         json!({"kind":"acceptance_criterion","local_id":"ac1","parent_task_local_id":"t1","ordinal":1,"text":"WardenCriterionSentinel tell Initech first","status":"unverified","updated_at":TX}),
     ];
-    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let body = lines.map(|line| line.to_string()).join("\n");
     fs::write(&tasks, body).expect("tasks write");
     let graph = dir.join("project.jsonl");
     eg().arg("import-local-tasks")
