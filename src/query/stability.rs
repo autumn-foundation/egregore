@@ -366,9 +366,9 @@ fn rust_imports_by_file<'r>(
     edges: &LiveVersions<'r>,
     key_of: &impl Fn(&str) -> Option<(FileKey<'r>, &'r GraphRecord)>,
 ) -> BTreeMap<FileKey<'r>, Vec<ScopedImport<'r>>> {
-    // Import id -> whether every declaring scope is test code. One id can
-    // stand for two `use` lines (issue #623), so a single production scope
-    // makes the import production.
+    // Import id -> whether every declaring scope is test code. In a graph
+    // scanned before issue #623 was fixed, one id can stand for two `use`
+    // lines, so a single production scope makes the import production.
     let mut test_scoped: BTreeMap<&str, bool> = BTreeMap::new();
     for edge in edges.values() {
         if let GraphRecord::Edge {

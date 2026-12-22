@@ -158,9 +158,11 @@ records of its last ID.
 
 ### A graph that repeats a record ID
 
-A scan can hold two records under one ID: the same `use` in two functions of
-one file, or one module declared under two `cfg` gates. The scan of
-`autumn-foundation/littleguy` holds both. The daemon refuses a request that
+A graph scanned before issue #623 was fixed can hold two records under one ID:
+the same `use` in two functions of one file, or one module declared under two
+`cfg` gates. A current scan gives each its own ID ([ADR
+0018](../adr/0018-repeated-import-and-module-identity.md)); older graphs still
+ingest. The daemon refuses a request that
 holds one recovery key twice (HTTP 409 `idempotency_conflict`, "ingest
 payload has duplicate record IDs that are not idempotently recoverable").
 The recovery key is the ID of a node or a tombstone, the ID and commit of a

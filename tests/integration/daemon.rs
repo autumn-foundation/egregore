@@ -1521,9 +1521,9 @@ fn daemon_ingest_streams_a_graph_in_bounded_batches() {
     daemon.stop();
 }
 
-/// A Rust crate whose scan holds two records under one ID: the same `use`
-/// in two functions, and one module declared under two `cfg` gates. The
-/// scan of `autumn-foundation/littleguy` holds both shapes.
+/// A Rust crate with the same `use` in two functions, and one module declared
+/// under two `cfg` gates. A scan from before issue #623 was fixed gave each
+/// pair one ID; [`share_repeated_ids`] restores that shape.
 fn write_repeated_id_crate(root: &Path) {
     fs::create_dir_all(root.join("src")).expect("src dir should be created");
     fs::write(
@@ -1535,6 +1535,52 @@ fn write_repeated_id_crate(root: &Path) {
     .expect("lib.rs should be written");
     fs::write(root.join("src/engine.rs"), "pub fn run() {}\n")
         .expect("engine.rs should be written");
+}
+
+/// Rewrites `graph` to the shape of a scan from before issue #623 was fixed:
+/// a repeated `Import` or `Module` takes the ID of the first one, and so do
+/// the edges that then have equal endpoints.
+fn share_repeated_ids(graph: &str) -> String {
+    let mut records: Vec<serde_json::Value> = graph
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("record should parse"))
+        .collect();
+    let mut first_ids = std::collections::BTreeMap::<String, String>::new();
+    let mut shared = std::collections::BTreeMap::<String, String>::new();
+    for record in &mut records {
+        if record["kind"] == "Import" || record["kind"] == "Module" {
+            let id = record["id"].as_str().expect("id").to_owned();
+            let key = format!(
+                "{} {} {}",
+                record["kind"], record["repo_relative_path"], record["name"]
+            );
+            let first = first_ids.entry(key).or_insert_with(|| id.clone()).clone();
+            record["id"] = first.clone().into();
+            record
+                .as_object_mut()
+                .expect("a record is an object")
+                .remove("disambiguator");
+            shared.insert(id, first);
+        }
+    }
+    for record in &mut records {
+        if record["record_type"] != "edge" {
+            continue;
+        }
+        for end in ["source", "target"] {
+            if let Some(first) = shared.get(record[end].as_str().expect("edge endpoint")) {
+                record[end] = first.clone().into();
+            }
+        }
+        let id = record["id"].as_str().expect("id").to_owned();
+        let key = format!(
+            "{} {} {}",
+            record["label"], record["source"], record["target"]
+        );
+        record["id"] = first_ids.entry(key).or_insert(id).clone().into();
+    }
+    records.iter().map(|record| format!("{record}\n")).collect()
 }
 
 /// The lines of `graph` whose ID another line repeats, and that ID.
@@ -1556,7 +1602,7 @@ fn repeated_import(graph: &str) -> (String, usize) {
 #[test]
 fn daemon_ingest_takes_a_graph_that_repeats_a_record_id() {
     // The code feed of a served index failed on littleguy with HTTP 409
-    // `idempotency_conflict`: its scan repeats an Import and a Module ID,
+    // `idempotency_conflict`: its scan repeated an Import and a Module ID,
     // and the daemon refuses two records of one recovery key in one
     // request. The client sends them in separate requests, as the embedded
     // ingest writes them: in order, so the last one stands.
@@ -1572,7 +1618,9 @@ fn daemon_ingest_takes_a_graph_that_repeats_a_record_id() {
         .arg(&graph_path)
         .assert()
         .success();
-    let jsonl = fs::read_to_string(&graph_path).expect("graph should be readable");
+    let jsonl =
+        share_repeated_ids(&fs::read_to_string(&graph_path).expect("graph should be readable"));
+    fs::write(&graph_path, &jsonl).expect("graph should be rewritten");
     let total = jsonl.lines().filter(|line| !line.trim().is_empty()).count();
     let (import_id, copies) = repeated_import(&jsonl);
     assert_eq!(copies, 2, "the fixture repeats the import once");
