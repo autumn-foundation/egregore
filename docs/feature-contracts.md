@@ -1024,6 +1024,10 @@ cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/advisory-db
 cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/advisory-db --name zstd   # one crate
 cargo run -- query advisories --graph graph.jsonl --advisory-db /tmp/empty                     # non-zero (advisory_db_unrecognized)
 
+# Transitive lock packages with a known advisory, walked back to the direct dependency
+cargo run -- query advisory-paths --graph graph.jsonl --lockfile Cargo.lock --advisory-db /tmp/advisory-db   # exit 0, via_referenced_dependency first
+cargo run -- query advisory-paths --graph graph.jsonl --lockfile missing.lock --advisory-db /tmp/advisory-db # non-zero (lockfile_unreadable)
+
 # Producer-identity drift audit against the current binary (issue #234)
 cargo run -- query producer-drift --graph graph.jsonl                  # exit 0 (even with drift)
 cargo run -- query producer-drift --data-dir .egregore --repo acme/widget  # scope one repo; bad selector exits 1
@@ -2211,6 +2215,22 @@ declarations are typed diagnostics (`skipped_advisory`, `version_unknown`). The 
 never echoed. Leads, never proof (`disclaimer`): transitive dependencies, features, method calls
 on values and macros are out of scope. See `docs/cli/advisories.md`.
 
+### `eg query advisory-paths`
+
+`eg query advisory-paths` covers what `advisories` leaves out: it parses the `Cargo.lock` named by
+`--lockfile` (never running cargo), matches every **transitive** package (neither a source-less
+root nor a root's direct dependency, the "head") against the same local advisory-db with the same
+version rules, and lists for each affected package every (root, head) that reaches it with the
+shortest chain (ties broken on the sorted (name, version, source) sequence; chains never pass
+through a root). Exposure: `via_referenced_dependency` > `via_unreferenced_dependency` >
+`via_undeclared_dependency`, from the head's code sites as `advisories` counts them. Ordering:
+exposure, kind, package, version, source, advisory id. Exit 0 for an answer, including
+`no_affected_transitive_packages`; non-zero `lockfile_unreadable` / `lockfile_unrecognized` /
+`advisory_db_*`. A wrong or stale lockfile is disclosed (`lockfile_roots_not_in_graph`,
+`lockfile_version_drift`), unresolvable dependency entries are `unresolved_lock_dependency`. No
+host path is echoed. Leads, never proof: targets, features and dependency kinds are not in a
+lockfile. See `docs/cli/advisory-paths.md`.
+
 ### `eg query producer-drift` (#234)
 
 `eg query producer-drift` audits stored producer identity against the running binary
@@ -2672,6 +2692,24 @@ the work is broken. This slice only MEASURES — it never auto-closes,
 auto-verifies, re-runs tests, or edits any status, and introduces no new graph
 domain, node kind, edge vocabulary, importer, trust model, or schema version. See
 `docs/cli/criteria-coverage.md`.
+
+### `eg write` rejections name the accepted shape (Wayfinder)
+
+Every `invalid_field` rejection from `eg write observation`, `command-evidence`,
+`artifact`, `verification`, `decision` and `failure`, and from the MCP
+`record_observation`, `record_decision` and `record_failure` tools, carries an additive `expected`
+field naming the accepted shape: an RFC 3339 example, a `[0.0, 1.0]` range, the
+closed vocabulary (`one of: pass, fail, …`, built from the same constant the
+validator checks), a size ceiling, or the conditional rule (`no exit code
+unless failure_kind is command_failure or patch_invalid`). Code, field, exit
+code `1`, the empty stdout and the `missing_field` envelope are unchanged
+byte for byte; the CLI appends `, "expected":"…"` to the shipped
+`{"code":"invalid_field", "field":"…"}` line, and the MCP `message` reads
+`<field> is invalid: expected <shape>`. `expected` is static text and never
+echoes the rejected value. Core: `ProvenanceError::invalid(field, expected)`
+and `ProvenanceError::to_json` in `src/evidence.rs`, so a new rejection cannot
+compile without a remedy. Tests: `tests/integration/write_error_remedy.rs`
+(19 CLI modes) and `tests/integration/mcp_record_observation.rs`.
 
 ## Importers, daemon, store
 

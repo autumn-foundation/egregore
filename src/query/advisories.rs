@@ -801,12 +801,12 @@ fn import_paths(text: &str) -> Vec<Vec<String>> {
 
 /// Crate-level references (imports and external calls) for one crate ident,
 /// computed once per (ident, repository).
-struct CrateReferences<'a> {
+pub(super) struct CrateReferences<'a> {
     imports: Vec<(CodeSite<'a>, Vec<Vec<String>>)>,
     calls: Vec<(CodeSite<'a>, Vec<String>)>,
 }
 
-fn crate_references<'a>(
+pub(super) fn crate_references<'a>(
     records: &'a [GraphRecord],
     index: &RepositoryIndex,
     ident: &str,
@@ -857,13 +857,13 @@ fn crate_references<'a>(
 /// (the manifest the scan's ancestor walk resolved), else the deepest known
 /// manifest directory enclosing the file. Directory containment alone is not
 /// enough: a root package's directory also holds every nested member.
-struct SiteOwners<'a> {
+pub(super) struct SiteOwners<'a> {
     attributed: BTreeMap<&'a str, &'a str>,
     manifests: Vec<&'a str>,
 }
 
 impl<'a> SiteOwners<'a> {
-    fn build(records: &'a [GraphRecord], declarations: &[DeclarationRef<'a>]) -> Self {
+    pub(super) fn build(records: &'a [GraphRecord], declarations: &[DeclarationRef<'a>]) -> Self {
         let mut attributed: BTreeMap<&'a str, &'a str> = BTreeMap::new();
         for record in records {
             let GraphRecord::Node {
@@ -948,7 +948,7 @@ fn as_refs(path: &[String]) -> Vec<&str> {
 }
 
 /// Classifies one finding's exposure from the crate's references in scope.
-fn classify<'a>(
+pub(super) fn classify<'a>(
     refs: &CrateReferences<'a>,
     owners: &SiteOwners<'_>,
     manifest_path: &str,

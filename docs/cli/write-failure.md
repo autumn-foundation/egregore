@@ -35,7 +35,11 @@ eg write failure \
 
 A missing required field fails with a machine-readable JSON envelope on
 stderr naming the field — `{"code":"missing_field","field":"agent_id"}` — and never
-echoes the failure text. Exit code is 1.
+echoes the failure text. Exit code is 1. A present but malformed value fails
+with `invalid_field` plus an `expected` field naming the accepted shape, for
+example `{"code":"invalid_field", "field":"failure_kind", "expected":"one of:
+command_failure, patch_invalid, assumption_rejected, workflow_blocked"}`; the
+rejected value is never echoed.
 
 ## Failure kinds and exit codes
 
@@ -44,7 +48,8 @@ echoes the failure text. Exit code is 1.
 
 - `command_failure`, `patch_invalid` — may carry `--exit-code`.
 - `assumption_rejected`, `workflow_blocked` — carry no exit code; passing
-  `--exit-code` with either is rejected as `{"code":"invalid_field","field":"exit_code"}`.
+  `--exit-code` with either is rejected as `{"code":"invalid_field","field":"exit_code"}`
+  with `"expected":"no exit code unless failure_kind is command_failure or patch_invalid"`.
 
 ## Citable targets
 

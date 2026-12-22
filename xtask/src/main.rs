@@ -259,7 +259,7 @@ fn query_latency(root: &Path) -> Result<()> {
     // optimised binary: an unoptimised build runs the embedded engine's index
     // load and WAL replay several times slower and would gate compiler
     // settings rather than the code.
-    cargo(root, &plan::strings(&["build", "--release"]))?;
+    cargo(root, &plan::release_build_args())?;
     // Full two-source gate (issue #255): 11 cold samples each of
     // `eg query symbol` against --graph <JSONL> and --data-dir <embedded
     // store> on the pinned reference corpus (corpus/query_latency_corpus.json,
@@ -278,7 +278,7 @@ fn query_budget(root: &Path) -> Result<()> {
     if path::which("rg").is_err() {
         eprintln!("warning: rg is not on PATH; the ripgrep baseline will be skipped");
     }
-    cargo(root, &plan::strings(&["build"]))?;
+    cargo(root, &plan::debug_build_args())?;
     // Full gate (issue #120): cold+warm `eg query symbol` / `eg query file` /
     // `eg query drift` against 1x and 10x fixture stores
     // (corpus/query_budget_corpus.json, ~10k / ~100k records), plus the
