@@ -82,11 +82,15 @@ See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
 (0/1/2/3), the full report schema, and the partial-store guarantees.
 
 **Keep it current.** Leave this running while you work, and the store follows
-every edit and commit (new commits are appended to the history too):
+every edit and commit (with full history, new commits are appended to the history too):
 
 ```powershell
 egregore refresh . --data-dir .egregore --watch
 ```
+
+A store built with a history window (`--max-commits` and the like) follows every
+edit too, but its history is not extended: run the same `egregore init` again to
+add the new commits.
 
 See [docs/cli/refresh.md](docs/cli/refresh.md#auto-refresh---watch).
 

@@ -123,8 +123,8 @@ deleted files.
 
 ### The first refresh (no cache yet)
 
-`eg init` and `eg scan` + `eg ingest` write no `codegraph-cache.json`, and a
-failed refresh deletes it. A refresh with no cache rebuilds every file, and has
+`eg init` and `eg scan` + `eg ingest` write no `codegraph-cache.json`, and
+`eg init` and a failed refresh delete an existing one. A refresh with no cache rebuilds every file, and has
 no previous per-file record sets to diff, so it reads the stored diff from the
 store instead: every live, non-history code record that a working-tree scan
 wrote for THIS repository and that the refreshed tree no longer produces is
@@ -171,13 +171,15 @@ To resume, the store keeps the last replay as a frontier at
 replay (a windowed `--max-commits`/`--since`/`--from`/`--to` replay is not a
 frontier). It costs one more copy of the history graph on disk.
 
-`history.status` in the report says what happened:
+`history.status` in the report says what happened. `--format text` prints it
+as `history:`, and its `message`, when there is one, as `history_message:`.
 
 | Status | Meaning |
 |---|---|
 | `advanced` | New commits replayed from the frontier and ingested. |
 | `bootstrapped` | No usable frontier (an older store, or a deleted file): the full history replayed once and a frontier was kept. |
-| `current` | The store's history tip already is `HEAD`. |
+| `current` | The newest commit of the store's history already is `HEAD` (a full or a bounded history). |
+| `bounded_history` | The store was built with a history window (`--max-commits`, `--since`, `--from`/`--to`) that does not reach `HEAD`. Nothing is replayed: a refresh does not extend a bounded history. `tip` is the window's newest commit, and `message` names the `eg init` command that adds the new commits. |
 | `no_history` | The store holds no history for this repository (built by `scan` + `ingest`, or an unborn `HEAD`). Nothing is replayed. |
 | `diverged` | The tip is not an ancestor of `HEAD`: a branch switch, rebase or force push. Nothing is replayed; the store keeps the history it has, and returning to that line resumes. To replay the new line instead, delete the frontier and refresh. |
 | `skipped_encrypted_store` | An encrypted store keeps no plaintext frontier beside it, so its history is not caught up. |

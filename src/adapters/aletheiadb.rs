@@ -3083,6 +3083,52 @@ impl EmbeddedAletheiaSink {
         Ok(repositories)
     }
 
+    /// The windows of the bounded history replays stored for
+    /// `repository_id`, oldest write first. Empty for a store with full
+    /// history or none.
+    ///
+    /// Reads only the few `HistoryReplayWindow` nodes, through the label
+    /// index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an embedded read operation fails.
+    pub fn history_replay_windows(
+        &self,
+        repository_id: &str,
+    ) -> AdapterResult<Vec<crate::ir::HistoryReplayWindowPayload>> {
+        let tombstoned = self.active_deleted_ids()?;
+        let mut windows = BTreeMap::new();
+        for node_id in self
+            .db
+            .scan_nodes_by_label(node_label(NodeKind::HistoryReplayWindow))
+        {
+            let Ok(node) = self.view_node(node_id) else {
+                // Not visible in this view.
+                continue;
+            };
+            let Some(record_id) = optional_str_property(
+                "history_replay_windows",
+                "codegraph_id",
+                node.get_property("codegraph_id"),
+            )?
+            else {
+                continue;
+            };
+            if tombstoned.contains(record_id.as_str()) {
+                continue;
+            }
+            let record = self.read_node_record(&record_id, node_id)?;
+            if let Some(window) = record.history_replay_window()
+                && crate::history::history_replay_window_id(repository_id, window) == record_id
+            {
+                let seq = self.node_write_seq("history_replay_windows", node_id)?;
+                windows.insert((seq, record_id), window.clone());
+            }
+        }
+        Ok(windows.into_values().collect())
+    }
+
     /// The IDs among `repositories` whose identity is local, missing, or
     /// does not match the ID.
     fn local_path_ids(

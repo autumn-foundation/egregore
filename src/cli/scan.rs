@@ -953,6 +953,9 @@ pub(crate) fn print_refresh_report(
                 println!("tombstoned_file: {f}");
             }
             println!("history: {}", refresh_report.history.status);
+            if let Some(message) = &refresh_report.history.message {
+                println!("history_message: {message}");
+            }
         }
     }
 

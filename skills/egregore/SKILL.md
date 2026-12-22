@@ -23,7 +23,7 @@ egregore inspect --data-dir .egregore --format text   # verify: nodes, edges, di
 
 Parses the tracked Rust, Python, TypeScript and Go files with Tree-sitter, replays Git history read-only, and writes both into a local AletheiaDB store. No server required. Does not modify the working checkout.
 
-History makes `--at`, `churn` and `deltas` answer. On a long-lived repository, bound it with `--max-commits 50`. A bounded store cannot answer for older commits, and `egregore refresh` does not add new commits to it: run the same `init` again, then `refresh`.
+History makes `--at`, `churn` and `deltas` answer. On a long-lived repository, bound it with `--max-commits 50`. A bounded store cannot answer for older commits, and `egregore refresh` does not add new commits to it: run the same `init` again.
 
 ### Step 2 — Add embeddings (semantic, optional)
 

@@ -964,14 +964,33 @@ pub fn cold_refresh_stale_tombstones(
     repository_id: &str,
     transaction_time: &str,
 ) -> Vec<GraphRecord> {
+    stale_working_tree_tombstones(
+        &live_working_tree_ids(store_records, repository_id),
+        refreshed,
+        transaction_time,
+    )
+}
+
+/// The IDs of the live working-tree code records stored for `repository_id`.
+///
+/// A scan of the current tree must either re-produce or retire each of them.
+/// This is the store half of [`cold_refresh_stale_tombstones`], which
+/// documents what is left out.
+///
+/// `eg init` takes these from the read it already makes before the scan, so
+/// it can retire stale records without holding (or re-reading) the store.
+#[must_use]
+pub fn live_working_tree_ids(
+    store_records: &[GraphRecord],
+    repository_id: &str,
+) -> BTreeSet<String> {
     use crate::ir::NodeKind;
     use crate::query::{RepositoryIndex, liveness::Liveness};
 
-    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
     let index = RepositoryIndex::build(store_records);
     let liveness = Liveness::new(store_records);
     let owned = |id: &str| index.owner_of(id) == Some(repository_id);
-    let mut stale: BTreeSet<&str> = BTreeSet::new();
+    let mut live: BTreeSet<String> = BTreeSet::new();
     for record in store_records {
         let (id, producer, belongs) = match record {
             GraphRecord::Node {
@@ -997,19 +1016,32 @@ pub fn cold_refresh_stale_tombstones(
                 ProducerKind::CodeGraphExtractor | ProducerKind::IncrementalCache
             )
         });
-        if belongs && from_working_tree_scan && !refreshed_ids.contains(id) && !liveness.deleted(id)
-        {
-            stale.insert(id);
+        if belongs && from_working_tree_scan && !liveness.deleted(id) {
+            live.insert(id.to_owned());
         }
     }
-    stale
-        .into_iter()
+    live
+}
+
+/// A tombstone for every ID of `live_ids` ([`live_working_tree_ids`]) that
+/// the scan `refreshed` no longer produces.
+#[must_use]
+pub fn stale_working_tree_tombstones(
+    live_ids: &BTreeSet<String>,
+    refreshed: &[GraphRecord],
+    transaction_time: &str,
+) -> Vec<GraphRecord> {
+    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
+    live_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !refreshed_ids.contains(id))
         .map(|deleted_id| GraphRecord::Tombstone {
             id: stable_id(&["tombstone", "cold-refresh", deleted_id, transaction_time]),
             schema_version: SCHEMA_VERSION,
             deleted_id: deleted_id.to_owned(),
             summary: format!(
-                "Retired stale working-tree record {deleted_id}: not produced by a cold-cache refresh"
+                "Retired stale working-tree record {deleted_id}: not produced by a scan of the current tree"
             ),
             producer: None,
         })
