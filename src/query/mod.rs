@@ -11,6 +11,7 @@
 
 // Module list is alphabetized; each query lane lives in its own file.
 mod advisories;
+mod advisory_paths;
 mod as_of;
 mod author_scope;
 mod belief_timeline;
@@ -127,6 +128,7 @@ mod policy_context;
 mod complexity;
 
 pub use advisories::*;
+pub use advisory_paths::*;
 pub use as_of::*;
 pub use author_scope::*;
 pub use belief_timeline::*;

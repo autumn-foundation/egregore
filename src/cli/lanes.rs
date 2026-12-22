@@ -107,6 +107,15 @@ const LANE_TABLE: &[(&str, LaneStatic)] = &[
         },
     ),
     (
+        "advisory-paths",
+        LaneStatic {
+            store_mode: StoreMode::Structural,
+            trust_classes: &["source_derived", "other"],
+            citable_handles: true,
+            freshness: &["ingest_snapshot"],
+        },
+    ),
+    (
         "at",
         LaneStatic {
             store_mode: StoreMode::Structural,

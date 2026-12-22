@@ -16,6 +16,7 @@
 // that way so parallel PRs adding test files merge without conflicts.
 mod accuracy;
 mod advisories;
+mod advisory_paths;
 mod agent_sessions;
 mod ambiguous_time_views;
 mod antigravity;

@@ -19,6 +19,7 @@ macro_rules! text_line {
 }
 
 mod advisories;
+mod advisory_paths;
 mod as_of;
 mod at;
 mod audit;
@@ -185,6 +186,7 @@ mod suppressions;
 mod similar;
 
 pub(crate) use advisories::*;
+pub(crate) use advisory_paths::*;
 pub(crate) use as_of::*;
 pub(crate) use at::*;
 pub(crate) use audit::*;
@@ -4128,6 +4130,45 @@ pub(crate) enum QuerySubcommand {
         #[arg(long)]
         name: Option<String>,
         /// Restrict the surface to one repository in a multi-repo store.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Which transitive `Cargo.lock` packages carry a known advisory, and
+    /// which direct dependency drags each one in.
+    ///
+    /// Walks the `Cargo.lock` named by `--lockfile` from every transitive
+    /// package (neither a workspace/path package nor a direct dependency of
+    /// one) that a LOCAL `RustSec` advisory-database checkout flags back to
+    /// the direct dependencies that pull it in, giving the shortest chain per
+    /// (root, direct dependency). Each row is ranked by whether the code names
+    /// one of those direct dependencies: `via_referenced_dependency` >
+    /// `via_unreferenced_dependency` > `via_undeclared_dependency`. Nothing
+    /// runs cargo and nothing is fetched. Rows are leads, never proof the
+    /// package is compiled for your target or reached. Deterministic for a
+    /// fixed graph, lockfile and database checkout; a clean answer exits 0
+    /// with a `no_affected_transitive_packages` diagnostic.
+    ///
+    /// Documented in `docs/cli/advisory-paths.md`.
+    AdvisoryPaths {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The `Cargo.lock` to walk.
+        #[arg(long)]
+        lockfile: PathBuf,
+        /// Local `RustSec` advisory-db checkout (the directory holding `crates/`).
+        #[arg(long)]
+        advisory_db: PathBuf,
+        /// Only check transitive packages with this exact name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Restrict the graph declarations to one repository in a multi-repo store.
         #[arg(long)]
         repo: Option<String>,
         /// Output format.
@@ -12371,6 +12412,38 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             query_advisories_cmd(
                 &records,
                 &index,
+                &advisory_db,
+                selected.as_deref(),
+                name.as_deref(),
+                format,
+            )
+        }
+        QuerySubcommand::AdvisoryPaths {
+            graph,
+            data_dir,
+            lockfile,
+            advisory_db,
+            name,
+            repo,
+            format,
+        } => {
+            // Read-only lane: `--data-dir` reads a throwaway copy, exactly
+            // like advisories.
+            let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
+                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("provide only one of --graph or --data-dir, not both")
+                }
+                (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
+            };
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            query_advisory_paths_cmd(
+                &records,
+                &index,
+                &lockfile,
                 &advisory_db,
                 selected.as_deref(),
                 name.as_deref(),
