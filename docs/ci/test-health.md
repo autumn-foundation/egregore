@@ -90,7 +90,7 @@ branch failures). The seven single-cell failures, by signature:
 | `capture_proof::version_probe_reads_stub_version` | 1 | `SpawnFailed` | ETXTBSY: a parallel test's fork inherited the stub's write fd | fixed by `bbebece` (spawn retried while `ExecutableFileBusy`); the failing commit predates it |
 | `supersede_write::five_identical_supersede_writes_are_byte_identical` | 1 (trunk, `45ee9d8`) | `producer_started_at` `16:06:32Z` vs `16:06:33Z` inside one test | wall clock: `build_observation_records` stamps the CLI writer's producer from `now` per call; five builds straddled a second | clock pinned in the test (this PR) |
 | `evidence_write::repeated_observation_writes_produce_identical_session_nodes` | 0 on CI | (found by the ticking-clock run below) | same wall-clock stamp on the compared `AgentSession` node | clock pinned; the unpinned builder is checked through `convergence_form` (this PR) |
-| `repair::successful_repair_leaves_daemon_start_working` | 1 (PR #657) | `daemon start failed`, ~10 s | resource contention: `daemon start` used the default port 37383, inside Linux's ephemeral range (32768-60999), so any loopback socket in the parallel suite could hold it | `--port 0` (this PR); the hidden cause is product issue #668 |
+| `repair::successful_repair_leaves_daemon_start_working` | 1 (PR #657) | `daemon start failed`, ~10 s | resource contention: `daemon start` used the default port 37383, inside Linux's ephemeral range (32768-60999), so any loopback socket in the parallel suite could hold it | `--port 0` (this PR); `daemon start` now names the cause at once (#668) |
 
 Controlled-variable runs that locate the last two mechanisms (they replay
 the defect deterministically instead of waiting for a 1-in-100 run):

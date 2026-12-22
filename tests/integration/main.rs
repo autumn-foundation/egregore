@@ -53,6 +53,7 @@ mod criteria_coverage;
 mod cross_file_calls;
 mod cross_file_constructs;
 mod daemon;
+mod daemon_start;
 mod decision_write;
 mod deep_syntax_scan;
 mod dependency_floors;
