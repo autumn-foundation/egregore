@@ -33,8 +33,9 @@
 //!   `protected capture` just printed, and `evidence.jsonl` is supplied, as it
 //!   is the reader's own file.
 //!
-//! The run is unix-only because a recipe may be a shell pipeline; check 3 runs
-//! everywhere.
+//! The run is unix-only because a recipe may be a shell pipeline, and needs the
+//! `embeddings` feature because the skill describes that build (`eg init` has
+//! no `--no-embed` flag without it). Check 3 runs everywhere.
 
 #![allow(missing_docs)]
 // The journey ingests into an embedded store, which needs the embedded adapter.
@@ -114,9 +115,12 @@ fn every_skill_command_pastes_into_the_shell_its_block_names() {
     let unportable: Vec<String> = recipes
         .iter()
         .filter_map(|recipe| {
-            recipe
-                .unportable
-                .map(|why| format!("{}: {} ({why})", recipe.doc, recipe.command))
+            recipe.unportable.map(|why| {
+                format!(
+                    "{} / {}: {} ({why})",
+                    recipe.doc, recipe.section, recipe.command
+                )
+            })
         })
         .collect();
     assert!(
@@ -128,7 +132,7 @@ fn every_skill_command_pastes_into_the_shell_its_block_names() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "embeddings"))]
 mod journey {
     use std::{
         env, fs,
