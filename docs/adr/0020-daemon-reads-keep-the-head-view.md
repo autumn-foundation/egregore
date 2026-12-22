@@ -1,4 +1,4 @@
-# ADR 0018: The Daemon Keeps the Head View and Rebuilds Only What a Verb Names
+# ADR 0020: The Daemon Keeps the Head View and Rebuilds Only What a Verb Names
 
 ## Status
 

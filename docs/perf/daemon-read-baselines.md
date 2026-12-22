@@ -109,7 +109,7 @@ Equivalence sha256, trunk f6adc22 and branch:
 `d90263b732a1f7f59f878bc1a32dfba361d62a2624aa5dea07e8de657ddc770b` (unchanged
 from the first baseline).
 
-## After: head view and partial rebuilds (#638, ADR 0018)
+## After: head view and partial rebuilds (#638, ADR 0020)
 
 The daemon keeps the stored records and their head view per write generation,
 and rebuilds only the records or commits a past-commit request names. Every

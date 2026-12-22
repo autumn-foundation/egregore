@@ -1,4 +1,4 @@
-//! Daemon reads of a `scan-history` store (issue #638, ADR 0018).
+//! Daemon reads of a `scan-history` store (issue #638, ADR 0020).
 //!
 //! The daemon answers current-state verbs from the store's HEAD view and
 //! past-commit verbs from a rebuild of only the records or commits they name.

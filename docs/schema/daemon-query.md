@@ -116,7 +116,7 @@ write lands. The read holds the store read lock, which the write worker takes
 exclusively, only for reading the stored records.
 
 Over a delta-encoded `scan-history` ingest
-([ADR 0018](../adr/0018-daemon-reads-keep-the-head-view.md)):
+([ADR 0020](../adr/0020-daemon-reads-keep-the-head-view.md)):
 
 - a current-state verb answers from the state at HEAD, built once per write
   after the lock is released;

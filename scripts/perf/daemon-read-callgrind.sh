@@ -4,7 +4,7 @@
 # The first `POST /v1/query` request after a write reads the whole store under
 # the shared sink read lock and, over a `scan-history` ingest, rebuilds state
 # from the stored deltas: every commit's before issue #638, HEAD's or the named
-# records' since (ADR 0018). The single write worker takes the same lock
+# records' since (ADR 0020). The single write worker takes the same lock
 # exclusively, so whatever a reader does under the guard is time the writer
 # (and, with a writer queued, every later reader) waits.
 #

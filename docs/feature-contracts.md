@@ -277,6 +277,21 @@ installable observability seam, so the engine's own reason cannot be quoted; and
 there is NO automatic repair — the remedy is a fresh `--data-dir`. See
 `docs/cli/semantic-index-identity.md` and `docs/cli/store-upgrade.md`.
 
+### `eg repair run --records` (#613)
+
+Finds stored records that no longer decode and, under `--confirm`, takes them
+out in one transaction under the store lease. List by default, from a private
+copy. A tombstone with only its producer damaged is rewritten in place of
+retired, so a deletion is never undone. Records of an unknown schema version and
+entities that Egregore did not write are counted and never changed; a damaged
+node with such an edge is kept (`keep_protected_edge`). Rows carry a
+record ID only when it has the form of a known domain, and never a stored value.
+Every decode error names the record's domain, its storage ID and this command.
+HONEST LIMITS: a wrong string that still decodes is not found, and content comes
+back only by ingesting the source again. The cause, a kill between the renames of
+the string table and the graph file, is prevented by ADR 0018. See
+`docs/cli/repair.md`.
+
 ## Runtime logs
 
 ### `eg scan-logs` (#319/#320/#321)
@@ -847,6 +862,11 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 `--at`/`--as-of` where offered (exit 1 `unsupported_combination`); `symbol` discloses the corpus
 per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
 contract is documented once in `docs/cli/corpus-modes.md`.
+
+History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
+commit look absent. A window that leaves out a commit named by `--at`, `--as-of` or a range is
+refused with `commit_outside_history_window`, and a window that holds no stored commit with
+`empty_history_window` (both exit 2, JSON envelope on stdout in every `--format`).
 
 ```powershell
 # Symbol-level cross-domain context
@@ -1740,7 +1760,7 @@ section of `docs/cli/query.md`.
 ### Daemon reads of a history store (#638)
 
 The daemon answers unpinned verbs from the head view of a `scan-history` store
-and never rebuilds every commit (ADR 0018). A plain `symbol_by_name` returns
+and never rebuilds every commit (ADR 0020). A plain `symbol_by_name` returns
 what `eg query symbol` returns: one row per live symbol at HEAD, then deleted
 symbols as `status: "deleted"` rows with the same `deletion` object.
 `params.all_history: true` returns one row per commit (the behavior before

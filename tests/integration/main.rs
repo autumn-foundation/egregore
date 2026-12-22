@@ -258,6 +258,8 @@ mod store_contention;
 mod store_export;
 #[cfg(feature = "embedded-aletheiadb")]
 mod store_write_order;
+#[cfg(feature = "embedded-aletheiadb")]
+mod stored_record_repair;
 mod supersede_write;
 mod symbol_latency;
 mod symbol_metadata;
