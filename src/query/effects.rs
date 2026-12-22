@@ -19,7 +19,8 @@
 //! - a name bound to two different paths in one file is never guessed. Import
 //!   facts are per file, not per module, so such a call, or one with no import
 //!   at all, is counted in `unproven_call_count` when the catalog has an entry
-//!   it could be.
+//!   it could be. So is a bare imported name (`read(..)`) that the function
+//!   may rebind with a parameter or a local.
 //!
 //! One row is one (function, API) pair. The marker is shared by every function
 //! of a file that writes the same callee and is placed at the first call, so
@@ -31,6 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::near_clones::{rust_parser, stored_body};
 use super::panic_reach::{PanicWitnessStep, ReachGraph, is_test_symbol, walk, witness_chain};
 use super::who_imports::{is_segment_prefix, parse_query_path};
 use super::{RepositoryIndex, path_is_under_prefix};
@@ -383,7 +385,8 @@ pub struct EffectsReport {
     /// Rows left out because their function is test code.
     pub test_row_count: usize,
     /// Calls in scope that could be a cataloged API but whose import does not
-    /// prove it: no `use` binds the name, or two bind it differently.
+    /// prove it: no `use` binds the name, two bind it differently, or the
+    /// function may rebind a bare name.
     pub unproven_call_count: usize,
     /// The limit applied.
     pub limit: usize,
@@ -611,6 +614,52 @@ fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Ca
     }
 }
 
+/// Whether something inside a function may rebind `name`, so that `name(..)`
+/// there need not be the imported function.
+///
+/// Conservative: any mention of the name other than as the called function (a
+/// parameter, a `let` or `match` pattern, a nested `fn`, a value) counts, and
+/// so does a body that is missing or does not parse.
+fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
+    let Some(body) = body else { return true };
+    let Some(tree) = rust_parser().and_then(|mut parser| parser.parse(body, None)) else {
+        return true;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return true;
+    }
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            // A macro's tokens bind nothing outside it; a path segment is
+            // not a local.
+            "token_tree" | "scoped_identifier" => continue,
+            "identifier" | "shorthand_field_identifier"
+                if node.utf8_text(body.as_bytes()) == Ok(name) =>
+            {
+                let role = node.parent().and_then(|parent| {
+                    let outermost = parent.parent().is_none_or(|above| above == root);
+                    match parent.kind() {
+                        "call_expression" | "generic_function" => Some("function"),
+                        // A method's own name is not in scope as a bare name.
+                        "function_item" if outermost => Some("name"),
+                        _ => None,
+                    }
+                    .and_then(|field| parent.child_by_field_name(field))
+                });
+                if role != Some(node) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    false
+}
+
 /// One unresolved call: the calling function, the edge, the callee marker.
 struct Call<'a> {
     caller: &'a str,
@@ -705,6 +754,12 @@ pub fn effects(
             unproven += usize::from(path_basis == "full_path" && could_be_cataloged(written));
             continue;
         };
+        // A bare name can be a local variable; the first segment of a path
+        // cannot.
+        if !written.contains("::") && may_be_shadowed(function.body, written) {
+            unproven += 1;
+            continue;
+        }
         if !options.kinds.is_empty() && !options.kinds.contains(&kind) {
             continue;
         }
@@ -805,6 +860,8 @@ struct Function<'a> {
     span: Option<SourceSpan>,
     role: Option<&'static str>,
     is_test: bool,
+    /// The stored source body, when the scan kept one.
+    body: Option<&'a str>,
 }
 
 impl<'a> Function<'a> {
@@ -817,6 +874,7 @@ impl<'a> Function<'a> {
             language: Some(language),
             span,
             role,
+            summary,
             ..
         } = record
         else {
@@ -829,6 +887,7 @@ impl<'a> Function<'a> {
                 span: *span,
                 role: role.map(SymbolRole::as_str),
                 is_test: is_test_symbol(record),
+                body: stored_body(summary),
             })
     }
 }

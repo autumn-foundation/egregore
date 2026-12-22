@@ -344,6 +344,73 @@ fn an_import_that_does_not_prove_std_is_counted_not_claimed() {
 }
 
 #[test]
+fn a_local_name_that_shadows_an_imported_function_is_not_an_effect() {
+    // `use std::fs::read` binds `read` for the file, but a parameter, a `let`,
+    // a pattern, a closure parameter or a nested `fn` of the same name wins
+    // inside a function. `Disk::read` names a method, which shadows nothing.
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        r#"use std::fs::read;
+
+pub struct Disk;
+
+impl Disk {
+    pub fn read(&self) {
+        read("x").ok();
+    }
+}
+
+pub fn direct() {
+    let bytes = read("x");
+    std::fs::read("y").ok();
+    drop(bytes);
+}
+
+pub fn by_param(read: fn(&str)) {
+    read("x");
+}
+
+pub fn by_let() {
+    let read = |_: &str| ();
+    read("x");
+}
+
+pub fn by_pattern(maybe: Option<fn(&str)>) {
+    if let Some(read) = maybe {
+        read("x");
+    }
+}
+
+pub fn by_closure() {
+    let run = |read: fn(&str)| read("x");
+    run(|_| ());
+}
+
+pub fn by_nested_fn() {
+    fn read(_: &str) {}
+    read("x");
+}
+"#,
+    )]);
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    let mut rows: Vec<String> = report
+        .rows
+        .iter()
+        .map(|r| format!("{} {}", r.symbol_name, r.written_callee))
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        ["Disk::read read", "direct read", "direct std::fs::read"]
+    );
+    assert!(
+        report.unproven_call_count >= 4,
+        "the shadowed calls are counted: {}",
+        report.unproven_call_count
+    );
+}
+
+#[test]
 fn a_super_glob_reads_the_parent_modules_imports() {
     // `cmd::run` and `cmd::deep::run` see the root's private `use std::fs`
     // through `use super::*`; `alone` has no glob, so its `fs` is unproven.

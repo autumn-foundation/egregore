@@ -74,7 +74,9 @@ dependency: `--also network=ureq --also clock=chrono::Utc::now`. Those rows say
 Import facts are per file, not per module. When two `use` declarations in one
 file bind the name to different paths, or none binds it, the lane does not
 guess: the call is left out and counted in `unproven_call_count` if the catalog
-has an entry it could be. A large count means the answer has holes. One common
+has an entry it could be. The same goes for a bare imported name (`read(..)`
+after `use std::fs::read`) when the function uses that name for anything but the
+call, such as a parameter or a local that shadows it. A large count means the answer has holes. One common
 cause is a parent module that `eg scan` could not parse (`eg query diagnostics`
 lists those).
 
