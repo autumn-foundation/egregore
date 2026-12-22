@@ -351,6 +351,48 @@ fn a_damaged_node_with_a_protected_edge_is_kept() {
     }
 }
 
+/// An edge's deletion is ordered by write sequence alone, so a tombstone
+/// without a readable one no longer deletes the edge.
+#[test]
+fn a_tombstone_of_an_edge_with_a_damaged_sequence_still_deletes_after_the_repair() {
+    let seqs: [::aletheiadb::PropertyValue; 2] = [7_i64.into(), "some stored text".into()];
+    for seq in seqs {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut sink = store(&temp);
+        let id = "codegraph:v12:edge-tombstone";
+        let mut deletion = tombstone();
+        if let GraphRecord::Tombstone {
+            id: own,
+            deleted_id,
+            ..
+        } = &mut deletion
+        {
+            id.clone_into(own);
+            EDGE.clone_into(deleted_id);
+        }
+        sink.write_record(&deletion).expect("edge is deleted");
+        let damage = ::aletheiadb::PropertyMapBuilder::new()
+            .insert("egregore_seq", seq)
+            .build();
+        let damaged = node_id(&sink, id);
+        sink.db
+            .write(|tx| tx.update_node(damaged, damage))
+            .expect("damage the sequence");
+        drop(sink);
+
+        let report = repair_stored_records(temp.path()).expect("repair runs");
+
+        assert_eq!(
+            report.scan.undecodable[0].action,
+            RecordRepairAction::RewriteTombstone
+        );
+        let mut sink = EmbeddedAletheiaSink::open(temp.path()).expect("store opens");
+        assert!(!read_ids(&sink).contains(&EDGE.to_owned()));
+        sink.write_record(&edge()).expect("edge is written again");
+        assert!(read_ids(&sink).contains(&EDGE.to_owned()));
+    }
+}
+
 /// Only the lookup-index rebuild of an open reads the write sequence.
 #[test]
 fn a_write_sequence_that_blocks_the_open_is_found_and_repaired() {

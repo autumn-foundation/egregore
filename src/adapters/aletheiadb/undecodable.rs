@@ -4,12 +4,14 @@
 
 use std::{collections::BTreeSet, path::Path};
 
-use ::aletheiadb::{EdgeId, Node, NodeId, PropertyValue, api::transaction::WriteOps};
+use ::aletheiadb::{
+    EdgeId, Node, NodeId, PropertyMapBuilder, PropertyValue, api::transaction::WriteOps,
+};
 use serde::Serialize;
 
 use super::{
     AdapterError, AdapterResult, EmbeddedAletheiaSink, acquire_write_lease, classify_store_error,
-    copy_store_for_read, optional_str_property, read_back_error, temporal_read_key_from_properties,
+    copy_store_for_read, read_back_error, temporal_read_key_from_properties,
 };
 use crate::{daemon::IngestDomain, schema_constraints::TOMBSTONE_LABEL};
 
@@ -41,8 +43,9 @@ pub enum UndecodableReason {
 pub enum RecordRepairAction {
     /// Delete the stored version. Ingesting its source again restores it.
     Retire,
-    /// Drop the tombstone's damaged producer and write sequence and keep the
-    /// rest in place, so what it deleted stays deleted.
+    /// Drop the tombstone's producer, give a damaged write sequence the newest
+    /// value in the store, and keep the rest in place, so what it deleted
+    /// stays deleted.
     RewriteTombstone,
     /// Nothing: an edge that this repair must not change (of a newer build, or
     /// not written by Egregore) ends at the node, and would go away with it.
@@ -283,7 +286,7 @@ impl EmbeddedAletheiaSink {
                         return Ok(false);
                     }
                     self.read_edge_record_internal(record_id, edge_id)?;
-                    write_seq_is_text(record_id, edge.get_property("egregore_seq"))?;
+                    check_write_seq(record_id, edge.get_property("egregore_seq"))?;
                     Ok(true)
                 },
             );
@@ -340,8 +343,25 @@ impl EmbeddedAletheiaSink {
             temporal_read_key_from_properties(record_id, |key| node.get_property(key))?;
             self.read_node_record_internal(record_id, node_id)?;
         }
-        write_seq_is_text(record_id, node.get_property("egregore_seq"))?;
+        check_write_seq(record_id, node.get_property("egregore_seq"))?;
         Ok(true)
+    }
+
+    /// The highest readable write sequence in the store. A tombstone that gets
+    /// it is older than no stored write, so it deletes its target.
+    fn newest_write_seq(&self) -> AdapterResult<u64> {
+        let unreadable =
+            |error: ::aletheiadb::core::Error| read_back_error("embedded-store", error.to_string());
+        let mut newest = 0;
+        for node_id in self.view_node_ids() {
+            let node = self.view_node(node_id).map_err(unreadable)?;
+            newest = newest.max(write_seq(node.get_property("egregore_seq")).unwrap_or(0));
+            for edge_id in self.view_outgoing_edges(node_id) {
+                let edge = self.view_edge(edge_id).map_err(unreadable)?;
+                newest = newest.max(write_seq(edge.get_property("egregore_seq")).unwrap_or(0));
+            }
+        }
+        Ok(newest)
     }
 
     fn retire_undecodable(&self, scan: &StoredRecordScan) -> AdapterResult<()> {
@@ -380,10 +400,15 @@ impl EmbeddedAletheiaSink {
             let node = self
                 .view_node(node_id)
                 .map_err(|error| read_back_error("embedded-store", error.to_string()))?;
-            if write_seq_is_text("", node.get_property("egregore_seq")).is_err() {
+            if check_write_seq("", node.get_property("egregore_seq")).is_err() {
                 damaged_seqs.insert(node_id);
             }
         }
+        let newest_seq = if damaged_seqs.is_empty() {
+            String::new()
+        } else {
+            self.newest_write_seq()?.to_string()
+        };
         self.db
             .write(|tx| {
                 for edge_id in loose_edges {
@@ -395,7 +420,10 @@ impl EmbeddedAletheiaSink {
                 for node_id in rewrites {
                     tx.remove_node_property(node_id, "producer_json")?;
                     if damaged_seqs.contains(&node_id) {
-                        tx.remove_node_property(node_id, "egregore_seq")?;
+                        let newest = PropertyMapBuilder::new()
+                            .insert("egregore_seq", newest_seq.as_str())
+                            .build();
+                        tx.update_node(node_id, newest)?;
                     }
                 }
                 Ok(())
@@ -407,8 +435,7 @@ impl EmbeddedAletheiaSink {
 }
 
 /// Whether the tombstone still says what it deleted, and when, so that
-/// dropping its producer and write sequence makes it readable. Without the
-/// sequence, readers order it by its storage ID.
+/// a rewrite of its producer and write sequence makes it readable.
 fn deletes_without_producer(node: &Node) -> bool {
     let is_record_id = |key| text(node, key).and_then(known_record_id).is_some();
     is_record_id("codegraph_id")
@@ -421,10 +448,19 @@ fn deletes_without_producer(node: &Node) -> bool {
             .is_some_and(|version| u32::try_from(version).is_ok())
 }
 
-/// Fails as the lookup-index rebuild of an open does. No record read looks at
-/// the write sequence, so a scan of those alone would call the record readable.
-fn write_seq_is_text(record_id: &str, value: Option<&PropertyValue>) -> AdapterResult<()> {
-    optional_str_property(record_id, "egregore_seq", value).map(|_| ())
+/// Fails on a write sequence that no Egregore build writes. An open fails on
+/// one that is not text, and reads one that is not a number as absent, which
+/// brings back an edge that a tombstone deleted. No record read looks at it.
+fn check_write_seq(record_id: &str, value: Option<&PropertyValue>) -> AdapterResult<()> {
+    if value.is_none() || write_seq(value).is_some() {
+        Ok(())
+    } else {
+        Err(read_back_error(record_id, "egregore_seq invalid"))
+    }
+}
+
+fn write_seq(value: Option<&PropertyValue>) -> Option<u64> {
+    value?.as_str()?.parse().ok()
 }
 
 fn text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
