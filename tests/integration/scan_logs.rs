@@ -1752,8 +1752,8 @@ fn log_outside_the_repo_stores_its_file_name_and_never_its_host_path() {
     let temp = tempfile::tempdir().expect("temp dir");
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
-    // Timestamped lines only: a line without one is dated by the scan's clock,
-    // which is part of its event ID, so two scans a second apart would differ.
+    // Only timestamped lines: an event without one takes the scan's clock, so
+    // its IDs change when the two scans fall in different seconds.
     let log: String = plain_log()
         .split_inclusive('\n')
         .filter(|line| line.starts_with("2026-"))
@@ -1764,6 +1764,8 @@ fn log_outside_the_repo_stores_its_file_name_and_never_its_host_path() {
             let host = temp.path().join(user);
             fs::create_dir_all(host.join("logs")).expect("log dir");
             fs::write(host.join("logs/app.log"), &log).expect("log");
+            // The scans must not depend on running in the same second.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
             let scan = scan_outside_log(&host, &repo);
             for text in [&scan.0, &scan.1] {
                 assert!(!text.contains(user), "host directory {user} leaked");
