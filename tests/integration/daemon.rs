@@ -1580,7 +1580,8 @@ fn share_repeated_ids(graph: &str) -> String {
         );
         record["id"] = first_ids.entry(key).or_insert(id).clone().into();
     }
-    records.iter().map(|record| format!("{record}\n")).collect()
+    let lines: Vec<String> = records.iter().map(ToString::to_string).collect();
+    lines.join("\n") + "\n"
 }
 
 /// The lines of `graph` whose ID another line repeats, and that ID.
