@@ -295,7 +295,9 @@ instants preserved at full sub-second precision — fixed-width nanoseconds, so 
 whole-second commit endpoint counts a `12:30:00.900` occurrence as after
 `12:30:00`, not on the boundary; `len == occurrence_count`). Both are `#[serde(default)]` so legacy
 `log:v2:` records still deserialize. Raw log text never enters the graph;
-excerpts are `template-v1`-normalized, redacted, and bounded. Deterministic
+excerpts are `template-v1`-normalized, redacted, and bounded. A log outside
+`--repo-path` is recorded as `<PATH>/<file name>`, never its host directory, so its
+IDs do not depend on where it lives (issue #604). Deterministic
 and byte-stable; CRLF and LF checkouts yield identical IDs. Unrecognized
 (binary/non-UTF-8) input exits 1 with a machine-readable diagnostic and no partial
 output. Add `--protected-raw-artifacts --protected-store <dir> --producer <id>`
