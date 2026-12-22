@@ -25,7 +25,8 @@ eg scan-logs <LOG_PATH> --repo-path <REPO> --out <OUT.jsonl> [--repo-id-override
              [--protected-raw-artifacts --protected-store <DIR> --producer <ID> [--captured-at <RFC3339>]]
 ```
 
-- `<LOG_PATH>` — the log file to scan.
+- `<LOG_PATH>` — the log file to scan. It may live outside `--repo-path`; see
+  [Logs outside the repository](#logs-outside-the-repository-issue-604).
 - `--repo-path <REPO>` — repository root for repository attribution.
 - `--out <OUT.jsonl>` — output JSONL path.
 - `--repo-id-override <ID>` — force the repository identity (fixture-stable tests).
@@ -74,6 +75,25 @@ eg inspect --data-dir .egregore   # log records appear under "Runtime Observatio
 | `--protected-raw-artifacts` set without `--protected-store` or `--producer` | `1` | `{"ok":false,"error":{"code":"missing_field",...}}` on stderr |
 | Protected-capture store I/O failure (issue #321) | `3` | `{"ok":false,"error":{"code":"store_io_error",...}}` on stderr, **no partial manifest** |
 | The log file cannot be read | non-zero | Error on stderr |
+
+### Logs outside the repository (issue #604)
+
+A log under `--repo-path` is recorded by its repo-relative path
+(`logs/app.log`). A log anywhere else (`/var/log/…`, `~/logs/…`) is recorded as
+`<PATH>/<file name>`, for example `<PATH>/app.log`: the `<PATH>` token says that
+the directory was withheld, so no host directory or username enters the graph or
+the protected handle. The file name itself is kept as is.
+
+Symlinks are resolved first, so an in-repo link to a log elsewhere is recorded
+as `<PATH>/<target file name>`. The same bytes under the same name give the same
+`LogSource`, bucket and event IDs from any outside directory, so moving the log
+or scanning it as another user does not split its counts. Two outside logs with
+the same name and different content stay separate, because the content hash is
+part of the identity.
+
+Records of outside logs written before this fix still hold the host path, and a
+re-scan mints a new `LogSource` beside them. Re-scan into a fresh `--data-dir`
+(or a new `--graph` file) to drop the old path and avoid counting the log twice.
 
 ### Format detection
 
