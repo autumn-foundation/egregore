@@ -71,6 +71,51 @@ impl ScanCoverageTally {
     }
 }
 
+/// The canonical form of `repo_root`, or `repo_root` itself when it cannot be
+/// resolved (a containment check then fails closed on any resolved path).
+fn canonical_root(repo_root: &Path) -> PathBuf {
+    repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf())
+}
+
+/// Whether `path`, with every symlink on it resolved, names a location inside
+/// `repo_root`.
+///
+/// A repository's content is attacker-controlled: a committed symlink (which
+/// `git clone` checks out as a symlink) or a shipped working tree whose
+/// directory is a symlink can point a read at any file of the operator's
+/// machine. Every read of a file the scan finds BY NAME goes through this
+/// check, so no fact of a file outside the repository reaches the graph.
+///
+/// # Errors
+///
+/// Returns the I/O error of resolving `path`; a missing file keeps its
+/// [`std::io::ErrorKind::NotFound`], so callers can still tell "absent" from
+/// "present but refused".
+pub fn resolves_within_repo(repo_root: &Path, path: &Path) -> std::io::Result<bool> {
+    let resolved = path.canonicalize()?;
+    Ok(resolved.starts_with(canonical_root(repo_root)))
+}
+
+/// Reads a file the scan found by name inside `repo_root`, refusing one that
+/// resolves outside it ([`resolves_within_repo`]).
+///
+/// # Errors
+///
+/// Returns [`std::io::ErrorKind::NotFound`] when the file is absent,
+/// [`std::io::ErrorKind::PermissionDenied`] when it resolves outside the
+/// repository, and any other read error unchanged.
+pub fn read_repo_file(repo_root: &Path, path: &Path) -> std::io::Result<String> {
+    if !resolves_within_repo(repo_root, path)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resolves outside the repository",
+        ));
+    }
+    std::fs::read_to_string(path)
+}
+
 /// Discovers supported source files (Rust, Python, TypeScript, Go) under a repository root.
 ///
 /// # Errors
@@ -138,9 +183,29 @@ fn discover_files_matching_in_scope(
             // sentinel, so the ancestor scan below stats each directory at most
             // once across the whole tracked-file list (issue #404).
             let mut nested_git_cache = std::collections::HashMap::new();
+            // Per parent directory: does it resolve inside the repository?
+            // The index can list `vendor/lib.rs` while the working tree's
+            // `vendor` is a symlink out of it (a shipped checkout); Git never
+            // tracks a path beneath a symlink, so such a path is skipped like
+            // a symlinked file, and nothing outside the repository is read.
+            let root = canonical_root(repo_root);
+            let mut parent_inside: std::collections::HashMap<PathBuf, bool> =
+                std::collections::HashMap::new();
             for path in tracked {
                 let is_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
                 if !is_file {
+                    continue;
+                }
+                let inside = path.parent().is_some_and(|parent| {
+                    *parent_inside
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(|| {
+                            parent
+                                .canonicalize()
+                                .is_ok_and(|resolved| resolved.starts_with(&root))
+                        })
+                });
+                if !inside {
                     continue;
                 }
                 let Ok(rel) = repo_relative_path(repo_root, &path) else {
@@ -559,4 +624,61 @@ fn git_check_ignored(repo_root: &Path, rels: &[PathBuf]) -> Option<HashSet<PathB
         ignored.insert(path.components().collect());
     }
     Some(ignored)
+}
+
+#[cfg(all(test, unix))]
+mod containment_tests {
+    use super::{read_repo_file, resolves_within_repo};
+
+    #[test]
+    fn a_plain_file_and_an_inner_symlink_stay_inside() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("a")).expect("mkdir");
+        std::fs::write(repo.join("a/Cargo.lock"), "inside").expect("write");
+        std::os::unix::fs::symlink("a/Cargo.lock", repo.join("Cargo.lock")).expect("symlink");
+        assert!(resolves_within_repo(&repo, &repo.join("a/Cargo.lock")).expect("resolve"));
+        assert_eq!(
+            read_repo_file(&repo, &repo.join("Cargo.lock")).expect("read"),
+            "inside"
+        );
+    }
+
+    #[test]
+    fn a_link_out_is_refused_and_a_missing_file_stays_not_found() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(temp.path().join("secret"), "outside").expect("write");
+        std::os::unix::fs::symlink("../secret", repo.join("Cargo.lock")).expect("symlink");
+        // `repo-evil` shares the prefix `repo` but is a sibling, not a child.
+        std::fs::create_dir_all(temp.path().join("repo-evil")).expect("mkdir sibling");
+        std::fs::write(temp.path().join("repo-evil/x"), "sibling").expect("write");
+        std::os::unix::fs::symlink("../repo-evil/x", repo.join("x")).expect("symlink");
+
+        assert!(!resolves_within_repo(&repo, &repo.join("Cargo.lock")).expect("resolve"));
+        assert!(!resolves_within_repo(&repo, &repo.join("x")).expect("resolve"));
+        assert_eq!(
+            read_repo_file(&repo, &repo.join("Cargo.lock"))
+                .expect_err("refused")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_repo_file(&repo, &repo.join("absent"))
+                .expect_err("absent")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_relative_root_resolves_like_an_absolute_one() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("sub")).expect("mkdir");
+        std::fs::write(repo.join("sub/f"), "x").expect("write");
+        let dotted = repo.join("sub").join("..");
+        assert!(resolves_within_repo(&dotted, &repo.join("sub/f")).expect("resolve"));
+    }
 }

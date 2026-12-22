@@ -89,6 +89,14 @@ impl LockPackage {
     pub const fn is_root(&self) -> bool {
         self.source.is_none()
     }
+
+    /// `true` when a dependency entry's `source` names this package's source.
+    /// Cargo writes a git entry without the `#<commit>` the package carries.
+    fn has_entry_source(&self, entry: &str) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| s == entry || s.split_once('#').is_some_and(|(url, _)| url == entry))
+    }
 }
 
 /// A parsed `Cargo.lock`: packages sorted by (name, version, source) and
@@ -163,18 +171,20 @@ impl LockGraph {
             let mut targets: Vec<usize> = Vec::new();
             for entry in dependencies {
                 let (name, version, source) = split_dependency_entry(entry);
-                let candidates: Vec<usize> = by_name
+                let mut candidates: Vec<usize> = by_name
                     .get(name)
                     .map(|c| {
                         c.iter()
                             .copied()
                             .filter(|&i| version.is_none_or(|v| packages[i].version == v))
-                            .filter(|&i| {
-                                source.is_none_or(|s| packages[i].source.as_deref() == Some(s))
-                            })
+                            .filter(|&i| source.is_none_or(|s| packages[i].has_entry_source(s)))
                             .collect()
                     })
                     .unwrap_or_default();
+                // Cargo omits the source of a same-version twin only for a path package.
+                if candidates.len() > 1 && version.is_some() && source.is_none() {
+                    candidates.retain(|&i| packages[i].is_root());
+                }
                 if let [only] = candidates.as_slice() {
                     targets.push(*only);
                 } else {
