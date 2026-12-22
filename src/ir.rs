@@ -921,7 +921,8 @@ pub struct SpanBucketPayload {
 /// and producer are non-identity.
 #[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LogSourcePayload {
-    /// Repository-relative path of the captured log file.
+    /// Repository-relative path of the captured log file, or
+    /// `<PATH>/<file name>` for a log outside the repository (issue #604).
     pub source_relative_path: String,
     /// Detected source format: `plain-v1` or `jsonl-v1`.
     pub source_format_version: String,

@@ -43,7 +43,7 @@ correctness.
 
 | Kind | One-line definition |
 |------|---------------------|
-| `LogSource` | One captured log file: its repo-relative path, format, artifact hash, and total line count. |
+| `LogSource` | One captured log file: its repo-relative path (`<PATH>/<file name>` for a log outside the repository), format, artifact hash, and total line count. |
 | `ErrorSignature` | A deduplicated error fingerprint — one per distinct `template-v1` normalization — with severity, redacted template excerpt, and total occurrence count. |
 | `LogEvent` | A bounded exemplar occurrence of a signature (capped, see below). |
 | `LogOccurrenceBucket` | An hourly occurrence count for a signature. |
@@ -266,7 +266,11 @@ recognized external-toolchain anchor such as `/rustc/` or `/registry/`) so no
 absolute host path or username enters the graph. Any other frame path (an
 absolute path outside the scanned root, a drive path, a `..` escape, a `~user`
 home) is stored as the template-v1 token `<PATH>`; the frame keeps its index,
-module and line and resolves `unresolved`. A record whose excerpt carries
+module and line and resolves `unresolved`. A `LogSource` for a log file outside
+`--repo-path` stores `<PATH>/<file name>` as its path (issue #604), never the
+host directory; that value is also its identity input. `LOG_SCHEMA_VERSION`
+stays 3: the record shape and in-repo IDs do not change, and only the IDs of
+outside logs do. A record whose excerpt carries
 a `<REDACTED:…>` marker sets `redaction_policy_version`. Excerpts and frame
 text are bounded to 200 characters. Output carries only IDs, hashes,
 severities, counts, paths, bucket boundaries, frames, and markers — never raw
