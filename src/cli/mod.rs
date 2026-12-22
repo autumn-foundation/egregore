@@ -9769,6 +9769,13 @@ fn run_query(
     select_history_read(read);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
+        && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()
+    {
+        println!("{}", refused.envelope());
+        eprintln!("{refused}");
+        std::process::exit(2);
+    }
+    if let Err(error) = &result
         && let Some(over) = error.downcast_ref::<HistoryReadOverBudget>()
     {
         let envelope = serde_json::json!({

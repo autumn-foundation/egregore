@@ -557,59 +557,90 @@ struct Chains {
     missing_owners: bool,
 }
 
+/// The delta-marked `Commit` nodes of a graph ([`collect_chain_nodes`]).
+struct ChainNodes {
+    nodes: Vec<ChainNode>,
+    /// `(repository, sha)` → index into `nodes`.
+    by_key: BTreeMap<(String, String), usize>,
+    /// The repository of each `Commit` node that carries no delta marker
+    /// (empty when none owns it).
+    unmarked_owners: HashSet<String>,
+}
+
+/// One [`ChainNode`] per delta-marked commit of `records`; `None` when no
+/// `Commit` node carries a delta marker.
+fn collect_chain_nodes<R: ChainRecord>(records: &[R]) -> Option<ChainNodes> {
+    if !records.iter().any(|record| record.marker().is_some()) {
+        return None;
+    }
+    // Commit node ID → owning repository, from `Repository CONTAINS
+    // Commit` edges.
+    let commit_ids: HashSet<&str> = records
+        .iter()
+        .filter(|record| record.is_commit_node())
+        .map(ChainRecord::chain_id)
+        .collect();
+    let mut repository_of_commit: HashMap<&str, &str> = HashMap::new();
+    for record in records {
+        if let Some((source, target)) = record.contains_edge()
+            && commit_ids.contains(target)
+        {
+            repository_of_commit.insert(target, source);
+        }
+    }
+
+    // One node per (repository, sha); a later marker wins, as a later
+    // write does in a store.
+    let mut by_key: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut nodes: Vec<ChainNode> = Vec::new();
+    for record in records {
+        let Some((delta, temporal)) = record.marker() else {
+            continue;
+        };
+        let repository = repository_of_commit
+            .get(record.chain_id())
+            .copied()
+            .unwrap_or_default()
+            .to_owned();
+        let node = ChainNode {
+            repository: repository.clone(),
+            sha: temporal.git_commit.clone(),
+            base: delta.base_commit.clone(),
+            retired: delta.retired.clone(),
+            temporal: temporal.clone(),
+        };
+        match by_key.entry((repository, temporal.git_commit.clone())) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(nodes.len());
+                nodes.push(node);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                nodes[*entry.get()] = node;
+            }
+        }
+    }
+    let marked: HashSet<&str> = records
+        .iter()
+        .filter(|record| record.marker().is_some())
+        .map(ChainRecord::chain_id)
+        .collect();
+    let unmarked_owners = commit_ids
+        .difference(&marked)
+        .map(|id| repository_of_commit.get(id).copied().unwrap_or_default())
+        .map(str::to_owned)
+        .collect();
+    Some(ChainNodes {
+        nodes,
+        by_key,
+        unmarked_owners,
+    })
+}
+
 impl Chains {
     /// Finds the delta chains of `records`; `None` when no `Commit` node
     /// carries a delta marker.
     fn build<R: ChainRecord>(records: &[R]) -> Option<Self> {
-        if !records.iter().any(|record| record.marker().is_some()) {
-            return None;
-        }
-        // Commit node ID → owning repository, from `Repository CONTAINS
-        // Commit` edges.
-        let commit_ids: HashSet<&str> = records
-            .iter()
-            .filter(|record| record.is_commit_node())
-            .map(ChainRecord::chain_id)
-            .collect();
-        let mut repository_of_commit: HashMap<&str, &str> = HashMap::new();
-        for record in records {
-            if let Some((source, target)) = record.contains_edge()
-                && commit_ids.contains(target)
-            {
-                repository_of_commit.insert(target, source);
-            }
-        }
-
-        // One node per (repository, sha); a later marker wins, as a later
-        // write does in a store.
-        let mut by_key: BTreeMap<(String, String), usize> = BTreeMap::new();
-        let mut nodes: Vec<ChainNode> = Vec::new();
-        for record in records {
-            let Some((delta, temporal)) = record.marker() else {
-                continue;
-            };
-            let repository = repository_of_commit
-                .get(record.chain_id())
-                .copied()
-                .unwrap_or_default()
-                .to_owned();
-            let node = ChainNode {
-                repository: repository.clone(),
-                sha: temporal.git_commit.clone(),
-                base: delta.base_commit.clone(),
-                retired: delta.retired.clone(),
-                temporal: temporal.clone(),
-            };
-            match by_key.entry((repository, temporal.git_commit.clone())) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(nodes.len());
-                    nodes.push(node);
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    nodes[*entry.get()] = node;
-                }
-            }
-        }
+        let ChainNodes { nodes, by_key, .. } = collect_chain_nodes(records)?;
         let parent: Vec<Option<usize>> = nodes
             .iter()
             .enumerate()
@@ -1238,6 +1269,17 @@ impl HistoryReadPlanner {
 }
 
 impl HistoryReadPlanner {
+    /// [`window_gap`] over the records pushed so far.
+    #[must_use]
+    pub fn window_gap(
+        &self,
+        window: &CommitFilter,
+        selector: Option<&CommitSelector>,
+        repository: Option<&str>,
+    ) -> Option<WindowGap> {
+        window::gap(&self.stubs, window, selector, repository)
+    }
+
     /// Which stored records make up the full state of `repository_id` at
     /// `tip_sha`, for a resume that streams its frontier (issue #651).
     ///
@@ -1447,6 +1489,20 @@ pub fn planned_emission(records: &[GraphRecord], view: &HistoryView) -> usize {
         temporals: Vec::new(),
     }
     .emitted()
+}
+
+/// What `window` leaves out of `records` that a query naming `selector` needs.
+///
+/// `repository` (a `Repository` record ID) limits the check to one
+/// repository. `None` when the window can answer the query.
+#[must_use]
+pub fn window_gap(
+    records: &[GraphRecord],
+    window: &CommitFilter,
+    selector: Option<&CommitSelector>,
+    repository: Option<&str>,
+) -> Option<WindowGap> {
+    window::gap(records, window, selector, repository)
 }
 
 /// The `git_commit` of the placeholder [`TemporalMetadata`] a record is
@@ -2179,7 +2235,9 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
 
 mod window;
 
-pub use window::{CommitFilter, HistoryWindow, RecordClasses, RecordKind, unix_seconds};
+pub use window::{
+    CommitFilter, CommitSelector, HistoryWindow, RecordClasses, RecordKind, WindowGap, unix_seconds,
+};
 
 #[cfg(test)]
 mod tests;
