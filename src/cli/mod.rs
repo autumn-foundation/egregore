@@ -61,6 +61,7 @@ mod doc_command_drift;
 mod doctor;
 mod drift;
 mod drift_reach;
+mod effects;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -219,6 +220,7 @@ pub(crate) use diagnostics::*;
 pub(crate) use doctor::*;
 pub(crate) use drift::*;
 pub(crate) use drift_reach::*;
+pub(crate) use effects::*;
 pub(crate) use error_context::*;
 pub(crate) use error_owners::*;
 pub(crate) use eval::*;
@@ -2577,6 +2579,65 @@ pub(crate) enum QuerySubcommand {
         /// Read the union of every commit snapshot.
         #[arg(long)]
         all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List the Rust functions that touch the world outside the process: they
+    /// start a child process, open a socket, write or read files, use the
+    /// environment, read a clock or exit. Each call is matched against a closed
+    /// catalog of `std` entry points (and their `tokio` / `async_std` twins)
+    /// after reading through the file's `use` declarations, so
+    /// `clap::Command::new` is never mistaken for a child process.
+    ///
+    /// `--from <function>` keeps only what that function reaches through the
+    /// call graph, with a witness call chain per row. HEAD-anchored over a
+    /// scan-history store. Rows are leads, never proof. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/effects.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, malformed `--also`, or a
+    /// `--from` name that several functions share; 2 typed absence: no Rust
+    /// function in scope (`no_rust_functions`), `--under` matches none
+    /// (`scope_not_found`), `--from` names none (`no_match`), or no function
+    /// in scope has a matching effect (`no_effects`).
+    Effects {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict functions to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Effect kinds to report, comma-separated (default: all).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        kind: Vec<EffectKindArg>,
+        /// Treat every call at or below PATH as effect KIND, for a dependency
+        /// the catalog does not know: `--also network=ureq`. Repeatable.
+        #[arg(long, value_name = "KIND=PATH")]
+        also: Vec<String>,
+        /// Keep only functions under this repo-relative path prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Keep only effects reached from this function: an exact qualified
+        /// name or a record ID.
+        #[arg(long)]
+        from: Option<String>,
+        /// Hop bound of the --from walk (default 12, max 32); 0 reads only the
+        /// function's own body.
+        #[arg(long, requires = "from")]
+        max_depth: Option<usize>,
+        /// Let the --from walk follow `ambiguous` call edges (every same-named
+        /// candidate). Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long, requires = "from")]
+        include_ambiguous: bool,
+        /// Report test code as well.
+        #[arg(long)]
+        include_tests: bool,
+        /// Maximum rows returned (default 200, max 5000).
+        #[arg(long, default_value_t = query::EFFECTS_DEFAULT_LIMIT)]
+        limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -9739,7 +9800,8 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::DeadCode { .. }
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
-        | Q::BlindSpots { .. } => true,
+        | Q::BlindSpots { .. }
+        | Q::Effects { .. } => true,
         _ => false,
     }
 }
@@ -10783,6 +10845,44 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 dependents_per_row,
             };
             query_load_bearing_cmd(&records, &index, &options, at_head, all_history, format)
+        }
+        QuerySubcommand::Effects {
+            graph,
+            data_dir,
+            repo,
+            kind,
+            also,
+            under,
+            from,
+            max_depth,
+            include_ambiguous,
+            include_tests,
+            limit,
+            format,
+        } => {
+            let kinds: Vec<query::EffectKind> = kind.into_iter().map(Into::into).collect();
+            let also = parse_effect_rules(&also);
+            let max_depth = max_depth.unwrap_or(query::EFFECTS_DEFAULT_MAX_DEPTH);
+            check_bound("--limit", limit, 1, query::EFFECTS_MAX_LIMIT);
+            check_bound("--max-depth", max_depth, 0, query::EFFECTS_MAX_DEPTH);
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::EffectsOptions {
+                repo: selected.as_deref(),
+                kinds: &kinds,
+                also: &also,
+                under: under.as_deref(),
+                from: from.as_deref(),
+                max_depth,
+                include_ambiguous,
+                include_tests,
+                limit,
+            };
+            query_effects_cmd(&records, &index, &options, format)
         }
         QuerySubcommand::Stability {
             graph,
