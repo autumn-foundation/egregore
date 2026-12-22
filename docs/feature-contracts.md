@@ -484,8 +484,11 @@ the in-memory resume passed 6,986 MiB before it finished parsing. A frontier of 
 repositories, one whose chains share a commit SHA, or one written with `--raw-literals`
 that the run redacts resumes in memory (`StreamedResume::InMemory`). Pinned by
 `tests/integration/history_streamed_resume.rs` and the stub-state tests in
-`src/history_delta/tests.rs`. Honest limit: `eg refresh`'s history catch-up still resumes in
-memory.
+`src/history_delta/tests.rs`. The history catch-up of `eg refresh` streams its frontier the
+same way, with the same three in-memory cases, which it names on stderr. A cold-cache
+refresh (the first after `eg init`) finds the records to retire in the store as stored,
+without rebuilding every commit: 13,569 MiB to 3,387 MiB on a 60-commit slice of this
+repository.
 
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 
