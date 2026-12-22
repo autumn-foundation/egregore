@@ -29,6 +29,8 @@
 //! - commands that need the embedding model (`pip`, `python`, and anything on
 //!   the `.egregore-semantic` store) are logged as `skipped`: the model is a
 //!   network download and this harness runs offline;
+//! - steps the documents mark optional are skipped, as a reader without the
+//!   model would, so no later recipe can lean on them unnoticed;
 //! - `<sha>` becomes the fixture's previous commit, `<hex>` the handle that
 //!   `protected capture` just printed, and `evidence.jsonl` is supplied, as it
 //!   is the reader's own file.
@@ -50,6 +52,13 @@ struct Recipe {
     doc: &'static str,
     section: String,
     command: String,
+    /// Under a `###` heading marked "optional", so later recipes cannot rely
+    /// on it.
+    #[cfg_attr(
+        not(all(unix, feature = "embeddings")),
+        expect(dead_code, reason = "only the journey reads it")
+    )]
+    optional: bool,
     /// Why the block's own shell cannot run the command, if it cannot.
     unportable: Option<&'static str>,
 }
@@ -59,6 +68,7 @@ fn recipes() -> Vec<Recipe> {
     let mut recipes: Vec<Recipe> = Vec::new();
     for (doc, text) in DOCS {
         let mut section = String::new();
+        let mut optional = false;
         let mut in_block = false;
         let mut joining = false;
         for line in text.lines() {
@@ -67,6 +77,9 @@ fn recipes() -> Vec<Recipe> {
                 joining = false;
             } else if let Some(heading) = line.strip_prefix("## ") {
                 heading.clone_into(&mut section);
+                optional = false;
+            } else if let Some(heading) = line.strip_prefix("### ") {
+                optional = heading.contains("optional");
             } else if in_block {
                 let line = strip_comment(line).trim();
                 if line.is_empty() {
@@ -83,6 +96,7 @@ fn recipes() -> Vec<Recipe> {
                         doc,
                         section: section.clone(),
                         command: body.to_owned(),
+                        optional,
                         unportable: None,
                     });
                 }
@@ -357,6 +371,7 @@ mod journey {
             doc,
             section,
             command,
+            optional,
             ..
         } in recipes()
         {
@@ -364,8 +379,13 @@ mod journey {
                 commit_a_rename(&repo);
                 renamed = true;
             }
-            if needs_model(&command) {
-                eprintln!("onramp skill {doc} / {section}: {command} -> skipped (needs the model)");
+            if optional || needs_model(&command) {
+                let why = if optional {
+                    "optional step"
+                } else {
+                    "needs the model"
+                };
+                eprintln!("onramp skill {doc} / {section}: {command} -> skipped ({why})");
                 continue;
             }
             let runnable = command

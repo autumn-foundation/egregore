@@ -63,6 +63,7 @@ egregore query churn --data-dir .egregore --limit 10 --format text
 egregore query symbol daemon::handle_query --data-dir .egregore --at <sha>
 
 # Query directly from JSONL (no store required)
+egregore scan . --out graph.jsonl
 egregore query symbol scan_repository --graph graph.jsonl
 ```
 
