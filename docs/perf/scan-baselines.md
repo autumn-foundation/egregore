@@ -617,3 +617,34 @@ TypeScript, Python and Go sources, rooted at every node.
 allocated beyond its cursor). A native `eg scan` of this repository (Rust,
 Python, Go and TypeScript, 640,082 records) gives the same masked digest
 before and after.
+
+## `eg scan`: baseline before sharing one call resolution per scan (2026-12-22)
+
+Trunk `dfff906`, same harness, release `eg` built with
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`.
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep (Rust) | 47,427 | 6,968,682,939 | 3,019,972 | 1,666,682,811 | 445,522,893 | `eb2a7daf…b937` |
+| serde_json (Rust) | 11,864 | 2,572,179,042 | 1,190,261 | 484,387,477 | 116,380,774 | `48f5b000…bfbc2` |
+| caddy (Go) | 25,114 | 6,880,335,015 | 2,315,151 | 1,032,679,766 | 247,919,851 | `229754c0…6abf` |
+| zod (TypeScript) | 27,355 | 7,597,332,742 | 2,871,263 | 1,143,172,827 | 261,169,312 | `0e7351f8…ea5a` |
+
+A scan resolves every call site of the tree twice. `cross_file_call_records`
+builds the repo-wide `DefinitionIndex`, resolves each file and merges the
+per-file maps, then drops the merged same-file statuses;
+`label_same_file_call_resolutions` rebuilds the same index from the same facts
+and resolves and merges every file again to get exactly those statuses.
+Separately, `apply_crate_root_remap` clones every file's facts on each of the
+passes that need auxiliary-helper roots, including the CONSTRUCTS and route
+passes, which are handed facts the call pass has already remapped.
+
+| Share of the scan | ripgrep | serde_json |
+|---|---|---|
+| `label_same_file_call_resolutions`, Ir (inclusive) | 385,953,147 (5.54%) | 73,033,262 (2.84%) |
+| `label_same_file_call_resolutions`, allocs | 323,478 (10.71%) | 85,834 (7.21%) |
+| `apply_crate_root_remap`, Ir (inclusive) | 0 (no helper to remap) | 60,158,196 (2.34%) |
+| `apply_crate_root_remap`, allocs | 0 | 225,905 (18.98%) |
+
+caddy and zod record no Rust call facts, so neither pass runs there; they are
+the controls.
