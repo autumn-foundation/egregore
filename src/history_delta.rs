@@ -1275,9 +1275,10 @@ impl HistoryReadPlanner {
         &self,
         window: &CommitFilter,
         selector: Option<&CommitSelector>,
+        targeted: bool,
         repository: Option<&str>,
     ) -> Option<WindowGap> {
-        window::gap(&self.stubs, window, selector, repository)
+        window::gap(&self.stubs, window, selector, targeted, repository)
     }
 
     /// Which stored records make up the full state of `repository_id` at
@@ -1493,6 +1494,9 @@ pub fn planned_emission(records: &[GraphRecord], view: &HistoryView) -> usize {
 
 /// What `window` leaves out of `records` that a query naming `selector` needs.
 ///
+/// `targeted` says the read rebuilds every commit `selector` names whatever
+/// the window; with several repositories in scope, one whose named commits are
+/// all in the window is then enough.
 /// `repository` (a `Repository` record ID) limits the check to one
 /// repository. `None` when the window can answer the query.
 #[must_use]
@@ -1500,9 +1504,10 @@ pub fn window_gap(
     records: &[GraphRecord],
     window: &CommitFilter,
     selector: Option<&CommitSelector>,
+    targeted: bool,
     repository: Option<&str>,
 ) -> Option<WindowGap> {
-    window::gap(records, window, selector, repository)
+    window::gap(records, window, selector, targeted, repository)
 }
 
 /// The `git_commit` of the placeholder [`TemporalMetadata`] a record is

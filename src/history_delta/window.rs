@@ -427,12 +427,16 @@ pub enum WindowGap {
 ///
 /// `repository` (a `Repository` record ID) limits the check to one
 /// repository's commits. A selector that names no stored commit is not a gap:
-/// the lane reports it. Commits stored with no delta marker are never cut by
+/// the lane reports it. A `targeted` read rebuilds every commit it names
+/// whatever the window, so with several repositories in scope one whose named
+/// commits are all in the window is enough: the query may be about that one.
+/// Commits stored with no delta marker are never cut by
 /// a window, so they are never outside it.
 pub(super) fn gap<R: ChainRecord>(
     records: &[R],
     filter: &CommitFilter,
     selector: Option<&CommitSelector>,
+    targeted: bool,
     repository: Option<&str>,
 ) -> Option<WindowGap> {
     let found = collect_chain_nodes(records)?;
@@ -450,47 +454,63 @@ pub(super) fn gap<R: ChainRecord>(
             newest: nodes[node].sha.clone(),
         });
     }
-    let shas_outside = |needed: &[usize]| -> Option<WindowGap> {
-        let mut outside: Vec<String> = needed
-            .iter()
-            .filter(|&&node| !selected[node])
-            .map(|&node| nodes[node].sha.clone())
-            .collect();
-        outside.sort_unstable();
-        outside.dedup();
-        (!outside.is_empty()).then_some(WindowGap::CommitsOutside(outside))
-    };
-    match selector? {
-        CommitSelector::Commit(prefix) => shas_outside(&matching(nodes, &scoped, prefix)),
+    let selector = selector?;
+    let ancestry = Ancestry::new(nodes);
+    let mut outside: Vec<String> = Vec::new();
+    for (_, members) in by_repository(nodes)
+        .into_iter()
+        .filter(|(owner, _)| in_scope(owner))
+    {
+        let named = named_by(selector, nodes, &selected, &ancestry, &members);
+        let before = outside.len();
+        outside.extend(
+            named
+                .iter()
+                .filter(|&&node| !selected[node])
+                .map(|&node| nodes[node].sha.clone()),
+        );
+        if targeted && !named.is_empty() && outside.len() == before {
+            return None;
+        }
+    }
+    outside.sort_unstable();
+    outside.dedup();
+    (!outside.is_empty()).then_some(WindowGap::CommitsOutside(outside))
+}
+
+/// The commits of one repository (`members`) that `selector` names. For a
+/// range, its endpoints, and the commits between them when the window holds
+/// both endpoints: a window orders commits by time, so with skewed clocks it
+/// can still miss one between them.
+fn named_by(
+    selector: &CommitSelector,
+    nodes: &[ChainNode],
+    selected: &[bool],
+    ancestry: &Ancestry<'_>,
+    members: &[usize],
+) -> Vec<usize> {
+    match selector {
+        CommitSelector::Commit(prefix) => matching(nodes, members, prefix),
         CommitSelector::AsOf(as_of) => {
-            let resolved: Vec<usize> = by_repository(nodes)
-                .into_iter()
-                .filter(|(owner, _)| in_scope(owner))
-                .filter_map(|(_, mut members)| {
-                    members.retain(|&node| commit_time(&nodes[node]).is_some_and(|t| t <= *as_of));
-                    newest(nodes, &members)
-                })
-                .collect();
-            shas_outside(&resolved)
+            let mut members = members.to_vec();
+            members.retain(|&node| commit_time(&nodes[node]).is_some_and(|t| t <= *as_of));
+            newest(nodes, &members).into_iter().collect()
         }
         CommitSelector::Range { base, head } => {
-            let bases = matching(nodes, &scoped, base);
-            let heads = matching(nodes, &scoped, head);
-            let endpoints: Vec<usize> = bases.iter().chain(&heads).copied().collect();
-            // A window orders commits by time, so with skewed clocks it can
-            // hold both endpoints and miss a commit between them.
-            shas_outside(&endpoints).or_else(|| {
-                let ancestry = Ancestry::new(nodes);
-                let mut between = Vec::new();
-                for &head in &heads {
-                    let below_head = ancestry.ancestors(head);
-                    for &base in bases.iter().filter(|base| below_head.contains(base)) {
-                        let below_base = ancestry.ancestors(base);
-                        between.extend(below_head.difference(&below_base).copied());
-                    }
+            let bases = matching(nodes, members, base);
+            let heads = matching(nodes, members, head);
+            let mut named: Vec<usize> = bases.iter().chain(&heads).copied().collect();
+            if named.iter().any(|&node| !selected[node]) {
+                return named;
+            }
+            for &head in &heads {
+                let below_head = ancestry.ancestors(head);
+                for &base in bases.iter().filter(|base| below_head.contains(base)) {
+                    let below_base = ancestry.ancestors(base);
+                    named.extend(below_head.difference(&below_base).copied());
                 }
-                shas_outside(&between)
-            })
+            }
+            named
         }
     }
 }

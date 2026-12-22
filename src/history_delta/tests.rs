@@ -1538,8 +1538,8 @@ fn gap_of(
     for record in records {
         planner.push(record);
     }
-    let gap = window_gap(records, window, selector, repository);
-    assert_eq!(planner.window_gap(window, selector, repository), gap);
+    let gap = window_gap(records, window, selector, false, repository);
+    assert_eq!(planner.window_gap(window, selector, false, repository), gap);
     gap
 }
 
@@ -1663,6 +1663,24 @@ fn a_window_gap_is_limited_to_the_scoped_repository() {
             newest: old[old.len() - 1].sha.clone()
         })
     );
+    // Codex review on PR 690: an `--as-of` query about the fork must not be
+    // refused for the other repository's old commit. A targeted read answers
+    // either one in full; any other lane needs `--repo` to tell them apart.
+    let as_of = CommitSelector::AsOf(unix_seconds("2027-06-01T00:00:00Z").expect("parses"));
+    assert_eq!(window_gap(&records, &since, Some(&as_of), true, None), None);
+    assert_eq!(gap_of(&records, &since, Some(&as_of), Some("fork")), None);
+    assert_eq!(
+        gap_of(&records, &since, Some(&as_of), None),
+        Some(WindowGap::CommitsOutside(vec![
+            old[old.len() - 1].sha.clone()
+        ]))
+    );
+    // A range is still refused when no repository has all of it in the window.
+    let range = CommitSelector::Range {
+        base: old[0].sha.clone(),
+        head: old[1].sha.clone(),
+    };
+    assert!(window_gap(&records, &since, Some(&range), true, None).is_some());
     assert_eq!(gap_of(&full_copy(&old), &since, None, None), None);
 }
 

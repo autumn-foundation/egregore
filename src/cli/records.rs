@@ -91,7 +91,12 @@ impl WindowCheck {
     fn run(
         &self,
         records: &[GraphRecord],
-        gap: impl FnOnce(&CommitFilter, Option<&CommitSelector>, Option<&str>) -> Option<WindowGap>,
+        gap: impl FnOnce(
+            &CommitFilter,
+            Option<&CommitSelector>,
+            bool,
+            Option<&str>,
+        ) -> Option<WindowGap>,
     ) -> Result<()> {
         let index;
         let repository = match &self.repo {
@@ -104,7 +109,12 @@ impl WindowCheck {
                 }
             }
         };
-        if let Some(gap) = gap(&self.commits, self.selector.as_ref(), repository) {
+        if let Some(gap) = gap(
+            &self.commits,
+            self.selector.as_ref(),
+            self.targeted,
+            repository,
+        ) {
             return Err(HistoryWindowGap {
                 gap,
                 flag: self.flag,
@@ -273,8 +283,8 @@ fn check_budget(emitted: usize, read: &HistoryRead) -> Result<()> {
 /// Runs the window check of `read`, if any, over the stored `records`.
 fn check_window(records: &[GraphRecord], read: &HistoryRead) -> Result<()> {
     read.window.as_ref().map_or(Ok(()), |check| {
-        check.run(records, |window, selector, repository| {
-            crate::history_delta::window_gap(records, window, selector, repository)
+        check.run(records, |window, selector, targeted, repository| {
+            crate::history_delta::window_gap(records, window, selector, targeted, repository)
         })
     })
 }
@@ -396,8 +406,8 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         }
     }
     if let Some(check) = &read.window {
-        check.run(&repositories, |window, selector, repository| {
-            planner.window_gap(window, selector, repository)
+        check.run(&repositories, |window, selector, targeted, repository| {
+            planner.window_gap(window, selector, targeted, repository)
         })?;
     }
     let Some(plan) = planner.plan(&read.view) else {

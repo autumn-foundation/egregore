@@ -161,7 +161,10 @@ A read that is not the head view rebuilds only what it needs:
   `{"ok":false,"error":{"code":"empty_history_window","flag":"commits-since","newest_commit":"<sha>","message":"…"}}`,
   not reported as a store with no history. With `--repo`, both checks look at
   that repository only. Without it, a window that is empty for one repository
-  and not for another is not refused: pass `--repo`.
+  and not for another is not refused. For `--as-of`, a lane that reads only the
+  commits it names is then answered when one repository's commit is in the
+  window; `coupling` and the other lanes that answer about the window are
+  refused if any repository's commit is outside it. Pass `--repo` to settle it.
 - Some `--data-dir` reads load every stored version (`since`, `log-deltas`,
   `error-context`, and a pinned lane such as `deps --at`). They refuse the same
   windows, but a window they accept does not narrow them.
