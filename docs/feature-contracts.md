@@ -295,7 +295,9 @@ instants preserved at full sub-second precision — fixed-width nanoseconds, so 
 whole-second commit endpoint counts a `12:30:00.900` occurrence as after
 `12:30:00`, not on the boundary; `len == occurrence_count`). Both are `#[serde(default)]` so legacy
 `log:v2:` records still deserialize. Raw log text never enters the graph;
-excerpts are `template-v1`-normalized, redacted, and bounded. Deterministic
+excerpts are `template-v1`-normalized, redacted, and bounded. A log outside
+`--repo-path` is recorded as `<PATH>/<file name>`, never its host directory, so its
+IDs do not depend on where it lives (issue #604). Deterministic
 and byte-stable; CRLF and LF checkouts yield identical IDs. Unrecognized
 (binary/non-UTF-8) input exits 1 with a machine-readable diagnostic and no partial
 output. Add `--protected-raw-artifacts --protected-store <dir> --producer <id>`
@@ -589,6 +591,26 @@ Honest limit: a `filter.<driver>.clean` program that a tracked
 or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those two
 commands on a working tree whose `.git/config` you have not read.
+
+### A repository's symlinks never make a read leave it (Warden)
+
+A committed symlink is an ordinary `git clone` result, so `eg scan`, `refresh`,
+`init`, `import docs` and `brief` never read a file that resolves outside the
+repository root. Discovery skips a tracked path whose directory resolves
+outside the root (a shipped checkout's `vendor -> /elsewhere`); the manifest
+reader refuses a `Cargo.lock` or `Cargo.toml` it opens by name when it resolves
+outside (the lockfile reads as `lockfile_unreadable`, the manifest as
+unverifiable); `import docs` treats an outside doc root as absent; and `brief`
+counts zero lines for an untracked path that resolves outside or is not a
+regular file (`/dev/zero` used to grow one line buffer until the allocation
+aborted). The shared check is `crate::fs::resolves_within_repo` /
+`read_repo_file`; symlinks that stay inside the repository are followed as
+before. `tests/integration/scan_symlink_escape.rs` drives each case through the
+binary. See `docs/cli/scan.md`, "Nothing outside the repository is read".
+
+Honest limit: the check resolves a path, then reads it. A local process that
+swaps a directory for a symlink between the two can still race it; the threat
+model here is repository content, not a concurrent local attacker.
 
 ### Receiver method calls with an unproven type are `ambiguous` (#589)
 
@@ -1908,7 +1930,7 @@ with `--no-index`; a failed auto-build prints a one-line stderr warning and neve
 fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic `.idx.tmp`
 + rename, deterministic bytes) and refuses (exit 2) any graph a cold load would
 reject. A query path never writes it; `eg init`/`eg refresh` build none. Migrated lanes (`deps`, `context`/`symbol`, `at`/`locate`, `file`,
-`who-imports`, `transitive-callers`, `tests`) take the fast path only for the plain current-state, unscoped
+`who-imports`, `transitive-callers`, `transitive-callees`, `tests`) take the fast path only for the plain current-state, unscoped
 invocation; `--repo`/`--at`/`--as-of`/`--repo-path` and every other `--graph`
 lane stay on the cold full-file scan. Composing with #457 (which made
 `deps`/`who-imports` HEAD-anchor by default over a history store), the index
@@ -2200,6 +2222,25 @@ nearest hop ascending, then path, name, record ID. HEAD-anchored over history. E
 `invalid_limit` / `invalid_max_depth` / bad `--repo`; 2 `no_entry_points` / `no_unsafe_sites` /
 `no_match`. Leads, never proof (`disclaimer`): soundness, dependencies, macros and dynamic dispatch
 are out of scope. See `docs/cli/unsafe-reach.md`.
+
+### `eg query effects`
+
+`eg query effects` lists Rust functions that call into the world outside the process. It joins the
+current unresolved `CALLS` edges with the file's `Import` nodes (parsed back with Tree-sitter) and
+matches the resulting path against a closed catalog of `std` entry points, plus their `tokio` /
+`async_std` twins in `fs`, `net` and `process`. Kinds, in answer order: `process`, `network`,
+`fs_write`, `fs_read`, `env`, `clock`, `exit`; `--also KIND=PATH` adds a dependency's entry points
+(`matched_by: also`). One row is one (function, written callee) pair with `path_basis`
+(`full_path` / `file_import` / `super_glob`). A call whose import is missing or conflicting is
+counted in `unproven_call_count`, never guessed; a test-code call is counted in `test_row_count`
+unless `--include-tests`. `call_span` is present only on the function that holds the file's first
+call with that spelling, else `call_span_absent_reason`. `--from <name | record ID>` keeps what one
+function reaches over resolved `CALLS` (shared walk with `panic-reach`), with hop, witness and
+`depth_capped`. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `invalid_also` / `ambiguous_symbol` / bad `--repo`; 2 `no_rust_functions` /
+`scope_not_found` / `no_match` (`--from` names nothing) / `no_effects`. Leads, never proof
+(`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
+dependencies are out of scope. See `docs/cli/effects.md`.
 
 ### `eg query advisories`
 

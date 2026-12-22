@@ -1803,7 +1803,7 @@ fn replay_commit(
     let commit_attribution_start = graph.records().len();
     let (change_ids_by_path, deleted_paths) =
         replay_commit_changes(repo_root, repository_id, commit, &commit_id, graph)?;
-    let (facts_by_file, attribution, commit_records_start) = replay_commit_sources(
+    let (attribution, commit_records_start) = replay_commit_sources(
         repo_root,
         repository_id,
         commit,
@@ -1815,7 +1815,7 @@ fn replay_commit(
     push_cross_file_records(
         repository_id,
         commit,
-        &facts_by_file,
+        &memo.facts,
         &mut memo.cross_file,
         &mut memo.calls,
         graph,
@@ -1823,7 +1823,7 @@ fn replay_commit(
     replay_commit_cross_file_passes(
         repository_id,
         commit,
-        &facts_by_file,
+        &memo.facts,
         &memo.calls,
         &attribution,
         commit_attribution_start,
@@ -1944,9 +1944,9 @@ fn replay_commit_changes(
 /// sources and the Cargo manifests (issue #117), and each source's syntax
 /// records are pushed with the commit's temporal provenance (issue #224).
 ///
-/// Returns the per-file facts for the cross-file passes, this commit's
-/// crate-attribution index, and the slice start of the pushed source
-/// records. The resolution-labeling passes must see only this commit's
+/// Leaves the tree's per-file facts for the cross-file passes in
+/// [`ReplayMemo::facts`] and returns this commit's crate-attribution index
+/// and the slice start of the pushed source records. The resolution-labeling passes must see only this commit's
 /// slice: the same stable edge ID can recur across commits with different
 /// in-repo definition sets (issue #134).
 ///
@@ -1963,12 +1963,7 @@ fn replay_commit_sources(
     commit_id: &str,
     memo: &mut ReplayMemo,
     graph: &mut Graph,
-) -> Result<(
-    BTreeMap<String, crate::languages::cross_file::FileFacts>,
-    CrateAttributionIndex,
-    usize,
-)> {
-    let mut facts_by_file = BTreeMap::new();
+) -> Result<(CrateAttributionIndex, usize)> {
     let commit_tree = list_commit_tree(repo_root, &commit.sha)?;
     let attribution = commit_crate_attribution_index(
         repo_root,
@@ -1984,8 +1979,8 @@ fn replay_commit_sources(
         let Some(entry) = memo.sources.get(path) else {
             continue;
         };
-        let (records, facts) = match &entry.1 {
-            BlobExtraction::Extracted(extracted) => (&extracted.0, &extracted.1),
+        let records = match &entry.1 {
+            BlobExtraction::Extracted(records) => records,
             BlobExtraction::NonUtf8 => {
                 replay_non_utf8_diagnostic(repository_id, commit, path, graph);
                 continue;
@@ -2006,9 +2001,6 @@ fn replay_commit_sources(
                 continue;
             }
         };
-        if !facts.is_empty() {
-            facts_by_file.insert(path.clone(), facts.clone());
-        }
         let change_id = change_ids_by_path.get(path);
         for record in records {
             let mut record = record.clone();
@@ -2043,7 +2035,7 @@ fn replay_commit_sources(
             }
         }
     }
-    Ok((facts_by_file, attribution, commit_records_start))
+    Ok((attribution, commit_records_start))
 }
 
 /// Advances `memo.sources` to `commit_tree`'s sources: an unchanged
@@ -2089,15 +2081,27 @@ fn advance_source_memo(
     let mut extracted =
         extract_committed_blobs(repo_root, repository_id, commit, &changed).into_iter();
     for ((path, oid), slot) in commit_tree.sources.iter().zip(reused) {
-        let extraction = match slot {
-            Some(extraction) => extraction,
-            None => extracted
+        // A reused blob keeps its `memo.facts` entry as it is.
+        let extraction = if let Some(extraction) = slot {
+            extraction
+        } else {
+            let (extraction, facts) = extracted
                 .next()
-                .unwrap_or_else(|| unreachable!("one extraction per changed path"))?,
+                .unwrap_or_else(|| unreachable!("one extraction per changed path"))?;
+            if facts.is_empty() {
+                memo.facts.remove(path);
+            } else {
+                memo.facts.insert(path.clone(), facts);
+            }
+            extraction
         };
         memo.sources
             .entry(path.clone())
             .or_insert_with(|| (oid.clone(), extraction));
+    }
+    // Paths this tree no longer has drop their facts with their extraction.
+    for path in previous.keys() {
+        memo.facts.remove(path);
     }
     let unchanged = sources_unchanged && previous.is_empty();
     if !unchanged {
@@ -2113,8 +2117,10 @@ fn advance_source_memo(
 /// skip diagnostics are applied per commit by the caller.
 #[derive(Debug)]
 enum BlobExtraction {
-    /// Syntax records (not yet temporally stamped) and cross-file facts.
-    Extracted(Box<(Vec<GraphRecord>, crate::languages::cross_file::FileFacts)>),
+    /// Syntax records, not yet temporally stamped. The blob's cross-file
+    /// facts live in [`ReplayMemo::facts`], so a commit can read the whole
+    /// tree's facts without copying them.
+    Extracted(Vec<GraphRecord>),
     /// The blob is not valid UTF-8 (issue #438).
     NonUtf8,
     /// The extractor could not parse the blob at all.
@@ -2148,6 +2154,16 @@ struct ReplayMemo {
     /// is always exactly what the passes would compute for the current tree.
     /// Commits that touch no source file (docs, CI, lockfiles) reuse it.
     cross_file: Option<Vec<GraphRecord>>,
+    /// The current tree's non-empty cross-file facts by path: exactly the
+    /// `facts_by_file` map the cross-file passes read.
+    ///
+    /// [`advance_source_memo`] keeps it in step with `sources`: a reused
+    /// `(path, blob OID)` keeps its entry, a freshly extracted blob replaces
+    /// it (or removes it when the blob has no facts or did not extract), and
+    /// a path the tree no longer has loses it. Only the changed blobs' facts
+    /// are touched, instead of the whole tree being cloned into a fresh map
+    /// at every commit.
+    facts: BTreeMap<String, crate::languages::cross_file::FileFacts>,
     /// Per-file call resolution carried from commit to commit (see
     /// [`crate::languages::cross_file::incremental`]).
     calls: crate::languages::cross_file::incremental::IncrementalCallResolver,
@@ -2160,7 +2176,7 @@ fn extract_committed_blobs(
     repository_id: &str,
     commit: &GitCommit,
     paths: &[&str],
-) -> Vec<Result<BlobExtraction>> {
+) -> Vec<Result<(BlobExtraction, crate::languages::cross_file::FileFacts)>> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(paths.len());
@@ -2197,7 +2213,8 @@ fn extract_committed_blobs(
 }
 
 /// Reads one committed source blob and extracts it, mapping the skip classes
-/// to [`BlobExtraction`] variants.
+/// to [`BlobExtraction`] variants. The blob's cross-file facts come back
+/// beside it (empty for a skipped blob).
 ///
 /// # Errors
 ///
@@ -2208,10 +2225,11 @@ fn extract_committed_blob(
     repository_id: &str,
     commit: &GitCommit,
     path: &str,
-) -> Result<BlobExtraction> {
+) -> Result<(BlobExtraction, crate::languages::cross_file::FileFacts)> {
+    let skipped = |class| Ok((class, crate::languages::cross_file::FileFacts::default()));
     let bytes = git_blob_bytes(repo_root, &commit.sha, path)?;
     let Ok(source) = std::str::from_utf8(&bytes) else {
-        return Ok(BlobExtraction::NonUtf8);
+        return skipped(BlobExtraction::NonUtf8);
     };
     let source_file = SourceFile {
         path: repo_root.join(path),
@@ -2222,9 +2240,9 @@ fn extract_committed_blob(
     // with the same deterministic diagnostic class as a non-UTF-8 blob,
     // never an abort of the whole replay.
     match scan_source_text_records(&source_file, source, repository_id) {
-        Ok(extracted) => Ok(BlobExtraction::Extracted(Box::new(extracted))),
-        Err(CodegraphError::Parse { .. }) => Ok(BlobExtraction::Unparseable),
-        Err(CodegraphError::SyntaxTooDeep { .. }) => Ok(BlobExtraction::SyntaxTooDeep),
+        Ok((records, facts)) => Ok((BlobExtraction::Extracted(records), facts)),
+        Err(CodegraphError::Parse { .. }) => skipped(BlobExtraction::Unparseable),
+        Err(CodegraphError::SyntaxTooDeep { .. }) => skipped(BlobExtraction::SyntaxTooDeep),
         Err(error) => Err(error),
     }
 }
@@ -3474,5 +3492,121 @@ mod history_window_tests {
             ),
             "conflicting_window"
         );
+    }
+}
+
+#[cfg(test)]
+mod replay_memo_facts_tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let output = crate::git_command::git()
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    }
+
+    /// A path and its new contents, or `None` to delete it.
+    type FileStep = (&'static str, Option<&'static [u8]>);
+
+    fn commit_tree_state(root: &Path, files: &[FileStep]) -> GitCommit {
+        for (path, contents) in files {
+            let full = root.join(path);
+            match contents {
+                Some(bytes) => {
+                    std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+                    std::fs::write(full, bytes).expect("write");
+                }
+                None => std::fs::remove_file(full).expect("remove"),
+            }
+        }
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-q", "--allow-empty", "-m", "step"]);
+        GitCommit {
+            sha: git_in(root, &["rev-parse", "HEAD"]),
+            parents: Vec::new(),
+            committed_at: "2026-01-01T00:00:00Z".to_owned(),
+            authored_at: "2026-01-01T00:00:00Z".to_owned(),
+            author_name: "t".to_owned(),
+            author_email: "t@example.invalid".to_owned(),
+            subject: "step".to_owned(),
+            first_parent: false,
+        }
+    }
+
+    /// The facts map the replay used to build at every commit: every tree
+    /// source extracted from scratch, keeping the non-empty facts.
+    fn fresh_facts(
+        root: &Path,
+        commit: &GitCommit,
+        tree: &CommitTree,
+    ) -> BTreeMap<String, crate::languages::cross_file::FileFacts> {
+        tree.sources
+            .iter()
+            .filter_map(|(path, _)| {
+                let (_, facts) =
+                    extract_committed_blob(root, "repo", commit, path).expect("extract");
+                (!facts.is_empty()).then(|| (path.clone(), facts))
+            })
+            .collect()
+    }
+
+    const A1: &[u8] = b"pub fn helper() -> u32 { 1 }\npub fn entry() -> u32 { helper() }\n";
+    const A2: &[u8] = b"pub fn helper() -> u32 { 2 }\npub fn other() -> u32 { helper() }\n";
+    const B: &[u8] = b"pub struct Thing;\nimpl Thing { pub fn make() -> Self { Thing } }\n";
+    const C: &[u8] = b"pub fn c() -> u32 { crate::a::helper() }\n";
+    const COMMENT_ONLY: &[u8] = b"// nothing to resolve here\n";
+    const NON_UTF8: &[u8] = b"pub fn bad() {}\n// \xff\xfe\n";
+
+    /// `ReplayMemo::facts` is maintained incrementally (only changed blobs
+    /// touch it), and must equal the map a from-scratch extraction of every
+    /// tree source gives, across modifies, deletes, adds, a blob that loses
+    /// all its facts, a blob that stops being UTF-8, a revert to an earlier
+    /// blob and a source-free commit.
+    #[test]
+    fn memo_facts_match_a_fresh_extraction_of_every_tree() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let root = repo.path();
+        git_in(root, &["init", "-q"]);
+        let steps: [&[FileStep]; 7] = [
+            &[
+                ("src/a.rs", Some(A1)),
+                ("src/b.rs", Some(B)),
+                ("src/bad.rs", Some(NON_UTF8)),
+            ],
+            &[("src/a.rs", Some(A2))],
+            &[("src/b.rs", None), ("src/c.rs", Some(C))],
+            &[
+                ("src/a.rs", Some(COMMENT_ONLY)),
+                ("src/c.rs", Some(NON_UTF8)),
+            ],
+            &[("README.md", Some(b"docs only\n".as_slice()))],
+            &[("src/a.rs", Some(A1)), ("src/b.rs", Some(B))],
+            &[("src/c.rs", Some(C)), ("src/bad.rs", None)],
+        ];
+        let mut memo = ReplayMemo::default();
+        let mut sizes = Vec::new();
+        for files in steps {
+            let commit = commit_tree_state(root, files);
+            let tree = list_commit_tree(root, &commit.sha).expect("ls-tree");
+            advance_source_memo(root, "repo", &commit, &tree, &mut memo).expect("advance");
+            let expected = fresh_facts(root, &commit, &tree);
+            assert_eq!(memo.facts, expected, "memo facts at {}", commit.sha);
+            sizes.push(expected.len());
+        }
+        // The fixture exercises both growth and shrinkage of the map.
+        assert_eq!(sizes, vec![2, 2, 2, 0, 0, 2, 3]);
     }
 }

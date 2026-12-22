@@ -617,3 +617,55 @@ TypeScript, Python and Go sources, rooted at every node.
 allocated beyond its cursor). A native `eg scan` of this repository (Rust,
 Python, Go and TypeScript, 640,082 records) gives the same masked digest
 before and after.
+
+## `eg scan-history`: every tree's cross-file facts cloned at every commit (2026-12-21)
+
+`eg scan-history --max-commits 10`, trunk `b8b8fd9`, release build with line
+tables, harness `scripts/perf/scan-callgrind.sh <repo> --history 10 --dhat`.
+Both replay pipelines (the unit-cached `history::native` replay and the full
+`replay_commit_sources` path) build the commit's `facts_by_file` map by
+cloning the memoized `FileFacts` of **every** source in the tree, then drop
+the whole map at the end of the commit, although only the files whose blob
+changed have new facts. Clone plus drop of `FileFacts`:
+
+### Before (trunk `b8b8fd9`)
+
+| Workload | Ir | allocs (DHAT blocks) | bytes | `FileFacts` clone + drop (Ir) | clone allocs | masked graph sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep x10 (Rust) | 13,448,386,921 | 7,307,213 | 2,699,085,233 | 417M + 332M (5.55%) | 1,450,812 (19.9%) | `5c79857b…c6afd9` |
+| serde_json x10 (Rust) | 7,907,208,342 | 4,880,170 | 1,266,300,708 | 564M + 426M (12.5%) | 1,965,883 (40.3%) | `9d743a48…c72299` |
+| caddy x10 (Go) | 10,678,503,034 | 4,170,664 | 1,782,058,658 | 0 (Go files carry no cross-file facts) | 0 | `c38f971e…d57d24a` |
+
+The replay runs its unit rebuilds on worker threads, so callgrind's total
+moves by up to ~0.4% between identical runs (ripgrep x10 measured
+13,504,236,296 and 13,448,386,921 on the same binary); DHAT block counts are
+the stable gate here.
+
+### After: the tree's facts live in the replay memo
+
+`ReplayMemo::facts` holds the current tree's non-empty `FileFacts` by path,
+and `advance_source_memo` keeps it in step with the source memo: a reused
+`(path, blob OID)` keeps its entry, a freshly extracted blob replaces or
+removes it, and a path the tree no longer has drops it. Both replay
+pipelines read that map instead of cloning a fresh one per commit, and
+`BlobExtraction::Extracted` now holds the records alone, so no stale copy of
+the facts is left to read. Test
+`history::replay_memo_facts_tests::memo_facts_match_a_fresh_extraction_of_every_tree`
+compares the map with a from-scratch extraction of every tree across
+modifies, deletes, adds, a blob that loses its facts, a blob that stops
+being UTF-8, a revert and a source-free commit (mutation-checked: dropping
+either removal fails it).
+
+| Workload | allocs before | allocs after | Δ allocs | Ir before | Ir after | Δ Ir | peak heap | graph |
+|---|---|---|---|---|---|---|---|---|
+| ripgrep x10 (Rust) | 7,307,213 | 6,024,075 | **−17.56%** | 13,448,386,921 | 12,916,009,358 | −3.96% | 457.7 → 448.9 MB | masked sha identical |
+| serde_json x10 (Rust) | 4,880,170 | 4,431,587 | −9.19% | 7,907,208,342 | 7,712,850,104 | −2.46% | 139.4 → 136.5 MB | masked sha identical |
+| caddy x10 (Go) | 4,170,664 | 4,170,230 | −0.01% | 10,678,503,034 | 10,664,340,103 | −0.13% | 280.0 → 279.8 MB | masked sha identical |
+
+serde_json keeps most of its `FileFacts` clones (32% of its remaining
+blocks): `cross_file::apply_crate_root_remap` clones the **whole** facts map
+to rewrite the crate root of a few auxiliary-target helper files, and it runs
+once per tree-wide pass (`IncrementalCallResolver::resolve_with` and the
+IMPLEMENTS, macro, construct/route passes). serde_json has such helpers
+(`tests/`), ripgrep has none. Rewriting only the remapped files is the next
+candidate.

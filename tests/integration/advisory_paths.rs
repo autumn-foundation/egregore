@@ -489,3 +489,62 @@ fn text_cites_each_declarations_own_sites() {
     assert!(stdout.contains("build.rs:2 ureq::post"), "{stdout}");
     assert!(stdout.contains("src/lib.rs:2 ureq::get"), "{stdout}");
 }
+
+/// Two packages may share a name and version when their sources differ. Cargo
+/// then writes the source into the dependency entry, without the `#<commit>`
+/// the package's own git `source` carries, and writes no source at all for a
+/// path package. Lock shapes as `cargo generate-lockfile` 1.97 emits them.
+#[test]
+fn same_version_twins_from_git_and_path_sources_resolve() {
+    let (repo, db) = fixture();
+    let root = repo.path();
+    let out = tempfile::tempdir().expect("tempdir");
+    let graph = out.path().join("g.jsonl");
+    let lockfile = out.path().join("Cargo.lock");
+    let package = |name: &str, version: &str, source: &str, deps: &str| {
+        format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{source}dependencies = [{deps}]\n"
+        )
+    };
+    let registry = format!("source = \"{REGISTRY}\"\n");
+    let fork = "source = \"git+https://example.com/fork?branch=fix#1d0402526d1de9e5ed9a5c7503bd0d53415a299f\"\n";
+    let upstream =
+        "source = \"git+https://example.com/ureq#2870bc791663a24a0d638dfa7c26148b50d5cbf0\"\n";
+    // `app` uses a fork of ureq that pulls in the affected webpki; `tester`
+    // uses upstream ureq at the same version, which does not. `quiet` is a
+    // path package with a registry twin.
+    let text = format!(
+        "version = 4\n{}{}{}{}{}{}{}",
+        package(
+            "app",
+            "0.1.0",
+            "",
+            "\"quiet 1.0.0\", \"tester\", \"ureq 2.0.0 (git+https://example.com/fork?branch=fix)\""
+        ),
+        package("quiet", "1.0.0", "", ""),
+        package("quiet", "1.0.0", &registry, ""),
+        package(
+            "tester",
+            "1.0.0",
+            &registry,
+            &format!("\"quiet 1.0.0 ({REGISTRY})\", \"ureq 2.0.0 (git+https://example.com/ureq)\"")
+        ),
+        package("ureq", "2.0.0", fork, "\"webpki\""),
+        package("ureq", "2.0.0", upstream, ""),
+        package("webpki", "0.103.0", &registry, ""),
+    );
+    std::fs::write(&lockfile, text).expect("write");
+    scan_to(root, &graph);
+
+    let (ok, stdout, stderr) = run(&graph, &lockfile, db.path(), &[]);
+    assert!(ok, "{stderr}");
+    let value = json(&stdout);
+    assert_eq!(codes(&value), Vec::<String>::new(), "{stdout}");
+    let findings = value["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 1, "{stdout}");
+    assert_eq!(findings[0]["package"], "webpki");
+    let heads = findings[0]["heads"].as_array().expect("heads");
+    assert_eq!(heads.len(), 1, "only the fork reaches webpki: {stdout}");
+    assert_eq!(heads[0]["chain"][0]["name"], "ureq");
+    assert_eq!(heads[0]["head_exposure"], "crate_referenced");
+}
