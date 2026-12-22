@@ -699,27 +699,16 @@ impl<'a, 'i> ReachGraph<'a, 'i> {
         )
     }
 
-    /// Whether `edge`, at append index `position`, is current and joins two
-    /// current nodes.
-    ///
-    /// Latest-write-wins applies to non-temporal rewrites only: history files
-    /// are not in commit order, and [`Self::current`] already picks the HEAD
+    /// Whether the edge at `position` is current: [`Self::current`], plus
+    /// latest-write-wins between non-temporal rewrites of one edge ID. History
+    /// files are not in commit order, and `current` already picked the HEAD
     /// version of a temporal edge.
-    pub(super) fn current_edge(&self, position: usize, edge: &GraphRecord) -> bool {
-        let GraphRecord::Edge {
-            id,
-            source,
-            target,
-            temporal,
-            ..
-        } = edge
-        else {
+    pub(super) fn current_edge(&self, record: &GraphRecord, position: usize) -> bool {
+        let GraphRecord::Edge { id, temporal, .. } = record else {
             return false;
         };
-        (temporal.is_some() || self.liveness.is_latest_edge_version(id, position))
-            && self.current(edge)
-            && self.nodes.contains_key(source.as_str())
-            && self.nodes.contains_key(target.as_str())
+        self.current(record)
+            && (temporal.is_some() || self.liveness.is_latest_edge_version(id, position))
     }
 
     /// Outbound `CALLS` adjacency between current nodes, each list sorted and
@@ -747,7 +736,11 @@ impl<'a, 'i> ReachGraph<'a, 'i> {
                 CallResolution::Ambiguous => include_ambiguous,
                 CallResolution::Unresolved | CallResolution::UnresolvedDispatch => false,
             };
-            if !walk || !self.current_edge(position, record) {
+            if !walk
+                || !self.current_edge(record, position)
+                || !self.nodes.contains_key(source.as_str())
+                || !self.nodes.contains_key(target.as_str())
+            {
                 continue;
             }
             outbound.entry(source.as_str()).or_default().push((

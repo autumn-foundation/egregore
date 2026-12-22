@@ -26,7 +26,6 @@ use crate::crate_attribution::CrateAttributionIndex;
 use crate::error::Result;
 use crate::history_delta::{DeltaEncoder, DeltaState, Fingerprint};
 use crate::ir::{EdgeLabel, Graph, GraphRecord, HistoryDeltaPayload, NodeKind};
-use crate::languages::cross_file::FileFacts;
 use crate::languages::cross_file::incremental::MergeScope;
 use crate::redaction::{RedactionMemo, RedactionTally};
 
@@ -395,15 +394,17 @@ impl NativeReplay {
         let sources_unchanged =
             advance_source_memo(repo_root, &repository_id, commit, &commit_tree, memo)?;
 
-        let mut facts_by_file: BTreeMap<String, FileFacts> = BTreeMap::new();
+        // The tree's non-empty cross-file facts by path, kept current by
+        // `advance_source_memo`.
+        let facts_by_file = &memo.facts;
         // Paths of the slice's skip diagnostics (part of the known paths).
         let mut skip_paths: BTreeSet<String> = BTreeSet::new();
         for (path, _) in &commit_tree.sources {
             let Some((_, extraction)) = memo.sources.get(path) else {
                 continue;
             };
-            let (records, facts) = match extraction {
-                BlobExtraction::Extracted(extracted) => (&extracted.0, &extracted.1),
+            let records = match extraction {
+                BlobExtraction::Extracted(records) => records,
                 BlobExtraction::NonUtf8 => {
                     replay_non_utf8_diagnostic(&repository_id, commit, path, &mut commit_graph);
                     skip_paths.insert(path.clone());
@@ -427,9 +428,6 @@ impl NativeReplay {
                     continue;
                 }
             };
-            if !facts.is_empty() {
-                facts_by_file.insert(path.clone(), facts.clone());
-            }
             if let Some(change_id) = change_ids_by_path.get(path) {
                 for record in records
                     .iter()
@@ -466,7 +464,7 @@ impl NativeReplay {
             BTreeSet::new()
         } else {
             memo.calls
-                .resolve_with(&facts_by_file, MergeScope::SameFileOnly);
+                .resolve_with(facts_by_file, MergeScope::SameFileOnly);
             memo.calls.recomputed().clone()
         };
         if !memo.calls.callers_disjoint() {
@@ -478,20 +476,20 @@ impl NativeReplay {
         let mut raw_dirty: BTreeMap<UnitKey, RawInput> = BTreeMap::new();
         let mut present: BTreeSet<UnitKey> = BTreeSet::new();
         for (path, oid) in &commit_tree.sources {
-            let Some((_, BlobExtraction::Extracted(extracted))) = memo.sources.get(path) else {
+            let Some((_, BlobExtraction::Extracted(records))) = memo.sources.get(path) else {
                 continue;
             };
             let key = UnitKey::File(path.clone());
             let stamp = RawStamp::Blob(oid.clone());
             if self.units.get(&key).is_none_or(|unit| unit.raw != stamp) {
-                raw_dirty.insert(key.clone(), (stamp, extracted.0.clone()));
+                raw_dirty.insert(key.clone(), (stamp, records.clone()));
             }
             present.insert(key);
         }
         // The whole-tree derived passes are independent of each other and of
         // the per-file call records, so they run side by side.
         let calls = &memo.calls;
-        let facts = &facts_by_file;
+        let facts = facts_by_file;
         let repository = repository_id.as_str();
         let (call_units, derived) = std::thread::scope(|scope| {
             let derived = derived_dirty.then(|| {
@@ -555,10 +553,9 @@ impl NativeReplay {
         // nodes (in slice order: files in tree order) and its known paths.
         let mut skeleton: Vec<GraphRecord> = Vec::new();
         for (path, _) in &commit_tree.sources {
-            if let Some((_, BlobExtraction::Extracted(extracted))) = memo.sources.get(path) {
+            if let Some((_, BlobExtraction::Extracted(records))) = memo.sources.get(path) {
                 skeleton.extend(
-                    extracted
-                        .0
+                    records
                         .iter()
                         .filter(|record| {
                             matches!(
@@ -590,7 +587,7 @@ impl NativeReplay {
                 crate::languages::cross_file::cross_file_import_target_edges(
                     &repository_id,
                     &skeleton,
-                    &facts_by_file,
+                    facts_by_file,
                     &attribution,
                 ),
             ),
@@ -598,7 +595,7 @@ impl NativeReplay {
         present.insert(UnitKey::ImportTargets);
         drop(skeleton);
         let test_files =
-            crate::languages::cross_file::out_of_line_test_files(&facts_by_file, &known_paths);
+            crate::languages::cross_file::out_of_line_test_files(facts_by_file, &known_paths);
 
         let context = CommitContext {
             same_file: memo.calls.same_file_resolutions(),
@@ -617,7 +614,7 @@ impl NativeReplay {
         let units = &self.units;
         let sources = &memo.sources;
         let calls = &memo.calls;
-        let facts = &facts_by_file;
+        let facts = facts_by_file;
         let context_ref = &context;
         let repository = repository_id.as_str();
         let outcomes = crate::parallel::parallel_map_with(
@@ -634,7 +631,7 @@ impl NativeReplay {
                     }
                     let records = match &key {
                         UnitKey::File(path) => match sources.get(path) {
-                            Some((_, BlobExtraction::Extracted(extracted))) => extracted.0.clone(),
+                            Some((_, BlobExtraction::Extracted(records))) => records.clone(),
                             _ => Vec::new(),
                         },
                         UnitKey::Calls(path) => calls.file_call_records(repository, path),

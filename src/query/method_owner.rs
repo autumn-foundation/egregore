@@ -135,7 +135,7 @@ impl<'a> MethodOwners<'a> {
             else {
                 continue;
             };
-            if graph.current_edge(position, record) {
+            if graph.current_edge(record, position) && graph.nodes.contains_key(source.as_str()) {
                 owners.add_edge(*label, source, target, graph);
             }
         }
