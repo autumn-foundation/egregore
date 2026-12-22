@@ -73,6 +73,7 @@ eg query resolve  <RECORD_ID> --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC333
 eg query resolve  <RECORD_ID> --data-dir <DIR>  --daemon [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query manifest-deps    --graph <PATH>   [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
 eg query advisories       --graph <PATH>   --advisory-db <DIR> [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
+eg query advisory-paths   --graph <PATH>   --lockfile <FILE> --advisory-db <DIR> [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
 eg query churn            --graph <PATH>    [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query churn            --data-dir <DIR>  [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query clones           --graph <PATH>    [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
@@ -354,6 +355,11 @@ Evidence-backed audit subcommands have their own pages:
   advisory** in a local advisory-db checkout, ranked by exposure
   (`affected_function_called` first) with the import and call sites behind it
   ([advisories.md](advisories.md)).
+
+- `eg query advisory-paths` — which **transitive `Cargo.lock` packages carry a
+  RustSec advisory**, the shortest chain from each direct dependency that pulls
+  one in, ranked by whether the code names that direct dependency
+  (`via_referenced_dependency` first) ([advisory-paths.md](advisory-paths.md)).
 
 Most subcommands accept exactly one input source:
 

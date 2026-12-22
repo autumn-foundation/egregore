@@ -16,6 +16,7 @@
 // that way so parallel PRs adding test files merge without conflicts.
 mod accuracy;
 mod advisories;
+mod advisory_paths;
 mod agent_sessions;
 mod ambiguous_time_views;
 mod antigravity;
@@ -297,3 +298,5 @@ mod scan_logs_credential_urls;
 mod git_config_command_exec;
 // Warden: eg scan never reads a file outside the repository through a symlink.
 mod scan_symlink_escape;
+// Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
+mod write_error_remedy;

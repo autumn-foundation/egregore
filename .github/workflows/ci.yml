@@ -23,7 +23,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
       # fmt check, clippy (warnings denied) and the xtask's own unit tests.
       - name: lint
-        run: cargo xtask lint
+        run: cargo --locked xtask lint
 
   test:
     name: test (${{ matrix.name }})
@@ -51,7 +51,7 @@ jobs:
       # `cargo xtask test` runs with four test threads; the reason is on
       # `DEFAULT_TEST_THREADS` in xtask/src/plan.rs.
       - name: test
-        run: cargo xtask test --config ${{ matrix.name }}
+        run: cargo --locked xtask test --config ${{ matrix.name }}
 
   query-latency:
     name: cold query-latency budget
@@ -66,7 +66,7 @@ jobs:
       # Builds the release binary, then the full two-source cold
       # query-latency gate (issue #255). See `query_latency` in xtask/src/main.rs.
       - name: cold query-latency gate
-        run: cargo xtask query-latency
+        run: cargo --locked xtask query-latency
 
   query-budget:
     name: structural query latency budget + scaling gate
@@ -86,4 +86,4 @@ jobs:
       # Builds the debug binary, then the full query-budget + scaling gate
       # (issue #120). See `query_budget` in xtask/src/main.rs.
       - name: query-budget gate
-        run: cargo xtask query-budget
+        run: cargo --locked xtask query-budget
