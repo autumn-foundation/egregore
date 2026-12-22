@@ -20,7 +20,8 @@
 //!   facts are per file, not per module, so such a call, or one with no import
 //!   at all, is counted in `unproven_call_count` when the catalog has an entry
 //!   it could be. So is a bare imported name (`read(..)`) that the function
-//!   may rebind with a parameter or a local.
+//!   may rebind with a parameter or a local, and a path whose head
+//!   (`Command::new`) is a type the function declares itself.
 //!
 //! One row is one (function, API) pair. The marker is shared by every function
 //! of a file that writes the same callee and is placed at the first call, so
@@ -386,7 +387,7 @@ pub struct EffectsReport {
     pub test_row_count: usize,
     /// Calls in scope that could be a cataloged API but whose import does not
     /// prove it: no `use` binds the name, two bind it differently, or the
-    /// function may rebind a bare name.
+    /// function may shadow it with a local name or type.
     pub unproven_call_count: usize,
     /// The limit applied.
     pub limit: usize,
@@ -660,6 +661,56 @@ fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
     false
 }
 
+/// Whether a function declares its own type or module `name`, so that
+/// `name::..` there is not the imported one: a type parameter of the function
+/// or of its `impl` (whose header is part of a method's name), or an item in
+/// the body.
+fn declares_type(function: &Function<'_>, name: &str) -> bool {
+    // Any mention in the header counts: a miss is counted, a guess is not.
+    let owner = function
+        .name
+        .rsplit_once("::")
+        .map_or("", |(owner, _)| owner);
+    let in_impl_header = owner.split_once("impl<").is_some_and(|(_, header)| {
+        header
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+    });
+    if in_impl_header {
+        return true;
+    }
+    let Some(body) = function.body else {
+        return false;
+    };
+    let Some(tree) = rust_parser().and_then(|mut parser| parser.parse(body, None)) else {
+        return false;
+    };
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let declared = match node.kind() {
+            "type_parameter"
+            | "constrained_type_parameter"
+            | "optional_type_parameter"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "type_item"
+            | "mod_item" => node
+                .child_by_field_name("name")
+                .or_else(|| node.child_by_field_name("left")),
+            "token_tree" => continue,
+            _ => None,
+        };
+        if declared.is_some_and(|node| node.utf8_text(body.as_bytes()) == Ok(name)) {
+            return true;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    false
+}
+
 /// One unresolved call: the calling function, the edge, the callee marker.
 struct Call<'a> {
     caller: &'a str,
@@ -754,9 +805,12 @@ pub fn effects(
             unproven += usize::from(path_basis == "full_path" && could_be_cataloged(written));
             continue;
         };
-        // A bare name can be a local variable; the first segment of a path
-        // cannot.
-        if !written.contains("::") && may_be_shadowed(function.body, written) {
+        // A bare name can be a local variable, the head of a path a local type.
+        let shadowed = match written.split_once("::") {
+            None => may_be_shadowed(function.body, written),
+            Some((head, _)) => declares_type(function, head),
+        };
+        if shadowed {
             unproven += 1;
             continue;
         }

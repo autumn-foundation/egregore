@@ -76,7 +76,8 @@ file bind the name to different paths, or none binds it, the lane does not
 guess: the call is left out and counted in `unproven_call_count` if the catalog
 has an entry it could be. The same goes for a bare imported name (`read(..)`
 after `use std::fs::read`) when the function uses that name for anything but the
-call, such as a parameter or a local that shadows it. A large count means the answer has holes. One common
+call, such as a parameter or a local that shadows it, and for `Command::new`
+when `Command` is a type parameter or an item of the function itself. A large count means the answer has holes. One common
 cause is a parent module that `eg scan` could not parse (`eg query diagnostics`
 lists those).
 

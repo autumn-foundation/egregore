@@ -411,6 +411,53 @@ pub fn by_nested_fn() {
 }
 
 #[test]
+fn a_local_type_that_shadows_an_imported_type_is_not_an_effect() {
+    // A type parameter of the function or of its `impl`, or an item declared
+    // in the body, wins over `use std::process::Command`. Using the import as
+    // a type argument or a bound shadows nothing.
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        r#"use std::process::Command;
+
+pub struct Holder<T>(T);
+
+impl<Command: dependency::Factory> Holder<Command> {
+    pub fn by_impl_param(&self) {
+        Command::new("x");
+    }
+}
+
+impl<T> Holder<T> {
+    pub fn direct_method(&self) {
+        Command::new("x");
+    }
+}
+
+pub fn direct<T: Into<Command>>(_: T) -> Option<Command> {
+    Some(Command::new("x"))
+}
+
+pub fn by_fn_param<Command: dependency::Factory>() {
+    Command::new("x");
+}
+
+pub fn by_local_type() {
+    type Command = dependency::Tool;
+    Command::new("x");
+}
+"#,
+    )]);
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    let rows: Vec<&str> = report
+        .rows
+        .iter()
+        .map(|r| r.symbol_name.rsplit("::").next().unwrap_or_default())
+        .collect();
+    assert_eq!(rows, ["direct_method", "direct"]);
+    assert_eq!(report.unproven_call_count, 3);
+}
+
+#[test]
 fn a_super_glob_reads_the_parent_modules_imports() {
     // `cmd::run` and `cmd::deep::run` see the root's private `use std::fs`
     // through `use super::*`; `alone` has no glob, so its `fs` is unproven.
