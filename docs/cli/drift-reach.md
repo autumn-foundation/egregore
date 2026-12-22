@@ -5,8 +5,8 @@ reach**, and name the nearest callers to re-test first. The lane joins two
 answers Egregore already gives but never put side by side:
 
 - `eg query drift` ([query.md](query.md#eg-query-drift)) ranks the
-  `SemanticDrift` records history replay mints with `--embed`: "which symbols
-  changed *meaning* the most between two commits?"
+  store's `SemanticDrift` records: "which symbols changed *meaning* the most
+  between two commits?"
 - `eg query transitive-callers` ([transitive-callers.md](transitive-callers.md),
   issue #139) walks a symbol's inbound `CALLS`/`REFERENCES` closure.
 
@@ -23,6 +23,11 @@ reach_weight(symbol) = max_drift_score(symbol) × transitive_caller_count(symbol
 > never proof its behavior changed, and a caller is a call path that exists in
 > the graph, never proof that caller breaks. Absence of drift or of callers is
 > not proof of safety.
+
+> **No `eg` command writes `SemanticDrift` records** (issue #675), with or
+> without `--embed`. The lane answers only over records an external producer
+> wrote in the [semantic drift schema](../schema/semantic-drift.md); on any
+> other graph or store it exits 2 with `no_drift`.
 
 ## Synopsis
 
@@ -110,7 +115,7 @@ then `absent target` lines. Store-read names and paths are control-sanitized.
 |---|---|
 | 0 | Answer (including the `no_live_drift_targets` empty answer). |
 | 1 | `invalid_max_depth`, `invalid_limit`, `invalid_callers_per_row`, or `unsupported_combination` (`--at-head` with `--all-history`). |
-| 2 | `no_drift`: no live `SemanticDrift` record in scope. Measure drift by replaying history into an embedded store with `--embed`. |
+| 2 | `no_drift`: no live `SemanticDrift` record in scope. No `eg` command writes these records; an external producer must supply them. |
 
 Errors print `{"ok":false,"error":{"code":…}}` on stdout.
 
@@ -124,8 +129,8 @@ order, and across `--graph` vs `--data-dir` for the same records.
 ## Limits
 
 - One caller walk per distinct drifted target, each over the walk corpus, so
-  cost is `O(targets × records)`. Fine for the drift sets replay produces
-  today; a shared inbound index is the obvious follow-up if it grows.
+  cost is `O(targets × records)`. Fine for small drift
+  sets; a shared inbound index is the obvious follow-up if they grow.
 - `--repo` scopes drift records, not callers: a cross-repository call edge in a
   shared store still counts toward reach.
 - No `--at`/`--as-of` and no `--daemon` path in this slice.

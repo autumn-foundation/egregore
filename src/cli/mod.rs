@@ -2509,6 +2509,9 @@ pub(crate) enum QuerySubcommand {
     /// prioritization LEADS, never proof of breakage. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
     ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
+    ///
     /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
     /// flags; 2 no `SemanticDrift` record in scope.
     DriftReach {
@@ -2838,6 +2841,9 @@ pub(crate) enum QuerySubcommand {
         format: OutputFormat,
     },
     /// Find semantic drift nodes ranked by score descending.
+    ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
     Drift {
         /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
         #[arg(long)]

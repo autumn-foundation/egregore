@@ -608,6 +608,11 @@ fn cli_exit_codes_for_no_drift_and_bad_input() {
     let (code, stdout) = cli(&path, &[]);
     assert_eq!(code, 2);
     assert!(stdout.contains("no_drift"), "{stdout}");
+    // Issue #675: the remedy must not name an eg step that cannot help.
+    assert!(stdout.contains("no eg command writes them"), "{stdout}");
+    assert!(stdout.contains("external producer"), "{stdout}");
+    assert!(!stdout.contains("--embed"), "{stdout}");
+    assert!(!stdout.contains("scan-history"), "{stdout}");
 
     let f = seed();
     let (_t2, path) = write_graph(&f.graph);
