@@ -15,7 +15,8 @@
 //!
 //! - a callee whose first segment is bound by a `use` in the same file reads
 //!   through that import, or through a parent module's import when the file
-//!   has a `use super::*`; a fully written path stands as written;
+//!   has a `use super::*`, and on through any import that path starts with; a
+//!   fully written path stands as written;
 //! - a name bound to two different paths in one file is never guessed. Import
 //!   facts are per file, not per module, so such a call, or one with no import
 //!   at all, is counted in `unproven_call_count` when the catalog has an entry
@@ -319,8 +320,8 @@ pub struct EffectRow {
     /// `std_catalog`, or `also` for a caller-supplied rule.
     pub matched_by: &'static str,
     /// How the API's path is known: `full_path` (written out at the call),
-    /// `file_import` (a `use` in the same file) or `super_glob` (a `use` in a
-    /// parent module, seen through `use super::*`).
+    /// `file_import` (one or more `use`s in the same file) or `super_glob` (at
+    /// least one `use` in a parent module, seen through `use super::*`).
     pub path_basis: &'static str,
     /// Record ID of the calling function.
     pub record_id: String,
@@ -560,27 +561,52 @@ fn parent_module_files(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every path `name` is bound to in `file`. When the file binds it nowhere but
-/// has a `use super::*`, the module above it is read instead: a private `use`
-/// is visible to child modules. The flag says the glob was needed.
-fn bound_paths(imports: &Imports<'_>, file: FileKey<'_>, name: &str) -> (BTreeSet<String>, bool) {
-    let (repo, path) = file;
+/// One `use` binding: the file that holds it, the name, the path it stands for.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Binding {
+    file: String,
+    name: String,
+    path: String,
+}
+
+/// Every binding of `name` in `file`, without those already `followed`. When
+/// the file has none left but has a `use super::*`, the module above it is read
+/// instead: a private `use` is visible to child modules. The flag says the glob
+/// was needed.
+fn bindings_of(
+    imports: &Imports<'_>,
+    (repo, path): FileKey<'_>,
+    name: &str,
+    followed: &[Binding],
+) -> (BTreeSet<Binding>, bool) {
     let mut files = vec![path.to_owned()];
     let mut through_glob = false;
     while !files.is_empty() {
-        let mut paths = BTreeSet::new();
+        let mut found = BTreeSet::new();
         let mut above = Vec::new();
         for file in &files {
-            let Some(found) = imports.get(&(repo, file.as_str())) else {
+            let Some(bound) = imports.get(&(repo, file.as_str())) else {
                 continue;
             };
-            paths.extend(found.names.get(name).into_iter().flatten().cloned());
-            if found.super_glob {
+            found.extend(
+                bound
+                    .names
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|path| Binding {
+                        file: file.clone(),
+                        name: name.to_owned(),
+                        path: path.clone(),
+                    })
+                    .filter(|binding| !followed.contains(binding)),
+            );
+            if bound.super_glob {
                 above.extend(parent_module_files(file));
             }
         }
-        if !paths.is_empty() {
-            return (paths, through_glob);
+        if !found.is_empty() {
+            return (found, through_glob);
         }
         // Each step goes up the module tree, so the climb ends.
         files = above;
@@ -595,9 +621,16 @@ enum Callee {
     Imported(String, &'static str),
     /// Nothing binds the first segment: the path stands as written.
     Unbound,
-    /// Imports disagree about the first segment: every full path it could be.
-    Conflicting(Vec<String>),
+    /// Imports disagree about a first segment: every full path it could be.
+    Conflicting(BTreeSet<String>),
+    /// Imports disagree so often that not every path was read.
+    Unreadable,
 }
+
+/// Import bindings followed for one callee before it is [`Callee::Unreadable`].
+/// Each conflict in a chain multiplies the paths, so a file could ask for
+/// exponentially many.
+const MAX_BINDINGS_FOLLOWED: usize = 256;
 
 /// A path without the whitespace Rust allows around `::` (`std :: fs`).
 fn compact_path(path: &str) -> String {
@@ -607,28 +640,52 @@ fn compact_path(path: &str) -> String {
         .join("::")
 }
 
+/// Reads the first segment of `written` through imports until it names none.
+///
+/// The path an import gives can itself start with an imported name (`use
+/// std::fs as disk; use disk::read;`), which is read in the file that holds
+/// that import. No binding is followed twice on one path, so a cycle ends, and
+/// `use fs::read as fs` does not read its own `fs`. A leading `::` starts at a
+/// crate, which no import renames.
 fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Callee {
-    let (head, tail) = written.split_at(written.find("::").unwrap_or(written.len()));
-    let (paths, through_glob) = bound_paths(imports, file, head);
-    let mut full: Vec<String> = paths
-        .iter()
-        .map(|path| format!("{path}{tail}").trim_start_matches("::").to_owned())
-        .collect();
-    match (full.len(), full.pop()) {
-        (1, Some(path)) => Callee::Imported(
-            path,
-            if through_glob {
-                "super_glob"
-            } else {
-                "file_import"
-            },
-        ),
-        (_, Some(last)) => {
-            full.push(last);
-            Callee::Conflicting(full)
+    let (repo, path) = file;
+    let mut full = BTreeSet::new();
+    let mut through_glob = false;
+    let mut followed_count = 0;
+    let mut pending = vec![(written.to_owned(), path.to_owned(), Vec::<Binding>::new())];
+    while let Some((path, file, followed)) = pending.pop() {
+        let (head, tail) = path.split_at(path.find("::").unwrap_or(path.len()));
+        let (bindings, glob) = bindings_of(imports, (repo, &file), head, &followed);
+        if bindings.is_empty() {
+            if followed.is_empty() {
+                return Callee::Unbound;
+            }
+            full.insert(path.trim_start_matches("::").to_owned());
+            continue;
         }
-        (_, None) => Callee::Unbound,
+        through_glob |= glob;
+        followed_count += bindings.len();
+        if followed_count > MAX_BINDINGS_FOLLOWED {
+            return Callee::Unreadable;
+        }
+        for binding in bindings {
+            let next = format!("{}{tail}", binding.path);
+            let mut followed = followed.clone();
+            let file = binding.file.clone();
+            followed.push(binding);
+            pending.push((next, file, followed));
+        }
     }
+    if full.len() > 1 {
+        return Callee::Conflicting(full);
+    }
+    let basis = if through_glob {
+        "super_glob"
+    } else {
+        "file_import"
+    };
+    full.pop_first()
+        .map_or(Callee::Unbound, |path| Callee::Imported(path, basis))
 }
 
 /// Whether something inside a function may rebind `name`, so that `name(..)`
@@ -814,6 +871,10 @@ pub fn effects(
             Callee::Conflicting(paths) => {
                 let effect = |path: &String| classify(path, options.also).is_some();
                 unproven += usize::from(paths.iter().any(effect));
+                continue;
+            }
+            Callee::Unreadable => {
+                unproven += 1;
                 continue;
             }
         };
