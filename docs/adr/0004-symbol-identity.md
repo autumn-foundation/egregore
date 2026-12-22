@@ -95,7 +95,7 @@ as a non-identity field.
 
 `Import` and `Module` nodes use the same ordinal rule for collisions, but only
 from the second occurrence on. See
-[ADR 0018](0018-repeated-import-and-module-identity.md).
+[ADR 0019](0019-repeated-import-and-module-identity.md).
 
 ## Consequences
 

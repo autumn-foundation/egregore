@@ -185,7 +185,7 @@ pub fn next_symbol_ordinal(
 /// `identity` is the plain preimage. The first occurrence keeps the ID of that
 /// preimage, so an ID that never collides is unaffected; a repeat (the same
 /// import in two scopes, one module under two `cfg` gates) appends its ordinal
-/// (`1`, `2`, …). See `docs/adr/0018-repeated-import-and-module-identity.md`.
+/// (`1`, `2`, …). See `docs/adr/0019-repeated-import-and-module-identity.md`.
 pub fn repeatable_node_id(
     ordinals: &mut BTreeMap<String, u64>,
     identity: &[&str],

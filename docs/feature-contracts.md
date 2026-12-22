@@ -277,6 +277,21 @@ installable observability seam, so the engine's own reason cannot be quoted; and
 there is NO automatic repair — the remedy is a fresh `--data-dir`. See
 `docs/cli/semantic-index-identity.md` and `docs/cli/store-upgrade.md`.
 
+### `eg repair run --records` (#613)
+
+Finds stored records that no longer decode and, under `--confirm`, takes them
+out in one transaction under the store lease. List by default, from a private
+copy. A tombstone with only its producer damaged is rewritten in place of
+retired, so a deletion is never undone. Records of an unknown schema version and
+entities that Egregore did not write are counted and never changed; a damaged
+node with such an edge is kept (`keep_protected_edge`). Rows carry a
+record ID only when it has the form of a known domain, and never a stored value.
+Every decode error names the record's domain, its storage ID and this command.
+HONEST LIMITS: a wrong string that still decodes is not found, and content comes
+back only by ingesting the source again. The cause, a kill between the renames of
+the string table and the graph file, is prevented by ADR 0018. See
+`docs/cli/repair.md`.
+
 ## Runtime logs
 
 ### `eg scan-logs` (#319/#320/#321)
@@ -486,8 +501,11 @@ the in-memory resume passed 6,986 MiB before it finished parsing. A frontier of 
 repositories, one whose chains share a commit SHA, or one written with `--raw-literals`
 that the run redacts resumes in memory (`StreamedResume::InMemory`). Pinned by
 `tests/integration/history_streamed_resume.rs` and the stub-state tests in
-`src/history_delta/tests.rs`. Honest limit: `eg refresh`'s history catch-up still resumes in
-memory.
+`src/history_delta/tests.rs`. The history catch-up of `eg refresh` streams its frontier the
+same way, with the same three in-memory cases, which it names on stderr. A cold-cache
+refresh (the first after `eg init`) finds the records to retire in the store as stored,
+without rebuilding every commit: 13,569 MiB to 3,387 MiB on a 60-commit slice of this
+repository.
 
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 
@@ -844,6 +862,11 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 `--at`/`--as-of` where offered (exit 1 `unsupported_combination`); `symbol` discloses the corpus
 per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
 contract is documented once in `docs/cli/corpus-modes.md`.
+
+History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
+commit look absent. A window that leaves out a commit named by `--at`, `--as-of` or a range is
+refused with `commit_outside_history_window`, and a window that holds no stored commit with
+`empty_history_window` (both exit 2, JSON envelope on stdout in every `--format`).
 
 ```powershell
 # Symbol-level cross-domain context
@@ -1381,7 +1404,7 @@ bare `use`) keyword prefix the extractor leaves on a re-export node's `name`
 (`pub use crate::internal::Widget`) is stripped before matching, so `crate::…` re-export sites
 are found (issue #449). Liveness follows the shared
 latest-write-wins `Liveness` gate so `--graph` and `--data-dir` agree on tombstoned/revived
-imports. An import repeated in one file gives one row per site (issue #623, ADR 0018). This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
+imports. An import repeated in one file gives one row per site (issue #623, ADR 0019). This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
 `scan-history` graph the lane now defaults to the HEAD-anchored corpus (imports current at each
 repository's stamped HEAD), flipping the pre-#427 default that read the UNION of all commit
 snapshots (history replay never tombstones a later-removed import, so under the old default an

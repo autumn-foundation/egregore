@@ -171,6 +171,12 @@ To resume, the store keeps the last replay as a frontier at
 replay (a windowed `--max-commits`/`--since`/`--from`/`--to` replay is not a
 frontier). It costs one more copy of the history graph on disk.
 
+The resume streams the frontier, so its memory is a few fields per stored
+record plus one new commit's tree, not the whole history (issue #651). The
+frontiers that `eg scan-history --resume-from` cannot stream
+([memory](scan-history.md)) are resumed in memory instead, and the refresh
+says so on stderr.
+
 `history.status` in the report says what happened:
 
 | Status | Meaning |

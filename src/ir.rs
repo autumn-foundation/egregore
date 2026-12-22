@@ -1685,7 +1685,7 @@ pub enum GraphRecord {
         ///
         /// Also present on a `Module` or `Import` node that repeats an earlier
         /// one in its file, where it is at least 1; see
-        /// `docs/adr/0018-repeated-import-and-module-identity.md`.
+        /// `docs/adr/0019-repeated-import-and-module-identity.md`.
         #[serde(skip_serializing_if = "Option::is_none")]
         disambiguator: Option<u64>,
         // ── Declaration-surface fields (issues #124 / #213 / #257) ────────────

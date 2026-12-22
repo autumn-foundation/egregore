@@ -432,7 +432,7 @@ that shared one ID, and leaves every other node ID as it was, bumps neither
 version.
 Issue #623 is the one case so far: a repeated `Import` or `Module` in one file
 takes a source-order ordinal, stored in the existing `disambiguator` field
-([ADR 0018](../adr/0018-repeated-import-and-module-identity.md)). It bumped
+([ADR 0019](../adr/0019-repeated-import-and-module-identity.md)). It bumped
 `CACHE_SCHEMA_VERSION` 34 → 35 so that unchanged files are extracted again.
 
 A bump of the epoch must also extend `codegraph_id_epoch_for` (the
