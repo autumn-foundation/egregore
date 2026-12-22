@@ -33,6 +33,14 @@ use crate::{
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
+mod string_table;
+mod undecodable;
+
+pub use undecodable::{
+    RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
+    UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
+};
+
 #[cfg(feature = "embeddings")]
 const SEMANTIC_INITIAL_CANDIDATE_MULTIPLIER: usize = 8;
 #[cfg(feature = "embeddings")]
@@ -808,6 +816,19 @@ impl EmbeddedAletheiaSink {
         lease: Option<StoreLease>,
         read_as_of: Option<::aletheiadb::Timestamp>,
     ) -> AdapterResult<Self> {
+        let mut sink = Self::open_unindexed(data_dir, lease, read_as_of)?;
+        sink.rebuild_lookup_indexes()?;
+        Ok(sink)
+    }
+
+    /// Opens the store without reading its records into the lookup indexes,
+    /// which fails on a record that does not decode. Only a scan of the
+    /// physical records may use the result: every lookup answers "absent".
+    fn open_unindexed(
+        data_dir: &Path,
+        lease: Option<StoreLease>,
+        read_as_of: Option<::aletheiadb::Timestamp>,
+    ) -> AdapterResult<Self> {
         // Test-only: cap concurrent embedded stores (and serialise under disk
         // pressure) before spinning up the store's background flush thread.
         #[cfg(test)]
@@ -832,6 +853,7 @@ impl EmbeddedAletheiaSink {
         // process-global and read once at open, so this is a per-process budget.
         config.persistence.max_interned_strings =
             usize::try_from(super::preflight::MAX_INTERNED_STRINGS).unwrap_or(usize::MAX);
+        string_table::pin_string_ids(&config);
         let db = ::aletheiadb::AletheiaDB::with_unified_config(config).map_err(|error| {
             // Issue #54: the key material loaded (checked pre-open), so a
             // failed open under an encrypted marker means a wrong key.
@@ -850,7 +872,7 @@ impl EmbeddedAletheiaSink {
                 message: classify_open_error(data_dir, &error.to_string()),
             }
         })?;
-        let mut sink = Self {
+        Ok(Self {
             db,
             node_lookup: NodeLookupIndex::default(),
             tombstone_ids: BTreeMap::new(),
@@ -873,9 +895,7 @@ impl EmbeddedAletheiaSink {
             per_record_fallback_writes: 0,
             #[cfg(test)]
             read_back_edge_reads: std::sync::atomic::AtomicUsize::new(0),
-        };
-        sink.rebuild_lookup_indexes()?;
-        Ok(sink)
+        })
     }
 
     /// Opens a store and pre-loads embedding vectors so they are stored in each
@@ -3465,7 +3485,8 @@ impl GraphSink for EmbeddedAletheiaSink {
 impl EmbeddedAletheiaSink {
     fn rebuild_lookup_indexes(&mut self) -> AdapterResult<()> {
         for node_id in self.view_node_ids() {
-            self.index_stored_node(node_id, "embedded-store")?;
+            self.index_stored_node(node_id, "embedded-store")
+                .map_err(|error| name_stored_record(error, "node", node_id.as_u64()))?;
             // Rebuild edge_seqs: track the latest egregore_seq stored on each edge.
             // A higher seq means the edge was written later than something with a lower seq.
             for edge_id in self.view_outgoing_edges(node_id) {
@@ -5477,8 +5498,17 @@ impl EmbeddedAletheiaSink {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn read_node_record_internal(
+        &self,
+        record_id: &str,
+        node_id: ::aletheiadb::NodeId,
+    ) -> AdapterResult<GraphRecord> {
+        self.decode_node_record(record_id, node_id)
+            .map_err(|error| name_stored_record(error, "node", node_id.as_u64()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_node_record(
         &self,
         record_id: &str,
         node_id: ::aletheiadb::NodeId,
@@ -6230,6 +6260,15 @@ impl EmbeddedAletheiaSink {
         record_id: &str,
         node_id: ::aletheiadb::NodeId,
     ) -> AdapterResult<GraphRecord> {
+        self.decode_tombstone_record(record_id, node_id)
+            .map_err(|error| name_stored_record(error, "node", node_id.as_u64()))
+    }
+
+    fn decode_tombstone_record(
+        &self,
+        record_id: &str,
+        node_id: ::aletheiadb::NodeId,
+    ) -> AdapterResult<GraphRecord> {
         let node = self
             .view_node(node_id)
             .map_err(|error| read_back_error(record_id, error.to_string()))?;
@@ -6286,12 +6325,21 @@ impl EmbeddedAletheiaSink {
         Ok(record)
     }
 
+    fn read_edge_record_internal(
+        &self,
+        record_id: &str,
+        edge_id: ::aletheiadb::EdgeId,
+    ) -> AdapterResult<GraphRecord> {
+        self.decode_edge_record(record_id, edge_id)
+            .map_err(|error| name_stored_record(error, "edge", edge_id.as_u64()))
+    }
+
     // A long but flat field-by-field edge reconstruction; each optional edge
     // property (resolution, frame_resolution, frame_index, basis,
     // call_site_spans_json, is_exhaustive, …) is parsed inline, so the line
     // count exceeds the default lint threshold.
     #[allow(clippy::too_many_lines)]
-    fn read_edge_record_internal(
+    fn decode_edge_record(
         &self,
         record_id: &str,
         edge_id: ::aletheiadb::EdgeId,
@@ -6506,6 +6554,31 @@ fn read_back_error(record_id: &str, message: impl Into<String>) -> AdapterError 
     AdapterError::ReadBack {
         record_id: record_id.to_owned(),
         message: message.into(),
+    }
+}
+
+/// Adds to a decode error what an operator needs to find the stored record
+/// (issue #613): its domain, its storage ID and the command that lists it.
+///
+/// A stored record ID of no known domain is not repeated: damage can put any
+/// stored text in its place, so the storage ID names the record instead.
+fn name_stored_record(error: AdapterError, entity: &str, storage_id: u64) -> AdapterError {
+    let AdapterError::ReadBack { record_id, message } = error else {
+        return error;
+    };
+    let (record_id, domain) = match (
+        undecodable::known_record_id(&record_id),
+        crate::daemon::IngestDomain::of_id(&record_id),
+    ) {
+        (Some(_), Some(domain)) => (record_id, domain.as_str()),
+        _ => (format!("(stored {entity} {storage_id})"), "unknown"),
+    };
+    AdapterError::ReadBack {
+        record_id,
+        message: format!(
+            "{message} (domain {domain}, stored {entity} {storage_id}; `eg repair run --data-dir \
+             <dir> --records` lists every stored record that does not decode)"
+        ),
     }
 }
 

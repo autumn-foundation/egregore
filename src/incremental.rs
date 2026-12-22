@@ -954,9 +954,11 @@ fn invalidated_record_tombstone(
 /// records are never touched, and records other producers wrote into the code
 /// domain (agent claims, imported diagnostics) are never touched.
 ///
-/// `store_records` must be the store's current-state read in write order, as
-/// [`crate::adapters::aletheiadb::EmbeddedAletheiaSink::read_all_records`]
-/// returns it.
+/// `store_records` must be the store's current-state read in write order.
+/// [`crate::adapters::aletheiadb::EmbeddedAletheiaSink::read_all_records_physical`]
+/// is enough: rebuilding delta-encoded history only repeats commit-stamped
+/// records under other stamps, and the answer reads whether a record is
+/// stamped, not the stamp.
 #[must_use]
 pub fn cold_refresh_stale_tombstones(
     store_records: &[GraphRecord],
