@@ -920,6 +920,10 @@ struct PressureTracker {
     /// When each in-flight write was admitted (Unix milliseconds), oldest
     /// first. The one worker finishes writes in the order they came.
     admitted_at: Mutex<VecDeque<u64>>,
+    /// Held while a request counts its write and sends it to the queue, so
+    /// `admitted_at` keeps the order of the queue and a rollback takes back
+    /// its own entry.
+    admission: Mutex<()>,
     timings: WriteTimings,
     saturated: AtomicBool,
     total_rejections: AtomicU64,
@@ -935,6 +939,7 @@ impl PressureTracker {
             capacity: capacity.max(1),
             inflight: AtomicUsize::new(0),
             admitted_at: Mutex::new(VecDeque::new()),
+            admission: Mutex::new(()),
             timings: WriteTimings::default(),
             saturated: AtomicBool::new(false),
             total_rejections: AtomicU64::new(0),
@@ -963,10 +968,20 @@ impl PressureTracker {
         self.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Rolls back the speculative enqueue count and records the rejection.
-    fn on_reject_after_rollback(&self, operation: &'static str, request_id: &str) {
-        self.rollback_enqueue();
-        self.on_reject(operation, request_id);
+    /// Counts a write and sends it with `send`, as one step among requests.
+    /// A write that `send` refuses is not counted.
+    fn admit<E>(
+        &self,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let _one_at_a_time = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Counted before the worker can see the write, so its `on_complete`
+        // never underflows the depth.
+        self.on_enqueue();
+        send().inspect_err(|_| self.rollback_enqueue())
     }
 
     /// Records that the worker finished a write, draining one queue slot.
@@ -15565,10 +15580,8 @@ fn enqueue_write_with_persist(
         ticket: Arc::clone(&ticket),
         response_tx,
     };
-    // Count the in-flight write before the worker can observe it, so the
-    // worker's matching `on_complete` can never underflow the depth counter.
-    state.pressure.on_enqueue();
-    match state.write_tx.try_send(command) {
+    let sent = state.pressure.admit(|| state.write_tx.try_send(command));
+    match sent {
         Ok(()) => {
             let answer = wait.map_or_else(
                 || {
@@ -15597,9 +15610,7 @@ fn enqueue_write_with_persist(
             }
         }
         Err(mpsc::TrySendError::Full(_)) => {
-            state
-                .pressure
-                .on_reject_after_rollback("records/ingest", request_id);
+            state.pressure.on_reject("records/ingest", request_id);
             // Count the retryable-overload rejection here (issue #61), the single
             // admission reject site, so both foreground ingest and background
             // job-path rejections are tallied exactly once. The `handle_request`
@@ -15609,7 +15620,6 @@ fn enqueue_write_with_persist(
             Err(ApiError::overloaded())
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
-            state.pressure.rollback_enqueue();
             Err(ApiError::internal("write worker disconnected"))
         }
     }
@@ -18366,7 +18376,8 @@ mod tests {
         tracker.on_complete();
         tracker.on_complete();
         // C's rejection is now recorded (rolling back its speculative count).
-        tracker.on_reject_after_rollback("records/ingest", "req-late");
+        tracker.rollback_enqueue();
+        tracker.on_reject("records/ingest", "req-late");
 
         assert_eq!(
             tracker.state(),
@@ -18942,13 +18953,40 @@ mod tests {
         assert_eq!(oldest(&tracker), 1_000);
         // A write that was not admitted leaves the oldest one in place.
         tracker.on_enqueue();
-        tracker.on_reject_after_rollback("records/ingest", "req");
+        tracker.rollback_enqueue();
+        tracker.on_reject("records/ingest", "req");
         assert_eq!(oldest(&tracker), 1_000);
         tracker.on_complete();
         assert_eq!(oldest(&tracker), 2_000);
         assert!(tracker.snapshot_json()["oldest_pending"]["age_ms"].is_u64());
         tracker.on_complete();
         assert!(tracker.snapshot_json()["oldest_pending"].is_null());
+    }
+
+    #[test]
+    fn pending_writes_keep_the_queue_order_under_contention() {
+        let tracker = PressureTracker::new(8);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let next = AtomicU64::new(0);
+        let refused = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let sent = tracker.admit(|| {
+                        // Names the write and its entry with one number.
+                        let number = next.fetch_add(1, Ordering::SeqCst);
+                        *tracker.admitted_at().back_mut().expect("its entry") = number;
+                        tx.try_send(number)
+                    });
+                    if sent.is_err() {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(refused.load(Ordering::SeqCst), 8);
+        let queued: Vec<u64> = rx.try_iter().collect();
+        assert_eq!(Vec::from(tracker.admitted_at().clone()), queued);
     }
 
     #[test]
