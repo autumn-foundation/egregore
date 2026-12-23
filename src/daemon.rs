@@ -2191,12 +2191,14 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         storage_mode: storage_mode.clone(),
         key_source: key_source.clone(),
     };
-    write_metadata(&config.data_dir, &metadata)?;
-    lease.write_metadata(&metadata)?;
 
     let sink = Arc::new(RwLock::new(sink));
     let (write_tx, write_rx) = mpsc::sync_channel(config.write_queue_capacity);
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
+    // Published only once the receipts are loaded: a client that reads
+    // `running` must not find a daemon that then fails to start.
+    write_metadata(&config.data_dir, &metadata)?;
+    lease.write_metadata(&metadata)?;
     let state = shared.state;
     let shutdown = shared.shutdown;
     let worker = spawn_write_worker(
