@@ -327,6 +327,9 @@ scanned source file.  On each refresh:
 
 The cache is updated atomically at the end of each refresh.
 
+Counters for a one-file edit are in
+[`docs/perf/refresh-edit-baselines.md`](../perf/refresh-edit-baselines.md).
+
 ---
 
 ## Trust Preservation
