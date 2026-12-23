@@ -11,7 +11,9 @@ use tree_sitter::{Node, Parser, TreeCursor};
 
 mod local_scope;
 
-use self::local_scope::{LocalName, LocalScopes, has_glob_import, import_bindings};
+use self::local_scope::{
+    LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings,
+};
 use crate::{
     error::{CodegraphError, Result},
     fs::SourceFile,
@@ -686,6 +688,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             }
             if has_glob_import(node) {
                 self.glob_import_modules.insert(self.module_names.clone());
+                self.record_glob_reexports(node);
             }
         }
         let name = import_name(self.node_text(node));
@@ -1288,6 +1291,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             }
         }
         self.facts.call_sites.push(fact);
+    }
+
+    /// Records the modules that a `pub use …::*;` re-exports, as the `*` of the
+    /// current module.
+    fn record_glob_reexports(&mut self, node: Node<'_>) {
+        let is_public = node
+            .named_child(0)
+            .is_some_and(|child| child.kind() == "visibility_modifier");
+        if !is_public {
+            return;
+        }
+        let mut opened = Vec::new();
+        collect_glob_paths(node, self.source, "", &mut opened);
+        let path = self.module_names.iter().map(String::as_str).chain(["*"]);
+        let path = path.collect::<Vec<_>>().join("::");
+        for module in opened {
+            if let Some(target) = bind_import_path(&module, &self.module_names) {
+                self.facts.module_imports.push(ModuleImportFact {
+                    path: path.clone(),
+                    target,
+                });
+            }
+        }
     }
 
     /// Stores what every queued path refers to, now that the file's items and

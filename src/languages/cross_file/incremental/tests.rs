@@ -164,7 +164,8 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
     }
     for _ in 0..rng.below(3) {
         let mut bound = module.clone();
-        bound.push(rng.pick(NAMES).to_owned());
+        let is_glob = rng.below(3) == 0;
+        bound.push(if is_glob { "*" } else { rng.pick(NAMES) }.to_owned());
         let named = rng.pick(NAMES);
         if let Some(target) = random_binding(rng, named) {
             facts.module_imports.push(ModuleImportFact {

@@ -345,6 +345,33 @@ fn reexport_of_an_unknown_crate_is_not_a_certain_callee() {
 }
 
 #[test]
+fn glob_reexport_from_outside_is_not_a_certain_callee() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod chain;\npub mod local;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/api.rs", "pub use std::mem::*;\n"),
+        ("src/chain.rs", "pub use crate::api::*;\n"),
+        (
+            "src/local.rs",
+            "pub use crate::other::{*};\npub use std::mem::*;\n",
+        ),
+        ("src/other.rs", "pub fn swap() {}\n"),
+        (
+            "src/user.rs",
+            "pub fn outside() {\n    use crate::api::swap as invoke;\n    invoke();\n}\n\npub fn two_hops() {\n    use crate::chain::swap as invoke;\n    invoke();\n}\n\npub fn inside() {\n    use crate::local::swap as invoke;\n    invoke();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::outside", "other::swap"), Some("ambiguous"));
+    assert_eq!(
+        scan.call("user::two_hops", "other::swap"),
+        Some("ambiguous")
+    );
+    assert_eq!(scan.call("user::inside", "other::swap"), Some("resolved"));
+}
+
+#[test]
 fn receiver_type_is_read_where_the_binding_is_declared() {
     let scan = scan(&[
         ("src/lib.rs", "pub mod a;\npub mod b;\npub mod user;\n"),

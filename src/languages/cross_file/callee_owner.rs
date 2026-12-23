@@ -32,8 +32,10 @@ pub enum PathBinding {
     External,
 }
 
-/// A module-level import, which other modules can use as a path to its target
-/// (`pub use a::original as exported;` in `api` makes `api::exported`).
+/// A module-level import, which other modules can use as a path to its target.
+///
+/// `pub use a::original as exported;` in `api` makes `api::exported`, and
+/// `pub use a::*;` there makes `api::*`, whose target is the module `a`.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModuleImportFact {
     /// Crate-root-relative path of the bound name (`api::exported`).
@@ -468,12 +470,60 @@ impl<'facts> DefinitionIndex<'facts> {
                 self.binding_pins(&import.target, candidate, import_root, hops - 1)
             });
         }
-        root.is_some() || {
-            let library = own_library_root(crate_root);
-            self.definition_crate_root(candidate) == library
-                && (library != crate_root
-                    || own_module_holds(path, &candidate.match_segments.join("::")))
+        if let Some(root) = root {
+            let module = path.rsplit_once("::").map_or("", |(module, _)| module);
+            return !self.glob_may_bring_other(module, root, candidate, hops);
         }
+        let library = own_library_root(crate_root);
+        self.definition_crate_root(candidate) == library
+            && (library != crate_root
+                || own_module_holds(path, &candidate.match_segments.join("::")))
+    }
+
+    /// Whether a glob re-export of `module` can bring in a function that the
+    /// graph does not hold, instead of `candidate` (`pub use std::mem::*;`).
+    fn glob_may_bring_other(
+        &self,
+        module: &str,
+        crate_root: &str,
+        candidate: &DefinitionFact,
+        hops: usize,
+    ) -> bool {
+        self.note_read(|| incremental::ReadKey::Import("*".to_owned()));
+        let glob = if module.is_empty() {
+            "*".to_owned()
+        } else {
+            format!("{module}::*")
+        };
+        let opened: Vec<&PathBinding> = self
+            .imports_by_name
+            .get("*")
+            .into_iter()
+            .flatten()
+            .filter(|(root, import)| root == crate_root && import.path == glob)
+            .map(|(_, import)| &import.target)
+            .collect();
+        let owner = candidate
+            .match_segments
+            .split_last()
+            .map(|(_, owner)| owner);
+        let owner = owner.unwrap_or_default().join("::");
+        let holds_candidate = |target: &PathBinding| match target {
+            PathBinding::External => false,
+            PathBinding::InCrate(path) => owner == *path,
+            // A child module, or an unknown crate.
+            PathBinding::Named(path) => {
+                self.workspace_crate_root(path).is_some()
+                    || format!("::{owner}").ends_with(&format!("::{path}"))
+            }
+        };
+        !opened.iter().any(|target| holds_candidate(target))
+            && opened.iter().any(|target| match target {
+                PathBinding::InCrate(path) => {
+                    hops > 0 && self.glob_may_bring_other(path, crate_root, candidate, hops - 1)
+                }
+                PathBinding::Named(_) | PathBinding::External => true,
+            })
     }
 
     /// Whether a path call starts at a module imported from outside the

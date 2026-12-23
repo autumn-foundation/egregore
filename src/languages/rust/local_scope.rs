@@ -8,7 +8,7 @@
 
 use tree_sitter::Node;
 
-use super::{collect_self_leaves, node_source, use_bound_import_paths};
+use super::{collect_self_leaves, join_use_path, node_source, use_bound_import_paths};
 
 /// What a name refers to inside a function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +144,38 @@ pub(super) fn import_bindings(node: Node<'_>, source: &str) -> Vec<(String, Stri
 pub(super) fn has_glob_import(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.kind() == "use_wildcard" || node.named_children(&mut cursor).any(has_glob_import)
+}
+
+/// Appends the module path that each `*` leaf of a use-tree opens.
+pub(super) fn collect_glob_paths(
+    node: Node<'_>,
+    source: &str,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    let join = |path: Option<Node<'_>>| {
+        path.map_or_else(
+            || prefix.to_owned(),
+            |path| join_use_path(prefix, node_source(path, source).trim()),
+        )
+    };
+    match node.kind() {
+        // A bare `*` in a group opens the group's own path.
+        "use_wildcard" => out.push(join(node.named_child(0))),
+        "scoped_use_list" => {
+            if let Some(list) = node.child_by_field_name("list") {
+                let prefix = join(node.child_by_field_name("path"));
+                collect_glob_paths(list, source, &prefix, out);
+            }
+        }
+        "use_declaration" | "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_glob_paths(child, source, prefix, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Collects the variables a pattern binds.
