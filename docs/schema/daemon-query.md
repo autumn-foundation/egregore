@@ -111,13 +111,24 @@ Every successful query returns HTTP 200 with:
 `page.cursor` is always `null` and `page.has_more` is always `false` in v1
 (full-page results only). `page.returned` is the count of items in `records`.
 
-A current-state verb answers from the daemon's shared store snapshot, read
-once per write and reused until the next write lands. The read that fills it
-holds the store read lock, which the write worker takes exclusively, only for
-reading the stored records: rebuilding a delta-encoded `scan-history` ingest
-into every commit's full state is pure work over the records already read and
-runs after the lock is released (measured in
-[`docs/perf/daemon-read-baselines.md`](../perf/daemon-read-baselines.md)).
+The daemon reads the store once per write and reuses that read until the next
+write lands. The read holds the store read lock, which the write worker takes
+exclusively, only for reading the stored records.
+
+Over a delta-encoded `scan-history` ingest
+([ADR 0020](../adr/0020-daemon-reads-keep-the-head-view.md)):
+
+- a current-state verb answers from the state at HEAD, built once per write
+  after the lock is released;
+- a verb pinned to a past commit or instant rebuilds only the records, or only
+  the commits, that the request names;
+- no request rebuilds every commit's full state. Measurements:
+  [`docs/perf/daemon-read-baselines.md`](../perf/daemon-read-baselines.md).
+
+`symbol_by_name` and `file_defines` report the corpus they answered from in a
+result-level `corpus_mode` (`head_anchored`, `single_snapshot`, `commit_pinned`
+or `union`; see [`docs/cli/corpus-modes.md`](../cli/corpus-modes.md)).
+`symbol_by_name` with `as_of.transaction_time` reports `tx_as_of` instead.
 
 Error responses follow the standard envelope in
 [`docs/schema/daemon-api.md §4`](daemon-api.md).
@@ -161,10 +172,10 @@ wins and this document needs a fix.
 | Verb                    | Status      | Params                        | Notes |
 |-------------------------|-------------|-------------------------------|-------|
 | `get_records`           | implemented | `record_ids: [string]`        | Batch read by stable ID |
-| `symbol_by_name`        | implemented | `name: string`, `kind?: string`, `repo?: string` | Exact name match; honours `as_of.valid_time` |
+| `symbol_by_name`        | implemented | `name: string`, `kind?: string`, `repo?: string`, `all_history?: bool` | Exact name match at HEAD, plus deleted symbols marked `status: "deleted"`; honours `as_of.valid_time` |
 | `symbol_at_commit`      | implemented | `name: string`, `commit: string`, `repo?: string` | Prefix-safe commit lookup |
 | `resolve_record`        | implemented | `record_id: string`, `at?: string`, `as_of?: string` | Record-id handle resolution with drift verdict (issue #160) |
-| `file_defines`          | implemented | `repo_relative_path: string`, `repo?: string` | Symbols defined in a file |
+| `file_defines`          | implemented | `repo_relative_path: string`, `repo?: string` | Symbols defined in a file, at HEAD |
 | `locate`                | implemented | `repo_relative_path: string`, `line: u64`, `repo?: string`, `at?: string`, `as_of?: string`, `supersession?: string` | Positional query: innermost symbol at `file:line` plus the full trust-separated context bundle (issue #212); daemon face of `eg query locate` |
 | `drift_top_n`           | implemented | `limit?: u64` (default 10, max 100), `repo?: string` | SemanticDrift records ranked by score |
 | `clone_classes`         | implemented | `limit?: u64` (default 50, max 500), `min_size?: u64` (default 2, min 2), `repo?: string` | Exact-duplicate Rust symbol bodies grouped into clone classes (issue #216); honours `as_of.valid_time` |
@@ -280,6 +291,20 @@ Results are sorted by `(span.start_line, record_id)`.
 
 Optional `kind` filter (only `"Symbol"` is valid in v1).
 
+Without a time selector the verb answers for the current code, with the rows of
+a plain `eg query symbol`: one row per live symbol, at HEAD when the store knows
+its HEAD. After them comes one row per symbol of that name that the current code
+no longer has. Such a row carries `"status": "deleted"` and a `deletion` object
+(`basis`, `deleted_in_commit`, `deleted_at`, `scanned_head_commit`,
+`tombstone_record_id`, `note`; see "Deleted symbols stay searchable" in
+[`docs/cli/query.md`](../cli/query.md)). A live row has neither field. When the
+row limit is reached, deleted rows are dropped first.
+
+`all_history: true` returns one row per commit the symbol is live at, and no
+deleted rows. It was the default over a `scan-history` store before issue #638.
+A value that is not a boolean, or `all_history: true` together with `as_of`,
+returns HTTP 400 `bad_request`.
+
 When `as_of.valid_time` is set, returns — per stable record ID (symbol
 identity) — the version whose valid-time is closest to and not after the
 instant, each row carrying its repository identity. Two distinct same-named
@@ -318,8 +343,8 @@ temporal verbs (`symbol_at_commit`, and `symbol_by_name` with
 `span` is present only when the extractor produced line numbers.
 
 **Invariant:** the `record_id` set returned by `symbol_by_name` is byte-equal
-(after sorting) to the `record_id` set returned by `eg query symbol <name>
---graph <same JSONL>`.
+(after sorting) to the `record_id` set returned by `eg query symbol <name>`
+over the same records, with `--all-history` when `all_history` is set.
 
 ---
 
@@ -380,8 +405,9 @@ and an ambiguous `at` prefix is rejected, never guessed.
 ### `file_defines`
 
 List Symbol nodes whose `repo_relative_path` matches the given path, sorted by
-`(span.start_line, record_id)`. Tombstoned (deleted) symbols are excluded from
-current-state results.
+`(span.start_line, record_id)`. Over a `scan-history` store the listing is the
+file at HEAD. Deleted symbols are excluded; look one up by name with
+`symbol_by_name`.
 
 **Params:**
 ```json
@@ -572,7 +598,8 @@ Coordination: issue #15 updates this response shape. Issue #10's future
 Group exact-duplicate Rust symbol bodies into citable clone classes (issue
 #216): the daemon face of `eg query clones`. Computed by the shared query
 layer over the store's current-state codegraph records, so the daemon and the
-local `--graph` / `--data-dir` transports agree.
+local `--graph` / `--data-dir` transports agree. Over a `scan-history` store
+that is the code at HEAD: a deleted body is not a live clone.
 
 **Params:**
 ```json
@@ -840,8 +867,9 @@ query over an unchanged store yields byte-identical labels.
 **Parity:** the daemon and `eg query context` / `eg query task` call the same
 derivation, so the *rule* cannot drift between transports. Caveat: the CLI lanes
 derive over their corpus-filtered slice (`--at-head` / `--all-history`) while
-this surface has no corpus selector — same rule, potentially a different
-snapshot.
+this surface has no corpus selector. `observations_for_symbol` answers from the
+HEAD-anchored corpus, the default of `eg query context`, so it differs only from
+a lane run with `--all-history`.
 
 **Versioning:** adding `trust` is an **additive** change under §9 — a new
 response field, with no existing field renamed, removed, or reshaped — so

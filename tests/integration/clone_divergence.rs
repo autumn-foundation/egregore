@@ -295,3 +295,91 @@ fn clone_divergence_rejects_out_of_range_bounds() {
         assert_eq!(output.status.code(), Some(1), "{flag} {bad}");
     }
 }
+
+/// Issue #648: a copy and a fix made on different lines of history.
+///
+/// `parse_header` exists at the root. One line pastes `parse_footer` from it,
+/// the other fixes `parse_header`, and `main` merges `side`. Returns the graph
+/// and the copy, fix and merge commits.
+fn concurrent_copy(copy_on_side: bool) -> (tempfile::TempDir, PathBuf, [String; 3]) {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    git(&repo, ["init", "-b", "main"]);
+    git(&repo, ["config", "user.email", "codegraph@example.invalid"]);
+    git(&repo, ["config", "user.name", "Codegraph Test"]);
+    git(&repo, ["config", "core.autocrlf", "false"]);
+    git(&repo, ["config", "commit.gpgsign", "false"]);
+    let guard = "if input.is_empty() { return None; }\n    ";
+    write(
+        &repo,
+        "src/header.rs",
+        &parser("parse_header", "", "Some(total)"),
+    );
+    commit(&repo, "original", "2026-01-01T00:00:00Z");
+    git(&repo, ["branch", "side"]);
+    let (copy_line, fix_line) = if copy_on_side {
+        ("side", "main")
+    } else {
+        ("main", "side")
+    };
+    git(&repo, ["checkout", "-q", copy_line]);
+    write(
+        &repo,
+        "src/footer.rs",
+        &parser("parse_footer", "", "Some(total)"),
+    );
+    let copy = commit(&repo, "copy", "2026-01-02T00:00:00Z");
+    git(&repo, ["checkout", "-q", fix_line]);
+    write(
+        &repo,
+        "src/header.rs",
+        &parser("parse_header", guard, "Some(total)"),
+    );
+    let fix = commit(&repo, "fix", "2026-01-03T00:00:00Z");
+    git(&repo, ["checkout", "-q", "main"]);
+    git(&repo, ["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    let merge = commit(&repo, "merge", "2026-01-04T00:00:00Z");
+
+    let jsonl = scan_repository_history(&repo)
+        .expect("history should scan")
+        .to_jsonl()
+        .expect("history graph should serialize");
+    let graph = temp.path().join("history.graph.jsonl");
+    fs::write(&graph, &jsonl).expect("graph should be written");
+    (temp, graph, [copy, fix, merge])
+}
+
+#[test]
+fn a_copy_that_missed_a_fix_across_a_merge_is_a_twin_split() {
+    for copy_on_side in [true, false] {
+        let (_temp, graph, [copy, fix, merge]) = concurrent_copy(copy_on_side);
+        let parsed = run_json(&graph, &[]);
+        let result = &parsed["result"];
+        assert_eq!(result["head_pair_count"], 1, "copy_on_side={copy_on_side}");
+        assert_eq!(result["untouched_pair_count"], 0, "{result}");
+        assert_eq!(result["total_pair_count"], 1, "{result}");
+        let pair = &result["pairs"][0];
+        assert_eq!(pair["twin_since_commit"], copy.as_str());
+        assert_eq!(pair["peak_similarity_basis_points"], 10_000);
+        assert!(pair["divergence_basis_points"].as_u64().expect("bp") > 0);
+        assert_eq!(pair["lone_edit_count"], 1);
+        assert_eq!(pair["twin_split_count"], 1);
+        let edit = &pair["lone_edits"][0];
+        assert_eq!(edit["commit"], merge.as_str());
+        assert_eq!(edit["merged_in"]["parent_commit"], fix.as_str());
+        assert_eq!(edit["merged_in"]["introduced_by_commit"], fix.as_str());
+        let side = edit["edited"].as_str().expect("side");
+        assert!(
+            pair[side]["qualified_name"]
+                .as_str()
+                .expect("name")
+                .ends_with("parse_header"),
+            "the fixed twin is parse_header"
+        );
+
+        let text = run(&graph, &["--format", "text"]);
+        let text = String::from_utf8(text.stdout).expect("utf-8");
+        assert!(text.contains(&format!("merged in from {fix}")), "{text}");
+    }
+}

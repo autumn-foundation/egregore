@@ -114,14 +114,25 @@ fn print_clone_divergence_text(answer: &query::CloneDivergence) {
                 query::Twin::B => "b",
             };
             let split = if edit.twin_split { " twin split" } else { "" };
+            let merged = match &edit.merged_in {
+                Some(query::MergedIn {
+                    introduced_by_commit: Some(sha),
+                    ..
+                }) => format!(" merged in from {sha}"),
+                Some(query::MergedIn { parent_commit, .. }) => {
+                    format!(" merged in from {parent_commit} (or earlier)")
+                }
+                None => String::new(),
+            };
             let line = format!(
-                "    {} {} edited {} only: {} -> {}{}",
+                "    {} {} edited {} only: {} -> {}{}{}",
                 edit.commit,
                 edit.valid_time,
                 side,
                 percent(edit.similarity_before_basis_points),
                 percent(edit.similarity_after_basis_points),
-                split
+                split,
+                merged
             );
             println!("{}", crate::embeddings::sanitized_handle(&line));
         }

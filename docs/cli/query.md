@@ -863,8 +863,9 @@ The lanes that carry the derived `trust` class described here:
 The CLI, daemon, and MCP transports all call the same derivation over the same
 kind of slice, so the *rule* cannot drift between them. One caveat: the CLI
 lanes derive over their corpus-filtered slice (`--at-head` / `--all-history`,
-see [Corpus scope](#corpus-scope-issue-427)) while the daemon has no corpus
-selector — same rule, potentially a different snapshot.
+see [Corpus scope](#corpus-scope-issue-427)) while the daemon's cross-domain
+verbs have no corpus selector: `observations_for_symbol` answers from the
+HEAD-anchored corpus, the CLI default (ADR 0020).
 
 ### Domain is not trust
 

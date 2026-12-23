@@ -177,19 +177,16 @@ pub fn find_current_record<'r>(
         .map(|(_, record)| record)
 }
 
-/// The record for `id` at the commit whose SHA starts with `commit_prefix`,
-/// mirroring `query symbol --at`'s repository-wide ambiguity rule: a prefix
-/// matching more than one commit is an error, never a guess. Forget
-/// tombstones are ignored in temporal views (issue #231); eviction suppresses
-/// everywhere (issue #472).
-pub fn find_record_at_commit<'r>(
-    records: &'r [GraphRecord],
-    id: &str,
+/// Refuses a commit prefix that matches more than one commit of `records`.
+///
+/// # Errors
+///
+/// The one-line reason, naming up to three of the matches.
+pub fn unambiguous_commit_prefix<'r>(
+    records: impl Iterator<Item = &'r GraphRecord>,
     commit_prefix: &str,
-    evicted: &HashSet<String>,
-) -> Result<Option<&'r GraphRecord>, String> {
+) -> Result<(), String> {
     let matching_commits: BTreeSet<&str> = records
-        .iter()
         .filter_map(|record| temporal_commit_if_prefix(record, commit_prefix))
         .collect();
     if matching_commits.len() > 1 {
@@ -204,6 +201,21 @@ pub fn find_record_at_commit<'r>(
             named.join(", ")
         ));
     }
+    Ok(())
+}
+
+/// The record for `id` at the commit whose SHA starts with `commit_prefix`,
+/// mirroring `query symbol --at`'s repository-wide ambiguity rule: a prefix
+/// matching more than one commit is an error, never a guess. Forget
+/// tombstones are ignored in temporal views (issue #231); eviction suppresses
+/// everywhere (issue #472).
+pub fn find_record_at_commit<'r>(
+    records: &'r [GraphRecord],
+    id: &str,
+    commit_prefix: &str,
+    evicted: &HashSet<String>,
+) -> Result<Option<&'r GraphRecord>, String> {
+    unambiguous_commit_prefix(records.iter(), commit_prefix)?;
     if evicted.contains(id) {
         return Ok(None);
     }

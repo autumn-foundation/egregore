@@ -1154,8 +1154,9 @@ reads `agent_observation` for any agent claim whatever its evidence), the daemon
 `observations_for_symbol` / `criteria_for_task` verbs, and the MCP
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
 All three transports call the SAME derivation, so the RULE cannot drift; the one
-caveat is that CLI lanes derive over their corpus-filtered slice while the daemon
-has no corpus selector — same rule, potentially a different snapshot. Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
+cross-domain verbs have no corpus selector (`observations_for_symbol` reads the
+HEAD-anchored corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1755,6 +1756,21 @@ store snapshot as the records: one store copy and one engine open per answer
 (Ledger, `docs/perf/query-symbol-baselines.md`). `eg query lifeline` now
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
+
+### Daemon reads of a history store (#638)
+
+The daemon answers unpinned verbs from the head view of a `scan-history` store
+and never rebuilds every commit (ADR 0020). A plain `symbol_by_name` returns
+what `eg query symbol` returns: one row per live symbol at HEAD, then deleted
+symbols as `status: "deleted"` rows with the same `deletion` object.
+`params.all_history: true` returns one row per commit (the behavior before
+#638); it is refused with `as_of`. `file_defines` lists the file at HEAD (it
+answered nothing over a history store before), `observations_for_symbol` and
+`clone_classes` (and `eg query clones`, which used to count deleted bodies as
+live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
+`symbol_by_name` and `file_defines`. Verbs pinned to a commit or instant answer
+as before. `eg query symbol --daemon --format text` prints the deletion lines of
+the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
 
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
@@ -2883,7 +2899,9 @@ different content. Before this it re-versioned every node: the store grew by one
 version per node per refresh. An unchanged node's current version keeps the
 `valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
 current-tree rows read "recorded since first seen". A committer-date or agent-set
-`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`valid_time` is compared exactly. A project node's `transaction_time`, the instant
+of its import, is cleared too (#639), so importing an unchanged project file again
+adds no row. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
 `reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
 `docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
 `docs/cli/refresh.md`.
@@ -2915,7 +2933,15 @@ counted at the single write-admission reject site so background job-path
 rejections count too), `timeout` (`query_timeout`), `auth` (`unauthorized`), and
 `schema_validation` (`unknown_schema_version`). The existing `pressure` block
 (#45) and scalar fields are unchanged; a status read is strictly read-only and
-never mutates jobs or counters. Every field is a count/age/timestamp/code — safe
+never mutates jobs or counters. Issue #639 adds `pressure.oldest_pending` (the
+admission time and age of the oldest pending write) and `write_stages` (count and
+last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
+`index_persist`). A write request waits for its result at most `wait_ms` (default
+25 s, below the client's own timeout): a write the worker has not started by then is
+given up as `429 queue_full` with nothing written, and one that runs answers
+`504 write_pending` and may still commit. A receipt is appended to a
+journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2). The daemon serves at most
+`write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
 to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
 operational triage. See `docs/cli/daemon-status.md` and
 `docs/schema/daemon-api.md`.
@@ -3278,7 +3304,10 @@ twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
 the first `fn`, the twin's own name, is masked), and every co-live commit
 (both twins present, at least one parent where both were present) sorts body
-changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+changes, judged against those co-live parents only, into co-edits and lone
+edits. A fix merged in from a line without the other twin is a lone edit at
+the merge, with `merged_in` {`parent_commit`, `introduced_by_commit`} (#648).
+Lone edits
 carry similarity before/after and `twin_split` (parent bodies identical apart
 from the names). Only pairs with a lone edit are listed; identical pairs at
 HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in
