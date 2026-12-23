@@ -197,6 +197,14 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         })
     }
 
+    /// Whether an expression or a pattern can end with the token at `index`. A
+    /// `|` or `{` after any other token starts a closure or a block.
+    fn ends_operand(&self, index: usize) -> bool {
+        self.is_identifier(index)
+            || (self.nodes[index].is_named() && self.nodes[index].kind() != "identifier")
+            || matches!(self.text(index), "?" | "await" | ">" | ">>" | "_")
+    }
+
     /// The index of the body of the `if let`, `while let` or `for` whose
     /// initializer starts after `from`. Blocks inside the initializer
     /// (`= { … }`, `= match x { … }`, `= if a { … } else { … }`) are not it.
@@ -209,11 +217,7 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
             if !self.is_tree(index, '{') {
                 return false;
             }
-            let before = index - 1;
-            let ends_operand = self.is_identifier(before)
-                || (self.nodes[before].is_named() && self.nodes[before].kind() != "identifier")
-                || matches!(self.text(before), "?" | "await" | ">" | ">>" | "_");
-            if !ends_operand {
+            if !self.ends_operand(index - 1) {
                 return false;
             }
             if inner_bodies > 0 {
@@ -350,23 +354,7 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
     fn closure_binders(&self, out: &mut Vec<Binder>) {
         let mut index = 0;
         while index < self.nodes.len() {
-            let opens = self.text(index) == "|"
-                && matches!(
-                    self.before(index),
-                    "" | ","
-                        | "="
-                        | "=>"
-                        | ";"
-                        | ":"
-                        | "&"
-                        | "&&"
-                        | "||"
-                        | "return"
-                        | "move"
-                        | "else"
-                        | "async"
-                        | "static"
-                );
+            let opens = self.text(index) == "|" && (index == 0 || !self.ends_operand(index - 1));
             let close = opens
                 .then(|| self.find(index + 1, |at| self.text(at) == "|"))
                 .flatten();

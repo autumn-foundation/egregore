@@ -727,6 +727,13 @@ fn macro_tokens_that_call_no_function_make_no_call() {
 /// Bodies that bind `walk` inside a macro, and whether their call of `walk`
 /// still names the function `a::walk`.
 const MACRO_BINDINGS: &[(&str, &str, bool)] = &[
+    ("nested_closure", "check!(|_: ()| |walk: F| walk());", false),
+    (
+        "closure_after_operator",
+        "assert!(f == |walk| walk());",
+        false,
+    ),
+    ("bit_or", "assert!(a | b | walk());", true),
     ("after_item", "check! { fn f() { 1 } walk(); }", true),
     (
         "generic_comma",
