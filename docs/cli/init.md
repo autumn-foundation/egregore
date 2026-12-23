@@ -35,6 +35,17 @@ version. `init` tombstones those records (current state only: `--at`,
 shows them as `status: deleted`. See "Committed, then deleted before the
 refresh" in [`refresh.md`](refresh.md). The manual sequence has no such step.
 
+A second `init` on the same store retires what changed since the first one.
+Every live working-tree record of this repository that the new scan no longer
+produces (a renamed function, a deleted file) is tombstoned with the tree
+batch, so `query symbol` answers it as `status: deleted`, not as live code
+(issue #676). This works with full history, with a bounded history and outside
+Git. History versions, other repositories in the store and records other
+producers wrote are never touched. It is the rule the first `eg refresh`
+applies, over the read of the store `init` makes anyway. `init` also deletes
+`<data-dir>/codegraph-cache.json`: that cache describes the store before the
+rebuild. The next refresh rebuilds it.
+
 Intermediate graph JSONL lives in a system temporary directory, never in
 the repository being bootstrapped. `init` is fully offline except for the
 one-time embedding-model download (cached afterward by the embeddings
@@ -122,6 +133,10 @@ A full-history `init` keeps its history replay beside the store as
 resume from it, so a later commit is appended to the history without
 replaying everything again. A windowed replay keeps none, and neither does an
 encrypted store. See [`refresh.md`](refresh.md#history-catch-up).
+
+To add new commits to a windowed store, run the same `eg init` command again.
+`eg refresh` keeps its tree current but does not extend its history, and
+reports `bounded_history` when the history is behind `HEAD`.
 
 ## Bounding history: `--max-commits`, `--since`, `--from`/`--to` (issue #519)
 

@@ -1194,6 +1194,45 @@ pub fn history_replay_tip_id(repository_id: &str) -> String {
     stable_id(&["node", "history-replay-tip", repository_id])
 }
 
+/// The stable ID of the `HistoryReplayWindow` node `payload` describes for
+/// `repository_id`. The payload names no repository, so this is also how a
+/// reader tells whose window a stored node is.
+///
+/// The ID folds in the window semantics (form and normalized bounds), not
+/// just the selected endpoints: different window forms can select the same
+/// oldest/newest commits (e.g. `--max-commits 3` versus `--since <t>`), and
+/// each must remain a distinct node.
+#[must_use]
+pub fn history_replay_window_id(
+    repository_id: &str,
+    payload: &crate::ir::HistoryReplayWindowPayload,
+) -> String {
+    let max_commits = payload
+        .max_commits
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let mut parts = vec![
+        "node",
+        "history-replay-window",
+        repository_id,
+        &payload.window,
+        &max_commits,
+        payload.since_instant.as_deref().unwrap_or(""),
+        payload.from_rev.as_deref().unwrap_or(""),
+        payload.to_rev.as_deref().unwrap_or(""),
+        payload.from_sha.as_deref().unwrap_or(""),
+        payload.to_sha.as_deref().unwrap_or(""),
+        &payload.oldest_commit_sha,
+        &payload.newest_commit_sha,
+    ];
+    // A first-parent window is another window than a topo one of the
+    // same bounds (issue #651). The default keeps its old ID.
+    if payload.first_parent {
+        parts.push("first-parent");
+    }
+    stable_id(&parts)
+}
+
 /// Builds the `HistoryReplayTip` node and its `Repository CONTAINS` edge for
 /// a replay covering `covered_commit_count` commits and ending at
 /// `tip_commit` (issue #224).
@@ -2655,34 +2694,7 @@ fn replay_history_batches_with(
     // bounded store is never mistaken for full history.
     let resolved = resolve_window(repo_root, window, walk)?;
     if let Some(payload) = resolved.payload {
-        // The window node's stable ID folds in the window semantics (form and
-        // normalized bounds), not just the selected endpoints: different window
-        // forms can select the same oldest/newest commits (e.g. `--max-commits
-        // 3` versus `--since <t>`), and each must remain a distinct node.
-        let max_commits = payload
-            .max_commits
-            .map(|n| n.to_string())
-            .unwrap_or_default();
-        let mut window_parts = vec![
-            "node",
-            "history-replay-window",
-            &repository_id,
-            &payload.window,
-            &max_commits,
-            payload.since_instant.as_deref().unwrap_or(""),
-            payload.from_rev.as_deref().unwrap_or(""),
-            payload.to_rev.as_deref().unwrap_or(""),
-            payload.from_sha.as_deref().unwrap_or(""),
-            payload.to_sha.as_deref().unwrap_or(""),
-            &payload.oldest_commit_sha,
-            &payload.newest_commit_sha,
-        ];
-        // A first-parent window is another window than a topo one of the
-        // same bounds (issue #651). The default keeps its old ID.
-        if payload.first_parent {
-            window_parts.push("first-parent");
-        }
-        let window_id = stable_id(&window_parts);
+        let window_id = history_replay_window_id(&repository_id, &payload);
         let summary = format!(
             "History replay window '{}' selected {} commit{}",
             payload.window,

@@ -2860,7 +2860,8 @@ pull-only, per-named-repo — no polling, no webhooks. See
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
 (kept by a full-history `eg init` and by each catch-up) and ingesting only the
 lines the frontier lacks. The report's `history.status` is a stable code:
-`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
+(a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
 `skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
 caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
 A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
@@ -2890,6 +2891,10 @@ tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;
 `incremental::head_stale_tombstones`). History-only records and the
 `Repository` node are never retired; commit-pinned reads are unchanged.
+A repeated `eg init` tombstones the live working-tree records its scan no
+longer produces (`incremental::live_working_tree_ids` /
+`stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
+directory's file cache, so renamed code is never answered as live (#676).
 Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
 `tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
