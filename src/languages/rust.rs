@@ -2,7 +2,8 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
     path::PathBuf,
 };
 
@@ -27,6 +28,7 @@ use crate::{
             MacroInvocationFact, OutOfLineModFact, PendingImplFact, RouteRegistrationFact,
             UseImportFact, crate_root_id,
         },
+        rust_parse::{RustSyntax, parse_rust, with_attribute_node},
     },
     redaction::REDACTION_POLICY_VERSION,
 };
@@ -96,11 +98,12 @@ pub fn extract_file_source(
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .map_err(|error| CodegraphError::ParserLanguage(error.to_string()))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| CodegraphError::Parse {
-            path: file.path.clone(),
-        })?;
+    let RustSyntax {
+        tree,
+        pattern_attributes,
+    } = parse_rust(&mut parser, source).ok_or_else(|| CodegraphError::Parse {
+        path: file.path.clone(),
+    })?;
     // A wholly unparseable file (e.g. a starter template carrying
     // `{{crate_name}}` placeholders) makes Tree-sitter return an `ERROR`
     // root instead of `source_file`. That is a defined Parse failure, not
@@ -126,6 +129,7 @@ pub fn extract_file_source(
             source,
             file_level_cfg_gates(root, source),
         );
+        extractor.pattern_attributes = pattern_attributes.into();
         extractor.walk(root);
         extractor.resolve_pending_impl_edges();
         extractor.finalize_use_imports();
@@ -276,6 +280,8 @@ struct RustExtractor<'graph, 'source> {
     /// whole file, so they lead every symbol's gate chain and are exported
     /// on [`FileFacts`](cross_file::FileFacts) for the `File` node.
     file_cfg_gates: Vec<String>,
+    /// Struct-pattern field attributes the walk has not reached yet.
+    pattern_attributes: VecDeque<Range<usize>>,
     /// Each enclosing item's own cfg predicates ([`own_cfg_gates`]), keyed by
     /// Tree-sitter node id within this file's tree. Every symbol's gate chain
     /// re-reads the same ancestors (an `impl` block, a `mod`), so each
@@ -367,6 +373,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             inline_module_stack: Vec::new(),
             inline_path_override_depth: 0,
             test_scope_depth: 0,
+            pattern_attributes: VecDeque::new(),
             file_cfg_gates,
             ancestor_cfg_gates: RefCell::new(BTreeMap::new()),
             file_in_test_root: path_segments(&file.repo_relative_path)
@@ -398,6 +405,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             "attribute_item" | "inner_attribute_item" => self.extract_lint_suppression(node),
             "function_signature_item" => self.extract_function_signature(node),
             "unsafe_block" => self.extract_unsafe_block(node),
+            "struct_pattern" => self.extract_struct_pattern(node),
             _ => self.walk_children(node),
         }
     }
@@ -2231,7 +2239,31 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// attribute nodes).
     fn extract_lint_suppression(&mut self, node: Node<'_>) {
         if let Some(facts) = lint_suppression_from_attribute(node, self.source) {
-            self.emit_lint_suppression(node, facts);
+            self.emit_lint_suppression(span(node), facts);
+        }
+        self.walk_children(node);
+    }
+
+    /// Visits a `struct_pattern`. The tree does not hold its fields' attributes
+    /// (see [`parse_rust`]), so their `allow` suppressions are read here.
+    fn extract_struct_pattern(&mut self, node: Node<'_>) {
+        while let Some(range) = self.pattern_attributes.front().cloned()
+            && range.start < node.end_byte()
+        {
+            self.pattern_attributes.pop_front();
+            let source = self.source;
+            // Most are `cfg`; reading one costs a parse.
+            if !source[range.clone()].contains("allow") {
+                continue;
+            }
+            let found = with_attribute_node(source, &range, |attribute| {
+                let mut facts = lint_suppression_from_attribute(attribute, source)?;
+                facts.has_justification = pattern_attribute_has_adjacent_comment(node, attribute);
+                Some((facts, span(attribute)))
+            });
+            if let Some((facts, span)) = found {
+                self.emit_lint_suppression(span, facts);
+            }
         }
         self.walk_children(node);
     }
@@ -2241,7 +2273,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// scope string (`item` / `module` / `crate`); the sorted lint names and
     /// the adjacent justification-comment signal ride the additive
     /// [`LintSuppressionFacts`] payload.
-    fn emit_lint_suppression(&mut self, node: Node<'_>, facts: LintSuppressionFacts) {
+    fn emit_lint_suppression(&mut self, span: SourceSpan, facts: LintSuppressionFacts) {
         let scope = facts.scope.as_str();
         let disambiguator = self.next_lint_suppression_disambiguator(scope);
         let id = stable_id(&[
@@ -2257,7 +2289,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 id.clone(),
                 NodeKind::LintSuppression,
                 self.file.repo_relative_path.clone(),
-                span(node),
+                span,
                 scope.to_owned(),
                 "rust",
                 format!("Rust #[allow(...)] lint suppression ({scope} scope)"),
@@ -4678,6 +4710,36 @@ fn suppression_has_adjacent_comment(node: Node<'_>) -> bool {
         return true;
     }
     false
+}
+
+/// [`suppression_has_adjacent_comment`] for an attribute that `pattern`'s tree
+/// does not hold.
+fn pattern_attribute_has_adjacent_comment(pattern: Node<'_>, attribute: Node<'_>) -> bool {
+    let start_row = attribute.start_position().row;
+    let end_row = attribute.end_position().row;
+    // The nearest non-blanked neighbour on each side, as for a real sibling.
+    let mut previous = None;
+    let mut next = None;
+    // The attribute can sit in a pattern nested in this one.
+    let innermost = pattern
+        .descendant_for_byte_range(attribute.start_byte(), attribute.end_byte())
+        .unwrap_or(pattern);
+    let mut cursor = innermost.walk();
+    for child in innermost.children(&mut cursor) {
+        if child.end_byte() <= attribute.start_byte() {
+            previous = Some(child);
+        } else if child.start_byte() >= attribute.end_byte() {
+            next = Some(child);
+            break;
+        }
+    }
+    let is_comment = |node: &Node<'_>| matches!(node.kind(), "line_comment" | "block_comment");
+    previous
+        .filter(is_comment)
+        .is_some_and(|node| node.end_position().row + 1 == start_row)
+        || next
+            .filter(is_comment)
+            .is_some_and(|node| node.start_position().row == end_row)
 }
 
 /// Maps one attribute item's source text onto a closed entry-point class
@@ -7190,6 +7252,77 @@ mod tests {
             )),
             "the intact symbol of a partially broken file must be extracted"
         );
+    }
+
+    /// Issue #680: the Tree-sitter grammar rejects an attribute on a struct
+    /// pattern's field, and the file lost some or all of its records.
+    #[test]
+    fn struct_pattern_field_attributes_keep_the_file_extractable() {
+        let graph = extract_records(
+            "fn target() {}\n\
+             pub fn run(e: E) {\n    match e {\n        E::A {\n            a,\n            \
+             #[cfg(feature = \"x\")]\n            b,\n            // Used on Windows only.\n            \
+             #[allow(unused_variables)]\n            c,\n        } => target(),\n    }\n}\n\
+             pub fn after() {}\n",
+        );
+        let symbol = |want: &str| {
+            graph.records().iter().find(|r| {
+                matches!(r, GraphRecord::Node { kind: NodeKind::Symbol, name: Some(name), .. }
+                    if name.ends_with(want))
+            })
+        };
+        for want in ["target", "run", "after"] {
+            assert!(symbol(want).is_some(), "`{want}` must be extracted");
+        }
+        let GraphRecord::Node { summary, .. } = symbol("run").expect("run") else {
+            panic!("a symbol is a node");
+        };
+        assert!(
+            summary.contains("#[cfg("),
+            "the stored body is the real source: {summary}"
+        );
+        assert!(
+            graph.records().iter().any(|r| matches!(
+                r,
+                GraphRecord::Edge {
+                    label: EdgeLabel::Calls,
+                    ..
+                }
+            )),
+            "the call in the match arm must be extracted"
+        );
+        let GraphRecord::Node {
+            span: Some(span),
+            lint_suppression: Some(facts),
+            ..
+        } = find_node(&graph, NodeKind::LintSuppression)
+        else {
+            panic!("the pattern's `allow` must be recorded with its span");
+        };
+        assert_eq!(facts.lints, ["unused_variables"]);
+        assert!(facts.has_justification);
+        assert_eq!(span.start_line, 9);
+    }
+
+    #[test]
+    fn nested_struct_pattern_suppressions_keep_their_own_comments() {
+        let graph = extract_records(
+            "fn f(o: O) {\n    let O {\n        inner: I {\n            \
+             // Used on Windows only.\n            #[allow(unused_variables)]\n            a,\n\n            \
+             #[allow(dead_code)]\n            b,\n        },\n    } = o;\n}\n",
+        );
+        let found: Vec<_> = graph
+            .records()
+            .iter()
+            .filter_map(|r| match r {
+                GraphRecord::Node {
+                    lint_suppression: Some(facts),
+                    ..
+                } => Some((facts.lints[0].as_str(), facts.has_justification)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, [("unused_variables", true), ("dead_code", false)]);
     }
 
     #[test]

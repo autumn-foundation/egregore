@@ -173,7 +173,7 @@ Issue #659 added the optional `import_scope` field (`"production"` | `"test"` |
 field on Rust `Import` nodes, WITHOUT a version bump: both are `additive`
 (`#[serde(default, skip_serializing_if = "Option::is_none")]`), an older reader
 ignores them, a legacy record reads back as unknown, and neither is an identity
-input. The incremental `CACHE_SCHEMA_VERSION` bumped 34 → 35, because a cached
+input. The incremental `CACHE_SCHEMA_VERSION` bumped 35 → 36, because a cached
 `Import` record without a `role` would make every test-only import look like
 production. See [`test-production-roles.md`](../cli/test-production-roles.md).
 

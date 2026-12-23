@@ -200,6 +200,15 @@ deeper than 96 levels (`INLINE_SYNTAX_DEPTH`; hand-written code stays well
 below) are walked on a dedicated large-stack thread and extract normally up to
 the 512 cap.
 
+Valid Rust can still hit `unparseable_source`, because the Tree-sitter grammar
+does not know every form `rustc` accepts. One such form is handled: an attribute
+on a struct-pattern field (`E::A { a, #[cfg(x)] b } => …`), which made `eg` drop
+its own `src/cli/mod.rs` (issue #680). When a Rust file has syntax errors, the
+extractor blanks those attributes, keeping every offset, and parses again. The
+stored symbol text and spans are those of the real source, and an
+`#[allow(...)]` there is still recorded as a `LintSuppression`. A `cfg` there
+gates no record, since a pattern field is not a symbol.
+
 ### Determinism
 
 The `ScanCoverage` node (with a fixed transaction time) and the stderr summary
