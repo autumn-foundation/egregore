@@ -692,7 +692,7 @@ pub(super) struct ReachGraph<'a, 'i> {
 
 impl<'a, 'i> ReachGraph<'a, 'i> {
     pub(super) fn new(records: &'a [GraphRecord], index: &'i RepositoryIndex) -> Self {
-        let repo_heads = super::as_of::collect_repo_heads(records);
+        let repo_heads = super::as_of::collect_anchor_heads(records, index);
         let head_commits = repo_heads.values().copied().collect();
         let mut graph = Self {
             liveness: Liveness::new(records),
