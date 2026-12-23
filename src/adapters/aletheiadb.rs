@@ -840,7 +840,7 @@ impl EmbeddedAletheiaSink {
         read_as_of: Option<::aletheiadb::Timestamp>,
         indexes_on_close: IndexesOnClose,
     ) -> AdapterResult<Self> {
-        let mut sink = Self::open_unindexed(data_dir, lease, read_as_of)?;
+        let mut sink = Self::open_unindexed(data_dir, lease, read_as_of, indexes_on_close)?;
         sink.rebuild_lookup_indexes()?;
         Ok(sink)
     }
@@ -852,6 +852,7 @@ impl EmbeddedAletheiaSink {
         data_dir: &Path,
         lease: Option<StoreLease>,
         read_as_of: Option<::aletheiadb::Timestamp>,
+        indexes_on_close: IndexesOnClose,
     ) -> AdapterResult<Self> {
         // Test-only: cap concurrent embedded stores (and serialise under disk
         // pressure) before spinning up the store's background flush thread.
@@ -9697,7 +9698,8 @@ mod tests {
         times
     }
 
-    /// The modification time of every index file of a store.
+    /// The modification time of every index file of a store. Leaves out the
+    /// engine's lock file, which every open writes its process ID into.
     fn index_file_times(data_dir: &Path) -> BTreeMap<PathBuf, std::time::SystemTime> {
         let mut times = BTreeMap::new();
         let mut pending = vec![data_dir.join("indexes")];
@@ -9706,7 +9708,7 @@ mod tests {
                 let path = entry.expect("index entry should read").path();
                 if path.is_dir() {
                     pending.push(path);
-                } else {
+                } else if path.file_name().is_some_and(|name| name != "writer.lock") {
                     let modified = path.metadata().and_then(|meta| meta.modified());
                     times.insert(path, modified.expect("index file time should read"));
                 }
@@ -9853,6 +9855,8 @@ mod tests {
             .semantic_search_inner(&[1.0, 0.0], 10)
             .expect("as-of search should rerun");
         assert_eq!(semantic_ids(&again.matches), semantic_ids(&outcome.matches));
+        // The engine allows one live handle per directory.
+        drop(view);
 
         let empty = EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, before_anything)
             .expect("as-of view should open");

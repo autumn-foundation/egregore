@@ -1,10 +1,38 @@
 # Upgrading an embedded store across `AletheiaDB` releases
 
 Egregore's embedded store (`--data-dir`) is an `AletheiaDB` data directory.
-Egregore now links `AletheiaDB` **0.4.0** (0.3.0 before it, then 0.2.0 and
-0.1.1).
+Egregore now links `AletheiaDB` **0.6.0** (0.4.0 before it, then 0.3.0, 0.2.0
+and 0.1.1; upstream never published 0.5.0).
 This page is for operators who have an existing `.egregore` directory written
 by an older `eg` build.
+
+## `AletheiaDB` 0.4.0 → 0.6.0
+
+**Short version:** a store written by a 0.4.0-linked `eg` opens in place. There
+is no WAL drain, no re-ingest, and no data migration. Upstream leaves the WAL,
+index-persistence, and cold-storage formats unchanged.
+
+What 0.6.0 changes for Egregore:
+
+- **A read no longer rewrites the indexes of its private copy** (#645). Closing
+  a store used to persist every index, even for a copy that the read deletes
+  right after. Egregore now sets `persist_on_shutdown = false` on every private
+  copy. A store that a writer opens still persists when it closes.
+- **One live handle per directory.** Every open takes an OS lock on
+  `writer.lock` in `wal/` and `indexes/`, and a second open fails while the
+  first is alive. Egregore's store lease already allows one writer, and reads
+  open a private copy, so no `eg` command opens a live directory twice. A
+  program of your own that opens the directory beside a running daemon is now
+  refused.
+- **An open can fail where it used to lose history.** If the persisted version
+  history does not restore, the open now fails; it used to warn, open with part
+  of the history, and save that part at the next persist.
+- **Inert for Egregore:** the AQL, Cypher, and SQL changes, the server and MCP
+  changes, `.albk` backups, Parquet import, and the provenance chain changes
+  (Egregore uses none of them on an operator's store), and the opt-in `cnsa2`
+  crypto profile (encrypted stores keep HKDF-SHA256).
+
+Copy a store you cannot regenerate before its first 0.6.0 open.
 
 ## `AletheiaDB` 0.3.0 → 0.4.0
 

@@ -547,6 +547,7 @@ pub fn resolve_encryption_config(
                 algorithm: Algorithm::Auto,
                 key_provider: marker.key_source.to_provider_config(),
                 audit: aletheiadb::encryption::AuditConfig::default(),
+                key_derivation: aletheiadb::encryption::KeyDerivationAlgorithm::default(),
             };
             Ok(ResolvedEncryption {
                 config,
