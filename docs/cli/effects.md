@@ -71,10 +71,17 @@ dependency: `--also network=ureq --also clock=chrono::Utc::now`. Those rows say
 | `file_import` | a `use` in the same file binds the first segment, through groups, renames and `{self}` |
 | `super_glob` | the file's own module has `use super::*`, and a parent module's file binds it |
 
+An import can start with a name that another import binds
+(`use std::fs as disk; use disk::read;`). The lane follows such a chain to its
+end, and the row says `super_glob` if any step needed the glob. A path that
+starts with `::` names a crate and is not followed.
+
 Import facts are per file, not per module. When two `use` declarations in one
 file bind the name to different paths, or none binds it, the lane does not
 guess: the call is left out and counted in `unproven_call_count` if the catalog
-has an entry it could be. The same goes for a bare imported name (`read(..)`
+has an entry it could be. A conflict at any step of a chain counts the same way.
+A call that needs more than 256 imports read, because conflicts multiply, is
+always counted. The same goes for a bare imported name (`read(..)`
 after `use std::fs::read`) when the function uses that name for anything but the
 call, such as a parameter or a local that shadows it, and for `Command::new`
 when `Command` is a type parameter or an item of the function itself. A large count means the answer has holes. One common
@@ -143,6 +150,10 @@ proven free of effects. The lane does not see:
 - methods on a handle that already exists (`file.write_all`, `child.kill`,
   `path.exists()`): the graph has no receiver types for them;
 - calls inside macro arguments (`assert!(fs::write(..).is_ok())`);
+- an import that reaches `std` through a module path (`use self::disk::read`,
+  `use super::disk::read`, `use crate::io::read` over a re-export): the lane
+  follows imported names, not modules, so the call is not counted as unproven
+  either;
 - functions passed as values (`map(fs::read_to_string)`);
 - trait-object and generic dispatch, FFI, and anything a dependency does, unless
   `--also` names its entry points;

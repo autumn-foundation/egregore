@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Deterministic-counter harness for daemon query reads (Ledger).
 #
-# Every `POST /v1/query` verb on `egregored` reads the whole store under the
-# shared sink read lock and, over a `scan-history` ingest, rebuilds every
-# commit's full state from the stored deltas. The single write worker takes the
-# same lock exclusively, so whatever a reader does under the guard is time the
-# writer (and, with a writer queued, every later reader) waits.
+# The first `POST /v1/query` request after a write reads the whole store under
+# the shared sink read lock and, over a `scan-history` ingest, rebuilds state
+# from the stored deltas: every commit's before issue #638, HEAD's or the named
+# records' since (ADR 0020). The single write worker takes the same lock
+# exclusively, so whatever a reader does under the guard is time the writer
+# (and, with a writer queued, every later reader) waits.
 #
 # For each corpus size it:
 #   1. builds a multi-repository embedded store with one ingest per source
@@ -15,21 +16,25 @@
 #        h300  semver `scan-history --max-commits 300` + itoa + serde_json scans
 #   2. serves a private copy with `eg daemon run` under valgrind callgrind,
 #      collecting only inside `handle_query`, and issues one request per verb:
-#        symbol  `symbol_by_name`          (load_all_records_for_verb)
-#        obs     `observations_for_symbol` (load_cross_domain_records)
+#        symbol  `symbol_by_name`, current state
+#        obs     `observations_for_symbol`, current state
+#        at      `symbol_at_commit`, 20 commits before HEAD
 #   3. reads deterministic counters off each profile:
 #        Ir         instructions for the whole request;
 #        phys_ir    inclusive Ir of `read_all_records_physical` (the store read);
-#        mat_ir     inclusive Ir of `materialize_in_store_order_with`
-#                   (rebuilding delta-encoded history from the owned records);
+#        mat_ir     inclusive Ir of rebuilding delta-encoded history from the
+#                   stored records: `materialize_in_store_order_with`, or
+#                   `StoreHistory::of` plus `StoreHistory::rebuild`;
 #        guard_ir   Ir executed while the sink read guard is held: phys_ir,
 #                   plus mat_ir when the rebuild runs under the guard (the
 #                   harness decides which from the daemon source, see
 #                   `rebuild_under_guard`);
 #        allocs     calls into `__rust_alloc`;
-#   4. writes every answer (snapshot field masked) to `equivalence.txt` and
-#      prints its sha256, so a before/after pair proves the answers are
-#      byte-identical.
+#   4. writes the answers that must not change (every-commit, pinned and
+#      as-of lookups; `snapshot` and `corpus_mode` masked) to
+#      `equivalence.txt` and prints its sha256, so a before/after pair proves
+#      they are byte-identical. Current-state answers go to `current.txt`,
+#      unhashed: issue #638 changed them on purpose.
 #
 # Wall-clock is NOT a counter here (shared vCPUs).
 #
@@ -78,7 +83,7 @@ corpus="$(cd "$corpus" && pwd)"
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
 
-sizes=(50 100 300)
+read -r -a sizes <<<"${SIZES:-50 100 300}"
 port=47931
 
 # Builds the store for one size once; later runs reuse it.
@@ -145,9 +150,12 @@ query() {
     -d "{\"request_id\":\"ledger\",\"verb\":\"$verb\",\"params\":$params,\"budget\":{\"timeout_ms\":3600000,\"max_results\":5000}}"
 }
 
+past="$(git -C "$corpus/semver" rev-parse HEAD~20)"
+past_time="$(git -C "$corpus/semver" log -1 --format=%cI "$past")"
 verbs=(
   "symbol|symbol_by_name|{\"name\":\"eval::matches_req\"}"
   "obs|observations_for_symbol|{\"name\":\"eval::matches_req\"}"
+  "at|symbol_at_commit|{\"name\":\"eval::matches_req\",\"commit\":\"$past\"}"
 )
 
 # Inclusive Ir of the function whose name ends with "$2" in profile "$1".
@@ -160,11 +168,12 @@ inclusive() {
 # releasing the store lock, else 1. Release inlining folds the snapshot read,
 # the store read and the rebuild into one frame, so the call tree cannot show
 # where the guard ends; the unit test
-# `a_store_snapshot_rebuilds_history_after_releasing_the_store_lock` proves
-# it for the code that has `all_records_rebuilt_by`. Pass `--src <checkout>`
-# when the binary was built from another checkout than this one.
+# `the_head_view_is_built_after_releasing_the_store_lock` proves it for
+# `src/daemon/snapshots.rs`. Pass `--src <checkout>` when the binary was built
+# from another checkout than this one.
 rebuild_under_guard() {
-  if grep -qE 'fn (all_records_rebuilt_by|read_current_records)' "$src_dir/src/daemon.rs"; then
+  if [[ -f "$src_dir/src/daemon/snapshots.rs" ]] ||
+    grep -qE 'fn (all_records_rebuilt_by|read_current_records)' "$src_dir/src/daemon.rs"; then
     echo 0
   else
     echo 1
@@ -188,6 +197,10 @@ if [[ "$profile" == 1 ]]; then
       total="$(callgrind_annotate "$cg" 2>/dev/null | awk '/PROGRAM TOTALS/ {gsub(",", "", $1); print $1}')"
       phys="$(inclusive "$cg" 'EmbeddedAletheiaSink::read_all_records_physical')"
       mat="$(inclusive "$cg" 'history_delta::materialize_in_store_order_with')"
+      if [[ -z "$mat" ]]; then
+        mat=$(($(inclusive "$cg" 'history_delta::StoreHistory::of' || true) + 0))
+        mat=$((mat + $(inclusive "$cg" 'history_delta::StoreHistory::rebuild' || true) + 0))
+      fi
       allocs="$(callgrind_annotate --tree=calling --threshold=100 "$cg" 2>/dev/null |
         grep -E '> .*:__rustc::__rust_alloc ' | grep -oE '\([0-9,]+x\)' | tr -d '(),x' |
         awk '{ sum += $1 } END { print sum + 0 }')"
@@ -198,22 +211,43 @@ if [[ "$profile" == 1 ]]; then
   done
 fi
 
-# Equivalence: every answer, uninstrumented, snapshot masked.
+# Appends one masked answer to a file. $1 file, $2 "label|verb|params", $3 size.
+record() {
+  local label verb params
+  IFS='|' read -r label verb params <<<"$2"
+  {
+    echo "== h$3 $label"
+    query "$verb" "$params" |
+      sed -E 's/"snapshot":"[^"]*"/"snapshot":"<masked>"/g; s/"corpus_mode":"[a-z_]*",?//g'
+    echo
+  } >>"$1"
+}
+
+# Equivalence: the answers that must not change, uninstrumented.
 equivalence="$out_dir/equivalence.txt"
+current="$out_dir/current.txt"
 : >"$equivalence"
+: >"$current"
+name='"name":"eval::matches_req"'
 for commits in "${sizes[@]}"; do
   build_store "$commits"
   pid="$(start_daemon "$commits" plain)"
-  for entry in "${verbs[@]}" \
-    "file|file_defines|{\"repo_relative_path\":\"src/eval.rs\"}" \
-    "symbol-repo|symbol_by_name|{\"name\":\"eval::matches_req\",\"repo\":\"semver\"}" \
-    "symbol-none|symbol_by_name|{\"name\":\"no::such::symbol\"}"; do
-    IFS='|' read -r label verb params <<<"$entry"
-    {
-      echo "== h$commits $label"
-      query "$verb" "$params" | sed -E 's/"snapshot":"[^"]*"/"snapshot":"<masked>"/g'
-      echo
-    } >>"$equivalence"
+  # A binary from before issue #638 ignores `all_history` and always answers so.
+  for entry in \
+    "every|symbol_by_name|{$name,\"all_history\":true}" \
+    "every-repo|symbol_by_name|{$name,\"all_history\":true,\"repo\":\"semver\"}" \
+    "none|symbol_by_name|{\"name\":\"no::such::symbol\"}" \
+    "at|symbol_at_commit|{$name,\"commit\":\"$past\"}" \
+    "locate-at|locate|{\"repo_relative_path\":\"src/eval.rs\",\"line\":10,\"at\":\"$past\"}" \
+    "locate-as-of|locate|{\"repo_relative_path\":\"src/eval.rs\",\"line\":10,\"as_of\":\"$past_time\"}" \
+    "tests-at|tests_for_symbol|{\"handle\":\"eval::matches_req\",\"at\":\"$past\"}"; do
+    record "$equivalence" "$entry" "$commits"
+  done
+  for entry in \
+    "symbol|symbol_by_name|{$name}" \
+    "obs|observations_for_symbol|{$name}" \
+    "file|file_defines|{\"repo_relative_path\":\"src/eval.rs\"}"; do
+    record "$current" "$entry" "$commits"
   done
   stop_daemon "$pid"
 done

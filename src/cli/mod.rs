@@ -2509,6 +2509,9 @@ pub(crate) enum QuerySubcommand {
     /// prioritization LEADS, never proof of breakage. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
     ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
+    ///
     /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
     /// flags; 2 no `SemanticDrift` record in scope.
     DriftReach {
@@ -2838,6 +2841,9 @@ pub(crate) enum QuerySubcommand {
         format: OutputFormat,
     },
     /// Find semantic drift nodes ranked by score descending.
+    ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
     Drift {
         /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
         #[arg(long)]
@@ -9803,6 +9809,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::ManifestDeps { .. }
         | Q::Undocumented { .. }
         | Q::DeadCode { .. }
+        | Q::Clones { .. }
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
@@ -11091,7 +11098,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     .expect("clap requires --data-dir with --daemon");
                 return query_clones_via_daemon(dir, min_size, limit, repo.as_deref(), format);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Over a `scan-history` store a clone class holds the code at HEAD:
+            // a deleted or superseded body is not a live copy (issue #638).
+            let records = head_anchor_snapshot_store(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_clones_cmd(&records, selected.as_deref(), min_size, limit, format)

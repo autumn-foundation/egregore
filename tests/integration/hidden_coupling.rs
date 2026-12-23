@@ -430,3 +430,78 @@ fn a_windowed_read_of_a_delta_encoded_graph_skips_the_window_start() {
     assert_eq!(windowed["boundary_commits_skipped"], 1);
     assert_eq!(windowed["merge_commits_skipped"], 1);
 }
+
+/// Issue #664: a `src/main.rs` that no file mentions must not take away the
+/// `use crate::…` edge between two library files, so neither lane may answer
+/// as if the edge were missing.
+#[test]
+fn a_main_beside_lib_keeps_the_library_import_edges() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let repo = temp.path().join("both");
+    fs::create_dir_all(&repo).expect("repo dir should be created");
+    git(&repo, ["init", "-q"]);
+    git(&repo, ["config", "user.email", "t@example.com"]);
+    git(&repo, ["config", "user.name", "t"]);
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    );
+    write(&repo, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(&repo, "src/main.rs", "fn main() {}\n");
+    for day in 1..=4 {
+        write(&repo, "src/a.rs", &format!("pub struct X;\n// v{day}\n"));
+        write(
+            &repo,
+            "src/b.rs",
+            &format!("use crate::a::X;\npub fn f() -> X {{ X }}\n// v{day}\n"),
+        );
+        commit(&repo, "edit both", day);
+    }
+
+    let query = |graph: String, lane: &str| -> serde_json::Value {
+        let path = temp.path().join(format!("{lane}.jsonl"));
+        fs::write(&path, graph).expect("graph should be written");
+        let stdout = egregore()
+            .args(["query", lane, "--format", "json", "--graph"])
+            .arg(&path)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&stdout).expect("answer should be JSON")
+    };
+
+    let history = scan_repository_history(&repo)
+        .expect("history scan should work")
+        .to_jsonl()
+        .expect("graph should serialize");
+    let coupling = query(history, "hidden-coupling");
+    assert_eq!(
+        coupling["result"]["pairs"],
+        serde_json::json!([]),
+        "an import links the pair, so it is not hidden: {coupling}"
+    );
+
+    let tree = scan_repository(&repo)
+        .expect("scan should work")
+        .to_jsonl()
+        .expect("graph should serialize");
+    let stability = query(tree, "stability");
+    let files: Vec<_> = stability["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .map(|f| {
+            (
+                &f["repo_relative_path"],
+                &f["fan_in_files"],
+                &f["fan_out_files"],
+            )
+        })
+        .filter(|(path, ..)| *path == "src/a.rs" || *path == "src/b.rs")
+        .map(|(path, fan_in, fan_out)| format!("{path} {fan_in} {fan_out}"))
+        .collect();
+    assert_eq!(files, ["\"src/a.rs\" 1 0", "\"src/b.rs\" 0 1"]);
+}
