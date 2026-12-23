@@ -2,7 +2,7 @@
 
 ## Status
 
-**Proposed**, 2026-12-22 (issue #623). Extends ADR 0004 to `Import` and `Module`
+**Accepted**, 2026-12-23, by Mark (issue #623). Extends ADR 0004 to `Import` and `Module`
 nodes and clarifies when ADR 0014's identity epoch is bumped.
 
 ## Problem
