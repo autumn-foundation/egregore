@@ -90,6 +90,8 @@ eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] 
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
+eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query test-hazards     --data-dir <DIR>  [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
@@ -315,6 +317,12 @@ Evidence-backed audit subcommands have their own pages:
   files, uses the environment, reads a clock or exits, proven through the
   file's imports; `--from` keeps what one function can reach, with a witness
   call chain ([effects.md](effects.md)).
+- `eg query test-hazards` — **which tests can reach a source of flakiness?**
+  Every Rust test from which the call graph reaches a clock, a sleep, a random
+  value, a socket, the process environment or a child process, with a witness
+  call chain; `sources` ranks those calls by the tests that share them, and
+  `--test` explains one test by the name CI prints
+  ([test-hazards.md](test-hazards.md)).
 - `eg query unsafe-reach` — rank **public entry points by the `unsafe` code
   they can reach, safe wrappers first**: joins the unsafe-site inventory
   (#222) with the public API surface (#213) through the same walk as

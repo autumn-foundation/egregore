@@ -146,6 +146,7 @@ mod task_evidence_gate;
 // Appended (issue #119); kept at the end of the module list to minimize
 // cross-lane merge conflicts.
 mod task_list;
+mod test_hazards;
 mod transaction_time;
 mod transitive_callees;
 mod transitive_callers;
@@ -297,6 +298,7 @@ pub(crate) use covering_tests::*;
 pub(crate) use task_evidence_gate::*;
 // Appended (issue #119).
 pub(crate) use task_list::*;
+pub(crate) use test_hazards::*;
 pub(crate) use transaction_time::*;
 pub(crate) use transitive_callees::*;
 pub(crate) use transitive_callers::*;
@@ -2640,6 +2642,62 @@ pub(crate) enum QuerySubcommand {
         include_tests: bool,
         /// Maximum rows returned (default 200, max 5000).
         #[arg(long, default_value_t = query::EFFECTS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List the Rust tests that can reach a source of flakiness: a clock, a
+    /// sleep, a random value, a socket, the process environment or a child
+    /// process, in the test itself or any number of calls below it. Each test
+    /// comes with the nearest such call and a witness call chain; `sources`
+    /// turns the answer around and ranks those calls by the tests that reach
+    /// them, so one injected clock can settle many.
+    ///
+    /// `--test <name>` explains one test, by record ID, qualified name or the
+    /// name the test harness prints. HEAD-anchored over a scan-history store.
+    /// Rows are leads, never proof that a test is flaky. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/test-hazards.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, malformed `--also`, or a
+    /// `--test` name that several tests share; 2 typed absence: no Rust test
+    /// in scope (`no_tests`), `--under` matches none (`scope_not_found`),
+    /// `--test` names none (`no_match`), or no test in scope reaches a
+    /// matching hazard (`no_hazards`).
+    TestHazards {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict tests to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Hazards to report, comma-separated (default: all).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        hazard: Vec<TestHazardArg>,
+        /// Treat every call at or below PATH as HAZARD, for a dependency the
+        /// catalog does not know: `--also random=fastrand`. Repeatable.
+        #[arg(long, value_name = "HAZARD=PATH")]
+        also: Vec<String>,
+        /// Keep only tests under this repo-relative path prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Explain one test: a record ID, a qualified name, or the end of one
+        /// as the test harness prints it (`store::tests::expires`).
+        #[arg(long)]
+        test: Option<String>,
+        /// Hop bound of the walk from each test (default 12, max 32); 0 reads
+        /// only the test's own body.
+        #[arg(long, default_value_t = query::TEST_HAZARDS_DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+        /// Let the walk follow `ambiguous` call edges (every same-named
+        /// candidate). Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long)]
+        include_ambiguous: bool,
+        /// Maximum tests, and maximum sources, returned (default 50, max 5000).
+        #[arg(long, default_value_t = query::TEST_HAZARDS_DEFAULT_LIMIT)]
         limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
@@ -9828,7 +9886,8 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
-        | Q::Effects { .. } => true,
+        | Q::Effects { .. }
+        | Q::TestHazards { .. } => true,
         _ => false,
     }
 }
@@ -10903,7 +10962,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             format,
         } => {
             let kinds: Vec<query::EffectKind> = kind.into_iter().map(Into::into).collect();
-            let also = parse_effect_rules(&also);
+            let also = parse_also(&also, query::EffectRule::parse);
             let max_depth = max_depth.unwrap_or(query::EFFECTS_DEFAULT_MAX_DEPTH);
             check_bound("--limit", limit, 1, query::EFFECTS_MAX_LIMIT);
             check_bound("--max-depth", max_depth, 0, query::EFFECTS_MAX_DEPTH);
@@ -10925,6 +10984,41 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_effects_cmd(&records, &index, &options, format)
+        }
+        QuerySubcommand::TestHazards {
+            graph,
+            data_dir,
+            repo,
+            hazard,
+            also,
+            under,
+            test,
+            max_depth,
+            include_ambiguous,
+            limit,
+            format,
+        } => {
+            let hazards: Vec<query::TestHazard> = hazard.into_iter().map(Into::into).collect();
+            let also = parse_also(&also, query::TestHazardRule::parse);
+            check_bound("--limit", limit, 1, query::TEST_HAZARDS_MAX_LIMIT);
+            check_bound("--max-depth", max_depth, 0, query::TEST_HAZARDS_MAX_DEPTH);
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::TestHazardsOptions {
+                repo: selected.as_deref(),
+                hazards: &hazards,
+                also: &also,
+                under: under.as_deref(),
+                test: test.as_deref(),
+                max_depth,
+                include_ambiguous,
+                limit,
+            };
+            query_test_hazards_cmd(&records, &index, &options, format)
         }
         QuerySubcommand::Stability {
             graph,
