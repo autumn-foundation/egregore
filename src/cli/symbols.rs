@@ -98,7 +98,7 @@ pub(crate) fn print_daemon_symbol_record(
     format: OutputFormat,
 ) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string(rec)?),
+        OutputFormat::Json => println!("{}", history_window::to_json(rec)?),
         OutputFormat::Text => {
             let name = rec["name"].as_str().unwrap_or("(unknown)");
             let kind = rec["kind"].as_str().unwrap_or("Symbol");
@@ -354,7 +354,10 @@ fn push_deleted_symbol_rows_matching<'a>(
     index: &'a query::RepositoryIndex,
     corpus_mode: query::CorpusMode,
 ) {
-    if matches!(corpus_mode, query::CorpusMode::Union) {
+    if matches!(
+        corpus_mode,
+        query::CorpusMode::Union | query::CorpusMode::WindowedUnion
+    ) {
         return;
     }
     let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);

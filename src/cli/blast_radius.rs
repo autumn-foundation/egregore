@@ -78,7 +78,7 @@ fn handle_payload(
     let (corpus_mode, corpus_mode_source) =
         match query::resolve_corpus_mode(false, options.at_head, options.all_history, has_snapshot)
         {
-            Ok(pair) => pair,
+            Ok((mode, source)) => (super::history_window::windowed_corpus(mode), source),
             Err(message) => return (error("unsupported_combination", message, &json!({})), 1),
         };
     let filtered: Option<Vec<GraphRecord>> = matches!(corpus_mode, query::CorpusMode::HeadAnchored)

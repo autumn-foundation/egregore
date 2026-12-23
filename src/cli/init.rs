@@ -314,6 +314,10 @@ struct ExistingStoreState {
     /// not no-op on such a store.
     history_tip_present: Option<bool>,
     snapshot: Option<InitSnapshot>,
+    /// The live working-tree records the store holds for this repository. The
+    /// ones the new scan does not re-produce are retired with the tree batch
+    /// (issue #676). See [`crate::incremental::live_working_tree_ids`].
+    working_tree_ids: std::collections::BTreeSet<String>,
 }
 
 /// Handles `eg init <repo> --data-dir <dir> [--format json|text]`.
@@ -481,6 +485,7 @@ fn run_tree_ingest_stage(
     data_dir: &Path,
     identity: &identity::RepositoryIdentity,
     tree_jsonl: &Path,
+    stored_tree_ids: &std::collections::BTreeSet<String>,
     head_sha: Option<&str>,
     stages: &mut Vec<StageReport>,
     embed_plan: &mut EmbedPlan,
@@ -492,17 +497,17 @@ fn run_tree_ingest_stage(
     let history_ingested = stages
         .iter()
         .any(|stage| stage.name == "ingest_history" && stage.status == StageStatus::Completed);
-    let retired = if history_ingested {
-        retire_head_stale_into_tree(
-            tree_jsonl,
-            &args.repo_path,
-            args.repo_id_override.as_deref(),
-        )
-    } else {
-        Ok(0)
-    };
-    let ingested =
-        retired.and_then(|_| ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan));
+    let ingested = drop_file_cache(data_dir)
+        .and_then(|()| {
+            retire_stale_into_tree(
+                tree_jsonl,
+                &args.repo_path,
+                args.repo_id_override.as_deref(),
+                stored_tree_ids,
+                history_ingested,
+            )
+        })
+        .and_then(|()| ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan));
     match ingested {
         Ok(outcome) => {
             stages.push(StageReport::completed_ingest(
@@ -536,20 +541,43 @@ fn run_tree_ingest_stage(
     Ok(())
 }
 
-/// Appends to the tree batch a tombstone for every record the history batch
-/// stamped at HEAD that the scanned working tree no longer has (a symbol or
-/// file a commit added and an uncommitted edit removed), so the HEAD-anchored
-/// view answers the working tree. See
-/// [`crate::incremental::head_stale_tombstones`]; `eg refresh` applies the
-/// same rule. A clean tree equals HEAD, so only a dirty one is checked (and
-/// pays a one-commit replay of HEAD; never a read of the stored history).
-/// Answers how many tombstones were appended.
+/// Removes the per-file cache an earlier `eg refresh` left in the data
+/// directory. It describes the store before this rebuild, so the next refresh
+/// would diff against the wrong records and leave code this `init` wrote live
+/// after it is gone from the tree (issue #676). Without it that refresh diffs
+/// against the store, as after a first `init`.
 #[cfg(feature = "embedded-aletheiadb")]
-fn retire_head_stale_into_tree(
+fn drop_file_cache(data_dir: &Path) -> Result<()> {
+    let cache = data_dir.join("codegraph-cache.json");
+    match fs::remove_file(&cache) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("failed to remove {}", cache.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Appends to the tree batch a tombstone for every record the store would
+/// otherwise answer as live although the scanned working tree no longer has
+/// it. `eg refresh` applies the same two rules:
+///
+/// - a working-tree record an earlier `init` or refresh stored
+///   (`stored_tree_ids`) that this scan did not re-produce: renamed or
+///   deleted code (issue #676,
+///   [`crate::incremental::stale_working_tree_tombstones`]);
+/// - with `history_ingested`, a record the history batch stamped at HEAD that
+///   an uncommitted edit removed
+///   ([`crate::incremental::head_stale_tombstones`]). A clean tree equals
+///   HEAD, so only a dirty one is checked (and pays a one-commit replay of
+///   HEAD; never a read of the stored history).
+#[cfg(feature = "embedded-aletheiadb")]
+fn retire_stale_into_tree(
     tree_jsonl: &Path,
     repo_path: &Path,
     repo_id_override: Option<&str>,
-) -> Result<usize> {
+    stored_tree_ids: &std::collections::BTreeSet<String>,
+    history_ingested: bool,
+) -> Result<()> {
     use std::io::Write as _;
     let jsonl = fs::read_to_string(tree_jsonl)
         .with_context(|| format!("failed to read graph JSONL from {}", tree_jsonl.display()))?;
@@ -564,19 +592,35 @@ fn retire_head_stale_into_tree(
             } if snapshot.dirty
         )
     });
-    if !tree_dirty {
-        return Ok(0);
-    }
-    let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
-        .context("failed to replay the HEAD commit")?;
-    let tombstones = crate::incremental::head_stale_tombstones(
-        &head_state,
+    let transaction_time = chrono::Utc::now().to_rfc3339();
+    let mut tombstones = crate::incremental::stale_working_tree_tombstones(
+        stored_tree_ids,
         &tree_records,
-        &chrono::Utc::now().to_rfc3339(),
+        &transaction_time,
     );
-    if tombstones.is_empty() {
-        return Ok(0);
+    if history_ingested && tree_dirty {
+        let head_state = crate::incremental::replay_head_state(repo_path, repo_id_override)
+            .context("failed to replay the HEAD commit")?;
+        let removed_since_head = crate::incremental::head_stale_tombstones(
+            &head_state,
+            &tree_records,
+            &transaction_time,
+        );
+        // Both rules can name one record; one tombstone retires it.
+        tombstones.extend(removed_since_head.into_iter().filter(|record| {
+            !matches!(
+                record,
+                GraphRecord::Tombstone { deleted_id, .. } if stored_tree_ids.contains(deleted_id)
+            )
+        }));
     }
+    if tombstones.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "init: retiring {} stored records the working tree no longer has",
+        tombstones.len()
+    );
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(tree_jsonl)
@@ -588,7 +632,7 @@ fn retire_head_stale_into_tree(
         let line = serde_json::to_string(tombstone).context("failed to serialize tombstone")?;
         writeln!(file, "{line}").context("failed to extend the tree batch")?;
     }
-    Ok(tombstones.len())
+    Ok(())
 }
 
 /// Converges to a no-op when the store already reflects this working tree,
@@ -776,6 +820,9 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
         &data_dir,
         &identity,
         &tree_jsonl,
+        &existing
+            .map(|state| state.working_tree_ids)
+            .unwrap_or_default(),
         head_sha.as_deref(),
         &mut stages,
         &mut embed_plan,
@@ -1230,6 +1277,10 @@ fn read_existing_store(
         stored_snapshot,
         history_tip_present: head_sha.map(|_| history_tip_present),
         snapshot,
+        working_tree_ids: crate::incremental::live_working_tree_ids(
+            &records,
+            &crate::repository_record_from_identity(identity).0,
+        ),
     }))
 }
 
@@ -1515,6 +1566,7 @@ fn final_report(
             stored_snapshot: None,
             history_tip_present: None,
             snapshot: None,
+            working_tree_ids: std::collections::BTreeSet::new(),
         },
     );
     let history_incomplete = stages.iter().any(|s| {

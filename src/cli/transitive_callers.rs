@@ -154,7 +154,7 @@ pub(crate) struct CommitViewFailure {
 }
 
 fn commit_view_payload(value: &serde_json::Value) -> String {
-    serde_json::to_string(value).expect("commit-view diagnostic serializes")
+    history_window::to_json(value).expect("commit-view diagnostic serializes")
 }
 
 /// Fallible core of [`resolve_transitive_commit_view`]: resolves the
@@ -386,7 +386,7 @@ pub(crate) fn query_transitive_callers_cmd(
             err @ (query::FailureHandleError::Ambiguous { .. }
             | query::FailureHandleError::Unsupported { .. }),
         ) => {
-            eprintln!("{}", serde_json::to_string(&err)?);
+            eprintln!("{}", history_window::to_json(&err)?);
             std::process::exit(1);
         }
     };
@@ -402,7 +402,7 @@ pub(crate) fn query_transitive_callers_cmd(
                 target.kind.as_str()
             ),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
     if matches!(target.kind, query::FailureTargetKind::File) {
@@ -412,7 +412,7 @@ pub(crate) fn query_transitive_callers_cmd(
                       (use `eg query change-impact` for file-level blast radius)"
                 .to_owned(),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
     if let Some(kind) = query::transitive_callers_non_symbol_anchor_kind(records, &target) {
@@ -422,7 +422,7 @@ pub(crate) fn query_transitive_callers_cmd(
                 "handle resolved to a {kind:?} node; transitive-callers accepts only symbol handles"
             ),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
 
@@ -437,7 +437,7 @@ pub(crate) fn query_transitive_callers_cmd(
             "error": { "code": code, "handle": handle },
         });
         add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -450,7 +450,7 @@ pub(crate) fn query_transitive_callers_cmd(
             handle: handle.to_owned(),
             candidates: target.anchor_ids.iter().cloned().collect(),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
     let anchor_id = target
@@ -464,7 +464,7 @@ pub(crate) fn query_transitive_callers_cmd(
             "ok": false,
             "error": { "code": "no_match", "handle": handle },
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     };
 
@@ -554,7 +554,7 @@ pub(crate) fn query_transitive_callers_cmd(
         OutputFormat::Json => {
             println!(
                 "{}",
-                serde_json::to_string(&header)
+                history_window::to_json(&header)
                     .context("failed to serialize transitive-callers header")?
             );
             for row in &rows_json {

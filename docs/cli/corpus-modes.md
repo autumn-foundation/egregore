@@ -17,7 +17,7 @@ emits three fields in its summary envelope:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `corpus_mode` | string | Which corpus the answer was computed over — one of the four values below. |
+| `corpus_mode` | string | Which corpus the answer was computed over — one of the values below. |
 | `corpus_mode_source` | string | How that mode was chosen — `default`, `explicit_flag`, or `selector`. |
 | `corpus_disclaimer` | string | A one-line human description of the corpus, safe to surface verbatim. |
 
@@ -27,8 +27,24 @@ emits three fields in its summary envelope:
 | --- | --- |
 | `head_anchored` | Records current at each repository's stamped HEAD commit (`source_snapshot`, issue #82). An edge or target removed at HEAD is **excluded**, and a record that survives to HEAD contributes exactly **one** observation, its HEAD version (or a later working-tree `eg refresh` write), never its earlier per-commit versions or their stale spans (issue #558). This is the default for current-state code lanes over a snapshot-bearing history store. |
 | `union` | The union of all commit snapshots — no head anchoring. An edge or target removed at a later commit **still appears**. This is the by-design default for history-analysis lanes, and the opt-in (`--all-history`) view for the flipped code lanes. |
+| `windowed_union` | The union of the commit snapshots inside a `--max-commits` / `--commits-since` window that left older commits out (issue #628). `union` always means every commit. |
 | `commit_pinned` | A single commit's snapshot, selected by `--at <sha>` or `--as-of <instant>`. |
 | `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. |
+
+#### A window that leaves HEAD out
+
+`eg scan-history --to v1.3.0` (or any `--to` behind the checkout) stamps the
+checkout HEAD, which `eg freshness` needs, but never replays that commit. No
+history version can match it, so for such a repository "HEAD" in every
+`head_anchored` lane means its **newest indexed commit** (issue #616): the
+commit no other indexed commit descends from, latest committer date first when
+there are several. The answers are those of the same window replayed with that
+commit checked out, and deleted code is marked against that commit.
+
+The stamped HEAD still applies when it is indexed, and when the store also
+holds working-tree records of that repository (`eg scan`, `eg init`,
+`eg refresh`): those describe the checkout, so an older window beside them
+never brings back code the checkout no longer has.
 
 ### `corpus_mode_source` values
 
@@ -121,6 +137,13 @@ that place it. It answers byte-identically to a full rebuild of every commit
 `--all-history`, `--at`, `--as-of` and the history lanes rebuild past commits,
 narrowed as below (ADR 0016). `EGREGORE_HISTORY_VIEW=every` forces the full,
 unbudgeted rebuild for any read.
+
+A streamed `--graph` read (the head view, or a window below) checks every line
+for JSON syntax, schema version and the fields that place a record in history.
+It checks the other fields only on the lines it keeps, so a mistyped field in
+a superseded version does not fail the query. Run `eg validate` to check every
+field of every line.
+
 `orient` and `locate` read the HEAD-anchored corpus over a history graph (one
 version per live ID); before ADR 0015 they listed every commit's copy.
 
@@ -146,6 +169,25 @@ A read that is not the head view rebuilds only what it needs:
   `history_window_not_applicable`; both flags at once with
   `conflicting_history_window`; a malformed value with
   `invalid_history_window` (exit 2).
+- A windowed answer says so. Its JSON (the `result` or `error` object, the
+  header line, or each row of a lane with neither) carries `history_window`:
+
+  ```json
+  {"selector":"latest","value":"50","applied":true,"commit_count":50,"total_commit_count":646,
+   "repositories":[{"repository_id":"codegraph:v12:…","commit_count":50,"total_commit_count":646,"oldest_commit":"…","newest_commit":"…"}]}
+  ```
+
+  `selector` is `latest` or `since`, and `value` the flag as given. `applied`
+  is `false` when the window cut nothing because every stored record was read:
+  a store with no delta-encoded history, or a `--data-dir` lane that always
+  loads every version. A lane that reads only the commits it names (next
+  bullet) ignores the window, so its answer carries no `history_window`.
+  History lanes print the same as a `history window:` text line. When commits
+  were left out, `corpus_mode` is `windowed_union`, not `union`.
+- Nothing is dated to the window's first commit as if it happened there:
+  `recency` and `who` report a bound (`last_change_basis`), `lifeline` an
+  `in_window_at_start` event, and `origin` refuses with
+  `introduced_before_history`.
 - A window never hides a commit the query names (issue #627). When `--at`,
   `--as-of` or a `base..head` range needs a stored commit the window leaves
   out, the read is refused with exit 2 and

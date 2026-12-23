@@ -97,7 +97,7 @@ fn print_path_json(path: &query::EvidencePath, corpus: &Corpus) -> Result<()> {
     };
     println!(
         "{}",
-        serde_json::to_string(&summary).context("failed to serialize evidence-path summary")?
+        history_window::to_json(&summary).context("failed to serialize evidence-path summary")?
     );
     for hop in &path.hops {
         println!(
@@ -148,7 +148,7 @@ fn print_error_json(err: &query::EvidencePathError, corpus: &Corpus) -> Result<(
     let envelope = serde_json::json!({ "ok": false, "error": error });
     println!(
         "{}",
-        serde_json::to_string(&envelope).context("failed to serialize evidence-path error")?
+        history_window::to_json(&envelope).context("failed to serialize evidence-path error")?
     );
     Ok(())
 }

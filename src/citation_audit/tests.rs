@@ -749,6 +749,7 @@ fn frame_resolves_to(signature_id: &str, target: &str) -> GraphRecord {
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: format!("frame 0 resolves to {target}"),
         producer: None,

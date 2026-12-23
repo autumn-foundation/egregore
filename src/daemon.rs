@@ -8,7 +8,6 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
@@ -51,8 +50,10 @@ use crate::{
 };
 
 mod snapshots;
+mod start;
 
 use snapshots::{CurrentState, StoreSnapshots, StoredRecords};
+pub use start::{DaemonStartError, run_background_child, start_background};
 
 const RUNTIME_DIR_SUFFIX: &str = ".egregore-runtime";
 const LOCK_FILE: &str = "egregored.lock";
@@ -409,6 +410,21 @@ fn already_running_error(data_dir: &Path, metadata: &DaemonMetadata) -> anyhow::
         metadata.pid,
         runtime_dir(data_dir).display()
     )
+}
+
+/// Names the address that could not be bound. A held port adds the remedy,
+/// because the default port sits inside Linux's ephemeral range and any
+/// unrelated connection can hold it (issue #668).
+fn bind_error(config: &DaemonConfig, error: io::Error) -> anyhow::Error {
+    let held = error.kind() == io::ErrorKind::AddrInUse;
+    let context = format!("failed to bind {}:{}", config.host, config.port);
+    if held {
+        anyhow!(
+            "{context}: {error}; another process holds the port, so pass `--port 0` to let the OS choose a free one"
+        )
+    } else {
+        anyhow::Error::new(error).context(context)
+    }
 }
 
 #[derive(Clone)]
@@ -1954,60 +1970,6 @@ struct AgentRegisterFull {
     registered_at: String,
 }
 
-/// Starts a daemon in the background and waits until it responds.
-///
-/// # Errors
-///
-/// Returns an error if another daemon is running, the child cannot be spawned,
-/// or the daemon does not become healthy before the startup timeout.
-pub fn start_background(config: &DaemonConfig) -> Result<DaemonMetadata> {
-    if let Some(metadata) = active_metadata(&config.data_dir)? {
-        return Err(already_running_error(&config.data_dir, &metadata));
-    }
-    let metadata_path = metadata_path(&config.data_dir);
-    if metadata_path.exists() {
-        if !mark_metadata_crashed_if_store_unleased(&config.data_dir)? {
-            return Err(anyhow!(
-                "daemon metadata is unresponsive but store lease is still held for {}",
-                config.data_dir.display()
-            ));
-        }
-    } else if StoreLease::try_acquire(&config.data_dir)?.is_none() {
-        return Err(anyhow!(
-            "embedded store lease is still held for {}",
-            config.data_dir.display()
-        ));
-    }
-
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg("daemon")
-        .arg("run")
-        .arg("--data-dir")
-        .arg(&config.data_dir)
-        .arg("--host")
-        .arg(&config.host)
-        .arg("--port")
-        .arg(config.port.to_string())
-        .arg("--write-queue-capacity")
-        .arg(config.write_queue_capacity.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(token_ttl_ms) = config.token_ttl_ms {
-        command.arg("--token-ttl-ms").arg(token_ttl_ms.to_string());
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-
-    command.spawn().context("failed to spawn egregore daemon")?;
-    wait_until_running(&config.data_dir)
-}
-
 /// Shared connection state for the foreground daemon plus the handles the
 /// accept loop keeps after the write worker is spawned.
 struct ForegroundShared {
@@ -2164,7 +2126,7 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     // it. Key material is never read here.
     let (storage_mode, key_source) = daemon_storage_mode(&config.data_dir);
     let listener = TcpListener::bind((config.host.as_str(), config.port))
-        .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
+        .map_err(|error| bind_error(config, error))?;
     listener
         .set_nonblocking(true)
         .context("failed to configure daemon listener")?;
@@ -5723,6 +5685,7 @@ fn project_edge(label: EdgeLabel, source: &str, target: &str, summary: &str) -> 
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: summary.to_owned(),
         producer: None,
@@ -7592,6 +7555,7 @@ fn user_context_edge(
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: summary.to_owned(),
         producer: None,
@@ -16150,19 +16114,6 @@ fn parse_http_response(response: &str) -> Result<(u16, String)> {
     Ok((status, body.to_owned()))
 }
 
-fn wait_until_running(data_dir: &Path) -> Result<DaemonMetadata> {
-    let start = Instant::now();
-    loop {
-        if let Some(metadata) = active_metadata(data_dir)? {
-            return Ok(metadata);
-        }
-        if start.elapsed() > START_TIMEOUT {
-            return Err(anyhow!("daemon failed to start for {}", data_dir.display()));
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
 fn wait_until_stopped(data_dir: &Path) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -17324,6 +17275,7 @@ mod tests {
                     basis: None,
                     call_site_spans: None,
                     is_exhaustive: None,
+                    import_scope: None,
                     temporal: None,
                     summary: "x edge".to_owned(),
                     producer: None,
@@ -17538,6 +17490,7 @@ mod tests {
                         basis: None,
                         call_site_spans: None,
                         is_exhaustive: None,
+                        import_scope: None,
                         temporal: None,
                         summary: "shadow".to_owned(),
                         producer: None,
@@ -21235,7 +21188,18 @@ mod tests {
         config.port = 0;
         config.token_ttl_ms = token_ttl_ms;
         let handle = thread::spawn(move || run_foreground(&config));
-        let metadata = wait_until_running(data_dir)?;
+        let started = Instant::now();
+        let metadata = loop {
+            if let Some(metadata) = active_metadata(data_dir)? {
+                break metadata;
+            }
+            anyhow::ensure!(
+                started.elapsed() <= START_TIMEOUT,
+                "daemon failed to start for {}",
+                data_dir.display()
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
         Ok((handle, metadata))
     }
 

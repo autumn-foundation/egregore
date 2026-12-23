@@ -370,3 +370,30 @@ fn random_walk_histories_agree() {
         assert_modes_agree(repo);
     }
 }
+
+/// Issue #659: an import edge's scope follows the `#[cfg(test)]` gate on the
+/// importer's out-of-line declaration, in a file the commit did not touch.
+#[test]
+fn import_scope_follows_a_gate_in_another_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path();
+    init_repo(repo);
+    write(repo, "src/lib.rs", b"pub mod api;\nmod checks;\n");
+    write(repo, "src/api.rs", b"pub struct Store;\n");
+    write(repo, "src/checks.rs", b"use crate::api::Store;\n");
+    commit(repo, "ungated");
+    write(
+        repo,
+        "src/lib.rs",
+        b"pub mod api;\n#[cfg(test)]\nmod checks;\n",
+    );
+    commit(repo, "gate the importer");
+    write(
+        repo,
+        "src/checks.rs",
+        b"use crate::api::Store;\n#[cfg(test)]\nmod tests { use crate::api::Store; }\n",
+    );
+    write(repo, "src/lib.rs", b"pub mod api;\nmod checks;\n");
+    commit(repo, "both scopes");
+    assert_modes_agree(repo);
+}

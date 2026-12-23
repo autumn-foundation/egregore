@@ -580,23 +580,23 @@ impl NativeReplay {
                 String::new(),
             ));
         }
+        let test_files =
+            crate::languages::cross_file::out_of_line_test_files(facts_by_file, &known_paths);
         raw_dirty.insert(
             UnitKey::ImportTargets,
             (
                 RawStamp::Derived,
-                crate::languages::cross_file::cross_file_import_target_edges(
+                crate::languages::cross_file::cross_file_import_target_edges_for(
                     &repository_id,
                     &skeleton,
                     facts_by_file,
                     &attribution,
+                    &test_files,
                 ),
             ),
         );
         present.insert(UnitKey::ImportTargets);
         drop(skeleton);
-        let test_files =
-            crate::languages::cross_file::out_of_line_test_files(facts_by_file, &known_paths);
-
         let context = CommitContext {
             same_file: memo.calls.same_file_resolutions(),
             test_files: &test_files,

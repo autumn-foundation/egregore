@@ -827,6 +827,7 @@ fn seed() -> Fixture {
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: format!("frame 0 of {sig_new_id} resolves to {symbol_id}"),
         producer: None,

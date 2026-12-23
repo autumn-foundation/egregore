@@ -312,6 +312,7 @@ fn frame_edge(
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
     }
 }
 
@@ -332,6 +333,7 @@ fn log_edge(label: EdgeLabel, source: &str, target: &str, summary: &str) -> Grap
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
     }
 }
 

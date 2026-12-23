@@ -168,6 +168,15 @@ a legacy node record with no `role` key still deserializes (as unknown), and
 it is **never an identity input**, so `stable_id`'s preimage is unchanged.
 Re-extraction from source stamps every record deterministically.
 
+Issue #659 added the optional `import_scope` field (`"production"` | `"test"` |
+`"both"`) on file-level Rust `IMPORTS` edges, and stamps the existing `role`
+field on Rust `Import` nodes, WITHOUT a version bump: both are `additive`
+(`#[serde(default, skip_serializing_if = "Option::is_none")]`), an older reader
+ignores them, a legacy record reads back as unknown, and neither is an identity
+input. The incremental `CACHE_SCHEMA_VERSION` bumped 35 → 36, because a cached
+`Import` record without a `role` would make every test-only import look like
+production. See [`test-production-roles.md`](../cli/test-production-roles.md).
+
 Issue #162 added the optional `complexity` field (`u32`) on Rust callable
 `Symbol` node records (`function` / `method` / `test` symbol kinds) WITHOUT a
 version bump: the addition is `additive` —
@@ -433,7 +442,7 @@ version.
 Issue #623 is the one case so far: a repeated `Import` or `Module` in one file
 takes a source-order ordinal, stored in the existing `disambiguator` field
 ([ADR 0019](../adr/0019-repeated-import-and-module-identity.md)). It bumped
-`CACHE_SCHEMA_VERSION` to 37 so that unchanged files are extracted again.
+`CACHE_SCHEMA_VERSION` 36 → 37 so that unchanged files are extracted again.
 
 A bump of the epoch must also extend `codegraph_id_epoch_for` (the
 shape-version → epoch map that the exported JSON Schema `id` pattern uses),

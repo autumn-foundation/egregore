@@ -167,7 +167,7 @@ struct PendingEdge {
 #[allow(clippy::too_many_lines)]
 pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> ResolveFramesResult {
     let index = RepositoryIndex::build(records);
-    let inputs = ViewInputs::new(records);
+    let inputs = ViewInputs::new(records, &index);
     let view = name_view(records, &index, &inputs, at_commit);
 
     // Collect signatures deterministically by ID.
@@ -330,6 +330,7 @@ pub fn resolve_frames(records: &[GraphRecord], at_commit: Option<&str>) -> Resol
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: format!(
                 "backtrace frame {} of {} resolves ({}) to {}",
@@ -509,7 +510,7 @@ struct ViewInputs<'a> {
 }
 
 impl<'a> ViewInputs<'a> {
-    fn new(records: &'a [GraphRecord]) -> Self {
+    fn new(records: &'a [GraphRecord], index: &RepositoryIndex) -> Self {
         let tombstoned: BTreeSet<&str> = records
             .iter()
             .filter_map(|r| match r {
@@ -533,6 +534,7 @@ impl<'a> ViewInputs<'a> {
                 repo_heads.insert(id.as_str(), sha.as_str());
             }
         }
+        repo_heads.extend(crate::query::window_anchor::window_anchors(records, index));
         Self {
             tombstoned,
             repo_heads,

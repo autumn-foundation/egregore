@@ -860,7 +860,9 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 `subsystem`, `symbol`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers`) expose
 `--all-history` (union) / `--at-head` (force head), mutually exclusive with each other and with
 `--at`/`--as-of` where offered (exit 1 `unsupported_combination`); `symbol` discloses the corpus
-per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
+per NDJSON row rather than on an envelope. History-analysis lanes are union by design. When a
+`scan-history` window leaves the stamped HEAD out, HEAD-anchored lanes read the newest indexed
+commit instead, unless the store also holds working-tree records (issue #616). The full
 contract is documented once in `docs/cli/corpus-modes.md`.
 
 History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
@@ -2216,6 +2218,12 @@ Works over `--graph` and `--data-dir`, honors `--repo` scoping with per-reposito
 cross-repo bleed), and rejects `--limit` outside 1..=500 (`invalid_limit`, exit 1). Read-only,
 deterministic, `--format text` view available. See `docs/cli/recency.md`.
 
+A window (`--max-commits` / `--commits-since`) is never silent (#628): every answer read
+through one carries `history_window` (a lane that reads only the commits it names ignores the flag), and one that left commits out reads `corpus_mode: windowed_union`. A
+commit whose parent is not indexed is a bound, not a change: `recency` and `who` say
+`last_change_basis: at_or_before_window_start`, `lifeline` says `in_window_at_start`, and
+`origin` exits 2 with `introduced_before_history`. See `docs/cli/corpus-modes.md`.
+
 ### `eg query hotspots`
 
 `eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at
@@ -2236,7 +2244,8 @@ runs, `--format text` view available. See `docs/cli/hotspots.md`.
 `eg query panic-reach` joins the panic inventories (`unwrap-expect` #223 production sites,
 `risk-markers` #210 `panic!`/stub macros outside test code) with the public API surface (#213)
 through the call graph. Entry points are public functions (declared or re-exported) and `pub`
-methods of public types. Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
+methods of public types; a method's owner is the type its `impl` block names, resolved across
+modules, imports and re-exports by record ID, never by leaf name (#619). Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
 widens and rows disclose `path_resolution`) up to `--max-depth` (default 6, max 32, 0 = own body).
 Rows carry the reachable site count, per-category counts, the nearest site and one witness chain
 (smallest `(parent, edge)` pointer per hop), plus `depth_capped` when counts are lower bounds. The
@@ -2854,7 +2863,8 @@ pull-only, per-named-repo — no polling, no webhooks. See
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
 (kept by a full-history `eg init` and by each catch-up) and ingesting only the
 lines the frontier lacks. The report's `history.status` is a stable code:
-`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
+(a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
 `skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
 caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
 A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
@@ -2884,6 +2894,10 @@ tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;
 `incremental::head_stale_tombstones`). History-only records and the
 `Repository` node are never retired; commit-pinned reads are unchanged.
+A repeated `eg init` tombstones the live working-tree records its scan no
+longer produces (`incremental::live_working_tree_ids` /
+`stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
+directory's file cache, so renamed code is never answered as live (#676).
 Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
 `tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
@@ -2919,6 +2933,13 @@ store). `eg ingest --adapter embedded` additionally prints the machine-readable
 `{"ok": false, "error": {...}}` envelope on stdout. Read-only commands never take the
 write lease; strictly read-only audits read a throwaway snapshot copy. See
 `docs/cli/embedded-concurrency.md`.
+
+### Daemon start failures (#668)
+
+`eg daemon start` watches the `daemon run` process it spawns. If that process exits, the
+start fails at once (exit 1) with `daemon_start_failed` and the daemon's own error; if it
+is still running after 10 s without answering, the start fails with
+`daemon_start_timed_out` and leaves the process alone. See `docs/cli/daemon-start.md`.
 
 ### Daemon operational status (#61)
 
@@ -3289,9 +3310,8 @@ abstract / all type symbols by `symbol_kind` (`trait`, `interface` abstract;
 ratio is integer per-mille rounded half up: no float reaches the wire. SDP
 violations list each `from -> to` file pair with `I(to) > I(from)`, gap
 descending. Test-role files and test-role nodes are left out unless
-`--include-tests`, and so is a file-level `IMPORTS` edge that only
-test-scoped `use crate::…` lines explain (`test_only_import_edges`; Codex
-P2 on #657). `--by distance|instability|fan-in|fan-out|sdp-violations`
+`--include-tests`, and so is a file-level `IMPORTS` edge whose
+`import_scope` is `test` (`test_only_import_edges`; issue #659). `--by distance|instability|fan-in|fan-out|sdp-violations`
 (instability ascending, the rest descending; isolated files last; ties on
 fan-in, then path, then record ID). HEAD-anchored by default over a
 `scan-history` store (head-view eligible, ADR 0015). Exit 0 answer, 1

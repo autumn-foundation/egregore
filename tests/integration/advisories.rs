@@ -498,6 +498,40 @@ fn a_nested_member_never_exposes_the_root_package() {
     );
 }
 
+/// Issue #681: how a crate groups its `use` declarations never changes how
+/// exposed it is.
+#[test]
+fn nested_import_groups_rank_as_high_as_flat_ones() {
+    let exposure = |lib: &str| {
+        let (repo, db) = fixture();
+        write(repo.path(), "app/src/lib.rs", lib);
+        let records = scan(repo.path());
+        let index = RepositoryIndex::build(&records);
+        let catalog = catalog_from(db.path());
+        let report = advisory_exposure(&records, &index, &catalog, None, Some("zstd"));
+        summary(&report)
+            .into_iter()
+            .find(|(id, _, pkg, _)| id == "RUSTSEC-2026-0391" && pkg == "app")
+            .map(|(_, _, _, exposure)| exposure)
+    };
+    assert_eq!(
+        exposure(
+            "use zstd::{stream::{raw::{Decoder, Encoder}}};\npub fn f() { let _ = Decoder::with_context(1); }\n"
+        ),
+        Some("affected_function_called")
+    );
+    assert_eq!(
+        exposure(
+            "use zstd::stream::{raw::{self, Encoder}};\npub fn f() { let _ = raw::Decoder::with_context(1); }\n"
+        ),
+        Some("affected_function_called")
+    );
+    assert_eq!(
+        exposure("use zstd::{stream::{raw::{Decoder}}};\npub fn f() {}\n"),
+        Some("affected_path_imported")
+    );
+}
+
 #[test]
 fn a_build_script_call_never_exposes_the_normal_dependency() {
     // The normal dependency is locked at the affected version, the build

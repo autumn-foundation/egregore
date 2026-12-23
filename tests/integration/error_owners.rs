@@ -157,6 +157,7 @@ fn frame(sig: &str, target: &str, index: u32, resolution: FrameResolution) -> Gr
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: format!("frame {index} of {sig} resolves to {target}"),
         producer: None,

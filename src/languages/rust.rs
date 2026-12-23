@@ -641,6 +641,14 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // import — two versions with differing bodies never share an ID for
         // evidence-freshness to compare within. Such a change surfaces as a
         // handle-identity change (`unresolved`/removed), not `drifted` (#206).
+        let run = leading_attribute_run(node);
+        // A `#[cfg(test)]` on the `use` itself compiles it for tests only, so
+        // it is test code even where the enclosing scope is not (issue #659).
+        let role = if self.in_test_context() || self.has_cfg_test_attribute(&run) {
+            SymbolRole::Test
+        } else {
+            SymbolRole::Production
+        };
         let mut record = GraphRecord::syntax_node(
             id.clone(),
             NodeKind::Import,
@@ -650,11 +658,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             "rust",
             format!("Rust import {name}"),
         )
-        .with_repeat_ordinal(repeat);
+        .with_repeat_ordinal(repeat)
+        .with_role(role);
         // Doc comments above a `use` declaration attach to the item rustdoc
         // exposes at the re-export site (issue #257); capture them as the
         // import's doc fact. Additive, never an identity input.
-        let run = leading_attribute_run(node);
         if let Some(doc) = self.symbol_doc(&run) {
             record = record
                 .with_declaration_surface(None, None, Some(doc))
@@ -3452,30 +3460,158 @@ impl ImportBindingReader {
 
     /// The names `import_name` binds, in declaration order; a glob binds none.
     pub(crate) fn bindings(&mut self, import_name: &str) -> Vec<(String, String)> {
+        self.with_use_node(import_name, |node, source| {
+            let mut out = use_bound_import_paths(node, source);
+            for (_, path) in &mut out {
+                // `{self as f}` is joined as `std::fs::self`.
+                if let Some(module) = path.strip_suffix("::self") {
+                    *path = module.to_owned();
+                }
+            }
+            if let Some(argument) = node.child_by_field_name("argument") {
+                collect_self_leaves(argument, source, "", &mut out);
+            }
+            out
+        })
+    }
+
+    /// Every full path `import_name` names, in declaration order. Unlike
+    /// [`Self::bindings`], this includes imports that bind no name: a glob
+    /// gives the module it opens, and `T as _` gives `T`'s path.
+    pub(crate) fn named_paths(&mut self, import_name: &str) -> Vec<String> {
+        self.with_use_node(import_name, |node, source| {
+            let mut out = Vec::new();
+            if let Some(argument) = node.child_by_field_name("argument") {
+                collect_named_paths(argument, source, "", &mut out);
+            }
+            out
+        })
+    }
+
+    /// Parses `import_name` back into its `use` declaration and reads it with
+    /// `read`; empty when it is not one.
+    fn with_use_node<T>(
+        &mut self,
+        import_name: &str,
+        read: impl FnOnce(Node<'_>, &str) -> Vec<T>,
+    ) -> Vec<T> {
         let path = super::cross_file::strip_use_prefix(import_name);
         let source = format!("use {path};");
         let Some(tree) = self.parser.parse(&source, None) else {
             return Vec::new();
         };
-        let Some(node) = tree
-            .root_node()
+        tree.root_node()
             .child(0)
             .filter(|node| node.kind() == "use_declaration")
-        else {
-            return Vec::new();
-        };
-        let mut out = use_bound_import_paths(node, &source);
-        for (_, path) in &mut out {
-            // `{self as f}` is joined as `std::fs::self`.
-            if let Some(module) = path.strip_suffix("::self") {
-                *path = module.to_owned();
+            .map(|node| read(node, &source))
+            .unwrap_or_default()
+    }
+
+    /// Every path `import_name` names: groups expanded, renames and comments
+    /// dropped, a glob or a `self` leaf reduced to the module it stands in.
+    /// `None` when the declaration does not parse cleanly.
+    pub(crate) fn leaf_paths(&mut self, import_name: &str) -> Option<Vec<String>> {
+        // The line break ends a trailing line comment.
+        let source = format!(
+            "use {}\n;",
+            super::cross_file::strip_use_prefix(import_name)
+        );
+        let tree = self.parser.parse(&source, None)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let argument = root
+            .named_child(0)
+            .filter(|node| node.kind() == "use_declaration")?
+            .child_by_field_name("argument")?;
+        let mut out = Vec::new();
+        collect_use_leaf_paths(argument, &source, &[], &mut out);
+        Some(out)
+    }
+}
+
+/// Recursive worker for [`ImportBindingReader::leaf_paths`].
+fn collect_use_leaf_paths(node: Node<'_>, source: &str, prefix: &[String], out: &mut Vec<String>) {
+    let mut path = prefix.to_vec();
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(target) = node.child_by_field_name("path") {
+                collect_use_leaf_paths(target, source, prefix, out);
             }
         }
-        if let Some(argument) = node.child_by_field_name("argument") {
-            collect_self_leaves(argument, &source, "", &mut out);
+        "scoped_use_list" => {
+            if let Some(head) = node.child_by_field_name("path") {
+                push_path_segments(head, source, &mut path);
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_use_leaf_paths(list, source, &path, out);
+            }
         }
-        out
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_use_leaf_paths(child, source, prefix, out);
+            }
+        }
+        "self" if !prefix.is_empty() => out.push(path.join("::")),
+        "line_comment" | "block_comment" => {}
+        // A plain path, or a glob, whose only path child is its module.
+        _ => {
+            push_path_segments(node, source, &mut path);
+            out.push(path.join("::"));
+        }
     }
+}
+
+/// Appends the segments of a path node, reading its leaves so a comment
+/// between two segments never joins one.
+fn push_path_segments(node: Node<'_>, source: &str, path: &mut Vec<String>) {
+    match node.kind() {
+        "line_comment" | "block_comment" => {}
+        "scoped_identifier" | "use_wildcard" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                push_path_segments(child, source, path);
+            }
+        }
+        _ => path.push(node_source(node, source).trim().to_owned()),
+    }
+}
+
+/// Appends the full path of each leaf of a use-tree, for
+/// [`ImportBindingReader::named_paths`].
+fn collect_named_paths(node: Node<'_>, source: &str, prefix: &str, out: &mut Vec<String>) {
+    let join = |path: Option<Node<'_>>| {
+        path.map_or_else(
+            || prefix.to_owned(),
+            |path| join_use_path(prefix, node_source(path, source).trim()),
+        )
+    };
+    let path = match node.kind() {
+        "scoped_use_list" => {
+            if let Some(list) = node.child_by_field_name("list") {
+                let prefix = join(node.child_by_field_name("path"));
+                collect_named_paths(list, source, &prefix, out);
+            }
+            return;
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_named_paths(child, source, prefix, out);
+            }
+            return;
+        }
+        "line_comment" | "block_comment" => return,
+        "use_as_clause" => join(node.child_by_field_name("path")),
+        // The wildcard's only named child is the module it opens; a bare `*`
+        // in a group opens the group's own path.
+        "use_wildcard" => join(node.named_child(0)),
+        _ => join(Some(node)),
+    };
+    // A `self` leaf names the group's own path.
+    out.push(path.strip_suffix("::self").unwrap_or(&path).to_owned());
 }
 
 /// Binds each bare `self` leaf of a use-tree group to the group's own path.
@@ -6223,6 +6359,32 @@ mod tests {
         let tree = parser.parse(source, None).expect("parse source");
         let use_node = find_use_declaration(tree.root_node()).expect("use_declaration present");
         use_bound_import_paths(use_node, source)
+    }
+
+    #[test]
+    fn leaf_paths_expand_groups_and_drop_comments() {
+        let mut reader = super::ImportBindingReader::new().expect("grammar loads");
+        for (name, expected) in [
+            ("crate::a as b", vec!["crate::a"]),
+            ("crate::a::*", vec!["crate::a"]),
+            (
+                "pub use crate::{a::X, b::{self, Y as Z}, c::*,}",
+                vec!["crate::a::X", "crate::b", "crate::b::Y", "crate::c"],
+            ),
+            ("{crate::a, super::b}", vec!["crate::a", "super::b"]),
+            ("self::a::{B}", vec!["self::a::B"]),
+            (
+                "crate::{ /* {x, y} */ a::X, // z\n b::/* q */Y }",
+                vec!["crate::a::X", "crate::b::Y"],
+            ),
+        ] {
+            assert_eq!(
+                reader.leaf_paths(name),
+                Some(expected.into_iter().map(str::to_owned).collect()),
+                "{name}"
+            );
+        }
+        assert_eq!(reader.leaf_paths("crate::{a::"), None);
     }
 
     #[test]

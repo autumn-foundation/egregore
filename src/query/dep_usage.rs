@@ -39,7 +39,8 @@ use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan};
 use super::RepositoryIndex;
 use super::liveness::Liveness;
 use super::who_imports::{is_segment_prefix, owning_crate_name, parse_query_path};
-use crate::languages::cross_file::{parse_import_segments, strip_use_prefix};
+use crate::languages::cross_file::parse_import_segments;
+use crate::languages::rust::ImportBindingReader;
 
 /// Why [`dep_usage`] refused to run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -84,81 +85,30 @@ pub struct DepUsageRow<'a> {
 /// a resolution refusal, never a guess: both bindings are dropped.
 type AliasTable<'a> = BTreeMap<&'a str, BTreeMap<String, Option<Vec<String>>>>;
 
-/// Splits `path as alias` into `(path, alias)`; without ` as ` the alias is
-/// the final path segment.
-fn split_alias(name: &str) -> (&str, &str) {
-    name.rfind(" as ").map_or_else(
-        || {
-            let alias = name.rsplit("::").next().unwrap_or(name).trim();
-            (name, alias)
-        },
-        |idx| (name[..idx].trim(), name[idx + 4..].trim()),
-    )
-}
-
-/// Expands one import declaration's `name` into `(alias, path-segments)` pairs:
-///
-/// * `tokio::spawn` → `[("spawn", ["tokio", "spawn"])]`
-/// * `aletheiadb::Store as Backend` → `[("Backend", ["aletheiadb", "Store"])]`
-/// * `a::b::{C, D}` → `[("C", ["a","b","C"]), ("D", ["a","b","D"])]`
-/// * `a::b::{C as D}` → `[("D", ["a","b","C"])]`
-/// * `a::b::*` → `[]` (a glob binds no single alias)
-fn import_alias_bindings(name: &str) -> Vec<(String, Vec<String>)> {
-    let name = strip_use_prefix(name).trim().trim_end_matches(';').trim();
-    if let Some(brace) = name.find('{') {
-        let prefix: Vec<String> = name[..brace]
-            .split("::")
-            .map(str::trim)
-            .filter(|segment| !segment.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let leaves = name[brace..].trim_matches(|c| c == '{' || c == '}');
-        return leaves
-            .split(',')
-            .filter_map(|leaf| {
-                let leaf = leaf.trim().trim_end_matches(';').trim();
-                if leaf.is_empty() || leaf == "*" {
-                    return None;
-                }
-                let (path_leaf, alias) = split_alias(leaf);
-                if alias.is_empty() || alias == "*" {
-                    return None;
-                }
-                let mut segments = prefix.clone();
-                segments.push(path_leaf.to_owned());
-                Some((alias.to_owned(), segments))
-            })
-            .collect();
-    }
-    if name.ends_with("::*") {
-        return Vec::new();
-    }
-    let (path_part, alias) = split_alias(name);
-    if alias.is_empty() || alias == "*" {
-        return Vec::new();
-    }
-    let segments = parse_import_segments(path_part);
-    if segments.is_empty() {
-        return Vec::new();
-    }
-    vec![(alias.to_owned(), segments)]
-}
-
-/// Builds the per-file alias tables from every live `Import` node.
+/// Builds the per-file alias tables from every Rust `Import` node. Only Rust
+/// extraction mints the unresolved calls these tables resolve.
 fn alias_bindings(records: &[GraphRecord]) -> AliasTable<'_> {
     let mut tables: AliasTable<'_> = BTreeMap::new();
+    let Some(mut reader) = ImportBindingReader::new() else {
+        return tables;
+    };
     for record in records {
         let GraphRecord::Node {
             kind: NodeKind::Import,
             name: Some(import_name),
             repo_relative_path: Some(path),
+            language: Some(language),
             ..
         } = record
         else {
             continue;
         };
+        if language != "rust" {
+            continue;
+        }
         let table = tables.entry(path.as_str()).or_default();
-        for (alias, segments) in import_alias_bindings(import_name) {
+        for (alias, target) in reader.bindings(import_name) {
+            let segments = parse_import_segments(&target);
             table
                 .entry(alias)
                 .and_modify(|slot| {
@@ -433,6 +383,7 @@ mod tests {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: String::new(),
             producer: None,
@@ -526,6 +477,70 @@ mod tests {
         let rows = dep_usage(&records, "a::b", &index, None).expect("query runs");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].import_path, "a::b::D::new");
+    }
+
+    /// The resolved `import_path` of each row `query` answers for one file with
+    /// the given imports and unresolved callees.
+    fn resolved_paths(imports: &[&str], callees: &[&str], query: &str) -> Vec<String> {
+        let mut records = Vec::new();
+        for (i, name) in imports.iter().enumerate() {
+            records.push(import_node(&format!("imp{i}"), name, "src/main.rs"));
+        }
+        for (i, callee) in callees.iter().enumerate() {
+            let id = format!("diag{i}");
+            records.push(diagnostic_node(&id, callee, "src/main.rs", i + 1));
+            records.push(unresolved_edge(&format!("e{i}"), "main", &id));
+        }
+        dep_usage(&records, query, &index_for(&records), None)
+            .expect("query runs")
+            .into_iter()
+            .map(|row| row.import_path)
+            .collect()
+    }
+
+    #[test]
+    fn nested_group_leaves_bind_their_full_path() {
+        let imports = [
+            "std::{\n    fs, // files\n    process::{Command as Proc, Stdio},\n    path::Path,\n}",
+        ];
+        let callees = ["fs::read", "Proc::new", "Stdio::null", "Path::new"];
+        assert_eq!(
+            resolved_paths(&imports, &callees, "std"),
+            [
+                "std::fs::read",
+                "std::process::Command::new",
+                "std::process::Stdio::null",
+                "std::path::Path::new",
+            ]
+        );
+    }
+
+    #[test]
+    fn self_leaves_bind_the_module_the_group_names() {
+        let callees = ["fs::write", "File::open"];
+        assert_eq!(
+            resolved_paths(&["std::fs::{self, File}"], &callees, "std::fs"),
+            ["std::fs::write", "std::fs::File::open"]
+        );
+        assert_eq!(
+            resolved_paths(&["std::{fs::{self as disk}}"], &["disk::write"], "std::fs"),
+            ["std::fs::write"]
+        );
+    }
+
+    #[test]
+    fn spaced_and_rooted_import_paths_read_as_plain_ones() {
+        assert_eq!(
+            resolved_paths(&["::std :: fs"], &["fs::write"], "std::fs"),
+            ["std::fs::write"]
+        );
+    }
+
+    #[test]
+    fn a_name_two_nested_groups_bind_differently_is_dropped() {
+        let imports = ["std::{fs::{self}}", "tokio::{fs::{self}}"];
+        assert!(resolved_paths(&imports, &["fs::write"], "std::fs").is_empty());
+        assert!(resolved_paths(&imports, &["fs::write"], "tokio::fs").is_empty());
     }
 
     #[test]

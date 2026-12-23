@@ -70,13 +70,15 @@ fn record_commit(record: &GraphRecord) -> Option<&str> {
 /// new kind or label fails to compile until it is classified.
 fn is_replay_owned(record: &GraphRecord) -> bool {
     match record {
-        GraphRecord::Node { kind, domain, .. } => {
-            domain.as_deref().is_none_or(|domain| domain == "codegraph")
-                && is_replay_node_kind(*kind)
-        }
+        GraphRecord::Node { kind, domain, .. } => is_replay_owned_node(*kind, domain.as_deref()),
         GraphRecord::Edge { label, .. } => is_replay_edge_label(*label),
         GraphRecord::Tombstone { .. } => false,
     }
+}
+
+/// [`is_replay_owned`] of a node of this kind and domain.
+fn is_replay_owned_node(kind: NodeKind, domain: Option<&str>) -> bool {
+    domain.is_none_or(|domain| domain == "codegraph") && is_replay_node_kind(kind)
 }
 
 /// Whether the head view keeps a record's last version once its ID is
@@ -89,10 +91,13 @@ fn is_replay_owned(record: &GraphRecord) -> bool {
 const fn kept_when_retired(record: &GraphRecord) -> bool {
     match record {
         GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => true,
-        GraphRecord::Edge { label, .. } => {
-            matches!(label, EdgeLabel::Contains | EdgeLabel::Defines)
-        }
+        GraphRecord::Edge { label, .. } => edge_label_kept(*label),
     }
+}
+
+/// [`kept_when_retired`] of an edge with this label.
+const fn edge_label_kept(label: EdgeLabel) -> bool {
+    matches!(label, EdgeLabel::Contains | EdgeLabel::Defines)
 }
 
 /// Node kinds a `scan-history` replay writes.
@@ -1182,7 +1187,7 @@ fn materialize_indexed_with(
 /// The few fields of one stored record the delta-chain logic reads
 /// ([`ChainRecord`]), so a reader can plan a rebuild without holding every
 /// stored record ([`HistoryReadPlanner`]).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ChainStub {
     id: Box<str>,
     commit_node: bool,
@@ -1192,6 +1197,40 @@ struct ChainStub {
     commit: Option<std::sync::Arc<str>>,
     contains: Option<Box<(Box<str>, Box<str>)>>,
     marker: Option<Box<(HistoryDeltaPayload, TemporalMetadata)>>,
+}
+
+/// The commit SHAs the stubs are stamped with, each held once.
+#[derive(Debug, Default)]
+struct SharedShas(HashSet<std::sync::Arc<str>>);
+
+impl SharedShas {
+    fn share(&mut self, sha: &str) -> std::sync::Arc<str> {
+        if let Some(shared) = self.0.get(sha) {
+            return shared.clone();
+        }
+        let shared: std::sync::Arc<str> = sha.into();
+        self.0.insert(shared.clone());
+        shared
+    }
+}
+
+impl ChainStub {
+    fn of(record: &GraphRecord, shas: &mut SharedShas) -> Self {
+        Self {
+            id: record.id().into(),
+            commit_node: record.is_commit_node(),
+            replay_owned: is_replay_owned(record),
+            kind: RecordKind::of(record),
+            kept_when_retired: kept_when_retired(record),
+            commit: record_commit(record).map(|sha| shas.share(sha)),
+            contains: record
+                .contains_edge()
+                .map(|(source, target)| Box::new((source.into(), target.into()))),
+            marker: record
+                .marker()
+                .map(|(delta, temporal)| Box::new((delta.clone(), temporal.clone()))),
+        }
+    }
 }
 
 impl ChainRecord for ChainStub {
@@ -1237,44 +1276,53 @@ impl ChainRecord for ChainStub {
     }
 }
 
-/// Plans a [`HistoryView::Head`] read of a graph that is streamed rather
-/// than held: feed every stored record once ([`Self::push`]), then
-/// [`Self::plan`] says which to parse again and how to stamp them.
+/// Plans a history read of a graph that is streamed rather than held.
+///
+/// Feed every stored record once ([`Self::push_line`], or [`Self::push`] for
+/// a decoded one), then [`Self::plan`] says which to parse again and how to
+/// stamp them.
 ///
 /// The plan is exactly [`materialize_head_view_in_file_order`]'s choice,
 /// computed by the same chain logic over a few fields per record.
 #[derive(Debug, Default)]
 pub struct HistoryReadPlanner {
     stubs: Vec<ChainStub>,
-    shas: HashSet<std::sync::Arc<str>>,
+    shas: SharedShas,
 }
 
 impl HistoryReadPlanner {
     /// Notes the next stored record (in graph order).
     pub fn push(&mut self, record: &GraphRecord) {
-        let commit = record_commit(record).map(|sha| {
-            if let Some(shared) = self.shas.get(sha) {
-                shared.clone()
-            } else {
-                let shared: std::sync::Arc<str> = sha.into();
-                self.shas.insert(shared.clone());
-                shared
-            }
-        });
-        self.stubs.push(ChainStub {
-            id: record.id().into(),
-            commit_node: record.is_commit_node(),
-            replay_owned: is_replay_owned(record),
-            kind: RecordKind::of(record),
-            kept_when_retired: kept_when_retired(record),
-            commit,
-            contains: record
-                .contains_edge()
-                .map(|(source, target)| Box::new((source.into(), target.into()))),
-            marker: record
-                .marker()
-                .map(|(delta, temporal)| Box::new((delta.clone(), temporal.clone()))),
-        });
+        self.stubs.push(ChainStub::of(record, &mut self.shas));
+    }
+
+    /// Notes the next stored record from its graph line, `line_number`
+    /// counting from 1, decoding only the fields a plan reads. Returns the
+    /// record's kind.
+    ///
+    /// A malformed line, a bad planning field and an unknown schema version
+    /// give the error of [`crate::adapters::record_from_jsonl_line`]. A fault
+    /// in any other field is not reported here: it is found when the plan
+    /// keeps the line and it is decoded whole, and by `eg validate`
+    /// (ADR 0015).
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn push_line(
+        &mut self,
+        line: &str,
+        line_number: usize,
+    ) -> crate::adapters::AdapterResult<RecordKind> {
+        let stub = if let Some(stub) = stub::stub_from_line(line, &mut self.shas) {
+            stub
+        } else {
+            let record = crate::adapters::record_from_jsonl_line(line, line_number)?;
+            ChainStub::of(&record, &mut self.shas)
+        };
+        let kind = stub.kind;
+        self.stubs.push(stub);
+        Ok(kind)
     }
 
     /// The plan; `None` when the graph has no delta chain, or its chains
@@ -1289,6 +1337,7 @@ impl HistoryReadPlanner {
         let placements = plan_placements(&self.stubs, &chains, view);
         Some(HistoryReadPlan {
             placements,
+            coverage: coverage_of(&chains, view),
             temporals: chains.nodes.into_iter().map(|node| node.temporal).collect(),
         })
     }
@@ -1419,9 +1468,17 @@ impl ResumeState {
 pub struct HistoryReadPlan {
     placements: Vec<Placement>,
     temporals: Vec<TemporalMetadata>,
+    coverage: Option<Vec<RepositoryCoverage>>,
 }
 
 impl HistoryReadPlan {
+    /// What a [`HistoryView::Window`] read keeps of each repository's
+    /// commits; `None` for the other views.
+    #[must_use]
+    pub fn window_coverage(&self) -> Option<&[RepositoryCoverage]> {
+        self.coverage.as_deref()
+    }
+
     /// How many records the read emits: one per stored record kept as is,
     /// plus one per commit a routed record is stamped at. A reader checks
     /// it against its budget before building anything.
@@ -1514,8 +1571,30 @@ pub fn planned_emission(records: &[GraphRecord], view: &HistoryView) -> usize {
     HistoryReadPlan {
         placements: plan_placements(records, &chains, view),
         temporals: Vec::new(),
+        coverage: None,
     }
     .emitted()
+}
+
+/// What a [`HistoryView::Window`] read of `records` keeps of each
+/// repository's commits. `None` for the other views, and for a graph with no
+/// delta chain: a window cuts nothing out of one.
+#[must_use]
+pub fn window_coverage(
+    records: &[GraphRecord],
+    view: &HistoryView,
+) -> Option<Vec<RepositoryCoverage>> {
+    if !matches!(view, HistoryView::Window(_)) {
+        return None;
+    }
+    coverage_of(&Chains::build(records)?, view)
+}
+
+fn coverage_of(chains: &Chains, view: &HistoryView) -> Option<Vec<RepositoryCoverage>> {
+    match view {
+        HistoryView::Window(window) => Some(window::coverage(window, chains)),
+        HistoryView::EveryCommit | HistoryView::Head => None,
+    }
 }
 
 /// What `window` leaves out of `records` that a query naming `selector` needs.
@@ -2369,10 +2448,12 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
     by_commit
 }
 
+mod stub;
 mod window;
 
 pub use window::{
-    CommitFilter, CommitSelector, HistoryWindow, RecordClasses, RecordKind, WindowGap, unix_seconds,
+    CommitFilter, CommitSelector, HistoryWindow, RecordClasses, RecordKind, RepositoryCoverage,
+    WindowGap, unix_seconds,
 };
 
 #[cfg(test)]

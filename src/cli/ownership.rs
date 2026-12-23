@@ -24,11 +24,14 @@ pub(crate) fn query_ownership_cmd(
                         map: query::OwnershipMap<'a>,
                     }
                     let response = OwnershipResponse { ok: true, map };
-                    let output = serde_json::to_string(&response)
+                    let output = history_window::to_json(&response)
                         .context("failed to serialize ownership map")?;
                     println!("{output}");
                 }
-                OutputFormat::Text => print_ownership_text(&map),
+                OutputFormat::Text => {
+                    print_ownership_text(&map);
+                    history_window::print_text();
+                }
             }
             Ok(())
         }
@@ -42,8 +45,8 @@ pub(crate) fn query_ownership_cmd(
                 ok: false,
                 error: err.clone(),
             };
-            let output =
-                serde_json::to_string(&response).context("failed to serialize ownership error")?;
+            let output = history_window::to_json(&response)
+                .context("failed to serialize ownership error")?;
             println!("{output}");
             let exit_code = match err {
                 query::OwnershipError::EmptyHistory
@@ -71,7 +74,7 @@ pub(crate) fn print_ownership_text(map: &query::OwnershipMap<'_>) {
         map.returned_file_count, map.total_file_count, map.threshold_percent, anchors, truncated
     );
     println!("note: {}", map.disclaimer);
-    println!("corpus: {}", map.corpus_mode);
+    println!("corpus: {}", history_window::corpus_label(map.corpus_mode));
     // Paths and Git author identities are repository content (a hostile
     // history chooses both), so every row line is control-sanitized.
     let safe = crate::embeddings::sanitized_handle;

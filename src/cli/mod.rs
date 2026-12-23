@@ -6696,7 +6696,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6719,7 +6720,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6728,6 +6730,10 @@ pub(crate) enum DaemonAction {
         /// Access-token lifetime in milliseconds (issue #70). See `Start`.
         #[arg(long)]
         token_ttl_ms: Option<u64>,
+        /// Existing file that receives the error if the daemon fails.
+        /// `eg daemon start` passes it to learn why its child exited.
+        #[arg(long, hide = true)]
+        startup_error_file: Option<PathBuf>,
     },
     /// Report daemon status.
     Status {
@@ -8758,7 +8764,11 @@ pub(crate) fn resolve_current_state_corpus(
         } else {
             None
         };
-    Ok((corpus_mode, corpus_mode_source, filtered))
+    Ok((
+        history_window::windowed_corpus(corpus_mode),
+        corpus_mode_source,
+        filtered,
+    ))
 }
 
 /// The HEAD-anchored corpus of a `scan-history` store (one version per live
@@ -8967,6 +8977,11 @@ pub(crate) struct WhoResult<'a> {
     /// Optional store-freshness code.
     #[serde(skip_serializing_if = "Option::is_none")]
     freshness: Option<&'a str>,
+    /// `at_or_before_window_start` when the commit changed the file but its
+    /// parent is outside the indexed history, so the symbol itself may have
+    /// last changed earlier. Absent when the last change is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
     /// `--at`/`--as-of`, otherwise `head_anchored` over a scan-history store
     /// carrying a `source_snapshot`, `single_snapshot` over a plain scan.
@@ -9840,6 +9855,7 @@ fn run_query(
             std::process::exit(2);
         }
     };
+    history_window::note_requested(&read);
     select_history_read(read);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
@@ -10591,7 +10607,11 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &index,
                 selected,
             ) {
-                Ok(Some((symbol_node, commit_node))) => {
+                Ok(Some(query::LastChange {
+                    symbol: symbol_node,
+                    commit: commit_node,
+                    at_window_start,
+                })) => {
                     let (author_name, author_email) = if let GraphRecord::Node {
                         author_name,
                         author_email,
@@ -10649,6 +10669,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
+                        last_change_basis: at_window_start
+                            .then_some(query::RECENCY_BASIS_WINDOW_START),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,
@@ -10658,6 +10680,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 }
                 Ok(None) => {
                     eprintln!("error: no match found for symbol `{name}`");
+                    history_window::eprint_text();
                     std::process::exit(2);
                 }
                 Err(e) => {
@@ -11624,7 +11647,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     all_history,
                 },
             );
-            println!("{payload}");
+            println!("{}", history_window::to_json(&payload)?);
             if code != 0 {
                 std::process::exit(code);
             }

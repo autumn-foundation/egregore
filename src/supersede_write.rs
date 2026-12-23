@@ -308,6 +308,7 @@ pub fn build_supersession_edge(
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: format!("{source_id} {label_str} {}", target.target_record_id),
         producer: None,

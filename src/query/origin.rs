@@ -49,6 +49,15 @@ pub enum OriginError {
         /// The query string.
         query: String,
     },
+    /// The symbol is already present at a commit whose parent is outside the
+    /// indexed history, so the introducing commit may be older.
+    #[error("symbol '{query}' may predate the indexed history: it is present at {commit}")]
+    IntroducedBeforeHistory {
+        /// The query string.
+        query: String,
+        /// The first indexed commit where the symbol is present.
+        commit: String,
+    },
     /// The `--at` commit prefix matches no commit in the store.
     #[error("commit not present in the store: {commit_prefix}")]
     MissingCommit {
@@ -301,15 +310,14 @@ pub fn symbol_origin<'a>(
                 OriginError::AmbiguousSymbol { query, candidates }
             }
         })?;
-    // By lifeline construction the first event is always `Introduced`; an
-    // empty event list means the symbol resolved but has no commit-linked
+    // By lifeline construction the first event is `Introduced` or
+    // `InWindowAtStart`; an empty event list means the symbol resolved but has no commit-linked
     // history (the `no_history` lane contract, mirroring `query lifeline`).
     let Some(introduced) = events.first() else {
         return Err(OriginError::NoHistory {
             query: query.to_owned(),
         });
     };
-    debug_assert_eq!(introduced.event_type, super::LifelineEventKind::Introduced);
     if let Some(set) = &pin_set {
         if !set.contains(introduced.commit.as_str()) {
             // The symbol exists in the store but was introduced after the
@@ -318,6 +326,18 @@ pub fn symbol_origin<'a>(
                 query: query.to_owned(),
             });
         }
+    }
+    let at_start = events.iter().find(|event| {
+        event.event_type == super::LifelineEventKind::InWindowAtStart
+            && pin_set
+                .as_ref()
+                .is_none_or(|set| set.contains(event.commit.as_str()))
+    });
+    if let Some(event) = at_start {
+        return Err(OriginError::IntroducedBeforeHistory {
+            query: query.to_owned(),
+            commit: event.commit.clone(),
+        });
     }
     let introducing_commit = introduced.commit.clone();
 

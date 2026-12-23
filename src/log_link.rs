@@ -446,6 +446,7 @@ pub fn link_logs(records: &[GraphRecord], opts: &LinkLogsOptions) -> LinkLogsRes
                 basis: Some(p.basis),
                 call_site_spans: None,
                 is_exhaustive: None,
+                import_scope: None,
                 temporal: None,
                 summary: format!(
                     "error signature {} emitted during {} ({})",
@@ -488,6 +489,7 @@ pub fn link_logs(records: &[GraphRecord], opts: &LinkLogsOptions) -> LinkLogsRes
                 basis: None,
                 call_site_spans: None,
                 is_exhaustive: None,
+                import_scope: None,
                 temporal: None,
                 summary: format!("error signature {sig_id} references task {task_id}"),
                 producer: None,

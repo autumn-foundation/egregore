@@ -1,5 +1,5 @@
 use super::*;
-use crate::history_delta::{CommitFilter, CommitSelector, HistoryView, WindowGap};
+use crate::history_delta::{CommitFilter, CommitSelector, HistoryView, RecordKind, WindowGap};
 
 pub(crate) fn load_query_records(
     graph: Option<&Path>,
@@ -127,14 +127,11 @@ impl WindowCheck {
     }
 }
 
-/// Whether [`WindowCheck::run`] reads `record` to resolve `--repo`.
-const fn names_a_repository(record: &GraphRecord) -> bool {
+/// Whether [`WindowCheck::run`] reads records of `kind` to resolve `--repo`.
+const fn names_a_repository(kind: RecordKind) -> bool {
     matches!(
-        record,
-        GraphRecord::Node {
-            kind: crate::NodeKind::Repository,
-            ..
-        } | GraphRecord::Tombstone { .. }
+        kind,
+        RecordKind::Node(crate::NodeKind::Repository) | RecordKind::Tombstone
     )
 }
 
@@ -337,43 +334,76 @@ fn mentions_delta_marker(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The non-blank lines of a graph file, each with its number counting from 1,
+/// read into one reused buffer.
+struct RecordLines<R> {
+    reader: R,
+    line: String,
+    number: usize,
+}
+
+impl<R: std::io::BufRead> RecordLines<R> {
+    const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            line: String::new(),
+            number: 0,
+        }
+    }
+
+    /// The next non-blank line without its line ending; `None` at the end.
+    fn next_record(&mut self) -> std::io::Result<Option<(&str, usize)>> {
+        loop {
+            self.line.clear();
+            if self.reader.read_line(&mut self.line)? == 0 {
+                return Ok(None);
+            }
+            self.number += 1;
+            if !self.line.trim().is_empty() {
+                break;
+            }
+        }
+        let line = self.line.strip_suffix('\n').unwrap_or(&self.line);
+        Ok(Some((line.strip_suffix('\r').unwrap_or(line), self.number)))
+    }
+}
+
 /// [`load_records_from_jsonl`] under `read`, streaming: the graph is never
 /// held whole.
 ///
 /// A byte scan first looks for a delta marker; a graph without one (a plain
-/// `eg scan` graph) is read whole, as before. Otherwise the first pass parses
-/// and validates every line exactly as the whole-file read does (same
-/// errors), keeping only a [`HistoryReadPlanner`] stub per record; the plan's
-/// size is checked against the budget; and the second pass parses again only
-/// the lines the plan keeps. The result equals
+/// `eg scan` graph) is read whole, as before. Otherwise the first pass reads
+/// each line's syntax, schema version and planning fields into a
+/// [`HistoryReadPlanner`] stub; the plan's size is checked against the
+/// budget; and the second pass decodes and validates only the lines the plan
+/// keeps. The result equals
 /// [`crate::history_delta::materialize_view_in_file_order`] over the whole
-/// file.
+/// file. A mistyped field that no plan reads, on a line the view drops, is
+/// left to `eg validate` (ADR 0015).
 ///
 /// [`HistoryReadPlanner`]: crate::history_delta::HistoryReadPlanner
 fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRecord>> {
-    use std::io::BufRead as _;
-
     use crate::history_delta::{HistoryReadPlan, HistoryReadPlanner};
 
-    let open = || -> Result<std::io::BufReader<fs::File>> {
+    let open = || -> Result<RecordLines<std::io::BufReader<fs::File>>> {
         let file = fs::File::open(graph)
             .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
-        Ok(std::io::BufReader::with_capacity(1 << 20, file))
+        Ok(RecordLines::new(std::io::BufReader::with_capacity(
+            1 << 20,
+            file,
+        )))
     };
     let read_error = || format!("failed to read graph JSONL from {}", graph.display());
-    let parse = |line: &str, number: usize| {
-        crate::adapters::record_from_jsonl_line(line, number)
-            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))
-    };
+    let parse_error = |e| anyhow::anyhow!("failed to parse graph JSONL: {e}");
     let whole = || -> Result<Vec<GraphRecord>> {
         let jsonl = fs::read_to_string(graph).with_context(read_error)?;
-        let records = crate::adapters::records_from_jsonl(&jsonl)
-            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))?;
+        let records = crate::adapters::records_from_jsonl(&jsonl).map_err(parse_error)?;
         check_window(&records, read)?;
         check_budget(
             crate::history_delta::planned_emission(&records, &read.view),
             read,
         )?;
+        history_window::note_coverage(crate::history_delta::window_coverage(&records, &read.view));
         Ok(crate::history_delta::materialize_view_in_file_order(
             records, &read.view,
         ))
@@ -393,16 +423,13 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         .as_ref()
         .is_some_and(|check| check.repo.is_some());
     let mut repositories = Vec::new();
-    for (index, line) in open()?.lines().enumerate() {
-        let line = line.with_context(read_error)?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record = parse(&line, index + 1)?;
-        planner.push(&record);
+    let mut lines = open()?;
+    while let Some((line, number)) = lines.next_record().with_context(read_error)? {
+        let kind = planner.push_line(line, number).map_err(parse_error)?;
         stored += 1;
-        if scoped_window && names_a_repository(&record) {
-            repositories.push(record);
+        if scoped_window && names_a_repository(kind) {
+            repositories
+                .push(crate::adapters::record_from_jsonl_line(line, number).map_err(parse_error)?);
         }
     }
     if let Some(check) = &read.window {
@@ -416,15 +443,15 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         return whole();
     };
     check_budget(plan.emitted(), read)?;
+    history_window::note_coverage(plan.window_coverage().map(<[_]>::to_vec));
     let mut placed = Vec::new();
     let mut position = 0usize;
-    for (index, line) in open()?.lines().enumerate() {
-        let line = line.with_context(read_error)?;
-        if line.trim().is_empty() {
-            continue;
-        }
+    let mut lines = open()?;
+    while let Some((line, number)) = lines.next_record().with_context(read_error)? {
         if plan.keeps(position) {
-            plan.place(position, parse(&line, index + 1)?, &mut placed);
+            let record =
+                crate::adapters::record_from_jsonl_line(line, number).map_err(parse_error)?;
+            plan.place(position, record, &mut placed);
         }
         position += 1;
     }
@@ -451,6 +478,7 @@ fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
         crate::history_delta::planned_emission(&physical, &read.view),
         &read,
     )?;
+    history_window::note_coverage(crate::history_delta::window_coverage(&physical, &read.view));
     Ok(crate::history_delta::materialize_in_store_order_with(
         physical, &read.view,
     ))
