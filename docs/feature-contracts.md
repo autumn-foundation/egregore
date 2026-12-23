@@ -1838,6 +1838,15 @@ live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
 as before. `eg query symbol --daemon --format text` prints the deletion lines of
 the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
 
+`eg query symbol` and `eg query file` with `--daemon` pass `--all-history` on
+and refuse contradicting corpus flags with `unsupported_combination`, as without
+`--daemon` (#712; they used to drop the flags and answer at HEAD). For this,
+`file_defines` takes `params.all_history` too. Unpinned rows carry the local
+lane's `corpus_*` fields. Both verbs report `page.total_matches` and
+`page.applied_limit`, and an answer that the daemon's row limit cut says so
+(`result_complete: false` per row, `daemon_row_limit` on stderr). See
+`docs/cli/corpus-modes.md`.
+
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
 `eg query symbols <PATTERN>` used to list every commit version of every

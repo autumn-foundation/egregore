@@ -48,6 +48,8 @@ mod cost;
 mod coupling;
 mod cycles;
 mod daemon;
+#[cfg(feature = "embedded-aletheiadb")]
+mod daemon_corpus;
 mod dead_code;
 mod debt_markers;
 mod decide;
@@ -212,6 +214,8 @@ pub(crate) use coupling::*;
 pub(crate) use cycles::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use daemon::*;
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) use daemon_corpus::*;
 pub(crate) use dead_code::*;
 pub(crate) use debt_markers::*;
 pub(crate) use decide::*;
@@ -10403,6 +10407,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 let dir = data_dir
                     .as_deref()
                     .expect("clap requires --data-dir with --daemon");
+                let pinned = at.is_some() || as_of.is_some();
+                let corpus = DaemonCorpus::from_flags(pinned, at_head, all_history)?;
                 return query_symbol_via_daemon(
                     &name,
                     dir,
@@ -10410,6 +10416,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     as_of.as_deref(),
                     candidate,
                     repo.as_deref(),
+                    corpus,
                     format,
                     role,
                 );
@@ -10852,7 +10859,9 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 let dir = data_dir
                     .as_deref()
                     .expect("clap requires --data-dir with --daemon");
-                return query_file_via_daemon(&path, dir, repo.as_deref(), format, role);
+                // `--at`/`--as-of` returned above.
+                let corpus = DaemonCorpus::from_flags(false, at_head, all_history)?;
+                return query_file_via_daemon(&path, dir, repo.as_deref(), corpus, format, role);
             }
             // Sidecar-index fast path (issue #447): a file's defined-symbol set
             // is a `ByPath` closure. `--repo` (scope) and `--repo-path`

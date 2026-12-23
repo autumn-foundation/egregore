@@ -11465,6 +11465,31 @@ fn handle_verb_get_records(
 
 // ── Verb handler: symbol_by_name ──────────────────────────────────────────────
 
+/// Reads `params.all_history`: every commit's version instead of the state at
+/// HEAD. `pinned` says the request carries an `as_of`, which it contradicts.
+fn all_history_param(
+    params: &serde_json::Value,
+    pinned: bool,
+) -> std::result::Result<bool, ApiError> {
+    let all_history = match params.get("all_history") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ApiError::bad_request_field(
+                "params.all_history must be a boolean",
+                "params.all_history",
+            ));
+        }
+    };
+    if all_history && pinned {
+        return Err(ApiError::bad_request_field(
+            "params.all_history cannot be combined with as_of: as_of answers for one instant",
+            "params.all_history",
+        ));
+    }
+    Ok(all_history)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_verb_symbol_by_name(
     request_id: &str,
@@ -11515,28 +11540,11 @@ fn handle_verb_symbol_by_name(
         }
     }
 
-    let all_history = match params.get("all_history") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Bool(flag)) => *flag,
-        Some(_) => {
-            return HttpResponse::error_with_id(
-                request_id,
-                ApiError::bad_request_field(
-                    "params.all_history must be a boolean",
-                    "params.all_history",
-                ),
-            );
-        }
+    let pinned = as_of_valid_time.is_some() || as_of_transaction_time.is_some();
+    let all_history = match all_history_param(params, pinned) {
+        Ok(flag) => flag,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
-    if all_history && (as_of_valid_time.is_some() || as_of_transaction_time.is_some()) {
-        return HttpResponse::error_with_id(
-            request_id,
-            ApiError::bad_request_field(
-                "params.all_history cannot be combined with as_of: as_of answers for one instant",
-                "params.all_history",
-            ),
-        );
-    }
 
     // Transaction-time axis (issue #66): when present, dispatch to the shared
     // transaction-time query so the daemon and the CLI fixture produce the same
@@ -11597,7 +11605,7 @@ fn handle_verb_symbol_by_name(
             Ok((rows, mode, snapshot))
         })
     };
-    let (rows, corpus_mode, snapshot) = match answer {
+    let ((rows, total_matches), corpus_mode, snapshot) = match answer {
         Ok(answer) => answer,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
@@ -11606,10 +11614,18 @@ fn handle_verb_symbol_by_name(
         return HttpResponse::error_with_id(request_id, e);
     }
 
-    let mut result = verb_success_result("symbol_by_name", &snapshot, &rows);
+    let mut result = verb_result_with_completeness(
+        verb_success_result("symbol_by_name", &snapshot, &rows),
+        total_matches,
+        limit,
+    );
     result["corpus_mode"] = json!(corpus_mode.as_str());
     HttpResponse::success(Some(request_id), 200, result)
 }
+
+/// The rows of a verb answer after the row limit, and how many there were
+/// before it.
+type LimitedRows = (Vec<serde_json::Value>, usize);
 
 /// One `symbol_by_name` lookup, over whichever corpus the request asks for.
 struct SymbolByName<'a> {
@@ -11640,7 +11656,7 @@ impl SymbolByName<'_> {
         stored: &StoredRecords,
         repo: Option<&str>,
         as_of: &str,
-    ) -> std::result::Result<Vec<serde_json::Value>, ApiError> {
+    ) -> std::result::Result<LimitedRows, ApiError> {
         let index = stored.index();
         let records = stored.at_every_commit(|record| self.wants(record));
         let mut rows: Vec<serde_json::Value> =
@@ -11649,18 +11665,15 @@ impl SymbolByName<'_> {
                 .into_iter()
                 .filter(|record| repo.is_none_or(|repo| index.owner_of(record.id()) == Some(repo)))
                 .filter_map(symbol_version_to_query_json)
-                .take(self.limit)
                 .collect();
+        let total = rows.len();
+        rows.truncate(self.limit);
         attach_repository_fields(&mut rows, index);
-        Ok(rows)
+        Ok((rows, total))
     }
 
     /// One row per commit the symbol is live at (`params.all_history`).
-    fn at_every_commit(
-        &self,
-        stored: &StoredRecords,
-        repo: Option<&str>,
-    ) -> Vec<serde_json::Value> {
+    fn at_every_commit(&self, stored: &StoredRecords, repo: Option<&str>) -> LimitedRows {
         let index = stored.index();
         let evicted = crate::repo_evict::active_eviction_tombstoned_ids(stored.records());
         let records = stored.at_every_commit(|record| self.wants(record));
@@ -11671,10 +11684,11 @@ impl SymbolByName<'_> {
             index,
             repo,
         );
+        let total = rows.len();
         sort_and_truncate_symbol_results(&mut rows, self.limit);
         let mut rows = rows.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
         attach_repository_fields(&mut rows, index);
-        rows
+        (rows, total)
     }
 
     /// The symbols of that name at HEAD, then those the current code no
@@ -11684,7 +11698,7 @@ impl SymbolByName<'_> {
         &self,
         current: &CurrentState,
         repo: Option<&str>,
-    ) -> (Vec<serde_json::Value>, graph_query::CorpusMode) {
+    ) -> (LimitedRows, graph_query::CorpusMode) {
         let index = current.index();
         let (mode, anchored) = current.anchored();
         let evicted = crate::repo_evict::active_eviction_tombstoned_ids(current.records());
@@ -11695,14 +11709,16 @@ impl SymbolByName<'_> {
             index,
             repo,
         );
+        let live_total = live.len();
         // Sort first so that the limit truncates the tail, not an arbitrary
         // prefix, and drops deleted rows before live ones.
         sort_and_truncate_symbol_results(&mut live, self.limit);
         let mut rows = live.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
         attach_repository_fields(&mut rows, index);
         let deleted = self.deleted_rows(current, &anchored, repo, mode);
+        let total = live_total + deleted.len();
         rows.extend(deleted.into_iter().take(self.limit - rows.len()));
-        (rows, mode)
+        ((rows, total), mode)
     }
 
     fn live_rows(
@@ -12158,9 +12174,9 @@ fn file_defines_as_of(
     limit: usize,
     repo_index: &graph_query::RepositoryIndex,
     selected_repo: Option<&str>,
-) -> Vec<serde_json::Value> {
+) -> LimitedRows {
     if !file_node_exists_as_of(records, path, as_of_dt, repo_index, selected_repo) {
-        return vec![];
+        return (vec![], 0);
     }
     // Key: (repository, name, span_key) where span_key is "" for spanned
     // records (dedup by name so the same logical symbol is collapsed across
@@ -12237,20 +12253,21 @@ fn file_defines_as_of(
     }
     let mut results: Vec<(serde_json::Value, Option<usize>)> =
         best.into_values().map(|(v, l, _)| (v, l)).collect();
+    let total = results.len();
     sort_and_truncate_symbol_results(&mut results, limit);
-    results.into_iter().map(|(v, _)| v).collect()
+    (results.into_iter().map(|(v, _)| v).collect(), total)
 }
 
 /// Returns true when a non-tombstoned `File` node for `path` exists in `records`
 /// (within the selected repository when a scope is supplied).
 ///
-/// `records` is the anchored corpus of a current-state verb. At HEAD a file is
-/// stamped with the HEAD commit (`head_anchored`); in any other corpus a stamped
-/// file is a past snapshot, not a live one.
+/// At HEAD a file is stamped with the HEAD commit, and over every commit any
+/// stamped file counts (`stamped_is_live`); in a store that does not know its
+/// HEAD a stamped file is a past snapshot, not a live one.
 fn live_file_node_exists(
     records: &[GraphRecord],
     path: &str,
-    head_anchored: bool,
+    stamped_is_live: bool,
     repo_index: &graph_query::RepositoryIndex,
     selected_repo: Option<&str>,
 ) -> bool {
@@ -12265,7 +12282,7 @@ fn live_file_node_exists(
                 temporal,
                 ..
             } if p == path
-                && (head_anchored || temporal.is_none())
+                && (stamped_is_live || temporal.is_none())
                 && !deleted.contains(id.as_str())
                 && selected_repo.is_none_or(|repo| repo_index.owner_of(id) == Some(repo))
         )
@@ -12311,18 +12328,19 @@ fn file_node_exists_as_of(
     })
 }
 
-/// Collects the current-state symbols defined in `path` (tombstones excluded).
+/// Collects the symbols defined in `path` (tombstones excluded): one row each at
+/// HEAD, or one per commit when `records` holds every commit.
 /// Returns empty when no live `File` node exists for `path`, matching non-daemon behaviour.
-fn file_defines_current(
+fn file_defines_listed(
     records: &[GraphRecord],
     path: &str,
-    head_anchored: bool,
+    stamped_is_live: bool,
     limit: usize,
     repo_index: &graph_query::RepositoryIndex,
     selected_repo: Option<&str>,
-) -> Vec<serde_json::Value> {
-    if !live_file_node_exists(records, path, head_anchored, repo_index, selected_repo) {
-        return vec![];
+) -> LimitedRows {
+    if !live_file_node_exists(records, path, stamped_is_live, repo_index, selected_repo) {
+        return (vec![], 0);
     }
     let deleted = tombstoned_ids_in(records);
     let mut results: Vec<(serde_json::Value, Option<usize>)> = records
@@ -12356,8 +12374,9 @@ fn file_defines_current(
         })
         .collect();
     // Sort first so that limit truncates the tail, not an arbitrary prefix.
+    let total = results.len();
     sort_and_truncate_symbol_results(&mut results, limit);
-    results.into_iter().map(|(v, _)| v).collect()
+    (results.into_iter().map(|(v, _)| v).collect(), total)
 }
 
 /// Sorts a `(json, start_line)` results list and truncates to `limit`.
@@ -12374,18 +12393,41 @@ fn sort_and_truncate_symbol_results(
 
 /// The kept read a `file_defines` answer borrows from.
 enum FileDefinesSource {
-    Stored(Arc<StoredRecords>),
+    /// Every commit: for an instant (`CommitPinned`) or for all of them
+    /// (`Union`).
+    Stored(Arc<StoredRecords>, graph_query::CorpusMode),
     Current(Arc<CurrentState>),
 }
 
 impl FileDefinesSource {
-    /// The corpus and the records to list `path` from. A point in time needs
-    /// the path's files and symbols at every commit; the current listing
-    /// reads the store at HEAD.
+    /// Reads the store for an instant (`pinned`), for every commit
+    /// (`all_history`), or at HEAD, with the snapshot label of the read.
+    fn load(
+        state: &ServerState,
+        started: Instant,
+        budget: Option<Duration>,
+        pinned: bool,
+        all_history: bool,
+    ) -> std::result::Result<(Self, String), ApiError> {
+        let mode = if all_history {
+            graph_query::CorpusMode::Union
+        } else if pinned {
+            graph_query::CorpusMode::CommitPinned
+        } else {
+            return load_current_state(state, started, budget)
+                .map(|(current, snapshot)| (Self::Current(current), snapshot));
+        };
+        load_stored_records(state, started, budget)
+            .map(|(stored, snapshot)| (Self::Stored(stored, mode), snapshot))
+    }
+
+    /// The corpus and the records to list `path` from. A point in time or
+    /// `all_history` needs the path's files and symbols at every commit; the
+    /// current listing reads the store at HEAD.
     fn corpus(&self, path: &str) -> (graph_query::CorpusMode, Cow<'_, [GraphRecord]>) {
         match self {
-            Self::Stored(stored) => {
-                let records = stored.at_every_commit(|record| {
+            Self::Stored(stored, mode) => {
+                let mut records = stored.at_every_commit(|record| {
                     matches!(
                         record,
                         GraphRecord::Node {
@@ -12395,7 +12437,20 @@ impl FileDefinesSource {
                         } if p == path
                     )
                 });
-                (graph_query::CorpusMode::CommitPinned, Cow::Owned(records))
+                if matches!(mode, graph_query::CorpusMode::Union) {
+                    // As `eg query file --all-history` reads the store: no
+                    // tombstoned current record, and nothing at all of an
+                    // evicted repository (issue #561).
+                    let deleted = tombstoned_ids_in(stored.records());
+                    let evicted =
+                        crate::repo_evict::active_eviction_tombstoned_ids(stored.records());
+                    records.retain(|record| {
+                        let current = matches!(record, GraphRecord::Node { temporal: None, .. });
+                        let retired = current && deleted.contains(record.id());
+                        !retired && !evicted.contains(record.id())
+                    });
+                }
+                (*mode, Cow::Owned(records))
             }
             Self::Current(current) => current.anchored(),
         }
@@ -12403,7 +12458,7 @@ impl FileDefinesSource {
 
     fn index(&self) -> &graph_query::RepositoryIndex {
         match self {
-            Self::Stored(stored) => stored.index(),
+            Self::Stored(stored, _) => stored.index(),
             Self::Current(current) => current.index(),
         }
     }
@@ -12448,13 +12503,11 @@ fn handle_verb_file_defines(
         },
         None => None,
     };
-    let source = if as_of_dt.is_some() {
-        load_stored_records(state, started, budget)
-            .map(|(stored, snapshot)| (FileDefinesSource::Stored(stored), snapshot))
-    } else {
-        load_current_state(state, started, budget)
-            .map(|(current, snapshot)| (FileDefinesSource::Current(current), snapshot))
+    let all_history = match all_history_param(params, as_of_dt.is_some()) {
+        Ok(flag) => flag,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
+    let source = FileDefinesSource::load(state, started, budget, as_of_dt.is_some(), all_history);
     let (source, snapshot) = match source {
         Ok(source) => source,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
@@ -12462,18 +12515,30 @@ fn handle_verb_file_defines(
     let repo_index = source.index();
     let (corpus_mode, records) = source.corpus(&path);
     let records = in_domain(records, domain);
-    let head_anchored = matches!(corpus_mode, graph_query::CorpusMode::HeadAnchored);
+    let stamped_is_live = matches!(
+        corpus_mode,
+        graph_query::CorpusMode::HeadAnchored | graph_query::CorpusMode::Union
+    );
     let selected_repo = match resolve_verb_repo_selector(params, repo_index) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
-    let rows_for = |repo: Option<&str>, row_limit: usize| -> Vec<serde_json::Value> {
+    let rows_for = |repo: Option<&str>, row_limit: usize| -> LimitedRows {
         as_of_dt.map_or_else(
-            || file_defines_current(&records, &path, head_anchored, row_limit, repo_index, repo),
+            || {
+                file_defines_listed(
+                    &records,
+                    &path,
+                    stamped_is_live,
+                    row_limit,
+                    repo_index,
+                    repo,
+                )
+            },
             |dt| file_defines_as_of(&records, &path, dt, row_limit, repo_index, repo),
         )
     };
-    let mut result_records = rows_for(selected_repo.as_deref(), limit);
+    let (mut result_records, total_matches) = rows_for(selected_repo.as_deref(), limit);
     attach_repository_fields(&mut result_records, repo_index);
 
     // A same-path match in another repository is excluded by the scope and
@@ -12483,7 +12548,7 @@ fn handle_verb_file_defines(
     if let Some(repo) = selected_repo.as_deref() {
         let mut excluded_rows = 0_usize;
         let mut excluded_repos: BTreeSet<String> = BTreeSet::new();
-        for row in rows_for(None, usize::MAX) {
+        for row in rows_for(None, usize::MAX).0 {
             let owner = row
                 .get("record_id")
                 .and_then(serde_json::Value::as_str)
@@ -12510,7 +12575,11 @@ fn handle_verb_file_defines(
         return HttpResponse::error_with_id(request_id, e);
     }
 
-    let mut result = verb_success_result("file_defines", &snapshot, &result_records);
+    let mut result = verb_result_with_completeness(
+        verb_success_result("file_defines", &snapshot, &result_records),
+        total_matches,
+        limit,
+    );
     result["corpus_mode"] = json!(corpus_mode.as_str());
     if !diagnostics.is_empty() {
         result["diagnostics"] = json!(diagnostics);
