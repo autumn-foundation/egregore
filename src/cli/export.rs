@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "embedded-aletheiadb")]
+use crate::adapters::{StoredVersion, StoredVersionBody, StoredVersionClass};
 
 /// Exports every persisted graph record from an embedded store as canonical
 /// newline-delimited JSON (issue #155) — the inverse of `eg ingest`, distinct
@@ -15,13 +17,13 @@ pub(crate) fn export(data_dir: &Path, out: &Path) -> Result<()> {
 /// Exports an embedded `--data-dir` store to canonical JSONL (issue #155).
 ///
 /// Read surface. Export reads the same physical inventory
-/// `eg inspect --data-dir` uses — `EmbeddedAletheiaSink::inspect_all_records`,
+/// `eg inspect --data-dir` uses — `EmbeddedAletheiaSink::stored_versions`,
 /// through the throwaway read-only store copy `readonly_audit_store` makes — so
 /// the record set is identical to inspect's by construction: no temporal
 /// deduplication, tombstones and superseded versions included, unknown
 /// `(domain, kind, schema_version)` tuples preserved.
 ///
-/// Suppression. The one deliberate departure from the raw physical inventory: a
+/// Suppression. The privacy departure from the raw physical inventory: a
 /// record hidden by a transaction-time `eg forget` retraction (issue #231) OR an
 /// `eg forget-repo` eviction (issue #248) is never re-emitted — re-exporting its
 /// body would resurface exactly the bytes those commands hid, a redaction /
@@ -38,13 +40,15 @@ pub(crate) fn export(data_dir: &Path, out: &Path) -> Result<()> {
 /// carry none of these signals and are kept (a legitimate historical fact that
 /// must round-trip). Every physical version of a suppressed stable ID is dropped
 /// (fail-closed on privacy), so a forget-then-re-observe log signature is
-/// over-suppressed rather than leaked; this is the single enumerated deviation
-/// from "every physical record".
+/// over-suppressed rather than leaked.
 ///
-/// Determinism. Lines are sorted and joined exactly as `Graph::to_jsonl` does
-/// (sort, `\n` join, single trailing newline), and the output carries no
-/// header, manifest, run id, or timestamp, so repeated exports of an unchanged
-/// store are byte-identical.
+/// Order (issue #713). Edges, then nodes, then tombstones, each by record ID,
+/// and the versions of one ID in write order, so the last one is the current
+/// one for every reader and for `eg ingest`. A tombstone always follows the
+/// nodes and edges, so one that a later write of its target supersedes is left
+/// out: written, it would delete the live record. The output carries no
+/// sequence number, header, manifest, run id, or timestamp, so repeated
+/// exports of an unchanged store are byte-identical.
 ///
 /// The read is strictly read-only (the throwaway copy is never re-persisted to
 /// the original), the store is fully read before the output file is written (a
@@ -59,7 +63,7 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
     let (store_root, _readonly_guard) = readonly_audit_store(data_dir)?;
     let sink = EmbeddedAletheiaSink::open_unleased(&store_root)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-    let report = sink.inspect_all_records().map_err(|error| {
+    let mut versions = sink.stored_versions().map_err(|error| {
         anyhow::anyhow!(
             "failed to read embedded store {} for export: {error}",
             data_dir.display()
@@ -70,7 +74,7 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
     // zero Egregore records (empty ingest, or a non-Egregore AletheiaDB dir).
     // That is a wrong-store diagnostic naming the path, never a valid empty
     // export (mirrors `eg inspect --data-dir`, issue #125). Guard before writing.
-    if report.records.is_empty() && report.unknown_schema_versions.is_empty() {
+    if versions.is_empty() {
         // Issue #54: for an encrypted store, zero readable records after a
         // successful open means the key did not decrypt the data (wrong key,
         // or the key file changed since creation). Refuse with the
@@ -95,55 +99,32 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
         );
     }
 
-    let suppressed = suppressed_record_ids(&report.records);
+    let suppressed = suppressed_record_ids(&versions);
+    versions.retain(|version| is_exported(version, &suppressed));
+    sort_for_file(&mut versions);
+    drop_repeated_edge_versions(&mut versions);
 
-    let mut lines: Vec<String> = Vec::new();
-    for record in &report.records {
-        // Drop every physical version of a suppressed stable ID (the retracted /
-        // evicted body). The `Retraction` / eviction event nodes and the
-        // tombstones themselves are NOT suppressed — their IDs are the event /
-        // tombstone hash, never the suppressed target — so the audit trail is
-        // preserved.
-        if suppressed.contains(record.id()) {
-            continue;
-        }
-        // A surviving edge whose source or target endpoint names a suppressed
-        // record would strand a live edge on a vanished node, tripping
-        // `eg validate` (`edge_to_tombstoned_record` / `tombstone_strands_live_edge`).
-        // Drop it — the JSONL analog of the serving read's liveness gate. This
-        // covers intra-evicted-repo edges AND surviving cross-repo citations
-        // into evicted records.
-        if let GraphRecord::Edge { source, target, .. } = record
-            && (suppressed.contains(source) || suppressed.contains(target))
-        {
-            continue;
-        }
-        lines.push(
-            serde_json::to_string(record)
-                .with_context(|| format!("failed to serialize record {}", record.id()))?,
-        );
-    }
-
-    // Unknown-version records re-emit their reconstructed canonical line
-    // verbatim. A record that could not be reconstructed from stored properties
-    // (a required property is absent — only reachable by artificial raw
-    // injection, never by `eg ingest`) is surfaced as an enumerated skip
-    // diagnostic on stderr, never silently dropped.
+    let mut lines: Vec<String> = Vec::with_capacity(versions.len());
+    // A record of an unknown version that could not be rebuilt from its stored
+    // properties (only reachable by raw injection, never by `eg ingest`) is
+    // reported on stderr, never silently dropped.
     let mut unreconstructable: Vec<String> = Vec::new();
-    for unknown in &report.unknown_schema_versions {
-        match &unknown.raw_line {
-            Some(line) => lines.push(line.clone()),
-            None => unreconstructable.push(format!(
-                "{}:{}:{}",
-                unknown.version.domain, unknown.version.kind, unknown.version.version
-            )),
+    for version in versions {
+        match version.body {
+            StoredVersionBody::Known(record) => lines.push(
+                serde_json::to_string(&record)
+                    .with_context(|| format!("failed to serialize record {}", record.id()))?,
+            ),
+            StoredVersionBody::Unknown(unknown) => match unknown.raw_line {
+                Some(line) => lines.push(line),
+                None => unreconstructable.push(format!(
+                    "{}:{}:{}",
+                    unknown.version.domain, unknown.version.kind, unknown.version.version
+                )),
+            },
         }
     }
 
-    // Canonical ordering mirrors `Graph::to_jsonl`: sort the final serialized
-    // lines, join with `\n`, single trailing newline. Byte-stable regardless of
-    // physical store iteration order.
-    lines.sort_unstable();
     let content = format!("{}\n", lines.join("\n"));
 
     // Full read completed; only now write, so a mid-read error never leaves a
@@ -163,6 +144,156 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
 
     println!("exported {} records to {}", lines.len(), out.display());
     Ok(())
+}
+
+/// Whether export writes `version`, given the IDs that `eg forget` and
+/// `eg forget-repo` hid.
+#[cfg(feature = "embedded-aletheiadb")]
+fn is_exported(version: &StoredVersion, suppressed: &std::collections::BTreeSet<String>) -> bool {
+    if let Some(deleted_id) = &version.superseded_deletion_of {
+        // The target of a retraction stays out of the export even when a later
+        // write revived it, so the tombstone stays as its audit trail.
+        return suppressed.contains(deleted_id);
+    }
+    let StoredVersionBody::Known(record) = &version.body else {
+        return true;
+    };
+    if suppressed.contains(record.id()) {
+        return false;
+    }
+    // An edge into a suppressed record would strand on a vanished node and
+    // fail `eg validate`.
+    !matches!(
+        record.as_ref(),
+        GraphRecord::Edge { source, target, .. }
+            if suppressed.contains(source) || suppressed.contains(target)
+    )
+}
+
+/// Puts `versions` in file order: by class, then ID, then write order.
+///
+/// A `scan-history` replay stores a record only at the commits that changed
+/// it, so "the replay came after this working-tree version" can show in the
+/// store without any commit version of the record that says so. The file has
+/// no write order across IDs, so it says it within the ID: the unstamped
+/// versions stand after the commit versions when the store reads the newest
+/// one as newer, and before them otherwise.
+#[cfg(feature = "embedded-aletheiadb")]
+fn sort_for_file(versions: &mut [StoredVersion]) {
+    let stamped = |version: &StoredVersion| match &version.body {
+        StoredVersionBody::Known(record) => record.temporal().is_some(),
+        StoredVersionBody::Unknown(_) => false,
+    };
+    versions.sort_by(|left, right| {
+        (left.class, &left.record_id, left.write_order).cmp(&(
+            right.class,
+            &right.record_id,
+            right.write_order,
+        ))
+    });
+    let same_id = |left: &StoredVersion, right: &StoredVersion| {
+        left.class == right.class && left.record_id == right.record_id
+    };
+    let is_mixed = |group: &[StoredVersion]| {
+        group.iter().any(stamped) && group.iter().any(|version| !stamped(version))
+    };
+    if !versions.chunk_by(same_id).any(is_mixed) {
+        return;
+    }
+
+    // Whether the store reads the unstamped version of an ID as its newest:
+    // the order of a store read, rebuilt from the versions at hand. A read of
+    // the store itself would refuse a record of an unknown schema version. The
+    // head view holds the newest commit version of every ID: enough here.
+    let deleted: std::collections::HashSet<&str> = versions
+        .iter()
+        .filter(|version| version.superseded_deletion_of.is_none())
+        .filter_map(|version| match &version.body {
+            StoredVersionBody::Known(record) => match record.as_ref() {
+                GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.as_str()),
+                GraphRecord::Node { .. } | GraphRecord::Edge { .. } => None,
+            },
+            StoredVersionBody::Unknown(_) => None,
+        })
+        .collect();
+    let mut written: Vec<(bool, (u64, u64), &GraphRecord)> = versions
+        .iter()
+        .filter_map(|version| match &version.body {
+            StoredVersionBody::Known(record) => Some((
+                version.class == StoredVersionClass::Edge,
+                version.write_order,
+                record.as_ref(),
+            )),
+            StoredVersionBody::Unknown(_) => None,
+        })
+        .filter(|(_, _, record)| record.temporal().is_some() || !deleted.contains(record.id()))
+        .collect();
+    written.sort_by_key(|&(is_edge, order, _)| (is_edge, order));
+    let written: Vec<GraphRecord> = written
+        .into_iter()
+        .map(|(_, _, record)| record.clone())
+        .collect();
+    let mut unstamped_is_newest = std::collections::HashMap::new();
+    for record in crate::history_delta::materialize_in_store_order_with(
+        written,
+        &crate::history_delta::HistoryView::Head,
+    ) {
+        let class = match &record {
+            GraphRecord::Node { .. } => StoredVersionClass::Node,
+            GraphRecord::Edge { .. } => StoredVersionClass::Edge,
+            GraphRecord::Tombstone { .. } => continue,
+        };
+        let key = (class, record.id().to_owned());
+        if record.temporal().is_none() {
+            unstamped_is_newest.insert(key, true);
+        } else if let Some(newest) = unstamped_is_newest.get_mut(&key) {
+            *newest = false;
+        }
+    }
+    for group in versions.chunk_by_mut(same_id) {
+        if !is_mixed(group) {
+            continue;
+        }
+        // An unstamped version under an active tombstone is not in that read.
+        // It only shows as the last version of deleted code, so it stays last.
+        let last = unstamped_is_newest
+            .get(&(group[0].class, group[0].record_id.clone()))
+            .copied()
+            .unwrap_or(true);
+        group.sort_by_key(|version| stamped(version) != last);
+    }
+}
+
+/// Drops an edge version that a later version of the same edge repeats.
+///
+/// Ingest skips an edge that equals any stored version of its ID, not only the
+/// newest one. With `A, B, A` in the file it would skip the second `A` and
+/// leave `B` current. `versions` holds the versions of one ID together, in
+/// write order.
+#[cfg(feature = "embedded-aletheiadb")]
+fn drop_repeated_edge_versions(versions: &mut Vec<StoredVersion>) {
+    let mut keep = vec![true; versions.len()];
+    let mut end = versions.len();
+    while end > 0 {
+        let id = &versions[end - 1].record_id;
+        let class = versions[end - 1].class;
+        let start = versions[..end]
+            .iter()
+            .rposition(|version| version.class != class || version.record_id != *id)
+            .map_or(0, |before| before + 1);
+        if class == StoredVersionClass::Edge && end - start > 1 {
+            let mut later = std::collections::HashSet::new();
+            for index in (start..end).rev() {
+                if let StoredVersionBody::Known(record) = &versions[index].body {
+                    let form = serde_json::to_string(&record.convergence_form());
+                    keep[index] = form.map_or(true, |form| later.insert(form));
+                }
+            }
+        }
+        end = start;
+    }
+    let mut keep = keep.into_iter();
+    versions.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// Collects the stable IDs of records suppressed by an active transaction-time
@@ -193,10 +324,13 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
 /// `Retraction` event names them — so the removed historical nodes they mark are
 /// preserved.
 #[cfg(feature = "embedded-aletheiadb")]
-fn suppressed_record_ids(records: &[GraphRecord]) -> std::collections::BTreeSet<String> {
+fn suppressed_record_ids(versions: &[StoredVersion]) -> std::collections::BTreeSet<String> {
     let mut suppressed = std::collections::BTreeSet::new();
-    for record in records {
-        match record {
+    for version in versions {
+        let StoredVersionBody::Known(record) = &version.body else {
+            continue;
+        };
+        match record.as_ref() {
             GraphRecord::Node {
                 kind: NodeKind::Retraction,
                 source_handle: Some(handle),

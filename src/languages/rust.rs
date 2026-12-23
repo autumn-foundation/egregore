@@ -13,7 +13,7 @@ mod local_scope;
 mod macro_calls;
 
 use self::local_scope::{
-    LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings,
+    LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings, is_public_use,
 };
 use self::macro_calls::Receiver;
 use crate::{
@@ -34,7 +34,8 @@ use crate::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
             DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, MacroDefinitionFact,
             MacroInvocationFact, ModuleImportFact, OutOfLineModFact, PathBinding, PendingImplFact,
-            RouteRegistrationFact, SelfForm, UseImportFact, bind_import_path, crate_root_id,
+            RouteRegistrationFact, SelfForm, UseImportFact, bind_glob_path, bind_import_path,
+            crate_root_id,
         },
         rust_parse::{RustSyntax, parse_rust, with_attribute_node},
     },
@@ -337,6 +338,9 @@ struct RustExtractor<'graph, 'source> {
     /// module -> bound name -> distinct paths. The IMPLEMENTS facts read the
     /// narrower [`Self::import_paths_by_scope`].
     module_imports: BTreeMap<Vec<String>, BTreeMap<String, BTreeSet<String>>>,
+    /// The `(module, bound name)` pairs in [`Self::module_imports`] that a
+    /// `use` item with a visibility modifier binds.
+    public_imports: BTreeSet<(Vec<String>, String)>,
     /// Modules with a glob import, which can bind any name.
     glob_import_modules: BTreeSet<Vec<String>>,
     /// Qualified names of types with an inherent `impl` in this file. The
@@ -474,6 +478,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             enclosing_fn_names: Vec::new(),
             local_scopes: LocalScopes::default(),
             module_imports: BTreeMap::new(),
+            public_imports: BTreeSet::new(),
             glob_import_modules: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
@@ -715,7 +720,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 .module_imports
                 .entry(self.module_names.clone())
                 .or_default();
+            let is_public = is_public_use(node);
             for (simple, path) in import_bindings(node, self.source) {
+                if is_public {
+                    self.public_imports
+                        .insert((self.module_names.clone(), simple.clone()));
+                }
                 imports.entry(simple).or_default().insert(path);
             }
             if has_glob_import(node) {
@@ -1272,10 +1282,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// Records the modules that a `pub use …::*;` re-exports, as the `*` of the
     /// current module.
     fn record_glob_reexports(&mut self, node: Node<'_>) {
-        let is_public = node
-            .named_child(0)
-            .is_some_and(|child| child.kind() == "visibility_modifier");
-        if !is_public {
+        if !is_public_use(node) {
             return;
         }
         let mut opened = Vec::new();
@@ -1283,10 +1290,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         let path = self.module_names.iter().map(String::as_str).chain(["*"]);
         let path = path.collect::<Vec<_>>().join("::");
         for module in opened {
-            if let Some(target) = bind_import_path(&module, &self.module_names) {
+            if let Some(target) = bind_glob_path(&module, &self.module_names) {
                 self.facts.module_imports.push(ModuleImportFact {
                     path: path.clone(),
                     target,
+                    is_public: true,
                 });
             }
         }
@@ -1322,6 +1330,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.facts.module_imports.push(ModuleImportFact {
                     path: path.join("::"),
                     target,
+                    is_public: self
+                        .public_imports
+                        .contains(&(module.clone(), name.clone())),
                 });
             }
         }

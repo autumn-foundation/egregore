@@ -37,7 +37,7 @@ fn fixture_repo() -> PathBuf {
 }
 
 #[derive(Debug, Deserialize)]
-struct DaemonMetadata {
+pub struct DaemonMetadata {
     schema_version: u32,
     pid: u32,
     address: String,
@@ -3721,7 +3721,7 @@ fn stop_daemon(data_dir: &Path) {
         .success();
 }
 
-fn read_metadata(data_dir: &Path) -> DaemonMetadata {
+pub fn read_metadata(data_dir: &Path) -> DaemonMetadata {
     let metadata_path = runtime_dir(data_dir).join("egregored.json");
     let start = Instant::now();
     loop {
@@ -3805,7 +3805,7 @@ fn create_dir_symlink(target: &Path, link: &Path) -> io::Result<()> {
     }
 }
 
-fn http_json(
+pub fn http_json(
     metadata: &DaemonMetadata,
     method: &str,
     path: &str,

@@ -42,9 +42,17 @@ eg inspect --data-dir .egregore
 eg inspect --data-dir .egregore-copy
 ```
 
-For a store without retractions, the two `eg inspect --data-dir` reports match:
-identical totals and identical per-domain, per-kind, and per-schema-version
-counts. Export → re-ingest is a faithful copy of the store's record inventory.
+The copy answers current-state queries as the store does: the version of a
+record that is current in the store is current in the copy and over
+`--graph <export>`, and restored code is live in all three
+([Order](#order-and-determinism)).
+
+For a store that was ingested once and holds no retractions, the two
+`eg inspect --data-dir` reports also match: identical totals and identical
+per-domain, per-kind, and per-schema-version counts. After refreshes the copy
+can hold fewer physical records: export leaves out superseded tombstones and
+repeated edge versions (below), and ingest does not write a record again that
+equals the current version.
 
 Because export is the inverse of `ingest` and reuses the same read surface as
 `eg inspect --data-dir`, the exported JSONL is exactly what `ingest` accepts —
@@ -65,8 +73,7 @@ mid-read failure never leaves a partial `--out` file behind.
 
 ### The forget / forget-repo exception
 
-There is exactly **one** deliberate departure from "every physical record":
-a record hidden by an `eg forget` retraction (issue #231) OR an `eg forget-repo`
+Export leaves out hidden records on purpose: a record hidden by an `eg forget` retraction (issue #231) OR an `eg forget-repo`
 eviction (issue #248) is never re-emitted. Re-exporting its body would resurface
 exactly the bytes those commands were invoked to hide — a redaction / eviction
 leak — so export drops it.
@@ -103,7 +110,7 @@ store containing retractions and/or evictions is referentially clean (0 defects)
 the surviving Retraction / eviction and Tombstone records leave no dangling
 edges, because every edge into a suppressed record is dropped.
 
-The count-parity contract in the round-trip loop above therefore holds for
+The count parity in the round-trip loop above therefore holds only for
 **stores without retractions or evictions**. A store carrying a `forget`
 retraction or a `forget-repo` eviction exports fewer records than inspect counts,
 by design.
@@ -134,13 +141,30 @@ ever rehydrated. Protected raw payloads stay as `protected:v1:` handles and
 hashes and are never resolved to bytes. Export moves redacted records; it never
 un-redacts them.
 
-### Determinism
+### Order and determinism
 
-The output carries no header, manifest, run id, or timestamp. The final
-serialized lines are sorted and joined exactly as `Graph::to_jsonl` does (sort,
-`\n` join, single trailing newline), independent of physical store iteration
-order. Repeated exports of an unchanged store are byte-identical (verified across
-five consecutive runs).
+Edges come first, then nodes, then tombstones, each by record ID. The versions
+of one ID stand in **write order**, so the last one is the current one, for
+`--graph` reads and for `eg ingest` (issue #713). A store that was ingested once
+from a canonical graph file exports the lines of that file in the same order.
+
+Three rules keep the meaning of the write order without a sequence number in
+the lines:
+
+- **A superseded tombstone is left out.** Every tombstone line follows every node
+  line, so the tombstone of code that was deleted and then restored would delete
+  it again. A deletion that still stands is always exported. The tombstone of an
+  `eg forget` or `eg forget-repo` target stays as the audit trail.
+- **An edge version that a later version repeats is written once, in the later
+  place.** Ingest skips an edge that equals any stored version of its ID.
+- **In a store with Git history, working-tree versions of a record stand after
+  its commit versions when they are newer, and before them when a later history
+  replay superseded them.** `eg ingest` keeps that order across records
+  ([ingest.md](ingest.md)).
+
+The output carries no header, manifest, run id, or timestamp, and does not
+depend on physical store iteration order. Repeated exports of an unchanged store
+are byte-identical.
 
 ## Errors
 
