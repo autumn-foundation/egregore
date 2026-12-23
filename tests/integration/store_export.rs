@@ -390,6 +390,25 @@ fn export_preserves_unknown_schema_version_verbatim() {
     let data_dir = temp.path().join("store");
     let out = temp.path().join("export.jsonl");
 
+    // One ID with a commit version and a newer working-tree version: placing
+    // those two must not read the store through a version check (issue #713).
+    let edited = "codegraph:v5:edited";
+    let version =
+        |summary: &str| node_with_version(edited, NodeKind::File, SCHEMA_VERSION, "a.rs", summary);
+    let committed = version("committed").with_temporal(aletheia_egregore::ir::TemporalMetadata {
+        git_commit: "c1".to_owned(),
+        git_parent_commits: Vec::new(),
+        valid_time: "2026-01-01T00:00:00Z".to_owned(),
+        valid_time_source: None,
+        observed_at: "2026-01-01T00:00:00Z".to_owned(),
+        author_time: None,
+    });
+    for record in [committed, version("edited")] {
+        let step = temp.path().join("step.jsonl");
+        fs::write(&step, serde_json::to_string(&record).expect("json")).expect("write step");
+        ingest_embedded(&step, &data_dir);
+    }
+
     let future_version = SCHEMA_VERSION + 1;
     let future_id = "codegraph:v6:future-repo";
     {
@@ -422,6 +441,14 @@ fn export_preserves_unknown_schema_version_verbatim() {
     assert_eq!(value["kind"], "Repository");
     assert_eq!(value["schema_version"], future_version);
     assert_eq!(value["summary"], "future repository record");
+
+    let summaries: Vec<serde_json::Value> = exported
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("line is JSON"))
+        .filter(|record| record["id"] == edited)
+        .map(|record| record["summary"].clone())
+        .collect();
+    assert_eq!(summaries, ["committed", "edited"]);
 }
 
 #[cfg(feature = "embedded-aletheiadb")]

@@ -101,12 +101,7 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
 
     let suppressed = suppressed_record_ids(&versions);
     versions.retain(|version| is_exported(version, &suppressed));
-    sort_for_file(&mut versions, &sink).map_err(|error| {
-        anyhow::anyhow!(
-            "failed to read embedded store {} for export: {error}",
-            data_dir.display()
-        )
-    })?;
+    sort_for_file(&mut versions);
     drop_repeated_edge_versions(&mut versions);
 
     let mut lines: Vec<String> = Vec::with_capacity(versions.len());
@@ -184,10 +179,7 @@ fn is_exported(version: &StoredVersion, suppressed: &std::collections::BTreeSet<
 /// versions stand after the commit versions when the store reads the newest
 /// one as newer, and before them otherwise.
 #[cfg(feature = "embedded-aletheiadb")]
-fn sort_for_file(
-    versions: &mut [StoredVersion],
-    sink: &EmbeddedAletheiaSink,
-) -> crate::adapters::AdapterResult<()> {
+fn sort_for_file(versions: &mut [StoredVersion]) {
     let stamped = |version: &StoredVersion| match &version.body {
         StoredVersionBody::Known(record) => record.temporal().is_some(),
         StoredVersionBody::Unknown(_) => false,
@@ -206,13 +198,46 @@ fn sort_for_file(
         group.iter().any(stamped) && group.iter().any(|version| !stamped(version))
     };
     if !versions.chunk_by(same_id).any(is_mixed) {
-        return Ok(());
+        return;
     }
 
-    // Whether the store reads the unstamped version of an ID as its newest.
-    // The head view holds the newest commit version of every ID: enough here.
+    // Whether the store reads the unstamped version of an ID as its newest:
+    // the order of a store read, rebuilt from the versions at hand. A read of
+    // the store itself would refuse a record of an unknown schema version. The
+    // head view holds the newest commit version of every ID: enough here.
+    let deleted: std::collections::HashSet<&str> = versions
+        .iter()
+        .filter(|version| version.superseded_deletion_of.is_none())
+        .filter_map(|version| match &version.body {
+            StoredVersionBody::Known(record) => match record.as_ref() {
+                GraphRecord::Tombstone { deleted_id, .. } => Some(deleted_id.as_str()),
+                GraphRecord::Node { .. } | GraphRecord::Edge { .. } => None,
+            },
+            StoredVersionBody::Unknown(_) => None,
+        })
+        .collect();
+    let mut written: Vec<(bool, (u64, u64), &GraphRecord)> = versions
+        .iter()
+        .filter_map(|version| match &version.body {
+            StoredVersionBody::Known(record) => Some((
+                version.class == StoredVersionClass::Edge,
+                version.write_order,
+                record.as_ref(),
+            )),
+            StoredVersionBody::Unknown(_) => None,
+        })
+        .filter(|(_, _, record)| record.temporal().is_some() || !deleted.contains(record.id()))
+        .collect();
+    written.sort_by_key(|&(is_edge, order, _)| (is_edge, order));
+    let written: Vec<GraphRecord> = written
+        .into_iter()
+        .map(|(_, _, record)| record.clone())
+        .collect();
     let mut unstamped_is_newest = std::collections::HashMap::new();
-    for record in sink.read_all_records_with_view(&crate::history_delta::HistoryView::Head)? {
+    for record in crate::history_delta::materialize_in_store_order_with(
+        written,
+        &crate::history_delta::HistoryView::Head,
+    ) {
         let class = match &record {
             GraphRecord::Node { .. } => StoredVersionClass::Node,
             GraphRecord::Edge { .. } => StoredVersionClass::Edge,
@@ -237,7 +262,6 @@ fn sort_for_file(
             .unwrap_or(true);
         group.sort_by_key(|version| stamped(version) != last);
     }
-    Ok(())
 }
 
 /// Drops an edge version that a later version of the same edge repeats.
