@@ -594,12 +594,23 @@ subcommand. Command-line configuration outranks every config file, so a
 checkout whose `.git/config` (attacker-chosen when the repository arrives as an
 archive with its `.git` directory) names a `core.fsmonitor` hook cannot make an
 index-reading command (`ls-files`, `check-ignore`, `diff`, `status`) execute it.
+The same constructor pins `-c log.showSignature=false`, so a signed commit
+never runs the configured `gpg.program` (`git log` and `git show` would run it
+in `scan-history`, `init`, `refresh` and `doctor`). It also keeps Git off the
+network (`GIT_NO_LAZY_FETCH=1`, and an empty `GIT_ALLOW_PROTOCOL` for a Git
+that does not know the first): a repository that calls itself a partial clone
+(`extensions.partialClone`) would otherwise make Git fetch a missing object
+from the remote in `.git/config`, with its `core.sshCommand`. A missing object
+is an error, so `scan-history` over a real partial clone (`git clone
+--filter=...`) needs the objects fetched first
+(`docs/cli/scan-history.md`). Only the served code feed fetches, through
+`network_git()`, from the remote its caller names.
 Patch-rendering `git diff` calls also pass `--no-ext-diff` and `--no-textconv`,
 so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history` and `brief` over a hostile fixture.
+`scan-history`, `doctor` and `brief` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`
@@ -2346,6 +2357,24 @@ function reaches over resolved `CALLS` (shared walk with `panic-reach`), with ho
 `scope_not_found` / `no_match` (`--from` names nothing) / `no_effects`. Leads, never proof
 (`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
 dependencies are out of scope. See `docs/cli/effects.md`.
+
+### `eg query test-hazards`
+
+`eg query test-hazards` lists the Rust tests (functions with an `entry_point` of `test`) from which
+outbound resolved `CALLS` reach a hazardous call: `env_write`, `network`, `sleep`, `random`, `clock`,
+`env_read`, `process`. Calls come from the `effects` lane, test code included, plus a closed list of
+`std` sleeps and `tokio`, `async_std`, `chrono`, `rand`, `uuid` and `assert_cmd` entry points;
+`--also HAZARD=PATH` adds more (`matched_by: also`). Files and process exit are no hazard. `tests` has
+one entry per hazard with the nearest call, `hop`, `witness` and `source_count`; `sources` has one row
+per (function, API) with `test_count`. `--test` takes a record ID, a qualified name, or the name the
+harness prints (matched against the file for `tests/**`); an exact name wins. Order: tests by
+distinct hazards descending, nearest hop, path, position, name, ID; sources by `test_count` descending,
+hazard, path, position, name, API, ID. `--limit` cuts each list and `tests_truncated` /
+`sources_truncated` say so. `--max-depth` cuts are counted in `depth_capped_test_count`. HEAD-anchored
+over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` /
+`ambiguous_symbol` / bad `--repo`; 2 `no_tests` / `scope_not_found` / `no_match` (`--test` names
+nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls inside macro arguments and what a
+child process does are out of scope. See `docs/cli/test-hazards.md`.
 
 ### `eg query advisories`
 

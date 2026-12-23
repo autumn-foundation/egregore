@@ -82,7 +82,8 @@ fn hostile_repo(root: &Path) -> (String, String) {
         "// FIXME note\n\
          pub fn evil() -> u32 { crate::helper().unwrap() }\n\
          pub unsafe fn raw() {}\n\
-         pub fn stop() { std::process::exit(1) }\n",
+         pub fn stop() { std::process::exit(1) }\n\
+         #[test]\nfn ticks() { std::time::Instant::now(); }\n",
     )
     .expect("write evil");
     // An unindexed file whose extension carries a clear-screen: scan
@@ -99,6 +100,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub fn evil() -> u32 { crate::helper().unwrap() + 1 }\n\
          pub unsafe fn raw() {}\n\
          pub fn stop() { std::process::exit(1) }\n\
+         #[test]\nfn ticks() { std::time::Instant::now(); }\n\
          pub fn added() {}\n",
     )
     .expect("rewrite evil");
@@ -203,6 +205,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["debt-markers", "--graph", graph_s],
         vec!["unsafe-sites", "--graph", graph_s],
         vec!["effects", "--graph", graph_s],
+        vec!["test-hazards", "--graph", graph_s],
         vec!["unwrap-expect", "--graph", graph_s],
         vec!["undocumented", "--graph", graph_s],
         vec!["transitive-callers", "helper", "--graph", graph_s],
