@@ -35,6 +35,9 @@ current code or that a symbol no longer exists.
    `observations_for_symbol` and `clone_classes` use the corpus rule of
    `eg query`: one HEAD version per live record when the store knows its HEAD.
    `symbol_by_name` and `file_defines` disclose it as `corpus_mode`.
+   An unpinned `locate` reads the same corpus, and `resolve_record` checks its
+   verdict against it, so a handle to deleted code is `dangling_handle`, or
+   `drifted` under a pin.
 
 3. **`symbol_by_name` marks deleted symbols.** A symbol the current code no
    longer has comes back after the live rows with `status: "deleted"` and the

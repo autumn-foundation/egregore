@@ -294,6 +294,27 @@ fn past_commit_reads_match_the_local_lane() {
     }
 }
 
+/// Every version of a deleted symbol stays in the store, so a handle to it
+/// must be checked against the code at HEAD, not against its own last version.
+#[test]
+fn a_handle_to_deleted_code_is_not_resolved_as_valid() {
+    let served = serve(|_, _| {});
+    let legacy = served.verb("symbol_by_name", &json!({ "name": "old::legacy" }));
+    let id = legacy["records"][0]["record_id"].as_str().expect("an id");
+    let last_live = legacy["records"][0]["git_commit"]
+        .as_str()
+        .expect("a commit");
+
+    let (code, gone) = answer(served.query(&["resolve", id], true));
+    assert_eq!((code, gone), (Some(2), vec![json!("dangling_handle")]));
+
+    let pinned = ["resolve", id, "--at", last_live];
+    let (code, then) = answer(served.query(&pinned, true));
+    assert_eq!(code, Some(0));
+    assert_eq!(then[0]["verdict"], "drifted", "{then:?}");
+    assert_eq!((code, then), answer(served.query(&pinned, false)));
+}
+
 #[test]
 fn unpinned_lanes_match_the_local_lane() {
     let served = serve(|_, _| {});
@@ -360,6 +381,23 @@ fn a_symbol_retired_by_a_refresh_stays_searchable() {
         assert!(!rows.is_empty(), "{name} stays searchable");
         assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), local, "{name}");
     }
+}
+
+/// After a refresh the store holds a symbol at its HEAD span and at its
+/// working-tree span. `locate` cites the second one only.
+#[test]
+fn locate_cites_a_refreshed_symbol_only_where_it_is_now() {
+    let served = serve(|fx, data_dir| {
+        let repo = fx.root.join("repo");
+        let lib = fs::read_to_string(repo.join("src/lib.rs")).expect("read lib");
+        fs::write(repo.join("src/lib.rs"), format!("//\n//\n{lib}")).expect("edit lib");
+        let refresh = eg(&["refresh", utf8(&repo), "--data-dir", utf8(data_dir)]);
+        assert!(refresh.status.success(), "refresh failed: {refresh:?}");
+    });
+    let args = ["locate", "src/lib.rs:31"];
+    let (code, local) = answer(served.query(&args, false));
+    assert_eq!(code, Some(0), "{local:?}");
+    assert_eq!(answer(served.query(&args, true)), (code, local));
 }
 
 #[test]
