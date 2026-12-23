@@ -173,10 +173,14 @@ use crate::{
 /// (issue #680). A cache written before the fix would replay the skip
 /// diagnostic, or the partial records, of a source file whose bytes did not
 /// change; caches must rebuild.
+/// 35 -> 36: #659 import scope. Rust `Import` records now carry a `role`, and
+/// the import-target pass reads it to stamp each `IMPORTS` edge's
+/// `import_scope`. A cache written before would replay `Import` records with
+/// no role and call every test-only import production; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 35;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 36;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
