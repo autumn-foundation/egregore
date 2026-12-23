@@ -374,6 +374,7 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
             crate::history_delta::planned_emission(&records, &read.view),
             read,
         )?;
+        history_window::note_coverage(crate::history_delta::window_coverage(&records, &read.view));
         Ok(crate::history_delta::materialize_view_in_file_order(
             records, &read.view,
         ))
@@ -416,6 +417,7 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         return whole();
     };
     check_budget(plan.emitted(), read)?;
+    history_window::note_coverage(plan.window_coverage().map(<[_]>::to_vec));
     let mut placed = Vec::new();
     let mut position = 0usize;
     for (index, line) in open()?.lines().enumerate() {
@@ -451,6 +453,7 @@ fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
         crate::history_delta::planned_emission(&physical, &read.view),
         &read,
     )?;
+    history_window::note_coverage(crate::history_delta::window_coverage(&physical, &read.view));
     Ok(crate::history_delta::materialize_in_store_order_with(
         physical, &read.view,
     ))

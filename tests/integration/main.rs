@@ -97,6 +97,7 @@ mod history;
 mod history_deltas;
 mod history_first_parent;
 mod history_head_view;
+mod history_window_disclosure;
 
 mod clone_divergence;
 mod effects;

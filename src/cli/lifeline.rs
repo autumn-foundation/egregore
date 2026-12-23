@@ -1,47 +1,50 @@
 use super::*;
 
+/// Prints a stable machine-readable lifeline diagnostic and exits.
+fn fail(
+    code: &str,
+    msg: &str,
+    candidates: Option<&[String]>,
+    format: OutputFormat,
+    exit_code: i32,
+) -> ! {
+    match format {
+        OutputFormat::Json => {
+            let mut error = serde_json::json!({
+                "code": code,
+                "message": msg
+            });
+            if let Some(candidates) = candidates {
+                error["candidates"] = serde_json::json!(candidates);
+            }
+            let envelope = serde_json::json!({
+                "ok": false,
+                "error": error
+            });
+            println!(
+                "{}",
+                history_window::to_json(&envelope).expect("diagnostic envelope must serialize")
+            );
+        }
+        OutputFormat::Text => {
+            match candidates {
+                Some(candidates) => {
+                    eprintln!("Error: {msg}. Candidates: {}", candidates.join(", "));
+                }
+                None => eprintln!("Error: {msg}"),
+            }
+            history_window::eprint_text();
+        }
+    }
+    std::process::exit(exit_code);
+}
+
 pub(crate) fn query_lifeline_cmd(
     records: &[GraphRecord],
     symbol: &str,
     repo_id: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    /// Prints a stable machine-readable lifeline diagnostic and exits.
-    fn fail(
-        code: &str,
-        msg: &str,
-        candidates: Option<&[String]>,
-        format: OutputFormat,
-        exit_code: i32,
-    ) -> ! {
-        match format {
-            OutputFormat::Json => {
-                let mut error = serde_json::json!({
-                    "code": code,
-                    "message": msg
-                });
-                if let Some(candidates) = candidates {
-                    error["candidates"] = serde_json::json!(candidates);
-                }
-                let envelope = serde_json::json!({
-                    "ok": false,
-                    "error": error
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string(&envelope).expect("diagnostic envelope must serialize")
-                );
-            }
-            OutputFormat::Text => match candidates {
-                Some(candidates) => {
-                    eprintln!("Error: {msg}. Candidates: {}", candidates.join(", "));
-                }
-                None => eprintln!("Error: {msg}"),
-            },
-        }
-        std::process::exit(exit_code);
-    }
-
     match query::symbol_lifeline(records, symbol, repo_id) {
         Ok(mut events) => {
             if events.is_empty() {
@@ -53,6 +56,12 @@ pub(crate) fn query_lifeline_cmd(
             // rows in one query share the same corpus. Never changes traversal.
             let (corpus_mode, corpus_mode_source, corpus_disclaimer) =
                 query::disclose_corpus(records, query::CorpusMode::Union);
+            let narrowed = history_window::windowed_corpus(corpus_mode);
+            let (corpus_mode, corpus_disclaimer) = if narrowed == corpus_mode {
+                (corpus_mode, corpus_disclaimer)
+            } else {
+                (narrowed, narrowed.disclaimer().to_owned())
+            };
             for ev in &mut events {
                 ev.corpus_mode = Some(corpus_mode.as_str());
                 ev.corpus_mode_source = Some(corpus_mode_source.as_str());
@@ -63,7 +72,7 @@ pub(crate) fn query_lifeline_cmd(
                     // Newline-delimited JSON: one standalone event object per
                     // line, chronologically ordered (issue #215).
                     for ev in &events {
-                        println!("{}", serde_json::to_string(ev)?);
+                        println!("{}", history_window::to_json(ev)?);
                     }
                 }
                 OutputFormat::Text => {
@@ -100,6 +109,7 @@ pub(crate) fn query_lifeline_cmd(
                         );
                     }
                     text_line!("corpus: {}", corpus_mode.as_str());
+                    history_window::print_text();
                 }
             }
             Ok(())

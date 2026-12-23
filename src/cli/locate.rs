@@ -330,7 +330,7 @@ pub(crate) fn query_locate_cmd(
         Ok(value) => {
             match format {
                 OutputFormat::Json => {
-                    let output = serde_json::to_string_pretty(&value)
+                    let output = history_window::to_json_pretty(&value)
                         .context("failed to serialize locate response")?;
                     println!("{output}");
                 }
@@ -381,7 +381,7 @@ pub(crate) fn query_locate_via_daemon(
             let envelope = &result["locate"];
             match format {
                 OutputFormat::Json => {
-                    let output = serde_json::to_string_pretty(envelope)
+                    let output = history_window::to_json_pretty(envelope)
                         .context("failed to serialize locate response")?;
                     println!("{output}");
                 }
@@ -419,7 +419,7 @@ pub(crate) fn query_locate_via_daemon(
                 };
                 println!(
                     "{}",
-                    serde_json::to_string(&serde_json::json!({ "ok": false, "error": error }))?
+                    history_window::to_json(&serde_json::json!({ "ok": false, "error": error }))?
                 );
                 std::process::exit(exit_code);
             }

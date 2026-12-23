@@ -16,7 +16,8 @@ pub(crate) fn query_coupling_cmd(
     format: OutputFormat,
 ) -> Result<()> {
     match query::co_change_coupling(records, path, repo_scope, options) {
-        Ok(report) => {
+        Ok(mut report) => {
+            report.scope.selector = history_window::scope_selector(report.scope.selector);
             match format {
                 OutputFormat::Json => {
                     #[derive(Debug, Clone, serde::Serialize)]
@@ -26,11 +27,14 @@ pub(crate) fn query_coupling_cmd(
                         report: query::CoChangeCoupling<'a>,
                     }
                     let response = CouplingResponse { ok: true, report };
-                    let output = serde_json::to_string(&response)
+                    let output = history_window::to_json(&response)
                         .context("failed to serialize co-change coupling")?;
                     println!("{output}");
                 }
-                OutputFormat::Text => print!("{}", render_coupling_text(&report)),
+                OutputFormat::Text => {
+                    print!("{}", render_coupling_text(&report));
+                    history_window::print_text();
+                }
             }
             Ok(())
         }
@@ -44,7 +48,7 @@ pub(crate) fn query_coupling_cmd(
                 ok: false,
                 error: err.clone(),
             };
-            let output = serde_json::to_string(&response)
+            let output = history_window::to_json(&response)
                 .context("failed to serialize co-change coupling error")?;
             println!("{output}");
             let exit_code = match err {
@@ -113,6 +117,10 @@ pub(crate) fn render_coupling_text(report: &query::CoChangeCoupling<'_>) -> Stri
         let _ = writeln!(out, "  [{}] {}", diagnostic.code, safe(&diagnostic.detail));
     }
     let _ = writeln!(out, "note: {}", report.disclaimer);
-    let _ = writeln!(out, "corpus: {}", report.corpus_mode);
+    let _ = writeln!(
+        out,
+        "corpus: {}",
+        history_window::corpus_label(report.corpus_mode)
+    );
     out
 }

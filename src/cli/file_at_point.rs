@@ -22,7 +22,7 @@ pub(crate) fn query_file_via_daemon(
     // the same machine-readable contract as the local path (issue #67).
     if let Some(diagnostics) = result.get("diagnostics").and_then(|v| v.as_array()) {
         for diagnostic in diagnostics {
-            eprintln!("{}", serde_json::to_string(diagnostic)?);
+            eprintln!("{}", history_window::to_json(diagnostic)?);
         }
     }
     let records = result
@@ -393,7 +393,7 @@ pub(crate) fn query_file_at_point(
                         corpus_mode_source: query::CorpusModeSource::Selector.as_str(),
                         corpus_disclaimer: corpus_mode.disclaimer().to_owned(),
                     };
-                    let output = serde_json::to_string_pretty(&response)
+                    let output = history_window::to_json_pretty(&response)
                         .context("failed to serialize file-at-point result")?;
                     println!("{output}");
                 }
@@ -447,7 +447,7 @@ pub(crate) fn query_file_at_point(
             };
             println!(
                 "{}",
-                serde_json::to_string(&envelope)
+                history_window::to_json(&envelope)
                     .context("failed to serialize file-at-point error")?
             );
             let exit_code = match err {

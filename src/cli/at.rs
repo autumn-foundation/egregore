@@ -130,7 +130,7 @@ pub(crate) fn location_error_exit(error: &serde_json::Value, exit_code: i32) -> 
     let envelope = serde_json::json!({ "ok": false, "error": error });
     println!(
         "{}",
-        serde_json::to_string(&envelope).expect("error envelope must serialize")
+        history_window::to_json(&envelope).expect("error envelope must serialize")
     );
     std::process::exit(exit_code);
 }
@@ -229,8 +229,8 @@ pub(crate) fn query_at_cmd(
         corpus_disclaimer,
     };
 
-    let output =
-        serde_json::to_string_pretty(&response).context("failed to serialize location context")?;
+    let output = history_window::to_json_pretty(&response)
+        .context("failed to serialize location context")?;
     println!("{output}");
     Ok(())
 }

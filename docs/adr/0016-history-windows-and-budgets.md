@@ -133,7 +133,7 @@ The head view is never budgeted: it is already the smallest read.
 - On Egregore's full history: `symbol --at <sha>` answers in 61 s at 5.7 GB;
   `recency --max-commits 20` in 42 s; an over-budget read is refused in under
   80 s at about 1.2 GB. All ran out of memory before.
-- Windowed answers are answers about the window: `churn --max-commits 20`
+- Windowed answers are answers about the window (see the amendment below): `churn --max-commits 20`
   counts changes in those 20 commits, and a function deleted before the window
   has no lifeline in it. The flags say so; they are never applied silently.
 - `locate --at` now cites only the pinned commit's copies in its context
@@ -142,3 +142,20 @@ The head view is never budgeted: it is already the smallest read.
   planning, and every rebuilt copy is a full clone. Sharing copies (reference
   counting) would cut the per-record cost, and history lanes that only compare
   consecutive commits could read the deltas directly instead of rebuilt state.
+
+## Amendment, 2026-12-22: the window is disclosed (issue #628)
+
+The first version printed nothing about the window, and lanes that compare a
+commit with its parent took the window's first commit for a change.
+
+- Every windowed answer carries a `history_window` object, and a read that left
+  commits out discloses `corpus_mode: windowed_union`. `coupling` echoes
+  `window_latest` / `window_since`. A read of only the commits it names ignores
+  the window, so it has none to disclose.
+- A commit whose parent is not indexed proves nothing about what changed there.
+  `recency` and `who` give a bound, `lifeline` says `in_window_at_start`, and
+  `origin` refuses. The test is the missing parent, not the flag, so a graph
+  from a windowed `scan-history` gets the same treatment.
+- Rejected: also rebuilding the parents of the window's first commits, to
+  compare against them. In a merge-heavy history most side branches fork before
+  the window, so it could double a read whose purpose is to be small.

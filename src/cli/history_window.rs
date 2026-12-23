@@ -14,12 +14,19 @@
 //!   answer would call stored data absent;
 //! - any read but the head view is refused past `--history-budget` emitted
 //!   records before anything is built.
+//!
+//! A window is never applied silently: [`to_json`] adds a `history_window`
+//! object to a windowed answer, [`print_text`] a text line, and an answer
+//! whose window left commits out reads `corpus_mode: windowed_union`.
 
 use super::{HistoryRead, QuerySubcommand, WindowCheck, head_view_eligible};
 use crate::history_delta::{
-    CommitFilter, CommitSelector, HistoryView, HistoryWindow, RecordClasses,
+    CommitFilter, CommitSelector, HistoryView, HistoryWindow, RecordClasses, RepositoryCoverage,
 };
 use crate::ir::{EdgeLabel, NodeKind};
+use crate::query::CorpusMode;
+use serde_json::Value;
+use std::sync::{Mutex, OnceLock};
 
 /// Records a history read may rebuild unless `--history-budget` says
 /// otherwise: about what a 15 GB machine holds with room for the lane.
@@ -42,6 +49,216 @@ pub(crate) struct HistoryWindowArgs {
     /// with `history_read_over_budget` (default 1000000).
     #[arg(long, global = true, value_name = "RECORDS")]
     pub history_budget: Option<String>,
+}
+
+/// The window flag this command was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestedWindow {
+    /// `latest` (`--max-commits`) or `since` (`--commits-since`).
+    selector: &'static str,
+    /// The flag's value, as given.
+    value: String,
+}
+
+static REQUESTED: OnceLock<RequestedWindow> = OnceLock::new();
+/// What the window kept, set by the load; `None` when the load read every
+/// stored record, so the window cut nothing.
+static COVERAGE: Mutex<Option<Vec<RepositoryCoverage>>> = Mutex::new(None);
+
+/// Remembers the window flag of `read`, for the answer's disclosure. A read
+/// that rebuilds only the commits it names answers as if the flag were not
+/// there, so it has no window to disclose.
+pub(crate) fn note_requested(read: &HistoryRead) {
+    let Some(window) = read.window.as_ref().filter(|window| !window.targeted) else {
+        return;
+    };
+    let _ = REQUESTED.set(RequestedWindow {
+        selector: if window.flag == "max-commits" {
+            "latest"
+        } else {
+            "since"
+        },
+        value: window.value.clone(),
+    });
+}
+
+/// Remembers what this command's windowed load kept.
+pub(crate) fn note_coverage(coverage: Option<Vec<RepositoryCoverage>>) {
+    if let (Some(coverage), Ok(mut slot)) = (coverage, COVERAGE.lock()) {
+        *slot = Some(coverage);
+    }
+}
+
+/// The `history_window` disclosure of a windowed answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HistoryWindowDisclosure {
+    /// `latest` (`--max-commits`) or `since` (`--commits-since`).
+    selector: &'static str,
+    /// The flag's value, as given.
+    value: String,
+    /// Whether the window was applied. `false` when every stored record was
+    /// read: a store with no delta-encoded history, or a lane that always
+    /// loads every version from a `--data-dir`.
+    applied: bool,
+    /// Commits inside the window, over all repositories.
+    commit_count: usize,
+    /// Commits recorded, over all repositories.
+    total_commit_count: usize,
+    /// The same per repository, with the window's oldest and newest commit.
+    repositories: Vec<RepositoryCoverage>,
+}
+
+impl HistoryWindowDisclosure {
+    /// Whether the window left commits out.
+    const fn narrowed(&self) -> bool {
+        self.commit_count < self.total_commit_count
+    }
+}
+
+/// This command's window, once its records are loaded; `None` when no window
+/// flag shaped the read ([`note_requested`]).
+pub(crate) fn disclosure() -> Option<HistoryWindowDisclosure> {
+    let requested = REQUESTED.get()?;
+    let coverage = COVERAGE.lock().ok().and_then(|slot| slot.clone());
+    let applied = coverage.is_some();
+    let repositories = coverage.unwrap_or_default();
+    Some(HistoryWindowDisclosure {
+        selector: requested.selector,
+        value: requested.value.clone(),
+        applied,
+        commit_count: repositories.iter().map(|r| r.commit_count).sum(),
+        total_commit_count: repositories.iter().map(|r| r.total_commit_count).sum(),
+        repositories,
+    })
+}
+
+/// `mode`, or [`CorpusMode::WindowedUnion`] for a union read whose window
+/// left commits out.
+pub(crate) fn windowed_corpus(mode: CorpusMode) -> CorpusMode {
+    match mode {
+        CorpusMode::Union if disclosure().is_some_and(|window| window.narrowed()) => {
+            CorpusMode::WindowedUnion
+        }
+        other => other,
+    }
+}
+
+/// [`windowed_corpus`] for the `corpus_mode` string of a library report.
+pub(crate) fn corpus_label(corpus_mode: &'static str) -> &'static str {
+    if corpus_mode == CorpusMode::Union.as_str() {
+        windowed_corpus(CorpusMode::Union).as_str()
+    } else {
+        corpus_mode
+    }
+}
+
+/// The scope selector `coupling` echoes: a window that left commits out is
+/// not `full_history`.
+pub(crate) fn scope_selector(selector: &'static str) -> &'static str {
+    match disclosure() {
+        Some(window) if selector == "full_history" && window.narrowed() => {
+            if window.selector == "latest" {
+                "window_latest"
+            } else {
+                "window_since"
+            }
+        }
+        _ => selector,
+    }
+}
+
+/// Serializes one JSON answer, with the `history_window` disclosure when the
+/// command has a window flag; without one, exactly `serde_json::to_string`.
+pub(crate) fn to_json<T: serde::Serialize + ?Sized>(answer: &T) -> serde_json::Result<String> {
+    disclosure().map_or_else(
+        || serde_json::to_string(answer),
+        |window| serde_json::to_string(&disclose(serde_json::to_value(answer)?, &window)?),
+    )
+}
+
+/// [`to_json`], pretty-printed.
+pub(crate) fn to_json_pretty<T: serde::Serialize + ?Sized>(
+    answer: &T,
+) -> serde_json::Result<String> {
+    disclosure().map_or_else(
+        || serde_json::to_string_pretty(answer),
+        |window| serde_json::to_string_pretty(&disclose(serde_json::to_value(answer)?, &window)?),
+    )
+}
+
+/// Adds `window` to an answer: to its `result` or `error` object when it is
+/// an envelope around one, else to the answer itself. A `union` corpus there
+/// becomes `windowed_union` when the window left commits out.
+fn disclose(mut answer: Value, window: &HistoryWindowDisclosure) -> serde_json::Result<Value> {
+    let inner = ["result", "error"]
+        .into_iter()
+        .find(|key| answer.get("ok").is_some() && answer.get(key).is_some_and(Value::is_object));
+    let target = match inner {
+        Some(key) => answer.get_mut(key),
+        None => Some(&mut answer),
+    };
+    if let Some(target) = target.and_then(Value::as_object_mut) {
+        target.insert("history_window".to_owned(), serde_json::to_value(window)?);
+        if window.narrowed()
+            && target.get("corpus_mode").and_then(Value::as_str) == Some(CorpusMode::Union.as_str())
+        {
+            let mode = CorpusMode::WindowedUnion;
+            target.insert("corpus_mode".to_owned(), mode.as_str().into());
+            if target.contains_key("corpus_disclaimer") {
+                target.insert("corpus_disclaimer".to_owned(), mode.disclaimer().into());
+            }
+        }
+    }
+    Ok(answer)
+}
+
+/// The text form of the disclosure: one line, plus one per repository.
+/// `None` without a window flag.
+pub(crate) fn text() -> Option<String> {
+    use std::fmt::Write as _;
+
+    let window = disclosure()?;
+    let flag = if window.selector == "latest" {
+        "--max-commits"
+    } else {
+        "--commits-since"
+    };
+    let mut out = format!("history window: {flag} {}", window.value);
+    if !window.applied {
+        out.push_str(" not applied (every stored record was read)");
+        return Some(out);
+    }
+    let _ = write!(
+        out,
+        " kept {} of {} commit(s)",
+        window.commit_count, window.total_commit_count
+    );
+    for repository in &window.repositories {
+        let range = match (&repository.oldest_commit, &repository.newest_commit) {
+            (Some(oldest), Some(newest)) => format!("{oldest}..{newest}"),
+            _ => "no commit".to_owned(),
+        };
+        let line = format!(
+            "{range} ({} of {}) [{}]",
+            repository.commit_count, repository.total_commit_count, repository.repository_id
+        );
+        let _ = write!(out, "\n  {}", crate::embeddings::sanitized_handle(&line));
+    }
+    Some(out)
+}
+
+/// Prints [`text`] on stdout, or nothing without a window flag.
+pub(crate) fn print_text() {
+    if let Some(text) = text() {
+        println!("{text}");
+    }
+}
+
+/// Prints [`text`] on stderr, after a text-mode error.
+pub(crate) fn eprint_text() {
+    if let Some(text) = text() {
+        eprintln!("{text}");
+    }
 }
 
 /// A window flag that cannot be honored; reported as a JSON envelope with

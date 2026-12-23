@@ -7,9 +7,21 @@ use super::{
 };
 use crate::ir::{GraphRecord, NodeKind, SnapshotHead};
 
+/// The commit that last changed a symbol ([`who_last_changed`]).
+#[derive(Debug, Clone, Copy)]
+pub struct LastChange<'records> {
+    /// The symbol's node.
+    pub symbol: &'records GraphRecord,
+    /// The `Commit` node.
+    pub commit: &'records GraphRecord,
+    /// The commit changed the symbol's file, but a parent is outside the
+    /// indexed history, so the symbol itself may have last changed earlier.
+    pub at_window_start: bool,
+}
+
 /// Finds the Commit node that last changed the symbol's file at or before the queried commit/time.
 ///
-/// Returns `Ok(Some((symbol_node, commit_node)))` if found.
+/// Returns `Ok(Some(LastChange { .. }))` if found.
 ///
 /// # Errors
 ///
@@ -22,7 +34,7 @@ pub fn who_last_changed<'records>(
     as_of_time: Option<&str>,
     index: &RepositoryIndex,
     repo: Option<&str>,
-) -> Result<Option<(&'records GraphRecord, &'records GraphRecord)>, String> {
+) -> Result<Option<LastChange<'records>>, String> {
     // 1. Build indices in a single O(N) pre-pass to prevent multiple scans
     let mut commit_nodes: HashMap<&str, Vec<&GraphRecord>> = HashMap::new();
     let mut commit_parents = HashMap::new();
@@ -206,11 +218,14 @@ pub fn who_last_changed<'records>(
                 return false;
             }
 
-            // Find lineage_head (latest commit in the lineage)
+            // Find lineage_head (latest commit in the lineage). A parent that a
+            // history window left out is named but not indexed: it ranks 0,
+            // as the window's own first commit does, and is never the head.
             let lineage_head = filtered_lineage
                 .iter()
-                .max_by_key(|&&sha| commit_order.rank(sha))
-                .copied();
+                .copied()
+                .filter(|sha| commit_nodes.contains_key(sha))
+                .max_by_key(|&sha| (commit_order.rank(sha), sha));
 
             let Some(head_commit_sha) = lineage_head else {
                 return false; // no commits in lineage at this time
@@ -695,7 +710,24 @@ pub fn who_last_changed<'records>(
         }
     }
 
-    Ok(latest_commit.map(|(commit, _, _)| (symbol_node, commit)))
+    Ok(latest_commit.map(|(commit, _, _)| {
+        let parents = match commit {
+            GraphRecord::Node {
+                temporal: Some(t), ..
+            } => t.git_parent_commits.as_slice(),
+            _ => &[],
+        };
+        // A parent that is not indexed may hold this very version, which would
+        // make an older commit the last change.
+        let parent_outside_history = parents
+            .iter()
+            .any(|parent| !commit_nodes.contains_key(parent.as_str()));
+        LastChange {
+            symbol: symbol_node,
+            commit,
+            at_window_start: parent_outside_history,
+        }
+    }))
 }
 
 // ── Transaction-time queries (Issue #66) ───────────────────────────────────────

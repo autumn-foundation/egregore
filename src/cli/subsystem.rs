@@ -30,7 +30,7 @@ pub(crate) fn query_subsystem_cmd(
                     "message": "prefix must be non-empty after stripping trailing slashes"
                 }
             });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
             std::process::exit(1);
         }
     };
@@ -44,7 +44,7 @@ pub(crate) fn query_subsystem_cmd(
                 "message": "no records found under the given prefix"
             }
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -241,8 +241,8 @@ pub(crate) fn query_subsystem_cmd(
         corpus_disclaimer,
     };
 
-    let output =
-        serde_json::to_string_pretty(&response).context("failed to serialize subsystem context")?;
+    let output = history_window::to_json_pretty(&response)
+        .context("failed to serialize subsystem context")?;
     println!("{output}");
     Ok(())
 }
