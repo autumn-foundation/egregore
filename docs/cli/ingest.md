@@ -131,6 +131,16 @@ Egregore's own repository (1.08M records, 1.2 GB of JSONL, debug build, 15 GB
 container): the chunked ingest finished at an 8.8 GB peak, while the
 whole-batch ingest of the same records was OOM-killed at 13.6 GB.
 
+Within the nodes, and within the edges, records are written by ID, with the file
+order kept for one ID. One case differs (issue #713): when an ID has both
+commit-stamped versions and working-tree versions, as in the `eg export` of a
+store with Git history, a working-tree version that follows the commit versions
+in the file is written after every commit-stamped record of the graph, and one
+that precedes them before every one. A store reads its commits as blocks, so in
+plain ID order a restored store would take a commit for newer than the edit that
+replaced it. Such a graph takes up to one more pass per extra group, and goes to
+a daemon whole.
+
 The result is the same store and the same summary as a whole-batch ingest
 (pinned by `tests/integration/ingest_chunked.rs` and the unit tests in
 `src/adapters/chunked.rs`). Two kinds of graph keep the whole-batch path,
@@ -138,7 +148,8 @@ which stays correct for them:
 
 - a graph whose records are not in ID order within each record type (every
   `eg` writer emits canonical order, so this means a hand-edited or
-  concatenated file);
+  concatenated file), or one with a working-tree version between two commit
+  versions of one ID;
 - a graph that carries checked cross-domain evidence citations, because the
   dangling-citation check below resolves them against the entire batch.
 

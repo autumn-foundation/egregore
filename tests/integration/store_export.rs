@@ -813,3 +813,296 @@ fn export_requires_embedded_feature() {
         .failure()
         .stderr(predicate::str::contains("embedded-aletheiadb"));
 }
+
+// ---------------------------------------------------------------------------
+// Write order survives the export (issue #713).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn eg(args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("egregore")
+        .expect("binary should run")
+        .args(args)
+        .output()
+        .expect("command should run")
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn eg_ok(args: &[&str]) {
+    let output = eg(args);
+    assert!(
+        output.status.success(),
+        "eg {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn text(path: &Path) -> &str {
+    path.to_str().expect("utf8 path")
+}
+
+/// The exit code and `result` of one query, read from `source`.
+#[cfg(feature = "embedded-aletheiadb")]
+fn answer(query: &[&str], source: &[&str]) -> (Option<i32>, String) {
+    let mut args = vec!["query"];
+    args.extend_from_slice(query);
+    args.extend_from_slice(source);
+    let output = eg(&args);
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).expect("utf8 answer"),
+    )
+}
+
+/// Exports `store`, restores the export into a fresh store, and requires each
+/// of `queries` to answer the same over the store, the file and the copy.
+/// Returns the export.
+#[cfg(feature = "embedded-aletheiadb")]
+fn assert_export_answers_like_the_store(work: &Path, store: &Path, queries: &[&[&str]]) -> String {
+    fs::create_dir_all(work).expect("work dir");
+    let file = work.join("export.jsonl");
+    let copy = work.join("copy");
+    export_to(store, &file);
+    ingest_embedded(&file, &copy);
+    for query in queries {
+        let expected = answer(query, &["--data-dir", text(store)]);
+        assert_eq!(
+            answer(query, &["--data-dir", text(&copy)]),
+            expected,
+            "{query:?} over the restored copy"
+        );
+        assert_eq!(
+            answer(query, &["--graph", text(&file)]),
+            expected,
+            "{query:?} over the exported file"
+        );
+    }
+    fs::read_to_string(&file).expect("export should be readable")
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_keeps_restored_code_live() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("r");
+    let store = temp.path().join("store");
+    fs::create_dir(&repo).expect("repo dir");
+    fs::write(repo.join("a.rs"), "pub fn f() { g(); }\n").expect("a.rs");
+    fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("b.rs");
+    eg_ok(&[
+        "init",
+        text(&repo),
+        "--data-dir",
+        text(&store),
+        "--no-embed",
+    ]);
+    fs::rename(repo.join("b.rs"), temp.path().join("b.rs")).expect("remove b.rs");
+    eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+    fs::rename(temp.path().join("b.rs"), repo.join("b.rs")).expect("restore b.rs");
+    eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+
+    let (_, live) = answer(&["symbol", "g"], &["--data-dir", text(&store)]);
+    assert!(!live.contains("deleted"), "the store has g live: {live}");
+    let export = assert_export_answers_like_the_store(
+        temp.path(),
+        &store,
+        &[
+            &["symbol", "g"],
+            &["file", "b.rs"],
+            &["deps", "f"],
+            &["transitive-callers", "g"],
+        ],
+    );
+    let symbol: serde_json::Value =
+        serde_json::from_str(live.lines().next().expect("one row")).expect("row should parse");
+    let deletion = format!(r#""deleted_id":{}"#, symbol["record_id"]);
+    assert!(
+        !export.contains(&deletion),
+        "the restore superseded the tombstone of g"
+    );
+}
+
+/// A deletion that still stands is exported, whatever came before it.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_keeps_a_repeated_deletion_deleted() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("r");
+    let store = temp.path().join("store");
+    fs::create_dir(&repo).expect("repo dir");
+    fs::write(repo.join("a.rs"), "pub fn f() {}\n").expect("a.rs");
+    fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("b.rs");
+    eg_ok(&[
+        "init",
+        text(&repo),
+        "--data-dir",
+        text(&store),
+        "--no-embed",
+    ]);
+    for (from, to) in [("r/b.rs", "b.rs"), ("b.rs", "r/b.rs"), ("r/b.rs", "b.rs")] {
+        fs::rename(temp.path().join(from), temp.path().join(to)).expect("move b.rs");
+        eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+    }
+
+    let (_, gone) = answer(&["symbol", "g"], &["--data-dir", text(&store)]);
+    assert!(gone.contains("deleted"), "the store has g deleted: {gone}");
+    assert_export_answers_like_the_store(
+        temp.path(),
+        &store,
+        &[&["symbol", "g"], &["file", "b.rs"]],
+    );
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+fn git_commit_all(repo: &Path, message: &str) {
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", message]] {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-C", text(repo)])
+            .args(args)
+            .status()
+            .expect("git should run");
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+/// Runs an edit from `before` to `after` in a plain directory or in a Git
+/// repository, whose history `eg init` replays into the store.
+#[cfg(feature = "embedded-aletheiadb")]
+fn assert_edit_exports_the_current_version(before: &str, after: &str, git: bool) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("r");
+    let store = temp.path().join("store");
+    fs::create_dir(&repo).expect("repo dir");
+    fs::write(repo.join("a.rs"), before).expect("a.rs");
+    // Records that sort on both sides of the edited ones.
+    for name in ["b", "c", "d", "e"] {
+        let body = format!("pub fn {name}() {{ f(); }}\n");
+        fs::write(repo.join(format!("{name}.rs")), body).expect("caller");
+    }
+    if git {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main", text(&repo)])
+            .status()
+            .expect("git should run");
+        assert!(status.success(), "git init");
+        git_commit_all(&repo, "one");
+    }
+    let queries: &[&[&str]] = &[
+        &["symbol", "f"],
+        &["symbols", "f*"],
+        &["file", "a.rs"],
+        &["context", "f"],
+        &["at", "a.rs:1"],
+        &["deps", "b"],
+        &["transitive-callers", "f"],
+    ];
+    eg_ok(&[
+        "init",
+        text(&repo),
+        "--data-dir",
+        text(&store),
+        "--no-embed",
+    ]);
+    fs::write(repo.join("a.rs"), after).expect("a.rs");
+    eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+    assert_export_answers_like_the_store(&temp.path().join("edited"), &store, queries);
+    if git {
+        // The refresh catches the store up on the commit, so the commit is
+        // written after the working-tree versions it holds. Then edit again.
+        git_commit_all(&repo, "two");
+        eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+        assert_export_answers_like_the_store(&temp.path().join("committed"), &store, queries);
+        fs::write(repo.join("g.rs"), "pub fn g() { f(); }\n").expect("g.rs");
+        git_commit_all(&repo, "three");
+        eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+        assert_export_answers_like_the_store(&temp.path().join("unrelated"), &store, queries);
+        fs::write(repo.join("a.rs"), before).expect("a.rs");
+        eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+        assert_export_answers_like_the_store(&temp.path().join("reverted"), &store, queries);
+    }
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_keeps_the_newest_version_of_an_edited_symbol_current() {
+    let (low, high) = ("//\n//\npub fn f() {}\n", "pub fn f() {}\n");
+    assert_edit_exports_the_current_version(low, high, false);
+    assert_edit_exports_the_current_version(high, low, false);
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_of_a_store_with_history_keeps_the_newest_version_current() {
+    let (low, high) = ("//\n//\npub fn f() {}\n", "pub fn f() {}\n");
+    assert_edit_exports_the_current_version(low, high, true);
+    assert_edit_exports_the_current_version(high, low, true);
+}
+
+/// An edge that goes back to an earlier form after a deletion: ingest skips an
+/// edge equal to any stored version, so the export writes that form once, last.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_keeps_an_edge_that_returned_to_an_earlier_form_current() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("store");
+    let ends = ["codegraph:v5:from", "codegraph:v5:to"];
+    let edge = |summary: &str| {
+        GraphRecord::edge(
+            EdgeLabel::Calls,
+            ends[0].to_owned(),
+            ends[1].to_owned(),
+            None,
+            summary.to_owned(),
+        )
+    };
+    let tombstone = |n: u32| GraphRecord::Tombstone {
+        id: format!("codegraph:v5:tombstone-{n}"),
+        schema_version: SCHEMA_VERSION,
+        deleted_id: edge("first").id().to_owned(),
+        summary: "removed".to_owned(),
+        producer: None,
+    };
+    let node =
+        |id: &str| node_with_version(id, NodeKind::File, SCHEMA_VERSION, "src/lib.rs", "file");
+    let writes = [
+        vec![node(ends[0]), node(ends[1]), edge("first")],
+        vec![edge("second")],
+        vec![tombstone(1)],
+        vec![edge("first")],
+    ];
+    for (step, records) in writes.iter().enumerate() {
+        let path = temp.path().join(format!("{step}.jsonl"));
+        let lines: Vec<String> = records
+            .iter()
+            .map(|record| serde_json::to_string(record).expect("record should serialize"))
+            .collect();
+        fs::write(&path, lines.join("\n")).expect("write step");
+        ingest_embedded(&path, &store);
+    }
+
+    let export = temp.path().join("export.jsonl");
+    let copy = temp.path().join("copy");
+    export_to(&store, &export);
+    ingest_embedded(&export, &copy);
+
+    let live_edge = |dir: &Path| {
+        EmbeddedAletheiaSink::open(dir)
+            .expect("store should open")
+            .read_all_records()
+            .expect("store should read")
+            .into_iter()
+            .filter(|record| matches!(record, GraphRecord::Edge { .. }))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(live_edge(&store), vec![edge("first")]);
+    assert_eq!(live_edge(&copy), vec![edge("first")]);
+    let second_export = temp.path().join("again.jsonl");
+    export_to(&copy, &second_export);
+    assert_eq!(
+        fs::read_to_string(&second_export).expect("second export"),
+        fs::read_to_string(&export).expect("first export"),
+        "a restored store exports the same file"
+    );
+}

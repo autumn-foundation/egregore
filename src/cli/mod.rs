@@ -8718,10 +8718,13 @@ pub(crate) fn exit_with_inventory_scope_error(err: &query::InventoryScopeError) 
 /// observation per live id, the one current at its owning repository's stamped
 /// HEAD (issue #558), with every other version dropped BEFORE the
 /// lane's pure query fn runs (whose own #468 liveness gate then applies over the
-/// narrowed slice; the two filters are orthogonal). `None` means "traverse the
-/// full slice unchanged" — [`query::CorpusMode::Union`],
-/// [`query::CorpusMode::SingleSnapshot`], and [`query::CorpusMode::CommitPinned`]
-/// (a temporal pin is handled by the lane's own `--at`/`--as-of` machinery).
+/// narrowed slice; the two filters are orthogonal). Under
+/// [`query::CorpusMode::SingleSnapshot`] it is the slice without the versions a
+/// later write replaced ([`query::without_superseded_versions`], issue #713).
+/// `None` means "traverse the full slice unchanged": a single snapshot with no
+/// such version, [`query::CorpusMode::Union`], and
+/// [`query::CorpusMode::CommitPinned`] (a temporal pin is handled by the lane's
+/// own `--at`/`--as-of` machinery).
 ///
 /// On a conflicting flag combination, prints the machine-readable
 /// `unsupported_combination` envelope on stdout and exits 1 — never returns.
@@ -8749,21 +8752,18 @@ pub(crate) fn resolve_current_state_corpus(
                 std::process::exit(1);
             }
         };
-    let filtered: Option<Vec<GraphRecord>> =
-        if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            // One observation per live id, the HEAD one (issue #558): an
-            // id-level filter alone kept every historical version of each
-            // surviving id, so render-all lanes listed stale spans and
-            // pick-one lanes could cite one (issue #529).
-            Some(
-                query::head_anchored_view(records, index)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            None
-        };
+    let filtered = match corpus_mode {
+        // One observation per live id, the HEAD one (issue #558): an id-level
+        // filter alone kept every historical version of each surviving id, so
+        // render-all lanes listed stale spans and pick-one lanes could cite
+        // one (issue #529).
+        query::CorpusMode::HeadAnchored => Some(query::head_anchored_view(records, index)),
+        query::CorpusMode::SingleSnapshot => query::without_superseded_versions(records),
+        query::CorpusMode::Union
+        | query::CorpusMode::WindowedUnion
+        | query::CorpusMode::CommitPinned => None,
+    }
+    .map(|view| view.into_iter().cloned().collect());
     Ok((
         history_window::windowed_corpus(corpus_mode),
         corpus_mode_source,

@@ -1442,6 +1442,7 @@ fn ingest_graph_batch_chunked(graph: &Path, data_dir: &Path) -> Result<Option<Ba
         .map_err(|error| embedded_write_open_error(data_dir, error))?;
     let report = ingest_jsonl_chunked(
         graph,
+        scan.phases,
         &mut sink,
         DanglingCitationPolicy::Quarantine,
         DEFAULT_INGEST_CHUNK_RECORDS,

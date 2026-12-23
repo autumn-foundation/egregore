@@ -16,7 +16,10 @@
 //!   then every edge, then every tombstone, each class by ID with file order
 //!   kept for equal IDs. A canonical graph file (every `eg` writer's output)
 //!   is already in that order within each class, and [`scan_jsonl`] checks it,
-//!   so three filtered passes over the file reproduce the order exactly;
+//!   so three filtered passes over the file reproduce the order exactly. A
+//!   class that mixes commit-stamped and unstamped versions of one ID (the
+//!   export of a store with history) takes one more pass for each
+//!   [`WritePhase`] it holds;
 //! * every sink applies a call's records with sequential, per-record
 //!   semantics (the embedded bulk path is specified to preserve them), so
 //!   splitting the write stream into calls changes nothing;
@@ -40,8 +43,8 @@ use crate::{
 };
 
 use super::{
-    AdapterError, DanglingCitationPolicy, GraphSink, IngestReport, collect_evidence_citations,
-    ingest_records_with_policy,
+    AdapterError, DanglingCitationPolicy, GraphSink, IngestReport, WritePhase,
+    collect_evidence_citations, ingest_records_with_policy,
     preflight::{InternEstimate, InternEstimator},
 };
 
@@ -69,7 +72,8 @@ pub enum ChunkedIngestError {
 /// Why a graph cannot take the chunked path.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ChunkedIneligibility {
-    /// Records of one class are not in ID order in the file.
+    /// Records of one class are not in ID order in the file, or an unstamped
+    /// version stands between two commit versions of its ID.
     OutOfOrder,
     /// A record carries a checked evidence citation, which the whole-batch
     /// path resolves against the entire batch.
@@ -85,6 +89,49 @@ pub struct JsonlScan {
     pub estimate: InternEstimate,
     /// Whether [`ingest_jsonl_chunked`] reproduces the whole-batch ingest.
     pub eligibility: ChunkedEligibility,
+    /// The extra passes that ingest needs.
+    pub phases: MixedPhases,
+}
+
+/// Which phases beside [`WritePhase::Among`] the nodes and the edges of
+/// a graph hold: none, unless one ID has both commit-stamped and unstamped
+/// versions.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct MixedPhases {
+    /// [`WritePhase::Before`], by write class.
+    before: [bool; 3],
+    /// [`WritePhase::After`], by write class.
+    after: [bool; 3],
+}
+
+impl MixedPhases {
+    /// Whether every record is written in ID order within its class.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    /// The passes that `class` takes, in write order.
+    fn passes(self, class: u8) -> impl Iterator<Item = WritePhase> {
+        let class = usize::from(class);
+        [
+            self.before[class].then_some(WritePhase::Before),
+            Some(WritePhase::Among),
+            self.after[class].then_some(WritePhase::After),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// The versions seen so far of the ID that a class is at, so that one pass over
+/// a file in ID order finds its [`MixedPhases`].
+#[derive(Debug, Default)]
+struct SeenVersions {
+    stamped: bool,
+    unstamped: bool,
+    /// An unstamped version followed a stamped one.
+    after_stamped: bool,
 }
 
 /// Whether the chunked path applies to a scanned graph.
@@ -187,10 +234,11 @@ fn for_each_record(
 /// not a supported record — before anything is written.
 pub fn scan_jsonl(path: &Path) -> Result<JsonlScan, ChunkedIngestError> {
     let mut estimator = InternEstimator::default();
-    let eligibility = scan_eligibility(path, Some(&mut estimator))?;
+    let (eligibility, phases) = scan_records(path, Some(&mut estimator), &mut |_, _| {})?;
     Ok(JsonlScan {
         estimate: estimator.finish(),
         eligibility,
+        phases,
     })
 }
 
@@ -218,6 +266,10 @@ pub struct DaemonBatchScan {
     /// streaming planner does not keep those together, so such a graph goes
     /// whole, one request per domain (issue #559).
     pub has_non_codegraph: bool,
+    /// Whether one ID has both commit-stamped and unstamped versions. Their
+    /// write order spans the whole graph ([`WritePhase`]), so such a graph
+    /// goes whole.
+    pub mixes_versions: bool,
 }
 
 /// One streaming pass over `path` that validates every line and plans a
@@ -237,7 +289,7 @@ pub fn scan_for_daemon_batches(path: &Path) -> Result<DaemonBatchScan, ChunkedIn
     let mut records = 0_usize;
     let mut bytes = 0_usize;
     let mut has_non_codegraph = false;
-    let eligibility = scan_records(path, None, &mut |record, length| {
+    let (eligibility, phases) = scan_records(path, None, &mut |record, length| {
         records += 1;
         has_non_codegraph |= !record.id().starts_with("codegraph:");
         bytes = bytes.saturating_add(length);
@@ -257,6 +309,7 @@ pub fn scan_for_daemon_batches(path: &Path) -> Result<DaemonBatchScan, ChunkedIn
         records,
         bytes,
         has_non_codegraph,
+        mixes_versions: !phases.is_empty(),
     })
 }
 
@@ -273,19 +326,14 @@ pub const fn streams_after_repositories(record: &GraphRecord) -> bool {
     )
 }
 
-fn scan_eligibility(
-    path: &Path,
-    estimator: Option<&mut InternEstimator>,
-) -> Result<ChunkedEligibility, ChunkedIngestError> {
-    scan_records(path, estimator, &mut |_, _| {})
-}
-
 fn scan_records(
     path: &Path,
     mut estimator: Option<&mut InternEstimator>,
     seen: &mut dyn FnMut(&GraphRecord, usize),
-) -> Result<ChunkedEligibility, ChunkedIngestError> {
+) -> Result<(ChunkedEligibility, MixedPhases), ChunkedIngestError> {
     let mut last_id: [Option<String>; 3] = [None, None, None];
+    let mut versions: [SeenVersions; 3] = Default::default();
+    let mut phases = MixedPhases::default();
     let mut out_of_order = false;
     let mut citations = false;
     for_each_record(path, None, &mut |record, length| {
@@ -296,22 +344,70 @@ fn scan_records(
         if !citations && !collect_evidence_citations(std::slice::from_ref(&record)).is_empty() {
             citations = true;
         }
-        let slot = &mut last_id[usize::from(class_of(&record))];
+        let class = usize::from(class_of(&record));
+        let slot = &mut last_id[class];
         if slot.as_deref().is_some_and(|last| last > record.id()) {
             out_of_order = true;
         }
         if slot.as_deref() != Some(record.id()) {
             *slot = Some(record.id().to_owned());
+            versions[class] = SeenVersions::default();
+        }
+        let seen = &mut versions[class];
+        if record.temporal().is_some() {
+            // An unstamped version between two commits is in no extra phase,
+            // and a chunk that ends beside it would give it one.
+            out_of_order |= seen.after_stamped;
+            phases.before[class] |= seen.unstamped;
+            seen.stamped = true;
+        } else {
+            seen.after_stamped |= seen.stamped;
+            phases.after[class] |= seen.stamped;
+            seen.unstamped = true;
         }
         Ok(())
     })?;
-    Ok(if citations {
+    let eligibility = if citations {
         ChunkedEligibility::Ineligible(ChunkedIneligibility::CarriesEvidenceCitations)
     } else if out_of_order {
         ChunkedEligibility::Ineligible(ChunkedIneligibility::OutOfOrder)
     } else {
         ChunkedEligibility::Eligible
-    })
+    };
+    Ok((eligibility, phases))
+}
+
+/// Streams the records of `class` that are written in `phase`, in file order.
+///
+/// Holds the versions of one ID at a time, which stand together in a file in
+/// ID order.
+fn for_each_in_phase(
+    path: &Path,
+    class: u8,
+    phase: WritePhase,
+    visit: &mut dyn FnMut(GraphRecord) -> Result<(), ChunkedIngestError>,
+) -> Result<(), ChunkedIngestError> {
+    let mut versions: Vec<GraphRecord> = Vec::new();
+    let mut flush = |versions: &mut Vec<GraphRecord>| -> Result<(), ChunkedIngestError> {
+        let phases: Vec<WritePhase> = super::write_phases(versions).collect();
+        for (record, of) in versions.drain(..).zip(phases) {
+            if of == phase {
+                visit(record)?;
+            }
+        }
+        Ok(())
+    };
+    for_each_record(path, Some(class), &mut |record, _| {
+        if class_of(&record) != class {
+            return Ok(());
+        }
+        if versions.last().is_some_and(|last| last.id() != record.id()) {
+            flush(&mut versions)?;
+        }
+        versions.push(record);
+        Ok(())
+    })?;
+    flush(&mut versions)
 }
 
 /// Sums one chunk's report into the running total.
@@ -324,9 +420,11 @@ fn absorb(total: &mut IngestReport, chunk: IngestReport) {
     total.failures.extend(chunk.failures);
 }
 
-/// Ingests a graph file that [`scan_jsonl`] found eligible, `chunk_records`
-/// records per sink call, in the whole-batch write order (see the module
-/// docs for why the result is identical).
+/// Ingests a graph file that [`scan_jsonl`] found eligible.
+///
+/// Takes the `phases` of that scan and writes `chunk_records` records per
+/// sink call, in the whole-batch write order (see the module docs for why the
+/// result is identical).
 ///
 /// Stops after the first chunk for which `stop_on` holds (the caller's fatal
 /// condition, such as an interner overflow, where every later write would
@@ -340,6 +438,7 @@ fn absorb(total: &mut IngestReport, chunk: IngestReport) {
 /// [`IngestReport`], as on the whole-batch path.
 pub fn ingest_jsonl_chunked<S: GraphSink>(
     path: &Path,
+    phases: MixedPhases,
     sink: &mut S,
     policy: DanglingCitationPolicy,
     chunk_records: usize,
@@ -363,19 +462,21 @@ pub fn ingest_jsonl_chunked<S: GraphSink>(
             absorb(total, report);
             stop
         };
-        let mut visit = |record: GraphRecord, _: usize| -> Result<(), ChunkedIngestError> {
-            if stopped || class_of(&record) != class {
-                return Ok(());
-            }
-            chunk.push(record);
-            if chunk.len() >= chunk_records && flush(&mut chunk, &mut total) {
+        for phase in phases.passes(class) {
+            for_each_in_phase(path, class, phase, &mut |record| {
+                if stopped {
+                    return Ok(());
+                }
+                chunk.push(record);
+                if chunk.len() >= chunk_records && flush(&mut chunk, &mut total) {
+                    stopped = true;
+                }
+                Ok(())
+            })?;
+            // Each call sorts its records by ID, so none spans two phases.
+            if !stopped && flush(&mut chunk, &mut total) {
                 stopped = true;
             }
-            Ok(())
-        };
-        for_each_record(path, Some(class), &mut visit)?;
-        if !stopped && flush(&mut chunk, &mut total) {
-            stopped = true;
         }
     }
     Ok(total)
@@ -597,6 +698,7 @@ mod tests {
             let mut chunked = RecordingSink::default();
             let report = ingest_jsonl_chunked(
                 &path,
+                scan.phases,
                 &mut chunked,
                 DanglingCitationPolicy::Quarantine,
                 chunk_records,
@@ -613,6 +715,72 @@ mod tests {
         }
     }
 
+    /// The export of a store with history mixes commit versions with older and
+    /// newer working-tree versions of one ID (issue #713).
+    #[test]
+    fn mixed_versions_are_written_around_the_commits() {
+        let at = |n: usize, version: usize, second: u32| {
+            symbol(n, version).with_temporal(crate::ir::TemporalMetadata {
+                git_commit: format!("sha{second}"),
+                git_parent_commits: Vec::new(),
+                valid_time: format!("2026-01-01T00:00:{second:02}Z"),
+                valid_time_source: None,
+                observed_at: "2026-01-02T00:00:00Z".to_owned(),
+                author_time: None,
+            })
+        };
+        let mut by_id = [
+            vec![at(1, 0, 1), at(1, 2, 2), symbol(1, 3), symbol(1, 4)],
+            vec![symbol(2, 1), at(2, 0, 1)],
+            vec![symbol(3, 0)],
+            vec![at(4, 0, 1)],
+        ];
+        by_id.sort_by(|left, right| left[0].id().cmp(right[0].id()));
+        let records: Vec<GraphRecord> = by_id.concat();
+        let lines: Vec<String> = records
+            .iter()
+            .map(|record| serde_json::to_string(record).expect("json"))
+            .collect();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = write_graph(temp.path(), &lines.join("\n"));
+
+        let mut whole = RecordingSink::default();
+        let _ =
+            ingest_records_with_policy(&records, &mut whole, DanglingCitationPolicy::Quarantine);
+        let line = |record: &GraphRecord| serde_json::to_string(record).expect("json");
+        assert_eq!(whole.log.len(), records.len());
+        assert_eq!(whole.log[0], line(&symbol(2, 1)), "before every commit");
+        assert_eq!(
+            whole.log[whole.log.len() - 2..],
+            [line(&symbol(1, 3)), line(&symbol(1, 4))],
+            "after every commit"
+        );
+
+        let scan = scan_jsonl(&path).expect("scan");
+        assert_eq!(scan.eligibility, ChunkedEligibility::Eligible);
+        assert!(scan_for_daemon_batches(&path).expect("scan").mixes_versions);
+        for chunk_records in [1, 3, 100] {
+            let mut chunked = RecordingSink::default();
+            ingest_jsonl_chunked(
+                &path,
+                scan.phases,
+                &mut chunked,
+                DanglingCitationPolicy::Quarantine,
+                chunk_records,
+                &|_| false,
+            )
+            .expect("chunked ingest");
+            assert_eq!(chunked.log, whole.log, "chunk {chunk_records}");
+        }
+
+        let between = [at(4, 0, 1), symbol(4, 1), at(4, 2, 2)];
+        let path = write_graph(temp.path(), &between.each_ref().map(line).join("\n"));
+        assert_eq!(
+            scan_jsonl(&path).expect("scan").eligibility,
+            ChunkedEligibility::Ineligible(ChunkedIneligibility::OutOfOrder)
+        );
+    }
+
     #[test]
     fn stop_on_ends_the_ingest_after_the_failing_chunk() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -620,6 +788,7 @@ mod tests {
         let mut sink = RecordingSink::default();
         let report = ingest_jsonl_chunked(
             &path,
+            MixedPhases::default(),
             &mut sink,
             DanglingCitationPolicy::Quarantine,
             4,

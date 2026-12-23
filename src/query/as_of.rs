@@ -249,6 +249,40 @@ pub fn head_anchored_view<'records>(
     kept
 }
 
+/// The records of a store with no stamped head, without the unstamped node and
+/// edge versions that a later unstamped version of the same ID replaces, or
+/// `None` when it holds no such version.
+///
+/// A store read already leaves those versions out; a graph file written by
+/// `eg export` or by appending scans carries them (issue #713). Commit-stamped
+/// versions stay, and so does every version of a project node, which a store
+/// read also returns.
+#[must_use]
+pub fn without_superseded_versions(records: &[GraphRecord]) -> Option<Vec<&GraphRecord>> {
+    let mut seen_nodes: HashSet<&str> = HashSet::with_capacity(records.len());
+    let mut seen_edges: HashSet<&str> = HashSet::with_capacity(records.len());
+    let mut kept: Vec<&GraphRecord> = records
+        .iter()
+        .rev()
+        .filter(|record| match record {
+            GraphRecord::Node {
+                id, temporal: None, ..
+            } => seen_nodes.insert(id) || id.starts_with("project:v1:"),
+            GraphRecord::Edge {
+                id, temporal: None, ..
+            } => seen_edges.insert(id),
+            GraphRecord::Node { .. } | GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => {
+                true
+            }
+        })
+        .collect();
+    if kept.len() == records.len() {
+        return None;
+    }
+    kept.reverse();
+    Some(kept)
+}
+
 /// Code-graph record IDs a working-tree tombstone retired AFTER their last
 /// write — a file deleted (or a symbol removed) in the working tree and then
 /// `eg refresh`ed.
@@ -1344,6 +1378,37 @@ mod corpus_tests {
             view.iter()
                 .any(|r| matches!(r, GraphRecord::Node { id, .. } if *id == shared))
         );
+    }
+
+    /// The last unstamped version of an ID stays; commit-stamped versions,
+    /// project nodes and tombstones are not versions of the working tree.
+    #[test]
+    fn without_superseded_versions_keeps_the_last_unstamped_write() {
+        let unstamped = |id: &str, summary: &str| {
+            GraphRecord::node(
+                id.to_owned(),
+                NodeKind::Symbol,
+                None,
+                None,
+                None,
+                summary.to_owned(),
+            )
+        };
+        let records = vec![
+            sym("codegraph:alpha", "alpha", C1, T1),
+            unstamped("codegraph:alpha", "old"),
+            unstamped("project:v1:task", "open"),
+            unstamped("project:v1:task", "closed"),
+            unstamped("codegraph:alpha", "new"),
+        ];
+        let kept: Vec<GraphRecord> = without_superseded_versions(&records)
+            .expect("one version is superseded")
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(kept[..1], records[..1]);
+        assert_eq!(kept[1..], records[2..]);
+        assert!(without_superseded_versions(&kept).is_none());
     }
 
     /// A store with no stamped head is returned whole, every version kept.

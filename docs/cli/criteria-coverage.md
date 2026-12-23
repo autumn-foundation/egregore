@@ -361,9 +361,9 @@ over `--data-dir`, as is the tombstoned-target flavour (a record written, then
 retracted); the latter is what the `--data-dir` parity fixture exercises.
 
 **Ordering limit.** Egregore writes graph JSONL with lexicographically **sorted**
-lines (`Graph::to_jsonl`, `eg export`), so over `--graph` the relative order of
-two physical writes of one record ID carries no information about which is
-current. This lane therefore never decides an outcome by position: when live
+lines (`Graph::to_jsonl`; only `eg export` keeps the write order of one ID), so
+over `--graph` the relative order of two physical writes of one record ID does
+not reliably say which is current. This lane therefore never decides an outcome by position: when live
 versions of a closing record disagree, the link resolves `ambiguous_versions` and
 the criterion is never reported `proven`. The owning `Task` is *mutable* (`open` → `closed_completed` → reopened), and it
 carries a **required RFC 3339 `transaction_time`**. So when every live version of

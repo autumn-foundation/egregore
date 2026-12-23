@@ -29,7 +29,7 @@ emits three fields in its summary envelope:
 | `union` | The union of all commit snapshots — no head anchoring. An edge or target removed at a later commit **still appears**. This is the by-design default for history-analysis lanes, and the opt-in (`--all-history`) view for the flipped code lanes. |
 | `windowed_union` | The union of the commit snapshots inside a `--max-commits` / `--commits-since` window that left older commits out (issue #628). `union` always means every commit. |
 | `commit_pinned` | A single commit's snapshot, selected by `--at <sha>` or `--as-of <instant>`. |
-| `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. |
+| `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. Over `--graph`, a version that a later line of the same ID replaces is left out (issue #713), as a store read leaves it out; `--all-history` lists it. |
 
 #### A window that leaves HEAD out
 
