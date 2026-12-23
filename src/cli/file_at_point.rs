@@ -5,6 +5,7 @@ pub(crate) fn query_file_via_daemon(
     path: &str,
     data_dir: &Path,
     repo: Option<&str>,
+    corpus: DaemonCorpus,
     format: OutputFormat,
     role: RoleFilter,
 ) -> Result<()> {
@@ -14,9 +15,13 @@ pub(crate) fn query_file_via_daemon(
     if let Some(repo) = repo {
         params["repo"] = serde_json::json!(repo);
     }
-    let result = client
+    if corpus == DaemonCorpus::AllHistory {
+        params["all_history"] = serde_json::json!(true);
+    }
+    let mut result = client
         .query_verb_raw("file_defines", &params, None)
         .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
+    corpus.check_and_stamp(&mut result, true)?;
     // Forward the daemon's repository-scope diagnostics (e.g.
     // `excluded_other_repositories`) to stderr so the daemon-routed CLI keeps
     // the same machine-readable contract as the local path (issue #67).

@@ -19,6 +19,7 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 
 use crate::{
+    daemon::{http_json, read_metadata},
     history_head_view::{Fixture, fixture, git},
     mcp_symbol_at::{RunningDaemon, start_daemon, start_daemon_with_env},
 };
@@ -79,6 +80,24 @@ impl Served {
             .unwrap_or_else(|e| panic!("{verb} {params}: {e:#}"))
     }
 
+    /// [`Self::verb`] with a row limit.
+    fn limited(&self, verb: &str, params: &Value, max_results: usize) -> Value {
+        let response = http_json(
+            &read_metadata(&self.data_dir),
+            "POST",
+            "/v1/query",
+            &json!({
+                "request_id": "limited",
+                "agent_id": "test",
+                "verb": verb,
+                "params": params,
+                "budget": { "max_results": max_results },
+            }),
+        );
+        let (_, body) = response.split_once("\r\n\r\n").expect("an HTTP body");
+        serde_json::from_str::<Value>(body).expect("JSON body")["result"].clone()
+    }
+
     /// `eg query <args>` against the store, through the daemon or locally.
     fn query(&self, args: &[&str], daemon: bool) -> (Option<i32>, String) {
         let mut full = vec!["query"];
@@ -118,6 +137,8 @@ fn row_facts(row: &Value) -> String {
         "span": row["span"],
         "status": row["status"],
         "deletion": row["deletion"],
+        "role": row["role"],
+        "cfg": row["cfg"],
     })
     .to_string()
 }
@@ -256,6 +277,155 @@ fn all_history_returns_every_commit_and_rejects_bad_requests() {
     assert!(format!("{pinned:#}").contains("as_of"), "{pinned:#}");
 }
 
+/// Rows of an NDJSON answer in print order: which version each one is, and
+/// the corpus it says it came from.
+fn disclosed_rows(stdout: &str) -> Vec<(String, Value, Value)> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row.get("record_id").is_some())
+        .map(|row| {
+            (
+                row_facts(&row),
+                row["corpus_mode"].clone(),
+                row["corpus_mode_source"].clone(),
+            )
+        })
+        .collect()
+}
+
+const PATHS: &[&str] = &["src/lib.rs", "src/shapes.rs", "src/old.rs", "src/none.rs"];
+
+/// Issue #712: `--daemon` dropped `--all-history` and `--at-head`, so a caller
+/// who asked for every version got HEAD, or "no match" for a deleted file.
+#[test]
+fn the_corpus_flags_answer_the_same_through_the_daemon() {
+    let served = serve(|_, _| {});
+    let lanes = SYMBOLS
+        .iter()
+        .map(|name| ["symbol", name])
+        .chain(PATHS.iter().map(|path| ["file", path]));
+    for [lane, handle] in lanes {
+        for flag in [None, Some("--at-head"), Some("--all-history")] {
+            let mut args = vec![lane, handle];
+            args.extend(flag);
+            let (code, local) = served.query(&args, false);
+            let (daemon_code, daemon) = served.query(&args, true);
+            assert_eq!(daemon_code, code, "{args:?}");
+            assert_eq!(disclosed_rows(&daemon), disclosed_rows(&local), "{args:?}");
+        }
+    }
+
+    let (code, old) = served.query(&["file", "src/old.rs", "--all-history"], true);
+    assert_eq!(code, Some(0), "history holds the deleted file");
+    let rows = disclosed_rows(&old);
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|(_, mode, _)| mode == "union"), "{old}");
+}
+
+#[test]
+fn all_history_never_shows_an_evicted_repository() {
+    let served = serve(|_, data_dir| {
+        let scan = eg(&["query", "symbol", "user", "--data-dir", utf8(data_dir)]);
+        let row: Value = serde_json::from_slice(&scan.stdout).expect("one row");
+        let repository = row["repository_id"].as_str().expect("an owner");
+        let evict = eg(&[
+            "forget-repo",
+            repository,
+            "--data-dir",
+            utf8(data_dir),
+            "--reason",
+            "test eviction",
+            "--transaction-time",
+            "2027-01-01T00:00:00Z",
+            "--confirm",
+        ]);
+        assert!(evict.status.success(), "forget-repo failed: {evict:?}");
+    });
+    for lane in [["symbol", "user"], ["file", "src/lib.rs"]] {
+        let args = [lane[0], lane[1], "--all-history"];
+        for daemon in [false, true] {
+            let (code, stdout) = served.query(&args, daemon);
+            assert_eq!(code, Some(2), "{args:?} daemon={daemon}: {stdout}");
+        }
+    }
+}
+
+#[test]
+fn contradicting_corpus_flags_are_refused_through_the_daemon() {
+    let served = serve(|_, _| {});
+    let head = served.commits().pop().expect("a head commit");
+    let combinations: &[&[&str]] = &[
+        &["--at-head", "--all-history"],
+        &["--all-history", "--at", &head],
+        &["--at-head", "--as-of", "2027-01-01T00:00:00Z"],
+    ];
+    for lane in [["symbol", "user"], ["file", "src/lib.rs"]] {
+        for flags in combinations {
+            let mut args = lane.to_vec();
+            args.extend(*flags);
+            let refused = answer(served.query(&args, true));
+            assert_eq!(
+                refused,
+                (Some(1), vec![json!("unsupported_combination")]),
+                "{args:?}"
+            );
+            assert_eq!(refused, answer(served.query(&args, false)), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn file_defines_all_history_validates_and_reports_what_a_limit_cut() {
+    let served = serve(|_, _| {});
+    for params in [
+        json!({ "repo_relative_path": "src/lib.rs", "all_history": true }),
+        json!({ "name": "user", "all_history": true }),
+    ] {
+        let verb = if params.get("name").is_some() {
+            "symbol_by_name"
+        } else {
+            "file_defines"
+        };
+        let whole = served.verb(verb, &params);
+        let total = whole["records"].as_array().expect("records").len();
+        assert_eq!(whole["page"]["total_matches"], json!(total), "{verb}");
+
+        let cut = served.limited(verb, &params, 1);
+        assert_eq!(cut["records"].as_array().map(Vec::len), Some(1), "{verb}");
+        assert_eq!(cut["page"]["total_matches"], json!(total), "{verb}");
+        assert_eq!(cut["page"]["applied_limit"], json!(1), "{verb}");
+    }
+
+    // A deleted match that the limit drops still counts.
+    let deleted = served.limited("symbol_by_name", &json!({ "name": "old::legacy" }), 0);
+    assert_eq!(deleted["page"]["returned"], json!(0), "{deleted}");
+    assert_eq!(deleted["page"]["total_matches"], json!(1), "{deleted}");
+
+    let path = "src/lib.rs";
+    let not_a_bool = served
+        .client
+        .query_verb_raw(
+            "file_defines",
+            &json!({ "repo_relative_path": path, "all_history": "yes" }),
+            None,
+        )
+        .expect_err("a string is not a flag");
+    assert!(
+        format!("{not_a_bool:#}").contains("all_history"),
+        "{not_a_bool:#}"
+    );
+    let pinned = served
+        .client
+        .query_verb_raw(
+            "file_defines",
+            &json!({ "repo_relative_path": path, "all_history": true }),
+            Some("2026-03-02T00:00:00Z"),
+        )
+        .expect_err("every commit and one instant contradict");
+    assert!(format!("{pinned:#}").contains("as_of"), "{pinned:#}");
+}
+
 #[test]
 fn past_commit_reads_match_the_local_lane() {
     let served = serve(|_, _| {});
@@ -383,6 +553,32 @@ fn a_symbol_retired_by_a_refresh_stays_searchable() {
     }
 }
 
+/// Issue #711: the rows had no `role`, so `--role production` dropped them all.
+#[test]
+fn a_role_scope_keeps_live_past_and_deleted_production_symbols() {
+    let served = serve(|_, _| {});
+    let commits = served.commits();
+    let first = commits.first().expect("a commit").as_str();
+    let lanes: [&[&str]; 5] = [
+        &["symbol", "user"],
+        &["symbol", "old::legacy"],
+        &["symbol", "user", "--at", first],
+        &["symbol", "user", "--as-of", "2030-01-01T00:00:00Z"],
+        &["file", "src/lib.rs"],
+    ];
+    for lane in lanes {
+        let scoped = |role: &str, daemon: bool| {
+            let (code, stdout) = served.query(&[lane, &["--role", role]].concat(), daemon);
+            (code, facts_of_lines(&stdout))
+        };
+        let production = scoped("production", true);
+        assert_eq!(production.0, Some(0), "{lane:?}");
+        assert!(!production.1.is_empty(), "{lane:?}");
+        assert_eq!(production, scoped("production", false), "{lane:?}");
+        assert_eq!(scoped("test", true), scoped("test", false), "{lane:?}");
+    }
+}
+
 /// After a refresh the store holds a symbol at its HEAD span and at its
 /// working-tree span. `locate` cites the second one only.
 #[test]
@@ -496,6 +692,11 @@ fn a_rebuild_that_outlasts_the_budget_is_a_query_timeout() {
         (
             "symbol_by_name",
             json!({ "name": "user", "all_history": true }),
+            None,
+        ),
+        (
+            "file_defines",
+            json!({ "repo_relative_path": "src/lib.rs", "all_history": true }),
             None,
         ),
         ("symbol_by_name", json!({ "name": "user" }), Some(&instant)),

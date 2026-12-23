@@ -19,6 +19,8 @@
 //!        an earlier refresh left (issue #676)
 //!   H11 — a bounded store behind `HEAD` reports `bounded_history` with the
 //!        remedy, and the remedy works (issue #676)
+//!   H12 — a deleted caller's `CALLS` edge stays retired across a later
+//!        `eg init`, which ingests the caller's commit again (issue #714)
 //!   W1 — `--watch` refreshes at start, on an edit and on a commit, one JSON
 //!        line each, and exits 0 at `--max-refreshes`
 //!   W2 — `--watch` outside a Git tree exits 2 `not_a_git_repository`
@@ -643,6 +645,84 @@ fn refresh_of_a_bounded_store_names_the_bound_and_the_remedy() {
         .arg(&data_dir)
         .assert()
         .success();
+}
+
+// ── H12 ───────────────────────────────────────────────────────────────────
+
+/// Whether `eg query unreferenced` lists `callee`, the only-called-from-`b.rs`
+/// function of [`a_deleted_callers_edge_stays_retired`].
+fn callee_is_unreferenced(repo: &Path, data_dir: &Path) -> bool {
+    let output = eg()
+        .current_dir(repo)
+        .args(["query", "unreferenced", "--data-dir"])
+        .arg(data_dir)
+        .output()
+        .expect("query runs");
+    String::from_utf8_lossy(&output.stdout).contains("callee")
+}
+
+/// Deletes the only caller of `callee`, retires it with `retire`, then edits
+/// the callee's file and runs `eg init` again.
+fn a_deleted_callers_edge_stays_retired(retire: impl Fn(&Path, &Path)) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write");
+    std::fs::write(repo.join("src/a.rs"), "pub fn callee() {}\n").expect("write");
+    std::fs::write(
+        repo.join("src/b.rs"),
+        "pub fn caller() { crate::a::callee() }\n",
+    )
+    .expect("write");
+    commit_file(&repo, "src/lib.rs", "pub mod a;\npub mod b;\n", "one");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    assert!(!callee_is_unreferenced(&repo, &data_dir));
+
+    std::fs::remove_file(repo.join("src/b.rs")).expect("remove");
+    commit_file(&repo, "src/lib.rs", "pub mod a;\n", "two");
+    retire(&repo, &data_dir);
+    assert!(callee_is_unreferenced(&repo, &data_dir));
+
+    // This init ingests commit one, and its CALLS edge, again.
+    std::fs::write(
+        repo.join("src/a.rs"),
+        "pub fn callee() {}\npub fn other() {}\n",
+    )
+    .expect("write");
+    init_store(&repo, &data_dir, &[]);
+    assert!(
+        callee_is_unreferenced(&repo, &data_dir),
+        "the deleted caller must not count as a reference again"
+    );
+
+    // A caller that really comes back counts again.
+    std::fs::write(
+        repo.join("src/b.rs"),
+        "pub fn caller() { crate::a::callee() }\n",
+    )
+    .expect("write");
+    commit_file(&repo, "src/lib.rs", "pub mod a;\npub mod b;\n", "three");
+    init_store(&repo, &data_dir, &[]);
+    assert!(!callee_is_unreferenced(&repo, &data_dir));
+}
+
+#[test]
+fn a_deleted_callers_edge_stays_retired_after_init_then_init() {
+    a_deleted_callers_edge_stays_retired(|repo, data_dir| init_store(repo, data_dir, &[]));
+}
+
+#[test]
+fn a_deleted_callers_edge_stays_retired_after_refresh_then_init() {
+    a_deleted_callers_edge_stays_retired(|repo, data_dir| {
+        refresh_json(repo, data_dir, &[]);
+    });
 }
 
 // ── W1 ────────────────────────────────────────────────────────────────────
