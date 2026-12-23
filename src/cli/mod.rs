@@ -2509,6 +2509,9 @@ pub(crate) enum QuerySubcommand {
     /// prioritization LEADS, never proof of breakage. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
     ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
+    ///
     /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
     /// flags; 2 no `SemanticDrift` record in scope.
     DriftReach {
@@ -2838,6 +2841,9 @@ pub(crate) enum QuerySubcommand {
         format: OutputFormat,
     },
     /// Find semantic drift nodes ranked by score descending.
+    ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
     Drift {
         /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
         #[arg(long)]
@@ -6788,6 +6794,11 @@ pub(crate) enum RepairCliAction {
         /// applies the provably-safe subset under `--confirm`.
         #[arg(long)]
         receipts: bool,
+        /// Find stored graph records that no longer decode, instead of runtime
+        /// metadata (issue #613). Lists them by default (read-only, from a
+        /// private copy); takes them out of the store under `--confirm`.
+        #[arg(long, conflicts_with_all = ["receipts", "quarantine"])]
+        records: bool,
         /// Output format: `json` (default, machine-readable) or `text`.
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
@@ -9830,6 +9841,13 @@ fn run_query(
     };
     select_history_read(read);
     let result = query_cmd(subcommand);
+    if let Err(error) = &result
+        && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()
+    {
+        println!("{}", refused.envelope());
+        eprintln!("{refused}");
+        std::process::exit(2);
+    }
     if let Err(error) = &result
         && let Some(over) = error.downcast_ref::<HistoryReadOverBudget>()
     {
