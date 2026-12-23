@@ -114,6 +114,44 @@ const IMPACT_LABELS: &[EdgeLabel] = &[
     EdgeLabel::Constructs,
 ];
 
+/// Labels whose inbound edges can put a lead, a diagnostic or a next hop in the
+/// answer. Containment is left out: it only names the containers of the seeds.
+pub const IMPACT_INBOUND_LABELS: &[EdgeLabel] = &[
+    EdgeLabel::Calls,
+    EdgeLabel::References,
+    EdgeLabel::Imports,
+    EdgeLabel::Implements,
+    EdgeLabel::Constructs,
+];
+
+/// The subset of [`IMPACT_INBOUND_LABELS`] whose source the traversal expands
+/// at the next hop.
+pub const IMPACT_INBOUND_WALK_LABELS: &[EdgeLabel] = &[
+    EdgeLabel::Calls,
+    EdgeLabel::References,
+    EdgeLabel::Implements,
+    EdgeLabel::Constructs,
+];
+
+/// Labels whose outbound edges put a lead in the answer; the traversal expands
+/// every one of their targets at the next hop.
+pub const IMPACT_OUTBOUND_LABELS: &[EdgeLabel] = &[EdgeLabel::Calls, EdgeLabel::Implements];
+
+/// The name an import path has to end in to name the symbol `symbol_name`.
+#[must_use]
+pub fn import_match_name(symbol_name: &str) -> &str {
+    last_path_segment(symbol_name)
+}
+
+/// Whether the import path `import_name` names any of `wanted` (each an
+/// [`import_match_name`]), by the rule the import leads use.
+#[must_use]
+pub fn import_names_any(import_name: &str, wanted: &BTreeSet<String>) -> bool {
+    imported_symbol_names(import_name)
+        .into_iter()
+        .any(|segment| wanted.contains(segment))
+}
+
 /// First resolved change-impact anchor whose node kind is **not** a code
 /// `Symbol` or `File`, if any.
 ///

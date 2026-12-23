@@ -127,6 +127,27 @@ pub enum Selector {
     /// record defines contributes nothing, so the lane still reports
     /// `missing_target`. Pair it with the handle's own closure in the same way.
     Callees(String),
+    /// The `depth`-hop neighbourhood `query change-impact` reports for a handle
+    /// (a `codegraph:` record ID, else every `File` with that path and every
+    /// `Symbol` with that name). It holds:
+    ///
+    /// - the seeds: the named nodes, plus every symbol and module a named file
+    ///   contains;
+    /// - each seed's containment chain up to its repository, which decides the
+    ///   seed's owner and names its container;
+    /// - for each node within `depth` hops, the edges the lane reports from it
+    ///   and the node at their other end;
+    /// - every `Import` that names a seed, with its importers.
+    ///
+    /// Unlike the reach selectors it resolves its handle completely: no other
+    /// selector has to accompany it, except `ByKind("Repository")`, which every
+    /// indexed load adds.
+    Impact {
+        /// The handle to resolve.
+        handle: String,
+        /// Hops to walk from the seeds.
+        depth: usize,
+    },
 }
 
 /// Which way a reach walk follows an edge (see [`Selector::Callers`] and
@@ -1137,6 +1158,7 @@ fn closure_offsets_in<V: IndexView>(view: &V, selector: &Selector) -> Option<Vec
         }
         Selector::Callers(handle) => walk.reach(handle, Reach::Inbound),
         Selector::Callees(handle) => walk.reach(handle, Reach::Outbound),
+        Selector::Impact { handle, depth } => walk.impact(handle, *depth),
     }
     Some(walk.offsets.into_iter().collect())
 }
@@ -1270,6 +1292,218 @@ impl<V: IndexView> Closure<'_, V> {
                 self.add_id_versions(edge_id);
                 if !walked.contains(far) {
                     stack.push(far.clone());
+                }
+            }
+        }
+    }
+
+    /// `true` when any version of the node `id` has a kind `wanted` accepts.
+    fn has_kind(&self, id: &str, wanted: impl Fn(NodeKind) -> bool) -> bool {
+        self.view
+            .postings(Table::ById, id)
+            .into_iter()
+            .filter_map(|offset| self.view.record_at(offset))
+            .any(|record| matches!(&*record, GraphRecord::Node { kind, .. } if wanted(*kind)))
+    }
+
+    /// Hydrates the neighbourhood of [`Selector::Impact`].
+    fn impact(&mut self, handle: &str, depth: usize) {
+        let seeds = self.impact_seeds(handle);
+        let mut owned: BTreeSet<String> = BTreeSet::new();
+        for id in &seeds {
+            self.add_id_versions(id);
+            self.climb_containers(id, &mut owned);
+        }
+        // The lane reports nothing at all for zero hops.
+        if depth == 0 {
+            return;
+        }
+        let mut walked: BTreeSet<String> = BTreeSet::new();
+        let mut frontier = seeds.clone();
+        for _ in 0..depth {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next: BTreeSet<String> = BTreeSet::new();
+            for node in frontier {
+                if walked.insert(node.clone()) {
+                    self.impact_hop(&node, &mut next);
+                }
+            }
+            frontier = next;
+        }
+        self.impact_imports(&seeds);
+    }
+
+    /// The nodes the change-impact traversal starts from. Liveness is left to
+    /// the lane: a tombstoned node is a seed here, so its tombstone is read.
+    fn impact_seeds(&mut self, handle: &str) -> BTreeSet<String> {
+        let mut seeds: BTreeSet<String> = if handle.starts_with("codegraph:") {
+            BTreeSet::from([handle.to_owned()])
+        } else {
+            let named = self.ids_at(Table::Name, handle).into_iter();
+            let at_path = self.ids_at(Table::Path, handle).into_iter();
+            named
+                .filter(|id| self.has_kind(id, |kind| kind == NodeKind::Symbol))
+                .chain(at_path.filter(|id| self.has_kind(id, |kind| kind == NodeKind::File)))
+                .collect()
+        };
+        // A file stands for everything it contains; a symbol only for itself.
+        let mut containers: Vec<String> = seeds
+            .iter()
+            .filter(|id| self.has_kind(id, |kind| kind == NodeKind::File))
+            .cloned()
+            .collect();
+        while let Some(container) = containers.pop() {
+            for edge_offset in self.view.postings(Table::Adjacency, &container) {
+                let record = self.view.record_at(edge_offset);
+                let Some(GraphRecord::Edge {
+                    id: edge_id,
+                    label: EdgeLabel::Defines | EdgeLabel::Contains,
+                    source,
+                    target,
+                    ..
+                }) = record.as_deref()
+                else {
+                    continue;
+                };
+                if *source != container
+                    || !self.has_kind(target, |kind| {
+                        matches!(kind, NodeKind::Symbol | NodeKind::Module)
+                    })
+                {
+                    continue;
+                }
+                self.add_id_versions(edge_id);
+                if seeds.insert(target.clone()) {
+                    containers.push(target.clone());
+                }
+            }
+        }
+        seeds
+    }
+
+    /// Adds every `DEFINES`/`CONTAINS` chain from `id` up to a repository, the
+    /// topology `RepositoryIndex` attributes ownership by. Unlike
+    /// [`climb_ancestry`](Self::climb_ancestry) it adds no sibling edges.
+    /// Nothing contains a `Repository`, so the climb ends there and never
+    /// reads the edges to all its files.
+    fn climb_containers(&mut self, id: &str, climbed: &mut BTreeSet<String>) {
+        let mut stack = vec![id.to_owned()];
+        while let Some(node) = stack.pop() {
+            if climbed.contains(&node) || self.has_kind(&node, |kind| kind == NodeKind::Repository)
+            {
+                continue;
+            }
+            for edge_offset in self.view.postings(Table::Adjacency, &node) {
+                let record = self.view.record_at(edge_offset);
+                let Some(GraphRecord::Edge {
+                    id: edge_id,
+                    label: EdgeLabel::Defines | EdgeLabel::Contains,
+                    source,
+                    target,
+                    ..
+                }) = record.as_deref()
+                else {
+                    continue;
+                };
+                if *target == node {
+                    self.add_id_versions(edge_id);
+                    self.add_id_versions(source);
+                    stack.push(source.clone());
+                }
+            }
+            climbed.insert(node);
+        }
+    }
+
+    /// Adds the edges change-impact reports from `node` with their far ends,
+    /// and puts the far ends it expands in `next`.
+    fn impact_hop(&mut self, node: &str, next: &mut BTreeSet<String>) {
+        use crate::query::{
+            IMPACT_INBOUND_LABELS, IMPACT_INBOUND_WALK_LABELS, IMPACT_OUTBOUND_LABELS,
+        };
+
+        for edge_offset in self.view.postings(Table::Adjacency, node) {
+            let record = self.view.record_at(edge_offset);
+            let Some(GraphRecord::Edge {
+                id: edge_id,
+                label,
+                source,
+                target,
+                ..
+            }) = record.as_deref()
+            else {
+                continue;
+            };
+            let (far, expands) = if target == node && IMPACT_INBOUND_LABELS.contains(label) {
+                (source, IMPACT_INBOUND_WALK_LABELS.contains(label))
+            } else if source == node && IMPACT_OUTBOUND_LABELS.contains(label) {
+                (target, true)
+            } else {
+                continue;
+            };
+            self.add_id_versions(edge_id);
+            self.add_id_versions(far);
+            if expands
+                && self.has_kind(far, |kind| {
+                    matches!(kind, NodeKind::Symbol | NodeKind::Module)
+                })
+            {
+                next.insert(far.clone());
+            }
+        }
+    }
+
+    /// Adds every `Import` whose path names one of the `seeds`, with its
+    /// `IMPORTS` edges and their sources. No edge joins an import to the symbol
+    /// it names, so this reads every `Import` node of the graph once.
+    fn impact_imports(&mut self, seeds: &BTreeSet<String>) {
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for id in seeds {
+            for offset in self.view.postings(Table::ById, id) {
+                if let Some(GraphRecord::Node {
+                    kind: NodeKind::Symbol,
+                    name: Some(name),
+                    ..
+                }) = self.view.record_at(offset).as_deref()
+                {
+                    wanted.insert(crate::query::import_match_name(name).to_owned());
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let mut imports: BTreeSet<String> = BTreeSet::new();
+        for offset in self
+            .view
+            .postings(Table::Kind, node_kind_key(NodeKind::Import))
+        {
+            if let Some(GraphRecord::Node {
+                id,
+                name: Some(name),
+                ..
+            }) = self.view.record_at(offset).as_deref()
+                && crate::query::import_names_any(name, &wanted)
+            {
+                imports.insert(id.clone());
+            }
+        }
+        for import in imports {
+            self.add_id_versions(&import);
+            for edge_offset in self.view.postings(Table::Adjacency, &import) {
+                if let Some(GraphRecord::Edge {
+                    id: edge_id,
+                    label: EdgeLabel::Imports,
+                    source,
+                    target,
+                    ..
+                }) = self.view.record_at(edge_offset).as_deref()
+                    && *target == import
+                {
+                    self.add_id_versions(edge_id);
+                    self.add_id_versions(source);
                 }
             }
         }
@@ -2509,6 +2743,197 @@ mod tests {
         assert!(compared > 10_000, "compared {compared}");
         assert!(unresolved > 1_000, "unresolved {unresolved}");
         assert!(truncated > 100, "truncated {truncated}");
+    }
+
+    /// Adds what change-impact reads beyond [`random_call_graph`]: two
+    /// repositories, files that contain symbols and modules, a module that
+    /// contains symbols, `use` imports that name the model's symbols, and the
+    /// `CONSTRUCTS`/`IMPORTS`/`DEFINES` labels.
+    fn push_impact_topology(graph: &mut Graph, rng: &mut Rng, ids: &[String]) {
+        let mut owners: Vec<String> = Vec::new();
+        for repo in ["r0", "r1"] {
+            let repo_id = stable_id(&["node", "Repository", repo]);
+            graph.push(GraphRecord::node(
+                repo_id.clone(),
+                NodeKind::Repository,
+                None,
+                None,
+                Some(repo.to_owned()),
+                format!("Repository {repo}"),
+            ));
+            // The same path in both repositories, so a path can be ambiguous.
+            for path in ["src/f.rs", &format!("src/{repo}.rs")] {
+                if rng.below(3) == 0 {
+                    continue;
+                }
+                let file = stable_id(&["node", "File", repo, path]);
+                let module = stable_id(&["node", "Module", repo, path]);
+                for (id, kind, name) in [
+                    (&file, NodeKind::File, path),
+                    (&module, NodeKind::Module, "m"),
+                ] {
+                    graph.push(GraphRecord::syntax_node(
+                        id.clone(),
+                        kind,
+                        path.to_owned(),
+                        span(1, 90),
+                        name.to_owned(),
+                        "rust",
+                        "owner".to_owned(),
+                    ));
+                }
+                for (from, to) in [(&repo_id, &file), (&file, &module)] {
+                    graph.push(GraphRecord::edge(
+                        EdgeLabel::Contains,
+                        from.clone(),
+                        to.clone(),
+                        None,
+                        "contains".to_owned(),
+                    ));
+                }
+                owners.extend([file, module]);
+            }
+        }
+        if owners.is_empty() {
+            return;
+        }
+        let mut imports: Vec<String> = Vec::new();
+        for path in ["x::a", "x::{b, c as d}", "a", "x::*", "y::unrelated"] {
+            if rng.below(2) == 0 {
+                continue;
+            }
+            let import = stable_id(&["node", "Import", path]);
+            graph.push(GraphRecord::syntax_node(
+                import.clone(),
+                NodeKind::Import,
+                "src/f.rs".to_owned(),
+                span(1, 1),
+                path.to_owned(),
+                "rust",
+                "use".to_owned(),
+            ));
+            imports.push(import);
+        }
+        for _ in 0..4 + rng.below(12) {
+            let owner = owners[rng.below(owners.len())].clone();
+            let symbol = ids[rng.below(ids.len())].clone();
+            let other = ids[rng.below(ids.len())].clone();
+            let (label, source, target) = match rng.below(8) {
+                0..=2 => (EdgeLabel::Defines, owner, symbol),
+                3 => (EdgeLabel::Constructs, other, symbol),
+                4 => (EdgeLabel::Imports, owner, symbol),
+                5 => (EdgeLabel::Calls, owner, symbol),
+                _ if imports.is_empty() => (EdgeLabel::References, owner, symbol),
+                6 => (
+                    EdgeLabel::Imports,
+                    owner,
+                    imports[rng.below(imports.len())].clone(),
+                ),
+                _ => (
+                    EdgeLabel::Imports,
+                    symbol,
+                    imports[rng.below(imports.len())].clone(),
+                ),
+            };
+            let edge = GraphRecord::edge(label, source, target, None, "edge".to_owned());
+            if rng.below(8) == 0 {
+                graph.push(GraphRecord::Tombstone {
+                    id: stable_id(&["tomb", edge.id()]),
+                    schema_version: 1,
+                    deleted_id: edge.id().to_owned(),
+                    summary: "retracted".to_owned(),
+                    producer: None,
+                });
+                if rng.below(2) == 0 {
+                    graph.push(edge);
+                }
+            } else {
+                graph.push(edge);
+            }
+        }
+    }
+
+    /// The change-impact answer over `records` as a comparable string, or
+    /// `None` when the handle resolves to no target (the loader then reads the
+    /// whole graph).
+    fn impact_answer(records: &[GraphRecord], handle: &str, depth: usize) -> Option<String> {
+        let repos = crate::query::RepositoryIndex::build(records);
+        let target = crate::query::resolve_failure_handle(records, handle, &repos, None)
+            .ok()
+            .filter(|target| !target.is_empty())?;
+        let context = crate::query::change_impact_context(records, &target, depth, &repos, None);
+        Some(format!("{target:?} {context:?}"))
+    }
+
+    /// The `Impact` closure carries every record `query change-impact` reads:
+    /// over 400 random append-only graphs, every symbol ID, symbol name and
+    /// file path and every depth from 0 to 3, the closure resolves the handle
+    /// exactly when the whole graph does, and then gives the same answer.
+    #[test]
+    fn impact_closure_answers_change_impact_like_the_whole_graph() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for _ in 0..400 {
+            let (mut graph, ids) = random_call_graph(&mut rng);
+            push_impact_topology(&mut graph, &mut rng, &ids);
+            let text = jsonl(&graph);
+            let index = GraphIndex::build_from_bytes(text.as_bytes()).expect("build");
+            let whole = cold_records(&text).expect("cold");
+            let handles = ids.iter().map(String::as_str).chain([
+                "a",
+                "b",
+                "c",
+                "src/f.rs",
+                "src/r0.rs",
+                "nothing",
+            ]);
+            for handle in handles {
+                for depth in 0..=3 {
+                    let mut offsets: BTreeSet<u64> = BTreeSet::new();
+                    for selector in [
+                        Selector::Impact {
+                            handle: handle.to_owned(),
+                            depth,
+                        },
+                        Selector::ByKind("Repository".to_owned()),
+                    ] {
+                        offsets.extend(
+                            index
+                                .closure_offsets(&selector, text.as_bytes())
+                                .expect("offsets"),
+                        );
+                    }
+                    let read: Vec<GraphRecord> = offsets
+                        .into_iter()
+                        .filter_map(|o| read_record_at(text.as_bytes(), o))
+                        .collect();
+                    let want = impact_answer(&whole, handle, depth);
+                    assert_eq!(
+                        impact_answer(&read, handle, depth),
+                        want,
+                        "{handle} depth {depth}"
+                    );
+                    let Some(want) = want else {
+                        *seen.entry("unresolved handle").or_default() += 1;
+                        continue;
+                    };
+                    for shape in [
+                        "kind: File",
+                        "relation: \"IMPORTS\"",
+                        "relation: \"CONSTRUCTS\"",
+                        "relation: \"IMPLEMENTS\"",
+                        "relation: \"DEFINES\"",
+                        "unresolved_edge_target",
+                        "hop: 3",
+                    ] {
+                        *seen.entry(shape).or_default() += usize::from(want.contains(shape));
+                    }
+                }
+            }
+        }
+        // The corpus reaches the shapes the closure has to preserve.
+        assert_eq!(seen.len(), 8, "{seen:?}");
+        assert!(seen.values().all(|count| *count > 50), "{seen:?}");
     }
 
     /// The closure grows with the inbound reach, not with the graph: a caller

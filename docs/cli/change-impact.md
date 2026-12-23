@@ -20,6 +20,12 @@ eg query change-impact <HANDLE> --data-dir <DIR>  [--repo <SELECTOR>] [--depth N
 Reads from either a JSONL file (`--graph`) or an embedded AletheiaDB store
 (`--data-dir`).
 
+Over a plain `eg scan` graph with its [`<graph>.idx` sidecar](index.md), an
+unscoped query decodes only the neighbourhood it reports, the containment chain
+of each seed, and the graph's `Import` nodes. The answer is byte-identical to
+the whole-file scan, which every other case uses: `--repo`, a history graph, a
+missing or stale index, and a handle that resolves to no target.
+
 ## Handle resolution
 
 `<HANDLE>` accepts these handle types, tried in order:

@@ -11664,7 +11664,15 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             format: _format,
             max_records,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Sidecar-index fast path (issue #447) for the unscoped query, as
+            // `query transitive-callers` takes it; `--repo` needs global
+            // topology and stays cold.
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) if repo.is_none() => {
+                    load_change_impact_records_from_jsonl(graph_path, &handle, depth)?
+                }
+                (graph, data_dir) => load_query_records(graph, data_dir)?,
+            };
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_change_impact_cmd(

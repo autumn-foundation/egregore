@@ -705,6 +705,29 @@ pub(crate) fn load_transitive_callees_records_from_jsonl(
     load_reach_records_from_jsonl(graph, handle, Selector::Callees(handle.to_owned()))
 }
 
+/// Loads the records `eg query change-impact <handle> --graph` needs on the
+/// plain current-state, unscoped path.
+///
+/// Through a valid sidecar index this hydrates the `depth`-hop neighbourhood
+/// the lane reports ([`Selector::Impact`](crate::graph_index::Selector::Impact)),
+/// so the read grows with the answer and with the graph's `Import` nodes, which
+/// the lane matches by name. The read is kept only when it resolves the handle
+/// to a target; see [`load_transitive_callers_records_from_jsonl`] for the
+/// outcomes that read the whole file instead.
+pub(crate) fn load_change_impact_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+    depth: usize,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::Selector;
+
+    let impact = Selector::Impact {
+        handle: handle.to_owned(),
+        depth,
+    };
+    load_resolved_records_from_jsonl(graph, handle, &[impact])
+}
+
 /// The targeted read behind the reach lanes: `reach` plus what
 /// `resolve_failure_handle` needs to resolve `handle` as the whole graph does.
 /// See [`load_transitive_callers_records_from_jsonl`] for the outcomes that
@@ -716,6 +739,21 @@ fn load_reach_records_from_jsonl(
 ) -> Result<Vec<GraphRecord>> {
     use crate::graph_index::Selector;
 
+    let selectors = [
+        super::symbol_handle_selector(handle),
+        Selector::ByPath(handle.to_owned()),
+        reach,
+    ];
+    load_resolved_records_from_jsonl(graph, handle, &selectors)
+}
+
+/// Reads the closure of `selectors`, and the whole file instead when `handle`
+/// is task-shaped or the closure does not resolve it to a target.
+fn load_resolved_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+    selectors: &[crate::graph_index::Selector],
+) -> Result<Vec<GraphRecord>> {
     let task_shaped = handle.starts_with("project:")
         || !matches!(
             crate::query::resolve_task_ids(&[], handle),
@@ -724,12 +762,7 @@ fn load_reach_records_from_jsonl(
     if task_shaped {
         return load_records_from_jsonl(graph);
     }
-    let selectors = [
-        super::symbol_handle_selector(handle),
-        Selector::ByPath(handle.to_owned()),
-        reach,
-    ];
-    let records = load_records_from_jsonl_selected_many(graph, &selectors)?;
+    let records = load_records_from_jsonl_selected_many(graph, selectors)?;
     let index = crate::query::RepositoryIndex::build(&records);
     match crate::query::resolve_failure_handle(&records, handle, &index, None) {
         Ok(target) if !target.is_empty() => Ok(records),
@@ -1437,6 +1470,37 @@ mod transitive_callers_read_tests {
         }
         std::fs::remove_file(index_path_for(&path)).expect("drop index");
         let records = load_transitive_callees_records_from_jsonl(&path, "top").expect("cold read");
+        assert_eq!(records.len(), total);
+    }
+
+    #[test]
+    fn change_impact_indexed_read_hydrates_only_the_neighbourhood() {
+        let (_dir, path, total) = indexed_graph();
+        let read = |handle: &str, depth: usize| {
+            load_change_impact_records_from_jsonl(&path, handle, depth).expect("targeted read")
+        };
+        // One hop from `leaf`: the repository node, two symbols, one edge.
+        let records = read("leaf", 1);
+        assert_eq!(records.len(), 4, "read {} of {total}", records.len());
+        assert_eq!(names(&records), ["leaf", "mid"]);
+        // The next hop adds `top` and its edge, and nothing is left to add.
+        assert_eq!(names(&read("leaf", 2)), ["leaf", "mid", "top"]);
+        assert_eq!(read("leaf", usize::MAX), read("leaf", 2));
+        // `mid` is reported from both sides.
+        assert_eq!(names(&read("mid", 1)), ["leaf", "mid", "top"]);
+        // Zero hops read the anchor alone.
+        assert_eq!(names(&read("leaf", 0)), ["leaf"]);
+    }
+
+    #[test]
+    fn change_impact_miss_task_handle_and_absent_index_read_the_whole_graph() {
+        let (_dir, path, total) = indexed_graph();
+        for handle in ["no_such_symbol", "owner/repo#12", "t.jsonl:1", "r"] {
+            let records = load_change_impact_records_from_jsonl(&path, handle, 1).expect("cold");
+            assert_eq!(records.len(), total, "{handle} reads the whole graph");
+        }
+        std::fs::remove_file(index_path_for(&path)).expect("drop index");
+        let records = load_change_impact_records_from_jsonl(&path, "leaf", 1).expect("cold read");
         assert_eq!(records.len(), total);
     }
 
