@@ -694,8 +694,52 @@ its name when that name is unique in the crate, else not at all; an unknown crat
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
 are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` is now 38. A re-scan re-labels every edge.
+facts did, so `CACHE_SCHEMA_VERSION` became 38. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
+
+### Calls inside macro arguments are call sites (#709)
+
+Tree-sitter leaves a macro's arguments as a token tree, so a call there used to
+reach the graph only through the same-file textual pass: no `resolution`, no
+callee in another file, and no edge at all when the same body also called a local
+binding of that name (`assert!(self.walk()); let walk = || false; walk();`).
+
+The extractor now reads each call from the tokens and records the same call fact as
+for a call outside a macro: `name(…)`, `path::name(…)`, `self.name(…)`,
+`receiver.name(…)`, each with an optional turbofish, at any nesting. The resolver
+therefore labels these edges `resolved`, `ambiguous` or `unresolved` by the rules
+above, across files, and a `resolved` edge cites the call's own span. Names that
+the macro's tokens bind (closure parameters, `let`, `if let`, `for`, match arms,
+`select!` branches, `matches!` guards, a declared `fn`) are local bindings in their
+own scope, so a call of one is `unresolved`. Attributes, macro names, constructors
+and mentions without an argument list are not calls.
+
+Measured on eight crates from crates.io (2026-12-23; before = trunk `86fd0ac`),
+over calls whose caller and callee rust-analyzer 1.95.0 judged:
+
+| Crate | `resolved` edges, before → after | confirmed by rust-analyzer | true calls with any edge |
+| --- | --- | --- | --- |
+| regex-automata 0.4.19 | 1723 → 1839 | 1723 → 1825 | 3838 → 3913 of 4524 |
+| clap_builder 4.6.0 | 828 → 958 | 820 → 863 | 1613 → 1641 of 1817 |
+| h2 0.4.21 | 535 → 599 | 535 → 599 | 1585 → 1649 of 1780 |
+| indexmap 2.14.0 | 565 → 621 | 565 → 621 | 1033 → 1183 of 1240 |
+| http 1.4.0 | 347 → 385 | 347 → 385 | 580 → 626 of 793 |
+| aho-corasick 1.1.4 | 312 → 337 | 298 → 298 | 581 of 730, unchanged |
+| bytes 1.11.1 | 237 → 246 | 231 → 231 | 433 of 600, unchanged |
+| hyper 1.13.1 | 25 → 26 | 25 → 26 | 44 of 63, unchanged |
+
+The new `resolved` edges without confirmation are calls for which rust-analyzer's
+index holds no reference to that function on that line, right or wrong. Each was read
+by hand and none was wrong. No edge that was `resolved` before changed.
+
+Honest limits: a macro is not expanded, so calls in its body are invisible, and
+tokens that only look like a call (`name (…)` in a macro's own syntax) are read as
+one; a `use` or a typed `let` inside a macro's arguments is not read. A method call
+on a receiver of unproven type links every same-named method here too, so a
+repository whose tests assert on common method names gets more `ambiguous` edges:
+Egregore's own graph grew from 724k to 861k records, almost all of them. No record
+shape changed, so `SCHEMA_VERSION` is unchanged; the cached call facts did, so
+`CACHE_SCHEMA_VERSION` is now 41. Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -710,8 +754,8 @@ prev-sibling attribute walk with Tree-sitter node walking (never regex),
 route-registration macro in the closed set (`routes![handler_a, handler_b]`,
 the Rocket/autumn shape) emits one new `REGISTERS_ROUTE` edge from the Symbol
 owning the invocation to each registered handler `Symbol`: the bare handler
-identifiers are pulled from the macro's token tree (all other macro token trees
-stay unwalked) and resolved repo-wide through the CALLS `DefinitionIndex`
+identifiers are pulled from the macro's token tree (other macros'
+token trees are read for calls only, #709) and resolved repo-wide through the CALLS `DefinitionIndex`
 (free-function pool + #440 crate-root confinement), bound ONLY on a UNIQUE
 resolution — 0 or ≥2 candidates mint NOTHING (no edge, no diagnostic), the
 no-wrong-edge doctrine. `REGISTERS_ROUTE` is code-graph topology (excluded from

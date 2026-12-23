@@ -1,6 +1,6 @@
 #![allow(missing_docs)]
 //! A `resolved` CALLS edge points at the callee rustc picks, not at another
-//! symbol that shares its name (issues #667 and #656).
+//! symbol that shares its name (issues #667, #656 and #709).
 //!
 //! Each fixture is one class of wrong edge measured against rust-analyzer on
 //! regex, http, bytes and clap: a same-named type in another module, a
@@ -8,7 +8,7 @@
 //! an import alias. Every wrong case is paired with the nearest correct call,
 //! so dropping edges wholesale cannot pass.
 
-use std::{fs, process::Command};
+use std::{fmt::Write as _, fs, process::Command};
 
 use aletheia_egregore::scan_repository_at_with_override;
 use serde_json::Value;
@@ -278,7 +278,7 @@ fn call_of_a_local_binding_inside_a_macro_has_no_edge() {
     )]);
     assert_eq!(scan.call("checked", "walk"), None);
     assert!(scan.has_unresolved_call("checked"));
-    assert_eq!(scan.call("real", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("real", "walk"), Some("resolved"));
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn macro_call_of_a_function_survives_a_local_of_the_same_name() {
         "src/lib.rs",
         "pub fn walk() -> i32 {\n    1\n}\n\npub fn run() {\n    assert_eq!(walk(), 1);\n    {\n        let walk = || 2;\n        walk();\n    }\n}\n\npub fn labeled() {\n    assert_eq!(walk(), 1);\n    walk();\n    {\n        let walk = || 2;\n        walk();\n    }\n}\n",
     )]);
-    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("run", "walk"), Some("resolved"));
     assert_eq!(scan.call("labeled", "walk"), Some("resolved"));
 }
 
@@ -300,7 +300,8 @@ fn qualified_macro_call_survives_a_local_of_the_same_name() {
         ),
         ("src/m.rs", "pub fn walk() -> bool {\n    true\n}\n"),
     ]);
-    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    // Two functions are named `walk`, as for the same call outside a macro.
+    assert_eq!(scan.call("run", "walk"), Some("ambiguous"));
     assert_eq!(scan.call("elsewhere", "walk"), None);
 }
 
@@ -313,7 +314,7 @@ fn macro_call_survives_an_import_from_another_file() {
         ),
         ("src/other.rs", "pub fn walk() -> bool {\n    true\n}\n"),
     ]);
-    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("run", "walk"), Some("ambiguous"));
     assert_eq!(scan.call("run", "other::walk"), Some("resolved"));
 }
 
@@ -323,7 +324,7 @@ fn macro_call_of_a_function_survives_an_external_import_of_the_same_name() {
         "src/lib.rs",
         "pub fn swap() -> bool {\n    true\n}\n\npub fn run() {\n    assert!(swap());\n    {\n        use std::mem::swap;\n        swap(&mut 1, &mut 2);\n    }\n}\n\npub fn external() {\n    use std::mem::swap;\n    assert_eq!(swap(&mut 1, &mut 2), ());\n    swap(&mut 1, &mut 2);\n}\n",
     )]);
-    assert_eq!(scan.call("run", "swap"), Some("unlabeled"));
+    assert_eq!(scan.call("run", "swap"), Some("resolved"));
     assert_eq!(scan.call("external", "swap"), None);
 }
 
@@ -609,4 +610,247 @@ fn transitive_callers_skip_callers_of_a_same_named_closure() {
     let text = String::from_utf8_lossy(&answer.stdout);
     assert!(text.contains("a::real"), "{text}");
     assert!(!text.contains("b::run"), "{text}");
+}
+
+/// Scans one function per `(name, body)` in module `b`, which imports the
+/// function `a::walk`.
+fn scan_callers_of_walk<'a>(callers: impl Iterator<Item = (&'a str, &'a str)>) -> Scan {
+    let mut module = "use crate::a::walk;\n\n".to_owned();
+    for (name, body) in callers {
+        writeln!(module, "pub fn {name}() {{\n    {body}\n}}\n").expect("write to a string");
+    }
+    scan(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", "pub fn walk() -> bool {\n    true\n}\n"),
+        ("src/b.rs", &module),
+    ])
+}
+
+/// Two unrelated types with a `walk`, so a method name alone decides nothing.
+const TWO_WALKERS: &str = "pub struct S;\npub struct Other;\n\nimpl Other {\n    pub fn walk(&self) -> bool {\n        false\n    }\n}\n\nimpl S {\n    pub fn walk(&self) -> bool {\n        true\n    }\n";
+
+#[test]
+fn macro_method_call_survives_a_local_of_the_same_name() {
+    // The issue's own example, with the calls also in the other order.
+    let scan = scan(&[(
+        "src/lib.rs",
+        &format!(
+            "{TWO_WALKERS}\n    pub fn run(&self) {{\n        assert!(self.walk());\n        let walk = || false;\n        walk();\n    }}\n\n    pub fn reversed(&self) {{\n        let walk = || false;\n        walk();\n        assert!(self.walk());\n    }}\n\n    pub fn local_only(&self) {{\n        let walk = || false;\n        assert!(walk());\n    }}\n}}\n"
+        ),
+    )]);
+    for caller in ["S::run", "S::reversed"] {
+        assert_eq!(scan.call(caller, "S::walk"), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(caller, "Other::walk"), None, "{caller}");
+        assert!(scan.has_unresolved_call(caller), "{caller}");
+    }
+    assert_eq!(scan.call("S::local_only", "S::walk"), None);
+    assert!(scan.has_unresolved_call("S::local_only"));
+}
+
+#[test]
+fn macro_method_call_is_labeled_by_what_its_receiver_proves() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        &format!(
+            "{TWO_WALKERS}}}\n\npub fn typed(s: &S) {{\n    let walk = || false;\n    assert!(s.walk() && walk());\n}}\n\npub fn untyped() {{\n    let walk = || false;\n    let s = make();\n    assert!(s.walk() || walk());\n}}\n\npub fn rebound(s: &S, all: Vec<Other>) {{\n    let walk = || false;\n    assert!(walk() && all.iter().all(|s| s.walk()));\n}}\n\npub fn field(s: &Pair) {{\n    let walk = || false;\n    assert!(walk() && s.s.walk());\n}}\n"
+        ),
+    )]);
+    assert_eq!(scan.call("typed", "S::walk"), Some("resolved"));
+    assert_eq!(scan.call("typed", "Other::walk"), None);
+    for caller in ["untyped", "rebound", "field"] {
+        for callee in ["S::walk", "Other::walk"] {
+            assert_eq!(
+                scan.call(caller, callee),
+                Some("ambiguous"),
+                "{caller} -> {callee}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_call_form_in_a_macro_reaches_its_callee_in_another_file() {
+    let calls = [
+        ("bare", "assert!(walk());"),
+        ("turbofish", "assert!(walk::<Vec<Vec<u8>>>());"),
+        ("path", "assert!(crate::a::walk());"),
+        ("nested", "assert_eq!(vec![Some(walk())], [None]);"),
+        ("inner_macro", "println!(\"{}\", format!(\"{}\", walk()));"),
+        ("braces", "tokio::select! { x = other() => { walk(); } }"),
+        ("comment", "assert!(walk /* c */ ());"),
+        ("named_argument", "println!(\"{walk}\", walk = walk());"),
+        ("negated", "assert!(!walk());"),
+        ("range", "assert!((0..walk()).any(|n| n));"),
+    ];
+    let scan = scan_callers_of_walk(calls.iter().map(|(name, body)| (*name, *body)));
+    for (name, call) in calls {
+        assert_eq!(
+            scan.call(&format!("b::{name}"), "a::walk"),
+            Some("resolved"),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn macro_tokens_that_call_no_function_make_no_call() {
+    let bodies = [
+        ("macro_name", "println!(\"{}\", walk!(1));"),
+        ("field", "assert!(s.walk);"),
+        ("value", "assert!(run(walk));"),
+        ("attribute", "items! { #[walk(a)] struct A; }"),
+        ("text", "println!(\"walk()\"); /* walk() */"),
+        ("comparison", "assert!(walk > (1));"),
+    ];
+    let scan = scan_callers_of_walk(bodies.iter().map(|(name, body)| (*name, *body)));
+    for (name, body) in bodies {
+        assert_eq!(scan.call(&format!("b::{name}"), "a::walk"), None, "{body}");
+    }
+}
+
+/// Bodies that bind `walk` inside a macro, and whether their call of `walk`
+/// still names the function `a::walk`.
+const MACRO_BINDINGS: &[(&str, &str, bool)] = &[
+    ("closure", "assert!(run(|walk| walk()));", false),
+    (
+        "typed_closure",
+        "assert!(run(|n: u8, walk: F| walk()));",
+        false,
+    ),
+    (
+        "block_closure",
+        "assert!(run(|walk| -> bool { walk() }));",
+        false,
+    ),
+    ("after_closure", "assert!(run(|walk| 1, walk()));", true),
+    (
+        "after_block_closure",
+        "check! { run(|walk| { 1 }); walk() }",
+        true,
+    ),
+    ("closure_type", "assert!(run(|n: walk| walk()));", true),
+    ("statement", "check! { let walk = f; walk(); }", false),
+    ("initializer", "check! { let walk = walk(); }", true),
+    (
+        "outside_block",
+        "check! { { let walk = f; } walk(); }",
+        true,
+    ),
+    (
+        "if_let",
+        "check! { if let Some(walk) = f { walk(); } }",
+        false,
+    ),
+    (
+        "else_branch",
+        "check! { if let Some(walk) = f { 1 } else { walk(); } }",
+        true,
+    ),
+    (
+        "let_chain",
+        "check! { if let Some(walk) = f && walk() { 1 } }",
+        false,
+    ),
+    (
+        "loop_variable",
+        "check! { for walk in f { walk(); } }",
+        false,
+    ),
+    ("iterated", "check! { for walk in walk() { 1 } }", true),
+    ("branch", "select! { walk = f => walk(), }", false),
+    ("branch_block", "select! { walk = f => { walk(); } }", false),
+    ("future", "select! { walk = walk() => 1, }", true),
+    (
+        "other_branch",
+        "select! { walk = f => 1, _ = g => walk(), }",
+        true,
+    ),
+    (
+        "after_block_branch",
+        "select! { walk = f => { 1 } _ = g => walk(), }",
+        true,
+    ),
+    ("arm", "check! { match f { Some(walk) => walk(), } }", false),
+    (
+        "field_arm",
+        "check! { match f { P { f: walk } => walk(), } }",
+        false,
+    ),
+    (
+        "field_name",
+        "check! { match f { P { walk: f } => walk(), } }",
+        true,
+    ),
+    (
+        "arm_guard",
+        "check! { match f { Some(walk) if walk() => 1, } }",
+        false,
+    ),
+    (
+        "next_arm",
+        "check! { match f { Some(walk) => 1, _ => walk(), } }",
+        true,
+    ),
+    (
+        "matches_guard",
+        "assert!(matches!(f, Some(walk) if walk()));",
+        false,
+    ),
+    ("declared", "check! { walk(); fn walk() {} }", false),
+];
+
+#[test]
+fn names_bound_inside_a_macro_are_not_functions() {
+    let scan = scan_callers_of_walk(MACRO_BINDINGS.iter().map(|(name, body, _)| (*name, *body)));
+    for (name, body, is_function) in MACRO_BINDINGS {
+        let caller = format!("b::{name}");
+        let expected = is_function.then_some("resolved");
+        assert_eq!(scan.call(&caller, "a::walk"), expected, "{body}");
+        if !is_function {
+            assert!(scan.has_unresolved_call(&caller), "{body}");
+        }
+    }
+}
+
+#[test]
+fn macro_call_of_an_external_function_is_unresolved() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn read() {\n    assert!(std::fs::read(\"f\").is_ok());\n}\n\npub fn construct() {\n    assert_eq!(Some(1), Ok(2));\n}\n",
+    )]);
+    assert!(scan.has_unresolved_call("read"));
+    assert!(!scan.has_unresolved_call("construct"));
+}
+
+#[test]
+fn macro_call_of_a_block_local_function_binds_it() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod a;\n\npub fn run() {\n    fn helper() -> bool {\n        true\n    }\n    assert!(helper());\n}\n",
+        ),
+        ("src/a.rs", "pub fn helper() -> bool {\n    false\n}\n"),
+    ]);
+    assert_eq!(scan.call("run", "helper"), Some("resolved"));
+    assert_eq!(scan.call("run", "a::helper"), None);
+}
+
+#[test]
+fn resolved_macro_call_cites_the_call_not_the_macro() {
+    let source = "pub struct S;\n\nimpl S {\n    pub fn walk(&self) -> bool {\n        true\n    }\n\n    pub fn run(&self) {\n        assert!(\n            self.walk(),\n            \"no\"\n        );\n    }\n}\n";
+    let scan = scan(&[("src/lib.rs", source)]);
+    let edge = scan
+        .0
+        .iter()
+        .find(|record| {
+            record["label"] == "CALLS"
+                && record["source"] == scan.id("S::run")
+                && record["target"] == scan.id("S::walk")
+        })
+        .expect("edge");
+    let spans = edge["call_site_spans"].as_array().expect("spans");
+    assert_eq!(spans.len(), 1);
+    let byte = |key: &str| usize::try_from(spans[0][key].as_u64().expect(key)).expect("usize");
+    assert_eq!(&source[byte("start_byte")..byte("end_byte")], "self.walk()");
+    assert_eq!(spans[0]["start_line"], 10);
 }

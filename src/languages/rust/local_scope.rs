@@ -62,6 +62,26 @@ impl LocalScopes {
         }
     }
 
+    /// Adds the variable `name` to the innermost scope.
+    pub(super) fn bind_variable(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.variables.push(name.to_owned());
+        }
+    }
+
+    /// How many scopes are open.
+    pub(super) const fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Whether a scope opened at `depth` or deeper binds the variable `name`.
+    pub(super) fn binds_variable_from(&self, depth: usize, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .skip(depth)
+            .any(|scope| scope.variables.iter().any(|variable| variable == name))
+    }
+
     /// Records a block's `fn` item or `use` declaration, which the whole block
     /// sees whatever its position.
     pub(super) fn declare_block_item(&mut self, item: Node<'_>, source: &str) {

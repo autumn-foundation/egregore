@@ -183,10 +183,13 @@ use crate::{
 /// 37 -> 38: call facts carry what the callee's written path refers to, and
 /// mark calls of local bindings (issues #667, #656). A cache written before
 /// would resolve calls without them and keep the same-named wrong callees.
+/// 40 -> 41: a call inside a macro's arguments is a call fact like any other
+/// (issue #709). A cache written before would replay the facts without it and
+/// lose or leave unlabeled its edge; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 38;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 41;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

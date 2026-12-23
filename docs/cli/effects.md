@@ -149,7 +149,8 @@ proven free of effects. The lane does not see:
 
 - methods on a handle that already exists (`file.write_all`, `child.kill`,
   `path.exists()`): the graph has no receiver types for them;
-- calls inside macro arguments (`assert!(fs::write(..).is_ok())`);
+- calls that a macro's expansion adds: calls written in its arguments
+  (`assert!(fs::write(..).is_ok())`) are seen, its body is not;
 - an import that reaches `std` through a module path (`use self::disk::read`,
   `use super::disk::read`, `use crate::io::read` over a re-export): the lane
   follows imported names, not modules, so the call is not counted as unproven

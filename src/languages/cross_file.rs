@@ -7,10 +7,11 @@
 //!
 //! 1. Each Rust file exports [`FileFacts`]: the callable definitions it
 //!    contains and the syntactic call sites found inside recorded symbol
-//!    bodies. Both come from the Tree-sitter AST — comments, string literals,
-//!    and macro token trees can never produce a call site, so the pass adds
-//!    zero comment/string/substring false positives (precision contract
-//!    shared with issue #134).
+//!    bodies. Both come from the Tree-sitter AST — comments and string
+//!    literals can never produce a call site, so the pass adds zero
+//!    comment/string/substring false positives (precision contract shared with
+//!    issue #134). Calls inside a macro's arguments are read from its token
+//!    tree, without expanding the macro (issue #709).
 //! 2. The pass builds a repo-wide index of callable definitions and resolves
 //!    every call site against it, labeling each emitted `CALLS` edge with a
 //!    [`CallResolution`] status:
@@ -213,7 +214,8 @@ pub enum CallPathRoot {
     Leading(String),
 }
 
-/// A syntactic call site found inside a recorded symbol body.
+/// A syntactic call site found inside a recorded symbol body, macro arguments
+/// included.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CallSiteFact {
     /// Stable record ID of the calling Symbol node.
@@ -3523,7 +3525,7 @@ fn normalize_absolute_trait_path(target: &str, module_names: &[String]) -> Optio
 /// targets, and summaries are untouched, so stable-ID contracts hold; an
 /// `ambiguous` label also clears the asserted `1.0` confidence, matching the
 /// repo-wide pass. Per-file `CALLS` edges with no corresponding call site
-/// (e.g. calls inside macro token trees, constructor-style matches) keep no
+/// (e.g. constructor-style matches, `<T as Trait>::name()`) keep no
 /// resolution field — absence means "outside the resolution contract", never
 /// "resolved". A pair labeled `resolved` also keeps the deduplicated spans of
 /// its `Resolved` call sites on the edge (`call_site_spans`, issue #462);
