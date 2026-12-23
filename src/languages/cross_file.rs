@@ -691,13 +691,101 @@ struct ImportTargetIndex {
     /// `(file, qualified name)` pairs claimed by two Module nodes: never
     /// resolved (fail closed).
     ambiguous_modules: std::collections::BTreeSet<(String, String)>,
-    /// Crate-root group id → its single entry file. Groups with zero or
-    /// several entry files (the `src/lib.rs` + `src/main.rs` pooling bound,
-    /// issue #394) are absent: their imports resolve nothing.
-    entries: BTreeMap<String, String>,
+    /// Crate-root group id → its entry file(s). Groups with no entry file, or
+    /// with several that Cargo would not build side by side, are absent: their
+    /// imports resolve nothing.
+    entries: BTreeMap<String, GroupEntry>,
     /// Crate name → owning group id, for absolute `<crate_name>::…` imports.
     /// A name claimed by two groups is dropped (ambiguous).
     name_to_group: BTreeMap<String, String>,
+}
+
+/// The entry file(s) of one crate-root group.
+enum GroupEntry {
+    /// One crate: every file of the group resolves `crate::` against it.
+    Sole(String),
+    /// `src/lib.rs` beside `src/main.rs`: two crates that [`crate_root_id`]
+    /// pools into one group (issue #664).
+    LibAndMain { lib: CrateTree, main: CrateTree },
+}
+
+/// One crate's entry file and the files its `mod` declarations compile.
+struct CrateTree {
+    entry: String,
+    files: BTreeSet<String>,
+}
+
+impl CrateTree {
+    /// Walks the out-of-line `mod` declarations from `entry`.
+    fn walk(
+        entry: &str,
+        facts_by_file: &BTreeMap<String, FileFacts>,
+        known_paths: &BTreeSet<String>,
+    ) -> Self {
+        let mut files = BTreeSet::from([entry.to_owned()]);
+        let mut pending = vec![entry.to_owned()];
+        while let Some(file) = pending.pop() {
+            let Some(facts) = facts_by_file.get(&file) else {
+                continue;
+            };
+            for fact in &facts.out_of_line_mods {
+                if let Some(child) = resolve_out_of_line_target(&file, fact, known_paths)
+                    && files.insert(child.clone())
+                {
+                    pending.push(child);
+                }
+            }
+        }
+        Self {
+            entry: entry.to_owned(),
+            files,
+        }
+    }
+}
+
+impl GroupEntry {
+    /// Finds the entry of a group's sorted `files`.
+    fn of(
+        files: &[String],
+        facts_by_file: &BTreeMap<String, FileFacts>,
+        known_paths: &BTreeSet<String>,
+    ) -> Option<Self> {
+        let entry_files: Vec<&String> = files.iter().filter(|p| is_crate_entry_file(p)).collect();
+        match entry_files.as_slice() {
+            [entry] => Some(Self::Sole((*entry).clone())),
+            [lib, main] if lib.ends_with("src/lib.rs") && main.ends_with("src/main.rs") => {
+                Some(Self::LibAndMain {
+                    lib: CrateTree::walk(lib, facts_by_file, known_paths),
+                    main: CrateTree::walk(main, facts_by_file, known_paths),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The entry file a crate name reaches. A binary cannot be imported, so
+    /// beside a library the name always means the library.
+    fn named(&self) -> &str {
+        match self {
+            Self::Sole(entry) => entry,
+            Self::LibAndMain { lib, .. } => &lib.entry,
+        }
+    }
+
+    /// The entry files `crate::` may mean in `importer`: that of each crate
+    /// compiling it, or both when no `mod` declaration shows which does.
+    fn candidates(&self, importer: &str) -> Vec<&str> {
+        match self {
+            Self::Sole(entry) => vec![entry],
+            Self::LibAndMain { lib, main } => {
+                match (lib.files.contains(importer), main.files.contains(importer)) {
+                    (true, false) => vec![&lib.entry],
+                    (false, true) => vec![&main.entry],
+                    (true, true) | (false, false) => vec![&lib.entry, &main.entry],
+                }
+            }
+        }
+    }
 }
 
 impl ImportTargetIndex {
@@ -773,11 +861,10 @@ impl ImportTargetIndex {
                 .or_default()
                 .push(path.clone());
         }
-        let mut entries: BTreeMap<String, String> = BTreeMap::new();
+        let mut entries: BTreeMap<String, GroupEntry> = BTreeMap::new();
         for (group_id, files) in &groups {
-            let mut entry_files = files.iter().filter(|p| is_crate_entry_file(p));
-            if let (Some(entry), None) = (entry_files.next(), entry_files.next()) {
-                entries.insert(group_id.clone(), entry.clone());
+            if let Some(entry) = GroupEntry::of(files, facts_by_file, &known_paths) {
+                entries.insert(group_id.clone(), entry);
             }
         }
 
@@ -785,7 +872,8 @@ impl ImportTargetIndex {
         let mut name_to_group: BTreeMap<String, String> = BTreeMap::new();
         let mut ambiguous_names: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for (group_id, entry) in &entries {
+        for (group_id, group_entry) in &entries {
+            let entry = group_entry.named();
             let base = group_id.rsplit("::").next().unwrap_or(group_id.as_str());
             let aux_target = base
                 .strip_prefix("bin:")
@@ -867,22 +955,40 @@ impl ImportTargetIndex {
         if first == "self" || first == "super" {
             return None;
         }
+        // An absolute `<name>::…` resolves to the single group claiming the
+        // name; external crates (`std`, `serde`, …) and ambiguous names
+        // resolve nothing.
+        if first != "crate" {
+            let entry = self.entries.get(self.name_to_group.get(first)?)?.named();
+            return self.resolve_from_entry(entry, &segments, facts_by_file);
+        }
         // `crate::…` resolves within the importing file's own crate-root
-        // group — no crate name needed. An absolute `<name>::…` resolves to
-        // the single group claiming the name; external crates (`std`,
-        // `serde`, …) and ambiguous names resolve nothing.
-        let group_id = if first == "crate" {
-            crate_root_id(importer_path)
-        } else {
-            self.name_to_group.get(first)?.clone()
-        };
-        let entry = self.entries.get(&group_id)?;
+        // group — no crate name needed. When two crates may compile the file,
+        // the import has one answer only if both give the same one.
+        let entries = self.entries.get(&crate_root_id(importer_path))?;
+        let mut answers = entries
+            .candidates(importer_path)
+            .into_iter()
+            .map(|entry| self.resolve_from_entry(entry, &segments, facts_by_file));
+        let answer = answers.next()??;
+        answers
+            .all(|other| other.as_ref() == Some(&answer))
+            .then_some(answer)
+    }
 
+    /// Resolves an import's `segments` (the first one names the crate) down
+    /// the module tree that hangs off `entry`.
+    fn resolve_from_entry(
+        &self,
+        entry: &str,
+        segments: &[String],
+        facts_by_file: &BTreeMap<String, FileFacts>,
+    ) -> Option<ResolvedImportTarget> {
         // Walk the module segments from the entry file. `module_path` is the
         // crate-root-relative path of the module currently descended into;
         // `file_module_path` is the crate-root-relative path of the module
         // whose body the current file holds (a prefix of `module_path`).
-        let mut file = entry.clone();
+        let mut file = entry.to_owned();
         let mut module_path: Vec<String> = Vec::new();
         let mut file_module_path: Vec<String> = Vec::new();
         let mut visited_files: Vec<String> = vec![file.clone()];
@@ -951,7 +1057,7 @@ impl ImportTargetIndex {
                 // target the entry file. Anything else with no resolved
                 // module segment resolves nothing.
                 if segments.len() == 1 {
-                    (self.file_node_id(entry), entry.clone())
+                    (self.file_node_id(entry), entry.to_owned())
                 } else {
                     return None;
                 }
@@ -978,7 +1084,9 @@ impl ImportTargetIndex {
 /// edge — are listed on [`ImportTargetIndex::resolve_import`]'s semantics
 /// above: Rust only, absolute paths only (`crate::…` or `<crate_name>::…`),
 /// deepest resolvable module wins, external/unresolvable/ambiguous paths
-/// mint nothing, and groups without exactly one entry file resolve nothing.
+/// mint nothing. Where `src/lib.rs` and `src/main.rs` share a group, `crate::`
+/// means the crate whose `mod` tree compiles the importer; a file in both
+/// trees, or in neither, resolves only when both give the same target.
 ///
 /// Output is deterministic: edges are deduplicated by stable edge id
 /// (`edge/IMPORTS/source/target`) and returned sorted by id, so repeated scans
@@ -7016,11 +7124,90 @@ mod tests {
         );
     }
 
+    fn file_target(path: &str) -> Vec<(NodeKind, String)> {
+        vec![(NodeKind::File, stable_id(&["node", "file", "repo", path]))]
+    }
+
     #[test]
-    fn pooled_entry_group_mints_no_edge() {
-        // `src/lib.rs` + `src/main.rs` pool into one group with two entry
-        // files: no single module tree anchors `crate::` imports, so nothing
-        // resolves.
+    fn lib_module_import_survives_an_unrelated_main() {
+        // Issue #664: `src/b.rs` compiles only through `lib.rs`, so adding a
+        // `main.rs` nothing mentions must not remove its import edge.
+        let lib_only = [
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", "pub struct X;\n"),
+            ("src/b.rs", "use crate::a::X;\n"),
+        ];
+        let mut with_main = lib_only.to_vec();
+        with_main.push(("src/main.rs", "fn main() {}\n"));
+        for files in [&lib_only[..], &with_main[..]] {
+            assert_eq!(
+                import_targets("src/b.rs", files, &unattributed()),
+                file_target("src/a.rs")
+            );
+        }
+    }
+
+    #[test]
+    fn crate_import_resolves_in_the_entry_tree_that_compiles_the_importer() {
+        // Both crates have a `util` module, in different files. Each importer
+        // must reach its own crate's one.
+        let files = &[
+            ("src/lib.rs", "pub mod util;\npub mod api;\n"),
+            ("src/util.rs", "pub fn f() {}\n"),
+            ("src/api.rs", "pub mod deep;\n"),
+            ("src/api/deep.rs", "use crate::util::f;\n"),
+            (
+                "src/main.rs",
+                "#[path = \"cli_util.rs\"]\nmod util;\nmod cli;\nuse crate::util::g;\nfn main() {}\n",
+            ),
+            ("src/cli_util.rs", "pub fn g() {}\n"),
+            ("src/cli.rs", "use crate::util::g;\n"),
+        ];
+        for (importer, target) in [
+            ("src/api/deep.rs", "src/util.rs"),
+            ("src/cli.rs", "src/cli_util.rs"),
+            ("src/main.rs", "src/cli_util.rs"),
+        ] {
+            assert_eq!(
+                import_targets(importer, files, &unattributed()),
+                file_target(target),
+                "{importer}"
+            );
+        }
+    }
+
+    #[test]
+    fn doubly_compiled_importer_resolves_only_when_both_trees_agree() {
+        // `shared.rs` is compiled into both crates. `crate::a` is the same
+        // file in both; `crate::util` is not, and `crate::only_lib` exists in
+        // one, so neither of those has a single answer.
+        let files = |import: &'static str| {
+            vec![
+                (
+                    "src/lib.rs",
+                    "mod shared;\nmod a;\nmod util;\nmod only_lib;\n",
+                ),
+                (
+                    "src/main.rs",
+                    "mod shared;\nmod a;\n#[path = \"cli_util.rs\"]\nmod util;\nfn main() {}\n",
+                ),
+                ("src/a.rs", "pub struct X;\n"),
+                ("src/util.rs", "pub struct X;\n"),
+                ("src/cli_util.rs", "pub struct X;\n"),
+                ("src/only_lib.rs", "pub struct X;\n"),
+                ("src/shared.rs", import),
+            ]
+        };
+        let targets = |import| import_targets("src/shared.rs", &files(import), &unattributed());
+        assert_eq!(targets("use crate::a::X;\n"), file_target("src/a.rs"));
+        assert_eq!(targets("use crate::util::X;\n"), vec![]);
+        assert_eq!(targets("use crate::only_lib::X;\n"), vec![]);
+    }
+
+    #[test]
+    fn unreached_importer_beside_two_entries_mints_no_edge() {
+        // No `mod` declaration reaches `consumer.rs`, so which crate its
+        // `crate::` names is unknown and the two trees disagree about `a`.
         let files = &[
             ("src/lib.rs", "pub mod a;\n"),
             ("src/a.rs", "pub fn f() {}\n"),
@@ -7028,9 +7215,44 @@ mod tests {
             ("src/consumer.rs", "use crate::a;\n"),
         ];
         let targets = import_targets("src/consumer.rs", files, &unattributed());
-        assert!(
-            targets.is_empty(),
-            "a group with two entry files must resolve nothing: {targets:?}"
+        assert!(targets.is_empty(), "{targets:?}");
+    }
+
+    #[test]
+    fn package_name_import_beside_two_entries_names_the_library() {
+        // `use demo::…` in the binary or an integration test names the library
+        // crate, never the binary's same-named private module.
+        let files = &[
+            ("src/lib.rs", "pub mod a;\n"),
+            ("src/a.rs", "pub struct X;\n"),
+            (
+                "src/main.rs",
+                "#[path = \"bin_a.rs\"]\nmod a;\nuse demo_app::a::X;\nfn main() {}\n",
+            ),
+            ("src/bin_a.rs", "pub struct X;\n"),
+            ("tests/it.rs", "use demo_app::a::X;\n"),
+        ];
+        let attribution = package_attribution("Cargo.toml", "demo-app");
+        for importer in ["src/main.rs", "tests/it.rs"] {
+            assert_eq!(
+                import_targets(importer, files, &attribution),
+                file_target("src/a.rs"),
+                "{importer}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_member_with_two_entries_resolves_its_own_imports() {
+        let files = &[
+            ("crates/foo/src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("crates/foo/src/main.rs", "fn main() {}\n"),
+            ("crates/foo/src/a.rs", "pub struct X;\n"),
+            ("crates/foo/src/b.rs", "use crate::a::X;\n"),
+        ];
+        assert_eq!(
+            import_targets("crates/foo/src/b.rs", files, &unattributed()),
+            file_target("crates/foo/src/a.rs")
         );
     }
 
