@@ -140,6 +140,12 @@ pub(super) fn import_bindings(node: Node<'_>, source: &str) -> Vec<(String, Stri
     out
 }
 
+/// Whether a `use` declaration has a visibility modifier (`pub`, `pub(crate)`).
+pub(super) fn is_public_use(node: Node<'_>) -> bool {
+    node.named_child(0)
+        .is_some_and(|child| child.kind() == "visibility_modifier")
+}
+
 /// Whether a `use` declaration holds a `*` leaf.
 pub(super) fn has_glob_import(node: Node<'_>) -> bool {
     let mut cursor = node.walk();

@@ -371,6 +371,153 @@ fn glob_reexport_from_outside_is_not_a_certain_callee() {
     assert_eq!(scan.call("user::inside", "other::swap"), Some("resolved"));
 }
 
+/// Scans a crate whose `user::go` calls `api::exported` as `invoke`, next to an
+/// unrelated `other::exported` and the real callee `a::original`.
+fn scan_call_through_api(modules: &[(&str, &str)]) -> Scan {
+    let mut lib = "pub mod a;\npub mod other;\npub mod user;\n".to_owned();
+    for (path, _) in modules {
+        let module = path.trim_start_matches("src/").trim_end_matches(".rs");
+        if !module.contains('/') {
+            lib.extend(["pub mod ", module, ";\n"]);
+        }
+    }
+    let mut files = vec![
+        ("src/lib.rs", lib.as_str()),
+        ("src/a.rs", "pub fn original() {}\n"),
+        ("src/other.rs", "pub fn exported() {}\n"),
+        (
+            "src/user.rs",
+            "use crate::api::exported as invoke;\n\npub fn go() {\n    invoke();\n}\n",
+        ),
+    ];
+    files.extend_from_slice(modules);
+    scan(&files)
+}
+
+const RENAMED: &str = "pub use crate::a::original as exported;\n";
+
+#[test]
+fn renamed_reexport_behind_a_glob_calls_what_it_names() {
+    let api_chains: [&[(&str, &str)]; 4] = [
+        // Issue #719 as reported.
+        &[
+            ("src/bridge.rs", RENAMED),
+            ("src/api.rs", "pub use crate::bridge::*;\n"),
+        ],
+        // Two globs, one of them back to the start.
+        &[
+            ("src/bridge.rs", RENAMED),
+            (
+                "src/middle.rs",
+                "pub use crate::api::*;\npub use crate::bridge::*;\n",
+            ),
+            ("src/api.rs", "pub use crate::middle::*;\n"),
+        ],
+        // A child module, not the crate-root module of the same name.
+        &[
+            ("src/bridge.rs", "pub use crate::other::exported;\n"),
+            ("src/api.rs", "pub mod bridge;\npub use bridge::*;\n"),
+            ("src/api/bridge.rs", RENAMED),
+        ],
+        // A glob from outside next to the one that holds the name.
+        &[
+            ("src/bridge.rs", RENAMED),
+            (
+                "src/api.rs",
+                "pub use std::mem::*;\npub use crate::bridge::*;\n",
+            ),
+        ],
+    ];
+    for (case, modules) in api_chains.into_iter().enumerate() {
+        let scan = scan_call_through_api(modules);
+        assert_eq!(
+            scan.call("user::go", "a::original"),
+            Some("resolved"),
+            "case {case}"
+        );
+        assert_eq!(
+            scan.call("user::go", "other::exported"),
+            None,
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn glob_of_super_leads_to_the_parent_modules_reexport() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod api;\npub mod other;\npub mod user;\n\npub use a::original as exported;\n",
+        ),
+        ("src/a.rs", "pub fn original() {}\n"),
+        ("src/api.rs", "pub use super::*;\n"),
+        ("src/other.rs", "pub fn exported() {}\n"),
+        (
+            "src/user.rs",
+            "use crate::api::exported as invoke;\n\npub fn go() {\n    invoke();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "a::original"), Some("resolved"));
+    assert_eq!(scan.call("user::go", "other::exported"), None);
+}
+
+#[test]
+fn glob_that_does_not_hold_the_name_is_not_a_certain_callee() {
+    let cases: [&[(&str, &str)]; 3] = [
+        &[("src/api.rs", "pub use vendor::*;\n")],
+        // The macro may declare `exported`.
+        &[
+            ("src/bridge.rs", "crate::declare!(exported);\n"),
+            ("src/api.rs", "pub use crate::bridge::*;\n"),
+        ],
+        // A private import does not leave its module through a glob.
+        &[
+            ("src/bridge.rs", "use crate::a::original as exported;\n"),
+            (
+                "src/api.rs",
+                "pub use crate::bridge::*;\npub use vendor::*;\n",
+            ),
+        ],
+    ];
+    for (case, modules) in cases.into_iter().enumerate() {
+        let scan = scan_call_through_api(modules);
+        assert_eq!(scan.call("user::go", "a::original"), None, "case {case}");
+        assert_eq!(
+            scan.call("user::go", "other::exported"),
+            Some("ambiguous"),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn reexport_of_an_external_function_behind_a_glob_has_no_callee_here() {
+    let scan = scan_call_through_api(&[
+        ("src/bridge.rs", "pub use std::mem::swap as exported;\n"),
+        ("src/api.rs", "pub use crate::bridge::*;\n"),
+    ]);
+    assert_eq!(scan.call("user::go", "other::exported"), None);
+    assert!(scan.has_unresolved_call("user::go"));
+}
+
+#[test]
+fn integration_test_reaches_a_library_function_next_to_a_glob() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod de;\n\npub use de::*;\n\npub fn open() {}\n",
+        ),
+        ("src/de.rs", "pub fn from_str() {}\n"),
+        (
+            "tests/it.rs",
+            "use my_package::{from_str, open};\n\n#[test]\nfn own() {\n    from_str();\n    open();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("own", "de::from_str"), Some("resolved"));
+    assert_eq!(scan.call("own", "open"), Some("resolved"));
+}
+
 #[test]
 fn receiver_type_is_read_where_the_binding_is_declared() {
     let scan = scan(&[

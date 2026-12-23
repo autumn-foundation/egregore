@@ -7,7 +7,7 @@
 //! path means where it is written ([`PathBinding`]), and this module turns
 //! both ends of a call into a [`TypeIdentity`] that can be compared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,9 @@ pub struct ModuleImportFact {
     pub path: String,
     /// What the import names.
     pub target: PathBinding,
+    /// Whether the import has a visibility modifier. A glob elsewhere does not
+    /// bring in a private import.
+    pub is_public: bool,
 }
 
 /// Bound name -> the module-level imports that bind it, each with the crate
@@ -72,6 +75,15 @@ pub(super) fn imports_by_name<'facts>(
 
 /// How many re-exports a lookup follows; it also ends import cycles.
 const MAX_REEXPORT_HOPS: usize = 8;
+
+/// What the glob re-exports of a module bring in under one name.
+#[derive(Debug, Default)]
+struct GlobLookup {
+    /// Whether the module has a glob re-export at all.
+    has_globs: bool,
+    /// Every `(crate root, path)` behind the globs that holds the name.
+    found: Vec<(String, PathBinding)>,
+}
 
 /// How a method takes `self`, or how a caller holds it.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -348,10 +360,55 @@ impl<'facts> DefinitionIndex<'facts> {
         }
     }
 
+    /// Every free function whose simple name is `leaf`.
+    fn free_functions_named(&self, leaf: &str) -> Vec<&'facts DefinitionFact> {
+        self.note_read(|| incremental::ReadKey::Pool(leaf.to_owned()));
+        self.by_simple_name
+            .get(leaf)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|definition| is_free_function(definition))
+            .collect()
+    }
+
+    /// The free functions defined at `path` itself. `root` is as in
+    /// [`Self::reexports_at`].
+    fn functions_defined_at(
+        &self,
+        path: &str,
+        root: Option<&str>,
+        crate_root: &str,
+    ) -> Vec<&'facts DefinitionFact> {
+        let segments: Vec<&str> = path.split("::").collect();
+        let functions = self.free_functions_named(qualified_leaf(path));
+        let defined_in = |root: &str, segments: &[&str], whole_path: bool| {
+            functions
+                .iter()
+                .copied()
+                .filter(|definition| {
+                    self.definition_crate_root(definition) == root
+                        && segments_end_with(&definition.match_segments, segments)
+                        && (!whole_path || definition.match_segments.len() == segments.len())
+                })
+                .collect::<Vec<_>>()
+        };
+        if let Some(root) = root {
+            return defined_in(root, &segments, true);
+        }
+        let own = defined_in(crate_root, &segments, false);
+        let library = own_library_root(crate_root);
+        if !own.is_empty() || library == crate_root {
+            return own;
+        }
+        // The first segment can be the package's own library name.
+        defined_in(&library, &segments[1..], true)
+    }
+
     /// The free functions at `binding`, seen from `crate_root`: the definition
-    /// at that path, else what a re-export at that path names, else every
-    /// function with the path's simple name (a glob re-export or a macro can
-    /// stand there).
+    /// at that path, else what a re-export at that path names, else what the
+    /// module's glob re-exports bring in, else every function with the path's
+    /// simple name (a macro or an unfollowed glob can stand there).
     fn functions_at(
         &self,
         binding: &PathBinding,
@@ -361,42 +418,109 @@ impl<'facts> DefinitionIndex<'facts> {
         let Some((path, root)) = self.path_and_root(binding, crate_root) else {
             return Vec::new();
         };
-        let leaf = qualified_leaf(path);
-        self.note_read(|| incremental::ReadKey::Pool(leaf.to_owned()));
-        let functions: Vec<&DefinitionFact> = self
-            .by_simple_name
-            .get(leaf)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|definition| is_free_function(definition))
-            .collect();
-        let segments: Vec<&str> = path.split("::").collect();
-        let exact: Vec<&DefinitionFact> = functions
-            .iter()
-            .copied()
-            .filter(|definition| {
-                self.definition_crate_root(definition) == root.unwrap_or(crate_root)
-                    && segments_end_with(&definition.match_segments, &segments)
-                    && (root.is_none() || definition.match_segments.len() == segments.len())
-            })
-            .collect();
-        if !exact.is_empty() {
-            return exact;
+        let defined = self.functions_defined_at(path, root, crate_root);
+        if !defined.is_empty() {
+            return defined;
         }
-        let reexports = self.reexports_at(path, root, crate_root);
+        let mut reexports = self.named_targets_at(path, root, crate_root);
+        if reexports.is_empty() {
+            reexports = self.glob_lookup(path, root, crate_root).found;
+        }
         if hops == 0 || reexports.is_empty() {
-            return functions;
+            return self.free_functions_named(qualified_leaf(path));
         }
         let mut targets: Vec<&DefinitionFact> = Vec::new();
-        for (import_root, import) in reexports {
-            for function in self.functions_at(&import.target, import_root, hops - 1) {
+        for (import_root, target) in reexports {
+            for function in self.functions_at(&target, &import_root, hops - 1) {
                 if !targets.iter().any(|known| known.id == function.id) {
                     targets.push(function);
                 }
             }
         }
         targets
+    }
+
+    /// What the named imports at `path` lead to, each with the crate root it is
+    /// seen from.
+    fn named_targets_at(
+        &self,
+        path: &str,
+        root: Option<&str>,
+        crate_root: &str,
+    ) -> Vec<(String, PathBinding)> {
+        self.reexports_at(path, root, crate_root)
+            .into_iter()
+            .map(|(import_root, import)| (import_root.to_owned(), import.target.clone()))
+            .collect()
+    }
+
+    /// Follows the glob re-exports of the module in `path` to the modules that
+    /// hold its last segment, through any number of globs. A module that holds
+    /// the name itself shadows its own globs. `root` is as in
+    /// [`Self::reexports_at`].
+    fn glob_lookup(&self, path: &str, root: Option<&str>, crate_root: &str) -> GlobLookup {
+        let leaf = qualified_leaf(path);
+        let module = parent_module(path);
+        if module.is_empty() && root.is_none() {
+            // A bare crate name has no module to look into.
+            return GlobLookup::default();
+        }
+        let globs = self.reexports_at(&join_path(module, "*"), root, crate_root);
+        let mut lookup = GlobLookup {
+            has_globs: !globs.is_empty(),
+            found: Vec::new(),
+        };
+        let mut queue = VecDeque::from(globs);
+        let mut visited = BTreeSet::new();
+        while let Some((import_root, glob)) = queue.pop_front() {
+            let importer = parent_module(&glob.path);
+            for (target_root, module) in self.modules_opened(glob, import_root) {
+                if !visited.insert((target_root.clone(), module.clone())) {
+                    break;
+                }
+                let at = join_path(&module, leaf);
+                let holds_name = !self
+                    .functions_defined_at(&at, Some(&target_root), &target_root)
+                    .is_empty()
+                    || self
+                        .reexports_at(&at, Some(&target_root), &target_root)
+                        .iter()
+                        .any(|(_, import)| {
+                            import.is_public
+                                || (target_root == import_root && is_within(importer, &module))
+                        });
+                if holds_name {
+                    lookup.found.push((target_root, PathBinding::InCrate(at)));
+                    break;
+                }
+                let inner =
+                    self.reexports_at(&join_path(&module, "*"), Some(&target_root), &target_root);
+                if !inner.is_empty() {
+                    queue.extend(inner);
+                    break;
+                }
+            }
+        }
+        lookup
+    }
+
+    /// The modules that `glob` can open, as `(crate root, path)`, likeliest
+    /// first. Empty for a module outside the repository.
+    fn modules_opened(&self, glob: &ModuleImportFact, crate_root: &str) -> Vec<(String, String)> {
+        let in_crate = |path: String| (crate_root.to_owned(), path);
+        match &glob.target {
+            PathBinding::External => Vec::new(),
+            PathBinding::InCrate(path) => vec![in_crate(path.clone())],
+            PathBinding::Named(path) => {
+                let (head, rest) = path.split_once("::").unwrap_or((path, ""));
+                if let Some(root) = self.workspace_crate_root(head) {
+                    return vec![(root.to_owned(), rest.to_owned())];
+                }
+                // A child module, or a path from the crate root (edition 2015).
+                let child = join_path(parent_module(&glob.path), path);
+                vec![in_crate(child), in_crate(path.clone())]
+            }
+        }
     }
 
     /// The imports that bind the name at `path`. `root` is the crate that
@@ -461,69 +585,36 @@ impl<'facts> DefinitionIndex<'facts> {
             return false;
         };
         let segments: Vec<&str> = path.split("::").collect();
-        if segments_end_with(&candidate.match_segments, &segments) {
+        if segments_end_with(&candidate.match_segments, &segments)
+            || self
+                .functions_defined_at(path, root, crate_root)
+                .iter()
+                .any(|defined| defined.id == candidate.id)
+        {
             return true;
         }
-        let reexports = self.reexports_at(path, root, crate_root);
-        if hops > 0 && !reexports.is_empty() {
-            return reexports.iter().any(|(import_root, import)| {
-                self.binding_pins(&import.target, candidate, import_root, hops - 1)
-            });
+        let mut reexports = self.named_targets_at(path, root, crate_root);
+        if reexports.is_empty() {
+            let globs = self.glob_lookup(path, root, crate_root);
+            if globs.has_globs && globs.found.is_empty() {
+                // A glob brings the name in from where the graph does not see.
+                return false;
+            }
+            reexports = globs.found;
         }
-        if let Some(root) = root {
-            let module = path.rsplit_once("::").map_or("", |(module, _)| module);
-            return !self.glob_may_bring_other(module, root, candidate, hops);
+        if !reexports.is_empty() {
+            return hops > 0
+                && reexports.iter().any(|(import_root, target)| {
+                    self.binding_pins(target, candidate, import_root, hops - 1)
+                });
+        }
+        if root.is_some() {
+            return true;
         }
         let library = own_library_root(crate_root);
         self.definition_crate_root(candidate) == library
             && (library != crate_root
                 || own_module_holds(path, &candidate.match_segments.join("::")))
-    }
-
-    /// Whether a glob re-export of `module` can bring in a function that the
-    /// graph does not hold, instead of `candidate` (`pub use std::mem::*;`).
-    fn glob_may_bring_other(
-        &self,
-        module: &str,
-        crate_root: &str,
-        candidate: &DefinitionFact,
-        hops: usize,
-    ) -> bool {
-        self.note_read(|| incremental::ReadKey::Import("*".to_owned()));
-        let glob = if module.is_empty() {
-            "*".to_owned()
-        } else {
-            format!("{module}::*")
-        };
-        let opened: Vec<&PathBinding> = self
-            .imports_by_name
-            .get("*")
-            .into_iter()
-            .flatten()
-            .filter(|(root, import)| root == crate_root && import.path == glob)
-            .map(|(_, import)| &import.target)
-            .collect();
-        let owner = candidate
-            .match_segments
-            .split_last()
-            .map(|(_, owner)| owner);
-        let owner = owner.unwrap_or_default().join("::");
-        let holds_candidate = |target: &PathBinding| match target {
-            PathBinding::External => false,
-            PathBinding::InCrate(path) => owner == *path,
-            // A child module, or an unknown crate.
-            PathBinding::Named(path) => {
-                self.workspace_crate_root(path).is_some()
-                    || format!("::{owner}").ends_with(&format!("::{path}"))
-            }
-        };
-        !opened.iter().any(|target| holds_candidate(target))
-            && opened.iter().any(|target| match target {
-                PathBinding::InCrate(path) => {
-                    hops > 0 && self.glob_may_bring_other(path, crate_root, candidate, hops - 1)
-                }
-                PathBinding::Named(_) | PathBinding::External => true,
-            })
     }
 
     /// Whether a path call starts at a module imported from outside the
@@ -533,6 +624,28 @@ impl<'facts> DefinitionIndex<'facts> {
             && matches!(&call.path_root, CallPathRoot::Leading(head)
                 if !head.starts_with(char::is_uppercase))
     }
+}
+
+/// The module part of `path`; empty at the crate root.
+fn parent_module(path: &str) -> &str {
+    path.rsplit_once("::").map_or("", |(module, _)| module)
+}
+
+/// `name` inside `module`, where an empty `module` is the crate root.
+fn join_path(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{module}::{name}")
+    }
+}
+
+/// Whether `module` is `ancestor` or inside it, so it sees private items there.
+fn is_within(module: &str, ancestor: &str) -> bool {
+    ancestor.is_empty()
+        || module
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
 /// The library root of the package that `crate_root` belongs to; `crate_root`

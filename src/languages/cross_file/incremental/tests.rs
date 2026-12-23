@@ -171,6 +171,7 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             facts.module_imports.push(ModuleImportFact {
                 path: bound.join("::"),
                 target,
+                is_public: rng.below(3) > 0,
             });
         }
     }
