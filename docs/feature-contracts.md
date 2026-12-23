@@ -594,12 +594,23 @@ subcommand. Command-line configuration outranks every config file, so a
 checkout whose `.git/config` (attacker-chosen when the repository arrives as an
 archive with its `.git` directory) names a `core.fsmonitor` hook cannot make an
 index-reading command (`ls-files`, `check-ignore`, `diff`, `status`) execute it.
+The same constructor pins `-c log.showSignature=false`, so a signed commit
+never runs the configured `gpg.program` (`git log` and `git show` would run it
+in `scan-history`, `init`, `refresh` and `doctor`). It also keeps Git off the
+network (`GIT_NO_LAZY_FETCH=1`, and an empty `GIT_ALLOW_PROTOCOL` for a Git
+that does not know the first): a repository that calls itself a partial clone
+(`extensions.partialClone`) would otherwise make Git fetch a missing object
+from the remote in `.git/config`, with its `core.sshCommand`. A missing object
+is an error, so `scan-history` over a real partial clone (`git clone
+--filter=...`) needs the objects fetched first
+(`docs/cli/scan-history.md`). Only the served code feed fetches, through
+`network_git()`, from the remote its caller names.
 Patch-rendering `git diff` calls also pass `--no-ext-diff` and `--no-textconv`,
 so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history` and `brief` over a hostile fixture.
+`scan-history`, `doctor` and `brief` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`
