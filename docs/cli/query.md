@@ -88,6 +88,8 @@ eg query hidden-coupling  --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX
 eg query hidden-coupling  --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--max-commit-files N] [--include-linked] [--limit N] [--format json|text]
 eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
+eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
@@ -308,6 +310,11 @@ Evidence-backed audit subcommands have their own pages:
   (#210) inventories with the public API surface (#213) through outbound
   resolved `CALLS` edges, with the nearest site and a witness call chain per
   entry point ([panic-reach.md](panic-reach.md)).
+- `eg query effects` — **which functions touch the outside world?** Every
+  Rust function whose source starts a process, opens a socket, writes or reads
+  files, uses the environment, reads a clock or exits, proven through the
+  file's imports; `--from` keeps what one function can reach, with a witness
+  call chain ([effects.md](effects.md)).
 - `eg query unsafe-reach` — rank **public entry points by the `unsafe` code
   they can reach, safe wrappers first**: joins the unsafe-site inventory
   (#222) with the public API surface (#213) through the same walk as

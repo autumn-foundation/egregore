@@ -1715,3 +1715,129 @@ fn stored_blob_redacts_quoted_env_secret_with_internal_whitespace() {
         "normal line after the secret is preserved: {blob}"
     );
 }
+
+// ── Issue #604: a log outside --repo-path must not store its host path ───────
+
+/// Scans `log` against `repo` through the real binary, with protected capture
+/// on, and returns the graph JSONL, the protected manifest text and the
+/// capture summary's handle.
+fn scan_outside_log(host: &Path, repo: &Path) -> (String, String, String) {
+    let out = host.join("log.graph.jsonl");
+    let store = host.join("protected");
+    let output = egregore()
+        .current_dir(host)
+        .args(["scan-logs", "logs/app.log", "--repo-path"])
+        .arg(repo)
+        .args(["--repo-id-override", "outside-log-fixture", "--out"])
+        .arg(&out)
+        .args(["--protected-raw-artifacts", "--producer", "op-1"])
+        .arg("--protected-store")
+        .arg(&store)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let summary: Value = serde_json::from_slice(&output).expect("capture summary JSON");
+    let handle = summary["protected_capture"]["handle"].to_string();
+    (
+        fs::read_to_string(&out).expect("graph"),
+        fs::read_to_string(store.join("manifest.jsonl")).expect("manifest"),
+        handle,
+    )
+}
+
+#[test]
+fn log_outside_the_repo_stores_its_file_name_and_never_its_host_path() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    // Only timestamped lines: an event without one takes the scan's clock, so
+    // its IDs change when the two scans fall in different seconds.
+    let log: String = plain_log()
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("2026-"))
+        .collect();
+    let scans: Vec<(String, String, String)> = ["hostalice", "hostbob"]
+        .into_iter()
+        .map(|user| {
+            let host = temp.path().join(user);
+            fs::create_dir_all(host.join("logs")).expect("log dir");
+            fs::write(host.join("logs/app.log"), &log).expect("log");
+            // The scans must not depend on running in the same second.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let scan = scan_outside_log(&host, &repo);
+            for text in [&scan.0, &scan.1] {
+                assert!(!text.contains(user), "host directory {user} leaked");
+            }
+            scan
+        })
+        .collect();
+
+    let records = parse_records(&scans[0].0);
+    let source = records
+        .iter()
+        .find(|r| r["kind"] == "LogSource")
+        .expect("LogSource");
+    assert_eq!(source["log"]["source_relative_path"], "<PATH>/app.log");
+    assert_eq!(source["repo_relative_path"], "<PATH>/app.log");
+    assert_eq!(source["name"], "<PATH>/app.log");
+
+    // The same log in two places is one source, one set of buckets, one blob.
+    assert_eq!(record_ids(&scans[0].0), record_ids(&scans[1].0));
+    assert_eq!(scans[0].2, scans[1].2, "protected handle");
+}
+
+#[test]
+fn outside_log_and_in_repo_log_of_the_same_name_stay_distinct() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    let (outside, _) = write_fixtures(temp.path());
+    let (inside, _) = write_fixtures(&repo);
+    assert_eq!(
+        log_graph::source_relative_path(&repo, &outside),
+        "<PATH>/app.log"
+    );
+    assert_eq!(log_graph::source_relative_path(&repo, &inside), "app.log");
+    assert_ne!(
+        record_ids(&scan_to_jsonl(&outside, &repo)),
+        record_ids(&scan_to_jsonl(&inside, &repo))
+    );
+}
+
+#[test]
+fn unusable_or_sibling_repo_root_does_not_let_a_host_path_through() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let sibling = temp.path().join("repo-2");
+    fs::create_dir_all(&sibling).expect("sibling dir");
+    fs::create_dir_all(temp.path().join("repo")).expect("repo dir");
+    let (log, _) = write_fixtures(&sibling);
+    for root in [
+        Path::new(""),
+        &temp.path().join("missing"),
+        &temp.path().join("repo"),
+    ] {
+        assert_eq!(
+            log_graph::source_relative_path(root, &log),
+            "<PATH>/app.log",
+            "root {}",
+            root.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn in_repo_link_to_an_outside_log_stores_only_the_target_file_name() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    let (outside, _) = write_fixtures(temp.path());
+    let link = repo.join("current.log");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    assert_eq!(
+        log_graph::source_relative_path(&repo, &link),
+        "<PATH>/app.log"
+    );
+}

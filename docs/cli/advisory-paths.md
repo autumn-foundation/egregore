@@ -49,7 +49,9 @@ restricts the graph declarations (the code side) to one repository of a multi-re
 
 Heads that carry an advisory are `advisories`' rows, never this lane's, so the two lanes partition
 the lock. A dependency entry (`name`, `name version` or `name version (source)`) that names no
-single package is reported as `unresolved_lock_dependency`, never guessed.
+single package is reported as `unresolved_lock_dependency`, never guessed. Entries are read the way
+Cargo writes them: a git entry's source omits the `#<commit>` of the package's own `source`, and
+`name version` with several packages at that version names the path package.
 
 ## Chains
 

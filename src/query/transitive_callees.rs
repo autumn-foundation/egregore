@@ -8,12 +8,16 @@ use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind};
 // Transitive outbound callees — `eg query transitive-callees` (issue #253)
 // ---------------------------------------------------------------------------
 
-/// Edge labels the transitive-callees walk traverses outbound. This is the
-/// `eg query deps` (#123) dependency label set — `CALLS`/`IMPLEMENTS`/
+/// Edge labels the transitive-callees walk traverses outbound.
+///
+/// This is the `eg query deps` (#123) dependency label set — `CALLS`/`IMPLEMENTS`/
 /// `IMPORTS`/`REFERENCES` — so the `--max-depth=1` reachable-plus-unresolved
 /// result is exactly the direct outbound dependency set of #123 (AC5). Weak
 /// `MENTIONS` and containment/topology labels are excluded.
-const TRANSITIVE_CALLEE_LABELS: &[EdgeLabel] = &[
+///
+/// The sidecar index's [`Selector::Callees`](crate::graph_index::Selector::Callees)
+/// closure walks exactly these labels, so the two can never drift.
+pub const TRANSITIVE_CALLEE_LABELS: &[EdgeLabel] = &[
     EdgeLabel::Calls,
     EdgeLabel::Implements,
     EdgeLabel::Imports,
