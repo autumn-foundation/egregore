@@ -248,6 +248,7 @@ pub const LANES: &[&[&str]] = &[
     &["load-bearing"],
     &["stability"],
     &["effects"],
+    &["test-hazards"],
     &["context", "user"],
     &["context", "legacy"],
     &["subsystem", "src"],

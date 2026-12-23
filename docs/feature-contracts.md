@@ -594,12 +594,23 @@ subcommand. Command-line configuration outranks every config file, so a
 checkout whose `.git/config` (attacker-chosen when the repository arrives as an
 archive with its `.git` directory) names a `core.fsmonitor` hook cannot make an
 index-reading command (`ls-files`, `check-ignore`, `diff`, `status`) execute it.
+The same constructor pins `-c log.showSignature=false`, so a signed commit
+never runs the configured `gpg.program` (`git log` and `git show` would run it
+in `scan-history`, `init`, `refresh` and `doctor`). It also keeps Git off the
+network (`GIT_NO_LAZY_FETCH=1`, and an empty `GIT_ALLOW_PROTOCOL` for a Git
+that does not know the first): a repository that calls itself a partial clone
+(`extensions.partialClone`) would otherwise make Git fetch a missing object
+from the remote in `.git/config`, with its `core.sshCommand`. A missing object
+is an error, so `scan-history` over a real partial clone (`git clone
+--filter=...`) needs the objects fetched first
+(`docs/cli/scan-history.md`). Only the served code feed fetches, through
+`network_git()`, from the remote its caller names.
 Patch-rendering `git diff` calls also pass `--no-ext-diff` and `--no-textconv`,
 so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history` and `brief` over a hostile fixture.
+`scan-history`, `doctor` and `brief` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`
@@ -643,6 +654,59 @@ this shape. The change is extractor precision, not a record-shape change, so
 `SCHEMA_VERSION` is unchanged; a re-scan re-labels every edge. Tests:
 `tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
 in `src/languages/cross_file.rs`.
+
+### A `resolved` call names its callee's owner (#667, #656)
+
+A shared name is not a shared identity. The extractor records what the path that
+names a callee, or types its receiver, refers to where it is written (the module's own items, its
+imports, the enclosing blocks' imports), and the resolver compares that with the
+type whose `impl` block holds the candidate:
+
+- **Same-named types.** `Config::default()`, `self.m()` and `x.m()` on an `x:
+  Config` never bind a method of another module's `Config`. When the named type has no such method in the graph
+  (a `#[derive(Default)]`), the call is `unresolved`.
+- **Trait-impl methods.** `impl Trait for T` is a certain callee only when `T` is
+  a proven local type and the receiver reaches it without a dereference.
+  Otherwise the edge is `ambiguous`: on an external type (`impl Sealed for
+  String`) or an alias, the type's own method wins; behind a reference, an
+  `impl Trait for &mut T` is found first.
+- **Local bindings.** A bare call of a parameter, `let`, closure parameter or
+  pattern binding is `unresolved`, because its callee is a value and never a
+  graph symbol. The same holds inside a macro's arguments
+  (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
+  before or outside the binding keeps its edge.
+- **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
+  binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
+  crate that the repository does not hold is at most `ambiguous`.
+
+Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
+rust-analyzer judged its call site; before = trunk `481faa9`):
+
+| Repository | `resolved` correct / judged, before | after | true calls with any edge |
+| --- | --- | --- | --- |
+| regex `fde4946` | 2709 / 2731 | 3065 / 3065 | 81.3%, unchanged |
+| http `e8e7ef1` | 365 / 368 | 388 / 388 | 71.8%, unchanged |
+| bytes `67edc2b` | 284 / 286 | 285 / 285 | 64.9%, unchanged |
+| clap `275db34e` | 1289 / 1291 | 1296 / 1297 | 69.4%, unchanged |
+| ripgrep `3e85c6c` | 1456 / 1463 | 1458 / 1458 | 76.3%, unchanged |
+| serde_json `fb0e084` | 389 / 392 | 384 / 386 | 66.9%, unchanged |
+| semver `9e60e4c` | 131 / 131 | 131 / 131 | 87.8%, unchanged |
+| aho-corasick `6c0abf5` | 299 / 302 | 312 / 315 | 80.0%, unchanged |
+
+The first four are the issue's repositories; the fix was developed against
+their errors, and the errors in the other four drove two later rules, so none of
+the eight is an unseen sample. Of the 6 edges still judged wrong, 3 (clap,
+serde_json) sit in `#[cfg]` branches that rust-analyzer did not analyze, and 3
+(aho-corasick) are calls through a generic bound with one in-crate implementor,
+which #267 labels `resolved` by design.
+
+Honest limits: a type that only a glob import brings into scope is identified by
+its name when that name is unique in the crate, else not at all; an unknown crate
+name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
+own library, because the facts do not hold package names; macro-expanded bindings
+are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+facts did, so `CACHE_SCHEMA_VERSION` is now 38. A re-scan re-labels every edge.
+Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -2287,6 +2351,24 @@ function reaches over resolved `CALLS` (shared walk with `panic-reach`), with ho
 `scope_not_found` / `no_match` (`--from` names nothing) / `no_effects`. Leads, never proof
 (`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
 dependencies are out of scope. See `docs/cli/effects.md`.
+
+### `eg query test-hazards`
+
+`eg query test-hazards` lists the Rust tests (functions with an `entry_point` of `test`) from which
+outbound resolved `CALLS` reach a hazardous call: `env_write`, `network`, `sleep`, `random`, `clock`,
+`env_read`, `process`. Calls come from the `effects` lane, test code included, plus a closed list of
+`std` sleeps and `tokio`, `async_std`, `chrono`, `rand`, `uuid` and `assert_cmd` entry points;
+`--also HAZARD=PATH` adds more (`matched_by: also`). Files and process exit are no hazard. `tests` has
+one entry per hazard with the nearest call, `hop`, `witness` and `source_count`; `sources` has one row
+per (function, API) with `test_count`. `--test` takes a record ID, a qualified name, or the name the
+harness prints (matched against the file for `tests/**`); an exact name wins. Order: tests by
+distinct hazards descending, nearest hop, path, position, name, ID; sources by `test_count` descending,
+hazard, path, position, name, API, ID. `--limit` cuts each list and `tests_truncated` /
+`sources_truncated` say so. `--max-depth` cuts are counted in `depth_capped_test_count`. HEAD-anchored
+over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` /
+`ambiguous_symbol` / bad `--repo`; 2 `no_tests` / `scope_not_found` / `no_match` (`--test` names
+nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls inside macro arguments and what a
+child process does are out of scope. See `docs/cli/test-hazards.md`.
 
 ### `eg query advisories`
 
