@@ -127,15 +127,16 @@ fn listens() {
 "#;
 
 fn write_repo(root: &Path, files: &[(&str, &str)]) {
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::create_dir_all(root).unwrap();
     std::fs::write(
         root.join("Cargo.toml"),
         "[package]\nname = \"hazfix\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     for (path, body) in files {
-        std::fs::write(root.join(path), body).unwrap();
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
     }
 }
 
@@ -369,6 +370,39 @@ fn one_test_is_found_by_id_name_or_the_name_the_harness_prints() {
     }
 }
 
+/// The graph names a test in `tests/` without its file; the harness prints the
+/// module, which is the file, in front.
+#[test]
+fn a_test_in_a_module_file_is_found_by_the_name_the_harness_prints() {
+    let test = "#[test]\nfn waits() {\n    std::time::Instant::now();\n}\n";
+    let records = scan_files(&[
+        ("src/lib.rs", ""),
+        ("tests/main.rs", "mod one;\nmod two;\n"),
+        ("tests/one.rs", test),
+        ("tests/two/mod.rs", test),
+    ]);
+    let named = |test| {
+        ask(
+            &records,
+            &TestHazardsOptions {
+                test: Some(test),
+                ..TestHazardsOptions::default()
+            },
+        )
+    };
+    for (handle, path) in [
+        ("one::waits", "tests/one.rs"),
+        ("two::waits", "tests/two/mod.rs"),
+    ] {
+        let report = named(handle).expect(handle);
+        assert_eq!(report.tests[0].repo_relative_path, path);
+    }
+    assert_eq!(named("waits").expect_err("two").code(), "ambiguous_symbol");
+    for miss in ["three::waits", "ne::waits", "one::two::waits"] {
+        assert_eq!(named(miss).expect_err(miss).code(), "no_match");
+    }
+}
+
 #[test]
 fn a_shared_test_name_lists_its_candidates_and_an_exact_name_wins() {
     let records = scan_files(&[
@@ -439,13 +473,17 @@ fn absences_are_typed() {
             test_count: 8,
             unproven_call_count: 0,
             depth_capped_test_count: 0,
+            ambiguous_calls_followed: false,
         }
     );
     let no_tests = ask(
-        &scan_files(&[("src/lib.rs", "#[cfg(test)]\nfn helper() {}\n")]),
+        &scan_files(&[
+            ("src/lib.rs", "#[cfg(test)]\nfn helper() {}\n"),
+            ("src/main.rs", "fn main() {}\n"),
+        ]),
         &TestHazardsOptions::default(),
     )
-    .expect_err("a cfg(test) helper is not a test");
+    .expect_err("neither a cfg(test) helper nor another entry point is a test");
     assert_eq!((no_tests.code(), no_tests.exit_code()), ("no_tests", 2));
 }
 
@@ -458,14 +496,21 @@ fn a_test_without_any_effect_in_the_graph_is_no_hazard_not_an_error_of_another_k
 
 #[test]
 fn ambiguous_edges_are_walked_only_on_request() {
-    let records = scan_files(&[(
-        "src/lib.rs",
-        "pub struct A;\nimpl A {\n    pub fn tick(&self) {\n        std::time::Instant::now();\n    }\n}\n\
-         pub struct B;\nimpl B {\n    pub fn tick(&self) {}\n}\n\
-         #[test]\nfn t() {\n    make().tick();\n}\n",
-    )]);
+    let records = scan_files(&[
+        ("src/lib.rs", "mod beta;\nmod alpha;\nmod delta;\n"),
+        (
+            "src/alpha.rs",
+            "pub fn dupe() {\n    std::time::Instant::now();\n}\n",
+        ),
+        ("src/delta.rs", "pub fn dupe() {}\n"),
+        ("src/beta.rs", "#[test]\nfn t() {\n    dupe()\n}\n"),
+    ]);
     let strict = ask(&records, &TestHazardsOptions::default()).expect_err("resolved only");
     assert_eq!(strict.code(), "no_hazards");
+    assert!(
+        strict.to_string().contains("--include-ambiguous"),
+        "the way to look further is named: {strict}"
+    );
     let wide = ask(
         &records,
         &TestHazardsOptions {
@@ -494,7 +539,7 @@ fn answer_is_independent_of_record_order_and_limits_are_disclosed() {
 
 #[test]
 fn also_rules_reject_a_wrong_shape_by_naming_the_right_one() {
-    for bad in ["fastrand", "fs_write=x", "random=", "random=a:::b"] {
+    for bad in ["fastrand", "fs_write=x", "random=", "random=a::"] {
         let message = TestHazardRule::parse(bad).expect_err(bad);
         assert!(message.contains("HAZARD=PATH") && message.contains("env_write"));
     }

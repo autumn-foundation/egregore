@@ -62,11 +62,14 @@ pub(crate) fn query_test_hazards_cmd(
                     test_count,
                     unproven_call_count,
                     depth_capped_test_count,
+                    ambiguous_calls_followed,
                 } => {
                     envelope["error"]["test_count"] = (*test_count).into();
                     envelope["error"]["unproven_call_count"] = (*unproven_call_count).into();
                     envelope["error"]["depth_capped_test_count"] =
                         (*depth_capped_test_count).into();
+                    envelope["error"]["ambiguous_calls_followed"] =
+                        (*ambiguous_calls_followed).into();
                 }
                 query::TestHazardsError::NoTests
                 | query::TestHazardsError::ScopeNotFound { .. } => {}

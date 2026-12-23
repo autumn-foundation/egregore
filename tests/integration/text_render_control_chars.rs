@@ -82,7 +82,8 @@ fn hostile_repo(root: &Path) -> (String, String) {
         "// FIXME note\n\
          pub fn evil() -> u32 { crate::helper().unwrap() }\n\
          pub unsafe fn raw() {}\n\
-         pub fn stop() { std::process::exit(1) }\n",
+         pub fn stop() { std::process::exit(1) }\n\
+         #[test]\nfn ticks() { std::time::Instant::now(); }\n",
     )
     .expect("write evil");
     // An unindexed file whose extension carries a clear-screen: scan
@@ -99,6 +100,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub fn evil() -> u32 { crate::helper().unwrap() + 1 }\n\
          pub unsafe fn raw() {}\n\
          pub fn stop() { std::process::exit(1) }\n\
+         #[test]\nfn ticks() { std::time::Instant::now(); }\n\
          pub fn added() {}\n",
     )
     .expect("rewrite evil");

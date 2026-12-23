@@ -22,7 +22,7 @@
 //! directory of their own. `eg query effects --from` answers that question.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::effects::{
     EffectKind, EffectRow, EffectRule, EffectsError, EffectsOptions, EffectsReport, effects,
@@ -385,7 +385,12 @@ pub enum TestHazardsError {
     /// Tests are in scope and none reaches a matching hazard.
     #[error(
         "none of {test_count} test(s) reaches a matching hazard ({unproven_call_count} unproven \
-         call(s); {depth_capped_test_count} walk(s) stopped at --max-depth)"
+         call(s); {depth_capped_test_count} walk(s) stopped at --max-depth){}",
+        if *.ambiguous_calls_followed {
+            ""
+        } else {
+            "; ambiguous calls were not followed, --include-ambiguous does"
+        }
     )]
     NoHazards {
         /// Tests in scope.
@@ -394,6 +399,8 @@ pub enum TestHazardsError {
         unproven_call_count: usize,
         /// See [`TestHazardsReport::depth_capped_test_count`].
         depth_capped_test_count: usize,
+        /// Whether the walk followed `ambiguous` edges.
+        ambiguous_calls_followed: bool,
     },
 }
 
@@ -433,9 +440,419 @@ impl TestHazardsError {
 /// [`TestHazardsError`] for each typed absence, and for a `test` name that
 /// several tests share.
 pub fn test_hazards(
-    _records: &[GraphRecord],
-    _index: &RepositoryIndex,
-    _options: &TestHazardsOptions<'_>,
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &TestHazardsOptions<'_>,
 ) -> Result<TestHazardsReport, TestHazardsError> {
-    Err(TestHazardsError::NoTests)
+    let graph = ReachGraph::new(records, index);
+    let tests = tests_in_scope(&graph, index, options)?;
+    let (sources, unproven_call_count) = hazard_sources(records, index, options);
+    let outbound = graph.outbound(records, options.include_ambiguous);
+
+    let mut depth_capped_test_count = 0;
+    let mut hazard_test_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut reaching_tests: BTreeMap<SourceId<'_>, usize> = BTreeMap::new();
+    let mut rows: Vec<TestHazardRow> = Vec::new();
+    for test in &tests {
+        let walk = walk(test.id, &outbound, options.max_depth);
+        depth_capped_test_count += usize::from(walk.depth_capped);
+
+        // Every source the test reaches, nearest first within each hazard.
+        let mut reached: BTreeMap<TestHazard, Vec<(usize, &Source)>> = BTreeMap::new();
+        for (function, (hop, _)) in &walk.visited {
+            for source in sources.get(*function).into_iter().flatten() {
+                *reaching_tests.entry(source.id()).or_default() += 1;
+                reached
+                    .entry(source.hazard)
+                    .or_default()
+                    .push((*hop, source));
+            }
+        }
+        let hazards: Vec<ReachedHazard> = reached
+            .into_values()
+            .filter_map(|calls| {
+                let source_count = calls.len();
+                let (hop, source) = calls
+                    .into_iter()
+                    .min_by(|(a_hop, a), (b_hop, b)| (a_hop, a.key()).cmp(&(b_hop, b.key())))?;
+                let witness = witness_chain(&source.call.record_id, &walk.visited, &graph.nodes);
+                let ambiguous = Some(CallResolution::Ambiguous.as_str());
+                Some(ReachedHazard {
+                    nearest: source.call.clone(),
+                    source_count,
+                    hop,
+                    path_resolution: if witness.iter().any(|s| s.via_resolution == ambiguous) {
+                        "ambiguous"
+                    } else {
+                        "resolved"
+                    },
+                    witness,
+                })
+            })
+            .collect();
+        if hazards.is_empty() {
+            continue;
+        }
+        for hazard in &hazards {
+            *hazard_test_counts.entry(hazard.nearest.hazard).or_default() += 1;
+        }
+        rows.push(TestHazardRow {
+            record_id: test.id.to_owned(),
+            symbol_name: test.name.to_owned(),
+            repo_relative_path: test.path.to_owned(),
+            span: test.span,
+            hazards,
+            depth_capped: walk.depth_capped,
+            repository_id: index.owner_of(test.id).map(str::to_owned),
+        });
+    }
+    if rows.is_empty() {
+        return Err(TestHazardsError::NoHazards {
+            test_count: tests.len(),
+            unproven_call_count,
+            depth_capped_test_count,
+            ambiguous_calls_followed: options.include_ambiguous,
+        });
+    }
+
+    rows.sort_by(|a, b| test_key(a).cmp(&test_key(b)));
+    let mut ranked: Vec<(&Source, usize)> = sources
+        .values()
+        .flatten()
+        .filter_map(|source| Some((source, *reaching_tests.get(&source.id())?)))
+        .collect();
+    ranked.sort_by(|(a, a_tests), (b, b_tests)| {
+        (Reverse(a_tests), a.hazard, a.key()).cmp(&(Reverse(b_tests), b.hazard, b.key()))
+    });
+    let (exposed_test_count, source_count) = (rows.len(), ranked.len());
+    rows.truncate(options.limit);
+    ranked.truncate(options.limit);
+    Ok(TestHazardsReport {
+        test_order: TEST_ORDER,
+        source_order: SOURCE_ORDER,
+        traversal: if options.include_ambiguous {
+            "outbound CALLS, resolved and ambiguous"
+        } else {
+            "outbound CALLS, resolved only"
+        },
+        max_depth: options.max_depth,
+        test_count: tests.len(),
+        exposed_test_count,
+        depth_capped_test_count,
+        hazard_test_counts,
+        source_count,
+        unproven_call_count,
+        limit: options.limit,
+        tests_truncated: exposed_test_count > rows.len(),
+        sources_truncated: source_count > ranked.len(),
+        sources: ranked
+            .into_iter()
+            .map(|(source, test_count)| HazardSource {
+                call: source.call.clone(),
+                test_count,
+                repository_id: index.owner_of(&source.call.record_id).map(str::to_owned),
+            })
+            .collect(),
+        tests: rows,
+        corpus_mode: "head_anchored",
+        disclaimer: TEST_HAZARDS_DISCLAIMER,
+    })
+}
+
+/// The facts read off one Rust test.
+struct Test<'a> {
+    id: &'a str,
+    name: &'a str,
+    path: &'a str,
+    span: Option<SourceSpan>,
+}
+
+impl<'a> Test<'a> {
+    fn read(id: &'a str, record: &'a GraphRecord) -> Option<Self> {
+        let GraphRecord::Node {
+            kind: NodeKind::Symbol,
+            name: Some(name),
+            repo_relative_path: Some(path),
+            language: Some(language),
+            span,
+            entry_point: Some(entry_point),
+            ..
+        } = record
+        else {
+            return None;
+        };
+        (language == "rust" && entry_point.kind == EntryPointKind::Test).then_some(Self {
+            id,
+            name,
+            path,
+            span: *span,
+        })
+    }
+
+    /// Whether the test harness could print `handle` for this test.
+    ///
+    /// The harness names modules from its crate root. The graph's name starts
+    /// at `src/`, which can be further out, and leaves out the file of a test
+    /// under `tests/`, so what the name lacks is read off the path.
+    fn is_printed_as(&self, handle: &str) -> bool {
+        if ends_with_path(self.name, handle) {
+            return true;
+        }
+        let module = self.path.strip_suffix(".rs").unwrap_or(self.path);
+        let module = module.strip_suffix("/mod").unwrap_or(module);
+        handle
+            .strip_suffix(self.name)
+            .and_then(|head| head.strip_suffix("::"))
+            .is_some_and(|head| ends_with_path(&module.replace('/', "::"), head))
+    }
+}
+
+/// Whether `path` ends in the whole segments of `tail`.
+fn ends_with_path(path: &str, tail: &str) -> bool {
+    !tail.is_empty()
+        && path
+            .strip_suffix(tail)
+            .is_some_and(|head| head.is_empty() || head.ends_with("::"))
+}
+
+/// The live tests `options` selects, in record-ID order.
+fn tests_in_scope<'a>(
+    graph: &ReachGraph<'a, '_>,
+    index: &RepositoryIndex,
+    options: &TestHazardsOptions<'_>,
+) -> Result<Vec<Test<'a>>, TestHazardsError> {
+    let mut tests: Vec<Test<'a>> = graph
+        .nodes
+        .iter()
+        .filter(|(id, _)| {
+            options
+                .repo
+                .is_none_or(|repo| index.owner_of(id) == Some(repo))
+        })
+        .filter_map(|(id, record)| Test::read(id, record))
+        .collect();
+    if tests.is_empty() {
+        return Err(TestHazardsError::NoTests);
+    }
+    if let Some(prefix) = options.under {
+        tests.retain(|test| path_is_under_prefix(test.path, prefix));
+        if tests.is_empty() {
+            return Err(TestHazardsError::ScopeNotFound {
+                prefix: prefix.to_owned(),
+            });
+        }
+    }
+    let Some(handle) = options.test else {
+        return Ok(tests);
+    };
+    // An exact name wins over the end of a longer one.
+    let exact = |test: &Test<'_>| test.id == handle || test.name == handle;
+    if tests.iter().any(exact) {
+        tests.retain(exact);
+    } else {
+        tests.retain(|test| test.is_printed_as(handle));
+    }
+    match tests.len() {
+        0 => Err(TestHazardsError::TestNotFound {
+            handle: handle.to_owned(),
+        }),
+        1 => Ok(tests),
+        _ => Err(TestHazardsError::AmbiguousTest {
+            handle: handle.to_owned(),
+            candidates: tests.iter().map(|test| test.id.to_owned()).collect(),
+        }),
+    }
+}
+
+/// One hazardous call.
+struct Source {
+    hazard: TestHazard,
+    call: HazardCall,
+}
+
+/// What makes two calls one source: the function and the API.
+type SourceId<'a> = (&'a str, &'a str);
+
+type SourceKey<'a> = (&'a str, Option<usize>, &'a str, &'a str, &'a str);
+
+impl Source {
+    fn id(&self) -> SourceId<'_> {
+        (&self.call.record_id, &self.call.api)
+    }
+
+    /// Position among calls of one hazard.
+    fn key(&self) -> SourceKey<'_> {
+        (
+            &self.call.repo_relative_path,
+            self.call.span.map(|span| span.start_byte),
+            &self.call.symbol_name,
+            &self.call.api,
+            &self.call.record_id,
+        )
+    }
+}
+
+/// Every selected hazardous call by calling function, and how many calls the
+/// `effects` lane could not prove.
+fn hazard_sources(
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &TestHazardsOptions<'_>,
+) -> (BTreeMap<String, Vec<Source>>, usize) {
+    // `effects` keeps the calls it can name; which hazard each is gets decided
+    // here, so the effect kind of these rules carries no meaning.
+    let rules: Vec<EffectRule> = TestHazard::ALL
+        .into_iter()
+        .flat_map(|hazard| hazard.extra_apis().iter().map(|api| *api as &str))
+        .chain(options.also.iter().map(|rule| rule.path.as_str()))
+        .filter_map(|path| EffectRule::parse(&format!("clock={path}")).ok())
+        .collect();
+    let answer = effects(
+        records,
+        index,
+        &EffectsOptions {
+            repo: options.repo,
+            also: &rules,
+            include_tests: true,
+            limit: usize::MAX,
+            ..EffectsOptions::default()
+        },
+    );
+    let (rows, unproven) = match answer {
+        Ok(EffectsReport {
+            rows,
+            unproven_call_count,
+            ..
+        }) => (rows, unproven_call_count),
+        Err(EffectsError::NoEffects {
+            unproven_call_count,
+            ..
+        }) => (Vec::new(), unproven_call_count),
+        Err(_) => (Vec::new(), 0),
+    };
+    let mut sources: BTreeMap<String, Vec<Source>> = BTreeMap::new();
+    for row in rows {
+        let Some((hazard, matched_by)) = classify(&row.api, options.also) else {
+            continue;
+        };
+        if !options.hazards.is_empty() && !options.hazards.contains(&hazard) {
+            continue;
+        }
+        let of_function = sources.entry(row.record_id.clone()).or_default();
+        // Two spellings of one API are two effect rows and one source.
+        match of_function
+            .iter_mut()
+            .find(|source| source.call.api == row.api)
+        {
+            Some(known) if known.call.call_span.is_none() && row.call_span.is_some() => {
+                known.call = hazard_call(hazard, matched_by, row);
+            }
+            Some(_) => {}
+            None => of_function.push(Source {
+                hazard,
+                call: hazard_call(hazard, matched_by, row),
+            }),
+        }
+    }
+    (sources, unproven)
+}
+
+fn classify(api: &str, also: &[TestHazardRule]) -> Option<(TestHazard, &'static str)> {
+    TestHazard::of_api(api)
+        .map(|hazard| (hazard, "catalog"))
+        .or_else(|| {
+            also.iter()
+                .find(|rule| rule.matches(api))
+                .map(|rule| (rule.hazard, "also"))
+        })
+}
+
+fn hazard_call(hazard: TestHazard, matched_by: &'static str, row: EffectRow) -> HazardCall {
+    HazardCall {
+        hazard: hazard.as_str(),
+        api: row.api,
+        matched_by,
+        record_id: row.record_id,
+        symbol_name: row.symbol_name,
+        role: row.role,
+        repo_relative_path: row.repo_relative_path,
+        span: row.span,
+        call_span: row.call_span,
+        call_span_absent_reason: row.call_span_absent_reason,
+        call_edge_record_id: row.call_edge_record_id,
+    }
+}
+
+type TestKey<'a> = (
+    Reverse<usize>,
+    Option<usize>,
+    &'a str,
+    Option<usize>,
+    &'a str,
+    &'a str,
+);
+
+fn test_key(row: &TestHazardRow) -> TestKey<'_> {
+    (
+        Reverse(row.hazards.len()),
+        row.hazards.iter().map(|hazard| hazard.hop).min(),
+        &row.repo_relative_path,
+        row.span.map(|span| span.start_byte),
+        &row.symbol_name,
+        &row.record_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn no_api_has_two_hazards_and_no_extra_repeats_the_effects_catalog() {
+        let mut seen = BTreeSet::new();
+        for hazard in TestHazard::ALL {
+            for api in hazard.extra_apis() {
+                assert!(seen.insert(*api), "{api} is cataloged twice");
+                assert!(EffectKind::of_path(api).is_none(), "{api} is an effect");
+                assert_eq!(TestHazard::of_api(api), Some(hazard));
+                assert!(EffectRule::parse(&format!("clock={api}")).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn environment_writes_are_told_apart_from_reads() {
+        for (api, hazard) in [
+            ("std::env::set_var", Some(TestHazard::EnvWrite)),
+            ("std::env::remove_var", Some(TestHazard::EnvWrite)),
+            ("std::env::set_current_dir", Some(TestHazard::EnvWrite)),
+            ("std::env::var", Some(TestHazard::EnvRead)),
+            ("std::env::current_dir", Some(TestHazard::EnvRead)),
+            ("std::fs::write", None),
+            ("std::process::exit", None),
+        ] {
+            assert_eq!(TestHazard::of_api(api), hazard, "{api}");
+        }
+    }
+
+    #[test]
+    fn error_codes_and_exit_codes_are_stable() {
+        let ambiguous = TestHazardsError::AmbiguousTest {
+            handle: "x".to_owned(),
+            candidates: Vec::new(),
+        };
+        let none = TestHazardsError::NoHazards {
+            test_count: 1,
+            unproven_call_count: 0,
+            depth_capped_test_count: 0,
+            ambiguous_calls_followed: false,
+        };
+        assert_eq!(
+            (ambiguous.code(), ambiguous.exit_code()),
+            ("ambiguous_symbol", 1)
+        );
+        assert_eq!((none.code(), none.exit_code()), ("no_hazards", 2));
+    }
 }
