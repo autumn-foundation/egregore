@@ -93,7 +93,7 @@ pub struct DriftReachOptions<'q> {
 pub enum DriftReachError {
     /// The (scoped) corpus holds no live `SemanticDrift` record.
     NoDrift {
-        /// Human-readable remedy.
+        /// Human-readable cause ([`super::NO_DRIFT_RECORDS_MESSAGE`]).
         message: String,
     },
     /// `--max-depth` was zero.
@@ -307,9 +307,7 @@ pub fn drift_reach(
     }
     if drifts.is_empty() {
         return Err(DriftReachError::NoDrift {
-            message: "no SemanticDrift records in scope; replay history with `eg ingest --embed` \
-                      (or `eg scan-history` + embedded ingest) to measure drift"
-                .to_owned(),
+            message: super::NO_DRIFT_RECORDS_MESSAGE.to_owned(),
         });
     }
     let total_drift_records = drifts.len();

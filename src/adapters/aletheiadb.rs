@@ -33,6 +33,14 @@ use crate::{
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
+mod string_table;
+mod undecodable;
+
+pub use undecodable::{
+    RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
+    UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
+};
+
 #[cfg(feature = "embeddings")]
 const SEMANTIC_INITIAL_CANDIDATE_MULTIPLIER: usize = 8;
 #[cfg(feature = "embeddings")]
@@ -832,6 +840,19 @@ impl EmbeddedAletheiaSink {
         read_as_of: Option<::aletheiadb::Timestamp>,
         indexes_on_close: IndexesOnClose,
     ) -> AdapterResult<Self> {
+        let mut sink = Self::open_unindexed(data_dir, lease, read_as_of)?;
+        sink.rebuild_lookup_indexes()?;
+        Ok(sink)
+    }
+
+    /// Opens the store without reading its records into the lookup indexes,
+    /// which fails on a record that does not decode. Only a scan of the
+    /// physical records may use the result: every lookup answers "absent".
+    fn open_unindexed(
+        data_dir: &Path,
+        lease: Option<StoreLease>,
+        read_as_of: Option<::aletheiadb::Timestamp>,
+    ) -> AdapterResult<Self> {
         // Test-only: cap concurrent embedded stores (and serialise under disk
         // pressure) before spinning up the store's background flush thread.
         #[cfg(test)]
@@ -857,6 +878,7 @@ impl EmbeddedAletheiaSink {
         // process-global and read once at open, so this is a per-process budget.
         config.persistence.max_interned_strings =
             usize::try_from(super::preflight::MAX_INTERNED_STRINGS).unwrap_or(usize::MAX);
+        string_table::pin_string_ids(&config);
         let db = ::aletheiadb::AletheiaDB::with_unified_config(config).map_err(|error| {
             // Issue #54: the key material loaded (checked pre-open), so a
             // failed open under an encrypted marker means a wrong key.
@@ -875,7 +897,7 @@ impl EmbeddedAletheiaSink {
                 message: classify_open_error(data_dir, &error.to_string()),
             }
         })?;
-        let mut sink = Self {
+        Ok(Self {
             db,
             node_lookup: NodeLookupIndex::default(),
             tombstone_ids: BTreeMap::new(),
@@ -898,9 +920,7 @@ impl EmbeddedAletheiaSink {
             per_record_fallback_writes: 0,
             #[cfg(test)]
             read_back_edge_reads: std::sync::atomic::AtomicUsize::new(0),
-        };
-        sink.rebuild_lookup_indexes()?;
-        Ok(sink)
+        })
     }
 
     /// Opens a store and pre-loads embedding vectors so they are stored in each
@@ -3108,6 +3128,52 @@ impl EmbeddedAletheiaSink {
         Ok(repositories)
     }
 
+    /// The windows of the bounded history replays stored for
+    /// `repository_id`, oldest write first. Empty for a store with full
+    /// history or none.
+    ///
+    /// Reads only the few `HistoryReplayWindow` nodes, through the label
+    /// index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an embedded read operation fails.
+    pub fn history_replay_windows(
+        &self,
+        repository_id: &str,
+    ) -> AdapterResult<Vec<crate::ir::HistoryReplayWindowPayload>> {
+        let tombstoned = self.active_deleted_ids()?;
+        let mut windows = BTreeMap::new();
+        for node_id in self
+            .db
+            .scan_nodes_by_label(node_label(NodeKind::HistoryReplayWindow))
+        {
+            let Ok(node) = self.view_node(node_id) else {
+                // Not visible in this view.
+                continue;
+            };
+            let Some(record_id) = optional_str_property(
+                "history_replay_windows",
+                "codegraph_id",
+                node.get_property("codegraph_id"),
+            )?
+            else {
+                continue;
+            };
+            if tombstoned.contains(record_id.as_str()) {
+                continue;
+            }
+            let record = self.read_node_record(&record_id, node_id)?;
+            if let Some(window) = record.history_replay_window()
+                && crate::history::history_replay_window_id(repository_id, window) == record_id
+            {
+                let seq = self.node_write_seq("history_replay_windows", node_id)?;
+                windows.insert((seq, record_id), window.clone());
+            }
+        }
+        Ok(windows.into_values().collect())
+    }
+
     /// The IDs among `repositories` whose identity is local, missing, or
     /// does not match the ID.
     fn local_path_ids(
@@ -3444,7 +3510,8 @@ impl GraphSink for EmbeddedAletheiaSink {
 impl EmbeddedAletheiaSink {
     fn rebuild_lookup_indexes(&mut self) -> AdapterResult<()> {
         for node_id in self.view_node_ids() {
-            self.index_stored_node(node_id, "embedded-store")?;
+            self.index_stored_node(node_id, "embedded-store")
+                .map_err(|error| name_stored_record(error, "node", node_id.as_u64()))?;
             // Rebuild edge_seqs: track the latest egregore_seq stored on each edge.
             // A higher seq means the edge was written later than something with a lower seq.
             for edge_id in self.view_outgoing_edges(node_id) {
@@ -4598,6 +4665,7 @@ impl EmbeddedAletheiaSink {
             basis,
             call_site_spans,
             is_exhaustive,
+            import_scope,
             temporal,
             summary,
             producer,
@@ -4634,6 +4702,12 @@ impl EmbeddedAletheiaSink {
         // Struct-literal exhaustiveness marker on `CONSTRUCTS` edges (issue #443).
         let is_exhaustive_str = is_exhaustive.map(|value| if value { "true" } else { "false" });
         builder = insert_optional(builder, "is_exhaustive", is_exhaustive_str);
+        // Declaring scope of a file-level `IMPORTS` edge (issue #659).
+        builder = insert_optional(
+            builder,
+            "import_scope",
+            import_scope.map(crate::ir::ImportScope::as_str),
+        );
         // Retained per-call-site spans on resolved `CALLS` edges (issue #462),
         // stored as a JSON array of `SourceSpan`s, mirroring `producer_json`.
         let call_site_spans_json = call_site_spans
@@ -5456,8 +5530,17 @@ impl EmbeddedAletheiaSink {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn read_node_record_internal(
+        &self,
+        record_id: &str,
+        node_id: ::aletheiadb::NodeId,
+    ) -> AdapterResult<GraphRecord> {
+        self.decode_node_record(record_id, node_id)
+            .map_err(|error| name_stored_record(error, "node", node_id.as_u64()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_node_record(
         &self,
         record_id: &str,
         node_id: ::aletheiadb::NodeId,
@@ -6209,6 +6292,15 @@ impl EmbeddedAletheiaSink {
         record_id: &str,
         node_id: ::aletheiadb::NodeId,
     ) -> AdapterResult<GraphRecord> {
+        self.decode_tombstone_record(record_id, node_id)
+            .map_err(|error| name_stored_record(error, "node", node_id.as_u64()))
+    }
+
+    fn decode_tombstone_record(
+        &self,
+        record_id: &str,
+        node_id: ::aletheiadb::NodeId,
+    ) -> AdapterResult<GraphRecord> {
         let node = self
             .view_node(node_id)
             .map_err(|error| read_back_error(record_id, error.to_string()))?;
@@ -6265,12 +6357,21 @@ impl EmbeddedAletheiaSink {
         Ok(record)
     }
 
+    fn read_edge_record_internal(
+        &self,
+        record_id: &str,
+        edge_id: ::aletheiadb::EdgeId,
+    ) -> AdapterResult<GraphRecord> {
+        self.decode_edge_record(record_id, edge_id)
+            .map_err(|error| name_stored_record(error, "edge", edge_id.as_u64()))
+    }
+
     // A long but flat field-by-field edge reconstruction; each optional edge
     // property (resolution, frame_resolution, frame_index, basis,
     // call_site_spans_json, is_exhaustive, …) is parsed inline, so the line
     // count exceeds the default lint threshold.
     #[allow(clippy::too_many_lines)]
-    fn read_edge_record_internal(
+    fn decode_edge_record(
         &self,
         record_id: &str,
         edge_id: ::aletheiadb::EdgeId,
@@ -6366,6 +6467,18 @@ impl EmbeddedAletheiaSink {
                 )?
                 .as_deref(),
             )?,
+            import_scope: optional_str_property(
+                record_id,
+                "import_scope",
+                edge.get_property("import_scope"),
+            )?
+            .as_deref()
+            .map(|value| {
+                crate::ir::ImportScope::from_wire(value).ok_or_else(|| {
+                    read_back_error(record_id, format!("import_scope invalid: {value}"))
+                })
+            })
+            .transpose()?,
             call_site_spans: optional_str_property(
                 record_id,
                 "call_site_spans_json",
@@ -6485,6 +6598,31 @@ fn read_back_error(record_id: &str, message: impl Into<String>) -> AdapterError 
     AdapterError::ReadBack {
         record_id: record_id.to_owned(),
         message: message.into(),
+    }
+}
+
+/// Adds to a decode error what an operator needs to find the stored record
+/// (issue #613): its domain, its storage ID and the command that lists it.
+///
+/// A stored record ID of no known domain is not repeated: damage can put any
+/// stored text in its place, so the storage ID names the record instead.
+fn name_stored_record(error: AdapterError, entity: &str, storage_id: u64) -> AdapterError {
+    let AdapterError::ReadBack { record_id, message } = error else {
+        return error;
+    };
+    let (record_id, domain) = match (
+        undecodable::known_record_id(&record_id),
+        crate::daemon::IngestDomain::of_id(&record_id),
+    ) {
+        (Some(_), Some(domain)) => (record_id, domain.as_str()),
+        _ => (format!("(stored {entity} {storage_id})"), "unknown"),
+    };
+    AdapterError::ReadBack {
+        record_id,
+        message: format!(
+            "{message} (domain {domain}, stored {entity} {storage_id}; `eg repair run --data-dir \
+             <dir> --records` lists every stored record that does not decode)"
+        ),
     }
 }
 
@@ -9060,6 +9198,44 @@ mod tests {
                 expected,
                 "role must survive the embedded round trip for {id}"
             );
+        }
+    }
+
+    #[test]
+    fn import_scope_round_trips_through_the_embedded_store() {
+        // Issue #659: the scope survives the store, and an edge written before
+        // the field existed reads back as unknown.
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("import-scope-round-trip-store");
+        let importer = stable_id(&["node", "file", "src/importer.rs"]);
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        sink.write_record(&file_record(&importer, "importer"))
+            .expect("importer should write");
+        for scope in [
+            Some(crate::ir::ImportScope::Production),
+            Some(crate::ir::ImportScope::Test),
+            Some(crate::ir::ImportScope::Both),
+            None,
+        ] {
+            let target = stable_id(&["node", "file", &format!("src/{scope:?}.rs")]);
+            sink.write_record(&file_record(&target, "target"))
+                .expect("target should write");
+            let mut edge = GraphRecord::edge(
+                EdgeLabel::Imports,
+                importer.clone(),
+                target,
+                Some("1.0".to_owned()),
+                "imports".to_owned(),
+            );
+            if let Some(scope) = scope {
+                edge = edge.with_import_scope(scope);
+            }
+            sink.write_record(&edge).expect("edge should write");
+            let read_back = sink
+                .read_back(edge.id())
+                .expect("read should succeed")
+                .expect("edge should be found");
+            assert_eq!(read_back.import_scope(), scope);
         }
     }
 
@@ -12141,6 +12317,7 @@ mod tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 producer,
                 ..
@@ -12157,6 +12334,7 @@ mod tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 summary: text.to_owned(),
                 producer,
@@ -12220,6 +12398,7 @@ mod bulk_tests {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: "edge".to_owned(),
             producer: None,
@@ -12881,6 +13060,7 @@ mod bulk_tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 producer,
                 ..
@@ -12897,6 +13077,7 @@ mod bulk_tests {
                 basis,
                 call_site_spans,
                 is_exhaustive,
+                import_scope,
                 temporal,
                 summary: new_summary.to_owned(),
                 producer,

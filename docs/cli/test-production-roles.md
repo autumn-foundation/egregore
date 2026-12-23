@@ -38,6 +38,30 @@ a module file also loaded by a non-test declaration still compiles into the
 production build, so it — and the symbols it defines — keeps `production`.
 Marking it `test` would hide production risk behind a test label.
 
+### Import scope
+
+Rust `Import` records carry a `role` too (issue #659), by signals (b) and (c),
+the body of a test function (signal (a) on the enclosing `fn`), and one more:
+an exact `#[cfg(test)]` on the `use` line itself, which compiles it for tests
+only. Out-of-line test modules mark their `Import` records like their symbols.
+
+Every `use` in a file that resolves to one module shares a single file-level
+`File —IMPORTS→ Module|File` edge. Its optional `import_scope` field says who
+wrote them:
+
+| `import_scope` | Meaning |
+|---|---|
+| `production` | Only production `use` lines resolve to the target. |
+| `test` | Only test `use` lines do: test-only coupling. |
+| `both` | At least one of each. |
+| absent | Unknown, never `production`: the edge predates issue #659, is not a file-level import edge, or only test lines resolve to the target while a production line in the file imports by a module-relative path (`super::…`, `self::…`, or `mod api; use api::…`), or by a `crate::…` path that the library and the binary resolve differently, and that may name it too. |
+
+Every leaf of a grouped `use` is read, so `use crate::{api::Store};` counts as
+a production import of `api`.
+
+It never moves an edge ID. `eg query stability` reads it to leave test-only
+coupling out.
+
 ### What `role` is not
 
 - **Not** a confidence: `role` is a `TrustClass::SourceDerived` code-graph

@@ -72,6 +72,8 @@ pub enum ReadKey {
     /// The impl-target index entries whose qualified name ends in this leaf
     /// (issues #267, #441).
     ImplLeaf(String),
+    /// `imports_by_name[name]` (issue #667).
+    Import(String),
 }
 
 /// BLAKE3 digest of one index entry's value.
@@ -105,6 +107,7 @@ fn read_digest(index: &DefinitionIndex<'_>, key: &ReadKey) -> Digest {
                 .collect();
             write!(hasher, "{entries:?}")
         }
+        ReadKey::Import(name) => write!(hasher, "{:?}", index.imports_by_name.get(name.as_str())),
         ReadKey::ImplLeaf(leaf) => {
             let entries: Vec<_> = index.impl_index.with_leaf(leaf).collect();
             write!(hasher, "{entries:?}")

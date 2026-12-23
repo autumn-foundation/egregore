@@ -277,6 +277,21 @@ installable observability seam, so the engine's own reason cannot be quoted; and
 there is NO automatic repair — the remedy is a fresh `--data-dir`. See
 `docs/cli/semantic-index-identity.md` and `docs/cli/store-upgrade.md`.
 
+### `eg repair run --records` (#613)
+
+Finds stored records that no longer decode and, under `--confirm`, takes them
+out in one transaction under the store lease. List by default, from a private
+copy. A tombstone with only its producer damaged is rewritten in place of
+retired, so a deletion is never undone. Records of an unknown schema version and
+entities that Egregore did not write are counted and never changed; a damaged
+node with such an edge is kept (`keep_protected_edge`). Rows carry a
+record ID only when it has the form of a known domain, and never a stored value.
+Every decode error names the record's domain, its storage ID and this command.
+HONEST LIMITS: a wrong string that still decodes is not found, and content comes
+back only by ingesting the source again. The cause, a kill between the renames of
+the string table and the graph file, is prevented by ADR 0018. See
+`docs/cli/repair.md`.
+
 ## Runtime logs
 
 ### `eg scan-logs` (#319/#320/#321)
@@ -295,7 +310,9 @@ instants preserved at full sub-second precision — fixed-width nanoseconds, so 
 whole-second commit endpoint counts a `12:30:00.900` occurrence as after
 `12:30:00`, not on the boundary; `len == occurrence_count`). Both are `#[serde(default)]` so legacy
 `log:v2:` records still deserialize. Raw log text never enters the graph;
-excerpts are `template-v1`-normalized, redacted, and bounded. Deterministic
+excerpts are `template-v1`-normalized, redacted, and bounded. A log outside
+`--repo-path` is recorded as `<PATH>/<file name>`, never its host directory, so its
+IDs do not depend on where it lives (issue #604). Deterministic
 and byte-stable; CRLF and LF checkouts yield identical IDs. Unrecognized
 (binary/non-UTF-8) input exits 1 with a machine-readable diagnostic and no partial
 output. Add `--protected-raw-artifacts --protected-store <dir> --producer <id>`
@@ -484,8 +501,11 @@ the in-memory resume passed 6,986 MiB before it finished parsing. A frontier of 
 repositories, one whose chains share a commit SHA, or one written with `--raw-literals`
 that the run redacts resumes in memory (`StreamedResume::InMemory`). Pinned by
 `tests/integration/history_streamed_resume.rs` and the stub-state tests in
-`src/history_delta/tests.rs`. Honest limit: `eg refresh`'s history catch-up still resumes in
-memory.
+`src/history_delta/tests.rs`. The history catch-up of `eg refresh` streams its frontier the
+same way, with the same three in-memory cases, which it names on stderr. A cold-cache
+refresh (the first after `eg init`) finds the records to retire in the store as stored,
+without rebuilding every commit: 13,569 MiB to 3,387 MiB on a 60-commit slice of this
+repository.
 
 ### `eg ingest --adapter daemon` sends every record domain (#559)
 
@@ -587,6 +607,26 @@ or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those two
 commands on a working tree whose `.git/config` you have not read.
 
+### A repository's symlinks never make a read leave it (Warden)
+
+A committed symlink is an ordinary `git clone` result, so `eg scan`, `refresh`,
+`init`, `import docs` and `brief` never read a file that resolves outside the
+repository root. Discovery skips a tracked path whose directory resolves
+outside the root (a shipped checkout's `vendor -> /elsewhere`); the manifest
+reader refuses a `Cargo.lock` or `Cargo.toml` it opens by name when it resolves
+outside (the lockfile reads as `lockfile_unreadable`, the manifest as
+unverifiable); `import docs` treats an outside doc root as absent; and `brief`
+counts zero lines for an untracked path that resolves outside or is not a
+regular file (`/dev/zero` used to grow one line buffer until the allocation
+aborted). The shared check is `crate::fs::resolves_within_repo` /
+`read_repo_file`; symlinks that stay inside the repository are followed as
+before. `tests/integration/scan_symlink_escape.rs` drives each case through the
+binary. See `docs/cli/scan.md`, "Nothing outside the repository is read".
+
+Honest limit: the check resolves a path, then reads it. A local process that
+swaps a directory for a symlink between the two can still race it; the threat
+model here is repository content, not a concurrent local attacker.
+
 ### Receiver method calls with an unproven type are `ambiguous` (#589)
 
 A `CALLS` edge is labeled `resolved` (confidence `1.0`, with call-site spans)
@@ -603,6 +643,59 @@ this shape. The change is extractor precision, not a record-shape change, so
 `SCHEMA_VERSION` is unchanged; a re-scan re-labels every edge. Tests:
 `tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
 in `src/languages/cross_file.rs`.
+
+### A `resolved` call names its callee's owner (#667, #656)
+
+A shared name is not a shared identity. The extractor records what the path that
+names a callee, or types its receiver, refers to where it is written (the module's own items, its
+imports, the enclosing blocks' imports), and the resolver compares that with the
+type whose `impl` block holds the candidate:
+
+- **Same-named types.** `Config::default()`, `self.m()` and `x.m()` on an `x:
+  Config` never bind a method of another module's `Config`. When the named type has no such method in the graph
+  (a `#[derive(Default)]`), the call is `unresolved`.
+- **Trait-impl methods.** `impl Trait for T` is a certain callee only when `T` is
+  a proven local type and the receiver reaches it without a dereference.
+  Otherwise the edge is `ambiguous`: on an external type (`impl Sealed for
+  String`) or an alias, the type's own method wins; behind a reference, an
+  `impl Trait for &mut T` is found first.
+- **Local bindings.** A bare call of a parameter, `let`, closure parameter or
+  pattern binding is `unresolved`, because its callee is a value and never a
+  graph symbol. The same holds inside a macro's arguments
+  (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
+  before or outside the binding keeps its edge.
+- **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
+  binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
+  crate that the repository does not hold is at most `ambiguous`.
+
+Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
+rust-analyzer judged its call site; before = trunk `481faa9`):
+
+| Repository | `resolved` correct / judged, before | after | true calls with any edge |
+| --- | --- | --- | --- |
+| regex `fde4946` | 2709 / 2731 | 3065 / 3065 | 81.3%, unchanged |
+| http `e8e7ef1` | 365 / 368 | 388 / 388 | 71.8%, unchanged |
+| bytes `67edc2b` | 284 / 286 | 285 / 285 | 64.9%, unchanged |
+| clap `275db34e` | 1289 / 1291 | 1296 / 1297 | 69.4%, unchanged |
+| ripgrep `3e85c6c` | 1456 / 1463 | 1458 / 1458 | 76.3%, unchanged |
+| serde_json `fb0e084` | 389 / 392 | 384 / 386 | 66.9%, unchanged |
+| semver `9e60e4c` | 131 / 131 | 131 / 131 | 87.8%, unchanged |
+| aho-corasick `6c0abf5` | 299 / 302 | 312 / 315 | 80.0%, unchanged |
+
+The first four are the issue's repositories; the fix was developed against
+their errors, and the errors in the other four drove two later rules, so none of
+the eight is an unseen sample. Of the 6 edges still judged wrong, 3 (clap,
+serde_json) sit in `#[cfg]` branches that rust-analyzer did not analyze, and 3
+(aho-corasick) are calls through a generic bound with one in-crate implementor,
+which #267 labels `resolved` by design.
+
+Honest limits: a type that only a glob import brings into scope is identified by
+its name when that name is unique in the crate, else not at all; an unknown crate
+name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
+own library, because the facts do not hold package names; macro-expanded bindings
+are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+facts did, so `CACHE_SCHEMA_VERSION` is now 38. A re-scan re-labels every edge.
+Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -820,8 +913,15 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 `subsystem`, `symbol`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers`) expose
 `--all-history` (union) / `--at-head` (force head), mutually exclusive with each other and with
 `--at`/`--as-of` where offered (exit 1 `unsupported_combination`); `symbol` discloses the corpus
-per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
+per NDJSON row rather than on an envelope. History-analysis lanes are union by design. When a
+`scan-history` window leaves the stamped HEAD out, HEAD-anchored lanes read the newest indexed
+commit instead, unless the store also holds working-tree records (issue #616). The full
 contract is documented once in `docs/cli/corpus-modes.md`.
+
+History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
+commit look absent. A window that leaves out a commit named by `--at`, `--as-of` or a range is
+refused with `commit_outside_history_window`, and a window that holds no stored commit with
+`empty_history_window` (both exit 2, JSON envelope on stdout in every `--format`).
 
 ```powershell
 # Symbol-level cross-domain context
@@ -1109,8 +1209,9 @@ reads `agent_observation` for any agent claim whatever its evidence), the daemon
 `observations_for_symbol` / `criteria_for_task` verbs, and the MCP
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
 All three transports call the SAME derivation, so the RULE cannot drift; the one
-caveat is that CLI lanes derive over their corpus-filtered slice while the daemon
-has no corpus selector — same rule, potentially a different snapshot. Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
+cross-domain verbs have no corpus selector (`observations_for_symbol` reads the
+HEAD-anchored corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1359,7 +1460,7 @@ bare `use`) keyword prefix the extractor leaves on a re-export node's `name`
 (`pub use crate::internal::Widget`) is stripped before matching, so `crate::…` re-export sites
 are found (issue #449). Liveness follows the shared
 latest-write-wins `Liveness` gate so `--graph` and `--data-dir` agree on tombstoned/revived
-imports. This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
+imports. An import repeated in one file gives one row per site (issue #623, ADR 0019). This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
 `scan-history` graph the lane now defaults to the HEAD-anchored corpus (imports current at each
 repository's stamped HEAD), flipping the pre-#427 default that read the UNION of all commit
 snapshots (history replay never tombstones a later-removed import, so under the old default an
@@ -1711,6 +1812,21 @@ store snapshot as the records: one store copy and one engine open per answer
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
+### Daemon reads of a history store (#638)
+
+The daemon answers unpinned verbs from the head view of a `scan-history` store
+and never rebuilds every commit (ADR 0020). A plain `symbol_by_name` returns
+what `eg query symbol` returns: one row per live symbol at HEAD, then deleted
+symbols as `status: "deleted"` rows with the same `deletion` object.
+`params.all_history: true` returns one row per commit (the behavior before
+#638); it is refused with `as_of`. `file_defines` lists the file at HEAD (it
+answered nothing over a history store before), `observations_for_symbol` and
+`clone_classes` (and `eg query clones`, which used to count deleted bodies as
+live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
+`symbol_by_name` and `file_defines`. Verbs pinned to a commit or instant answer
+as before. `eg query symbol --daemon --format text` prints the deletion lines of
+the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
+
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
 `eg query symbols <PATTERN>` used to list every commit version of every
@@ -1905,7 +2021,7 @@ with `--no-index`; a failed auto-build prints a one-line stderr warning and neve
 fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic `.idx.tmp`
 + rename, deterministic bytes) and refuses (exit 2) any graph a cold load would
 reject. A query path never writes it; `eg init`/`eg refresh` build none. Migrated lanes (`deps`, `context`/`symbol`, `at`/`locate`, `file`,
-`who-imports`, `transitive-callers`, `tests`) take the fast path only for the plain current-state, unscoped
+`who-imports`, `transitive-callers`, `transitive-callees`, `tests`) take the fast path only for the plain current-state, unscoped
 invocation; `--repo`/`--at`/`--as-of`/`--repo-path` and every other `--graph`
 lane stay on the cold full-file scan. Composing with #457 (which made
 `deps`/`who-imports` HEAD-anchor by default over a history store), the index
@@ -2155,6 +2271,12 @@ Works over `--graph` and `--data-dir`, honors `--repo` scoping with per-reposito
 cross-repo bleed), and rejects `--limit` outside 1..=500 (`invalid_limit`, exit 1). Read-only,
 deterministic, `--format text` view available. See `docs/cli/recency.md`.
 
+A window (`--max-commits` / `--commits-since`) is never silent (#628): every answer read
+through one carries `history_window` (a lane that reads only the commits it names ignores the flag), and one that left commits out reads `corpus_mode: windowed_union`. A
+commit whose parent is not indexed is a bound, not a change: `recency` and `who` say
+`last_change_basis: at_or_before_window_start`, `lifeline` says `in_window_at_start`, and
+`origin` exits 2 with `introduced_before_history`. See `docs/cli/corpus-modes.md`.
+
 ### `eg query hotspots`
 
 `eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at
@@ -2175,7 +2297,8 @@ runs, `--format text` view available. See `docs/cli/hotspots.md`.
 `eg query panic-reach` joins the panic inventories (`unwrap-expect` #223 production sites,
 `risk-markers` #210 `panic!`/stub macros outside test code) with the public API surface (#213)
 through the call graph. Entry points are public functions (declared or re-exported) and `pub`
-methods of public types. Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
+methods of public types; a method's owner is the type its `impl` block names, resolved across
+modules, imports and re-exports by record ID, never by leaf name (#619). Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
 widens and rows disclose `path_resolution`) up to `--max-depth` (default 6, max 32, 0 = own body).
 Rows carry the reachable site count, per-category counts, the nearest site and one witness chain
 (smallest `(parent, edge)` pointer per hop), plus `depth_capped` when counts are lower bounds. The
@@ -2197,6 +2320,26 @@ nearest hop ascending, then path, name, record ID. HEAD-anchored over history. E
 `invalid_limit` / `invalid_max_depth` / bad `--repo`; 2 `no_entry_points` / `no_unsafe_sites` /
 `no_match`. Leads, never proof (`disclaimer`): soundness, dependencies, macros and dynamic dispatch
 are out of scope. See `docs/cli/unsafe-reach.md`.
+
+### `eg query effects`
+
+`eg query effects` lists Rust functions that call into the world outside the process. It joins the
+current unresolved `CALLS` edges with the file's `Import` nodes (parsed back with Tree-sitter) and
+matches the resulting path against a closed catalog of `std` entry points, plus their `tokio` /
+`async_std` twins in `fs`, `net` and `process`. Kinds, in answer order: `process`, `network`,
+`fs_write`, `fs_read`, `env`, `clock`, `exit`; `--also KIND=PATH` adds a dependency's entry points
+(`matched_by: also`). One row is one (function, written callee) pair with `path_basis`
+(`full_path` / `file_import` / `super_glob`). An import whose path starts with another imported name
+is followed to its end. A call whose import is missing, or conflicting at any step, is
+counted in `unproven_call_count`, never guessed; a test-code call is counted in `test_row_count`
+unless `--include-tests`. `call_span` is present only on the function that holds the file's first
+call with that spelling, else `call_span_absent_reason`. `--from <name | record ID>` keeps what one
+function reaches over resolved `CALLS` (shared walk with `panic-reach`), with hop, witness and
+`depth_capped`. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `invalid_also` / `ambiguous_symbol` / bad `--repo`; 2 `no_rust_functions` /
+`scope_not_found` / `no_match` (`--from` names nothing) / `no_effects`. Leads, never proof
+(`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
+dependencies are out of scope. See `docs/cli/effects.md`.
 
 ### `eg query advisories`
 
@@ -2773,7 +2916,8 @@ pull-only, per-named-repo — no polling, no webhooks. See
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
 (kept by a full-history `eg init` and by each catch-up) and ingesting only the
 lines the frontier lacks. The report's `history.status` is a stable code:
-`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
+(a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
 `skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
 caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
 A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
@@ -2803,6 +2947,10 @@ tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;
 `incremental::head_stale_tombstones`). History-only records and the
 `Repository` node are never retired; commit-pinned reads are unchanged.
+A repeated `eg init` tombstones the live working-tree records its scan no
+longer produces (`incremental::live_working_tree_ids` /
+`stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
+directory's file cache, so renamed code is never answered as live (#676).
 Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
 `tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
@@ -2818,7 +2966,9 @@ different content. Before this it re-versioned every node: the store grew by one
 version per node per refresh. An unchanged node's current version keeps the
 `valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
 current-tree rows read "recorded since first seen". A committer-date or agent-set
-`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`valid_time` is compared exactly. A project node's `transaction_time`, the instant
+of its import, is cleared too (#639), so importing an unchanged project file again
+adds no row. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
 `reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
 `docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
 `docs/cli/refresh.md`.
@@ -2837,6 +2987,13 @@ store). `eg ingest --adapter embedded` additionally prints the machine-readable
 write lease; strictly read-only audits read a throwaway snapshot copy. See
 `docs/cli/embedded-concurrency.md`.
 
+### Daemon start failures (#668)
+
+`eg daemon start` watches the `daemon run` process it spawns. If that process exits, the
+start fails at once (exit 1) with `daemon_start_failed` and the daemon's own error; if it
+is still running after 10 s without answering, the start fails with
+`daemon_start_timed_out` and leaves the process alone. See `docs/cli/daemon-start.md`.
+
 ### Daemon operational status (#61)
 
 Daemon operational status (issue #61): `eg daemon status` / `GET /v1/status`
@@ -2850,7 +3007,15 @@ counted at the single write-admission reject site so background job-path
 rejections count too), `timeout` (`query_timeout`), `auth` (`unauthorized`), and
 `schema_validation` (`unknown_schema_version`). The existing `pressure` block
 (#45) and scalar fields are unchanged; a status read is strictly read-only and
-never mutates jobs or counters. Every field is a count/age/timestamp/code — safe
+never mutates jobs or counters. Issue #639 adds `pressure.oldest_pending` (the
+admission time and age of the oldest pending write) and `write_stages` (count and
+last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
+`index_persist`). A write request waits for its result at most `wait_ms` (default
+25 s, below the client's own timeout): a write the worker has not started by then is
+given up as `429 queue_full` with nothing written, and one that runs answers
+`504 write_pending` and may still commit. A receipt is appended to a
+journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2). The daemon serves at most
+`write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
 to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
 operational triage. See `docs/cli/daemon-status.md` and
 `docs/schema/daemon-api.md`.
@@ -3162,6 +3327,8 @@ is HEAD-anchored by default over a `scan-history` store (`--all-history` /
 listed under `absent_targets`, never ranked with a fabricated zero; non-finite
 or negative scores are skipped and listed; every caller is tallied under the
 weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
+No `eg` command writes `SemanticDrift` records (issue #675): this lane and `eg query
+drift` answer only over an external producer's records, and both exit-2 messages say so.
 Rows are re-test prioritization leads, never proof of breakage. Read-only,
 byte-identical across runs and across `--graph`/`--data-dir`. See
 `docs/cli/drift-reach.md`.
@@ -3196,9 +3363,8 @@ abstract / all type symbols by `symbol_kind` (`trait`, `interface` abstract;
 ratio is integer per-mille rounded half up: no float reaches the wire. SDP
 violations list each `from -> to` file pair with `I(to) > I(from)`, gap
 descending. Test-role files and test-role nodes are left out unless
-`--include-tests`, and so is a file-level `IMPORTS` edge that only
-test-scoped `use crate::…` lines explain (`test_only_import_edges`; Codex
-P2 on #657). `--by distance|instability|fan-in|fan-out|sdp-violations`
+`--include-tests`, and so is a file-level `IMPORTS` edge whose
+`import_scope` is `test` (`test_only_import_edges`; issue #659). `--by distance|instability|fan-in|fan-out|sdp-violations`
 (instability ascending, the rest descending; isolated files last; ties on
 fan-in, then path, then record ID). HEAD-anchored by default over a
 `scan-history` store (head-view eligible, ADR 0015). Exit 0 answer, 1
@@ -3211,7 +3377,10 @@ twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
 the first `fn`, the twin's own name, is masked), and every co-live commit
 (both twins present, at least one parent where both were present) sorts body
-changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+changes, judged against those co-live parents only, into co-edits and lone
+edits. A fix merged in from a line without the other twin is a lone edit at
+the merge, with `merged_in` {`parent_commit`, `introduced_by_commit`} (#648).
+Lone edits
 carry similarity before/after and `twin_split` (parent bodies identical apart
 from the names). Only pairs with a lone edit are listed; identical pairs at
 HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in

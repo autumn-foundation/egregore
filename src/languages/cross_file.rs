@@ -46,11 +46,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::crate_attribution::CrateAttributionIndex;
 use crate::ir::{
-    CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan, SymbolRole, stable_id,
+    CallResolution, EdgeLabel, GraphRecord, ImportScope, NodeKind, SourceSpan, SymbolRole,
+    stable_id,
 };
-use crate::languages::rust::is_impl_target_kind;
+use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 
+mod callee_owner;
 pub mod incremental;
+
+pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm};
 
 /// A callable definition exported by a per-file extractor for repo-wide
 /// resolution.
@@ -77,6 +81,17 @@ pub struct DefinitionFact {
     /// never invoke a trait method). Defaults to `false`.
     #[serde(default)]
     pub is_trait_method: bool,
+    /// True for a method written in an `impl Trait for Type` block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_trait_impl: bool,
+    /// For a method, what the `impl` header's type path refers to; `None` when
+    /// the file does not decide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_path: Option<PathBinding>,
+    /// How the method takes `self`; `None` for an associated function and for
+    /// a typed receiver (`self: Box<Self>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_form: Option<SelfForm>,
     /// Repo-relative path of the defining file.
     pub repo_relative_path: String,
 }
@@ -239,8 +254,38 @@ pub struct CallSiteFact {
     /// with `None` (today's method fan-out, unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_trait: Option<String>,
+    /// What the path that names the callee refers to (issue #667): the
+    /// imported function of a bare call, the type or module before the last
+    /// segment of a path call, the `impl` type of a `self` call, the type in
+    /// `receiver_type`. `None` when
+    /// the file does not decide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee_path: Option<PathBinding>,
+    /// How the caller holds the receiver: `self` in a `self.method()` call, or
+    /// the binding that `receiver_type` types.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_form: Option<SelfForm>,
+    /// True when a bare call names a parameter, `let` or pattern binding
+    /// (issue #656). Its callee is a value, never a graph symbol, so the site
+    /// is `unresolved`; the fact keeps both same-file passes from matching it
+    /// by name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub calls_local_binding: bool,
     /// Source span of the call expression.
     pub span: SourceSpan,
+}
+
+impl CallSiteFact {
+    /// Whether the per-file textual pass must leave this call's (caller, name)
+    /// pair to the repo-wide pass, because matching it by name alone is wrong:
+    /// a trait dispatch (issue #267), a call of a local binding (issue #656),
+    /// or a bare call of a function imported from outside the repository.
+    pub(crate) fn suppresses_textual_edge(&self) -> bool {
+        self.dispatch_trait.is_some()
+            || self.calls_local_binding
+            || (self.call_kind == CallKind::Direct
+                && self.callee_path == Some(PathBinding::External))
+    }
 }
 
 /// A syntactic struct-literal construction site `Type { … }` found inside a
@@ -521,6 +566,10 @@ pub struct FileFacts {
     /// `IMPLEMENTS` resolution (issue #393).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub use_trait_imports: Vec<UseImportFact>,
+    /// Module-level imports of names that can be functions. Other files reach
+    /// a re-exported function through them (issue #667).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_imports: Vec<ModuleImportFact>,
     /// Comprehensive `impl Trait for Type` relations, for the IMPLEMENTS-gated
     /// self-dispatch call-resolution join (issue #414).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -558,6 +607,7 @@ impl FileFacts {
             && self.impl_targets.is_empty()
             && self.pending_impls.is_empty()
             && self.use_trait_imports.is_empty()
+            && self.module_imports.is_empty()
             && self.impl_trait_relations.is_empty()
             && self.macro_definitions.is_empty()
             && self.macro_invocations.is_empty()
@@ -691,13 +741,101 @@ struct ImportTargetIndex {
     /// `(file, qualified name)` pairs claimed by two Module nodes: never
     /// resolved (fail closed).
     ambiguous_modules: std::collections::BTreeSet<(String, String)>,
-    /// Crate-root group id → its single entry file. Groups with zero or
-    /// several entry files (the `src/lib.rs` + `src/main.rs` pooling bound,
-    /// issue #394) are absent: their imports resolve nothing.
-    entries: BTreeMap<String, String>,
+    /// Crate-root group id → its entry file(s). Groups with no entry file, or
+    /// with several that Cargo would not build side by side, are absent: their
+    /// imports resolve nothing.
+    entries: BTreeMap<String, GroupEntry>,
     /// Crate name → owning group id, for absolute `<crate_name>::…` imports.
     /// A name claimed by two groups is dropped (ambiguous).
     name_to_group: BTreeMap<String, String>,
+}
+
+/// The entry file(s) of one crate-root group.
+enum GroupEntry {
+    /// One crate: every file of the group resolves `crate::` against it.
+    Sole(String),
+    /// `src/lib.rs` beside `src/main.rs`: two crates that [`crate_root_id`]
+    /// pools into one group (issue #664).
+    LibAndMain { lib: CrateTree, main: CrateTree },
+}
+
+/// One crate's entry file and the files its `mod` declarations compile.
+struct CrateTree {
+    entry: String,
+    files: BTreeSet<String>,
+}
+
+impl CrateTree {
+    /// Walks the out-of-line `mod` declarations from `entry`.
+    fn walk(
+        entry: &str,
+        facts_by_file: &BTreeMap<String, FileFacts>,
+        known_paths: &BTreeSet<String>,
+    ) -> Self {
+        let mut files = BTreeSet::from([entry.to_owned()]);
+        let mut pending = vec![entry.to_owned()];
+        while let Some(file) = pending.pop() {
+            let Some(facts) = facts_by_file.get(&file) else {
+                continue;
+            };
+            for fact in &facts.out_of_line_mods {
+                if let Some(child) = resolve_out_of_line_target(&file, fact, known_paths)
+                    && files.insert(child.clone())
+                {
+                    pending.push(child);
+                }
+            }
+        }
+        Self {
+            entry: entry.to_owned(),
+            files,
+        }
+    }
+}
+
+impl GroupEntry {
+    /// Finds the entry of a group's sorted `files`.
+    fn of(
+        files: &[String],
+        facts_by_file: &BTreeMap<String, FileFacts>,
+        known_paths: &BTreeSet<String>,
+    ) -> Option<Self> {
+        let entry_files: Vec<&String> = files.iter().filter(|p| is_crate_entry_file(p)).collect();
+        match entry_files.as_slice() {
+            [entry] => Some(Self::Sole((*entry).clone())),
+            [lib, main] if lib.ends_with("src/lib.rs") && main.ends_with("src/main.rs") => {
+                Some(Self::LibAndMain {
+                    lib: CrateTree::walk(lib, facts_by_file, known_paths),
+                    main: CrateTree::walk(main, facts_by_file, known_paths),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The entry file a crate name reaches. A binary cannot be imported, so
+    /// beside a library the name always means the library.
+    fn named(&self) -> &str {
+        match self {
+            Self::Sole(entry) => entry,
+            Self::LibAndMain { lib, .. } => &lib.entry,
+        }
+    }
+
+    /// The entry files `crate::` may mean in `importer`: that of each crate
+    /// compiling it, or both when no `mod` declaration shows which does.
+    fn candidates(&self, importer: &str) -> Vec<&str> {
+        match self {
+            Self::Sole(entry) => vec![entry],
+            Self::LibAndMain { lib, main } => {
+                match (lib.files.contains(importer), main.files.contains(importer)) {
+                    (true, false) => vec![&lib.entry],
+                    (false, true) => vec![&main.entry],
+                    (true, true) | (false, false) => vec![&lib.entry, &main.entry],
+                }
+            }
+        }
+    }
 }
 
 impl ImportTargetIndex {
@@ -773,11 +911,10 @@ impl ImportTargetIndex {
                 .or_default()
                 .push(path.clone());
         }
-        let mut entries: BTreeMap<String, String> = BTreeMap::new();
+        let mut entries: BTreeMap<String, GroupEntry> = BTreeMap::new();
         for (group_id, files) in &groups {
-            let mut entry_files = files.iter().filter(|p| is_crate_entry_file(p));
-            if let (Some(entry), None) = (entry_files.next(), entry_files.next()) {
-                entries.insert(group_id.clone(), entry.clone());
+            if let Some(entry) = GroupEntry::of(files, facts_by_file, &known_paths) {
+                entries.insert(group_id.clone(), entry);
             }
         }
 
@@ -785,7 +922,8 @@ impl ImportTargetIndex {
         let mut name_to_group: BTreeMap<String, String> = BTreeMap::new();
         let mut ambiguous_names: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for (group_id, entry) in &entries {
+        for (group_id, group_entry) in &entries {
+            let entry = group_entry.named();
             let base = group_id.rsplit("::").next().unwrap_or(group_id.as_str());
             let aux_target = base
                 .strip_prefix("bin:")
@@ -850,6 +988,48 @@ impl ImportTargetIndex {
         stable_id(&["node", "file", self.repository_id.as_str(), path])
     }
 
+    /// Whether an import path [`Self::resolve_import`] gave no target for may
+    /// still name an in-repo module: `self::…`, `super::…`, a bare path whose
+    /// first segment is a module `importer_path` itself declares
+    /// (`mod api; use api::Store;`), or a `crate::…` path that the library and
+    /// the binary compiling the file resolve differently.
+    fn is_undecided(
+        &self,
+        importer_path: &str,
+        path: &str,
+        facts_by_file: &BTreeMap<String, FileFacts>,
+    ) -> bool {
+        let segments = parse_import_segments(path);
+        let Some(first) = segments.first() else {
+            return false;
+        };
+        match first.as_str() {
+            "self" | "super" => true,
+            // Two crates compile the file and disagree about the path.
+            "crate" => self
+                .entries
+                .get(&crate_root_id(importer_path))
+                .is_some_and(|entries| {
+                    entries.candidates(importer_path).into_iter().any(|entry| {
+                        self.resolve_from_entry(entry, &segments, facts_by_file)
+                            .is_some()
+                    })
+                }),
+            _ => {
+                facts_by_file.get(importer_path).is_some_and(|facts| {
+                    facts
+                        .out_of_line_mods
+                        .iter()
+                        .any(|fact| fact.name == *first)
+                }) || self
+                    .inline_modules
+                    .range((importer_path.to_owned(), String::new())..)
+                    .take_while(|((file, _), _)| file == importer_path)
+                    .any(|((_, name), _)| name.rsplit("::").next() == Some(first.as_str()))
+            }
+        }
+    }
+
     /// Resolves one Rust import to its imported Module/File target, or `None`
     /// when any step is ungrounded. Fail-closed throughout: no edge is better
     /// than a wrong edge.
@@ -867,22 +1047,40 @@ impl ImportTargetIndex {
         if first == "self" || first == "super" {
             return None;
         }
+        // An absolute `<name>::…` resolves to the single group claiming the
+        // name; external crates (`std`, `serde`, …) and ambiguous names
+        // resolve nothing.
+        if first != "crate" {
+            let entry = self.entries.get(self.name_to_group.get(first)?)?.named();
+            return self.resolve_from_entry(entry, &segments, facts_by_file);
+        }
         // `crate::…` resolves within the importing file's own crate-root
-        // group — no crate name needed. An absolute `<name>::…` resolves to
-        // the single group claiming the name; external crates (`std`,
-        // `serde`, …) and ambiguous names resolve nothing.
-        let group_id = if first == "crate" {
-            crate_root_id(importer_path)
-        } else {
-            self.name_to_group.get(first)?.clone()
-        };
-        let entry = self.entries.get(&group_id)?;
+        // group — no crate name needed. When two crates may compile the file,
+        // the import has one answer only if both give the same one.
+        let entries = self.entries.get(&crate_root_id(importer_path))?;
+        let mut answers = entries
+            .candidates(importer_path)
+            .into_iter()
+            .map(|entry| self.resolve_from_entry(entry, &segments, facts_by_file));
+        let answer = answers.next()??;
+        answers
+            .all(|other| other.as_ref() == Some(&answer))
+            .then_some(answer)
+    }
 
+    /// Resolves an import's `segments` (the first one names the crate) down
+    /// the module tree that hangs off `entry`.
+    fn resolve_from_entry(
+        &self,
+        entry: &str,
+        segments: &[String],
+        facts_by_file: &BTreeMap<String, FileFacts>,
+    ) -> Option<ResolvedImportTarget> {
         // Walk the module segments from the entry file. `module_path` is the
         // crate-root-relative path of the module currently descended into;
         // `file_module_path` is the crate-root-relative path of the module
         // whose body the current file holds (a prefix of `module_path`).
-        let mut file = entry.clone();
+        let mut file = entry.to_owned();
         let mut module_path: Vec<String> = Vec::new();
         let mut file_module_path: Vec<String> = Vec::new();
         let mut visited_files: Vec<String> = vec![file.clone()];
@@ -951,7 +1149,7 @@ impl ImportTargetIndex {
                 // target the entry file. Anything else with no resolved
                 // module segment resolves nothing.
                 if segments.len() == 1 {
-                    (self.file_node_id(entry), entry.clone())
+                    (self.file_node_id(entry), entry.to_owned())
                 } else {
                     return None;
                 }
@@ -978,7 +1176,18 @@ impl ImportTargetIndex {
 /// edge — are listed on [`ImportTargetIndex::resolve_import`]'s semantics
 /// above: Rust only, absolute paths only (`crate::…` or `<crate_name>::…`),
 /// deepest resolvable module wins, external/unresolvable/ambiguous paths
-/// mint nothing, and groups without exactly one entry file resolve nothing.
+/// mint nothing. Where `src/lib.rs` and `src/main.rs` share a group, `crate::`
+/// means the crate whose `mod` tree compiles the importer; a file in both
+/// trees, or in neither, resolves only when both give the same target.
+///
+/// Each edge carries an [`ImportScope`]: whether production code, test code or
+/// both declare the `use` lines it stands for (issue #659). A `use` is test
+/// code when its `Import` node's role is `Test` or when its file is only ever
+/// loaded through a `#[cfg(test)]` out-of-line module. The scope reads every
+/// leaf of a grouped `use`, though the group itself mints one edge for its
+/// common prefix. An edge that only test code explains carries no scope when
+/// production code in the file also imports by a module-relative path: that
+/// path may name the target, and this pass cannot tell.
 ///
 /// Output is deterministic: edges are deduplicated by stable edge id
 /// (`edge/IMPORTS/source/target`) and returned sorted by id, so repeated scans
@@ -990,16 +1199,44 @@ pub fn cross_file_import_target_edges(
     facts_by_file: &BTreeMap<String, FileFacts>,
     attribution: &CrateAttributionIndex,
 ) -> Vec<GraphRecord> {
+    let test_files =
+        out_of_line_test_files(facts_by_file, &known_file_paths(records, facts_by_file));
+    cross_file_import_target_edges_for(
+        repository_id,
+        records,
+        facts_by_file,
+        attribution,
+        &test_files,
+    )
+}
+
+/// [`cross_file_import_target_edges`] for a precomputed
+/// [`out_of_line_test_files`] set.
+#[must_use]
+pub fn cross_file_import_target_edges_for(
+    repository_id: &str,
+    records: &[GraphRecord],
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    attribution: &CrateAttributionIndex,
+    test_files: &BTreeSet<String>,
+) -> Vec<GraphRecord> {
     let index = ImportTargetIndex::build(repository_id, records, facts_by_file, attribution);
-    // Edge id → record, deduplicating the repeat-import case (`use
-    // crate::a::X; use crate::a::Y;` in one file mints one edge).
-    let mut edges: BTreeMap<String, GraphRecord> = BTreeMap::new();
+    // Edge id → (importer, target id, record), deduplicating the repeat-import
+    // case (`use crate::a::X; use crate::a::Y;` in one file mints one edge).
+    let mut edges: BTreeMap<String, (&str, String, GraphRecord)> = BTreeMap::new();
+    // (importer, target id) → who imports it, over every group leaf.
+    let mut scopes: BTreeMap<(&str, String), ImportScope> = BTreeMap::new();
+    // Files with a production `use` this pass cannot place: a module-relative
+    // path, or a declaration it cannot read.
+    let mut undecided_production: BTreeSet<&str> = BTreeSet::new();
+    let mut reader = ImportBindingReader::new();
     for record in records {
         let GraphRecord::Node {
             kind: NodeKind::Import,
             name: Some(raw_name),
             repo_relative_path: Some(importer_path),
             language,
+            role,
             ..
         } = record
         else {
@@ -1008,9 +1245,42 @@ pub fn cross_file_import_target_edges(
         if language.as_deref() != Some("rust") {
             continue;
         }
+        let scope = if *role == Some(SymbolRole::Test) || test_files.contains(importer_path) {
+            ImportScope::Test
+        } else {
+            ImportScope::Production
+        };
+        let mut note_scope = |target_id: String| {
+            scopes
+                .entry((importer_path, target_id))
+                .and_modify(|earlier| *earlier = earlier.union(scope))
+                .or_insert(scope);
+        };
+        // Only a group or a comment needs the parser; any other `use` is one
+        // path already.
+        let paths = if raw_name.contains(['{', '/']) {
+            reader
+                .as_mut()
+                .and_then(|reader| reader.leaf_paths(raw_name))
+        } else {
+            Some(vec![raw_name.clone()])
+        };
+        if paths.is_none() && scope == ImportScope::Production {
+            undecided_production.insert(importer_path);
+        }
+        for path in paths.unwrap_or_default() {
+            if let Some(leaf) = index.resolve_import(importer_path, &path, facts_by_file) {
+                note_scope(leaf.target_id);
+            } else if scope == ImportScope::Production
+                && index.is_undecided(importer_path, &path, facts_by_file)
+            {
+                undecided_production.insert(importer_path);
+            }
+        }
         let Some(resolved) = index.resolve_import(importer_path, raw_name, facts_by_file) else {
             continue;
         };
+        note_scope(resolved.target_id.clone());
         let source = index.file_node_id(importer_path);
         let summary = format!(
             "{importer_path} imports {} (Rust import {raw_name})",
@@ -1019,13 +1289,25 @@ pub fn cross_file_import_target_edges(
         let edge = GraphRecord::edge(
             EdgeLabel::Imports,
             source,
-            resolved.target_id,
+            resolved.target_id.clone(),
             Some("1.0".to_owned()),
             summary,
         );
-        edges.insert(edge.id().to_owned(), edge);
+        edges.insert(
+            edge.id().to_owned(),
+            (importer_path, resolved.target_id, edge),
+        );
     }
-    edges.into_values().collect()
+    edges
+        .into_values()
+        .map(
+            |(importer, target_id, edge)| match scopes.get(&(importer, target_id)) {
+                Some(ImportScope::Test) if undecided_production.contains(importer) => edge,
+                Some(scope) => edge.with_import_scope(*scope),
+                None => edge,
+            },
+        )
+        .collect()
 }
 
 /// Marks panic-risk call sites inside out-of-line `#[cfg(test)]` modules as
@@ -1084,7 +1366,7 @@ pub fn apply_test_scope_for(records: &mut [GraphRecord], test_files: &BTreeSet<S
     }
 }
 
-/// Stamps the test-vs-production role on `File` AND `Symbol` records for
+/// Stamps the test-vs-production role on `File`, `Symbol` AND `Import` records for
 /// out-of-line `#[cfg(test)]`-gated modules (issue #238).
 ///
 /// The per-file extractor stamps each `File` record's role from its path
@@ -1118,7 +1400,7 @@ pub fn apply_test_roles_for(records: &mut [GraphRecord], test_files: &BTreeSet<S
 
     for record in records.iter_mut() {
         if let GraphRecord::Node {
-            kind: NodeKind::File | NodeKind::Symbol,
+            kind: NodeKind::File | NodeKind::Symbol | NodeKind::Import,
             repo_relative_path: Some(path),
             role,
             ..
@@ -1869,9 +2151,9 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-/// Per-body set of simple callee names with a trait-dispatch call site
-/// (issue #267). The per-file textual pass suppresses its own CALLS edge for
-/// these names (the repo-wide pass owns dispatch pairs now, same-file
+/// Per-body set of simple callee names whose textual match is suppressed
+/// ([`CallSiteFact::suppresses_textual_edge`]). The per-file textual pass suppresses its own CALLS edge for
+/// these names (the repo-wide pass owns those pairs, same-file
 /// included), so the cross-file pass must emit the same-file pairs it would
 /// otherwise skip — for the dispatch sites AND for any static site in the same
 /// body that the textual pass no longer covers. Rebuilt from facts alone so
@@ -1880,7 +2162,7 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
 fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>> {
     let mut suppressed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for call in &facts.call_sites {
-        if call.dispatch_trait.is_some()
+        if call.suppresses_textual_edge()
             && let Some(simple_name) = call.callee_segments.last()
         {
             suppressed
@@ -2110,6 +2392,16 @@ fn resolve_file_calls(
         let Some(simple_name) = call.callee_segments.last() else {
             continue;
         };
+        if call.calls_local_binding {
+            record_unresolved(
+                path,
+                call,
+                simple_name,
+                &mut maps.diagnostics,
+                &mut maps.diagnostic_edges,
+            );
+            continue;
+        }
         // Lexically-scoped block-local recall (issue #422): an in-scope
         // block-local def shadows the flat pool for this call — a bare call in
         // the enclosing body binds the block-local, never a same-named
@@ -2428,6 +2720,9 @@ pub fn cross_file_route_records(
                 CallKind::Path
             };
             let synthetic = CallSiteFact {
+                callee_path: None,
+                self_form: None,
+                calls_local_binding: false,
                 caller_id: site.owner_id.clone(),
                 caller_name: site.owner_name.clone(),
                 callee_display: site.handler_display.clone(),
@@ -3165,6 +3460,22 @@ fn use_path_first_segment_is_extern_prelude(path: &str) -> bool {
     )
 }
 
+/// What a path refers to where a `use` item, or a multi-segment path in code,
+/// writes it in `module_names`. `None` for a `super::` chain that leaves the
+/// crate.
+pub(crate) fn bind_import_path(path: &str, module_names: &[String]) -> Option<PathBinding> {
+    if use_path_is_in_repo_rooted(path) {
+        return normalize_absolute_trait_path(path, module_names).map(PathBinding::InCrate);
+    }
+    // `::std::mem` starts at the crate list, like `std::mem`.
+    let path = path.trim_start_matches("::");
+    Some(if use_path_first_segment_is_extern_prelude(path) {
+        PathBinding::External
+    } else {
+        PathBinding::Named(path.to_owned())
+    })
+}
+
 /// Normalizes an absolute `crate::`/`self::`/`super::` trait path to the
 /// crate-root-relative qualified name the index keys on (issue #344), mirroring
 /// the local resolver's `normalize_local_trait_path`.
@@ -3615,6 +3926,9 @@ struct DefinitionIndex<'facts> {
     /// [`crate_root_id`]; the aux-helper remap is still applied on top by
     /// [`Self::definition_crate_root`].
     path_crate_roots: BTreeMap<&'facts str, String>,
+    /// Bound name -> the module-level imports that bind it, each with the
+    /// crate root of its file, in path order.
+    imports_by_name: callee_owner::ImportsByName<'facts>,
     /// When set, every keyed lookup a resolution makes is recorded in the
     /// calling thread's read log ([`incremental::with_read_log`]), so an
     /// incremental replay can tell which index entries a file's result
@@ -3772,6 +4086,7 @@ impl<'facts> DefinitionIndex<'facts> {
         }
 
         Self {
+            imports_by_name: callee_owner::imports_by_name(facts_by_file, &aux_helper_roots),
             by_simple_name,
             block_locals_by_name,
             implemented,
@@ -4080,8 +4395,10 @@ impl<'facts> DefinitionIndex<'facts> {
     /// Reports whether the call site's syntax pins its lone in-repo
     /// `candidate` as the callee.
     ///
-    /// `Direct` and `Path` calls name the callee itself. A `self.m()` call is
-    /// narrowed to its enclosing owner. A `Method` call on another receiver
+    /// A `Direct` call names the callee itself, unless its import leads to an
+    /// unknown crate. `Path` and `self.m()` calls name the callee's owner,
+    /// which must be the candidate's
+    /// ([`owner_pins_callee`](Self::owner_pins_callee)). A `Method` call on another receiver
     /// pins its callee only when the receiver is provably typed: trait-typed
     /// through `dyn` or a bound (issue #267), a unique local non-trait type
     /// (issue #441), or a unique local trait named as a type whose own method
@@ -4096,8 +4413,12 @@ impl<'facts> DefinitionIndex<'facts> {
         caller_crate_root: &str,
     ) -> bool {
         match call.call_kind {
-            CallKind::Direct | CallKind::Path => true,
-            CallKind::SelfMethod => call.receiver_owner.is_some(),
+            CallKind::Direct => self.import_pins_callee(call, candidate, caller_crate_root),
+            CallKind::Path => self.owner_pins_callee(call, candidate, caller_crate_root),
+            CallKind::SelfMethod => {
+                call.receiver_owner.is_some()
+                    && self.owner_pins_callee(call, candidate, caller_crate_root)
+            }
             CallKind::Method => {
                 if call.dispatch_trait.is_some() {
                     return true;
@@ -4109,7 +4430,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     .resolve_receiver_type_owner(caller_crate_root, receiver_type)
                     .is_some()
                 {
-                    return true;
+                    return self.owner_pins_callee(call, candidate, caller_crate_root);
                 }
                 self.resolve_dispatch_trait(caller_crate_root, receiver_type)
                     .is_some_and(|trait_name| {
@@ -4149,6 +4470,11 @@ impl<'facts> DefinitionIndex<'facts> {
         simple_name: &str,
         caller_crate_root: &str,
     ) -> Vec<&'facts DefinitionFact> {
+        if call.call_kind == CallKind::Direct
+            && let Some(functions) = self.imported_functions(call, caller_crate_root)
+        {
+            return functions;
+        }
         self.note_read(|| incremental::ReadKey::Pool(simple_name.to_owned()));
         let Some(pool) = self.by_simple_name.get(simple_name) else {
             return Vec::new();
@@ -4193,6 +4519,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     && let Some(owner) =
                         self.resolve_receiver_type_owner(caller_crate_root, receiver_type)
                 {
+                    let methods = self.retain_callee_owner(call, caller_crate_root, methods);
                     return self.narrow_methods_to_owner(
                         &owner,
                         methods,
@@ -4229,6 +4556,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     // owner `T` narrows to `T::read` only; an unrelated `U::read`
                     // (`[.., "U", "read"]`) fails the `[T, read]` suffix.
                     Some(owner) => {
+                        let methods = self.retain_callee_owner(call, caller_crate_root, methods);
                         self.narrow_methods_to_owner(owner, methods, simple_name, caller_crate_root)
                     }
                     // A `self` call with no resolvable owner cannot be narrowed;
@@ -4246,6 +4574,9 @@ impl<'facts> DefinitionIndex<'facts> {
                         .copied()
                         .filter(|definition| is_free_function(definition))
                         .collect();
+                }
+                if Self::names_external_module(call) {
+                    return Vec::new();
                 }
                 // Determine WHICH crate's definitions this qualified path may
                 // bind, and the crate-relative segments to suffix-match, from
@@ -4277,14 +4608,16 @@ impl<'facts> DefinitionIndex<'facts> {
                 };
                 // `target_root == None` is the legacy repo-wide match (no crate
                 // confinement); `Some(root)` confines to that crate root.
-                pool.iter()
+                let named = pool
+                    .iter()
                     .copied()
                     .filter(|definition| {
                         target_root
                             .is_none_or(|root| self.definition_crate_root(definition) == *root)
                             && segments_end_with(&definition.match_segments, segments)
                     })
-                    .collect()
+                    .collect();
+                self.retain_callee_owner(call, caller_crate_root, named)
             }
         }
     }
@@ -4327,6 +4660,9 @@ mod tests {
 
     fn definition(id: &str, kind: &str, path: &str, segments: &[&str]) -> DefinitionFact {
         DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             id: id.to_owned(),
             qualified_name: segments.join("::"),
             simple_name: segments.last().expect("segments").to_owned().to_owned(),
@@ -4346,6 +4682,9 @@ mod tests {
     /// trait name as the owner segment (e.g. `["a", "Device", "read"]`).
     fn trait_method_definition(id: &str, path: &str, segments: &[&str]) -> DefinitionFact {
         DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             is_trait_method: true,
             ..definition(id, "function", path, segments)
         }
@@ -4376,6 +4715,9 @@ mod tests {
         span: SourceSpan,
     ) -> CallSiteFact {
         CallSiteFact {
+            callee_path: None,
+            self_form: None,
+            calls_local_binding: false,
             caller_id: caller_id.to_owned(),
             caller_name: caller_id.to_owned(),
             callee_display: display.to_owned(),
@@ -7016,11 +7358,90 @@ mod tests {
         );
     }
 
+    fn file_target(path: &str) -> Vec<(NodeKind, String)> {
+        vec![(NodeKind::File, stable_id(&["node", "file", "repo", path]))]
+    }
+
     #[test]
-    fn pooled_entry_group_mints_no_edge() {
-        // `src/lib.rs` + `src/main.rs` pool into one group with two entry
-        // files: no single module tree anchors `crate::` imports, so nothing
-        // resolves.
+    fn lib_module_import_survives_an_unrelated_main() {
+        // Issue #664: `src/b.rs` compiles only through `lib.rs`, so adding a
+        // `main.rs` nothing mentions must not remove its import edge.
+        let lib_only = [
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", "pub struct X;\n"),
+            ("src/b.rs", "use crate::a::X;\n"),
+        ];
+        let mut with_main = lib_only.to_vec();
+        with_main.push(("src/main.rs", "fn main() {}\n"));
+        for files in [&lib_only[..], &with_main[..]] {
+            assert_eq!(
+                import_targets("src/b.rs", files, &unattributed()),
+                file_target("src/a.rs")
+            );
+        }
+    }
+
+    #[test]
+    fn crate_import_resolves_in_the_entry_tree_that_compiles_the_importer() {
+        // Both crates have a `util` module, in different files. Each importer
+        // must reach its own crate's one.
+        let files = &[
+            ("src/lib.rs", "pub mod util;\npub mod api;\n"),
+            ("src/util.rs", "pub fn f() {}\n"),
+            ("src/api.rs", "pub mod deep;\n"),
+            ("src/api/deep.rs", "use crate::util::f;\n"),
+            (
+                "src/main.rs",
+                "#[path = \"cli_util.rs\"]\nmod util;\nmod cli;\nuse crate::util::g;\nfn main() {}\n",
+            ),
+            ("src/cli_util.rs", "pub fn g() {}\n"),
+            ("src/cli.rs", "use crate::util::g;\n"),
+        ];
+        for (importer, target) in [
+            ("src/api/deep.rs", "src/util.rs"),
+            ("src/cli.rs", "src/cli_util.rs"),
+            ("src/main.rs", "src/cli_util.rs"),
+        ] {
+            assert_eq!(
+                import_targets(importer, files, &unattributed()),
+                file_target(target),
+                "{importer}"
+            );
+        }
+    }
+
+    #[test]
+    fn doubly_compiled_importer_resolves_only_when_both_trees_agree() {
+        // `shared.rs` is compiled into both crates. `crate::a` is the same
+        // file in both; `crate::util` is not, and `crate::only_lib` exists in
+        // one, so neither of those has a single answer.
+        let files = |import: &'static str| {
+            vec![
+                (
+                    "src/lib.rs",
+                    "mod shared;\nmod a;\nmod util;\nmod only_lib;\n",
+                ),
+                (
+                    "src/main.rs",
+                    "mod shared;\nmod a;\n#[path = \"cli_util.rs\"]\nmod util;\nfn main() {}\n",
+                ),
+                ("src/a.rs", "pub struct X;\n"),
+                ("src/util.rs", "pub struct X;\n"),
+                ("src/cli_util.rs", "pub struct X;\n"),
+                ("src/only_lib.rs", "pub struct X;\n"),
+                ("src/shared.rs", import),
+            ]
+        };
+        let targets = |import| import_targets("src/shared.rs", &files(import), &unattributed());
+        assert_eq!(targets("use crate::a::X;\n"), file_target("src/a.rs"));
+        assert_eq!(targets("use crate::util::X;\n"), vec![]);
+        assert_eq!(targets("use crate::only_lib::X;\n"), vec![]);
+    }
+
+    #[test]
+    fn unreached_importer_beside_two_entries_mints_no_edge() {
+        // No `mod` declaration reaches `consumer.rs`, so which crate its
+        // `crate::` names is unknown and the two trees disagree about `a`.
         let files = &[
             ("src/lib.rs", "pub mod a;\n"),
             ("src/a.rs", "pub fn f() {}\n"),
@@ -7028,9 +7449,44 @@ mod tests {
             ("src/consumer.rs", "use crate::a;\n"),
         ];
         let targets = import_targets("src/consumer.rs", files, &unattributed());
-        assert!(
-            targets.is_empty(),
-            "a group with two entry files must resolve nothing: {targets:?}"
+        assert!(targets.is_empty(), "{targets:?}");
+    }
+
+    #[test]
+    fn package_name_import_beside_two_entries_names_the_library() {
+        // `use demo::…` in the binary or an integration test names the library
+        // crate, never the binary's same-named private module.
+        let files = &[
+            ("src/lib.rs", "pub mod a;\n"),
+            ("src/a.rs", "pub struct X;\n"),
+            (
+                "src/main.rs",
+                "#[path = \"bin_a.rs\"]\nmod a;\nuse demo_app::a::X;\nfn main() {}\n",
+            ),
+            ("src/bin_a.rs", "pub struct X;\n"),
+            ("tests/it.rs", "use demo_app::a::X;\n"),
+        ];
+        let attribution = package_attribution("Cargo.toml", "demo-app");
+        for importer in ["src/main.rs", "tests/it.rs"] {
+            assert_eq!(
+                import_targets(importer, files, &attribution),
+                file_target("src/a.rs"),
+                "{importer}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_member_with_two_entries_resolves_its_own_imports() {
+        let files = &[
+            ("crates/foo/src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("crates/foo/src/main.rs", "fn main() {}\n"),
+            ("crates/foo/src/a.rs", "pub struct X;\n"),
+            ("crates/foo/src/b.rs", "use crate::a::X;\n"),
+        ];
+        assert_eq!(
+            import_targets("crates/foo/src/b.rs", files, &unattributed()),
+            file_target("crates/foo/src/a.rs")
         );
     }
 
@@ -7054,6 +7510,130 @@ mod tests {
                 stable_id(&["node", "module", "repo", "src/lib.rs", "helpers"])
             )],
             "two imports of the same module must mint exactly one edge"
+        );
+    }
+
+    /// The scope stamped on the edge from `importer` into `target_file`.
+    fn import_scope_into(
+        importer: &str,
+        target_file: &str,
+        files: &[(&str, &str)],
+    ) -> Option<ImportScope> {
+        let (records, facts_by_file) = import_edge_fixture(files);
+        let from = stable_id(&["node", "file", "repo", importer]);
+        let to = stable_id(&["node", "file", "repo", target_file]);
+        cross_file_import_target_edges("repo", &records, &facts_by_file, &unattributed())
+            .iter()
+            .find(|record| {
+                matches!(record, GraphRecord::Edge { source, target, .. }
+                    if *source == from && *target == to)
+            })
+            .expect("the import must resolve")
+            .import_scope()
+    }
+
+    #[test]
+    fn import_edge_carries_the_scope_of_its_use_lines() {
+        const TEST_USE: &str = "#[cfg(test)]\nmod tests {\n    use crate::b::Row;\n}\n";
+        let both = format!("use crate::b::Store;\n{TEST_USE}");
+        // One path written in both scopes is two `Import` nodes (issue #623).
+        let same_path = format!("use crate::b::Row;\n{TEST_USE}");
+        for (consumer, expected) in [
+            ("use crate::b;\n", ImportScope::Production),
+            (TEST_USE, ImportScope::Test),
+            ("#[cfg(test)]\nuse crate::b;\n", ImportScope::Test),
+            (
+                "#[test]\nfn t() {\n    use crate::b::Row;\n}\n",
+                ImportScope::Test,
+            ),
+            (both.as_str(), ImportScope::Both),
+            (same_path.as_str(), ImportScope::Both),
+        ] {
+            let files = &[
+                ("src/lib.rs", "pub mod b;\npub mod consumer;\n"),
+                ("src/b.rs", "pub struct Store;\npub struct Row;\n"),
+                ("src/consumer.rs", consumer),
+            ];
+            assert_eq!(
+                import_scope_into("src/consumer.rs", "src/b.rs", files),
+                Some(expected),
+                "{consumer}"
+            );
+        }
+    }
+
+    /// Codex P2 on #705: a production import the edge-minting rule cannot
+    /// attribute to `src/b.rs` must not leave the edge test-only.
+    #[test]
+    fn production_import_in_another_form_is_never_hidden_by_a_test_import() {
+        const TEST_USE: &str = "#[cfg(test)]\nmod tests {\n    use crate::b::Row;\n}\n";
+        for (production, expected) in [
+            ("use crate::{b::Store};\n", Some(ImportScope::Both)),
+            ("use crate::{b::*, other};\n", Some(ImportScope::Both)),
+            ("use crate::{b::{self}};\n", Some(ImportScope::Both)),
+            (
+                "use crate::{ /* production */ b::Store };\n",
+                Some(ImportScope::Both),
+            ),
+            (
+                "use crate::{\n    // why: {a, b}\n    b::Store,\n};\n",
+                Some(ImportScope::Both),
+            ),
+            ("use super::b::Store;\n", None),
+            ("use {super::b::Store};\n", None),
+            ("use crate::{other::X};\n", Some(ImportScope::Test)),
+            ("use std::fmt;\n", Some(ImportScope::Test)),
+        ] {
+            let consumer = format!("{production}{TEST_USE}");
+            let files = &[
+                (
+                    "src/lib.rs",
+                    "pub mod b;\npub mod consumer;\npub mod other;\n",
+                ),
+                ("src/b.rs", "pub struct Store;\npub struct Row;\n"),
+                ("src/other.rs", "pub struct X;\n"),
+                ("src/consumer.rs", consumer.as_str()),
+            ];
+            assert_eq!(
+                import_scope_into("src/consumer.rs", "src/b.rs", files),
+                expected,
+                "{production}"
+            );
+        }
+        // `shared.rs` compiles into both crates, and `crate::b` exists in one.
+        let shared = "use crate::b::Store;\n#[cfg(test)]\nmod tests {\n    use foo::b::Row;\n}\n";
+        let files = &[
+            ("crates/foo/src/lib.rs", "pub mod b;\nmod shared;\n"),
+            ("crates/foo/src/main.rs", "mod shared;\nfn main() {}\n"),
+            (
+                "crates/foo/src/b.rs",
+                "pub struct Store;\npub struct Row;\n",
+            ),
+            ("crates/foo/src/shared.rs", shared),
+        ];
+        assert_eq!(
+            import_scope_into("crates/foo/src/shared.rs", "crates/foo/src/b.rs", files),
+            None
+        );
+        // A bare path from the file that declares the module.
+        let root = format!("mod b;\nuse b::Store;\n{TEST_USE}");
+        let files = &[
+            ("src/lib.rs", root.as_str()),
+            ("src/b.rs", "pub struct Store;\npub struct Row;\n"),
+        ];
+        assert_eq!(import_scope_into("src/lib.rs", "src/b.rs", files), None);
+    }
+
+    #[test]
+    fn import_from_an_out_of_line_test_module_is_test_scoped() {
+        let files = &[
+            ("src/lib.rs", "pub mod b;\n#[cfg(test)]\nmod checks;\n"),
+            ("src/b.rs", "pub fn f() {}\n"),
+            ("src/checks.rs", "use crate::b;\n"),
+        ];
+        assert_eq!(
+            import_scope_into("src/checks.rs", "src/b.rs", files),
+            Some(ImportScope::Test)
         );
     }
 

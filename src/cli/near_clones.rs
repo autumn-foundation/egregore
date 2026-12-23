@@ -103,7 +103,7 @@ pub(super) fn print_corpus_json<T: serde::Serialize>(
         #[serde(flatten)]
         answer: &'a T,
     }
-    let output = serde_json::to_string(&Resp {
+    let output = history_window::to_json(&Resp {
         ok: true,
         corpus_mode,
         corpus_mode_source,
@@ -121,7 +121,7 @@ pub(super) fn exit_with(err: query::NearClonesError) -> Result<()> {
         "ok": false,
         "error": { "code": err.code(), "message": err.to_string() },
     });
-    println!("{}", serde_json::to_string(&envelope)?);
+    println!("{}", history_window::to_json(&envelope)?);
     std::process::exit(err.exit_code());
 }
 

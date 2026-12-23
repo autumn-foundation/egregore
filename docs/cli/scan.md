@@ -114,6 +114,29 @@ appear in `skipped_by_extension`, so coverage percentages are not diluted:
 A file tracked under `target/` is excluded exactly like an untracked one: it
 never enters `files_walked` or the skip tally, and never becomes a graph node.
 
+### Nothing outside the repository is read
+
+A repository's content is attacker-controlled, and `git clone` checks a
+committed symlink out as a symlink. So the scan never reads a file that
+resolves outside the scanned root (`crate::fs::resolves_within_repo`):
+
+* A symlinked source file is not walked (it is not a regular file).
+* A tracked path whose directory resolves outside the root (a shipped
+  checkout whose index lists `vendor/lib.rs` while `vendor` is a symlink out)
+  is not walked either. Git never tracks a path beneath a symlink, so such a
+  path is an index/working-tree mismatch, never a real source file.
+* `Cargo.lock` and the `Cargo.toml` files the manifest reader opens by name
+  (workspace roots, `package.workspace` pointers, path-dependency closures,
+  member globs) are refused when they resolve outside the root. A refused
+  lockfile reads as present but unreadable (`lockfile_unreadable`), never as
+  `locked`; a refused workspace manifest is unverifiable.
+* `eg import docs` treats a doc root (`docs/adr`, …) that resolves outside
+  the root as absent, and `eg brief` counts zero lines for an untracked path
+  that resolves outside the root or is not a regular file (`/dev/zero`, a
+  FIFO).
+
+A symlink that stays inside the repository is followed as before.
+
 ### Operator scan scope (`[scan] include` / `exclude`)
 
 `egregore.toml` can pin which tracked paths are in scope. A repository often
@@ -176,6 +199,15 @@ nested scopes used to overflow the stack and abort the whole process. Trees
 deeper than 96 levels (`INLINE_SYNTAX_DEPTH`; hand-written code stays well
 below) are walked on a dedicated large-stack thread and extract normally up to
 the 512 cap.
+
+Valid Rust can still hit `unparseable_source`, because the Tree-sitter grammar
+does not know every form `rustc` accepts. One such form is handled: an attribute
+on a struct-pattern field (`E::A { a, #[cfg(x)] b } => …`), which made `eg` drop
+its own `src/cli/mod.rs` (issue #680). When a Rust file has syntax errors, the
+extractor blanks those attributes, keeping every offset, and parses again. The
+stored symbol text and spans are those of the real source, and an
+`#[allow(...)]` there is still recorded as a `LintSuppression`. A `cfg` there
+gates no record, since a pattern field is not a symbol.
 
 ### Determinism
 

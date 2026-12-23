@@ -37,9 +37,12 @@ pub(crate) fn query_clone_divergence_cmd(
             match format {
                 OutputFormat::Json => {
                     let envelope = serde_json::json!({ "ok": true, "result": answer });
-                    println!("{}", serde_json::to_string(&envelope)?);
+                    println!("{}", history_window::to_json(&envelope)?);
                 }
-                OutputFormat::Text => print_clone_divergence_text(&answer),
+                OutputFormat::Text => {
+                    print_clone_divergence_text(&answer);
+                    history_window::print_text();
+                }
             }
             Ok(())
         }
@@ -48,7 +51,7 @@ pub(crate) fn query_clone_divergence_cmd(
                 "ok": false,
                 "error": { "code": err.code(), "message": err.to_string() },
             });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
             std::process::exit(err.exit_code());
         }
     }
@@ -76,7 +79,7 @@ fn print_clone_divergence_text(answer: &query::CloneDivergence) {
         answer.untouched_pair_count,
         answer.exact_pairs_excluded,
         answer.compared_symbol_count,
-        answer.corpus_mode
+        history_window::corpus_label(answer.corpus_mode)
     );
     for anchor in &answer.anchors {
         let scope = anchor
@@ -114,14 +117,25 @@ fn print_clone_divergence_text(answer: &query::CloneDivergence) {
                 query::Twin::B => "b",
             };
             let split = if edit.twin_split { " twin split" } else { "" };
+            let merged = match &edit.merged_in {
+                Some(query::MergedIn {
+                    introduced_by_commit: Some(sha),
+                    ..
+                }) => format!(" merged in from {sha}"),
+                Some(query::MergedIn { parent_commit, .. }) => {
+                    format!(" merged in from {parent_commit} (or earlier)")
+                }
+                None => String::new(),
+            };
             let line = format!(
-                "    {} {} edited {} only: {} -> {}{}",
+                "    {} {} edited {} only: {} -> {}{}{}",
                 edit.commit,
                 edit.valid_time,
                 side,
                 percent(edit.similarity_before_basis_points),
                 percent(edit.similarity_after_basis_points),
-                split
+                split,
+                merged
             );
             println!("{}", crate::embeddings::sanitized_handle(&line));
         }

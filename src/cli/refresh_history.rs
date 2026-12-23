@@ -9,7 +9,10 @@
 //! the served code feed do (ADR 0008 / ADR 0009):
 //!
 //! 1. Read the store's tip for this repository. No tip: the store was built
-//!    without history, and nothing is replayed (`no_history`).
+//!    without history, and nothing is replayed (`no_history`). Unless it
+//!    holds a bounded replay (a `HistoryReplayWindow`), which records no tip
+//!    and is never extended: `current` while a window reaches `HEAD`, else
+//!    `bounded_history` with the command that adds the new commits.
 //! 2. Tip equals `HEAD`: nothing to do (`current`).
 //! 3. Resume from the frontier kept beside the store
 //!    (`<data-dir>/history-frontier.jsonl`, written by `eg init` and by every
@@ -17,6 +20,8 @@
 //!    (`advanced`). When the tip is no longer an ancestor of `HEAD` (a branch
 //!    switch, rebase or force push), nothing is replayed (`diverged`): the
 //!    store keeps the history it has, and a return to the old branch resumes.
+//!    The resume streams the frontier, so its memory does not grow with the
+//!    history (issue #651).
 //! 4. No usable frontier: replay the full history once (`bootstrapped`).
 //! 5. Ingest only the lines the frontier does not already hold, with every
 //!    `Repository` record given the tree refresh's source snapshot. The new
@@ -36,7 +41,8 @@ use anyhow::{Context as _, Result};
 use serde::Serialize;
 
 use crate::adapters::EmbeddedAletheiaSink;
-use crate::ir::{GraphRecord, SourceSnapshotPayload};
+use crate::history::{HistoryWalk, InMemoryResumeReason, StreamedResume};
+use crate::ir::{GraphRecord, HistoryReplayWindowPayload, SourceSnapshotPayload};
 
 /// File name of the history frontier kept in the data directory.
 pub(crate) const HISTORY_FRONTIER_FILE: &str = "history-frontier.jsonl";
@@ -48,7 +54,10 @@ pub(crate) const HISTORY_NOT_REQUESTED: &str = "not_requested";
 pub(crate) const HISTORY_HEAD_UNCHANGED: &str = "head_unchanged";
 /// The store holds no history for this repository.
 pub(crate) const HISTORY_NONE: &str = "no_history";
-/// The store's history tip already is `HEAD`.
+/// The store holds only a bounded history (`--max-commits`, `--since`,
+/// `--from`/`--to`) that does not reach `HEAD`; nothing was replayed.
+pub(crate) const HISTORY_BOUNDED: &str = "bounded_history";
+/// The newest commit of the store's history already is `HEAD`.
 pub(crate) const HISTORY_CURRENT: &str = "current";
 /// New commits were replayed from the frontier and ingested.
 pub(crate) const HISTORY_ADVANCED: &str = "advanced";
@@ -163,6 +172,33 @@ fn replay_full_history(
     Ok(replay.commits)
 }
 
+/// The stored tip and the `HEAD` a catch-up replays between, or the report
+/// that answers without a replay.
+fn commits_to_replay(
+    stored_tip: Option<String>,
+    windows: &[HistoryReplayWindowPayload],
+    head: Option<String>,
+) -> std::result::Result<(String, String), HistoryCatchUpReport> {
+    let Some(stored_tip) = stored_tip else {
+        return Err(windowed_history_report(windows, head.as_deref()));
+    };
+    let Some(head) = head else {
+        return Err(HistoryCatchUpReport::status(
+            HISTORY_NONE,
+            Some(stored_tip),
+            Some("the repository has no HEAD commit".to_owned()),
+        ));
+    };
+    if head == stored_tip {
+        return Err(HistoryCatchUpReport::status(
+            HISTORY_CURRENT,
+            Some(stored_tip),
+            None,
+        ));
+    }
+    Ok((stored_tip, head))
+}
+
 fn try_catch_up(
     repo_path: &Path,
     data_dir: &Path,
@@ -183,36 +219,28 @@ fn try_catch_up(
     let identity = crate::identity::compute_repository_identity(repo_path, repo_id_override);
     let (repository_id, _) = crate::repository_record_from_identity(&identity);
 
-    let Some(stored_tip) = stored_tip_sha(data_dir, &repository_id)? else {
-        return Ok(HistoryCatchUpReport::status(HISTORY_NONE, None, None));
+    let (stored_tip, windows) = stored_history(data_dir, &repository_id)?;
+    let (stored_tip, head) = match commits_to_replay(stored_tip, &windows, head_sha(repo_path)) {
+        Ok(range) => range,
+        Err(report) => return Ok(report),
     };
-    let Some(head) = head_sha(repo_path) else {
-        return Ok(HistoryCatchUpReport::status(
-            HISTORY_NONE,
-            Some(stored_tip),
-            Some("the repository has no HEAD commit".to_owned()),
-        ));
-    };
-    if head == stored_tip {
-        return Ok(HistoryCatchUpReport::status(
-            HISTORY_CURRENT,
-            Some(stored_tip),
-            None,
-        ));
-    }
 
     let frontier = data_dir.join(HISTORY_FRONTIER_FILE);
     let next = tempfile::NamedTempFile::new_in(data_dir)
         .context("failed to stage the next history frontier")?;
-    let resumable = frontier_tip_sha(&frontier, &repository_id).as_deref() == Some(&stored_tip);
+    let resume_walk = frontier_tip(&frontier, &repository_id)
+        .filter(|(tip_sha, _)| *tip_sha == stored_tip)
+        .map(|(_, walk)| walk);
+    let resumable = resume_walk.is_some();
 
-    let (status, processed) = if resumable {
+    let (status, processed) = if let Some(walk) = resume_walk {
         match resume(
             repo_path,
             repo_id_override,
             raw_literals,
             &frontier,
-            &repository_id,
+            walk,
+            next.path(),
         )? {
             Resumed::Diverged(message) => {
                 return Ok(HistoryCatchUpReport::status(
@@ -221,9 +249,25 @@ fn try_catch_up(
                     Some(message),
                 ));
             }
-            Resumed::Graph { jsonl, processed } => {
-                std::fs::write(next.path(), jsonl)
-                    .context("failed to write the next history frontier")?;
+            // `HEAD` moved back to the stored tip after it was read above:
+            // `next` was not written, so the frontier must stay.
+            Resumed::Advanced { processed: 0, .. } => {
+                return Ok(HistoryCatchUpReport::status(
+                    HISTORY_CURRENT,
+                    Some(stored_tip),
+                    None,
+                ));
+            }
+            Resumed::Advanced {
+                processed,
+                in_memory,
+            } => {
+                if let Some(reason) = in_memory {
+                    eprintln!(
+                        "refresh: the history frontier was resumed in memory ({})",
+                        in_memory_reason(reason)
+                    );
+                }
                 (HISTORY_ADVANCED, processed)
             }
         }
@@ -245,20 +289,7 @@ fn try_catch_up(
     if let Some(snapshot) = tree_snapshot {
         super::init::align_history_snapshot(delta.path(), snapshot)?;
     }
-    // The tip is published last: a catch-up that fails part way must leave
-    // the old tip in the store, or the next refresh would answer `current`
-    // over the missing records (PR #602 review).
-    let tip_file =
-        tempfile::NamedTempFile::new_in(data_dir).context("failed to stage the history tip")?;
-    let tip_id = crate::history::history_replay_tip_id(&repository_id);
-    let tip_lines = split_out_record(delta.path(), &tip_id, tip_file.path())?;
-    let mut records_written = 0;
-    if lines > tip_lines {
-        records_written += ingest_history_delta(delta.path(), data_dir)?;
-    }
-    if tip_lines > 0 {
-        records_written += ingest_history_delta(tip_file.path(), data_dir)?;
-    }
+    let records_written = ingest_tip_last(delta.path(), lines, data_dir, &repository_id)?;
     next.persist(&frontier)
         .map_err(|error| error.error)
         .context("failed to keep the history frontier")?;
@@ -272,63 +303,209 @@ fn try_catch_up(
     })
 }
 
+/// Ingests the `lines` records of `delta` with the history tip of
+/// `repository_id` after all the others. Answers the records written.
+fn ingest_tip_last(
+    delta: &Path,
+    lines: usize,
+    data_dir: &Path,
+    repository_id: &str,
+) -> Result<usize> {
+    // The tip is published last: a catch-up that fails part way must leave
+    // the old tip in the store, or the next refresh would answer `current`
+    // over the missing records (PR #602 review).
+    let tip_file =
+        tempfile::NamedTempFile::new_in(data_dir).context("failed to stage the history tip")?;
+    let tip_id = crate::history::history_replay_tip_id(repository_id);
+    let tip_lines = split_out_record(delta, &tip_id, tip_file.path())?;
+    let mut records_written = 0;
+    if lines > tip_lines {
+        records_written += ingest_history_delta(delta, data_dir)?;
+    }
+    if tip_lines > 0 {
+        records_written += ingest_history_delta(tip_file.path(), data_dir)?;
+    }
+    Ok(records_written)
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Resumed {
-    Graph { jsonl: String, processed: usize },
+    /// The resume ran. With `processed` 0, `out` was not written.
+    Advanced {
+        processed: usize,
+        /// Why the frontier could not be streamed, when it was not.
+        in_memory: Option<InMemoryResumeReason>,
+    },
+    /// The frontier's tip is not an ancestor of `HEAD`; `out` was not written.
     Diverged(String),
 }
 
+const fn in_memory_reason(reason: InMemoryResumeReason) -> &'static str {
+    match reason {
+        InMemoryResumeReason::SeveralRepositories => "it holds several repositories",
+        InMemoryResumeReason::SharedCommitShas => "its delta chains share a commit SHA",
+        InMemoryResumeReason::UnredactedRecords => {
+            "it was written with --raw-literals and this refresh redacts"
+        }
+    }
+}
+
+/// Replays `tip..HEAD` onto `frontier` and writes the merged history to `out`.
+///
+/// Streams the frontier (issue #651). A frontier that the stream cannot
+/// resume exactly is resumed in memory instead.
 fn resume(
     repo_path: &Path,
     repo_id_override: Option<&str>,
     raw_literals: bool,
     frontier: &Path,
-    repository_id: &str,
+    walk: HistoryWalk,
+    out: &Path,
 ) -> Result<Resumed> {
+    let resumed = crate::history::write_resumed_history_jsonl(
+        repo_path,
+        repo_id_override,
+        frontier,
+        walk,
+        raw_literals,
+        out,
+        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
+    );
+    let reason = match resumed {
+        Ok(StreamedResume::Resumed { processed, .. }) => {
+            return Ok(Resumed::Advanced {
+                processed,
+                in_memory: None,
+            });
+        }
+        Ok(StreamedResume::InMemory(reason)) => reason,
+        Err(error) => return diverged_or_failed(error, frontier),
+    };
+    match resume_in_memory(repo_path, repo_id_override, raw_literals, frontier, out)? {
+        Ok(processed) => Ok(Resumed::Advanced {
+            processed,
+            in_memory: Some(reason),
+        }),
+        Err(error) => diverged_or_failed(error, frontier),
+    }
+}
+
+/// [`Resumed::Diverged`] for a tip that left the history of `HEAD`; any other
+/// replay error is a failure.
+fn diverged_or_failed(error: crate::CodegraphError, frontier: &Path) -> Result<Resumed> {
+    match error {
+        crate::CodegraphError::HistoryResume {
+            code: "history_rewrite_detected",
+            ..
+        } => Ok(Resumed::Diverged(format!(
+            "the store's history tip is not an ancestor of HEAD (a branch switch, rebase or force push); the store keeps the history it has, and returning to that line resumes it. To replay this line instead, delete {} and refresh",
+            frontier.display()
+        ))),
+        error => Err(error).context("failed to resume the history replay"),
+    }
+}
+
+/// The resume that holds the whole frontier. Answers the commits replayed,
+/// or the replay's own error for the caller to classify.
+fn resume_in_memory(
+    repo_path: &Path,
+    repo_id_override: Option<&str>,
+    raw_literals: bool,
+    frontier: &Path,
+    out: &Path,
+) -> Result<std::result::Result<usize, crate::CodegraphError>> {
+    let identity = crate::identity::compute_repository_identity(repo_path, repo_id_override);
+    let (repository_id, _) = crate::repository_record_from_identity(&identity);
     let text = std::fs::read_to_string(frontier)
         .with_context(|| format!("failed to read {}", frontier.display()))?;
     let prior = crate::adapters::records_from_jsonl(&text)
         .with_context(|| format!("failed to parse {}", frontier.display()))?;
     drop(text);
-    let point = crate::history_resume_point(&prior, repository_id)
+    let point = crate::into_history_resume_point(prior, &repository_id)
+        .ok()
         .context("the history frontier has no tip for this repository")?;
-    drop(prior);
     let outcome = match crate::scan_repository_history_resumed(repo_path, repo_id_override, point) {
         Ok(outcome) => outcome,
-        Err(crate::CodegraphError::HistoryResume {
-            code: "history_rewrite_detected",
-            ..
-        }) => {
-            return Ok(Resumed::Diverged(format!(
-                "the store's history tip is not an ancestor of HEAD (a branch switch, rebase or force push); the store keeps the history it has, and returning to that line resumes it. To replay this line instead, delete {} and refresh",
-                frontier.display()
-            )));
-        }
-        Err(error) => return Err(error).context("failed to resume the history replay"),
+        Err(error) => return Ok(Err(error)),
     };
     let processed = outcome.processed;
-    let graph = super::scan::resumed_history_graph(outcome, repository_id, raw_literals);
-    let jsonl = graph
-        .to_jsonl()
-        .context("failed to serialize the history graph")?;
-    Ok(Resumed::Graph { jsonl, processed })
+    if processed > 0 {
+        let jsonl = super::scan::resumed_history_graph(outcome, &repository_id, raw_literals)
+            .to_jsonl()
+            .context("failed to serialize the history graph")?;
+        std::fs::write(out, jsonl).context("failed to write the next history frontier")?;
+    }
+    Ok(Ok(processed))
 }
 
-/// The tip SHA the store records for `repository_id`, read by stable ID.
-fn stored_tip_sha(data_dir: &Path, repository_id: &str) -> Result<Option<String>> {
+/// The report for a store with no full-history tip. `windows` are the bounded
+/// replays it holds, oldest write first.
+fn windowed_history_report(
+    windows: &[HistoryReplayWindowPayload],
+    head: Option<&str>,
+) -> HistoryCatchUpReport {
+    let Some(newest) = windows.last() else {
+        return HistoryCatchUpReport::status(HISTORY_NONE, None, None);
+    };
+    if let Some(head) = head
+        && windows
+            .iter()
+            .any(|window| window.newest_commit_sha == head)
+    {
+        return HistoryCatchUpReport::status(HISTORY_CURRENT, Some(head.to_owned()), None);
+    }
+    let flags = window_flags(newest);
+    HistoryCatchUpReport::status(
+        HISTORY_BOUNDED,
+        Some(newest.newest_commit_sha.clone()),
+        Some(format!(
+            "this store holds a bounded history, which a refresh does not extend; to add the new commits, run `eg init{flags}` again with this repository and data directory"
+        )),
+    )
+}
+
+/// The `eg init` flags that replay `window` again up to the current `HEAD`,
+/// each with a leading space. A range's `--to` is left out: repeating it
+/// would replay the same commits.
+fn window_flags(window: &HistoryReplayWindowPayload) -> String {
+    let max_commits = window.max_commits.map(|n| format!(" --max-commits {n}"));
+    let since = window.since_instant.as_ref();
+    let from = window.from_rev.as_ref();
+    max_commits
+        .or_else(|| since.map(|instant| format!(" --since {instant}")))
+        .or_else(|| from.map(|rev| format!(" --from {rev}")))
+        .unwrap_or_default()
+}
+
+/// What the store records of the history replayed for `repository_id`: the
+/// tip SHA of a full replay, read by stable ID, and only when there is none,
+/// the windows of the bounded ones.
+fn stored_history(
+    data_dir: &Path,
+    repository_id: &str,
+) -> Result<(Option<String>, Vec<HistoryReplayWindowPayload>)> {
     let sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
     let tip = sink
         .read_back(&crate::history::history_replay_tip_id(repository_id))
         .map_err(|error| anyhow::anyhow!("failed to read the history tip: {error}"))?;
-    Ok(tip
+    let tip = tip
         .as_ref()
         .and_then(GraphRecord::history_replay_tip)
         .filter(|tip| tip.repository_id == repository_id)
-        .map(|tip| tip.tip_sha.clone()))
+        .map(|tip| tip.tip_sha.clone());
+    let windows = if tip.is_some() {
+        Vec::new()
+    } else {
+        sink.history_replay_windows(repository_id)
+            .map_err(|error| anyhow::anyhow!("failed to read the history windows: {error}"))?
+    };
+    Ok((tip, windows))
 }
 
-/// The tip SHA of the frontier file, streamed: only the tip line is parsed.
-fn frontier_tip_sha(frontier: &Path, repository_id: &str) -> Option<String> {
+/// The tip SHA and walk of the frontier file, streamed: only the tip line is
+/// parsed.
+fn frontier_tip(frontier: &Path, repository_id: &str) -> Option<(String, HistoryWalk)> {
     use std::io::BufRead as _;
     let tip_id = crate::history::history_replay_tip_id(repository_id);
     let file = std::fs::File::open(frontier).ok()?;
@@ -339,7 +516,14 @@ fn frontier_tip_sha(frontier: &Path, repository_id: &str) -> Option<String> {
         .find_map(|line| {
             let record: GraphRecord = serde_json::from_str(&line).ok()?;
             (record.id() == tip_id)
-                .then(|| record.history_replay_tip().map(|tip| tip.tip_sha.clone()))
+                .then(|| {
+                    record.history_replay_tip().map(|tip| {
+                        (
+                            tip.tip_sha.clone(),
+                            HistoryWalk::from_first_parent(tip.first_parent),
+                        )
+                    })
+                })
                 .flatten()
         })
 }
@@ -506,6 +690,64 @@ mod tests {
     }
 
     #[test]
+    fn a_store_without_a_tip_reports_its_window() {
+        let window = |newest: &str| HistoryReplayWindowPayload {
+            window: "count".to_owned(),
+            selected_commit_count: 2,
+            max_commits: Some(2),
+            since_instant: None,
+            from_rev: None,
+            to_rev: None,
+            from_sha: None,
+            to_sha: None,
+            oldest_commit_sha: "a".to_owned(),
+            newest_commit_sha: newest.to_owned(),
+            first_parent: false,
+        };
+        assert_eq!(windowed_history_report(&[], Some("h")).status, HISTORY_NONE);
+        let behind = windowed_history_report(&[window("b"), window("c")], Some("h"));
+        assert_eq!(behind.status, HISTORY_BOUNDED);
+        assert_eq!(behind.tip.as_deref(), Some("c"));
+        assert!(
+            behind
+                .message
+                .is_some_and(|m| m.contains("--max-commits 2"))
+        );
+        assert!(!windowed_history_report(&[window("b")], None).failed());
+        // Any window that reaches HEAD makes the history current.
+        let current = windowed_history_report(&[window("h"), window("c")], Some("h"));
+        assert_eq!(current.status, HISTORY_CURRENT);
+        assert_eq!(current.tip.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn the_remedy_repeats_the_window_up_to_head() {
+        let range = |from: Option<&str>| HistoryReplayWindowPayload {
+            window: "range".to_owned(),
+            selected_commit_count: 1,
+            max_commits: None,
+            since_instant: None,
+            from_rev: from.map(str::to_owned),
+            to_rev: Some("v2.0".to_owned()),
+            from_sha: None,
+            to_sha: Some("b".to_owned()),
+            oldest_commit_sha: "a".to_owned(),
+            newest_commit_sha: "b".to_owned(),
+            first_parent: false,
+        };
+        assert_eq!(window_flags(&range(Some("v1.0"))), " --from v1.0");
+        assert_eq!(window_flags(&range(None)), "");
+        let since = HistoryReplayWindowPayload {
+            window: "since".to_owned(),
+            since_instant: Some("2026-01-01T00:00:00Z".to_owned()),
+            to_rev: None,
+            to_sha: None,
+            ..range(None)
+        };
+        assert_eq!(window_flags(&since), " --since 2026-01-01T00:00:00Z");
+    }
+
+    #[test]
     fn messages_are_bounded_to_one_line() {
         let long = "x".repeat(1000);
         let bounded = bounded(&long);
@@ -543,8 +785,151 @@ mod tests {
     #[test]
     fn a_missing_frontier_has_no_tip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(frontier_tip_sha(&dir.path().join("none.jsonl"), "repo").is_none());
+        assert!(frontier_tip(&dir.path().join("none.jsonl"), "repo").is_none());
         std::fs::write(dir.path().join("bad.jsonl"), "not json\n").expect("write");
-        assert!(frontier_tip_sha(&dir.path().join("bad.jsonl"), "repo").is_none());
+        assert!(frontier_tip(&dir.path().join("bad.jsonl"), "repo").is_none());
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = crate::git_command::git()
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn commit(repo: &Path, file: &str, text: &str) {
+        std::fs::write(repo.join(file), text).expect("write");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", file]);
+    }
+
+    fn full(repo: &Path, walk: HistoryWalk, raw_literals: bool, out: &Path) -> String {
+        crate::history::write_repository_history_jsonl(
+            repo,
+            None,
+            &crate::history::HistoryWindow::Full,
+            walk,
+            raw_literals,
+            out,
+            usize::MAX,
+        )
+        .expect("full replay");
+        std::fs::read_to_string(out).expect("read")
+    }
+
+    #[test]
+    fn a_resume_streams_the_frontier_and_writes_the_bytes_of_a_full_replay() {
+        for (walk, raw_frontier, in_memory) in [
+            (HistoryWalk::Topo, false, None),
+            (HistoryWalk::FirstParent, false, None),
+            (
+                HistoryWalk::Topo,
+                true,
+                Some(InMemoryResumeReason::UnredactedRecords),
+            ),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let repo = temp.path().join("repo");
+            std::fs::create_dir(&repo).expect("mkdir");
+            git(&repo, &["init", "-q"]);
+            commit(
+                &repo,
+                "a.rs",
+                "pub fn a() {}\npub const TOKEN: &str = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\";\n",
+            );
+            commit(&repo, "z.rs", "pub fn z() {}\n");
+            let frontier = temp.path().join("frontier.jsonl");
+            full(&repo, walk, raw_frontier, &frontier);
+            let out = temp.path().join("out.jsonl");
+            let run =
+                || resume(&repo, None, false, &frontier, walk, &out).expect("the resume runs");
+
+            assert_eq!(
+                run(),
+                Resumed::Advanced {
+                    processed: 0,
+                    in_memory
+                }
+            );
+            assert!(!out.exists(), "no new commit writes nothing");
+
+            commit(&repo, "b.rs", "pub fn b() { crate::a::a() }\n");
+            commit(&repo, "a.rs", "pub fn a2() {}\n");
+            assert_eq!(
+                run(),
+                Resumed::Advanced {
+                    processed: 2,
+                    in_memory
+                }
+            );
+            let resumed = std::fs::read_to_string(&out).expect("read");
+            let fresh = full(&repo, walk, false, &temp.path().join("fresh.jsonl"));
+            if raw_frontier {
+                // The prior commits' redaction evidence is written at the
+                // resume, so only the content is a full replay's.
+                assert!(!resumed.contains("ghp_"), "the resume redacts the frontier");
+                assert!(resumed.contains("\"b.rs\""), "the new commits are there");
+            } else {
+                // Not `assert_eq!`: a failure would print both graphs.
+                assert!(resumed == fresh, "{walk:?}: the resume wrote other bytes");
+            }
+
+            std::fs::remove_file(&out).expect("rm");
+            git(&repo, &["checkout", "-q", "-b", "other", "HEAD~3"]);
+            commit(&repo, "c.rs", "pub fn c() {}\n");
+            assert!(matches!(run(), Resumed::Diverged(_)));
+            assert!(!out.exists(), "a diverged resume writes nothing");
+        }
+    }
+
+    /// The cold-cache retirement of `eg refresh` reads the store as stored.
+    /// It must retire what a rebuild of every commit retires (issue #651).
+    #[test]
+    fn a_cold_refresh_retires_the_same_records_without_rebuilding_history() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).expect("mkdir");
+        git(&repo, &["init", "-q"]);
+        commit(&repo, "a.rs", "pub fn a() {}\npub fn old() { a() }\n");
+        commit(&repo, "b.rs", "pub fn b() {}\n");
+        commit(&repo, "c.rs", "pub fn c() {}\n");
+        let history = temp.path().join("history.jsonl");
+        let text = full(&repo, HistoryWalk::Topo, false, &history);
+        let mut sink = EmbeddedAletheiaSink::open(temp.path().join("store")).expect("open");
+        for records in [
+            crate::adapters::records_from_jsonl(&text).expect("parse"),
+            crate::scan_repository(&repo).expect("scan").into_records(),
+        ] {
+            assert!(crate::adapters::ingest_records(&records, &mut sink).is_success());
+        }
+
+        std::fs::remove_file(repo.join("b.rs")).expect("rm");
+        std::fs::write(repo.join("a.rs"), "pub fn a() {}\n").expect("write");
+        let refreshed = crate::scan_repository(&repo).expect("scan").into_records();
+        let identity = crate::identity::compute_repository_identity(&repo, None);
+        let retired = |stored: &[GraphRecord]| {
+            crate::incremental::cold_refresh_stale_tombstones(
+                stored,
+                &refreshed,
+                &identity.id,
+                "2026-01-01T00:00:00Z",
+            )
+        };
+        let physical = sink.read_all_records_physical().expect("read");
+        let rebuilt = sink.read_all_records().expect("read");
+        assert!(
+            physical.len() < rebuilt.len(),
+            "the store holds deltas: {} and {}",
+            physical.len(),
+            rebuilt.len()
+        );
+        let from_physical = retired(&physical);
+        assert!(!from_physical.is_empty(), "the removed symbols are retired");
+        assert_eq!(from_physical, retired(&rebuilt));
     }
 }

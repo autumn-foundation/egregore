@@ -1,5 +1,5 @@
 use super::*;
-use crate::history_delta::HistoryView;
+use crate::history_delta::{CommitFilter, CommitSelector, HistoryView, RecordKind, WindowGap};
 
 pub(crate) fn load_query_records(
     graph: Option<&Path>,
@@ -40,6 +40,8 @@ pub(crate) fn load_head_view_records(
     select_history_read(HistoryRead {
         view: HistoryView::Head,
         budget: usize::MAX,
+        window: None,
+        over_budget_advice: "",
     });
     let loaded = load_query_records(graph, data_dir);
     if let Ok(mut selected) = HISTORY_READ.lock() {
@@ -57,7 +59,156 @@ pub(crate) struct HistoryRead {
     /// The most records the rebuild may emit; past it the read is refused
     /// before anything is built ([`HistoryReadOverBudget`]).
     pub budget: usize,
+    /// The window flag to check against the store before the rebuild.
+    pub window: Option<WindowCheck>,
+    /// How to make an over-budget read fit, for its refusal message.
+    pub over_budget_advice: &'static str,
 }
+
+/// A window flag, and what the query needs the window to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowCheck {
+    /// The commits the window keeps.
+    pub commits: CommitFilter,
+    /// The flag that set the window, without its dashes.
+    pub flag: &'static str,
+    /// The flag's value.
+    pub value: String,
+    /// The commits the query names.
+    pub selector: Option<CommitSelector>,
+    /// The query's `--repo` selector, not yet resolved.
+    pub repo: Option<String>,
+    /// Whether the read already rebuilds only the commits the query names,
+    /// so the window flag saves nothing.
+    pub targeted: bool,
+}
+
+impl WindowCheck {
+    /// Refuses the read when `gap` finds stored commits the window leaves out
+    /// and the query needs. `records` must hold every stored `Repository`
+    /// node and tombstone when `--repo` was given. An unknown or ambiguous
+    /// `--repo` passes: the lane reports it.
+    fn run(
+        &self,
+        records: &[GraphRecord],
+        gap: impl FnOnce(
+            &CommitFilter,
+            Option<&CommitSelector>,
+            bool,
+            Option<&str>,
+        ) -> Option<WindowGap>,
+    ) -> Result<()> {
+        let index;
+        let repository = match &self.repo {
+            None => None,
+            Some(selector) => {
+                index = query::RepositoryIndex::build(records);
+                match index.resolve_selector(selector) {
+                    Ok(id) => Some(id),
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        if let Some(gap) = gap(
+            &self.commits,
+            self.selector.as_ref(),
+            self.targeted,
+            repository,
+        ) {
+            return Err(HistoryWindowGap {
+                gap,
+                flag: self.flag,
+                value: self.value.clone(),
+                targeted: self.targeted,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether [`WindowCheck::run`] reads records of `kind` to resolve `--repo`.
+const fn names_a_repository(kind: RecordKind) -> bool {
+    matches!(
+        kind,
+        RecordKind::Node(crate::NodeKind::Repository) | RecordKind::Tombstone
+    )
+}
+
+/// A windowed read refused because its answer would call stored commits
+/// absent (issue #627). Nothing was built; the query dispatch prints
+/// [`Self::envelope`] and exits 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryWindowGap {
+    gap: WindowGap,
+    flag: &'static str,
+    value: String,
+    targeted: bool,
+}
+
+impl HistoryWindowGap {
+    /// The refusal's JSON envelope.
+    pub(crate) fn envelope(&self) -> serde_json::Value {
+        let mut error = serde_json::json!({
+            "code": self.code(),
+            "flag": self.flag,
+            "message": self.to_string(),
+        });
+        match &self.gap {
+            WindowGap::Empty { newest } => error["newest_commit"] = newest.as_str().into(),
+            WindowGap::CommitsOutside(commits) => error["commits"] = commits.as_slice().into(),
+        }
+        serde_json::json!({ "ok": false, "error": error })
+    }
+
+    const fn code(&self) -> &'static str {
+        match self.gap {
+            WindowGap::Empty { .. } => "empty_history_window",
+            WindowGap::CommitsOutside(_) => "commit_outside_history_window",
+        }
+    }
+}
+
+impl std::fmt::Display for HistoryWindowGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::embeddings::sanitized_handle as safe;
+
+        let (code, flag, value) = (self.code(), self.flag, &self.value);
+        match &self.gap {
+            WindowGap::Empty { newest } => write!(
+                f,
+                "{code}: the store has commits, but none is in the --{flag} {value} window; \
+                 the newest is {}",
+                safe(newest)
+            ),
+            WindowGap::CommitsOutside(commits) => {
+                write!(
+                    f,
+                    "{code}: the store has {}",
+                    safe(commits.first().map_or("", String::as_str))
+                )?;
+                if commits.len() > 1 {
+                    write!(
+                        f,
+                        " and {} more commit(s) this query needs",
+                        commits.len() - 1
+                    )?;
+                }
+                write!(f, ", outside the --{flag} {value} window; ")?;
+                if self.targeted {
+                    write!(
+                        f,
+                        "drop --{flag}: this read rebuilds only the commits it names"
+                    )
+                } else {
+                    write!(f, "widen the window or drop --{flag}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for HistoryWindowGap {}
 
 /// The read selected for this command by the query dispatch
 /// ([`select_history_read`]). `None` (any other reader) keeps the
@@ -97,6 +248,8 @@ pub(crate) struct HistoryReadOverBudget {
     pub emitted: usize,
     /// The budget it was checked against.
     pub budget: usize,
+    /// How to make this read fit.
+    pub advice: &'static str,
 }
 
 impl std::fmt::Display for HistoryReadOverBudget {
@@ -104,9 +257,8 @@ impl std::fmt::Display for HistoryReadOverBudget {
         write!(
             f,
             "history_read_over_budget: rebuilding this history read would emit {} records, \
-             over the budget of {}; narrow it with --max-commits <N> or --commits-since \
-             <RFC 3339>, or raise --history-budget",
-            self.emitted, self.budget
+             over the budget of {}; {}",
+            self.emitted, self.budget, self.advice
         )
     }
 }
@@ -118,10 +270,28 @@ fn check_budget(emitted: usize, read: &HistoryRead) -> Result<()> {
         return Err(HistoryReadOverBudget {
             emitted,
             budget: read.budget,
+            advice: read.over_budget_advice,
         }
         .into());
     }
     Ok(())
+}
+
+/// Runs the window check of `read`, if any, over the stored `records`.
+fn check_window(records: &[GraphRecord], read: &HistoryRead) -> Result<()> {
+    read.window.as_ref().map_or(Ok(()), |check| {
+        check.run(records, |window, selector, targeted, repository| {
+            crate::history_delta::window_gap(records, window, selector, targeted, repository)
+        })
+    })
+}
+
+/// The window check of this command's read, for the store reads that load
+/// every stored version whatever the window: they refuse the windows a
+/// `--graph` read refuses.
+#[cfg(feature = "embedded-aletheiadb")]
+fn check_selected_window(records: &[GraphRecord]) -> Result<()> {
+    selected_history_read().map_or(Ok(()), |read| check_window(records, &read))
 }
 
 pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
@@ -164,42 +334,76 @@ fn mentions_delta_marker(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The non-blank lines of a graph file, each with its number counting from 1,
+/// read into one reused buffer.
+struct RecordLines<R> {
+    reader: R,
+    line: String,
+    number: usize,
+}
+
+impl<R: std::io::BufRead> RecordLines<R> {
+    const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            line: String::new(),
+            number: 0,
+        }
+    }
+
+    /// The next non-blank line without its line ending; `None` at the end.
+    fn next_record(&mut self) -> std::io::Result<Option<(&str, usize)>> {
+        loop {
+            self.line.clear();
+            if self.reader.read_line(&mut self.line)? == 0 {
+                return Ok(None);
+            }
+            self.number += 1;
+            if !self.line.trim().is_empty() {
+                break;
+            }
+        }
+        let line = self.line.strip_suffix('\n').unwrap_or(&self.line);
+        Ok(Some((line.strip_suffix('\r').unwrap_or(line), self.number)))
+    }
+}
+
 /// [`load_records_from_jsonl`] under `read`, streaming: the graph is never
 /// held whole.
 ///
 /// A byte scan first looks for a delta marker; a graph without one (a plain
-/// `eg scan` graph) is read whole, as before. Otherwise the first pass parses
-/// and validates every line exactly as the whole-file read does (same
-/// errors), keeping only a [`HistoryReadPlanner`] stub per record; the plan's
-/// size is checked against the budget; and the second pass parses again only
-/// the lines the plan keeps. The result equals
+/// `eg scan` graph) is read whole, as before. Otherwise the first pass reads
+/// each line's syntax, schema version and planning fields into a
+/// [`HistoryReadPlanner`] stub; the plan's size is checked against the
+/// budget; and the second pass decodes and validates only the lines the plan
+/// keeps. The result equals
 /// [`crate::history_delta::materialize_view_in_file_order`] over the whole
-/// file.
+/// file. A mistyped field that no plan reads, on a line the view drops, is
+/// left to `eg validate` (ADR 0015).
 ///
 /// [`HistoryReadPlanner`]: crate::history_delta::HistoryReadPlanner
 fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRecord>> {
-    use std::io::BufRead as _;
-
     use crate::history_delta::{HistoryReadPlan, HistoryReadPlanner};
 
-    let open = || -> Result<std::io::BufReader<fs::File>> {
+    let open = || -> Result<RecordLines<std::io::BufReader<fs::File>>> {
         let file = fs::File::open(graph)
             .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
-        Ok(std::io::BufReader::with_capacity(1 << 20, file))
+        Ok(RecordLines::new(std::io::BufReader::with_capacity(
+            1 << 20,
+            file,
+        )))
     };
     let read_error = || format!("failed to read graph JSONL from {}", graph.display());
-    let parse = |line: &str, number: usize| {
-        crate::adapters::record_from_jsonl_line(line, number)
-            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))
-    };
+    let parse_error = |e| anyhow::anyhow!("failed to parse graph JSONL: {e}");
     let whole = || -> Result<Vec<GraphRecord>> {
         let jsonl = fs::read_to_string(graph).with_context(read_error)?;
-        let records = crate::adapters::records_from_jsonl(&jsonl)
-            .map_err(|e| anyhow::anyhow!("failed to parse graph JSONL: {e}"))?;
+        let records = crate::adapters::records_from_jsonl(&jsonl).map_err(parse_error)?;
+        check_window(&records, read)?;
         check_budget(
             crate::history_delta::planned_emission(&records, &read.view),
             read,
         )?;
+        history_window::note_coverage(crate::history_delta::window_coverage(&records, &read.view));
         Ok(crate::history_delta::materialize_view_in_file_order(
             records, &read.view,
         ))
@@ -214,13 +418,24 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
     }
     let mut planner = HistoryReadPlanner::default();
     let mut stored = 0usize;
-    for (index, line) in open()?.lines().enumerate() {
-        let line = line.with_context(read_error)?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        planner.push(&parse(&line, index + 1)?);
+    let scoped_window = read
+        .window
+        .as_ref()
+        .is_some_and(|check| check.repo.is_some());
+    let mut repositories = Vec::new();
+    let mut lines = open()?;
+    while let Some((line, number)) = lines.next_record().with_context(read_error)? {
+        let kind = planner.push_line(line, number).map_err(parse_error)?;
         stored += 1;
+        if scoped_window && names_a_repository(kind) {
+            repositories
+                .push(crate::adapters::record_from_jsonl_line(line, number).map_err(parse_error)?);
+        }
+    }
+    if let Some(check) = &read.window {
+        check.run(&repositories, |window, selector, targeted, repository| {
+            planner.window_gap(window, selector, targeted, repository)
+        })?;
     }
     let Some(plan) = planner.plan(&read.view) else {
         // No delta chain after all, or chains the streaming plan cannot
@@ -228,15 +443,15 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         return whole();
     };
     check_budget(plan.emitted(), read)?;
+    history_window::note_coverage(plan.window_coverage().map(<[_]>::to_vec));
     let mut placed = Vec::new();
     let mut position = 0usize;
-    for (index, line) in open()?.lines().enumerate() {
-        let line = line.with_context(read_error)?;
-        if line.trim().is_empty() {
-            continue;
-        }
+    let mut lines = open()?;
+    while let Some((line, number)) = lines.next_record().with_context(read_error)? {
         if plan.keeps(position) {
-            plan.place(position, parse(&line, index + 1)?, &mut placed);
+            let record =
+                crate::adapters::record_from_jsonl_line(line, number).map_err(parse_error)?;
+            plan.place(position, record, &mut placed);
         }
         position += 1;
     }
@@ -258,10 +473,12 @@ fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
         return sink.read_all_records().map_err(read_err);
     };
     let physical = sink.read_all_records_physical().map_err(read_err)?;
+    check_window(&physical, &read)?;
     check_budget(
         crate::history_delta::planned_emission(&physical, &read.view),
         &read,
     )?;
+    history_window::note_coverage(crate::history_delta::window_coverage(&physical, &read.view));
     Ok(crate::history_delta::materialize_in_store_order_with(
         physical, &read.view,
     ))
@@ -468,6 +685,37 @@ pub(crate) fn load_transitive_callers_records_from_jsonl(
 ) -> Result<Vec<GraphRecord>> {
     use crate::graph_index::Selector;
 
+    load_reach_records_from_jsonl(graph, handle, Selector::Callers(handle.to_owned()))
+}
+
+/// Loads the records `eg query transitive-callees <handle> --graph` needs on
+/// the plain current-state, unscoped path.
+///
+/// The outbound mirror of [`load_transitive_callers_records_from_jsonl`]: the
+/// lane resolves its handle the same way, then walks the outbound
+/// `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` reach that
+/// [`Selector::Callees`](crate::graph_index::Selector::Callees) hydrates. The
+/// same outcomes read the whole file.
+pub(crate) fn load_transitive_callees_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::Selector;
+
+    load_reach_records_from_jsonl(graph, handle, Selector::Callees(handle.to_owned()))
+}
+
+/// The targeted read behind the reach lanes: `reach` plus what
+/// `resolve_failure_handle` needs to resolve `handle` as the whole graph does.
+/// See [`load_transitive_callers_records_from_jsonl`] for the outcomes that
+/// read the whole file instead.
+fn load_reach_records_from_jsonl(
+    graph: &Path,
+    handle: &str,
+    reach: crate::graph_index::Selector,
+) -> Result<Vec<GraphRecord>> {
+    use crate::graph_index::Selector;
+
     let task_shaped = handle.starts_with("project:")
         || !matches!(
             crate::query::resolve_task_ids(&[], handle),
@@ -479,7 +727,7 @@ pub(crate) fn load_transitive_callers_records_from_jsonl(
     let selectors = [
         super::symbol_handle_selector(handle),
         Selector::ByPath(handle.to_owned()),
-        Selector::Callers(handle.to_owned()),
+        reach,
     ];
     let records = load_records_from_jsonl_selected_many(graph, &selectors)?;
     let index = crate::query::RepositoryIndex::build(&records);
@@ -761,8 +1009,11 @@ pub(crate) fn load_records_from_db_log_retained(data_dir: &Path) -> Result<Vec<G
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records_log_retained()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records_log_retained()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        check_selected_window(&records)?;
+        Ok(records)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
@@ -828,8 +1079,11 @@ pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphR
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records_including_superseded()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records_including_superseded()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        check_selected_window(&records)?;
+        Ok(records)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
@@ -876,8 +1130,11 @@ pub(crate) fn load_records_from_db_history_log_retained(
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.read_all_records_including_superseded_log_retained()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+        let records = sink
+            .read_all_records_including_superseded_log_retained()
+            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+        check_selected_window(&records)?;
+        Ok(records)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
@@ -1155,6 +1412,32 @@ mod transitive_callers_read_tests {
         // The repository node, three symbols and two CALLS edges.
         assert_eq!(records.len(), 6, "read {} of {total}", records.len());
         assert_eq!(names(&records), ["leaf", "mid", "top"]);
+    }
+
+    #[test]
+    fn callees_indexed_read_hydrates_only_the_outbound_reach() {
+        let (_dir, path, total) = indexed_graph();
+        let records =
+            load_transitive_callees_records_from_jsonl(&path, "top").expect("targeted read");
+        // The repository node, three symbols and two CALLS edges.
+        assert_eq!(records.len(), 6, "read {} of {total}", records.len());
+        assert_eq!(names(&records), ["leaf", "mid", "top"]);
+        // `leaf` calls nothing, so its read stays its own neighbourhood.
+        let records =
+            load_transitive_callees_records_from_jsonl(&path, "leaf").expect("targeted read");
+        assert!(records.len() <= 6, "read {} of {total}", records.len());
+    }
+
+    #[test]
+    fn callees_miss_task_handle_and_absent_index_read_the_whole_graph() {
+        let (_dir, path, total) = indexed_graph();
+        for handle in ["no_such_symbol", "owner/repo#12", "t.jsonl:1"] {
+            let records = load_transitive_callees_records_from_jsonl(&path, handle).expect("cold");
+            assert_eq!(records.len(), total, "{handle} reads the whole graph");
+        }
+        std::fs::remove_file(index_path_for(&path)).expect("drop index");
+        let records = load_transitive_callees_records_from_jsonl(&path, "top").expect("cold read");
+        assert_eq!(records.len(), total);
     }
 
     #[test]

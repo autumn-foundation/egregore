@@ -169,10 +169,24 @@ use crate::{
 /// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
 /// first byte outside the URL-safe/base64 alphabet, so a cache written before
 /// the fix would replay the unmasked head or tail; caches must rebuild.
+/// 34 -> 35: a Rust struct pattern whose fields carry attributes now parses
+/// (issue #680). A cache written before the fix would replay the skip
+/// diagnostic, or the partial records, of a source file whose bytes did not
+/// change; caches must rebuild.
+/// 35 -> 36: #659 import scope. Rust `Import` records now carry a `role`, and
+/// the import-target pass reads it to stamp each `IMPORTS` edge's
+/// `import_scope`. A cache written before would replay `Import` records with
+/// no role and call every test-only import production; caches must rebuild.
+/// 36 -> 37: a repeated `Import` / `Module` node in one file gets its own ID
+/// (issue #623). A cache written before would replay two records under one ID
+/// for a source file whose bytes did not change; caches must rebuild.
+/// 37 -> 38: call facts carry what the callee's written path refers to, and
+/// mark calls of local bindings (issues #667, #656). A cache written before
+/// would resolve calls without them and keep the same-named wrong callees.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 34;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 38;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -954,9 +968,11 @@ fn invalidated_record_tombstone(
 /// records are never touched, and records other producers wrote into the code
 /// domain (agent claims, imported diagnostics) are never touched.
 ///
-/// `store_records` must be the store's current-state read in write order, as
-/// [`crate::adapters::aletheiadb::EmbeddedAletheiaSink::read_all_records`]
-/// returns it.
+/// `store_records` must be the store's current-state read in write order.
+/// [`crate::adapters::aletheiadb::EmbeddedAletheiaSink::read_all_records_physical`]
+/// is enough: rebuilding delta-encoded history only repeats commit-stamped
+/// records under other stamps, and the answer reads whether a record is
+/// stamped, not the stamp.
 #[must_use]
 pub fn cold_refresh_stale_tombstones(
     store_records: &[GraphRecord],
@@ -964,14 +980,33 @@ pub fn cold_refresh_stale_tombstones(
     repository_id: &str,
     transaction_time: &str,
 ) -> Vec<GraphRecord> {
+    stale_working_tree_tombstones(
+        &live_working_tree_ids(store_records, repository_id),
+        refreshed,
+        transaction_time,
+    )
+}
+
+/// The IDs of the live working-tree code records stored for `repository_id`.
+///
+/// A scan of the current tree must either re-produce or retire each of them.
+/// This is the store half of [`cold_refresh_stale_tombstones`], which
+/// documents what is left out.
+///
+/// `eg init` takes these from the read it already makes before the scan, so
+/// it can retire stale records without holding (or re-reading) the store.
+#[must_use]
+pub fn live_working_tree_ids(
+    store_records: &[GraphRecord],
+    repository_id: &str,
+) -> BTreeSet<String> {
     use crate::ir::NodeKind;
     use crate::query::{RepositoryIndex, liveness::Liveness};
 
-    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
     let index = RepositoryIndex::build(store_records);
     let liveness = Liveness::new(store_records);
     let owned = |id: &str| index.owner_of(id) == Some(repository_id);
-    let mut stale: BTreeSet<&str> = BTreeSet::new();
+    let mut live: BTreeSet<String> = BTreeSet::new();
     for record in store_records {
         let (id, producer, belongs) = match record {
             GraphRecord::Node {
@@ -997,19 +1032,32 @@ pub fn cold_refresh_stale_tombstones(
                 ProducerKind::CodeGraphExtractor | ProducerKind::IncrementalCache
             )
         });
-        if belongs && from_working_tree_scan && !refreshed_ids.contains(id) && !liveness.deleted(id)
-        {
-            stale.insert(id);
+        if belongs && from_working_tree_scan && !liveness.deleted(id) {
+            live.insert(id.to_owned());
         }
     }
-    stale
-        .into_iter()
+    live
+}
+
+/// A tombstone for every ID of `live_ids` ([`live_working_tree_ids`]) that
+/// the scan `refreshed` no longer produces.
+#[must_use]
+pub fn stale_working_tree_tombstones(
+    live_ids: &BTreeSet<String>,
+    refreshed: &[GraphRecord],
+    transaction_time: &str,
+) -> Vec<GraphRecord> {
+    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
+    live_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !refreshed_ids.contains(id))
         .map(|deleted_id| GraphRecord::Tombstone {
             id: stable_id(&["tombstone", "cold-refresh", deleted_id, transaction_time]),
             schema_version: SCHEMA_VERSION,
             deleted_id: deleted_id.to_owned(),
             summary: format!(
-                "Retired stale working-tree record {deleted_id}: not produced by a cold-cache refresh"
+                "Retired stale working-tree record {deleted_id}: not produced by a scan of the current tree"
             ),
             producer: None,
         })

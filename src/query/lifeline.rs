@@ -3,12 +3,54 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
+/// How a symbol's body at one commit compares with its parent snapshots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BodyStep {
+    /// The commit changed the body, or introduced the symbol.
+    Changed,
+    /// Every parent commit is indexed, and every parent snapshot found has the
+    /// same body.
+    Unchanged,
+    /// No parent snapshot found differs, and a parent commit is not in the
+    /// indexed history (a `--max-commits` / `--commits-since` window, or a
+    /// windowed `scan-history`): the commit may or may not be a change.
+    Unknown,
+}
+
+/// Compares `body` with the symbol's snapshots at `parents`. `body_at` gives
+/// the body at a commit; `indexed` says whether a commit is in the history.
+pub(super) fn body_step<'a>(
+    parents: &[String],
+    body: &str,
+    body_at: impl Fn(&str) -> Option<&'a str>,
+    indexed: impl Fn(&str) -> bool,
+) -> BodyStep {
+    let mut saw_parent_snapshot = false;
+    for parent_body in parents.iter().filter_map(|parent| body_at(parent)) {
+        saw_parent_snapshot = true;
+        if parent_body != body {
+            return BodyStep::Changed;
+        }
+    }
+    if parents.iter().any(|parent| !indexed(parent)) {
+        BodyStep::Unknown
+    } else if saw_parent_snapshot {
+        BodyStep::Unchanged
+    } else {
+        BodyStep::Changed
+    }
+}
+
 /// The lifecycle event kind.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum LifelineEventKind {
     /// Symbol was first seen in the commit.
     Introduced,
+    /// Symbol is present at a commit whose parent is outside the indexed
+    /// history, so the commit may not be the one that introduced it.
+    #[serde(rename = "in_window_at_start")]
+    InWindowAtStart,
     /// Symbol's body or drift was changed.
     Modified,
     /// Symbol was absent/removed.
@@ -21,6 +63,7 @@ impl std::fmt::Display for LifelineEventKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Self::Introduced => "introduced",
+            Self::InWindowAtStart => "in_window_at_start",
             Self::Modified => "modified",
             Self::Removed => "removed",
             Self::Reintroduced => "reintroduced",
@@ -32,7 +75,7 @@ impl std::fmt::Display for LifelineEventKind {
 /// A temporal event in a symbol's lifecycle.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub struct LifelineEvent {
-    /// The event kind: "introduced", "modified", "removed", or "reintroduced".
+    /// The event kind: "introduced", "in_window_at_start", "modified", "removed", or "reintroduced".
     pub event_type: LifelineEventKind,
     /// The stable record ID associated with this event (symbol node ID, or tombstone ID).
     pub record_id: String,
@@ -231,22 +274,12 @@ pub fn symbol_lifeline(
 
     // Helper: did the symbol body change in a commit?
     let symbol_body_changed = |commit: &str, summary: &str| -> bool {
-        let Some(parents) = parent_map.get(commit) else {
-            return true;
-        };
-        if parents.is_empty() {
-            return true;
-        }
-        let mut saw_parent_snapshot = false;
-        for parent in *parents {
-            if let Some(parent_body) = symbol_snapshot_bodies.get(parent.as_str()) {
-                saw_parent_snapshot = true;
-                if *parent_body != summary {
-                    return true;
-                }
-            }
-        }
-        !saw_parent_snapshot
+        body_step(
+            parent_map.get(commit).copied().unwrap_or_default(),
+            summary,
+            |parent| symbol_snapshot_bodies.get(parent).copied(),
+            |parent| commit_valid_times.contains_key(parent),
+        ) == BodyStep::Changed
     };
 
     // Helper: the valid time of a repository commit. Every commit gathered
@@ -261,6 +294,7 @@ pub fn symbol_lifeline(
     let mut events = Vec::new();
     let mut commit_live: BTreeMap<&str, bool> = BTreeMap::new();
     let mut introduced_commits: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_at_start = false;
 
     for (commit_sha, _) in &repo_commits {
         let snapshot = symbol_snapshots.get(commit_sha);
@@ -345,7 +379,21 @@ pub fn symbol_lifeline(
                     LifelineEventKind::Reintroduced
                 } else {
                     introduced_commits.insert(commit_sha);
-                    LifelineEventKind::Introduced
+                    let parent_outside_history = parents.is_some_and(|ps| {
+                        ps.iter()
+                            .any(|p| !commit_valid_times.contains_key(p.as_str()))
+                    });
+                    if parent_outside_history {
+                        // One event says the symbol may predate the history;
+                        // every later branch cut at the window repeats it.
+                        if std::mem::replace(&mut seen_at_start, true) {
+                            commit_live.insert(commit_sha, true);
+                            continue;
+                        }
+                        LifelineEventKind::InWindowAtStart
+                    } else {
+                        LifelineEventKind::Introduced
+                    }
                 };
 
                 let absent_span_reason = if span.is_none() {

@@ -688,3 +688,112 @@ fn real_scan_drops_a_test_only_inline_import_by_default() {
     assert_eq!(row(&answer, "src/prod.rs").fan_out_files, 1);
     assert_eq!(answer.test_only_import_edges, 0);
 }
+
+fn scan_fixture(files: &[(&str, &str)]) -> Vec<GraphRecord> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"stscope\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    for (path, source) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    aletheia_egregore::scan_repository_at_with_override(
+        root,
+        "2026-12-20T00:00:00Z",
+        Some("st-scope"),
+    )
+    .expect("scan")
+    .into_records()
+}
+
+/// Issue #659: `#[path]` gives `src/api.rs` the module name `implementation`,
+/// and an unrelated inline `api` module takes the name its file name suggests.
+/// Only the resolver knows which of the two a `use` line names.
+#[test]
+fn renamed_module_keeps_its_production_import() {
+    let records = scan_fixture(&[
+        (
+            "src/lib.rs",
+            "#[path = \"api.rs\"]\npub mod implementation;\npub mod api {\n    pub struct Mock;\n}\npub mod facade;\n",
+        ),
+        ("src/api.rs", "pub struct Store;\n"),
+        (
+            "src/facade.rs",
+            "pub use crate::implementation::Store;\n\n#[cfg(test)]\nmod tests {\n    use crate::api::Mock;\n}\n",
+        ),
+    ]);
+    let answer = run_with(&records, &opts(StabilitySort::Distance));
+    let facade = row(&answer, "src/facade.rs");
+    assert_eq!(facade.fan_out_files, 1, "production import dropped");
+    assert_eq!(row(&answer, "src/api.rs").fan_in_files, 1);
+    // The test-only import of the inline module in `src/lib.rs`.
+    assert_eq!(answer.test_only_import_edges, 1, "{answer:?}");
+}
+
+/// Test imports the file-name heuristic could not attribute: a crate-root
+/// group, another workspace-style crate root (`stscope::…` from a binary), and
+/// a `use` line gated on its own.
+#[test]
+fn every_resolved_test_only_import_is_left_out() {
+    let records = scan_fixture(&[
+        ("src/lib.rs", "pub mod api;\npub mod gated;\n"),
+        ("src/api.rs", "pub struct Store;\n"),
+        ("src/gated.rs", "#[cfg(test)]\nuse crate::api::Store;\n"),
+        (
+            "src/bin/tool.rs",
+            "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    use stscope::api::Store;\n}\n",
+        ),
+    ]);
+    let answer = run_with(&records, &opts(StabilitySort::Distance));
+    assert_eq!(row(&answer, "src/gated.rs").fan_out_files, 0);
+    assert_eq!(row(&answer, "src/bin/tool.rs").fan_out_files, 0);
+    assert_eq!(answer.test_only_import_edges, 2, "{answer:?}");
+}
+
+/// Codex P2 on #705: a braced or relative production import beside a direct
+/// test import is still a production dependency.
+#[test]
+fn grouped_and_relative_production_imports_keep_the_dependency() {
+    let test_use = "#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n";
+    let grouped = format!("use crate::{{api::Store}};\n{test_use}");
+    let relative = format!("use super::api::Store;\n{test_use}");
+    let records = scan_fixture(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod grouped;\npub mod relative;\n",
+        ),
+        ("src/api.rs", "pub struct Store;\n"),
+        ("src/grouped.rs", &grouped),
+        ("src/relative.rs", &relative),
+    ]);
+    let answer = run_with(&records, &opts(StabilitySort::Distance));
+    assert_eq!(row(&answer, "src/api.rs").fan_in_files, 2, "{answer:?}");
+    assert_eq!(answer.test_only_import_edges, 0);
+}
+
+/// A graph written before issue #659 has no scope on its edges: unknown is
+/// never read as test-only.
+#[test]
+fn import_edge_without_a_scope_always_counts() {
+    let mut records = scan_fixture(&[
+        ("src/lib.rs", "pub mod api;\npub mod gated;\n"),
+        ("src/api.rs", "pub struct Store;\n"),
+        (
+            "src/gated.rs",
+            "#[cfg(test)]\nmod tests {\n    use crate::api::Store;\n}\n",
+        ),
+    ]);
+    for record in &mut records {
+        if let GraphRecord::Edge { import_scope, .. } = record {
+            *import_scope = None;
+        }
+    }
+    let answer = run_with(&records, &opts(StabilitySort::Distance));
+    assert_eq!(row(&answer, "src/gated.rs").fan_out_files, 1);
+    assert_eq!(answer.test_only_import_edges, 0);
+}

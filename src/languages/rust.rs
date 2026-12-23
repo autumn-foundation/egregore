@@ -2,12 +2,18 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
     path::PathBuf,
 };
 
 use tree_sitter::{Node, Parser, TreeCursor};
 
+mod local_scope;
+
+use self::local_scope::{
+    LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings,
+};
 use crate::{
     error::{CodegraphError, Result},
     fs::SourceFile,
@@ -19,14 +25,16 @@ use crate::{
     languages::{
         common::{
             SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges,
-            next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger, span,
+            next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger,
+            repeatable_node_id, span,
         },
         cross_file::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
             DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, MacroDefinitionFact,
-            MacroInvocationFact, OutOfLineModFact, PendingImplFact, RouteRegistrationFact,
-            UseImportFact, crate_root_id,
+            MacroInvocationFact, ModuleImportFact, OutOfLineModFact, PathBinding, PendingImplFact,
+            RouteRegistrationFact, SelfForm, UseImportFact, bind_import_path, crate_root_id,
         },
+        rust_parse::{RustSyntax, parse_rust, with_attribute_node},
     },
     redaction::REDACTION_POLICY_VERSION,
 };
@@ -96,11 +104,12 @@ pub fn extract_file_source(
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .map_err(|error| CodegraphError::ParserLanguage(error.to_string()))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| CodegraphError::Parse {
-            path: file.path.clone(),
-        })?;
+    let RustSyntax {
+        tree,
+        pattern_attributes,
+    } = parse_rust(&mut parser, source).ok_or_else(|| CodegraphError::Parse {
+        path: file.path.clone(),
+    })?;
     // A wholly unparseable file (e.g. a starter template carrying
     // `{{crate_name}}` placeholders) makes Tree-sitter return an `ERROR`
     // root instead of `source_file`. That is a defined Parse failure, not
@@ -126,9 +135,11 @@ pub fn extract_file_source(
             source,
             file_level_cfg_gates(root, source),
         );
+        extractor.pattern_attributes = pattern_attributes.into();
         extractor.walk(root);
         extractor.resolve_pending_impl_edges();
         extractor.finalize_use_imports();
+        extractor.bind_paths();
         extractor.emit_reference_edges();
         // File-level `#![cfg(...)]` gates (issue #190): the scan funnel stamps
         // them on the `File` node it emitted before extraction, so the file's own
@@ -167,6 +178,7 @@ const UNSAFE_SITE_KINDS: [&str; 3] = ["block", "fn", "impl"];
 
 #[derive(Debug, Clone)]
 struct ImplContext {
+    is_trait_impl: bool,
     display: String,
     method_owner: String,
     id: String,
@@ -255,6 +267,8 @@ struct RustExtractor<'graph, 'source> {
     pending_impl_edges: Vec<PendingImplEdge>,
     symbol_bodies: Vec<SymbolBody>,
     symbol_ordinals: BTreeMap<(String, String), u64>,
+    /// Occurrences so far of each plain `Import` / `Module` ID.
+    repeat_ordinals: BTreeMap<String, u64>,
     diagnostic_ordinals: BTreeMap<String, u64>,
     debt_marker_ordinals: BTreeMap<String, u64>,
     facts: FileFacts,
@@ -276,6 +290,8 @@ struct RustExtractor<'graph, 'source> {
     /// whole file, so they lead every symbol's gate chain and are exported
     /// on [`FileFacts`](cross_file::FileFacts) for the `File` node.
     file_cfg_gates: Vec<String>,
+    /// Struct-pattern field attributes the walk has not reached yet.
+    pattern_attributes: VecDeque<Range<usize>>,
     /// Each enclosing item's own cfg predicates ([`own_cfg_gates`]), keyed by
     /// Tree-sitter node id within this file's tree. Every symbol's gate chain
     /// re-reads the same ancestors (an `impl` block, a `mod`), so each
@@ -291,7 +307,7 @@ struct RustExtractor<'graph, 'source> {
     /// body. Set on entering a function body (before its call sites are
     /// collected) and restored on exit, so `call_site_fact` can stamp a
     /// provable `receiver_type` on `x.method()` when `x` is in this map.
-    type_env: BTreeMap<String, String>,
+    type_env: BTreeMap<String, TypedBinding>,
     /// Per-function trait-dispatch environment (issue #267): a receiver binding
     /// identifier -> the trait path as written in source, built alongside
     /// [`type_env`](Self::type_env) for bindings provably trait-typed — a
@@ -313,6 +329,58 @@ struct RustExtractor<'graph, 'source> {
     /// invocation site can record its invoking scope's human-readable name
     /// alongside the ID.
     enclosing_fn_names: Vec<String>,
+    /// Scopes of the function body whose call sites are being collected.
+    local_scopes: LocalScopes,
+    /// Everything each module's own `use` items bind, `self` leaves included:
+    /// module -> bound name -> distinct paths. The IMPLEMENTS facts read the
+    /// narrower [`Self::import_paths_by_scope`].
+    module_imports: BTreeMap<Vec<String>, BTreeMap<String, BTreeSet<String>>>,
+    /// Modules with a glob import, which can bind any name.
+    glob_import_modules: BTreeSet<Vec<String>>,
+    /// `(caller ID, name)` of every bare call inside a macro's arguments whose
+    /// name is neither a local binding nor an import from outside the
+    /// repository. Only the textual pass sees these calls.
+    macro_calls: BTreeSet<(String, String)>,
+    /// Qualified names of types with an inherent `impl` in this file. The
+    /// crate must declare such a type, even when a macro hides the item.
+    inherent_impl_types: BTreeSet<String>,
+    /// Written paths to bind once the whole file is indexed, because a module
+    /// sees its items and imports whatever their order.
+    unbound_paths: Vec<UnboundPath>,
+}
+
+/// A written path whose [`PathBinding`] waits for the end of the walk.
+struct UnboundPath {
+    user: PathUser,
+    module_names: Vec<String>,
+    /// The path as written, `Self` already replaced by the `impl` type.
+    path: String,
+    /// What the enclosing blocks bind the path's first segment to.
+    local: Option<LocalName>,
+    /// An enclosing block has a glob import.
+    in_glob_block: bool,
+}
+
+/// The fact a bound path is stored on, by index.
+enum PathUser {
+    Definition(usize),
+    CallSite(usize),
+    /// A bare call inside a macro's arguments, by its caller's ID.
+    MacroCall(String),
+}
+
+/// The provable type of a receiver binding (issue #441).
+#[derive(Debug, Clone)]
+struct TypedBinding {
+    /// The nominal type path, references and generic arguments dropped.
+    type_path: String,
+    /// Whether the binding holds the type by value or behind a reference.
+    form: SelfForm,
+    /// What the type's first segment names in the blocks around the
+    /// declaration. A block-level `use` around a later call does not change it.
+    local: Option<LocalName>,
+    /// Whether one of those blocks has a glob import.
+    in_glob_block: bool,
 }
 
 /// The callee-side components of a [`CallSiteFact`]: everything the callee
@@ -327,6 +395,7 @@ struct CallCallee {
     receiver_owner: Option<String>,
     path_root: CallPathRoot,
     receiver_type: Option<String>,
+    receiver_form: Option<SelfForm>,
     dispatch_trait: Option<String>,
 }
 
@@ -358,6 +427,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             pending_impl_edges: Vec::new(),
             symbol_bodies: Vec::new(),
             symbol_ordinals: BTreeMap::new(),
+            repeat_ordinals: BTreeMap::new(),
             diagnostic_ordinals: BTreeMap::new(),
             debt_marker_ordinals: BTreeMap::new(),
             facts: FileFacts::default(),
@@ -367,6 +437,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             inline_module_stack: Vec::new(),
             inline_path_override_depth: 0,
             test_scope_depth: 0,
+            pattern_attributes: VecDeque::new(),
             file_cfg_gates,
             ancestor_cfg_gates: RefCell::new(BTreeMap::new()),
             file_in_test_root: path_segments(&file.repo_relative_path)
@@ -376,6 +447,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             dispatch_trait_env: BTreeMap::new(),
             enclosing_fn_ids: Vec::new(),
             enclosing_fn_names: Vec::new(),
+            local_scopes: LocalScopes::default(),
+            module_imports: BTreeMap::new(),
+            glob_import_modules: BTreeSet::new(),
+            macro_calls: BTreeSet::new(),
+            inherent_impl_types: BTreeSet::new(),
+            unbound_paths: Vec::new(),
         }
     }
 
@@ -398,6 +475,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             "attribute_item" | "inner_attribute_item" => self.extract_lint_suppression(node),
             "function_signature_item" => self.extract_function_signature(node),
             "unsafe_block" => self.extract_unsafe_block(node),
+            "struct_pattern" => self.extract_struct_pattern(node),
             _ => self.walk_children(node),
         }
     }
@@ -417,13 +495,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         let qualified_name = self.qualify(&local_name);
         // One prev-sibling walk serves every attribute/doc reader below.
         let run = leading_attribute_run(node);
-        let id = stable_id(&[
-            "node",
-            "module",
-            self.repository_id,
-            &self.file.repo_relative_path,
-            &qualified_name,
-        ]);
+        let (id, repeat) = repeatable_node_id(
+            &mut self.repeat_ordinals,
+            &[
+                "node",
+                "module",
+                self.repository_id,
+                &self.file.repo_relative_path,
+                &qualified_name,
+            ],
+        );
         // Module records carry the declaration visibility class so
         // reachability queries (issue #213) can resolve the module chain
         // without re-parsing source. Additive per
@@ -437,6 +518,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             "rust",
             format!("Rust module {qualified_name}"),
         )
+        .with_repeat_ordinal(repeat)
         .with_declaration_surface(Some(self.symbol_visibility(node).to_owned()), None, None)
         // Test-vs-production role (issue #238): a `#[cfg(test)] mod`
         // declaration is itself the lexical gate, so the Module record
@@ -605,15 +687,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     .or_default()
                     .insert(path);
             }
+            let imports = self
+                .module_imports
+                .entry(self.module_names.clone())
+                .or_default();
+            for (simple, path) in import_bindings(node, self.source) {
+                imports.entry(simple).or_default().insert(path);
+            }
+            if has_glob_import(node) {
+                self.glob_import_modules.insert(self.module_names.clone());
+                self.record_glob_reexports(node);
+            }
         }
         let name = import_name(self.node_text(node));
-        let id = stable_id(&[
-            "node",
-            "import",
-            self.repository_id,
-            &self.file.repo_relative_path,
-            &name,
-        ]);
+        let (id, repeat) = repeatable_node_id(
+            &mut self.repeat_ordinals,
+            &[
+                "node",
+                "import",
+                self.repository_id,
+                &self.file.repo_relative_path,
+                &name,
+            ],
+        );
         // Imports carry NO `content_signature`: the import stable ID already
         // encodes the full `use ...;` declaration (via `import_name`, the whole
         // trimmed path — not the bound leaf), so any body change (glob
@@ -622,6 +718,14 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // import — two versions with differing bodies never share an ID for
         // evidence-freshness to compare within. Such a change surfaces as a
         // handle-identity change (`unresolved`/removed), not `drifted` (#206).
+        let run = leading_attribute_run(node);
+        // A `#[cfg(test)]` on the `use` itself compiles it for tests only, so
+        // it is test code even where the enclosing scope is not (issue #659).
+        let role = if self.in_test_context() || self.has_cfg_test_attribute(&run) {
+            SymbolRole::Test
+        } else {
+            SymbolRole::Production
+        };
         let mut record = GraphRecord::syntax_node(
             id.clone(),
             NodeKind::Import,
@@ -630,11 +734,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             name.clone(),
             "rust",
             format!("Rust import {name}"),
-        );
+        )
+        .with_repeat_ordinal(repeat)
+        .with_role(role);
         // Doc comments above a `use` declaration attach to the item rustdoc
         // exposes at the re-export site (issue #257); capture them as the
         // import's doc fact. Additive, never an identity input.
-        let run = leading_attribute_run(node);
         if let Some(doc) = self.symbol_doc(&run) {
             record = record
                 .with_declaration_surface(None, None, Some(doc))
@@ -825,6 +930,19 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // its enclosing scope's identity, and the resolver admits it as a
         // candidate ONLY for calls from that scope.
         if !is_block_local {
+            let impl_context = self.impl_context.as_ref().filter(|_| is_direct_impl_method);
+            let is_trait_impl = impl_context.is_some_and(|context| context.is_trait_impl);
+            if let Some(owner) =
+                impl_context.and_then(|context| normalize_impl_owner_path(&context.method_owner))
+            {
+                self.unbound_paths.push(UnboundPath {
+                    user: PathUser::Definition(self.facts.definitions.len()),
+                    module_names: self.module_names.clone(),
+                    path: owner,
+                    local: None,
+                    in_glob_block: false,
+                });
+            }
             self.definitions.insert(local_name.clone(), id.clone());
             self.definitions.insert(qualified_name.clone(), id.clone());
             self.facts.definitions.push(DefinitionFact {
@@ -838,6 +956,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 ),
                 symbol_kind: symbol_kind.to_owned(),
                 is_trait_method,
+                is_trait_impl,
+                owner_path: None,
+                self_form: self_form(node),
                 repo_relative_path: self.file.repo_relative_path.clone(),
             });
         } else if let Some(enclosing_scope_id) = enclosing_scope_id {
@@ -942,7 +1063,19 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // One cursor for the whole body: a `node.walk()` plus a collected
         // child `Vec` per level allocated twice for every node visited.
         let mut cursor = node.walk();
+        self.local_scopes = LocalScopes::default();
+        self.local_scopes.push();
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            self.local_scopes.bind_pattern(parameters, self.source);
+        }
+        let first = self.facts.call_sites.len();
         self.collect_call_sites_at(&mut cursor, caller_id, caller_name);
+        let held = self_form(node);
+        for call in &mut self.facts.call_sites[first..] {
+            if call.call_kind == CallKind::SelfMethod {
+                call.self_form = held;
+            }
+        }
     }
 
     /// [`Self::collect_call_sites`] for the node `cursor` is on; leaves
@@ -954,38 +1087,352 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         caller_name: &str,
     ) {
         super::common::for_each_child(cursor, true, |cursor| {
-            let child = cursor.node();
-            match child.kind() {
-                "function_item" | "impl_item" | "trait_item" | "mod_item" | "macro_definition" => {}
-                "macro_invocation" => {
-                    // Macro token trees are otherwise never walked (Tree-sitter
-                    // parses none of their contents as `call_expression`). A
-                    // NARROW exception (issue #445): a route-registration macro
-                    // in the closed set (`routes![…]`) contributes one
-                    // route-registration reference per bare handler identifier.
-                    // Every other macro is still skipped — no recursion into the
-                    // token tree, no arbitrary-macro parsing.
-                    self.collect_route_registrations(child, caller_id, caller_name);
+            self.collect_call_node(cursor, caller_id, caller_name);
+        });
+    }
+
+    /// Collects the call sites of the node `cursor` is on, that node included.
+    fn collect_call_node(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        caller_id: &str,
+        caller_name: &str,
+    ) {
+        let child = cursor.node();
+        match child.kind() {
+            "function_item" | "impl_item" | "trait_item" | "mod_item" | "macro_definition" => {}
+            "macro_invocation" => {
+                // Macro token trees are otherwise never walked (Tree-sitter
+                // parses none of their contents as `call_expression`). A
+                // NARROW exception (issue #445): a route-registration macro
+                // in the closed set (`routes![…]`) contributes one
+                // route-registration reference per bare handler identifier.
+                self.collect_route_registrations(child, caller_id, caller_name);
+                self.collect_local_calls_in_macro(child, caller_id, caller_name);
+            }
+            "call_expression" => {
+                if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
+                    self.record_call_site(fact, child);
                 }
-                "call_expression" => {
-                    if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
-                        self.facts.call_sites.push(fact);
+                self.collect_call_sites_at(cursor, caller_id, caller_name);
+            }
+            "block" | "closure_expression" | "for_expression" | "if_expression"
+            | "while_expression" | "match_arm" => {
+                self.local_scopes.push();
+                self.collect_scoped_call_sites(cursor, caller_id, caller_name);
+                self.local_scopes.pop();
+            }
+            "let_declaration" | "let_condition" => {
+                // The initializer does not see the names it initializes.
+                self.collect_call_sites_at(cursor, caller_id, caller_name);
+                if let Some(pattern) = child.child_by_field_name("pattern") {
+                    self.local_scopes.bind_pattern(pattern, self.source);
+                    if child.child_by_field_name("type").is_some() {
+                        self.bind_receiver_type(self.node_text(pattern).trim());
                     }
-                    self.collect_call_sites_at(cursor, caller_id, caller_name);
                 }
-                "struct_expression" => {
-                    // A struct-literal construction `Type { … }` (issue #443).
-                    // Record it, then keep walking children so a nested literal
-                    // in a field value (`Outer { inner: Inner { … } }`) is also
-                    // collected.
-                    if let Some(fact) = self.construct_site_fact(child, caller_id, caller_name) {
-                        self.facts.construct_sites.push(fact);
-                    }
-                    self.collect_call_sites_at(cursor, caller_id, caller_name);
+            }
+            "struct_expression" => {
+                // A struct-literal construction `Type { … }` (issue #443).
+                // Record it, then keep walking children so a nested literal
+                // in a field value (`Outer { inner: Inner { … } }`) is also
+                // collected.
+                if let Some(fact) = self.construct_site_fact(child, caller_id, caller_name) {
+                    self.facts.construct_sites.push(fact);
                 }
-                _ => self.collect_call_sites_at(cursor, caller_id, caller_name),
+                self.collect_call_sites_at(cursor, caller_id, caller_name);
+            }
+            _ => self.collect_call_sites_at(cursor, caller_id, caller_name),
+        }
+    }
+
+    /// Records each `name(…)` in a macro's token tree whose `name` is a local
+    /// binding (issue #656). The textual pass reads macro tokens, so without
+    /// the fact `assert_eq!(walk(), 2)` on a closure `walk` would call a
+    /// same-file function `walk`. Any other name goes to `macro_calls` alone.
+    fn collect_local_calls_in_macro(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "token_tree" {
+                self.collect_local_calls_in_macro(child, caller_id, caller_name);
+                continue;
+            }
+            let is_call = child.kind() == "identifier"
+                && child.next_sibling().is_some_and(|next| {
+                    next.kind() == "token_tree" && self.node_text(next).starts_with('(')
+                });
+            if !is_call {
+                continue;
+            }
+            let name = self.node_text(child);
+            let before = self.source[..child.start_byte()].trim_end();
+            if before.ends_with('.') && !before.ends_with("..") {
+                continue;
+            }
+            // `crate::walk()` skips every local binding. A path through
+            // another module does not name this body's `walk`.
+            let local = if let Some(qualifier) = before.strip_suffix("::") {
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                let last = qualifier.trim_end().rsplit(|c| !is_word(c)).next();
+                if !matches!(last, Some("crate" | "self" | "super")) {
+                    continue;
+                }
+                None
+            } else {
+                self.local_scopes.lookup_value(name)
+            };
+            if local != Some(LocalName::Variable) {
+                self.unbound_paths.push(UnboundPath {
+                    user: PathUser::MacroCall(caller_id.to_owned()),
+                    module_names: self.module_names.clone(),
+                    path: name.to_owned(),
+                    local,
+                    in_glob_block: self.local_scopes.has_glob_import(),
+                });
+                continue;
+            }
+            self.facts.call_sites.push(CallSiteFact {
+                caller_id: caller_id.to_owned(),
+                caller_name: caller_name.to_owned(),
+                callee_display: name.to_owned(),
+                callee_segments: vec![name.to_owned()],
+                call_kind: CallKind::Direct,
+                path_root: CallPathRoot::Unqualified,
+                receiver_owner: None,
+                receiver_type: None,
+                dispatch_trait: None,
+                callee_path: None,
+                self_form: None,
+                calls_local_binding: true,
+                span: span(child),
+            });
+        }
+    }
+
+    /// Collects the call sites of a node that opens a lexical scope, binding
+    /// its names where they come into view. The scope is already pushed.
+    fn collect_scoped_call_sites(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        caller_id: &str,
+        caller_name: &str,
+    ) {
+        let node = cursor.node();
+        match node.kind() {
+            "block" => super::common::for_each_child(cursor, true, |cursor| {
+                self.local_scopes
+                    .declare_block_item(cursor.node(), self.source);
+            }),
+            "closure_expression" => {
+                if let Some(parameters) = node.child_by_field_name("parameters") {
+                    self.local_scopes.bind_pattern(parameters, self.source);
+                }
+            }
+            "match_arm" => {
+                if let Some(pattern) = node.child_by_field_name("pattern") {
+                    self.local_scopes.bind_pattern(pattern, self.source);
+                }
+            }
+            _ => {}
+        }
+        let loop_variable = (node.kind() == "for_expression")
+            .then(|| node.child_by_field_name("pattern"))
+            .flatten();
+        let loop_value = node.child_by_field_name("value");
+        let alternative = node.child_by_field_name("alternative");
+        super::common::for_each_child(cursor, true, |cursor| {
+            if Some(cursor.node()) == alternative {
+                // `else` does not see what the `if let` condition bound.
+                self.local_scopes.clear_innermost();
+            }
+            self.collect_call_node(cursor, caller_id, caller_name);
+            // The iterated expression does not see the loop variable.
+            if let Some(pattern) = loop_variable
+                && Some(cursor.node()) == loop_value
+            {
+                self.local_scopes.bind_pattern(pattern, self.source);
             }
         });
+    }
+
+    /// Records a call site and queues the path that names its callee.
+    fn record_call_site(&mut self, mut fact: CallSiteFact, call: Node<'_>) {
+        let written = match fact.call_kind {
+            CallKind::Direct => Some(fact.callee_display.clone()),
+            CallKind::Path => fact
+                .callee_display
+                .rsplit_once("::")
+                .map(|(owner, _)| owner.trim().to_owned()),
+            CallKind::SelfMethod => Some("Self".to_owned()),
+            CallKind::Method => fact.receiver_type.clone(),
+        };
+        let path = written.and_then(|path| match path.strip_prefix("Self") {
+            Some(rest) if rest.is_empty() || rest.starts_with("::") => self
+                .impl_context
+                .as_ref()
+                .and_then(|context| normalize_impl_owner_path(&context.method_owner))
+                .or_else(|| self.trait_context.clone())
+                .map(|owner| (format!("{owner}{rest}"), true)),
+            _ => Some((path, false)),
+        });
+        if let Some((path, from_impl_header)) = path {
+            // The `impl` header is outside the body's scopes.
+            let head = path.split("::").next().unwrap_or_default().trim();
+            let in_glob_block = self.local_scopes.has_glob_import();
+            let (local, in_glob_block) = if from_impl_header {
+                (None, false)
+            } else {
+                match fact.call_kind {
+                    CallKind::Direct => (self.local_scopes.lookup_value(head), in_glob_block),
+                    // The receiver's type was written at its declaration.
+                    CallKind::Method => call
+                        .child_by_field_name("function")
+                        .and_then(|function| {
+                            let function =
+                                function.child_by_field_name("function").unwrap_or(function);
+                            self.receiver_binding(function)
+                        })
+                        .map_or((None, false), |binding| {
+                            (binding.local.clone(), binding.in_glob_block)
+                        }),
+                    _ => (self.local_scopes.lookup_type(head), in_glob_block),
+                }
+            };
+            if fact.call_kind == CallKind::Direct && local == Some(LocalName::Variable) {
+                fact.calls_local_binding = true;
+            } else {
+                self.unbound_paths.push(UnboundPath {
+                    user: PathUser::CallSite(self.facts.call_sites.len()),
+                    module_names: self.module_names.clone(),
+                    path,
+                    local,
+                    in_glob_block,
+                });
+            }
+        }
+        self.facts.call_sites.push(fact);
+    }
+
+    /// Records the modules that a `pub use …::*;` re-exports, as the `*` of the
+    /// current module.
+    fn record_glob_reexports(&mut self, node: Node<'_>) {
+        let is_public = node
+            .named_child(0)
+            .is_some_and(|child| child.kind() == "visibility_modifier");
+        if !is_public {
+            return;
+        }
+        let mut opened = Vec::new();
+        collect_glob_paths(node, self.source, "", &mut opened);
+        let path = self.module_names.iter().map(String::as_str).chain(["*"]);
+        let path = path.collect::<Vec<_>>().join("::");
+        for module in opened {
+            if let Some(target) = bind_import_path(&module, &self.module_names) {
+                self.facts.module_imports.push(ModuleImportFact {
+                    path: path.clone(),
+                    target,
+                });
+            }
+        }
+    }
+
+    /// Stores what every queued path refers to, now that the file's items and
+    /// imports are all known.
+    fn bind_paths(&mut self) {
+        for unbound in std::mem::take(&mut self.unbound_paths) {
+            let binding = self.path_binding(&unbound);
+            match unbound.user {
+                PathUser::Definition(index) => {
+                    self.facts.definitions[index].owner_path = binding;
+                }
+                PathUser::CallSite(index) => {
+                    self.facts.call_sites[index].callee_path = binding;
+                }
+                PathUser::MacroCall(caller_id) => {
+                    if binding != Some(PathBinding::External) {
+                        self.macro_calls.insert((caller_id, unbound.path));
+                    }
+                }
+            }
+        }
+        for (module, imports) in &self.module_imports {
+            for (name, paths) in imports {
+                // Functions are lowercase; two paths depend on a `cfg`.
+                if name.starts_with(char::is_uppercase) || paths.len() != 1 {
+                    continue;
+                }
+                let Some(target) = paths
+                    .first()
+                    .and_then(|path| bind_import_path(path, module))
+                else {
+                    continue;
+                };
+                let path = module.iter().chain([name]).cloned().collect::<Vec<_>>();
+                self.facts.module_imports.push(ModuleImportFact {
+                    path: path.join("::"),
+                    target,
+                });
+            }
+        }
+    }
+
+    /// What a written path refers to, or `None` when this file does not decide
+    /// it (a glob import, a `cfg`-dependent import, a name of the module tree).
+    fn path_binding(&self, unbound: &UnboundPath) -> Option<PathBinding> {
+        let module = &unbound.module_names;
+        let (head, rest) = unbound
+            .path
+            .split_once("::")
+            .map_or((unbound.path.as_str(), None), |(head, rest)| {
+                (head, Some(rest))
+            });
+        if matches!(head, "" | "crate" | "self" | "super") {
+            return bind_import_path(&unbound.path, module);
+        }
+        let qualified = if module.is_empty() {
+            head.to_owned()
+        } else {
+            format!("{}::{head}", module.join("::"))
+        };
+        let is_function_name = rest.is_none() && !head.starts_with(char::is_uppercase);
+        if is_function_name && unbound.local.is_none() && self.definitions.contains_key(&qualified)
+        {
+            // The module's own function; an import of the same name can only be
+            // a type or a module.
+            return None;
+        }
+        let import = match &unbound.local {
+            Some(LocalName::Import(path)) => Some(path),
+            Some(LocalName::Variable | LocalName::Item) => return None,
+            None => match self
+                .module_imports
+                .get(module)
+                .and_then(|imports| imports.get(head))
+            {
+                Some(paths) if paths.len() > 1 => return None,
+                paths => paths.and_then(BTreeSet::first),
+            },
+        };
+        if let Some(import) = import {
+            let full = rest.map_or_else(|| import.clone(), |rest| format!("{import}::{rest}"));
+            return bind_import_path(&full, module);
+        }
+        if rest.is_some() {
+            return bind_import_path(&unbound.path, module);
+        }
+        if is_function_name {
+            return None;
+        }
+        if self.qualified_definitions.contains_key(&qualified)
+            || self.inherent_impl_types.contains(&qualified)
+        {
+            return Some(PathBinding::InCrate(qualified));
+        }
+        // A prelude type, unless a glob import can shadow it.
+        (matches!(head, "Box" | "Option" | "Result" | "String" | "Vec")
+            && !unbound.in_glob_block
+            && !self.glob_import_modules.contains(module))
+        .then_some(PathBinding::External)
     }
 
     /// Classifies one `call_expression` into a [`CallSiteFact`], or `None`
@@ -1011,6 +1458,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     receiver_owner: None,
                     path_root: CallPathRoot::Unqualified,
                     receiver_type: None,
+                    receiver_form: None,
                     dispatch_trait: None,
                 }
             }
@@ -1033,6 +1481,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     receiver_owner: None,
                     path_root,
                     receiver_type: None,
+                    receiver_form: None,
                     dispatch_trait: None,
                 }
             }
@@ -1057,8 +1506,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             receiver_owner: callee.receiver_owner,
             receiver_type: callee.receiver_type,
             dispatch_trait: callee.dispatch_trait,
+            callee_path: None,
+            self_form: callee.receiver_form,
+            calls_local_binding: false,
             span: span(node),
         })
+    }
+
+    /// The typed binding that a `field_expression` callee is called on.
+    fn receiver_binding(&self, function: Node<'_>) -> Option<&TypedBinding> {
+        function
+            .child_by_field_name("value")
+            .filter(|value| value.kind() == "identifier")
+            .and_then(|value| self.type_env.get(self.node_text(value).trim()))
+    }
+
+    /// Records what the declared type of `name` refers to in the current
+    /// blocks.
+    fn bind_receiver_type(&mut self, name: &str) {
+        if let Some(binding) = self.type_env.get_mut(name) {
+            let head = binding.type_path.split("::").next().unwrap_or_default();
+            binding.local = self.local_scopes.lookup_type(head.trim());
+            binding.in_glob_block = self.local_scopes.has_glob_import();
+        }
     }
 
     /// Resolves the callee components of a `field_expression` call
@@ -1107,10 +1577,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // type's own method. A `self` receiver keeps `receiver_owner`
         // only; a receiver that is not a bare identifier, or whose name
         // is not a provable binding, gets `None` (today's fan-out).
-        let receiver_type = (!receiver_is_self)
-            .then(|| receiver_value.filter(|value| value.kind() == "identifier"))
-            .flatten()
-            .and_then(|value| self.type_env.get(self.node_text(value).trim()).cloned());
+        let (receiver_type, receiver_form) = self
+            .receiver_binding(function)
+            .map(|binding| (binding.type_path.clone(), binding.form))
+            .unzip();
         // Provable trait-dispatch binding (issue #267): for a
         // non-`self` receiver that is a simple `identifier` binding
         // whose ascribed type is provably trait-typed (`&dyn
@@ -1133,6 +1603,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             receiver_owner: owner,
             path_root: CallPathRoot::Unqualified,
             receiver_type,
+            receiver_form,
             dispatch_trait,
         })
     }
@@ -1211,8 +1682,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     fn build_type_env(
         &self,
         fn_node: Node<'_>,
-    ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-        let mut type_env: BTreeMap<String, String> = BTreeMap::new();
+    ) -> (BTreeMap<String, TypedBinding>, BTreeMap<String, String>) {
+        let mut type_env: BTreeMap<String, TypedBinding> = BTreeMap::new();
         let mut dispatch_env: BTreeMap<String, String> = BTreeMap::new();
         let mut binder_counts: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -1251,7 +1722,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 if let Some(trait_path) = reduce_dispatch_trait(type_node, self.source) {
                     dispatch_env.insert(binding, trait_path);
                 } else if let Some(reduced) = reduce_receiver_type(type_node, self.source) {
-                    type_env.insert(binding.clone(), reduced.clone());
+                    type_env.insert(
+                        binding.clone(),
+                        TypedBinding {
+                            type_path: reduced.clone(),
+                            form: held_form(type_node),
+                            local: None,
+                            in_glob_block: false,
+                        },
+                    );
                     // A generic type-parameter receiver (`fn g<T: Trait>(t: T)`
                     // or `fn g<T>(t: &T) where T: Trait`): the bound is the
                     // dispatch trait.
@@ -1366,7 +1845,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     fn scan_body_binders(
         &self,
         node: Node<'_>,
-        type_env: &mut BTreeMap<String, String>,
+        type_env: &mut BTreeMap<String, TypedBinding>,
         dispatch_env: &mut BTreeMap<String, String>,
         type_param_bounds: &BTreeMap<String, String>,
         binder_counts: &mut BTreeMap<String, usize>,
@@ -1388,7 +1867,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     fn scan_body_binders_at(
         &self,
         cursor: &mut TreeCursor<'_>,
-        type_env: &mut BTreeMap<String, String>,
+        type_env: &mut BTreeMap<String, TypedBinding>,
         dispatch_env: &mut BTreeMap<String, String>,
         type_param_bounds: &BTreeMap<String, String>,
         binder_counts: &mut BTreeMap<String, usize>,
@@ -1412,7 +1891,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                         if let Some(trait_path) = reduce_dispatch_trait(type_node, self.source) {
                             dispatch_env.insert(binding, trait_path);
                         } else if let Some(reduced) = reduce_receiver_type(type_node, self.source) {
-                            type_env.insert(binding.clone(), reduced.clone());
+                            type_env.insert(
+                                binding.clone(),
+                                TypedBinding {
+                                    type_path: reduced.clone(),
+                                    form: held_form(type_node),
+                                    local: None,
+                                    in_glob_block: false,
+                                },
+                            );
                             if let Some(bound) = type_param_bounds.get(reduced.as_str()) {
                                 dispatch_env.insert(binding, bound.clone());
                             }
@@ -1552,7 +2039,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             decision,
         });
 
+        let is_trait_impl = node.child_by_field_name("trait").is_some();
+        if !is_trait_impl
+            && let Some(owner) =
+                normalize_impl_owner_path(&display).filter(|owner| is_simple_ident(owner))
+        {
+            self.inherent_impl_types.insert(self.qualify(&owner));
+        }
+
         let previous = self.impl_context.replace(ImplContext {
+            is_trait_impl,
             method_owner: method_owner(&display),
             display,
             id,
@@ -2146,6 +2642,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             simple_name: local_name.clone(),
             match_segments: self.definition_match_segments(&local_name, is_trait_method, false),
             symbol_kind: "function".to_owned(),
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             is_trait_method,
             repo_relative_path: self.file.repo_relative_path.clone(),
         });
@@ -2223,7 +2722,31 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// attribute nodes).
     fn extract_lint_suppression(&mut self, node: Node<'_>) {
         if let Some(facts) = lint_suppression_from_attribute(node, self.source) {
-            self.emit_lint_suppression(node, facts);
+            self.emit_lint_suppression(span(node), facts);
+        }
+        self.walk_children(node);
+    }
+
+    /// Visits a `struct_pattern`. The tree does not hold its fields' attributes
+    /// (see [`parse_rust`]), so their `allow` suppressions are read here.
+    fn extract_struct_pattern(&mut self, node: Node<'_>) {
+        while let Some(range) = self.pattern_attributes.front().cloned()
+            && range.start < node.end_byte()
+        {
+            self.pattern_attributes.pop_front();
+            let source = self.source;
+            // Most are `cfg`; reading one costs a parse.
+            if !source[range.clone()].contains("allow") {
+                continue;
+            }
+            let found = with_attribute_node(source, &range, |attribute| {
+                let mut facts = lint_suppression_from_attribute(attribute, source)?;
+                facts.has_justification = pattern_attribute_has_adjacent_comment(node, attribute);
+                Some((facts, span(attribute)))
+            });
+            if let Some((facts, span)) = found {
+                self.emit_lint_suppression(span, facts);
+            }
         }
         self.walk_children(node);
     }
@@ -2233,7 +2756,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// scope string (`item` / `module` / `crate`); the sorted lint names and
     /// the adjacent justification-comment signal ride the additive
     /// [`LintSuppressionFacts`] payload.
-    fn emit_lint_suppression(&mut self, node: Node<'_>, facts: LintSuppressionFacts) {
+    fn emit_lint_suppression(&mut self, span: SourceSpan, facts: LintSuppressionFacts) {
         let scope = facts.scope.as_str();
         let disambiguator = self.next_lint_suppression_disambiguator(scope);
         let id = stable_id(&[
@@ -2249,7 +2772,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 id.clone(),
                 NodeKind::LintSuppression,
                 self.file.repo_relative_path.clone(),
-                span(node),
+                span,
                 scope.to_owned(),
                 "rust",
                 format!("Rust #[allow(...)] lint suppression ({scope} scope)"),
@@ -2493,22 +3016,37 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     }
 
     fn emit_reference_edges(&mut self) {
-        // Issue #267: (body ID, simple callee name) pairs with a trait-dispatch
-        // call site are repo-wide owned — the cross-file pass emits those
+        // (body ID, simple callee name) pairs that a name match would get wrong
+        // (`CallSiteFact::suppresses_textual_edge`) are repo-wide owned: the cross-file pass emits those
         // pairs with their resolution labels (same-file included). The textual
         // pass stays silent for them so its unlabeled edges never collide with
-        // (shadow) the owning pass's stable edge IDs.
-        let suppressed: BTreeSet<(String, String)> = self
-            .facts
-            .call_sites
-            .iter()
-            .filter(|call| call.dispatch_trait.is_some())
-            .filter_map(|call| {
-                call.callee_segments
-                    .last()
-                    .map(|name| (call.caller_id.clone(), name.clone()))
-            })
-            .collect();
+        // (shadow) the owning pass's stable edge IDs. A pair stays textual when
+        // a macro calls the function and no other call in the body can give the
+        // repo-wide pass that edge.
+        let mut suppressed: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut repo_wide: BTreeSet<(String, String)> = BTreeSet::new();
+        for call in &self.facts.call_sites {
+            let Some(name) = call.callee_segments.last() else {
+                continue;
+            };
+            let pair = (call.caller_id.clone(), name.clone());
+            // An import can lead to a function of another file, which gives
+            // this file's function no edge.
+            let names_this_file = match &call.callee_path {
+                None => !call.calls_local_binding,
+                Some(PathBinding::InCrate(path)) => self.definitions.contains_key(path),
+                Some(PathBinding::Named(_) | PathBinding::External) => false,
+            };
+            if call.dispatch_trait.is_some()
+                || (call.call_kind == CallKind::Direct && names_this_file)
+            {
+                repo_wide.insert(pair.clone());
+            }
+            if call.suppresses_textual_edge() {
+                suppressed.insert(pair);
+            }
+        }
+        suppressed.retain(|pair| repo_wide.contains(pair) || !self.macro_calls.contains(pair));
         // A block-local `fn` shadows its bare simple name for the enclosing
         // body (issue #422): the text pass must not emit an edge from the
         // enclosing body to the shadowed module-level definition — the bare
@@ -3381,6 +3919,239 @@ fn collect_use_tree_paths(
             }
         }
         // `use_wildcard` (glob) and separator tokens name nothing.
+        _ => {}
+    }
+}
+
+/// Reads the `(bound name, full path)` pairs out of an `Import` node's stored
+/// `name` (a `use` declaration without its keyword and semicolon).
+///
+/// The name is parsed back with Tree-sitter and walked by
+/// [`use_bound_import_paths`], so nested groups and renames read exactly as
+/// they did at extraction. `{self}` leaves, which that walk leaves out, bind
+/// their group's path here: `std::fs::{self, File}` gives `fs` and `File`.
+pub(crate) struct ImportBindingReader {
+    parser: Parser,
+}
+
+impl ImportBindingReader {
+    /// A reader, or `None` when the Rust grammar does not load.
+    pub(crate) fn new() -> Option<Self> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .ok()?;
+        Some(Self { parser })
+    }
+
+    /// The names `import_name` binds, in declaration order; a glob binds none.
+    pub(crate) fn bindings(&mut self, import_name: &str) -> Vec<(String, String)> {
+        self.with_use_node(import_name, import_bindings)
+    }
+
+    /// Every full path `import_name` names, in declaration order. Unlike
+    /// [`Self::bindings`], this includes imports that bind no name: a glob
+    /// gives the module it opens, and `T as _` gives `T`'s path.
+    pub(crate) fn named_paths(&mut self, import_name: &str) -> Vec<String> {
+        self.with_use_node(import_name, |node, source| {
+            let mut out = Vec::new();
+            if let Some(argument) = node.child_by_field_name("argument") {
+                collect_named_paths(argument, source, "", &mut out);
+            }
+            out
+        })
+    }
+
+    /// Parses `import_name` back into its `use` declaration and reads it with
+    /// `read`; empty when it is not one.
+    fn with_use_node<T>(
+        &mut self,
+        import_name: &str,
+        read: impl FnOnce(Node<'_>, &str) -> Vec<T>,
+    ) -> Vec<T> {
+        let path = super::cross_file::strip_use_prefix(import_name);
+        let source = format!("use {path};");
+        let Some(tree) = self.parser.parse(&source, None) else {
+            return Vec::new();
+        };
+        tree.root_node()
+            .child(0)
+            .filter(|node| node.kind() == "use_declaration")
+            .map(|node| read(node, &source))
+            .unwrap_or_default()
+    }
+
+    /// Every path `import_name` names: groups expanded, renames and comments
+    /// dropped, a glob or a `self` leaf reduced to the module it stands in.
+    /// `None` when the declaration does not parse cleanly.
+    pub(crate) fn leaf_paths(&mut self, import_name: &str) -> Option<Vec<String>> {
+        // The line break ends a trailing line comment.
+        let source = format!(
+            "use {}\n;",
+            super::cross_file::strip_use_prefix(import_name)
+        );
+        let tree = self.parser.parse(&source, None)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let argument = root
+            .named_child(0)
+            .filter(|node| node.kind() == "use_declaration")?
+            .child_by_field_name("argument")?;
+        let mut out = Vec::new();
+        collect_use_leaf_paths(argument, &source, &[], &mut out);
+        Some(out)
+    }
+}
+
+/// Recursive worker for [`ImportBindingReader::leaf_paths`].
+fn collect_use_leaf_paths(node: Node<'_>, source: &str, prefix: &[String], out: &mut Vec<String>) {
+    let mut path = prefix.to_vec();
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(target) = node.child_by_field_name("path") {
+                collect_use_leaf_paths(target, source, prefix, out);
+            }
+        }
+        "scoped_use_list" => {
+            if let Some(head) = node.child_by_field_name("path") {
+                push_path_segments(head, source, &mut path);
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_use_leaf_paths(list, source, &path, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_use_leaf_paths(child, source, prefix, out);
+            }
+        }
+        "self" if !prefix.is_empty() => out.push(path.join("::")),
+        "line_comment" | "block_comment" => {}
+        // A plain path, or a glob, whose only path child is its module.
+        _ => {
+            push_path_segments(node, source, &mut path);
+            out.push(path.join("::"));
+        }
+    }
+}
+
+/// Appends the segments of a path node, reading its leaves so a comment
+/// between two segments never joins one.
+fn push_path_segments(node: Node<'_>, source: &str, path: &mut Vec<String>) {
+    match node.kind() {
+        "line_comment" | "block_comment" => {}
+        "scoped_identifier" | "use_wildcard" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                push_path_segments(child, source, path);
+            }
+        }
+        _ => path.push(node_source(node, source).trim().to_owned()),
+    }
+}
+
+/// Appends the full path of each leaf of a use-tree, for
+/// [`ImportBindingReader::named_paths`].
+fn collect_named_paths(node: Node<'_>, source: &str, prefix: &str, out: &mut Vec<String>) {
+    let join = |path: Option<Node<'_>>| {
+        path.map_or_else(
+            || prefix.to_owned(),
+            |path| join_use_path(prefix, node_source(path, source).trim()),
+        )
+    };
+    let path = match node.kind() {
+        "scoped_use_list" => {
+            if let Some(list) = node.child_by_field_name("list") {
+                let prefix = join(node.child_by_field_name("path"));
+                collect_named_paths(list, source, &prefix, out);
+            }
+            return;
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_named_paths(child, source, prefix, out);
+            }
+            return;
+        }
+        "line_comment" | "block_comment" => return,
+        "use_as_clause" => join(node.child_by_field_name("path")),
+        // The wildcard's only named child is the module it opens; a bare `*`
+        // in a group opens the group's own path.
+        "use_wildcard" => join(node.named_child(0)),
+        _ => join(Some(node)),
+    };
+    // A `self` leaf names the group's own path.
+    out.push(path.strip_suffix("::self").unwrap_or(&path).to_owned());
+}
+
+/// How a binding of the written type holds the nominal type at its core.
+fn held_form(type_node: Node<'_>) -> SelfForm {
+    if type_node.kind() != "reference_type" {
+        return SelfForm::Value;
+    }
+    let mut cursor = type_node.walk();
+    if type_node
+        .children(&mut cursor)
+        .any(|child| child.kind() == "mutable_specifier")
+    {
+        SelfForm::RefMut
+    } else {
+        SelfForm::Ref
+    }
+}
+
+/// How a function takes `self`, or `None` without a plain `self` parameter.
+fn self_form(function: Node<'_>) -> Option<SelfForm> {
+    let parameters = function.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let receiver = parameters
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "self_parameter")?;
+    let mut cursor = receiver.walk();
+    let (mut by_reference, mut mutable) = (false, false);
+    for child in receiver.children(&mut cursor) {
+        by_reference |= child.kind() == "&";
+        mutable |= child.kind() == "mutable_specifier";
+    }
+    Some(match (by_reference, mutable) {
+        (false, _) => SelfForm::Value,
+        (true, false) => SelfForm::Ref,
+        (true, true) => SelfForm::RefMut,
+    })
+}
+
+/// Binds each bare `self` leaf of a use-tree group to the group's own path.
+fn collect_self_leaves(
+    node: Node<'_>,
+    source: &str,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    match node.kind() {
+        "scoped_use_list" => {
+            let prefix = node.child_by_field_name("path").map_or_else(
+                || prefix.to_owned(),
+                |path| join_use_path(prefix, node_source(path, source).trim()),
+            );
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_self_leaves(list, source, &prefix, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_self_leaves(child, source, prefix, out);
+            }
+        }
+        "self" => {
+            if let Some(name) = prefix.rsplit("::").next().filter(|name| !name.is_empty()) {
+                out.push((name.to_owned(), prefix.to_owned()));
+            }
+        }
         _ => {}
     }
 }
@@ -4518,6 +5289,36 @@ fn suppression_has_adjacent_comment(node: Node<'_>) -> bool {
         return true;
     }
     false
+}
+
+/// [`suppression_has_adjacent_comment`] for an attribute that `pattern`'s tree
+/// does not hold.
+fn pattern_attribute_has_adjacent_comment(pattern: Node<'_>, attribute: Node<'_>) -> bool {
+    let start_row = attribute.start_position().row;
+    let end_row = attribute.end_position().row;
+    // The nearest non-blanked neighbour on each side, as for a real sibling.
+    let mut previous = None;
+    let mut next = None;
+    // The attribute can sit in a pattern nested in this one.
+    let innermost = pattern
+        .descendant_for_byte_range(attribute.start_byte(), attribute.end_byte())
+        .unwrap_or(pattern);
+    let mut cursor = innermost.walk();
+    for child in innermost.children(&mut cursor) {
+        if child.end_byte() <= attribute.start_byte() {
+            previous = Some(child);
+        } else if child.start_byte() >= attribute.end_byte() {
+            next = Some(child);
+            break;
+        }
+    }
+    let is_comment = |node: &Node<'_>| matches!(node.kind(), "line_comment" | "block_comment");
+    previous
+        .filter(is_comment)
+        .is_some_and(|node| node.end_position().row + 1 == start_row)
+        || next
+            .filter(is_comment)
+            .is_some_and(|node| node.start_position().row == end_row)
 }
 
 /// Maps one attribute item's source text onto a closed entry-point class
@@ -6071,6 +6872,60 @@ mod tests {
     }
 
     #[test]
+    fn leaf_paths_expand_groups_and_drop_comments() {
+        let mut reader = super::ImportBindingReader::new().expect("grammar loads");
+        for (name, expected) in [
+            ("crate::a as b", vec!["crate::a"]),
+            ("crate::a::*", vec!["crate::a"]),
+            (
+                "pub use crate::{a::X, b::{self, Y as Z}, c::*,}",
+                vec!["crate::a::X", "crate::b", "crate::b::Y", "crate::c"],
+            ),
+            ("{crate::a, super::b}", vec!["crate::a", "super::b"]),
+            ("self::a::{B}", vec!["self::a::B"]),
+            (
+                "crate::{ /* {x, y} */ a::X, // z\n b::/* q */Y }",
+                vec!["crate::a::X", "crate::b::Y"],
+            ),
+        ] {
+            assert_eq!(
+                reader.leaf_paths(name),
+                Some(expected.into_iter().map(str::to_owned).collect()),
+                "{name}"
+            );
+        }
+        assert_eq!(reader.leaf_paths("crate::{a::"), None);
+    }
+
+    #[test]
+    fn import_binding_reader_reads_stored_import_names() {
+        let mut reader = ImportBindingReader::new().expect("rust grammar");
+        let mut read = |name: &str| {
+            let mut pairs: Vec<String> = reader
+                .bindings(name)
+                .into_iter()
+                .map(|(bound, path)| format!("{bound}={path}"))
+                .collect();
+            pairs.sort();
+            pairs.join(" ")
+        };
+        assert_eq!(read("std::fs"), "fs=std::fs");
+        assert_eq!(read("std::fs as disk"), "disk=std::fs");
+        assert_eq!(
+            read("std::fs::{self, File}"),
+            "File=std::fs::File fs=std::fs"
+        );
+        assert_eq!(read("std::{fs::{self as f}}"), "f=std::fs");
+        assert_eq!(
+            read("std::{\n    fs,\n    process::{Child, Command as Proc},\n}"),
+            "Child=std::process::Child Proc=std::process::Command fs=std::fs"
+        );
+        assert_eq!(read("pub(crate) use std::env"), "env=std::env");
+        assert_eq!(read("std::fs::*"), "");
+        assert_eq!(read(""), "");
+    }
+
+    #[test]
     fn use_bound_import_paths_capture_resolved_paths(/* issue #393 */) {
         // Plain `use crate::a::T;` binds `T` to the full import path.
         assert_eq!(
@@ -6976,6 +7831,77 @@ mod tests {
             )),
             "the intact symbol of a partially broken file must be extracted"
         );
+    }
+
+    /// Issue #680: the Tree-sitter grammar rejects an attribute on a struct
+    /// pattern's field, and the file lost some or all of its records.
+    #[test]
+    fn struct_pattern_field_attributes_keep_the_file_extractable() {
+        let graph = extract_records(
+            "fn target() {}\n\
+             pub fn run(e: E) {\n    match e {\n        E::A {\n            a,\n            \
+             #[cfg(feature = \"x\")]\n            b,\n            // Used on Windows only.\n            \
+             #[allow(unused_variables)]\n            c,\n        } => target(),\n    }\n}\n\
+             pub fn after() {}\n",
+        );
+        let symbol = |want: &str| {
+            graph.records().iter().find(|r| {
+                matches!(r, GraphRecord::Node { kind: NodeKind::Symbol, name: Some(name), .. }
+                    if name.ends_with(want))
+            })
+        };
+        for want in ["target", "run", "after"] {
+            assert!(symbol(want).is_some(), "`{want}` must be extracted");
+        }
+        let GraphRecord::Node { summary, .. } = symbol("run").expect("run") else {
+            panic!("a symbol is a node");
+        };
+        assert!(
+            summary.contains("#[cfg("),
+            "the stored body is the real source: {summary}"
+        );
+        assert!(
+            graph.records().iter().any(|r| matches!(
+                r,
+                GraphRecord::Edge {
+                    label: EdgeLabel::Calls,
+                    ..
+                }
+            )),
+            "the call in the match arm must be extracted"
+        );
+        let GraphRecord::Node {
+            span: Some(span),
+            lint_suppression: Some(facts),
+            ..
+        } = find_node(&graph, NodeKind::LintSuppression)
+        else {
+            panic!("the pattern's `allow` must be recorded with its span");
+        };
+        assert_eq!(facts.lints, ["unused_variables"]);
+        assert!(facts.has_justification);
+        assert_eq!(span.start_line, 9);
+    }
+
+    #[test]
+    fn nested_struct_pattern_suppressions_keep_their_own_comments() {
+        let graph = extract_records(
+            "fn f(o: O) {\n    let O {\n        inner: I {\n            \
+             // Used on Windows only.\n            #[allow(unused_variables)]\n            a,\n\n            \
+             #[allow(dead_code)]\n            b,\n        },\n    } = o;\n}\n",
+        );
+        let found: Vec<_> = graph
+            .records()
+            .iter()
+            .filter_map(|r| match r {
+                GraphRecord::Node {
+                    lint_suppression: Some(facts),
+                    ..
+                } => Some((facts.lints[0].as_str(), facts.has_justification)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, [("unused_variables", true), ("dead_code", false)]);
     }
 
     #[test]

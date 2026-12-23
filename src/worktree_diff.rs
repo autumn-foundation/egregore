@@ -327,7 +327,7 @@ fn append_untracked_files(repo_root: &Path, paths: &mut Vec<ChangedPath>) -> Res
         if paths.iter().any(|p| p.path == path) {
             continue;
         }
-        let line_count = count_lines(&repo_root.join(&path));
+        let line_count = count_lines(repo_root, &repo_root.join(&path));
         let (new_ranges, hunk_count) = if line_count == 0 {
             (Vec::new(), 0)
         } else {
@@ -378,8 +378,17 @@ fn hunk_summary_for(
 }
 
 /// Counts lines in a file via buffered line iteration. Missing or unreadable
-/// files count as zero lines.
-fn count_lines(path: &Path) -> u32 {
+/// files count as zero lines, and so does anything that is not a regular file
+/// inside the repository: an untracked symlink can name `/dev/zero`, a FIFO or
+/// a file elsewhere on the machine, and reading it would never end or would
+/// read outside the repository ([`crate::fs::resolves_within_repo`]).
+fn count_lines(repo_root: &Path, path: &Path) -> u32 {
+    if !crate::fs::resolves_within_repo(repo_root, path).unwrap_or(false) {
+        return 0;
+    }
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return 0;
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return 0;
     };

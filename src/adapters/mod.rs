@@ -32,6 +32,11 @@ pub use aletheiadb::compare_semantic_matches;
 pub(crate) use aletheiadb::read_snapshot_opens_for_test;
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{EmbeddedAletheiaSink, SharedStoreFacts, StoreReadSnapshot};
+#[cfg(feature = "embedded-aletheiadb")]
+pub use aletheiadb::{
+    RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
+    UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
+};
 #[cfg(feature = "embeddings")]
 pub use aletheiadb::{ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index};
 /// Result type for adapter operations.
@@ -1097,6 +1102,7 @@ mod tests {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: "edge".to_owned(),
             producer: None,

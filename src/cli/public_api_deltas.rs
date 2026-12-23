@@ -29,11 +29,14 @@ pub(crate) fn query_public_api_deltas_cmd(
                         report: query::PublicApiDeltas<'a>,
                     }
                     let response = PublicApiDeltasResponse { ok: true, report };
-                    let output = serde_json::to_string_pretty(&response)
+                    let output = history_window::to_json_pretty(&response)
                         .context("failed to serialize public-api deltas")?;
                     println!("{output}");
                 }
-                OutputFormat::Text => print!("{}", render_public_api_deltas_text(&report)),
+                OutputFormat::Text => {
+                    print!("{}", render_public_api_deltas_text(&report));
+                    history_window::print_text();
+                }
             }
             Ok(())
         }
@@ -47,7 +50,7 @@ pub(crate) fn query_public_api_deltas_cmd(
                 ok: false,
                 error: err.clone(),
             };
-            let output = serde_json::to_string(&response)
+            let output = history_window::to_json(&response)
                 .context("failed to serialize public-api-deltas error")?;
             println!("{output}");
             let exit_code = match err {
@@ -127,7 +130,11 @@ pub(crate) fn render_public_api_deltas_text(report: &query::PublicApiDeltas<'_>)
         report.base, report.head, report.range_commit_count
     );
     let _ = writeln!(out, "disclaimer: {}", report.disclaimer);
-    let _ = writeln!(out, "corpus: {}", report.corpus_mode);
+    let _ = writeln!(
+        out,
+        "corpus: {}",
+        history_window::corpus_label(report.corpus_mode)
+    );
     write_rows(&mut out, "added", &report.added);
     write_rows(&mut out, "removed", &report.removed);
     write_rows(&mut out, "signature_changed", &report.signature_changed);

@@ -61,6 +61,7 @@ mod doc_command_drift;
 mod doctor;
 mod drift;
 mod drift_reach;
+mod effects;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -219,6 +220,7 @@ pub(crate) use diagnostics::*;
 pub(crate) use doctor::*;
 pub(crate) use drift::*;
 pub(crate) use drift_reach::*;
+pub(crate) use effects::*;
 pub(crate) use error_context::*;
 pub(crate) use error_owners::*;
 pub(crate) use eval::*;
@@ -2507,6 +2509,9 @@ pub(crate) enum QuerySubcommand {
     /// prioritization LEADS, never proof of breakage. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
     ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
+    ///
     /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
     /// flags; 2 no `SemanticDrift` record in scope.
     DriftReach {
@@ -2577,6 +2582,65 @@ pub(crate) enum QuerySubcommand {
         /// Read the union of every commit snapshot.
         #[arg(long)]
         all_history: bool,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List the Rust functions that touch the world outside the process: they
+    /// start a child process, open a socket, write or read files, use the
+    /// environment, read a clock or exit. Each call is matched against a closed
+    /// catalog of `std` entry points (and their `tokio` / `async_std` twins)
+    /// after reading through the file's `use` declarations, so
+    /// `clap::Command::new` is never mistaken for a child process.
+    ///
+    /// `--from <function>` keeps only what that function reaches through the
+    /// call graph, with a witness call chain per row. HEAD-anchored over a
+    /// scan-history store. Rows are leads, never proof. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/effects.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, malformed `--also`, or a
+    /// `--from` name that several functions share; 2 typed absence: no Rust
+    /// function in scope (`no_rust_functions`), `--under` matches none
+    /// (`scope_not_found`), `--from` names none (`no_match`), or no function
+    /// in scope has a matching effect (`no_effects`).
+    Effects {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict functions to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Effect kinds to report, comma-separated (default: all).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        kind: Vec<EffectKindArg>,
+        /// Treat every call at or below PATH as effect KIND, for a dependency
+        /// the catalog does not know: `--also network=ureq`. Repeatable.
+        #[arg(long, value_name = "KIND=PATH")]
+        also: Vec<String>,
+        /// Keep only functions under this repo-relative path prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Keep only effects reached from this function: an exact qualified
+        /// name or a record ID.
+        #[arg(long)]
+        from: Option<String>,
+        /// Hop bound of the --from walk (default 12, max 32); 0 reads only the
+        /// function's own body.
+        #[arg(long, requires = "from")]
+        max_depth: Option<usize>,
+        /// Let the --from walk follow `ambiguous` call edges (every same-named
+        /// candidate). Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long, requires = "from")]
+        include_ambiguous: bool,
+        /// Report test code as well.
+        #[arg(long)]
+        include_tests: bool,
+        /// Maximum rows returned (default 200, max 5000).
+        #[arg(long, default_value_t = query::EFFECTS_DEFAULT_LIMIT)]
+        limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -2777,6 +2841,9 @@ pub(crate) enum QuerySubcommand {
         format: OutputFormat,
     },
     /// Find semantic drift nodes ranked by score descending.
+    ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
     Drift {
         /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
         #[arg(long)]
@@ -6629,7 +6696,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6652,7 +6720,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6661,6 +6730,10 @@ pub(crate) enum DaemonAction {
         /// Access-token lifetime in milliseconds (issue #70). See `Start`.
         #[arg(long)]
         token_ttl_ms: Option<u64>,
+        /// Existing file that receives the error if the daemon fails.
+        /// `eg daemon start` passes it to learn why its child exited.
+        #[arg(long, hide = true)]
+        startup_error_file: Option<PathBuf>,
     },
     /// Report daemon status.
     Status {
@@ -6727,6 +6800,11 @@ pub(crate) enum RepairCliAction {
         /// applies the provably-safe subset under `--confirm`.
         #[arg(long)]
         receipts: bool,
+        /// Find stored graph records that no longer decode, instead of runtime
+        /// metadata (issue #613). Lists them by default (read-only, from a
+        /// private copy); takes them out of the store under `--confirm`.
+        #[arg(long, conflicts_with_all = ["receipts", "quarantine"])]
+        records: bool,
         /// Output format: `json` (default, machine-readable) or `text`.
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
@@ -8686,7 +8764,11 @@ pub(crate) fn resolve_current_state_corpus(
         } else {
             None
         };
-    Ok((corpus_mode, corpus_mode_source, filtered))
+    Ok((
+        history_window::windowed_corpus(corpus_mode),
+        corpus_mode_source,
+        filtered,
+    ))
 }
 
 /// The HEAD-anchored corpus of a `scan-history` store (one version per live
@@ -8895,6 +8977,11 @@ pub(crate) struct WhoResult<'a> {
     /// Optional store-freshness code.
     #[serde(skip_serializing_if = "Option::is_none")]
     freshness: Option<&'a str>,
+    /// `at_or_before_window_start` when the commit changed the file but its
+    /// parent is outside the indexed history, so the symbol itself may have
+    /// last changed earlier. Absent when the last change is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
     /// `--at`/`--as-of`, otherwise `head_anchored` over a scan-history store
     /// carrying a `source_snapshot`, `single_snapshot` over a plain scan.
@@ -9737,9 +9824,11 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::ManifestDeps { .. }
         | Q::Undocumented { .. }
         | Q::DeadCode { .. }
+        | Q::Clones { .. }
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
-        | Q::BlindSpots { .. } => true,
+        | Q::BlindSpots { .. }
+        | Q::Effects { .. } => true,
         _ => false,
     }
 }
@@ -9766,8 +9855,16 @@ fn run_query(
             std::process::exit(2);
         }
     };
+    history_window::note_requested(&read);
     select_history_read(read);
     let result = query_cmd(subcommand);
+    if let Err(error) = &result
+        && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()
+    {
+        println!("{}", refused.envelope());
+        eprintln!("{refused}");
+        std::process::exit(2);
+    }
     if let Err(error) = &result
         && let Some(over) = error.downcast_ref::<HistoryReadOverBudget>()
     {
@@ -10510,7 +10607,11 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &index,
                 selected,
             ) {
-                Ok(Some((symbol_node, commit_node))) => {
+                Ok(Some(query::LastChange {
+                    symbol: symbol_node,
+                    commit: commit_node,
+                    at_window_start,
+                })) => {
                     let (author_name, author_email) = if let GraphRecord::Node {
                         author_name,
                         author_email,
@@ -10568,6 +10669,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
+                        last_change_basis: at_window_start
+                            .then_some(query::RECENCY_BASIS_WINDOW_START),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,
@@ -10577,6 +10680,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 }
                 Ok(None) => {
                     eprintln!("error: no match found for symbol `{name}`");
+                    history_window::eprint_text();
                     std::process::exit(2);
                 }
                 Err(e) => {
@@ -10784,6 +10888,44 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             };
             query_load_bearing_cmd(&records, &index, &options, at_head, all_history, format)
         }
+        QuerySubcommand::Effects {
+            graph,
+            data_dir,
+            repo,
+            kind,
+            also,
+            under,
+            from,
+            max_depth,
+            include_ambiguous,
+            include_tests,
+            limit,
+            format,
+        } => {
+            let kinds: Vec<query::EffectKind> = kind.into_iter().map(Into::into).collect();
+            let also = parse_effect_rules(&also);
+            let max_depth = max_depth.unwrap_or(query::EFFECTS_DEFAULT_MAX_DEPTH);
+            check_bound("--limit", limit, 1, query::EFFECTS_MAX_LIMIT);
+            check_bound("--max-depth", max_depth, 0, query::EFFECTS_MAX_DEPTH);
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::EffectsOptions {
+                repo: selected.as_deref(),
+                kinds: &kinds,
+                also: &also,
+                under: under.as_deref(),
+                from: from.as_deref(),
+                max_depth,
+                include_ambiguous,
+                include_tests,
+                limit,
+            };
+            query_effects_cmd(&records, &index, &options, format)
+        }
         QuerySubcommand::Stability {
             graph,
             data_dir,
@@ -10979,7 +11121,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     .expect("clap requires --data-dir with --daemon");
                 return query_clones_via_daemon(dir, min_size, limit, repo.as_deref(), format);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Over a `scan-history` store a clone class holds the code at HEAD:
+            // a deleted or superseded body is not a live copy (issue #638).
+            let records = head_anchor_snapshot_store(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_clones_cmd(&records, selected.as_deref(), min_size, limit, format)
@@ -11500,7 +11647,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     all_history,
                 },
             );
-            println!("{payload}");
+            println!("{}", history_window::to_json(&payload)?);
             if code != 0 {
                 std::process::exit(code);
             }
@@ -11782,6 +11929,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     load_records_from_db_history_readonly(dir)?
                 }
                 (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                // Sidecar-index fast path (issue #447) for the plain
+                // current-state, unscoped query, as `query transitive-callers`
+                // takes it; `--repo`/`--at`/`--as-of` stay cold.
+                (Some(graph_path), None) if repo.is_none() && at.is_none() && as_of.is_none() => {
+                    load_transitive_callees_records_from_jsonl(graph_path, &handle)?
+                }
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };

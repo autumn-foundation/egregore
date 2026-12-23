@@ -232,7 +232,7 @@ pub(crate) fn query_debt_markers_cmd(
         corpus_disclaimer,
     };
 
-    let output = serde_json::to_string_pretty(&response)
+    let output = history_window::to_json_pretty(&response)
         .context("failed to serialize debt-marker inventory")?;
     println!("{output}");
     Ok(())

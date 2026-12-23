@@ -74,6 +74,10 @@ is exercised at runtime.
   `deps`, `path`, `transitive-callers`, and `transitive-callees`. Over a `scan`
   (current-tree) graph there is exactly one snapshot, so the answer is the current
   state directly. See [Corpus scope for query lanes](corpus-modes.md).
+- **One row per import site.** The same import written twice in one file (for
+  example, the same `use` inside two functions) gives two rows with distinct
+  record IDs and spans. A store ingested before issue #623 keeps only the last
+  site until the next scan and ingest.
 - **Deterministic.** Rows are ordered by `(repo_relative_path,
   span.start_line, record_id)` and output is byte-identical across repeated
   runs and across `--graph` vs `--data-dir` on an unchanged store.
@@ -180,6 +184,10 @@ eg query who-imports serde::Serialize --graph graph.jsonl
   (`File —IMPORTS→ Import`, "this file declares this `use`"). Edge IDs are
   stable (`edge/IMPORTS/source/target`) and the pass is deterministic, so no
   schema or cache version bump was needed.
+  In a package with both `src/lib.rs` and `src/main.rs`, `crate::` means the
+  crate whose `mod` tree compiles the importing file, and `<crate_name>::`
+  always means the library (issue #664). A file in both trees, or in neither,
+  gets an edge only when both crates resolve the import to the same target.
 - **No crate-name guessing.** `crate::` ↔ `<crate_name>::` unification resolves
   only from owning-crate facts (auxiliary-target name, manifest-stamped
   attribution, workspace directory name — see

@@ -1366,6 +1366,7 @@ mod tests {
             frame_index: None,
             basis: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary: "test edge".to_owned(),
             producer: None,

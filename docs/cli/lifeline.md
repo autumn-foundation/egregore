@@ -49,12 +49,16 @@ introduce/remove pairs.
 
 | Kind | Meaning |
 |------|---------|
-| `introduced` | First commit in which the symbol is seen |
+| `introduced` | First commit in which the symbol is seen, with every parent of that commit indexed |
+| `in_window_at_start` | The symbol is present at a commit whose parent is outside the indexed history, so it may be older. At most one per lifeline |
 | `modified` | The symbol's recorded body changed, or a semantic-drift record exists for the step |
 | `removed` | The symbol became absent (tombstoned) after being live at a parent commit |
 | `reintroduced` | The symbol came back after a removal, including at a merge that keeps a symbol one parent's line removed |
 
-The first event is always `introduced`; if the symbol was tombstoned, the
+The first event is `introduced`, or `in_window_at_start` when the history was cut
+by a `--max-commits` / `--commits-since` window or a windowed `scan-history`
+(issue #628): that commit is where the reading starts, not where the symbol
+does. If the symbol was tombstoned, the
 lifeline ends with `removed`. Merges are judged per parent, both ways: a merge
 that drops a symbol live at one parent is a `removed` event, and a merge that
 keeps a symbol a side branch removed (for example `git merge -s ours`) is a
@@ -83,7 +87,7 @@ against an unchanged store yields byte-for-byte identical output.
 
 Fields per event:
 
-- `event_type` — `introduced` | `modified` | `removed` | `reintroduced`.
+- `event_type` — `introduced` | `in_window_at_start` | `modified` | `removed` | `reintroduced`.
 - `record_id` — the stable symbol record ID (the tombstone record ID for a
   `removed` event), so every row is citable.
 - `commit` — the Git commit SHA of the event.

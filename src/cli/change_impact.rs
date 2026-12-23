@@ -171,7 +171,7 @@ pub(crate) fn query_change_impact_cmd(
             err @ (query::FailureHandleError::Ambiguous { .. }
             | query::FailureHandleError::Unsupported { .. }),
         ) => {
-            eprintln!("{}", serde_json::to_string(&err)?);
+            eprintln!("{}", history_window::to_json(&err)?);
             std::process::exit(1);
         }
     };
@@ -190,7 +190,7 @@ pub(crate) fn query_change_impact_cmd(
                 target.kind.as_str()
             ),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
 
@@ -205,7 +205,7 @@ pub(crate) fn query_change_impact_cmd(
                 "handle resolved to a {kind:?} node; change-impact accepts only code symbol or file handles"
             ),
         };
-        eprintln!("{}", serde_json::to_string(&err)?);
+        eprintln!("{}", history_window::to_json(&err)?);
         std::process::exit(1);
     }
 
@@ -220,7 +220,7 @@ pub(crate) fn query_change_impact_cmd(
             "error": { "code": code, "handle": handle },
         });
         add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -357,7 +357,7 @@ pub(crate) fn query_change_impact_cmd(
         },
     };
 
-    let output = serde_json::to_string_pretty(&response)
+    let output = history_window::to_json_pretty(&response)
         .context("failed to serialize change-impact context")?;
     println!("{output}");
     Ok(())

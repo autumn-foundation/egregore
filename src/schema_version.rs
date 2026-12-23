@@ -191,11 +191,7 @@ pub fn record_version(record: &GraphRecord) -> RecordVersion {
             domain,
             ..
         } => {
-            let domain = domain
-                .as_deref()
-                .map(normalize_domain_name)
-                .or_else(|| domain_from_record_id(id))
-                .unwrap_or_else(|| domain_for_node_kind(kind.as_str()).to_owned());
+            let domain = node_domain(id, kind.as_str(), domain.as_deref());
             RecordVersion::new(domain, kind.as_str(), *schema_version)
         }
         GraphRecord::Edge {
@@ -204,8 +200,7 @@ pub fn record_version(record: &GraphRecord) -> RecordVersion {
             schema_version,
             ..
         } => {
-            let domain = domain_from_record_id(id)
-                .unwrap_or_else(|| domain_for_edge_label(label.as_str()).to_owned());
+            let domain = edge_domain(id, label.as_str());
             RecordVersion::new(domain, label.as_str(), *schema_version)
         }
         GraphRecord::Tombstone {
@@ -214,12 +209,31 @@ pub fn record_version(record: &GraphRecord) -> RecordVersion {
             schema_version,
             ..
         } => {
-            let domain = domain_from_record_id(id)
-                .or_else(|| domain_from_record_id(deleted_id))
-                .unwrap_or_else(|| Domain::CodeGraph.as_str().to_owned());
+            let domain = tombstone_domain(id, deleted_id);
             RecordVersion::new(domain, "Tombstone", *schema_version)
         }
     }
+}
+
+/// The version domain of a node: its own `domain`, else its ID prefix's,
+/// else its kind's.
+pub(crate) fn node_domain<'a>(id: &str, kind: &str, domain: Option<&'a str>) -> &'a str {
+    domain
+        .map(canonical_domain_name)
+        .or_else(|| record_id_domain(id))
+        .unwrap_or_else(|| domain_for_node_kind(kind))
+}
+
+/// The version domain of an edge: its ID prefix's, else its label's.
+pub(crate) fn edge_domain(id: &str, label: &str) -> &'static str {
+    record_id_domain(id).unwrap_or_else(|| domain_for_edge_label(label))
+}
+
+/// The version domain of a tombstone: its ID prefix's, else its target's.
+pub(crate) fn tombstone_domain(id: &str, deleted_id: &str) -> &'static str {
+    record_id_domain(id)
+        .or_else(|| record_id_domain(deleted_id))
+        .unwrap_or_else(|| Domain::CodeGraph.as_str())
 }
 
 /// Validates that an already-deserialized record has a supported version tuple.
@@ -244,12 +258,15 @@ pub fn validate_record_version(record: &GraphRecord) -> Result<(), UnknownSchema
 /// both derive from that table, so the manifest cannot drift from the gate.
 #[must_use]
 pub fn is_known_record_version(version: &RecordVersion) -> bool {
+    is_accepted_version(&version.domain, version.version)
+}
+
+/// [`is_known_record_version`] of a canonical domain name and a version.
+pub(crate) fn is_accepted_version(domain: &str, version: u32) -> bool {
     ACCEPTED_RECORD_VERSION_RANGES
         .iter()
-        .any(|(domain, min_version, max_version)| {
-            *domain == version.domain.as_str()
-                && *min_version <= version.version
-                && version.version <= *max_version
+        .any(|(accepted, min_version, max_version)| {
+            *accepted == domain && *min_version <= version && version <= *max_version
         })
 }
 
@@ -311,24 +328,17 @@ fn record_version_from_value(value: &Value) -> Result<RecordVersion, RecordReadE
     match record_type {
         "node" => {
             let kind = required_str(value, "kind")?;
-            let domain = optional_str(value, "domain")
-                .map(normalize_domain_name)
-                .or_else(|| id.and_then(domain_from_record_id))
-                .unwrap_or_else(|| domain_for_node_kind(kind).to_owned());
+            let domain = node_domain(id.unwrap_or_default(), kind, optional_str(value, "domain"));
             Ok(RecordVersion::new(domain, kind, version))
         }
         "edge" => {
             let label = required_str(value, "label")?;
-            let domain = id
-                .and_then(domain_from_record_id)
-                .unwrap_or_else(|| domain_for_edge_label(label).to_owned());
+            let domain = edge_domain(id.unwrap_or_default(), label);
             Ok(RecordVersion::new(domain, label, version))
         }
         "tombstone" => {
-            let domain = id
-                .and_then(domain_from_record_id)
-                .or_else(|| optional_str(value, "deleted_id").and_then(domain_from_record_id))
-                .unwrap_or_else(|| Domain::CodeGraph.as_str().to_owned());
+            let deleted_id = optional_str(value, "deleted_id").unwrap_or_default();
+            let domain = tombstone_domain(id.unwrap_or_default(), deleted_id);
             Ok(RecordVersion::new(domain, "Tombstone", version))
         }
         other => Err(RecordReadError::InvalidField {
@@ -379,23 +389,31 @@ fn json_error(error: &serde_json::Error) -> RecordReadError {
 }
 
 pub(crate) fn normalize_domain_name(domain: &str) -> String {
+    canonical_domain_name(domain).to_owned()
+}
+
+fn canonical_domain_name(domain: &str) -> &str {
     match domain {
-        "code_graph" => Domain::CodeGraph.as_str().to_owned(),
-        other => other.to_owned(),
+        "code_graph" => Domain::CodeGraph.as_str(),
+        other => other,
     }
 }
 
 pub(crate) fn domain_from_record_id(id: &str) -> Option<String> {
+    record_id_domain(id).map(str::to_owned)
+}
+
+fn record_id_domain(id: &str) -> Option<&'static str> {
     let prefix = id.split_once(":v").map_or(id, |(prefix, _)| prefix);
     match prefix {
-        "codegraph" | "code_graph" => Some(Domain::CodeGraph.as_str().to_owned()),
-        "agent_memory" => Some(Domain::AgentMemory.as_str().to_owned()),
-        "verification" => Some(Domain::Verification.as_str().to_owned()),
-        "artifact" => Some(Domain::Artifact.as_str().to_owned()),
-        "project" => Some(Domain::Project.as_str().to_owned()),
-        "semantic" => Some(Domain::Semantic.as_str().to_owned()),
-        "user_context" => Some(Domain::UserContext.as_str().to_owned()),
-        "log" => Some(Domain::Log.as_str().to_owned()),
+        "codegraph" | "code_graph" => Some(Domain::CodeGraph.as_str()),
+        "agent_memory" => Some(Domain::AgentMemory.as_str()),
+        "verification" => Some(Domain::Verification.as_str()),
+        "artifact" => Some(Domain::Artifact.as_str()),
+        "project" => Some(Domain::Project.as_str()),
+        "semantic" => Some(Domain::Semantic.as_str()),
+        "user_context" => Some(Domain::UserContext.as_str()),
+        "log" => Some(Domain::Log.as_str()),
         _ => None,
     }
 }

@@ -158,9 +158,11 @@ records of its last ID.
 
 ### A graph that repeats a record ID
 
-A scan can hold two records under one ID: the same `use` in two functions of
-one file, or one module declared under two `cfg` gates. The scan of
-`autumn-foundation/littleguy` holds both. The daemon refuses a request that
+A graph scanned before issue #623 was fixed can hold two records under one ID:
+the same `use` in two functions of one file, or one module declared under two
+`cfg` gates. A current scan gives each its own ID ([ADR
+0019](../adr/0019-repeated-import-and-module-identity.md)); older graphs still
+ingest. The daemon refuses a request that
 holds one recovery key twice (HTTP 409 `idempotency_conflict`, "ingest
 payload has duplicate record IDs that are not idempotently recoverable").
 The recovery key is the ID of a node or a tombstone, the ID and commit of a
@@ -307,6 +309,11 @@ content really moves with each scan: the `Repository` node (source snapshot
 node keeps its stored version, and its `valid_time` stays the time it was
 first recorded. `eg refresh` takes the same path (see
 [`refresh.md`](refresh.md)).
+
+A project node's `transaction_time` is the instant of its import, so the
+convergence form clears it as well (issue #639). A file that holds several
+revisions of one task still writes them all again: each is compared with the
+current version, which is the last revision.
 
 Out of scope: incremental refresh from working-tree *edits* (issue #98) and
 daemon request-level idempotency keys (already in `src/daemon.rs`) are

@@ -663,9 +663,9 @@ pub fn redacted_source_bytes(text: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Computes the repository-relative path of a log file under the repo root,
-/// exposed for protected capture so the blob handle uses the same repo-relative
-/// path the `LogSource` node records (issue #321).
+/// The path the `LogSource` node records for a log file (repo-relative, or
+/// `<PATH>/<file name>` outside the repo root), exposed for protected capture so
+/// the blob handle uses the same path (issue #321).
 #[must_use]
 pub fn source_relative_path(repo_root: &Path, log_path: &Path) -> String {
     repo_relative_path(repo_root, log_path)
@@ -693,6 +693,7 @@ fn log_edge(
         basis: None,
         call_site_spans: None,
         is_exhaustive: None,
+        import_scope: None,
         temporal: None,
         summary: summary.to_owned(),
         producer: None,
@@ -981,8 +982,9 @@ fn normalize_frame_path(root_str: &str, raw: &str) -> Option<String> {
     Some(HOST_PATH_TOKEN.to_owned())
 }
 
-/// What a frame path that names a place on the log producer's host becomes:
-/// the template-v1 token for a path ([`normalize_frame_path`]).
+/// What replaces a host path: the template-v1 token for a path. Stands for a
+/// whole frame path ([`normalize_frame_path`]) and for the directory of a log
+/// outside the repository ([`repo_relative_path`]).
 const HOST_PATH_TOKEN: &str = "<PATH>";
 
 /// Parses a jsonl-v1 log into occurrences (one object per line).
@@ -1178,24 +1180,34 @@ fn floor_to_hour(rfc3339: &str) -> Option<String> {
     Some(floor_datetime(dt).to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
-/// Computes the repository-relative path of a log file under the repo root.
+/// The path a `LogSource` stores for a log file: repo-relative under the repo
+/// root, or `<PATH>/<file name>` for a log anywhere else (issue #604).
+///
+/// This value is an identity input, so a log outside the repository must not
+/// contribute its host directory: that would leak a username and split one log
+/// scanned from two places into two sources. The token also keeps it distinct
+/// from a log of the same name at the repository root.
 fn repo_relative_path(repo_root: &Path, log_path: &Path) -> String {
     let abs_log = std::fs::canonicalize(log_path).unwrap_or_else(|_| log_path.to_path_buf());
     let abs_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let rel = abs_log.strip_prefix(&abs_root).unwrap_or(&abs_log);
-    let joined = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    if joined.is_empty() {
-        log_path
-            .file_name()
-            .map_or_else(|| "log".to_owned(), |n| n.to_string_lossy().into_owned())
-    } else {
-        joined
-    }
+    // An empty root strips to the whole absolute path, so any component that is
+    // not a plain name means "outside" too.
+    let inside = abs_log.strip_prefix(&abs_root).ok().and_then(|rel| {
+        rel.components()
+            .map(|c| match c {
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|parts| !parts.is_empty())
+    });
+    inside.map_or_else(
+        || {
+            let name = abs_log
+                .file_name()
+                .map_or_else(|| "log".into(), |name| name.to_string_lossy());
+            format!("{HOST_PATH_TOKEN}/{name}")
+        },
+        |parts| parts.join("/"),
+    )
 }

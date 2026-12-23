@@ -79,9 +79,20 @@ what they read (`src/cli/history_window.rs`, `lane_classes`):
 2. `--max-commits N` or `--commits-since t` (global options of `eg query`)
    select `Latest` or `Since`. Both at once is `conflicting_history_window`;
    a malformed value is `invalid_history_window`.
-3. Otherwise the lane's own selector picks a targeted filter (a hex `--at`, a
-   parseable `--as-of`, a hex `deltas` range); anything else reads `All`, so
-   the lane reports a bad selector itself.
+3. A lane that needs only the commits it names uses its targeted filter (a hex
+   `--at`, a parseable `--as-of`, a hex `deltas` range), with or without a
+   window flag. Anything else reads the window, or `All`, so the lane reports a
+   bad selector itself.
+4. A window flag is checked against the store before the rebuild
+   (`history_delta::window_gap`, issue #627). If the window leaves out a stored
+   commit the query names, the read is refused
+   (`commit_outside_history_window`); if it leaves out every stored commit, it
+   is refused too (`empty_history_window`). Both exit 2.
+
+Until issue #627 a window replaced the targeted filter, so
+`symbol X --at <old sha> --max-commits 20` answered `no_match` for a symbol
+that existed there. Intersecting the two filters was rejected for `--as-of`: a
+symbol last seen before the window would still be answered as absent.
 
 ### 3. A budget, checked before anything is built
 
@@ -95,7 +106,8 @@ refused with exit code 2 and the envelope
 ```
 
 The default budget is 1,000,000 records (about 9 GB); `--history-budget N`
-changes it. The head view is never budgeted: it is already the smallest read.
+changes it. The message suggests a window only for a read a window can narrow.
+The head view is never budgeted: it is already the smallest read.
 
 ### Invariants
 
@@ -109,6 +121,11 @@ changes it. The head view is never budgeted: it is already the smallest read.
   checks every filter and class narrowing against an oracle built from
   full-copy commits (400 random histories), and that the streaming plan and
   `planned_emission` agree with the in-memory rebuild.
+- A window never changes a targeted read's answer: it is byte-identical to the
+  read without the flag, or refused
+  (`a_window_holding_the_named_commits_answers_as_no_window`,
+  `a_window_that_leaves_out_a_named_commit_is_refused`). `window_gap` is
+  checked over 200 random histories.
 - A refusal happens before the second pass: no rebuilt record is allocated.
 
 ## Consequences
@@ -116,7 +133,7 @@ changes it. The head view is never budgeted: it is already the smallest read.
 - On Egregore's full history: `symbol --at <sha>` answers in 61 s at 5.7 GB;
   `recency --max-commits 20` in 42 s; an over-budget read is refused in under
   80 s at about 1.2 GB. All ran out of memory before.
-- Windowed answers are answers about the window: `churn --max-commits 20`
+- Windowed answers are answers about the window (see the amendment below): `churn --max-commits 20`
   counts changes in those 20 commits, and a function deleted before the window
   has no lifeline in it. The flags say so; they are never applied silently.
 - `locate --at` now cites only the pinned commit's copies in its context
@@ -125,3 +142,20 @@ changes it. The head view is never budgeted: it is already the smallest read.
   planning, and every rebuilt copy is a full clone. Sharing copies (reference
   counting) would cut the per-record cost, and history lanes that only compare
   consecutive commits could read the deltas directly instead of rebuilt state.
+
+## Amendment, 2026-12-22: the window is disclosed (issue #628)
+
+The first version printed nothing about the window, and lanes that compare a
+commit with its parent took the window's first commit for a change.
+
+- Every windowed answer carries a `history_window` object, and a read that left
+  commits out discloses `corpus_mode: windowed_union`. `coupling` echoes
+  `window_latest` / `window_since`. A read of only the commits it names ignores
+  the window, so it has none to disclose.
+- A commit whose parent is not indexed proves nothing about what changed there.
+  `recency` and `who` give a bound, `lifeline` says `in_window_at_start`, and
+  `origin` refuses. The test is the missing parent, not the flag, so a graph
+  from a windowed `scan-history` gets the same treatment.
+- Rejected: also rebuilding the parents of the window's first commits, to
+  compare against them. In a merge-heavy history most side branches fork before
+  the window, so it could double a read whose purpose is to be small.

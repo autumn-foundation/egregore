@@ -116,7 +116,7 @@ pub(crate) fn print_resolve_answer<'a>(
     };
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string(&answer)?);
+            println!("{}", history_window::to_json(&answer)?);
         }
         OutputFormat::Text => {
             println!("{}", resolve_text_line(&answer));

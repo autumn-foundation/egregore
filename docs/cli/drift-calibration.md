@@ -6,6 +6,8 @@
 
 The `eval-drift` command executes a local-first calibration workflow to measure and enforce the quality of semantic drift detection. By running semantic drift queries across a curated set of code evolution scenarios, it validates that the system can accurately distinguish meaningful behavior changes from structural adjustments, text edits, or comment-only changes without relying on remote or hosted indexing.
 
+`eval-drift` scores the calibration corpus only. It writes no `SemanticDrift` record to a graph or store, so it does not feed `eg query drift` or `eg query drift-reach`, and no other `eg` command does either (issue #675).
+
 ## Usage
 
 Run the calibration against a local scenarios corpus:

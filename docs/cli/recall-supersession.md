@@ -21,7 +21,7 @@ To prevent agent routines from retrieving stale, overridden, or mutually conflic
 | **Plain Recall** | `eg query semantic-memory <QUERY>` | Vector search over all observations | Retrieve any prior agent memory matching a natural-language query by meaning. |
 | **Recall-Time Supersession** | `--supersession <exclude\|include-but-flag>` | Query filter/flag on bulk lanes | Dynamically hide or annotate superseded/contradicted records in bulk query results. |
 | **Single-Record Memory Audit** | `eg query memory <ID>` | Depth-1 graph audit of one record | Deeply inspect all evidence, contradictions, and supersessions surrounding *one known* memory claim. |
-| **Cited-Code Drift** | `eg query drift` / `eg query evidence-freshness` | Code file/span changes | Triage whether code cited in a memory/fact has modified since the memory was captured (detecting semantic code drift). |
+| **Cited-Code Drift** | `eg query evidence-freshness` | Code file/span changes | Triage whether code cited in a memory/fact has modified since the memory was captured (detecting semantic code drift). |
 
 ---
 

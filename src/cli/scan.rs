@@ -776,8 +776,10 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     });
     let transaction_time = chrono::Utc::now().to_rfc3339();
     if cold_cache && let Some(repository_id) = &repository_id {
+        // As stored, never rebuilt per commit: the rebuild costs one copy of
+        // the tree per commit of history (issue #651).
         let store_records = sink
-            .read_all_records()
+            .read_all_records_physical()
             .with_context(|| format!("failed to read embedded store {}", data_dir.display()))?;
         let retired = crate::incremental::cold_refresh_stale_tombstones(
             &store_records,
@@ -953,6 +955,9 @@ pub(crate) fn print_refresh_report(
                 println!("tombstoned_file: {f}");
             }
             println!("history: {}", refresh_report.history.status);
+            if let Some(message) = &refresh_report.history.message {
+                println!("history_message: {message}");
+            }
         }
     }
 

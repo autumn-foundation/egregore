@@ -165,7 +165,7 @@ fn print_dead_code_json(
         corpus_disclaimer,
     };
     let output =
-        serde_json::to_string(&response).context("failed to serialize dead-code candidates")?;
+        history_window::to_json(&response).context("failed to serialize dead-code candidates")?;
     println!("{output}");
     Ok(())
 }

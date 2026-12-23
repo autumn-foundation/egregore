@@ -921,7 +921,8 @@ pub struct SpanBucketPayload {
 /// and producer are non-identity.
 #[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LogSourcePayload {
-    /// Repository-relative path of the captured log file.
+    /// Repository-relative path of the captured log file, or
+    /// `<PATH>/<file name>` for a log outside the repository (issue #604).
     pub source_relative_path: String,
     /// Detected source format: `plain-v1` or `jsonl-v1`.
     pub source_format_version: String,
@@ -1588,7 +1589,7 @@ macro_rules! graph_record_with_field_structs {
         /// its tag (a variant identifier: name or index).
         #[derive(Deserialize)]
         #[serde(variant_identifier, rename_all = "snake_case")]
-        enum GraphRecordTag {
+        pub(crate) enum GraphRecordTag {
             $($variant,)*
         }
 
@@ -1681,6 +1682,10 @@ pub enum GraphRecord {
         ///
         /// Present on `Symbol` nodes. This is an identity component for symbols,
         /// but `span` is not; see `docs/adr/0004-symbol-identity.md`.
+        ///
+        /// Also present on a `Module` or `Import` node that repeats an earlier
+        /// one in its file, where it is at least 1; see
+        /// `docs/adr/0019-repeated-import-and-module-identity.md`.
         #[serde(skip_serializing_if = "Option::is_none")]
         disambiguator: Option<u64>,
         // ── Declaration-surface fields (issues #124 / #213 / #257) ────────────
@@ -2254,6 +2259,14 @@ pub enum GraphRecord {
         /// collapsed site used `..base`. Absent on every non-`CONSTRUCTS` edge.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_exhaustive: Option<bool>,
+        /// Which kind of code declares the `use` lines behind a file-level
+        /// `IMPORTS` edge (issue #659); present only on the Rust
+        /// `File -> Module|File` import-target edges. Absent on every other
+        /// edge, on records written before the field existed, and where a
+        /// module-relative production import leaves it undecided: unknown,
+        /// never a fabricated `production`. Never an identity input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        import_scope: Option<ImportScope>,
         /// Git and bitemporal provenance for history-backed records.
         #[serde(skip_serializing_if = "Option::is_none")]
         temporal: Option<TemporalMetadata>,
@@ -2287,7 +2300,7 @@ pub enum GraphRecord {
 struct TagFirstRecord(GraphRecord);
 
 /// Whether a map key is `record_type`, read without allocating.
-struct FirstKeyIsTag(bool);
+pub(crate) struct FirstKeyIsTag(pub(crate) bool);
 
 impl<'de> Deserialize<'de> for FirstKeyIsTag {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -2338,7 +2351,9 @@ impl GraphRecord {
 
 /// Refuses a second `record_type` key in a record whose first key was the
 /// tag, with the error the derived internally tagged enum gives.
-fn refuse_duplicate_record_type<'de, D>(_deserializer: D) -> std::result::Result<(), D::Error>
+pub(crate) fn refuse_duplicate_record_type<'de, D>(
+    _deserializer: D,
+) -> std::result::Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -3024,6 +3039,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3054,6 +3070,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3091,6 +3108,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3123,6 +3141,7 @@ impl GraphRecord {
             basis: None,
             call_site_spans: None,
             is_exhaustive: None,
+            import_scope: None,
             temporal: None,
             summary,
             producer: None,
@@ -3212,6 +3231,26 @@ impl GraphRecord {
     pub const fn construct_is_exhaustive(&self) -> Option<bool> {
         match self {
             Self::Edge { is_exhaustive, .. } => *is_exhaustive,
+            Self::Node { .. } | Self::Tombstone { .. } => None,
+        }
+    }
+
+    /// Attaches the declaring scope to a file-level `IMPORTS` edge record
+    /// (issue #659). No-op on node and tombstone records.
+    #[must_use]
+    pub const fn with_import_scope(mut self, scope: ImportScope) -> Self {
+        if let Self::Edge { import_scope, .. } = &mut self {
+            *import_scope = Some(scope);
+        }
+        self
+    }
+
+    /// Returns the declaring scope of a file-level `IMPORTS` edge; `None` on
+    /// every other record and on edges written before issue #659.
+    #[must_use]
+    pub const fn import_scope(&self) -> Option<ImportScope> {
+        match self {
+            Self::Edge { import_scope, .. } => *import_scope,
             Self::Node { .. } | Self::Tombstone { .. } => None,
         }
     }
@@ -3518,6 +3557,16 @@ impl GraphRecord {
         }
     }
 
+    /// Stamps the source-order ordinal of a `Module` or `Import` node that
+    /// repeats an earlier one in its file. `None` leaves the record unchanged.
+    #[must_use]
+    pub(crate) const fn with_repeat_ordinal(mut self, ordinal: Option<u64>) -> Self {
+        if let (Self::Node { disambiguator, .. }, Some(ordinal)) = (&mut self, ordinal) {
+            *disambiguator = Some(ordinal);
+        }
+        self
+    }
+
     /// Attaches the conditional-compilation gate chain to a `Symbol`,
     /// `Module`, or `File` node record (issue #190): the normalized
     /// `#[cfg(...)]` / `#[cfg_attr(...)]` predicates, outermost gate first
@@ -3571,7 +3620,7 @@ impl GraphRecord {
         }
     }
 
-    /// Attaches a test-vs-production role to a `Symbol` or `File` node
+    /// Attaches a test-vs-production role to a `Symbol`, `File`, `Module` or Rust `Import` node
     /// (issue #238). The value is additive metadata per
     /// `docs/schema/schema-versioning.md` §2 and MUST NOT contribute to
     /// stable ID composition. No-op on non-node records.
@@ -4091,7 +4140,7 @@ impl GraphRecord {
     /// Returns the form of this record the embedded store compares to decide
     /// whether an incoming record is already stored (issues #130, #553).
     ///
-    /// Two per-run wall-clock stamps are cleared, so re-observing an unchanged
+    /// The per-run wall-clock stamps are cleared, so re-observing an unchanged
     /// fact never mints a new version:
     ///
     /// - `producer.producer_started_at` (see
@@ -4101,7 +4150,10 @@ impl GraphRecord {
     ///   (`docs/schema/temporal-selectors.md`). The source field is kept, so
     ///   an inferred stamp only ever matches another inferred stamp; a
     ///   committer-date `valid_time` (`scan-history`) or an agent-set one is
-    ///   always compared exactly.
+    ///   always compared exactly;
+    /// - a project node's `transaction_time`, the instant of the import that
+    ///   sent it. Importing an unchanged project file again adds no row
+    ///   (`docs/schema/local-project-jsonl.md`, issue #639).
     ///
     /// The stored version, with its first-observed `valid_time`, stays the
     /// current one: an unchanged node reads as recorded since it was first
@@ -4118,6 +4170,15 @@ impl GraphRecord {
                 == Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME)
         {
             *valid_time = None;
+        }
+        if let Self::Node {
+            domain,
+            transaction_time,
+            ..
+        } = &mut cloned
+            && domain.as_deref() == Some("project")
+        {
+            *transaction_time = None;
         }
         cloned
     }
@@ -5438,6 +5499,60 @@ impl SymbolRole {
     }
 }
 
+/// Which kind of code declares the `use` lines that one file-level `IMPORTS`
+/// edge stands for (issue #659).
+///
+/// Every `use` in a file that resolves to one module collapses into a single
+/// `File -> Module|File` edge, so the edge has to say whether production code,
+/// test code or both wrote them. Test scope follows [`SymbolRole`]'s rules,
+/// plus a `#[cfg(test)]` on the `use` line itself.
+///
+/// Additive per `docs/schema/schema-versioning.md` §2, and **never an identity
+/// input**.
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportScope {
+    /// Only production code imports the target.
+    Production,
+    /// Only test code imports the target.
+    Test,
+    /// Production code and test code both import the target.
+    Both,
+}
+
+impl ImportScope {
+    /// The stable wire string: `"production"`, `"test"` or `"both"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Test => "test",
+            Self::Both => "both",
+        }
+    }
+
+    /// Parses [`Self::as_str`]'s wire string.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "production" => Some(Self::Production),
+            "test" => Some(Self::Test),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// The scope of an edge that stands for both operands' `use` lines.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Production, Self::Production) => Self::Production,
+            (Self::Test, Self::Test) => Self::Test,
+            _ => Self::Both,
+        }
+    }
+}
+
 /// Owning-Cargo-package attribution for one code-graph node (issue #117).
 ///
 /// Additive per `docs/schema/schema-versioning.md` §2, and **never an identity
@@ -6367,6 +6482,20 @@ mod convergence_form_tests {
         let first = symbol().with_valid_time("2026-01-01T00:00:00Z", "git_commit_committer_date");
         let second = symbol().with_valid_time("2026-01-02T00:00:00Z", "git_commit_committer_date");
         assert_ne!(first.convergence_form(), second.convergence_form());
+    }
+
+    #[test]
+    fn only_a_project_node_ignores_its_import_time() {
+        let at = |domain: &str, time: &str| {
+            let mut record = symbol().with_transaction_time(time);
+            if let GraphRecord::Node { domain: d, .. } = &mut record {
+                *d = Some(domain.to_owned());
+            }
+            record.convergence_form()
+        };
+        let (first, second) = ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        assert_eq!(at("project", first), at("project", second));
+        assert_ne!(at("agent_memory", first), at("agent_memory", second));
     }
 
     #[test]

@@ -78,7 +78,8 @@ Notes on semantics:
 Semantic drift falling inside the range is folded into a `semantic_drift`
 section, always labeled `semantic_movement_not_structural_change` — drift is
 embedding-measured semantic movement, never a structural claim. When the
-store carries no drift records (embeddings absent or drift never computed),
+store carries no drift records (the normal case: no `eg` command writes them,
+so they come only from an external producer, issue #675),
 the structural deltas are still returned and the section reports
 `"status": "unavailable"` with `"reason": "no_drift_records_in_store"` rather
 than an indistinguishable empty list.
