@@ -44,9 +44,9 @@ pub(crate) fn query_symbol_via_daemon(
     if repo.is_none() && pinned {
         fail_on_unscoped_daemon_repo_collision(&records);
     }
-    // Role scope (issue #238) applies client-side: the daemon verbs predate
-    // the selector and return every matching record; the CLI narrows to the
-    // requested role. A record without a `role` field (store predates
+    // Role scope (issue #238) applies client-side: the daemon verbs return
+    // every matching record with its `role`, and the CLI narrows to the
+    // requested one. A record without a `role` field (store predates
     // issue #238) matches only `RoleFilter::All`.
     let records: Vec<serde_json::Value> = if pinned {
         // `--at` / `--as-of` answer with ONE symbol: the daemon returns every

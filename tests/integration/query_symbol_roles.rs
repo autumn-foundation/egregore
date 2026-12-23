@@ -312,3 +312,124 @@ fn roles_of(records: &[Value]) -> Vec<(String, String, String)> {
     out.sort();
     out
 }
+
+// ---------------------------------------------------------------------------
+// Daemon transport (issue #711)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "embedded-aletheiadb")]
+mod over_the_daemon {
+    use super::*;
+    use crate::mcp_symbol_at::{RunningDaemon, start_daemon};
+
+    struct Served {
+        temp: tempfile::TempDir,
+        _daemon: RunningDaemon,
+    }
+
+    fn serve() -> Served {
+        let (temp, graph) = fixture_graph();
+        let data_dir = temp.path().join("store");
+        egregore()
+            .arg("ingest")
+            .arg(&graph)
+            .args(["--adapter", "embedded", "--no-index", "--data-dir"])
+            .arg(&data_dir)
+            .assert()
+            .success();
+        let daemon = start_daemon(&data_dir);
+        Served {
+            temp,
+            _daemon: daemon,
+        }
+    }
+
+    impl Served {
+        fn run(&self, args: &[&str], daemon: bool) -> (Option<i32>, String) {
+            let mut command = egregore();
+            command.arg("query").args(args).arg("--data-dir");
+            command.arg(self.temp.path().join("store"));
+            if daemon {
+                command.arg("--daemon");
+            }
+            let output = command.output().expect("eg runs");
+            let stdout = String::from_utf8(output.stdout).expect("utf8");
+            (output.status.code(), stdout)
+        }
+
+        /// The exit code, and `[name, role, cfg]` of each row.
+        fn rows(&self, args: &[&str], daemon: bool) -> (Option<i32>, Vec<Value>) {
+            let (code, stdout) = self.run(args, daemon);
+            let rows = stdout
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+                .map(|row| serde_json::json!([row["name"], row["role"], row["cfg"]]))
+                .collect();
+            (code, rows)
+        }
+    }
+
+    #[test]
+    fn role_scopes_match_the_local_transport() {
+        let served = serve();
+        let targets = [
+            ["symbol", "production_api"],
+            ["symbol", "test_entry"],
+            ["symbol", "tests::helper"],
+            ["file", "src/lib.rs"],
+            ["file", "tests/integration.rs"],
+        ];
+        for target in targets {
+            for role in ["all", "production", "test"] {
+                let args = [&target[..], &["--role", role]].concat();
+                let local = served.rows(&args, false);
+                assert_eq!(served.rows(&args, true), local, "{args:?}");
+            }
+        }
+        // Guards the comparison above against two empty answers.
+        let (code, rows) = served.rows(&["file", "src/lib.rs", "--role", "production"], true);
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            rows,
+            [serde_json::json!(["production_api", "production", null])]
+        );
+        let (_, rows) = served.rows(&["symbol", "tests::helper", "--role", "test"], true);
+        assert_eq!(
+            rows,
+            [serde_json::json!(["tests::helper", "test", ["test"]])]
+        );
+    }
+
+    #[test]
+    fn text_rows_carry_role_and_cfg() {
+        let served = serve();
+        let (_, text) = served.run(&["symbol", "tests::helper", "--format", "text"], true);
+        assert!(text.contains("[test] [cfg: test]"), "got:\n{text}");
+    }
+
+    #[test]
+    fn a_transaction_time_role_scope_matches_the_local_transport() {
+        let served = serve();
+        let ask = |role: &str, daemon: bool| {
+            let args = ["symbol", "production_api", "--role", role];
+            let selector = ["--tx-as-of", "2999-01-01T00:00:00Z"];
+            let (code, stdout) = served.run(&[&args[..], &selector].concat(), daemon);
+            let envelope: Value = serde_json::from_str(&stdout).expect("JSON envelope");
+            let row = &envelope["records"][0];
+            let facts = [
+                &envelope["ok"],
+                &envelope["error"]["code"],
+                &envelope["page"]["returned"],
+                &row["name"],
+                &row["role"],
+            ];
+            (code, facts.map(Clone::clone))
+        };
+        let (code, facts) = ask("production", true);
+        assert_eq!(code, Some(0), "{facts:?}");
+        assert_eq!(facts[4], "production");
+        for role in ["all", "production", "test"] {
+            assert_eq!(ask(role, true), ask(role, false), "--role {role}");
+        }
+    }
+}

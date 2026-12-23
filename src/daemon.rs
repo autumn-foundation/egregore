@@ -11240,6 +11240,8 @@ fn symbol_node_to_query_json(record: &GraphRecord) -> Option<serde_json::Value> 
         repo_relative_path,
         span,
         temporal,
+        role,
+        cfg,
         ..
     } = record
     else {
@@ -11259,6 +11261,14 @@ fn symbol_node_to_query_json(record: &GraphRecord) -> Option<serde_json::Value> 
     obj.insert("span".to_owned(), json!(span));
     if let Some(t) = temporal {
         obj.insert("git_commit".to_owned(), json!(&t.git_commit));
+    }
+    // Omitted when the record has none: an unknown role is not `production`.
+    // `eg query --daemon --role` filters on this field (issue #711).
+    if let Some(role) = role {
+        obj.insert("role".to_owned(), json!(role));
+    }
+    if let Some(cfg) = cfg {
+        obj.insert("cfg".to_owned(), json!(cfg));
     }
     Some(serde_json::Value::Object(obj))
 }

@@ -360,6 +360,18 @@ fn print_symbol_tx_daemon_result(
                 .collect()
         })
         .unwrap_or_default();
+    // Like the local lane: a role filter that empties a non-empty answer is the
+    // no-match, while an answer that was already empty keeps its diagnostics.
+    if filtered.is_empty() && records.as_array().is_some_and(|rows| !rows.is_empty()) {
+        print_tx_error(
+            "no_named_symbol",
+            &format!(
+                "no match found for symbol `{name}` with role `{}`",
+                role.as_str()
+            ),
+        )?;
+        std::process::exit(1);
+    }
     let empty_diags = serde_json::json!([]);
     let diagnostics = result.get("diagnostics").unwrap_or(&empty_diags);
     let default_page = serde_json::json!({ "cursor": null, "has_more": false, "returned": 0 });
