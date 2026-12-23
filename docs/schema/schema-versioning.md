@@ -433,7 +433,7 @@ version.
 Issue #623 is the one case so far: a repeated `Import` or `Module` in one file
 takes a source-order ordinal, stored in the existing `disambiguator` field
 ([ADR 0019](../adr/0019-repeated-import-and-module-identity.md)). It bumped
-`CACHE_SCHEMA_VERSION` 34 → 35 so that unchanged files are extracted again.
+`CACHE_SCHEMA_VERSION` to 37 so that unchanged files are extracted again.
 
 A bump of the epoch must also extend `codegraph_id_epoch_for` (the
 shape-version → epoch map that the exported JSON Schema `id` pattern uses),

@@ -20,7 +20,10 @@ pub(crate) fn query_drift_via_daemon(
         serde_json::from_value(result.get("records").cloned().unwrap_or_default())
             .context("daemon drift_top_n result has no records array")?;
     if records.is_empty() {
-        eprintln!("error: no match found — no SemanticDrift nodes in graph");
+        eprintln!(
+            "error: no match found — {}",
+            query::NO_DRIFT_RECORDS_MESSAGE
+        );
         std::process::exit(2);
     }
     // Issue #121: the daemon reports the pre-truncate pool in the page
@@ -90,7 +93,10 @@ pub(crate) fn query_drift(
     let completeness = RowCompleteness::capped(total_matches, limit);
 
     if drifts.is_empty() {
-        eprintln!("error: no match found — no SemanticDrift nodes in graph");
+        eprintln!(
+            "error: no match found — {}",
+            query::NO_DRIFT_RECORDS_MESSAGE
+        );
         std::process::exit(2);
     }
 

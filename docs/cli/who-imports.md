@@ -184,6 +184,10 @@ eg query who-imports serde::Serialize --graph graph.jsonl
   (`File —IMPORTS→ Import`, "this file declares this `use`"). Edge IDs are
   stable (`edge/IMPORTS/source/target`) and the pass is deterministic, so no
   schema or cache version bump was needed.
+  In a package with both `src/lib.rs` and `src/main.rs`, `crate::` means the
+  crate whose `mod` tree compiles the importing file, and `<crate_name>::`
+  always means the library (issue #664). A file in both trees, or in neither,
+  gets an edge only when both crates resolve the import to the same target.
 - **No crate-name guessing.** `crate::` ↔ `<crate_name>::` unification resolves
   only from owning-crate facts (auxiliary-target name, manifest-stamped
   attribution, workspace directory name — see

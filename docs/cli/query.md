@@ -207,7 +207,7 @@ Evidence-backed audit subcommands have their own pages:
   count** over a window of hourly span rollups, or compare two releases
   symbol by symbol to see what got slower; percentiles come from merged
   histograms ([hot-paths.md](hot-paths.md), ADR spans-in-the-index).
-- `eg query drift-reach` — **rank drifted symbols by how many callers their
+- `eg query drift-reach` (needs drift records from an external producer) — **rank drifted symbols by how many callers their
   drift reaches**: `max_drift_score × transitive_caller_count` over a
   HEAD-anchored caller walk, with the nearest callers to re-test first; rows
   are re-test prioritization leads, never proof of breakage
@@ -2031,15 +2031,25 @@ eg query who scan_repository --graph history.graph.jsonl --as-of 2026-01-02T00:0
 
 Find `SemanticDrift` nodes ranked by cosine-distance score descending.
 
+> **No `eg` command writes `SemanticDrift` records** (issue #675). `eg
+> scan-history`, `eg init` and `eg ingest --embed` do not compute drift, and
+> `eg eval-drift` scores its calibration corpus without storing records. This
+> lane answers only over records an external producer wrote in the
+> [semantic drift schema](../schema/semantic-drift.md). On any other graph or
+> store it exits 2 and says so. For structural changes between two commits, use
+> [`eg query deltas`](deltas.md).
+
 ```text
 eg query drift --graph <PATH> [--limit N] [--format json|text]
+eg query drift --data-dir <DIR> [--limit N] [--format json|text]
 ```
 
 ### Arguments
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `--graph <PATH>` | yes | Graph JSONL produced by `eg scan-history` after semantic drift computation. |
+| `--graph <PATH>` | one of | Graph JSONL that holds `SemanticDrift` records from an external producer. |
+| `--data-dir <DIR>` | one of | Embedded store into which such a graph was ingested. |
 | `--limit N` | no | Maximum results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict results to drift records whose target belongs to one repository. |
 | `--format` | no | `json` (default) or `text`. |

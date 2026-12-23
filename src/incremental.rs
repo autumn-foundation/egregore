@@ -169,13 +169,18 @@ use crate::{
 /// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
 /// first byte outside the URL-safe/base64 alphabet, so a cache written before
 /// the fix would replay the unmasked head or tail; caches must rebuild.
-/// 34 -> 35: a repeated `Import` / `Module` node in one file gets its own ID
-/// (issue #623). A cache written before would replay two records under one ID
-/// for a source file whose bytes did not change; caches must rebuild.
+/// 34 -> 35: a Rust struct pattern whose fields carry attributes now parses
+/// (issue #680). A cache written before the fix would replay the skip
+/// diagnostic, or the partial records, of a source file whose bytes did not
+/// change; caches must rebuild.
+/// 35 -> 37 (36 is reserved for issue #659): a repeated `Import` / `Module`
+/// node in one file gets its own ID (issue #623). A cache written before would
+/// replay two records under one ID for a source file whose bytes did not
+/// change; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 35;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 37;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
