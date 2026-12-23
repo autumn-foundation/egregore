@@ -304,7 +304,7 @@ pub fn unsafe_reach(
     let sites_by_symbol = group_sites_by_symbol(&sites, &owner_of_site);
 
     // ── entry points ─────────────────────────────────────────────────────────
-    let entries = entry_points(records, index, options.repo, nodes);
+    let entries = entry_points(records, index, options.repo, &graph);
     if entries.is_empty() {
         return Err(UnsafeReachError::NoEntryPoints);
     }

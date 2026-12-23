@@ -13,9 +13,11 @@ impl PrintText for WhoResult<'_> {
             .freshness
             .map_or(String::new(), |code| format!(" (freshness: {code})"));
         format!(
-            "{} last changed by {} in commit {} @ {} ({}){}\ncorpus: {}",
+            "{} last changed by {} in{} commit {} @ {} ({}){}\ncorpus: {}",
             self.symbol_name,
             author,
+            // The parent is outside the history: the commit is only a bound.
+            self.last_change_basis.map_or("", |_| " or before"),
             self.commit_sha,
             self.valid_time,
             path,

@@ -210,31 +210,43 @@ fn query(fx: &Fixture, args: &[&str]) -> (Option<i32>, serde_json::Value) {
 #[test]
 fn a_window_keeps_only_its_commits() {
     let fx = fixture();
-    // The newest commit, by count and by time, is the same window.
-    let newest = run(&fx, &["churn", "--max-commits", "1"], false);
+    // The newest commit, by count and by time, is the same window: only the
+    // echoed flag differs.
+    let churn = |args: &[&str]| {
+        let (_, mut answer) = query(&fx, args);
+        if let Some(window) = answer["result"]["history_window"].as_object_mut() {
+            window.remove("selector");
+            window.remove("value");
+        }
+        answer
+    };
+    let newest = churn(&["churn", "--max-commits", "1"]);
     assert_eq!(
         newest,
-        run(
-            &fx,
-            &["churn", "--commits-since", "2026-03-04T00:00:00Z"],
-            false
-        )
+        churn(&["churn", "--commits-since", "2026-03-04T00:00:00Z"])
     );
     assert_ne!(
-        newest,
-        run(&fx, &["churn"], false),
+        newest["result"]["files"],
+        churn(&["churn"])["result"]["files"],
         "a window narrows churn"
     );
-    // A window that covers every commit answers as no window.
+    // A window that covers every commit answers as no window, and says so.
     for args in [&["churn"][..], &["recency"], &["lifeline", "user"]] {
         let mut windowed: Vec<&str> = args.to_vec();
         windowed.extend(["--max-commits", "100"]);
-        assert_eq!(
-            run(&fx, &windowed, false),
-            run(&fx, args, true),
-            "eg query {}",
-            args.join(" ")
-        );
+        let (_, mut answer) = query(&fx, &windowed);
+        let (_, unwindowed) = query(&fx, args);
+        let holder = if answer["result"].is_object() {
+            &mut answer["result"]
+        } else {
+            &mut answer
+        };
+        let window = holder
+            .as_object_mut()
+            .and_then(|answer| answer.remove("history_window"))
+            .expect("a windowed answer discloses its window");
+        assert_eq!(window["commit_count"], window["total_commit_count"]);
+        assert_eq!(answer, unwindowed, "eg query {}", args.join(" "));
     }
     // `gone` is deleted at the second commit and comes back at the third; a
     // window of the newest commit sees neither event.
@@ -483,16 +495,10 @@ fn a_window_holding_the_named_commits_answers_as_no_window() {
         &["symbol", "gone", "--as-of", "2026-03-03T12:00:00Z"],
         &["deltas", &c[2], &c[3]],
         &["public-api-deltas", &c[2], &c[3], "--callers"],
-        &["coupling", "src/lib.rs", "--base", &c[2], "--head", &c[3]],
         // Commits the store does not have stay the lane's to report.
         &["symbol", "user", "--at", "ffffffffffff"],
         &["deltas", "ffffffffffff", &c[3]],
-        &["deltas", "HEAD~1", &c[3]],
         &["symbol", "user", "--as-of", "2026-01-01T00:00:00Z"],
-        &["churn", "--repo", "no-such-repo"],
-        // Here `--as-of` bounds benchmark run times and names no commit
-        // (Codex review on PR 690).
-        &["bench", "parse", "--as-of", "2026-03-01T12:00:00Z"],
     ] {
         let mut windowed = args.to_vec();
         windowed.extend(["--max-commits", "2"]);
@@ -503,6 +509,39 @@ fn a_window_holding_the_named_commits_answers_as_no_window() {
             args.join(" ")
         );
     }
+    // These lanes read the window, so they disclose it (issue #628); nothing
+    // else in the answer changes.
+    for args in [
+        &["coupling", "src/lib.rs", "--base", &c[2], "--head", &c[3]][..],
+        // A ref name is no commit prefix, so this read is not targeted.
+        &["deltas", "HEAD~1", &c[3]],
+        &["churn", "--repo", "no-such-repo"],
+        // Here `--as-of` bounds benchmark run times and names no commit
+        // (Codex review on PR 690).
+        &["bench", "parse", "--as-of", "2026-03-01T12:00:00Z"],
+    ] {
+        let mut windowed = args.to_vec();
+        windowed.extend(["--max-commits", "2"]);
+        let (code, answer) = query(&fx, &windowed);
+        let (full_code, full) = query(&fx, args);
+        assert_eq!(code, full_code, "{args:?}");
+        assert_eq!(
+            without_disclosure(answer),
+            without_disclosure(full),
+            "{args:?}"
+        );
+    }
+}
+
+/// `answer` without what discloses the window or names the corpus read.
+fn without_disclosure(mut answer: serde_json::Value) -> serde_json::Value {
+    let disclosure = ["history_window", "corpus_mode", "corpus_disclaimer"];
+    for at in ["", "/result", "/error"] {
+        if let Some(object) = answer.pointer_mut(at).and_then(|v| v.as_object_mut()) {
+            object.retain(|key, _| !disclosure.contains(&key.as_str()));
+        }
+    }
+    answer
 }
 
 /// The over-budget refusal suggests a window only to a read one can narrow:

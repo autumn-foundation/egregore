@@ -3900,20 +3900,75 @@ impl ImportBindingReader {
 
     /// The names `import_name` binds, in declaration order; a glob binds none.
     pub(crate) fn bindings(&mut self, import_name: &str) -> Vec<(String, String)> {
+        self.with_use_node(import_name, import_bindings)
+    }
+
+    /// Every full path `import_name` names, in declaration order. Unlike
+    /// [`Self::bindings`], this includes imports that bind no name: a glob
+    /// gives the module it opens, and `T as _` gives `T`'s path.
+    pub(crate) fn named_paths(&mut self, import_name: &str) -> Vec<String> {
+        self.with_use_node(import_name, |node, source| {
+            let mut out = Vec::new();
+            if let Some(argument) = node.child_by_field_name("argument") {
+                collect_named_paths(argument, source, "", &mut out);
+            }
+            out
+        })
+    }
+
+    /// Parses `import_name` back into its `use` declaration and reads it with
+    /// `read`; empty when it is not one.
+    fn with_use_node<T>(
+        &mut self,
+        import_name: &str,
+        read: impl FnOnce(Node<'_>, &str) -> Vec<T>,
+    ) -> Vec<T> {
         let path = super::cross_file::strip_use_prefix(import_name);
         let source = format!("use {path};");
         let Some(tree) = self.parser.parse(&source, None) else {
             return Vec::new();
         };
-        let Some(node) = tree
-            .root_node()
+        tree.root_node()
             .child(0)
             .filter(|node| node.kind() == "use_declaration")
-        else {
-            return Vec::new();
-        };
-        import_bindings(node, &source)
+            .map(|node| read(node, &source))
+            .unwrap_or_default()
     }
+}
+
+/// Appends the full path of each leaf of a use-tree, for
+/// [`ImportBindingReader::named_paths`].
+fn collect_named_paths(node: Node<'_>, source: &str, prefix: &str, out: &mut Vec<String>) {
+    let join = |path: Option<Node<'_>>| {
+        path.map_or_else(
+            || prefix.to_owned(),
+            |path| join_use_path(prefix, node_source(path, source).trim()),
+        )
+    };
+    let path = match node.kind() {
+        "scoped_use_list" => {
+            if let Some(list) = node.child_by_field_name("list") {
+                let prefix = join(node.child_by_field_name("path"));
+                collect_named_paths(list, source, &prefix, out);
+            }
+            return;
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_named_paths(child, source, prefix, out);
+            }
+            return;
+        }
+        "line_comment" | "block_comment" => return,
+        "use_as_clause" => join(node.child_by_field_name("path")),
+        // The wildcard's only named child is the module it opens; a bare `*`
+        // in a group opens the group's own path.
+        "use_wildcard" => join(node.named_child(0)),
+        _ => join(Some(node)),
+    };
+    // A `self` leaf names the group's own path.
+    out.push(path.strip_suffix("::self").unwrap_or(&path).to_owned());
 }
 
 /// How a binding of the written type holds the nominal type at its core.

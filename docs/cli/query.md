@@ -818,6 +818,9 @@ row, after any live rows, marked `"status": "deleted"` and carrying a
 | `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed), and no recorded commit removes it. Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. Once a refresh catches history up past the removing commit (ADR 0012), the row answers `commit` instead, exactly as a fresh `eg init` of the same history would. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
 | `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
 
+When a `scan-history` window leaves the stamped HEAD out, "HEAD" here is the
+newest indexed commit ([corpus modes](corpus-modes.md#a-window-that-leaves-head-out)).
+
 The rest of the row is the symbol's LAST recorded version (path, span,
 signature, `git_commit` of that version), so the old code can be located.
 A live row carries neither `status` nor `deletion`, so its shape is unchanged.
@@ -863,8 +866,9 @@ The lanes that carry the derived `trust` class described here:
 The CLI, daemon, and MCP transports all call the same derivation over the same
 kind of slice, so the *rule* cannot drift between them. One caveat: the CLI
 lanes derive over their corpus-filtered slice (`--at-head` / `--all-history`,
-see [Corpus scope](#corpus-scope-issue-427)) while the daemon has no corpus
-selector — same rule, potentially a different snapshot.
+see [Corpus scope](#corpus-scope-issue-427)) while the daemon's cross-domain
+verbs have no corpus selector: `observations_for_symbol` answers from the
+HEAD-anchored corpus, the CLI default (ADR 0020).
 
 ### Domain is not trust
 
@@ -3124,7 +3128,9 @@ The lane reads two AST-derived relations only: `CALLS` edges whose
 `resolution` is `unresolved`, and each file's `IMPORTS` edges. Every written
 callee is resolved against the file's `use` declarations, so the lane is
 **alias-aware**: `use a::b::c as d; d(...)` reports under `a::b::c`, and a bare
-`spawn` imported via `use tokio::spawn;` reports under `tokio::spawn`.
+`spawn` imported via `use tokio::spawn;` reports under `tokio::spawn`. Nested
+groups and `self` leaves bind too: `use std::{fs::{self, File}, process::Command};`
+binds `fs`, `File` and `Command` to their full paths (issue #681).
 Matching is **segment-aware**: `aletheiadb` matches `aletheiadb::Store::open`
 but `tokio::spaw` never matches `tokio::spawn`. An ambiguous alias (two
 imports binding the same name in one file) resolves to nothing — resolution

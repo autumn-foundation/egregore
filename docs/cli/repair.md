@@ -148,7 +148,7 @@ to step 4.
 ## Write-receipt repair (issue #460 / #72 AC5/AC6)
 
 `eg repair run --receipts` classifies and repairs the daemon's write-receipt
-(`idempotency.json`) state — the dangling receipts a crashed daemon leaves that
+(`idempotency.json` and the two files beside it) state — the dangling receipts a crashed daemon leaves that
 public diagnostics flag as "manual repair required". It is a distinct phase from
 the runtime-metadata repair above: it gates on active store ownership itself and
 does not run the ownership-verdict branches.

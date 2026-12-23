@@ -89,7 +89,7 @@ pub(crate) fn query_load_bearing_cmd(
                         #[serde(flatten)]
                         answer: &'a query::LoadBearing,
                     }
-                    let output = serde_json::to_string(&Resp {
+                    let output = history_window::to_json(&Resp {
                         ok: true,
                         corpus_mode: corpus_mode.as_str(),
                         corpus_mode_source: corpus_mode_source.as_str(),
@@ -108,7 +108,7 @@ pub(crate) fn query_load_bearing_cmd(
                 "ok": false,
                 "error": { "code": err.code(), "message": err.to_string() },
             });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
             std::process::exit(err.exit_code());
         }
     }

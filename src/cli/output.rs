@@ -110,7 +110,8 @@ pub(crate) fn print_result<T: Serialize + PrintText>(
 ) -> Result<()> {
     match format {
         OutputFormat::Json => {
-            let line = serde_json::to_string(result).context("failed to serialize query result")?;
+            let line =
+                history_window::to_json(result).context("failed to serialize query result")?;
             println!("{line}");
         }
         OutputFormat::Text => {
@@ -124,6 +125,7 @@ pub(crate) fn print_result<T: Serialize + PrintText>(
             for line in result.as_text().split('\n') {
                 println!("{}", crate::embeddings::sanitized_handle(line));
             }
+            history_window::print_text();
         }
     }
     Ok(())

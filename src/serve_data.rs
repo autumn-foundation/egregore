@@ -32,7 +32,7 @@
 
 use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
 
-use crate::daemon::{DaemonBusy, DaemonClient, FeedDomain};
+use crate::daemon::{DaemonBusy, DaemonClient, DaemonWritePending, FeedDomain};
 use crate::ir::GraphRecord;
 
 use crate::feed_formats::{self, FeedLineError};
@@ -326,11 +326,15 @@ pub enum SendError {
 }
 
 impl SendError {
-    /// Sorts a daemon client error. The busy answer and an expired read or
-    /// connect deadline keep their own variants. Anything else is a failure.
+    /// Sorts a daemon client error. The busy answer keeps its own variant.
+    /// A write the daemon still runs and an expired read or connect deadline
+    /// are timeouts. Anything else is a failure.
     fn of_daemon(error: &anyhow::Error) -> Self {
         if let Some(busy) = error.downcast_ref::<DaemonBusy>() {
             return Self::Busy(*busy);
+        }
+        if let Some(pending) = error.downcast_ref::<DaemonWritePending>() {
+            return Self::TimedOut(pending.to_string());
         }
         let expired = error.chain().any(|cause| {
             cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
@@ -739,6 +743,19 @@ mod tests {
         );
         let error = DataError::from(SendError::TimedOut(detail));
         assert_eq!(error.code(), "daemon_timeout");
+    }
+
+    #[test]
+    fn a_write_the_daemon_still_runs_comes_back_as_timed_out_and_says_so() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let body =
+            r#"{"error":{"code":"write_pending","message":"still running","retry_after_ms":2000}}"#;
+        let (client, _seen) = fake_daemon(temp.path(), true, Some((504, body.to_owned())));
+        let sent = send_plan(&client, &one_request_plan(), ("runs-feed", "key"), false);
+        let Err(SendError::TimedOut(detail)) = sent else {
+            panic!("a pending write is a timeout, got {sent:?}");
+        };
+        assert!(detail.contains("accepted the write"), "{detail}");
     }
 
     #[test]

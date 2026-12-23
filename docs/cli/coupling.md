@@ -112,6 +112,11 @@ Consistent with the temporal-selector contract of the other history queries:
 - **`--as-of T`**: commits whose recorded valid time (committer date) is at
   or before the RFC 3339 instant `T`.
 
+The global window flags cut the recorded commits first
+([history windows](corpus-modes.md#history-windows-and-budgets-adr-0016)). When
+the window leaves commits out, the default scope's selector is `window_latest`
+(`--max-commits`) or `window_since` (`--commits-since`), never `full_history`.
+
 The selectors are mutually exclusive; `--base`/`--head` come as a pair. The
 resolved scope (selector kind, resolved SHAs, and in-scope commit count) is
 echoed in the `scope` section of every answer.

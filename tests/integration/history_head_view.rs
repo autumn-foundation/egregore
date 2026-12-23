@@ -235,7 +235,7 @@ pub fn run_on(fx: &Fixture, args: &[&str], source: &[&str], every: bool) -> Stri
 
 /// Every lane on the head-view allow-list, each with arguments that reach
 /// live, edited, deleted and re-added code in the fixture.
-const LANES: &[&[&str]] = &[
+pub const LANES: &[&[&str]] = &[
     &["symbol", "user"],
     &["symbol", "gone"],
     &["symbol", "legacy"],
@@ -277,6 +277,7 @@ const LANES: &[&[&str]] = &[
     &["manifest-deps"],
     &["undocumented"],
     &["dead-code"],
+    &["clones"],
     &["orient"],
     &["deprecated-symbols"],
     &["blind-spots"],

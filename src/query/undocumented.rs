@@ -174,6 +174,11 @@ pub fn undocumented_public_api<'a>(
             repo_heads.insert(id.as_str(), sha.as_str());
         }
     }
+    for (repo, tip) in super::window_anchor::window_anchors(records, index) {
+        if let Some(head) = repo_heads.get_mut(repo) {
+            *head = tip;
+        }
+    }
     // A temporal code record is current only when its commit is its owning
     // repository's stamped HEAD. Fallbacks: no temporal provenance => current;
     // owner not in `repo_heads` (snapshot-less store) => keep everything.

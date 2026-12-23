@@ -1,6 +1,7 @@
 //! Local daemon for shared Egregore store access.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt::Write as _,
     fs::{self, File, OpenOptions, TryLockError as FileTryLockError},
@@ -10,7 +11,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -22,6 +23,10 @@ use chrono::DateTime;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+mod receipts;
+
+use receipts::{IdempotencyEntry, IdempotencyFile, IdempotencyStore};
 
 use crate::{
     adapters::{
@@ -45,6 +50,10 @@ use crate::{
     },
 };
 
+mod snapshots;
+
+use snapshots::{CurrentState, StoreSnapshots, StoredRecords};
+
 const RUNTIME_DIR_SUFFIX: &str = ".egregore-runtime";
 const LOCK_FILE: &str = "egregored.lock";
 const METADATA_FILE: &str = "egregored.json";
@@ -65,6 +74,17 @@ const CLIENT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// rewrites every index, and a batch holds up to 20,000 records. The caller
 /// bounds the whole ingest, as `eg serve` does with `--feed-timeout-secs`.
 const CLIENT_LONG_OPERATION_TIMEOUT: Duration = Duration::from_mins(10);
+/// How much sooner than its client the daemon stops waiting for an admitted
+/// write, so its answer arrives before the client gives up on the socket.
+const WRITE_WAIT_MARGIN: Duration = Duration::from_secs(5);
+/// How long a write request waits for its write when it names no `wait_ms`.
+const DEFAULT_WRITE_WAIT: Duration = CLIENT_OPERATION_TIMEOUT.saturating_sub(WRITE_WAIT_MARGIN);
+/// The longest `wait_ms` a write request may name.
+const MAX_WRITE_WAIT: Duration = CLIENT_LONG_OPERATION_TIMEOUT.saturating_sub(WRITE_WAIT_MARGIN);
+/// Connections the daemon serves at once beyond the writes its queue holds.
+/// A waiting write keeps its connection, so without this headroom a full
+/// queue would leave no connection for `GET /v1/health`.
+const CONNECTION_HEADROOM: usize = 64;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_LIMIT: usize = 1024 * 1024 * 32;
 const INLINE_PAYLOAD_CEILING: u64 = 16 * 1024;
@@ -246,89 +266,6 @@ impl DaemonIngestResponse {
             inserted: report.inserted,
             unchanged: report.unchanged,
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum IdempotencyEntry {
-    Pending {
-        payload_hash: String,
-        record_ids: Vec<String>,
-        records: Vec<GraphRecord>,
-    },
-    Committed {
-        payload_hash: String,
-        response: DaemonIngestResponse,
-    },
-}
-
-impl IdempotencyEntry {
-    fn payload_hash(&self) -> &str {
-        match self {
-            Self::Pending { payload_hash, .. } | Self::Committed { payload_hash, .. } => {
-                payload_hash
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct IdempotencyFile {
-    entries: BTreeMap<String, IdempotencyEntry>,
-}
-
-struct IdempotencyStore {
-    path: PathBuf,
-    entries: BTreeMap<String, IdempotencyEntry>,
-}
-
-impl IdempotencyStore {
-    fn load(path: PathBuf) -> Result<Self> {
-        reject_runtime_symlink_components(&path, "runtime file")?;
-        // On Windows, enforce a private ACL on any pre-existing idempotency file
-        // before reading its contents.  A new file is created with correct
-        // permissions by `persist_entries` -> `atomic_write`.
-        #[cfg(windows)]
-        if path.exists() {
-            enforce_runtime_file_permissions(&path)?;
-        }
-        let mut created = false;
-        let entries = match fs::read_to_string(&path) {
-            Ok(contents) => {
-                serde_json::from_str::<IdempotencyFile>(&contents)
-                    .with_context(|| format!("failed to parse {}", path.display()))?
-                    .entries
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                created = true;
-                BTreeMap::new()
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        let store = Self { path, entries };
-        if created {
-            store.persist_entries(&store.entries)?;
-        }
-        Ok(store)
-    }
-
-    fn set_entry_durably(&mut self, key: String, entry: IdempotencyEntry) -> Result<()> {
-        let mut entries = self.entries.clone();
-        entries.insert(key, entry);
-        self.persist_entries(&entries)?;
-        self.entries = entries;
-        Ok(())
-    }
-
-    fn persist_entries(&self, entries: &BTreeMap<String, IdempotencyEntry>) -> Result<()> {
-        let file = IdempotencyFile {
-            entries: entries.clone(),
-        };
-        let json = serde_json::to_vec_pretty(&file)?;
-        atomic_write(&self.path, &json)
     }
 }
 
@@ -697,7 +634,200 @@ struct WriteCommand {
     /// rewrites every index of the store, so a persist per batch makes a long
     /// ingest quadratic. The WAL keeps each batch durable either way.
     persist_indexes: bool,
+    /// Shared with the request that waits for this write.
+    ticket: Arc<WriteTicket>,
     response_tx: mpsc::Sender<WriteResult>,
+}
+
+/// Settles, once, whether a queued write runs or its request gave up on it.
+///
+/// The write worker calls [`Self::start`] and the waiting request calls
+/// [`Self::expire`]. Exactly one of the two succeeds, so a request that
+/// expired its write can say that nothing was written, and the worker never
+/// runs a write that nobody waits for.
+#[derive(Debug)]
+struct WriteTicket {
+    state: AtomicU8,
+    queued_at: Instant,
+}
+
+impl WriteTicket {
+    const QUEUED: u8 = 0;
+    const STARTED: u8 = 1;
+    const EXPIRED: u8 = 2;
+
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::QUEUED),
+            queued_at: Instant::now(),
+        }
+    }
+
+    /// Claims the write for the worker. `false`: the request gave up first.
+    fn start(&self) -> bool {
+        self.leave_queue(Self::STARTED)
+    }
+
+    /// Gives the write up. `false`: the worker already started it.
+    fn expire(&self) -> bool {
+        self.leave_queue(Self::EXPIRED)
+    }
+
+    fn leave_queue(&self, to: u8) -> bool {
+        self.state
+            .compare_exchange(Self::QUEUED, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+/// One stage of a write, timed for `write_stages` in `GET /v1/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteStage {
+    /// From admission until the worker takes the write.
+    QueueWait,
+    /// The checks before the write, and the edges made from evidence links.
+    Validate,
+    /// Writing the idempotency receipts, before and after the write.
+    Receipt,
+    /// Writing the records, with the wait for the store lock.
+    Ingest,
+    /// Persisting the store indexes, which runs after the writer's answer.
+    IndexPersist,
+}
+
+impl WriteStage {
+    const ALL: [Self; 5] = [
+        Self::QueueWait,
+        Self::Validate,
+        Self::Receipt,
+        Self::Ingest,
+        Self::IndexPersist,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueWait => "queue_wait",
+            Self::Validate => "validate",
+            Self::Receipt => "receipt",
+            Self::Ingest => "ingest",
+            Self::IndexPersist => "index_persist",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StageTiming {
+    count: u64,
+    last: Duration,
+    max: Duration,
+    total: Duration,
+}
+
+/// The time the write path spent in each [`WriteStage`] since the daemon
+/// started.
+#[derive(Debug, Default)]
+struct WriteTimings {
+    stages: Mutex<[StageTiming; WriteStage::ALL.len()]>,
+}
+
+impl WriteTimings {
+    fn record(&self, stage: WriteStage, took: Duration) {
+        let mut stages = self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = stages[stage as usize];
+        stages[stage as usize] = StageTiming {
+            count: before.count + 1,
+            last: took,
+            max: before.max.max(took),
+            total: before.total + took,
+        };
+        drop(stages);
+    }
+
+    /// Times `stage` until the clock drops, so a stage that fails counts too.
+    fn time(&self, stage: WriteStage) -> StageClock<'_> {
+        StageClock {
+            timings: self,
+            stage,
+            started: Instant::now(),
+        }
+    }
+
+    fn snapshot_json(&self) -> serde_json::Value {
+        let stages = *self
+            .stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ms = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        WriteStage::ALL
+            .iter()
+            .zip(stages)
+            .map(|(stage, timing)| {
+                (
+                    stage.as_str().to_owned(),
+                    json!({
+                        "count": timing.count,
+                        "last_ms": ms(timing.last),
+                        "max_ms": ms(timing.max),
+                        "total_ms": ms(timing.total),
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+}
+
+struct StageClock<'a> {
+    timings: &'a WriteTimings,
+    stage: WriteStage,
+    started: Instant,
+}
+
+impl Drop for StageClock<'_> {
+    fn drop(&mut self) {
+        self.timings.record(self.stage, self.started.elapsed());
+    }
+}
+
+/// The connections the daemon serves at once.
+///
+/// At the cap the accept loop takes no new connection, so the next one waits
+/// in the listen backlog and holds no thread and no request body.
+struct ConnectionSlots {
+    open: Arc<AtomicUsize>,
+    capacity: usize,
+}
+
+impl ConnectionSlots {
+    fn new(capacity: usize) -> Self {
+        Self {
+            open: Arc::new(AtomicUsize::new(0)),
+            capacity,
+        }
+    }
+
+    /// A slot, held until the guard drops, or `None` at the cap.
+    ///
+    /// Only the accept loop takes slots, so the check and the take need not
+    /// be one step.
+    fn take(&self) -> Option<ConnectionSlot> {
+        if self.open.load(Ordering::SeqCst) >= self.capacity {
+            return None;
+        }
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Some(ConnectionSlot(Arc::clone(&self.open)))
+    }
+}
+
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Retry-after hint (milliseconds) returned with every `queue_full` rejection.
@@ -710,6 +840,9 @@ const QUEUE_FULL_RETRY_AFTER_MS: u64 = 500;
 /// Retry-after hint (milliseconds) returned with every `shutdown_in_progress`
 /// rejection.
 const SHUTDOWN_RETRY_AFTER_MS: u64 = 2_000;
+
+/// Retry-after hint (milliseconds) returned with every `write_pending` answer.
+const WRITE_PENDING_RETRY_AFTER_MS: u64 = 2_000;
 
 /// Maximum number of recent pressure-transition events retained for operator
 /// inspection. The buffer is bounded so diagnostics never grow without limit.
@@ -789,6 +922,14 @@ struct PressureEvent {
 struct PressureTracker {
     capacity: usize,
     inflight: AtomicUsize,
+    /// When each in-flight write was admitted (Unix milliseconds), oldest
+    /// first. The one worker finishes writes in the order they came.
+    admitted_at: Mutex<VecDeque<u64>>,
+    /// Held while a request counts its write and sends it to the queue, so
+    /// `admitted_at` keeps the order of the queue and a rollback takes back
+    /// its own entry.
+    admission: Mutex<()>,
+    timings: WriteTimings,
     saturated: AtomicBool,
     total_rejections: AtomicU64,
     saturation_transitions: AtomicU64,
@@ -802,6 +943,9 @@ impl PressureTracker {
         Self {
             capacity: capacity.max(1),
             inflight: AtomicUsize::new(0),
+            admitted_at: Mutex::new(VecDeque::new()),
+            admission: Mutex::new(()),
+            timings: WriteTimings::default(),
             saturated: AtomicBool::new(false),
             total_rejections: AtomicU64::new(0),
             saturation_transitions: AtomicU64::new(0),
@@ -811,24 +955,43 @@ impl PressureTracker {
         }
     }
 
+    fn admitted_at(&self) -> std::sync::MutexGuard<'_, VecDeque<u64>> {
+        self.admitted_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Records that a write was admitted to the bounded queue.
     fn on_enqueue(&self) {
+        self.admitted_at().push_back(unix_ms_u64());
         self.inflight.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Undoes an `on_enqueue` for a write that was never admitted to the queue.
     fn rollback_enqueue(&self) {
+        self.admitted_at().pop_back();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Rolls back the speculative enqueue count and records the rejection.
-    fn on_reject_after_rollback(&self, operation: &'static str, request_id: &str) {
-        self.rollback_enqueue();
-        self.on_reject(operation, request_id);
+    /// Counts a write and sends it with `send`, as one step among requests.
+    /// A write that `send` refuses is not counted.
+    fn admit<E>(
+        &self,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let _one_at_a_time = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Counted before the worker can see the write, so its `on_complete`
+        // never underflows the depth.
+        self.on_enqueue();
+        send().inspect_err(|_| self.rollback_enqueue())
     }
 
     /// Records that the worker finished a write, draining one queue slot.
     fn on_complete(&self) {
+        self.admitted_at().pop_front();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         self.maybe_recover();
     }
@@ -919,11 +1082,16 @@ impl PressureTracker {
             .lock()
             .map(|events| events.iter().map(pressure_event_json).collect())
             .unwrap_or_default();
+        let oldest_pending = self.admitted_at().front().copied();
         let mut block = json!({
             "state": state.as_str(),
             "alive": true,
             "queue_capacity": self.capacity,
             "queue_depth": self.inflight.load(Ordering::SeqCst),
+            "oldest_pending": oldest_pending.map(|start| json!({
+                "start_time_unix_ms": start,
+                "age_ms": unix_ms_u64().saturating_sub(start),
+            })),
             "total_rejections": self.total_rejections.load(Ordering::SeqCst),
             "saturation_transitions": self.saturation_transitions.load(Ordering::SeqCst),
             "last_saturated_at_unix_ms": optional_unix_ms(&self.last_saturated_at_unix_ms),
@@ -1114,6 +1282,9 @@ enum ErrorCode {
     NotFound,
     PayloadTooLarge,
     QueueFull,
+    /// Added by #639: the write worker started the write, and it still runs
+    /// when the request's wait ends. The write may yet commit.
+    WritePending,
     QueryTimeout,
     InternalError,
     NotImplemented,
@@ -1228,6 +1399,7 @@ impl ErrorCode {
             Self::NotFound => "not_found",
             Self::PayloadTooLarge => "payload_too_large",
             Self::QueueFull => "queue_full",
+            Self::WritePending => "write_pending",
             Self::QueryTimeout => "query_timeout",
             Self::InternalError => "internal_error",
             Self::NotImplemented => "not_implemented",
@@ -1287,6 +1459,7 @@ impl ErrorCode {
             Self::InternalError | Self::RuntimePermissionsUnsafe => 500,
             Self::NotImplemented => 501,
             Self::ShutdownInProgress => 503,
+            Self::WritePending => 504,
             Self::RedactionRequired
             | Self::UnresolvedEvidenceTarget
             | Self::LocalPathIdentityUnsupported
@@ -1438,6 +1611,26 @@ impl ApiError {
             partial_result: None,
             candidates: None,
             details: None,
+        }
+    }
+
+    /// A write that left the queue unstarted because its request's wait
+    /// ended. It is the same backpressure as a full queue: nothing was
+    /// written, and the same request may come again.
+    fn expired_in_queue() -> Self {
+        Self {
+            message: "write waited too long in the queue; nothing was written".into(),
+            ..Self::overloaded()
+        }
+    }
+
+    fn write_pending() -> Self {
+        Self {
+            retry_after_ms: Some(WRITE_PENDING_RETRY_AFTER_MS),
+            ..Self::new(
+                ErrorCode::WritePending,
+                "the write is accepted and still running; send it again with the same idempotency key for its result",
+            )
         }
     }
 
@@ -1654,6 +1847,18 @@ struct IngestPayload {
     /// its last. Default `true`.
     #[serde(default)]
     persist_indexes: Option<bool>,
+    /// Optional: how long the caller waits for the answer, in milliseconds.
+    /// See [`DEFAULT_WRITE_WAIT`] and [`MAX_WRITE_WAIT`].
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+impl IngestPayload {
+    fn wait(&self) -> Duration {
+        self.wait_ms
+            .map_or(DEFAULT_WRITE_WAIT, Duration::from_millis)
+            .min(MAX_WRITE_WAIT)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1986,18 +2191,20 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         storage_mode: storage_mode.clone(),
         key_source: key_source.clone(),
     };
-    write_metadata(&config.data_dir, &metadata)?;
-    lease.write_metadata(&metadata)?;
 
     let sink = Arc::new(RwLock::new(sink));
     let (write_tx, write_rx) = mpsc::sync_channel(config.write_queue_capacity);
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
+    // Published only once the receipts are loaded: a client that reads
+    // `running` must not find a daemon that then fails to start.
+    write_metadata(&config.data_dir, &metadata)?;
+    lease.write_metadata(&metadata)?;
     let state = shared.state;
     let shutdown = shared.shutdown;
     let worker = spawn_write_worker(
         write_rx,
         sink,
-        shared.idempotency,
+        Arc::clone(&shared.idempotency),
         shared.pressure,
         shared.snapshots,
     );
@@ -2010,6 +2217,11 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         .map(|ttl_ms| started_at_unix_ms + u128::from(ttl_ms));
     let mut unpublished_rotation = false;
 
+    let slots = ConnectionSlots::new(
+        config
+            .write_queue_capacity
+            .saturating_add(CONNECTION_HEADROOM),
+    );
     while !shutdown.load(Ordering::SeqCst) {
         maybe_rotate_token(
             config,
@@ -2019,10 +2231,15 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
             &mut next_rotation_at_unix_ms,
             &mut unpublished_rotation,
         );
+        let Some(slot) = slots.take() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
         match listener.accept() {
             Ok((stream, _)) => {
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
+                    let _slot = slot;
                     // A call that runs past a second holds the Sprite.
                     let _busy = crate::sprite_task::soon();
                     handle_connection(stream, state);
@@ -2037,6 +2254,15 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
 
     drop(state);
     let _ = worker.join();
+    // A daemon that stops leaves every committed receipt in one file.
+    let folded = shared
+        .idempotency
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fold_journal();
+    if let Err(error) = folded {
+        eprintln!("egregored: write receipt fold failed: {error:#}");
+    }
     let stopped_metadata = DaemonMetadata {
         state: DaemonState::Stopped,
         ..metadata
@@ -2408,6 +2634,25 @@ impl DaemonBusy {
             code,
             retry_after_ms,
         })
+    }
+}
+
+/// A write the daemon accepted and was still running when it had to answer
+/// (HTTP 504 `write_pending`).
+///
+/// The write may yet commit. The same request, with the same idempotency
+/// key, gets its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the daemon accepted the write and is still running it; it may still commit")]
+pub struct DaemonWritePending;
+
+impl DaemonWritePending {
+    /// Whether a daemon response is the `write_pending` answer. A bare 504
+    /// without the daemon's error envelope is not.
+    fn is_answer(status: u16, body: &str) -> bool {
+        status == ErrorCode::WritePending.http_status()
+            && serde_json::from_str::<serde_json::Value>(body)
+                .is_ok_and(|body| body["error"]["code"] == ErrorCode::WritePending.as_str())
     }
 }
 
@@ -3025,10 +3270,12 @@ impl DaemonClient {
                 "records": records,
                 "dangling_citation_policy": dangling_citation_policy.as_str(),
                 "persist_indexes": persist_indexes,
+                "wait_ms": u64::try_from(timeout.saturating_sub(WRITE_WAIT_MARGIN).as_millis())
+                    .unwrap_or(u64::MAX),
             },
         });
         let request = body;
-        let mut waited = Duration::ZERO;
+        let started = Instant::now();
         let mut attempt = 0;
         let (status, body) = loop {
             let (status, body) = self.request_with_rotation_retry(
@@ -3039,11 +3286,11 @@ impl DaemonClient {
                 true,
             )?;
             if let Some(busy) = DaemonBusy::from_response(status, &body)
-                && let Some(wait) = queue_full_wait(busy, attempt, waited, self.queue_full_budget)
+                && let Some(wait) =
+                    queue_full_wait(busy, attempt, started.elapsed(), self.queue_full_budget)
             {
                 // The daemon wrote nothing of this request: send it again.
                 thread::sleep(wait);
-                waited += wait;
                 attempt += 1;
                 continue;
             }
@@ -3055,6 +3302,9 @@ impl DaemonClient {
             }
             if let Some(busy) = DaemonBusy::from_response(status, &body) {
                 return Err(busy.into());
+            }
+            if DaemonWritePending::is_answer(status, &body) {
+                return Err(DaemonWritePending.into());
             }
             return Err(anyhow!("daemon ingest failed with HTTP {status}: {body}"));
         }
@@ -3458,16 +3708,27 @@ fn spawn_write_worker(
                 Ok(command) => command,
                 // The queue went quiet with a persist due: run it now.
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    persist.run(&sink);
+                    persist.run(&sink, &pressure.timings);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            if !command.ticket.start() {
+                // Its request gave up and said that nothing was written.
+                pressure.on_complete();
+                if persist.overdue(Instant::now()) {
+                    persist.run(&sink, &pressure.timings);
+                }
+                continue;
+            }
+            pressure
+                .timings
+                .record(WriteStage::QueueWait, command.ticket.queued_at.elapsed());
             // The worker persists the indexes itself, after it replies.
             let wants_persist = std::mem::replace(&mut command.persist_indexes, false);
             // A write that runs past a second holds the Sprite.
             let busy = crate::sprite_task::soon();
-            let result = apply_write(&command, &sink, &idempotency, &snapshots);
+            let result = apply_write(&command, &sink, &idempotency, &snapshots, &pressure.timings);
             // The write is visible before the generation moves, and the
             // generation moves before the writer hears back, so a client
             // never reads a snapshot older than its own write. A failed
@@ -3483,12 +3744,12 @@ fn spawn_write_worker(
             pressure.on_complete();
             let _ = command.response_tx.send(result);
             if persist.overdue(Instant::now()) {
-                persist.run(&sink);
+                persist.run(&sink, &pressure.timings);
             }
         }
         // A daemon that stops leaves its indexes persisted.
         if persist.is_due() {
-            persist.run(&sink);
+            persist.run(&sink, &pressure.timings);
         }
     })
 }
@@ -3542,12 +3803,14 @@ impl DeferredPersist {
     /// Persists the indexes under the read lock. A failure is logged and
     /// tried again at the next due point: every write it covers is already
     /// durable in the WAL.
-    fn run(&mut self, sink: &RwLock<EmbeddedAletheiaSink>) {
+    fn run(&mut self, sink: &RwLock<EmbeddedAletheiaSink>, timings: &WriteTimings) {
         let busy = crate::sprite_task::soon();
+        let clock = timings.time(WriteStage::IndexPersist);
         let outcome = sink_read(sink).and_then(|sink| {
             sink.persist_indexes()
                 .map_err(|error| ApiError::internal(error.to_string()))
         });
+        drop(clock);
         drop(busy);
         match outcome {
             Ok(()) => self.due_since = None,
@@ -3583,7 +3846,7 @@ fn recover_pending_write_pre_validation(
         let store = idempotency
             .lock()
             .map_err(|_| ApiError::internal("idempotency store lock poisoned"))?;
-        match store.entries.get(&command.idempotency_key) {
+        match store.get(&command.idempotency_key) {
             Some(IdempotencyEntry::Pending { record_ids, .. }) => record_ids.clone(),
             _ => return Ok(None),
         }
@@ -3638,7 +3901,9 @@ fn apply_write(
     sink: &Arc<RwLock<EmbeddedAletheiaSink>>,
     idempotency: &Arc<Mutex<IdempotencyStore>>,
     snapshots: &StoreSnapshots,
+    timings: &WriteTimings,
 ) -> WriteResult {
+    let validating = timings.time(WriteStage::Validate);
     validate_unique_recovery_keys(&command.records)?;
 
     // Consult the idempotency cache BEFORE running schema/evidence-link validation so that
@@ -3649,7 +3914,7 @@ fn apply_write(
         let store = idempotency
             .lock()
             .map_err(|_| ApiError::internal("idempotency store lock poisoned"))?;
-        if let Some(entry) = store.entries.get(&command.idempotency_key) {
+        if let Some(entry) = store.get(&command.idempotency_key) {
             if entry.payload_hash() != command.payload_hash {
                 return Err(ApiError::conflict(
                     "idempotency key reused with different payload",
@@ -3730,7 +3995,10 @@ fn apply_write(
         .map(|record| record.id().to_owned())
         .collect::<Vec<_>>();
 
+    drop(validating);
+
     if !is_pending {
+        let _receipt = timings.time(WriteStage::Receipt);
         let mut store = idempotency
             .lock()
             .map_err(|_| ApiError::internal("idempotency store lock poisoned"))?;
@@ -3762,6 +4030,7 @@ fn apply_write(
     }
 
     let report = {
+        let _ingest = timings.time(WriteStage::Ingest);
         let mut sink = sink
             .write()
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
@@ -3774,6 +4043,7 @@ fn apply_write(
         report
     };
     let response = DaemonIngestResponse::from_report(report, record_ids, false);
+    let _receipt = timings.time(WriteStage::Receipt);
     complete_idempotency_entry(
         &command.idempotency_key,
         &command.payload_hash,
@@ -4583,21 +4853,27 @@ fn validate_semantic_domain_records(
             if id.starts_with("semantic:v1:") || domain.as_deref() == Some("semantic"))
     };
     let store_records = if records.iter().any(is_semantic_node) {
-        snapshots.all_records(
+        let (_, stored) = snapshots.stored(
             Deadline::none(),
             || sink_read(sink),
             read_stored_records_for_write,
-        )?
+        )?;
+        Some(stored)
     } else {
-        Arc::new(Vec::new())
+        None
     };
+    // A drift edge is stored once, never copied per commit, so the stored
+    // records answer whether one exists.
+    let store_records = store_records
+        .as_deref()
+        .map_or(&[][..], StoredRecords::records);
 
     for record in records {
         match record {
             GraphRecord::Node { id, domain, .. }
                 if id.starts_with("semantic:v1:") || domain.as_deref() == Some("semantic") =>
             {
-                validate_semantic_drift_node(record, records, &store_records, sink)?;
+                validate_semantic_drift_node(record, records, store_records, sink)?;
             }
             GraphRecord::Edge {
                 id,
@@ -6023,8 +6299,9 @@ pub fn validate_agent_memory_record_for_cli(
         // shared contract — identical to the daemon HTTP write path — and skip
         // the generic checks (it never carries evidence links).
         if *kind == NodeKind::Retraction {
+            // Tombstones are stored once: no history rebuild needed.
             let persisted = sink
-                .read_all_records()
+                .read_all_records_physical()
                 .map_err(|error| anyhow!(error.to_string()))?;
             validate_retraction_node(record, records, &persisted)
                 .map_err(|message| anyhow!(message))?;
@@ -7273,7 +7550,8 @@ fn validate_superseded_rejection(
                 && user_context.outcome.as_deref() == Some("rejected")
         )
     }) || sink
-        .read_all_records()
+        // A promotion decision is stored once: no history rebuild needed.
+        .read_all_records_physical()
         .map_err(|error| ApiError::internal(error.to_string()))?
         .iter()
         .any(|record| {
@@ -7931,7 +8209,8 @@ fn resolve_evidence_target(
             ));
         }
         validate_evidence_target_domain(id, &link.target_domain)?;
-        let store_records = store.get()?;
+        // Every observation of the target, one per commit it is live at.
+        let store_records = store.get()?.at_every_commit(|record| record.id() == id);
         if let Some(commit) = &link.as_of_commit {
             let commit_found = store_records.iter().chain(batch.iter()).any(|record| {
                 if let GraphRecord::Node {
@@ -7986,7 +8265,10 @@ fn resolve_evidence_target(
             "evidence_links[].target_span (required for triple evidence target lookup to avoid ambiguity)",
         ));
     }
-    let store_records = store.get()?;
+    let store_records = store.get()?.at_every_commit(|record| {
+        matches!(record, GraphRecord::Node { repo_relative_path: Some(rp), span, .. }
+            if rp == path && *span == link.target_span)
+    });
     let found_id = store_records.iter().chain(batch.iter()).find_map(|record| {
         if let GraphRecord::Node {
             id,
@@ -8621,13 +8903,14 @@ fn validate_and_synthesize_evidence_edges(
         .iter()
         .any(needs_store_records)
         .then(|| {
-            snapshots.all_records(
+            snapshots.stored(
                 Deadline::none(),
                 || sink_read(sink),
                 read_stored_records_for_write,
             )
         })
-        .transpose()?;
+        .transpose()?
+        .map(|(_, stored)| stored);
     // Phase 1: validate and resolve all targets while holding the read lock.
     let resolved: Vec<ResolvedLink> = {
         let sink_guard = sink
@@ -8851,7 +9134,7 @@ fn validate_and_synthesize_evidence_edges(
                     // #331); validate it against the shared contract and skip
                     // the generic checks (it never carries evidence links).
                     if *kind == NodeKind::Retraction {
-                        validate_retraction_node(record, records, store.get()?)
+                        validate_retraction_node(record, records, store.get()?.records())
                             .map_err(ApiError::bad_request)?;
                         continue;
                     }
@@ -9541,21 +9824,14 @@ pub fn idempotency_file_path(data_dir: &Path) -> PathBuf {
     runtime_dir(data_dir).join(IDEMPOTENCY_FILE)
 }
 
-/// Reads and parses the idempotency file directly (never creating it).
+/// Reads the write receipts directly (never creating a file).
 ///
-/// Returns `Ok(None)` when the file does not exist.
+/// Returns `Ok(None)` when there are none.
 fn read_idempotency_file_direct(
     path: &Path,
 ) -> std::result::Result<Option<IdempotencyFile>, WriteReceiptRepairError> {
-    match fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str::<IdempotencyFile>(&contents)
-            .map(Some)
-            .map_err(|error| WriteReceiptRepairError::IdempotencyFileUnreadable(error.to_string())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(WriteReceiptRepairError::IdempotencyFileUnreadable(
-            error.to_string(),
-        )),
-    }
+    receipts::read(path)
+        .map_err(|error| WriteReceiptRepairError::IdempotencyFileUnreadable(format!("{error:#}")))
 }
 
 /// BLAKE3 hex of a receipt entry's canonical serialized bytes (internal only).
@@ -10137,7 +10413,7 @@ fn handle_status(state: &ServerState) -> HttpResponse {
         Err(_) => return HttpResponse::error(ApiError::internal("agents lock poisoned")),
     };
     let idempotency_store_size = match state.idempotency.lock() {
-        Ok(store) => store.entries.len(),
+        Ok(store) => store.len(),
         Err(_) => return HttpResponse::error(ApiError::internal("idempotency lock poisoned")),
     };
     HttpResponse::json(
@@ -10153,146 +10429,13 @@ fn handle_status(state: &ServerState) -> HttpResponse {
             "oldest_active_job": oldest_active_job,
             "error_counts": state.error_counters.snapshot_json(),
             "pressure": state.pressure.snapshot_json(),
+            "write_stages": state.pressure.timings.snapshot_json(),
             "store_generation": state.snapshots.generation(),
             "token_rotation": state.tokens.status_json(),
             "storage_mode": state.storage_mode.as_str(),
             "key_source": state.key_source.as_deref(),
         }),
     )
-}
-
-/// The write count of the store and the full reads kept under it.
-///
-/// A full read of the store walks every node under the store read lock,
-/// and the one write worker waits for that lock. A read of 140,000 records
-/// takes seconds, so readers that each read the store, and writes that each
-/// read it to check their evidence links, kept the writer waiting and
-/// filled the write queue (`queue_full`). A snapshot here is read once per
-/// write and shared, so the lock is held for a full read at most once
-/// between two writes, by whoever asks first.
-///
-/// The generation moves after each write is visible and before its writer
-/// hears back (`spawn_write_worker`). A snapshot read under the lock at
-/// generation `g` holds every write that `g` counts, and a client that saw
-/// its write succeed asks at a later generation, so it never gets a
-/// snapshot without that write.
-///
-/// Lock order: a snapshot slot, then the store lock. Never take a slot
-/// while holding the store lock: a reader that holds a slot waits for the
-/// store lock.
-#[derive(Default)]
-struct StoreSnapshots {
-    generation: AtomicU64,
-    /// [`EmbeddedAletheiaSink::read_all_records`].
-    all_records: Mutex<Option<(u64, Arc<Vec<GraphRecord>>)>>,
-    /// [`EmbeddedAletheiaSink::inspect_current_records`].
-    current: Mutex<Option<(u64, Arc<crate::adapters::InspectStoreReport>)>>,
-}
-
-impl StoreSnapshots {
-    /// The writes the write worker has finished since the daemon started.
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    /// The generation of the kept `read_all_records` snapshot, if any.
-    #[cfg(test)]
-    fn kept_all_records_at(&self) -> Option<u64> {
-        self.all_records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(at, _)| *at)
-    }
-
-    /// Counts one finished write. The write worker calls it once the write
-    /// is visible.
-    fn wrote(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Every record of the store, as `read_all_records` reads it.
-    ///
-    /// `read` returns the stored records (`read_all_records_physical`) under
-    /// the store lock. Rebuilding a delta-encoded `scan-history` ingest into
-    /// every commit's full state
-    /// ([`EmbeddedAletheiaSink::current_state_from_physical`]) is pure work
-    /// over those records and most of a full read over a history store, so
-    /// it runs after the store lock is released: the write worker does not
-    /// wait for it. The slot stays held, so callers at the same generation
-    /// still share one read.
-    fn all_records<'a>(
-        &self,
-        deadline: Deadline,
-        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
-        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<Vec<GraphRecord>, ApiError>,
-    ) -> std::result::Result<Arc<Vec<GraphRecord>>, ApiError> {
-        self.all_records_rebuilt_by(
-            deadline,
-            lock,
-            read,
-            EmbeddedAletheiaSink::current_state_from_physical,
-        )
-    }
-
-    /// [`Self::all_records`] with the rebuild step supplied by the caller, so
-    /// a test can observe the store lock while the rebuild runs.
-    fn all_records_rebuilt_by<'a>(
-        &self,
-        deadline: Deadline,
-        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
-        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<Vec<GraphRecord>, ApiError>,
-        rebuild: impl FnOnce(Vec<GraphRecord>) -> Vec<GraphRecord>,
-    ) -> std::result::Result<Arc<Vec<GraphRecord>>, ApiError> {
-        self.snapshot(&self.all_records, deadline, lock, read, rebuild)
-    }
-
-    /// The current view of the store, as `inspect_current_records` reads it.
-    fn current_records<'a>(
-        &self,
-        deadline: Deadline,
-        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
-        read: impl FnOnce(
-            &EmbeddedAletheiaSink,
-        ) -> std::result::Result<crate::adapters::InspectStoreReport, ApiError>,
-    ) -> std::result::Result<Arc<crate::adapters::InspectStoreReport>, ApiError> {
-        self.snapshot(&self.current, deadline, lock, read, std::convert::identity)
-    }
-
-    /// The kept snapshot of `slot` when no write landed since it was read,
-    /// else a new one read with `read` under the store lock from `lock` and
-    /// finished with `finish` after the store lock is released.
-    /// Callers that come during a read wait for it and share it, until
-    /// their `deadline`.
-    fn snapshot<'a, R, T>(
-        &self,
-        slot: &Mutex<Option<(u64, Arc<T>)>>,
-        deadline: Deadline,
-        lock: impl FnOnce() -> std::result::Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
-        read: impl FnOnce(&EmbeddedAletheiaSink) -> std::result::Result<R, ApiError>,
-        finish: impl FnOnce(R) -> T,
-    ) -> std::result::Result<Arc<T>, ApiError> {
-        let mut kept = deadline.lock(slot)?;
-        if let Some((at, snapshot)) = kept.as_ref()
-            && *at == self.generation()
-        {
-            return Ok(Arc::clone(snapshot));
-        }
-        // Let go of the old snapshot before the new one is read.
-        *kept = None;
-        let sink = lock()?;
-        // Read under the lock: every write this count names is visible.
-        let at = self.generation();
-        let raw = read(&sink)?;
-        drop(sink);
-        // Pure work over what was read: the store lock is already free.
-        let snapshot = Arc::new(finish(raw));
-        *kept = Some((at, Arc::clone(&snapshot)));
-        // The slot is held through the read on purpose: a caller that comes
-        // meanwhile waits for this read instead of making its own.
-        drop(kept);
-        Ok(snapshot)
-    }
 }
 
 /// When a caller of a snapshot stops waiting: the start of its query and
@@ -10348,23 +10491,19 @@ fn sink_read(
         .map_err(|_| ApiError::internal("embedded sink lock poisoned"))
 }
 
-/// A full store read on the write path, with its error as the write path
-/// reports it.
-fn read_records_for_write(
-    sink: &EmbeddedAletheiaSink,
-) -> std::result::Result<Vec<GraphRecord>, ApiError> {
-    sink.read_all_records()
-        .map_err(|error| ApiError::internal(error.to_string()))
-}
-
-/// The stored records for a [`StoreSnapshots::all_records`] fill on the
-/// write path, which the snapshot rebuilds into [`read_records_for_write`]'s
-/// answer after the store lock is released.
+/// The stored records for the write path, with a read error as the write
+/// path reports it.
 fn read_stored_records_for_write(
     sink: &EmbeddedAletheiaSink,
-) -> std::result::Result<Vec<GraphRecord>, ApiError> {
-    sink.read_all_records_physical()
-        .map_err(|error| ApiError::internal(error.to_string()))
+) -> std::result::Result<StoredRecords, ApiError> {
+    StoredRecords::read(sink).map_err(|error| ApiError::internal(error.to_string()))
+}
+
+/// The stored records for a query verb.
+fn read_stored_records_for_query(
+    sink: &EmbeddedAletheiaSink,
+) -> std::result::Result<StoredRecords, ApiError> {
+    StoredRecords::read(sink).map_err(adapter_read_error_to_api)
 }
 
 /// Whether validating `record` reads the store records: a node that cites
@@ -10390,15 +10529,12 @@ const fn needs_store_records(record: &GraphRecord) -> bool {
 /// the pass when it has one, else one read on first use.
 struct StoreRecordsOnce<'a> {
     sink: &'a EmbeddedAletheiaSink,
-    prefetched: Option<Arc<Vec<GraphRecord>>>,
-    read: std::cell::OnceCell<Vec<GraphRecord>>,
+    prefetched: Option<Arc<StoredRecords>>,
+    read: std::cell::OnceCell<StoredRecords>,
 }
 
 impl<'a> StoreRecordsOnce<'a> {
-    const fn new(
-        sink: &'a EmbeddedAletheiaSink,
-        prefetched: Option<Arc<Vec<GraphRecord>>>,
-    ) -> Self {
+    const fn new(sink: &'a EmbeddedAletheiaSink, prefetched: Option<Arc<StoredRecords>>) -> Self {
         Self {
             sink,
             prefetched,
@@ -10407,14 +10543,14 @@ impl<'a> StoreRecordsOnce<'a> {
     }
 
     /// The records, read on first use when none were fetched.
-    fn get(&self) -> WriteResult<&[GraphRecord]> {
+    fn get(&self) -> WriteResult<&StoredRecords> {
         if let Some(records) = &self.prefetched {
             return Ok(records);
         }
         if let Some(records) = self.read.get() {
             return Ok(records);
         }
-        let records = read_records_for_write(self.sink)?;
+        let records = read_stored_records_for_write(self.sink)?;
         Ok(self.read.get_or_init(|| records))
     }
 }
@@ -10617,6 +10753,7 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         Ok(policy) => policy,
         Err(response) => return response,
     };
+    let wait = payload.wait();
     match enqueue_write_with_persist(
         state,
         scoped_key,
@@ -10624,6 +10761,7 @@ fn handle_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse {
         &request_id,
         citation_policy,
         payload.persist_indexes.unwrap_or(true),
+        Some(wait),
     ) {
         Ok(response) => HttpResponse::success(Some(&request_id), 200, json!(response)),
         Err(error) => HttpResponse::error_with_id(&request_id, error),
@@ -10700,17 +10838,21 @@ fn verb_result_with_completeness(
     result
 }
 
-/// Loads all records from the embedded sink, respecting the read budget.
-/// Returns the records filtered to the given domain and the RFC3339 snapshot
-/// timestamp captured at read-lock acquisition time.
 type StoreTxBounds = Option<(DateTime<chrono::FixedOffset>, DateTime<chrono::FixedOffset>)>;
 
-fn load_all_records_for_verb(
+/// Loads every version of every record for a transaction-time query (issue
+/// #66), so a prior store view can be reconstructed.
+///
+/// Returns the records of `domain`, the RFC 3339 snapshot instant, the
+/// store-wide transaction bounds, and the repository index. The bounds and
+/// the index come from the *unfiltered* records: transaction-time diagnostics
+/// (`before_first_transaction`) stay store-wide and match the CLI `--graph`
+/// path even on a mixed-domain store.
+fn load_superseded_records_for_verb(
     state: &ServerState,
     started: Instant,
     budget: Option<Duration>,
     domain: &str,
-    include_superseded: bool,
 ) -> std::result::Result<
     (
         Vec<GraphRecord>,
@@ -10721,48 +10863,139 @@ fn load_all_records_for_verb(
     ApiError,
 > {
     let snapshot = rfc3339_now();
-    // Transaction-time queries (issue #66) need superseded non-temporal versions
-    // so a prior store view can be reconstructed; current-state verbs collapse to
-    // the latest version per stable ID, from the shared snapshot.
-    let records: Arc<Vec<GraphRecord>> = if include_superseded {
-        let sink = query_sink_read(state, started, budget)?;
-        let records = sink
-            .read_all_records_including_superseded()
-            .map_err(adapter_read_error_to_api)?;
-        drop(sink);
-        Arc::new(records)
-    } else {
-        state.snapshots.all_records(
-            Deadline::of_query(started, budget),
-            || query_sink_read(state, started, budget),
-            |sink| {
-                sink.read_all_records_physical()
-                    .map_err(adapter_read_error_to_api)
-            },
-        )?
-    };
+    let sink = query_sink_read(state, started, budget)?;
+    let mut records = sink
+        .read_all_records_including_superseded()
+        .map_err(adapter_read_error_to_api)?;
+    drop(sink);
     // Post-read check: the read itself may have overrun the deadline.
     check_query_budget(started, budget)?;
-    // Capture the store-wide transaction range from the *unfiltered* records
-    // before narrowing to the requested domain, so transaction-time diagnostics
-    // (`before_first_transaction`) stay store-wide and match the CLI `--graph`
-    // path even on mixed-domain stores. Only the tx path needs it.
-    let store_tx_bounds = if include_superseded {
-        graph_query::store_transaction_bounds(&records)
-    } else {
-        None
-    };
-    // Build the repository index from the *unfiltered* records so cross-domain
-    // rows (e.g. semantic drift markers attributed through codegraph topology)
-    // still resolve their owning repository (issue #67).
+    let store_tx_bounds = graph_query::store_transaction_bounds(&records);
     let repo_index = graph_query::RepositoryIndex::build(&records);
-    // Filter to the requested domain.
-    let records = records
-        .iter()
-        .filter(|r| record_id_matches_domain(r.id(), domain))
-        .cloned()
-        .collect();
+    records.retain(|record| record_id_matches_domain(record.id(), domain));
     Ok((records, snapshot, store_tx_bounds, repo_index))
+}
+
+/// The store at HEAD for a current-state verb, and the RFC 3339 instant of
+/// the snapshot.
+fn load_current_state(
+    state: &ServerState,
+    started: Instant,
+    budget: Option<Duration>,
+) -> std::result::Result<(Arc<CurrentState>, String), ApiError> {
+    let snapshot = rfc3339_now();
+    let current = state.snapshots.head(
+        Deadline::of_query(started, budget),
+        || query_sink_read(state, started, budget),
+        read_stored_records_for_query,
+    )?;
+    // Post-read check: the read itself may have overrun the deadline.
+    check_query_budget(started, budget)?;
+    Ok((current, snapshot))
+}
+
+/// The stored records for a verb about past commits, and the RFC 3339
+/// instant of the snapshot. The verb rebuilds the commits and records it
+/// needs from them.
+fn load_stored_records(
+    state: &ServerState,
+    started: Instant,
+    budget: Option<Duration>,
+) -> std::result::Result<(Arc<StoredRecords>, String), ApiError> {
+    let snapshot = rfc3339_now();
+    let (_, stored) = state.snapshots.stored(
+        Deadline::of_query(started, budget),
+        || query_sink_read(state, started, budget),
+        read_stored_records_for_query,
+    )?;
+    check_query_budget(started, budget)?;
+    Ok((stored, snapshot))
+}
+
+/// The commits an `at` / `as_of` pin needs rebuilt. A malformed instant
+/// needs none: the verb reports it.
+fn pinned_commits(
+    at: Option<&str>,
+    as_of: Option<&str>,
+) -> Option<crate::history_delta::CommitFilter> {
+    use crate::history_delta::{CommitFilter, unix_seconds};
+    match (at, as_of) {
+        // Every commit starts with an empty prefix.
+        (Some(""), _) => Some(CommitFilter::All),
+        (Some(prefix), _) => Some(CommitFilter::Pinned(vec![prefix.to_owned()])),
+        (None, Some(instant)) => Some(CommitFilter::AsOf(
+            unix_seconds(instant).unwrap_or(i64::MIN),
+        )),
+        (None, None) => None,
+    }
+}
+
+/// The kept read a verb with an optional pin answers from: the store at HEAD,
+/// or the pinned commits rebuilt from the stored records.
+enum VerbCorpus {
+    Current(Arc<CurrentState>),
+    Pinned(Arc<StoredRecords>, crate::history_delta::CommitFilter),
+}
+
+impl VerbCorpus {
+    /// The corpus for `pin` (every commit it needs; the store at HEAD when
+    /// `None`), and the RFC 3339 instant of the snapshot.
+    fn load(
+        state: &ServerState,
+        started: Instant,
+        budget: Option<Duration>,
+        pin: Option<crate::history_delta::CommitFilter>,
+    ) -> std::result::Result<(Self, String), ApiError> {
+        if let Some(commits) = pin {
+            let (stored, snapshot) = load_stored_records(state, started, budget)?;
+            return Ok((Self::Pinned(stored, commits), snapshot));
+        }
+        let (current, snapshot) = load_current_state(state, started, budget)?;
+        Ok((Self::Current(current), snapshot))
+    }
+
+    fn index(&self) -> &graph_query::RepositoryIndex {
+        self.stored().index()
+    }
+
+    fn stored(&self) -> &StoredRecords {
+        match self {
+            Self::Current(current) => current.stored(),
+            Self::Pinned(stored, _) => stored,
+        }
+    }
+
+    /// The state at HEAD plus the last version of deleted code, or the pinned
+    /// commits.
+    fn records(&self) -> Cow<'_, [GraphRecord]> {
+        match self {
+            Self::Current(current) => Cow::Borrowed(current.records()),
+            Self::Pinned(stored, commits) => stored.under(commits.clone()),
+        }
+    }
+
+    /// One HEAD version per live record, or the pinned commits.
+    fn anchored(&self) -> Cow<'_, [GraphRecord]> {
+        match self {
+            Self::Current(current) => current.anchored().1,
+            Self::Pinned(..) => self.records(),
+        }
+    }
+}
+
+/// The records of `domain`, borrowed when that is all of them.
+fn in_domain<'a>(records: Cow<'a, [GraphRecord]>, domain: &str) -> Cow<'a, [GraphRecord]> {
+    let keep = |record: &GraphRecord| record_id_matches_domain(record.id(), domain);
+    if records.iter().all(keep) {
+        return records;
+    }
+    match records {
+        Cow::Borrowed(records) => Cow::Owned(records.iter().filter(|r| keep(r)).cloned().collect()),
+        Cow::Owned(mut records) => {
+            records.retain(keep);
+            Cow::Owned(records)
+        }
+    }
 }
 
 // ── Repository scope for query verbs (issue #67) ─────────────────────────────
@@ -11318,25 +11551,42 @@ fn handle_verb_symbol_by_name(
         }
     }
 
-    let (records, snapshot, store_tx_bounds, repo_index) = match load_all_records_for_verb(
-        state,
-        started,
-        budget,
-        domain,
-        as_of_transaction_time.is_some(),
-    ) {
-        Ok(r) => r,
-        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    let all_history = match params.get("all_history") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return HttpResponse::error_with_id(
+                request_id,
+                ApiError::bad_request_field(
+                    "params.all_history must be a boolean",
+                    "params.all_history",
+                ),
+            );
+        }
     };
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
-        Ok(s) => s,
-        Err(e) => return HttpResponse::error_with_id(request_id, e),
-    };
+    if all_history && (as_of_valid_time.is_some() || as_of_transaction_time.is_some()) {
+        return HttpResponse::error_with_id(
+            request_id,
+            ApiError::bad_request_field(
+                "params.all_history cannot be combined with as_of: as_of answers for one instant",
+                "params.all_history",
+            ),
+        );
+    }
 
     // Transaction-time axis (issue #66): when present, dispatch to the shared
     // transaction-time query so the daemon and the CLI fixture produce the same
     // prior-view row set. Honours an optional valid-time axis simultaneously.
     if let Some(tx_as_of) = as_of_transaction_time {
+        let (records, snapshot, store_tx_bounds, repo_index) =
+            match load_superseded_records_for_verb(state, started, budget, domain) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error_with_id(request_id, e),
+            };
+        let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::error_with_id(request_id, e),
+        };
         return symbol_by_name_tx_response(
             request_id,
             &name,
@@ -11355,91 +11605,261 @@ fn handle_verb_symbol_by_name(
         );
     }
 
-    let mut result_records: Vec<serde_json::Value> = if let Some(as_of) = as_of_valid_time {
-        // The newest version of every same-named identity at or before the
-        // instant, each row carrying its repository identity: neither two
-        // repositories (issue #67) nor two distinct symbols in one
-        // repository (ADR 0007) are ever reduced to an implicit pick. A
-        // single-answer client applies `query::select_single_identity`.
-        match graph_query::symbols_as_of_valid_time_per_symbol(&records, &name, as_of) {
-            Ok(mut matches) => {
-                if let Some(repo) = selected_repo.as_deref() {
-                    matches.retain(|r| repo_index.owner_of(r.id()) == Some(repo));
-                }
-                // kind_filter only recognises "Symbol" in v1; anything else → empty.
-                // Apply limit: a budget cap of 0 means no results.
-                if kind_filter.as_deref().is_some_and(|kf| kf != "Symbol") {
-                    vec![]
-                } else {
-                    matches
-                        .into_iter()
-                        .filter_map(symbol_version_to_query_json)
-                        .take(limit)
-                        .collect()
-                }
-            }
-            Err(msg) => {
-                return HttpResponse::error_with_id(request_id, ApiError::bad_request(msg));
-            }
-        }
+    let query = SymbolByName {
+        name: &name,
+        // kind_filter only recognises "Symbol" in v1; anything else → empty.
+        kind_matches: kind_filter.as_deref().is_none_or(|kf| kf == "Symbol"),
+        domain,
+        limit,
+    };
+    let answer = if as_of_valid_time.is_some() || all_history {
+        load_stored_records(state, started, budget).and_then(|(stored, snapshot)| {
+            let repo = resolve_verb_repo_selector(params, stored.index())?;
+            let rows = match as_of_valid_time {
+                Some(as_of) => query.as_of(&stored, repo.as_deref(), as_of)?,
+                None => query.at_every_commit(&stored, repo.as_deref()),
+            };
+            let mode = if as_of_valid_time.is_some() {
+                graph_query::CorpusMode::CommitPinned
+            } else {
+                graph_query::CorpusMode::Union
+            };
+            Ok((rows, mode, snapshot))
+        })
     } else {
-        let deleted = tombstoned_ids_in(&records);
-        let mut results: Vec<(serde_json::Value, Option<usize>)> = records
+        load_current_state(state, started, budget).and_then(|(current, snapshot)| {
+            let repo = resolve_verb_repo_selector(params, current.index())?;
+            let (rows, mode) = query.current(&current, repo.as_deref());
+            Ok((rows, mode, snapshot))
+        })
+    };
+    let (rows, corpus_mode, snapshot) = match answer {
+        Ok(answer) => answer,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    // Enforce timeout after the in-memory filter/sort phase.
+    if let Err(e) = check_query_budget(started, budget) {
+        return HttpResponse::error_with_id(request_id, e);
+    }
+
+    let mut result = verb_success_result("symbol_by_name", &snapshot, &rows);
+    result["corpus_mode"] = json!(corpus_mode.as_str());
+    HttpResponse::success(Some(request_id), 200, result)
+}
+
+/// One `symbol_by_name` lookup, over whichever corpus the request asks for.
+struct SymbolByName<'a> {
+    name: &'a str,
+    kind_matches: bool,
+    domain: &'a str,
+    limit: usize,
+}
+
+impl SymbolByName<'_> {
+    fn wants(&self, record: &GraphRecord) -> bool {
+        self.kind_matches
+            && record_id_matches_domain(record.id(), self.domain)
+            && matches!(
+                record,
+                GraphRecord::Node { kind: NodeKind::Symbol, name: Some(name), .. }
+                    if name == self.name
+            )
+    }
+
+    /// The newest version of every same-named identity at or before the
+    /// instant, each row carrying its repository identity: neither two
+    /// repositories (issue #67) nor two distinct symbols in one repository
+    /// (ADR 0007) are ever reduced to an implicit pick. A single-answer client
+    /// applies `query::select_single_identity`.
+    fn as_of(
+        &self,
+        stored: &StoredRecords,
+        repo: Option<&str>,
+        as_of: &str,
+    ) -> std::result::Result<Vec<serde_json::Value>, ApiError> {
+        let index = stored.index();
+        let records = stored.at_every_commit(|record| self.wants(record));
+        let mut rows: Vec<serde_json::Value> =
+            graph_query::symbols_as_of_valid_time_per_symbol(&records, self.name, as_of)
+                .map_err(ApiError::bad_request)?
+                .into_iter()
+                .filter(|record| repo.is_none_or(|repo| index.owner_of(record.id()) == Some(repo)))
+                .filter_map(symbol_version_to_query_json)
+                .take(self.limit)
+                .collect();
+        attach_repository_fields(&mut rows, index);
+        Ok(rows)
+    }
+
+    /// One row per commit the symbol is live at (`params.all_history`).
+    fn at_every_commit(
+        &self,
+        stored: &StoredRecords,
+        repo: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        let index = stored.index();
+        let evicted = crate::repo_evict::active_eviction_tombstoned_ids(stored.records());
+        let records = stored.at_every_commit(|record| self.wants(record));
+        let mut rows = self.live_rows(
+            &records,
+            &tombstoned_ids_in(stored.records()),
+            &evicted,
+            index,
+            repo,
+        );
+        sort_and_truncate_symbol_results(&mut rows, self.limit);
+        let mut rows = rows.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
+        attach_repository_fields(&mut rows, index);
+        rows
+    }
+
+    /// The symbols of that name at HEAD, then those the current code no
+    /// longer has, each marked `status: "deleted"`: the rows of a plain
+    /// `eg query symbol`.
+    fn current(
+        &self,
+        current: &CurrentState,
+        repo: Option<&str>,
+    ) -> (Vec<serde_json::Value>, graph_query::CorpusMode) {
+        let index = current.index();
+        let (mode, anchored) = current.anchored();
+        let evicted = crate::repo_evict::active_eviction_tombstoned_ids(current.records());
+        let mut live = self.live_rows(
+            &anchored,
+            &tombstoned_ids_in(current.records()),
+            &evicted,
+            index,
+            repo,
+        );
+        // Sort first so that the limit truncates the tail, not an arbitrary
+        // prefix, and drops deleted rows before live ones.
+        sort_and_truncate_symbol_results(&mut live, self.limit);
+        let mut rows = live.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
+        attach_repository_fields(&mut rows, index);
+        let deleted = self.deleted_rows(current, &anchored, repo, mode);
+        rows.extend(deleted.into_iter().take(self.limit - rows.len()));
+        (rows, mode)
+    }
+
+    fn live_rows(
+        &self,
+        records: &[GraphRecord],
+        deleted: &BTreeSet<&str>,
+        evicted: &std::collections::HashSet<String>,
+        index: &graph_query::RepositoryIndex,
+        repo: Option<&str>,
+    ) -> Vec<(serde_json::Value, Option<usize>)> {
+        records
             .iter()
-            .filter(|r| match r {
+            .filter(|record| self.wants(record))
+            .filter(|record| match record {
+                // A `forget` or refresh tombstone retires the current-state
+                // record only; an evicted repository's snapshots go too
+                // (issue #472).
                 GraphRecord::Node {
                     id, temporal: None, ..
                 } => !deleted.contains(id.as_str()),
-                _ => true,
+                _ => !evicted.contains(record.id()),
             })
-            .filter_map(|r| {
-                let GraphRecord::Node {
-                    kind: NodeKind::Symbol,
-                    name: node_name,
-                    span,
-                    ..
-                } = r
-                else {
+            .filter(|record| repo.is_none_or(|repo| index.owner_of(record.id()) == Some(repo)))
+            .filter_map(|record| {
+                let GraphRecord::Node { span, .. } = record else {
                     return None;
                 };
-                if node_name.as_deref() != Some(name.as_str()) {
+                Some((
+                    symbol_node_to_query_json(record)?,
+                    span.map(|s| s.start_line),
+                ))
+            })
+            .collect()
+    }
+
+    fn deleted_rows(
+        &self,
+        current: &CurrentState,
+        anchored: &[GraphRecord],
+        repo: Option<&str>,
+        mode: graph_query::CorpusMode,
+    ) -> Vec<serde_json::Value> {
+        let index = current.index();
+        let live: BTreeSet<&str> = anchored
+            .iter()
+            .filter(|record| self.wants(record))
+            .map(GraphRecord::id)
+            .collect();
+        let deleted = graph_query::deleted_symbols_named(
+            current.records(),
+            current.stored().retired_nodes(),
+            self.name,
+            index,
+            matches!(mode, graph_query::CorpusMode::HeadAnchored),
+        );
+        let mut rows: Vec<(serde_json::Value, Option<usize>)> = deleted
+            .into_iter()
+            .filter(|symbol| self.wants(symbol.record) && !live.contains(symbol.record.id()))
+            .filter_map(|symbol| {
+                let id = symbol.record.id();
+                let mut row = symbol_node_to_query_json(symbol.record)?;
+                // A refresh retires the containment edges with the symbol, so
+                // its owner is found through its recorded parents (issue #585).
+                let owner = owner_through_retired_parents(current.stored(), id);
+                if repo.is_some() && owner != repo {
                     return None;
                 }
-                if kind_filter.as_deref().is_some_and(|kf| kf != "Symbol") {
-                    return None;
+                if let Some(owner) = owner {
+                    row["repository_id"] = json!(owner);
+                    if let Some(display) = index.display_of(owner) {
+                        row["repository"] = json!(display);
+                    }
                 }
-                if let Some(repo) = selected_repo.as_deref()
-                    && repo_index.owner_of(r.id()) != Some(repo)
-                {
-                    return None;
-                }
-                let json = symbol_node_to_query_json(r)?;
-                let line = span.map(|s| s.start_line);
-                Some((json, line))
+                row["status"] = json!("deleted");
+                row["deletion"] = json!(symbol.deletion);
+                let start_line = match symbol.record {
+                    GraphRecord::Node { span, .. } => span.map(|s| s.start_line),
+                    _ => None,
+                };
+                Some((row, start_line))
             })
             .collect();
-        // Sort first so that limit truncates the tail, not an arbitrary prefix.
-        results.sort_by(|(av, al), (bv, bl)| {
-            al.cmp(bl)
-                .then_with(|| av["record_id"].as_str().cmp(&bv["record_id"].as_str()))
-        });
-        results.truncate(limit);
-        // Enforce timeout after the in-memory filter/sort phase.
-        if let Err(e) = check_query_budget(started, budget) {
-            return HttpResponse::error_with_id(request_id, e);
-        }
-        results.into_iter().map(|(v, _)| v).collect()
-    };
-    attach_repository_fields(&mut result_records, &repo_index);
+        sort_and_truncate_symbol_results(&mut rows, self.limit);
+        rows.into_iter().map(|(row, _)| row).collect()
+    }
+}
 
-    HttpResponse::success(
-        Some(request_id),
-        200,
-        verb_success_result("symbol_by_name", &snapshot, &result_records),
-    )
+/// The repository that owns `record_id`, chasing the parents recorded for
+/// tombstoned records while the live topology has no owner.
+fn owner_through_retired_parents<'a>(
+    stored: &'a StoredRecords,
+    record_id: &str,
+) -> Option<&'a str> {
+    // Containment chains are short; the bound only guards a malformed cycle.
+    const MAX_PARENT_HOPS: usize = 64;
+    let mut anchor = record_id;
+    for _ in 0..=MAX_PARENT_HOPS {
+        if let Some(owner) = stored.index().owner_of(anchor) {
+            return Some(owner);
+        }
+        anchor = stored.retired_parents().get(anchor)?;
+    }
+    None
 }
 
 // ── Verb handler: symbol_at_commit ────────────────────────────────────────────
+
+/// Whether `repo` owns the node, or an endpoint of the edge.
+fn record_touches_repository(
+    record: &GraphRecord,
+    repo: &str,
+    index: &graph_query::RepositoryIndex,
+) -> bool {
+    match record {
+        GraphRecord::Node { id, .. } => index.owner_of(id) == Some(repo),
+        GraphRecord::Edge { source, target, .. } => {
+            index.owner_of(source) == Some(repo) || index.owner_of(target) == Some(repo)
+        }
+        GraphRecord::Tombstone { .. } => false,
+    }
+}
 
 fn handle_verb_symbol_at_commit(
     request_id: &str,
@@ -11466,33 +11886,28 @@ fn handle_verb_symbol_at_commit(
         }
     };
 
-    let (records, snapshot, _, repo_index) =
-        match load_all_records_for_verb(state, started, budget, domain, false) {
-            Ok(r) => r,
-            Err(e) => return HttpResponse::error_with_id(request_id, e),
-        };
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
+    let (stored, snapshot) = match load_stored_records(state, started, budget) {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    let repo_index = stored.index();
+    let selected_repo = match resolve_verb_repo_selector(params, repo_index) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
 
     // Check for ambiguous commit prefix. The scan is repository-scoped: a
     // prefix that collides only across the repository boundary is unambiguous
-    // within the selected repository (issue #67).
-    let matching_commits: BTreeSet<&str> = records
+    // within the selected repository (issue #67). Every commit has a stored
+    // record of its own (its `Commit` node), so the stored records name them all.
+    let matching_commits: BTreeSet<&str> = stored
+        .records()
         .iter()
+        .filter(|r| record_id_matches_domain(r.id(), domain))
         .filter(|r| {
-            let Some(repo) = selected_repo.as_deref() else {
-                return true;
-            };
-            match r {
-                GraphRecord::Node { id, .. } => repo_index.owner_of(id) == Some(repo),
-                GraphRecord::Edge { source, target, .. } => {
-                    repo_index.owner_of(source) == Some(repo)
-                        || repo_index.owner_of(target) == Some(repo)
-                }
-                GraphRecord::Tombstone { .. } => false,
-            }
+            selected_repo
+                .as_deref()
+                .is_none_or(|repo| record_touches_repository(r, repo, repo_index))
         })
         .filter_map(|r| match r {
             GraphRecord::Node {
@@ -11535,6 +11950,13 @@ fn handle_verb_symbol_at_commit(
     // ID, repository identity attached): neither two repositories sharing a
     // commit (issue #67) nor two same-named symbols in one repository
     // (ADR 0007) are reduced to an implicit pick.
+    let records = stored.at_every_commit(|record| {
+        record_id_matches_domain(record.id(), domain)
+            && matches!(
+                record,
+                GraphRecord::Node { kind: NodeKind::Symbol, name: Some(n), .. } if *n == name
+            )
+    });
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut result_records = graph_query::symbols_at_commit(&records, &name, &commit)
         .into_iter()
@@ -11549,7 +11971,12 @@ fn handle_verb_symbol_at_commit(
         .filter_map(symbol_version_to_query_json)
         .take(limit)
         .collect::<Vec<_>>();
-    attach_repository_fields(&mut result_records, &repo_index);
+    attach_repository_fields(&mut result_records, repo_index);
+
+    // The rebuild above can cross the deadline on a large history.
+    if let Err(e) = check_query_budget(started, budget) {
+        return HttpResponse::error_with_id(request_id, e);
+    }
 
     HttpResponse::success(
         Some(request_id),
@@ -11641,11 +12068,29 @@ fn handle_verb_resolve_record(
         }
     }
 
-    let (records, snapshot, _, _) =
-        match load_all_records_for_verb(state, started, budget, domain, false) {
-            Ok(r) => r,
-            Err(e) => return HttpResponse::error_with_id(request_id, e),
-        };
+    let (stored, snapshot) = match load_stored_records(state, started, budget) {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    // Every version of the cited record, and the tombstones.
+    let records = stored.at_every_commit(|record| {
+        record_id_matches_domain(record.id(), domain)
+            && (record.id() == record_id || matches!(record, GraphRecord::Tombstone { .. }))
+    });
+    // An `at` prefix is ambiguous across the store's commits, not only those
+    // the cited record is live at. Every commit has a stored record of its own.
+    if let Some(commit_prefix) = at {
+        let commits = stored
+            .records()
+            .iter()
+            .filter(|record| record_id_matches_domain(record.id(), domain));
+        if let Err(message) = resolve_core::unambiguous_commit_prefix(commits, commit_prefix) {
+            return HttpResponse::error_with_id(
+                request_id,
+                ApiError::new(ErrorCode::AmbiguousCommitPrefix, message),
+            );
+        }
+    }
     if let Err(e) = check_query_budget(started, budget) {
         return HttpResponse::error_with_id(request_id, e);
     }
@@ -11831,9 +12276,14 @@ fn file_defines_as_of(
 
 /// Returns true when a non-tombstoned `File` node for `path` exists in `records`
 /// (within the selected repository when a scope is supplied).
+///
+/// `records` is the anchored corpus of a current-state verb. At HEAD a file is
+/// stamped with the HEAD commit (`head_anchored`); in any other corpus a stamped
+/// file is a past snapshot, not a live one.
 fn live_file_node_exists(
     records: &[GraphRecord],
     path: &str,
+    head_anchored: bool,
     repo_index: &graph_query::RepositoryIndex,
     selected_repo: Option<&str>,
 ) -> bool {
@@ -11845,9 +12295,10 @@ fn live_file_node_exists(
                 id,
                 kind: NodeKind::File,
                 repo_relative_path: Some(p),
-                temporal: None,
+                temporal,
                 ..
             } if p == path
+                && (head_anchored || temporal.is_none())
                 && !deleted.contains(id.as_str())
                 && selected_repo.is_none_or(|repo| repo_index.owner_of(id) == Some(repo))
         )
@@ -11898,11 +12349,12 @@ fn file_node_exists_as_of(
 fn file_defines_current(
     records: &[GraphRecord],
     path: &str,
+    head_anchored: bool,
     limit: usize,
     repo_index: &graph_query::RepositoryIndex,
     selected_repo: Option<&str>,
 ) -> Vec<serde_json::Value> {
-    if !live_file_node_exists(records, path, repo_index, selected_repo) {
+    if !live_file_node_exists(records, path, head_anchored, repo_index, selected_repo) {
         return vec![];
     }
     let deleted = tombstoned_ids_in(records);
@@ -11953,6 +12405,43 @@ fn sort_and_truncate_symbol_results(
     results.truncate(limit);
 }
 
+/// The kept read a `file_defines` answer borrows from.
+enum FileDefinesSource {
+    Stored(Arc<StoredRecords>),
+    Current(Arc<CurrentState>),
+}
+
+impl FileDefinesSource {
+    /// The corpus and the records to list `path` from. A point in time needs
+    /// the path's files and symbols at every commit; the current listing
+    /// reads the store at HEAD.
+    fn corpus(&self, path: &str) -> (graph_query::CorpusMode, Cow<'_, [GraphRecord]>) {
+        match self {
+            Self::Stored(stored) => {
+                let records = stored.at_every_commit(|record| {
+                    matches!(
+                        record,
+                        GraphRecord::Node {
+                            kind: NodeKind::File | NodeKind::Symbol,
+                            repo_relative_path: Some(p),
+                            ..
+                        } if p == path
+                    )
+                });
+                (graph_query::CorpusMode::CommitPinned, Cow::Owned(records))
+            }
+            Self::Current(current) => current.anchored(),
+        }
+    }
+
+    fn index(&self) -> &graph_query::RepositoryIndex {
+        match self {
+            Self::Stored(stored) => stored.index(),
+            Self::Current(current) => current.index(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_verb_file_defines(
     request_id: &str,
@@ -11977,16 +12466,6 @@ fn handle_verb_file_defines(
         }
     };
 
-    let (records, snapshot, _, repo_index) =
-        match load_all_records_for_verb(state, started, budget, domain, false) {
-            Ok(r) => r,
-            Err(e) => return HttpResponse::error_with_id(request_id, e),
-        };
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
-        Ok(s) => s,
-        Err(e) => return HttpResponse::error_with_id(request_id, e),
-    };
-
     // When as_of_valid_time is set, keep the most-recent-per-symbol-name at or
     // before the given instant. Records without valid_time are excluded (they are
     // untimed current-state records, not part of any historical point-in-time view).
@@ -12002,14 +12481,33 @@ fn handle_verb_file_defines(
         },
         None => None,
     };
+    let source = if as_of_dt.is_some() {
+        load_stored_records(state, started, budget)
+            .map(|(stored, snapshot)| (FileDefinesSource::Stored(stored), snapshot))
+    } else {
+        load_current_state(state, started, budget)
+            .map(|(current, snapshot)| (FileDefinesSource::Current(current), snapshot))
+    };
+    let (source, snapshot) = match source {
+        Ok(source) => source,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    let repo_index = source.index();
+    let (corpus_mode, records) = source.corpus(&path);
+    let records = in_domain(records, domain);
+    let head_anchored = matches!(corpus_mode, graph_query::CorpusMode::HeadAnchored);
+    let selected_repo = match resolve_verb_repo_selector(params, repo_index) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
     let rows_for = |repo: Option<&str>, row_limit: usize| -> Vec<serde_json::Value> {
         as_of_dt.map_or_else(
-            || file_defines_current(&records, &path, row_limit, &repo_index, repo),
-            |dt| file_defines_as_of(&records, &path, dt, row_limit, &repo_index, repo),
+            || file_defines_current(&records, &path, head_anchored, row_limit, repo_index, repo),
+            |dt| file_defines_as_of(&records, &path, dt, row_limit, repo_index, repo),
         )
     };
     let mut result_records = rows_for(selected_repo.as_deref(), limit);
-    attach_repository_fields(&mut result_records, &repo_index);
+    attach_repository_fields(&mut result_records, repo_index);
 
     // A same-path match in another repository is excluded by the scope and
     // reported only through a diagnostic — never mixed into the rows and never
@@ -12046,6 +12544,7 @@ fn handle_verb_file_defines(
     }
 
     let mut result = verb_success_result("file_defines", &snapshot, &result_records);
+    result["corpus_mode"] = json!(corpus_mode.as_str());
     if !diagnostics.is_empty() {
         result["diagnostics"] = json!(diagnostics);
     }
@@ -12161,12 +12660,14 @@ fn handle_verb_locate(
     // agent observations and other pathless evidence would silently vanish
     // (the `Selector::ByPath` sidecar bug, issue #212, all over again). The
     // repository index is built over the whole graph, exactly like the CLI.
-    let (records, snapshot) = match load_cross_domain_records(state, started, budget) {
+    let pin = pinned_commits(at.as_deref(), as_of.as_deref());
+    let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
         Ok(r) => r,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
-    let index = graph_query::RepositoryIndex::build(&records);
-    let selected_repo = match resolve_verb_repo_selector(params, &index) {
+    let records = corpus.records();
+    let index = corpus.index();
+    let selected_repo = match resolve_verb_repo_selector(params, index) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
@@ -12182,7 +12683,7 @@ fn handle_verb_locate(
         line,
         at.as_deref(),
         as_of.as_deref(),
-        &index,
+        index,
         selected_repo.as_deref(),
         supersession,
     ) {
@@ -12317,12 +12818,14 @@ fn handle_verb_tests_for_symbol(
         );
     }
 
-    let (records, snapshot, _store_tx_bounds, repo_index) =
-        match load_all_records_for_verb(state, started, budget, domain, false) {
-            Ok(r) => r,
-            Err(e) => return HttpResponse::error_with_id(request_id, e),
-        };
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
+    let pin = pinned_commits(at.as_deref(), as_of.as_deref());
+    let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    let records = in_domain(corpus.records(), domain);
+    let repo_index = corpus.index();
+    let selected_repo = match resolve_verb_repo_selector(params, repo_index) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
@@ -12335,7 +12838,7 @@ fn handle_verb_tests_for_symbol(
     match covering_tests_response_value(
         &records,
         &handle,
-        &repo_index,
+        repo_index,
         selected_repo.as_deref(),
         max_depth,
         at.as_deref(),
@@ -12418,15 +12921,17 @@ fn handle_verb_drift_top_n(
     } else {
         domain
     };
-    let (mut records, snapshot, _, repo_index) =
-        match load_all_records_for_verb(state, started, budget, drift_domain, false) {
-            Ok(r) => r,
-            Err(e) => return HttpResponse::error_with_id(request_id, e),
-        };
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
+    // A drift marker is stored once, never copied per commit.
+    let (stored, snapshot) = match load_stored_records(state, started, budget) {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    let repo_index = stored.index();
+    let selected_repo = match resolve_verb_repo_selector(params, repo_index) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
+    let mut records = in_domain(Cow::Borrowed(stored.records()), drift_domain).into_owned();
 
     // When as_of_valid_time is set, exclude drift records whose valid_time
     // exceeds the given instant. Records without valid_time are current-state
@@ -12485,7 +12990,7 @@ fn handle_verb_drift_top_n(
         .into_iter()
         .filter_map(|r| drift_node_to_query_json(r, &records))
         .collect::<Vec<_>>();
-    attach_repository_fields(&mut result_records, &repo_index);
+    attach_repository_fields(&mut result_records, repo_index);
 
     // Enforce timeout after ranking/materialization CPU phase.
     if let Err(e) = check_query_budget(started, budget) {
@@ -12561,15 +13066,16 @@ fn handle_verb_clone_classes(
         );
     }
 
-    let (mut records, snapshot, _, repo_index) =
-        match load_all_records_for_verb(state, started, budget, domain, false) {
-            Ok(r) => r,
-            Err(e) => return HttpResponse::error_with_id(request_id, e),
-        };
-    let selected_repo = match resolve_verb_repo_selector(params, &repo_index) {
+    let pin = pinned_commits(None, as_of_valid_time);
+    let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+    let selected_repo = match resolve_verb_repo_selector(params, corpus.index()) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
+    let mut records = in_domain(corpus.anchored(), domain);
 
     // Valid-time point-in-time filter, same rule as `drift_top_n`: when the
     // caller pins `as_of.valid_time`, records newer than the instant are
@@ -12584,7 +13090,7 @@ fn handle_verb_clone_classes(
                 );
             }
         };
-        records.retain(|r| match r {
+        records.to_mut().retain(|r| match r {
             GraphRecord::Node {
                 temporal,
                 valid_time,
@@ -12950,7 +13456,11 @@ fn semantic_search_current(
     // can scope the result set. Selector validation precedes the
     // semantic-index checks so an unknown/ambiguous selector returns its
     // stable diagnostic even on a store ingested without `--embed`.
-    let all_records = sink.read_all_records().map_err(adapter_read_error_to_api)?;
+    // The stored records name every ID, edge and embedding identity; the copies
+    // a history rebuild adds change none of them.
+    let all_records = sink
+        .read_all_records_physical()
+        .map_err(adapter_read_error_to_api)?;
     let repo_index = graph_query::RepositoryIndex::build(&all_records);
     let selected_repo = resolve_verb_repo_selector(request.params, &repo_index)?;
 
@@ -13064,7 +13574,11 @@ fn semantic_search_as_of(
 
     // The whole record set AS OF the instant: repository attribution and the
     // recorded embedding-model identity are what the store held then.
-    let all_records = sink.read_all_records().map_err(adapter_read_error_to_api)?;
+    // The stored records name every ID, edge and embedding identity; the copies
+    // a history rebuild adds change none of them.
+    let all_records = sink
+        .read_all_records_physical()
+        .map_err(adapter_read_error_to_api)?;
     let repo_index = graph_query::RepositoryIndex::build(&all_records);
     let selected_repo = resolve_verb_repo_selector(request.params, &repo_index)?;
 
@@ -13241,31 +13755,6 @@ fn stamp_semantic_confidence_verdict(
 }
 
 // ── Verb handler: observations_for_symbol (issue #38) ────────────────────────
-
-/// Loads all records from every domain without any prefix filtering.
-///
-/// `observations_for_symbol` is a cross-domain query: it needs codegraph
-/// Symbol/File records AND `agent_memory` Observation records AND project Task
-/// records AND verification Evidence records in a single pass so that
-/// [`graph_query::symbol_context`] can traverse cross-domain edges.
-fn load_cross_domain_records(
-    state: &ServerState,
-    started: Instant,
-    budget: Option<Duration>,
-) -> std::result::Result<(Vec<GraphRecord>, String), ApiError> {
-    let snapshot = rfc3339_now();
-    let records = state.snapshots.all_records(
-        Deadline::of_query(started, budget),
-        || query_sink_read(state, started, budget),
-        |sink| {
-            sink.read_all_records_physical()
-                .map_err(adapter_read_error_to_api)
-        },
-    )?;
-    let records = Vec::clone(&records);
-    check_query_budget(started, budget)?;
-    Ok((records, snapshot))
-}
 
 /// Renders one `source_facts` row, carrying the derived `trust` class so the
 /// daemon and `eg query context` label rows identically (issue #114).
@@ -13615,7 +14104,8 @@ fn handle_verb_observations_for_symbol(
         }
     };
 
-    let (mut records, snapshot) = match load_cross_domain_records(state, started, budget) {
+    let pin = pinned_commits(None, as_of_valid_time);
+    let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
         Ok(r) => r,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
@@ -13624,7 +14114,8 @@ fn handle_verb_observations_for_symbol(
     // store BEFORE the as_of.valid_time filter below narrows the view — the
     // signal answers "does this store contain the domain", not "does the
     // point-in-time slice".
-    let store_coverage = graph_query::StoreCoverage::from_records(&records);
+    let store_coverage = graph_query::StoreCoverage::from_records(corpus.stored().records());
+    let mut records = corpus.anchored();
 
     // Apply as_of.valid_time: exclude records whose valid_time is after the cutoff.
     // Records with no valid_time are excluded from point-in-time queries (consistent
@@ -13670,7 +14161,7 @@ fn handle_verb_observations_for_symbol(
         // - Tombstones: drop — they have no valid_time so we cannot determine whether
         //   the deletion occurred before or after as_of_dt; retaining them would
         //   erroneously hide records that existed at the requested instant.
-        records.retain(|r| match r {
+        records.to_mut().retain(|r| match r {
             GraphRecord::Node {
                 temporal,
                 valid_time,
@@ -13779,14 +14270,16 @@ fn handle_verb_criteria_for_task(
         }
     };
 
-    let (mut records, snapshot) = match load_cross_domain_records(state, started, budget) {
+    let pin = pinned_commits(None, as_of_valid_time);
+    let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
         Ok(r) => r,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
 
     // Issue #196: store-level trust-domain presence, computed over the whole
     // store BEFORE the as_of.valid_time filter below narrows the view.
-    let store_coverage = graph_query::StoreCoverage::from_records(&records);
+    let store_coverage = graph_query::StoreCoverage::from_records(corpus.stored().records());
+    let mut records = corpus.records();
 
     if let Some(as_of) = as_of_valid_time {
         let as_of_dt = match chrono::DateTime::parse_from_rfc3339(as_of) {
@@ -13819,7 +14312,7 @@ fn handle_verb_criteria_for_task(
                 _ => None,
             })
             .collect();
-        records.retain(|r| match r {
+        records.to_mut().retain(|r| match r {
             GraphRecord::Node {
                 temporal,
                 valid_time,
@@ -14166,15 +14659,15 @@ fn handle_verb_agent_sessions_for_repo(
         }
     };
 
-    let (records, _snapshot) = match load_cross_domain_records(state, started, budget) {
+    let (current, _snapshot) = match load_current_state(state, started, budget) {
         Ok(loaded) => loaded,
         Err(error) => return HttpResponse::error_with_id(request_id, error),
     };
-
-    let index = graph_query::RepositoryIndex::build(&records);
+    let records = current.records();
+    let index = current.index();
     // Reuse the shared selector mapping so unknown/ambiguous selectors carry the
     // same stable codes (and candidate list) every other repo-scoped verb emits.
-    let repository_id = match resolve_verb_repo_selector(&json!({ "repo": selector }), &index) {
+    let repository_id = match resolve_verb_repo_selector(&json!({ "repo": selector }), index) {
         Ok(Some(id)) => id,
         Ok(None) => {
             return HttpResponse::error_with_id(request_id, ApiError::missing_field("params.repo"));
@@ -14209,7 +14702,7 @@ fn handle_verb_agent_sessions_for_repo(
     // core's `results_truncated` diagnostic then reports the cap that actually
     // applied.
     let effective_limit = limit.min(budget_max_results);
-    let digest = graph_query::sessions_for_repo(&records, &index, &repository_id, effective_limit);
+    let digest = graph_query::sessions_for_repo(records, index, &repository_id, effective_limit);
 
     // The digest traversal itself can cross the deadline on a large store, so
     // re-check AFTER computing it: a caller with a tight `budget.timeout_ms`
@@ -14898,6 +15391,7 @@ fn handle_agent_register(request: &HttpRequest, state: &ServerState) -> HttpResp
         records,
         &request_id,
         DanglingCitationPolicy::default(),
+        Some(DEFAULT_WRITE_WAIT),
     ) {
         Ok(response) => HttpResponse::success(
             Some(&request_id),
@@ -15057,7 +15551,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
 
     // Check persisted idempotency first to handle post-restart replays.
     let persisted = match state.idempotency.lock() {
-        Ok(store) => store.entries.get(&scoped_key).cloned(),
+        Ok(store) => store.get(&scoped_key).cloned(),
         Err(_) => {
             return HttpResponse::error_with_id(
                 &request_id,
@@ -15118,6 +15612,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
                         records_clone,
                         &request_id_thread,
                         DanglingCitationPolicy::default(),
+                        None,
                     );
                     match response {
                         Ok(report) => update_job(
@@ -15200,6 +15695,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
             payload.records,
             &request_id_for_thread,
             DanglingCitationPolicy::default(),
+            None,
         );
         match response {
             Ok(report) => update_job(
@@ -15259,7 +15755,11 @@ fn handle_checkpoint(state: &ServerState) -> HttpResponse {
     let Ok(sink) = state.sink.read() else {
         return HttpResponse::error(ApiError::internal("embedded sink lock poisoned"));
     };
-    match sink.persist_indexes() {
+    let persisted = {
+        let _persist = state.pressure.timings.time(WriteStage::IndexPersist);
+        sink.persist_indexes()
+    };
+    match persisted {
         Ok(()) => HttpResponse::success(None, 200, json!({ "status": "checkpointed" })),
         Err(error) => HttpResponse::error(ApiError::internal(error.to_string())),
     }
@@ -15271,6 +15771,7 @@ fn enqueue_write(
     records: Vec<GraphRecord>,
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
+    wait: Option<Duration>,
 ) -> WriteResult {
     enqueue_write_with_persist(
         state,
@@ -15279,11 +15780,18 @@ fn enqueue_write(
         request_id,
         dangling_citation_policy,
         true,
+        wait,
     )
 }
 
 /// Enqueues a write like [`enqueue_write`], and says whether the write
 /// persists the store indexes after it commits.
+///
+/// `wait` bounds the time from admission to the answer. When it ends, a
+/// write that the worker has not started is given up (`queue_full`, nothing
+/// written), and a write that runs is left to finish (`write_pending`).
+/// `None` waits for the result: for a background job, which no client
+/// waits on.
 fn enqueue_write_with_persist(
     state: &ServerState,
     idempotency_key: String,
@@ -15291,29 +15799,52 @@ fn enqueue_write_with_persist(
     request_id: &str,
     dangling_citation_policy: DanglingCitationPolicy,
     persist_indexes: bool,
+    wait: Option<Duration>,
 ) -> WriteResult {
     let payload_hash =
         records_hash(&records).map_err(|error| ApiError::internal(error.to_string()))?;
     let (response_tx, response_rx) = mpsc::channel();
+    let ticket = Arc::new(WriteTicket::new());
     let command = WriteCommand {
         idempotency_key,
         payload_hash,
         records,
         dangling_citation_policy,
         persist_indexes,
+        ticket: Arc::clone(&ticket),
         response_tx,
     };
-    // Count the in-flight write before the worker can observe it, so the
-    // worker's matching `on_complete` can never underflow the depth counter.
-    state.pressure.on_enqueue();
-    match state.write_tx.try_send(command) {
-        Ok(()) => response_rx.recv().map_err(|_| {
-            ApiError::internal(format!("write worker dropped request {request_id}"))
-        })?,
+    let sent = state.pressure.admit(|| state.write_tx.try_send(command));
+    match sent {
+        Ok(()) => {
+            let answer = wait.map_or_else(
+                || {
+                    response_rx
+                        .recv()
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                },
+                |wait| response_rx.recv_timeout(wait),
+            );
+            match answer {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) if ticket.expire() => {
+                    // The command keeps its queue slot until the worker
+                    // drops it, so the depth is not rolled back here.
+                    state.pressure.on_reject("records/ingest", request_id);
+                    state.error_counters.record_overload();
+                    Err(ApiError::expired_in_queue())
+                }
+                // The write may have finished as the wait ended.
+                Err(mpsc::RecvTimeoutError::Timeout) => response_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Err(ApiError::write_pending())),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(ApiError::internal(format!(
+                    "write worker dropped request {request_id}"
+                ))),
+            }
+        }
         Err(mpsc::TrySendError::Full(_)) => {
-            state
-                .pressure
-                .on_reject_after_rollback("records/ingest", request_id);
+            state.pressure.on_reject("records/ingest", request_id);
             // Count the retryable-overload rejection here (issue #61), the single
             // admission reject site, so both foreground ingest and background
             // job-path rejections are tallied exactly once. The `handle_request`
@@ -15323,7 +15854,6 @@ fn enqueue_write_with_persist(
             Err(ApiError::overloaded())
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
-            state.pressure.rollback_enqueue();
             Err(ApiError::internal("write worker disconnected"))
         }
     }
@@ -15602,6 +16132,8 @@ const fn status_text(status: u16) -> &'static str {
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Unknown",
     }
 }
@@ -16401,8 +16933,8 @@ mod busy_tests {
     use std::time::Duration;
 
     use super::{
-        ApiError, BusyCode, DaemonBusy, HttpResponse, QUEUE_FULL_MAX_WAIT, QUEUE_FULL_RETRY_BUDGET,
-        queue_full_wait,
+        ApiError, BusyCode, DaemonBusy, DaemonWritePending, HttpResponse, QUEUE_FULL_MAX_WAIT,
+        QUEUE_FULL_RETRY_BUDGET, queue_full_wait,
     };
 
     const FULL: DaemonBusy = DaemonBusy {
@@ -16412,6 +16944,15 @@ mod busy_tests {
 
     /// A full queue is waited out: the daemon's wait first, then double,
     /// up to the longest single wait.
+    #[test]
+    fn only_the_daemon_envelope_reads_as_a_pending_write() {
+        let sent = HttpResponse::error(ApiError::write_pending());
+        let body = sent.body.to_string();
+        assert!(DaemonWritePending::is_answer(sent.status, &body), "{body}");
+        assert!(!DaemonWritePending::is_answer(504, "gateway timeout"));
+        assert!(!DaemonWritePending::is_answer(500, &body));
+    }
+
     #[test]
     fn a_full_queue_waits_longer_each_time() {
         let wait =
@@ -17231,16 +17772,16 @@ mod tests {
             inserted: 1,
             unchanged: 0,
         };
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::from([(
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::from([(
                 "committed-key".to_owned(),
                 IdempotencyEntry::Committed {
                     payload_hash: payload_hash.clone(),
                     response: cached_response,
                 },
             )]),
-        }));
+        )));
         let (response_tx, response_rx) = mpsc::channel();
         let command = WriteCommand {
             idempotency_key: "committed-key".to_owned(),
@@ -17248,11 +17789,18 @@ mod tests {
             records: vec![record],
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         };
 
-        let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
-            .map_err(|error| anyhow!(error.message))?;
+        let response = apply_write(
+            &command,
+            &sink,
+            &idempotency,
+            &StoreSnapshots::default(),
+            &WriteTimings::default(),
+        )
+        .map_err(|error| anyhow!(error.message))?;
 
         assert_eq!(response.succeeded, 1);
         assert!(response.idempotent);
@@ -17281,10 +17829,10 @@ mod tests {
             .map_err(|error| anyhow!(error.to_string()))?;
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17391,10 +17939,10 @@ mod tests {
 
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17519,10 +18067,10 @@ mod tests {
 
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17649,10 +18197,10 @@ mod tests {
 
         let sink = Arc::new(RwLock::new(raw_sink));
         let (write_tx, _write_rx) = mpsc::sync_channel(1);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp.path()),
@@ -17814,10 +18362,10 @@ mod tests {
         let sink = Arc::new(RwLock::new(
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?,
         ));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let record = GraphRecord::node(
             "codegraph:v3:cross-key-current-node".to_owned(),
             NodeKind::Repository,
@@ -17835,10 +18383,17 @@ mod tests {
                 records: vec![record.clone()],
                 dangling_citation_policy: DanglingCitationPolicy::default(),
                 persist_indexes: true,
+                ticket: Arc::new(WriteTicket::new()),
                 response_tx,
             };
-            let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
-                .map_err(|error| anyhow!(error.message))?;
+            let response = apply_write(
+                &command,
+                &sink,
+                &idempotency,
+                &StoreSnapshots::default(),
+                &WriteTimings::default(),
+            )
+            .map_err(|error| anyhow!(error.message))?;
             assert_eq!(response.succeeded, 1);
             drop(response_rx);
         }
@@ -17862,10 +18417,10 @@ mod tests {
         let sink = Arc::new(RwLock::new(
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?,
         ));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let file_id = "codegraph:v3:cross-key-edge-file".to_owned();
         let symbol_id = "codegraph:v3:cross-key-edge-symbol".to_owned();
         let edge = GraphRecord::edge(
@@ -17903,10 +18458,17 @@ mod tests {
                 records: records.clone(),
                 dangling_citation_policy: DanglingCitationPolicy::default(),
                 persist_indexes: true,
+                ticket: Arc::new(WriteTicket::new()),
                 response_tx,
             };
-            let response = apply_write(&command, &sink, &idempotency, &StoreSnapshots::default())
-                .map_err(|error| anyhow!(error.message))?;
+            let response = apply_write(
+                &command,
+                &sink,
+                &idempotency,
+                &StoreSnapshots::default(),
+                &WriteTimings::default(),
+            )
+            .map_err(|error| anyhow!(error.message))?;
             assert_eq!(response.succeeded, 3);
             drop(response_rx);
         }
@@ -17934,10 +18496,10 @@ mod tests {
             EmbeddedAletheiaSink::open(temp).map_err(|error| anyhow!(error.to_string()))?,
         ));
         let (write_tx, write_rx) = mpsc::sync_channel(capacity);
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let state = ServerState {
             tokens: Arc::new(TokenRotationState::new("test-token".to_owned(), None)),
             store_identity: store_identity_text(temp),
@@ -17981,6 +18543,7 @@ mod tests {
             records: Vec::new(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         }
     }
@@ -18047,7 +18610,8 @@ mod tests {
         tracker.on_complete();
         tracker.on_complete();
         // C's rejection is now recorded (rolling back its speculative count).
-        tracker.on_reject_after_rollback("records/ingest", "req-late");
+        tracker.rollback_enqueue();
+        tracker.on_reject("records/ingest", "req-late");
 
         assert_eq!(
             tracker.state(),
@@ -18145,6 +18709,7 @@ mod tests {
             vec![record],
             "req-overload",
             DanglingCitationPolicy::default(),
+            None,
         )
         .expect_err("overloaded write must be rejected");
         assert_eq!(rejection.code, ErrorCode::QueueFull);
@@ -18314,6 +18879,7 @@ mod tests {
             Vec::new(),
             "req-oflow",
             DanglingCitationPolicy::default(),
+            None,
         )
         .expect_err("overloaded write must be rejected");
         assert_eq!(rejection.code, ErrorCode::QueueFull);
@@ -18421,6 +18987,7 @@ mod tests {
             "storage_mode",
             "store_generation",
             "token_rotation",
+            "write_stages",
         ];
         let actual: Vec<String> = keys.iter().map(|k| (*k).clone()).collect();
         assert!(body["store_generation"].is_u64(), "a count");
@@ -18461,6 +19028,211 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_write_ticket_settles_once() {
+        let worker_first = WriteTicket::new();
+        assert!(worker_first.start());
+        assert!(!worker_first.expire(), "a started write cannot be given up");
+        assert!(!worker_first.start());
+
+        let request_first = WriteTicket::new();
+        assert!(request_first.expire());
+        assert!(!request_first.start(), "a write given up never runs");
+        assert!(!request_first.expire());
+    }
+
+    #[test]
+    fn a_write_wait_ends_before_the_client_gives_up() {
+        let wait = |wait_ms: serde_json::Value| {
+            serde_json::from_value::<IngestPayload>(json!({"records": [], "wait_ms": wait_ms}))
+                .expect("payload")
+                .wait()
+        };
+        assert_eq!(wait(serde_json::Value::Null), DEFAULT_WRITE_WAIT);
+        assert_eq!(wait(json!(1_500)), Duration::from_millis(1_500));
+        assert_eq!(wait(json!(u64::MAX)), MAX_WRITE_WAIT);
+        assert!(DEFAULT_WRITE_WAIT < CLIENT_OPERATION_TIMEOUT);
+        assert!(MAX_WRITE_WAIT < CLIENT_LONG_OPERATION_TIMEOUT);
+    }
+
+    /// Issue #639: a write that waits past its deadline before the worker
+    /// takes it answers `queue_full`, and the worker never writes it.
+    #[test]
+    fn a_write_that_expires_in_the_queue_is_never_written() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, write_tx, write_rx) = build_pressure_test_state(temp.path(), 4)?;
+        // No worker runs yet, so the write cannot start.
+        let refused = enqueue_write(
+            &state,
+            "expired".to_owned(),
+            vec![rotation_probe_record("codegraph:v3:expired")],
+            "req-expired",
+            DanglingCitationPolicy::default(),
+            Some(Duration::ZERO),
+        )
+        .expect_err("the wait ends");
+        assert_eq!(refused.code, ErrorCode::QueueFull);
+        assert_eq!(refused.status, 429);
+        assert!(refused.retry_after_ms.is_some());
+        assert_eq!(
+            state.error_counters.snapshot_json()["retryable_overload"],
+            1
+        );
+        let pressure = state.pressure.snapshot_json();
+        assert_eq!(pressure["total_rejections"], 1);
+        assert_eq!(pressure["queue_depth"], 1, "the slot is held until drained");
+
+        let worker = spawn_write_worker(
+            write_rx,
+            Arc::clone(&state.sink),
+            Arc::clone(&state.idempotency),
+            Arc::clone(&state.pressure),
+            Arc::clone(&state.snapshots),
+        );
+        // The same request sent again is the first that is written.
+        let written = enqueue_write(
+            &state,
+            "expired".to_owned(),
+            vec![rotation_probe_record("codegraph:v3:expired")],
+            "req-again",
+            DanglingCitationPolicy::default(),
+            None,
+        )
+        .map_err(|error| anyhow!(error.message))?;
+        assert!(!written.idempotent, "the expired write wrote nothing");
+        assert_eq!(written.inserted, 1);
+        assert_eq!(state.snapshots.generation(), 1, "one write ran, not two");
+        assert_eq!(state.pressure.snapshot_json()["queue_depth"], 0);
+
+        drop(write_tx);
+        drop(state);
+        worker.join().expect("the worker stops");
+        Ok(())
+    }
+
+    /// Issue #639: a write that already runs when its wait ends answers
+    /// `write_pending`, commits, and gives its result to the same request
+    /// sent again.
+    #[test]
+    fn a_write_that_outlives_its_wait_answers_pending_and_commits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (state, write_tx, write_rx) = build_pressure_test_state(temp.path(), 4)?;
+        let worker = spawn_write_worker(
+            write_rx,
+            Arc::clone(&state.sink),
+            Arc::clone(&state.idempotency),
+            Arc::clone(&state.pressure),
+            Arc::clone(&state.snapshots),
+        );
+        let records = vec![rotation_probe_record("codegraph:v3:pending")];
+        let enqueue = |request_id: &str, wait| {
+            enqueue_write(
+                &state,
+                "pending".to_owned(),
+                records.clone(),
+                request_id,
+                DanglingCitationPolicy::default(),
+                wait,
+            )
+        };
+        let pending = thread::scope(|scope| {
+            // A held store lock keeps the write running. The request ends
+            // its wait only after the worker has taken the write.
+            let reader = state.sink.read().expect("the store lock");
+            let request = scope.spawn(|| enqueue("req-1", Some(Duration::from_secs(2))));
+            let answer = request.join().expect("the request ends");
+            drop(reader);
+            answer
+        })
+        .expect_err("the write still runs");
+        assert_eq!(pending.code, ErrorCode::WritePending);
+        assert_eq!(pending.status, 504);
+        assert!(pending.retry_after_ms.is_some());
+
+        let again = enqueue("req-2", None).map_err(|error| anyhow!(error.message))?;
+        assert!(again.idempotent, "the pending write committed: {again:?}");
+        assert_eq!(
+            state.error_counters.snapshot_json()["retryable_overload"],
+            0
+        );
+
+        // Each stage of the write that ran is timed.
+        let stages = state.pressure.timings.snapshot_json();
+        for stage in ["queue_wait", "validate", "receipt", "ingest"] {
+            assert!(
+                stages[stage]["count"].as_u64() > Some(0),
+                "{stage}: {stages}"
+            );
+        }
+        assert!(
+            stages["ingest"]["max_ms"].as_u64() > Some(1_000),
+            "the wait for the store lock counts as ingest: {stages}"
+        );
+        drop(write_tx);
+        drop(state);
+        worker.join().expect("the worker stops");
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_names_the_oldest_pending_write() {
+        let tracker = PressureTracker::new(4);
+        assert!(tracker.snapshot_json()["oldest_pending"].is_null());
+        tracker.on_enqueue();
+        tracker.on_enqueue();
+        *tracker.admitted_at() = VecDeque::from([1_000, 2_000]);
+        let oldest = |tracker: &PressureTracker| {
+            tracker.snapshot_json()["oldest_pending"]["start_time_unix_ms"].clone()
+        };
+        assert_eq!(oldest(&tracker), 1_000);
+        // A write that was not admitted leaves the oldest one in place.
+        tracker.on_enqueue();
+        tracker.rollback_enqueue();
+        tracker.on_reject("records/ingest", "req");
+        assert_eq!(oldest(&tracker), 1_000);
+        tracker.on_complete();
+        assert_eq!(oldest(&tracker), 2_000);
+        assert!(tracker.snapshot_json()["oldest_pending"]["age_ms"].is_u64());
+        tracker.on_complete();
+        assert!(tracker.snapshot_json()["oldest_pending"].is_null());
+    }
+
+    #[test]
+    fn pending_writes_keep_the_queue_order_under_contention() {
+        let tracker = PressureTracker::new(8);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let next = AtomicU64::new(0);
+        let refused = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let sent = tracker.admit(|| {
+                        // Names the write and its entry with one number.
+                        let number = next.fetch_add(1, Ordering::SeqCst);
+                        *tracker.admitted_at().back_mut().expect("its entry") = number;
+                        tx.try_send(number)
+                    });
+                    if sent.is_err() {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(refused.load(Ordering::SeqCst), 8);
+        let queued: Vec<u64> = rx.try_iter().collect();
+        assert_eq!(Vec::from(tracker.admitted_at().clone()), queued);
+    }
+
+    #[test]
+    fn connection_slots_stop_at_the_cap_and_come_back() {
+        let slots = ConnectionSlots::new(2);
+        let first = slots.take().expect("a free slot");
+        let _second = slots.take().expect("a free slot");
+        assert!(slots.take().is_none(), "the cap holds");
+        drop(first);
+        assert!(slots.take().is_some(), "a closed connection frees its slot");
+    }
+
     /// AC1 composition: the new job/error fields coexist with the #45 pressure
     /// block. After a real overload rejection the status body simultaneously
     /// exposes non-zero pressure rejections, retry guidance, the incremented
@@ -18484,6 +19256,7 @@ mod tests {
             Vec::new(),
             "req-compose",
             DanglingCitationPolicy::default(),
+            None,
         )
         .expect_err("overloaded write must be rejected");
 
@@ -18602,6 +19375,7 @@ mod tests {
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         })
     }
@@ -18656,7 +19430,7 @@ mod tests {
         let (_temp, sink) = empty_daemon_sink()?;
         let mut persist = DeferredPersist::default();
         persist.mark(Instant::now());
-        persist.run(&sink);
+        persist.run(&sink, &WriteTimings::default());
         assert!(!persist.is_due());
         Ok(())
     }
@@ -18673,45 +19447,44 @@ mod tests {
             read_stored_records_for_write(sink)
         };
         let first = snapshots
-            .all_records(Deadline::none(), || sink_read(&sink), read)
+            .stored(Deadline::none(), || sink_read(&sink), read)
             .map_err(|error| anyhow!(error.message))?;
         let second = snapshots
-            .all_records(Deadline::none(), || sink_read(&sink), read)
+            .stored(Deadline::none(), || sink_read(&sink), read)
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(reads.get(), 1, "no write in between: one read");
-        assert!(Arc::ptr_eq(&first, &second), "one shared snapshot");
+        assert!(Arc::ptr_eq(&first.1, &second.1), "one shared snapshot");
         snapshots.wrote();
         snapshots
-            .all_records(Deadline::none(), || sink_read(&sink), read)
+            .stored(Deadline::none(), || sink_read(&sink), read)
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(reads.get(), 2, "a write in between: a fresh read");
-        assert_eq!(snapshots.kept_all_records_at(), Some(1));
+        assert_eq!(snapshots.kept_stored_at(), Some(1));
         Ok(())
     }
 
-    /// The history rebuild of a full read runs with the store lock free, so
-    /// the write worker does not wait for it. Before, the whole
-    /// `read_all_records` ran under the store lock.
+    /// The head view is built with the store lock free, so the write worker
+    /// does not wait for it.
     #[test]
-    fn a_store_snapshot_rebuilds_history_after_releasing_the_store_lock() -> Result<()> {
+    fn the_head_view_is_built_after_releasing_the_store_lock() -> Result<()> {
         let (_temp, sink) = empty_daemon_sink()?;
         let snapshots = StoreSnapshots::default();
         let mut writer_admitted = None;
         snapshots
-            .all_records_rebuilt_by(
+            .head_built_by(
                 Deadline::none(),
                 || sink_read(&sink),
                 read_stored_records_for_write,
-                |physical| {
+                |stored| {
                     writer_admitted = Some(sink.try_write().is_ok());
-                    physical
+                    CurrentState::of(stored)
                 },
             )
             .map_err(|error| anyhow!(error.message))?;
         assert_eq!(
             writer_admitted,
             Some(true),
-            "the rebuild must run after the store read guard is released"
+            "the build must run after the store read guard is released"
         );
         Ok(())
     }
@@ -18798,33 +19571,109 @@ mod tests {
         Ok((temp, raw_sink, expected))
     }
 
-    /// A write-path validation read with no snapshot fetched reads the
-    /// rebuilt history, as `read_all_records` does, not the stored deltas:
-    /// a citation of an unchanged symbol at an inherited commit resolves
-    /// only against the rebuilt copies.
+    /// The stored records of [`history_ingest_sink`], as the daemon keeps them.
+    fn history_ingest_records() -> Result<(tempfile::TempDir, StoredRecords, Vec<GraphRecord>)> {
+        let (temp, sink, expected) = history_ingest_sink()?;
+        let stored =
+            read_stored_records_for_write(&sink).map_err(|error| anyhow!(error.message))?;
+        Ok((temp, stored, expected))
+    }
+
+    /// Rebuilding some records from the stored deltas gives exactly those
+    /// records of `read_all_records`, in the same order.
     #[test]
-    fn a_validation_read_without_a_snapshot_rebuilds_history() -> Result<()> {
-        let (_temp, sink, expected) = history_ingest_sink()?;
-        let records = StoreRecordsOnce::new(&sink, None);
-        let read = records.get().map_err(|error| anyhow!(error.message))?;
-        assert_eq!(read, expected.as_slice());
+    fn a_partial_rebuild_is_the_matching_part_of_a_full_read() -> Result<()> {
+        let (_temp, stored, expected) = history_ingest_records()?;
+        let ids: BTreeSet<&str> = expected.iter().map(GraphRecord::id).collect();
+        for wanted_id in ids {
+            let got = stored.at_every_commit(|record| record.id() == wanted_id);
+            let want: Vec<GraphRecord> = expected
+                .iter()
+                .filter(|record| record.id() == wanted_id)
+                .cloned()
+                .collect();
+            assert_eq!(got, want, "{wanted_id}");
+        }
+        assert_eq!(stored.at_every_commit(|_| true), expected);
         Ok(())
     }
 
-    /// Over a delta-encoded `scan-history` ingest, a snapshot is exactly
-    /// what `read_all_records` returns.
+    /// The repository index of the stored records is the index of the fully
+    /// rebuilt history.
     #[test]
-    fn a_store_snapshot_answers_read_all_records_over_a_history_ingest() -> Result<()> {
-        let (_temp, raw_sink, expected) = history_ingest_sink()?;
-        let sink = Arc::new(RwLock::new(raw_sink));
-        let snapshot = StoreSnapshots::default()
-            .all_records(
-                Deadline::none(),
-                || sink_read(&sink),
-                read_stored_records_for_write,
-            )
+    fn the_stored_records_give_the_same_repository_index() -> Result<()> {
+        let (_temp, stored, expected) = history_ingest_records()?;
+        let full = graph_query::RepositoryIndex::build(&expected);
+        assert_eq!(format!("{:?}", stored.index()), format!("{full:?}"));
+        Ok(())
+    }
+
+    /// The state kept for current-state verbs holds each live record once,
+    /// not once per commit, and still has the deleted symbol.
+    #[test]
+    fn the_kept_head_state_does_not_grow_with_commits() -> Result<()> {
+        let (_temp, stored, expected) = history_ingest_records()?;
+        let current = CurrentState::of(Arc::new(stored));
+        let versions = |records: &[GraphRecord], wanted: &str| {
+            records
+                .iter()
+                .filter(|record| {
+                    matches!(record, GraphRecord::Node { kind: NodeKind::Symbol, name: Some(name), .. }
+                        if name == wanted)
+                })
+                .count()
+        };
+        assert_eq!(versions(&expected, "keep"), 3, "one copy per commit");
+        assert_eq!(versions(current.records(), "keep"), 1);
+        assert_eq!(versions(current.records(), "a"), 1, "deleted, still there");
+        assert_eq!(versions(&current.anchored().1, "a"), 0, "not live at HEAD");
+        Ok(())
+    }
+
+    /// Evidence may cite an unchanged symbol at a commit that did not store
+    /// it again; without a pin it routes to the newest commit the symbol is
+    /// live at.
+    #[test]
+    fn evidence_resolves_at_a_commit_that_inherited_the_symbol() -> Result<()> {
+        let (_temp, sink, expected) = history_ingest_sink()?;
+        let observed: Vec<(&str, &crate::ir::TemporalMetadata)> = expected
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    id,
+                    kind: NodeKind::Symbol,
+                    name: Some(name),
+                    temporal: Some(temporal),
+                    ..
+                } if name == "keep" => Some((id.as_str(), temporal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(observed.len(), 3);
+        let newest = observed
+            .iter()
+            .max_by_key(|(_, t)| t.valid_time.as_str())
+            .map(|(_, t)| t.git_commit.clone());
+        let store = StoreRecordsOnce::new(&sink, None);
+        let link = |commit: Option<&str>| -> Result<EvidenceLink> {
+            Ok(serde_json::from_value(json!({
+                "target_record_id": observed[0].0,
+                "target_domain": "codegraph",
+                "relation": "supports",
+                "confidence": "0.5",
+                "as_of_commit": commit,
+            }))?)
+        };
+        for (_, temporal) in &observed {
+            let commit = temporal.git_commit.as_str();
+            let (_, routed) = resolve_evidence_target(&link(Some(commit))?, &sink, &[], &store)
+                .map_err(|error| anyhow!(error.message))?;
+            assert_eq!(routed.as_deref(), Some(commit));
+        }
+        let (_, routed) = resolve_evidence_target(&link(None)?, &sink, &[], &store)
             .map_err(|error| anyhow!(error.message))?;
-        assert_eq!(*snapshot, expected);
+        assert_eq!(routed, newest);
+        assert!(resolve_evidence_target(&link(Some("feedface"))?, &sink, &[], &store).is_err());
         Ok(())
     }
 
@@ -18839,10 +19688,7 @@ mod tests {
         let (taken, slot_taken) = mpsc::channel();
         let holder_snapshots = Arc::clone(&snapshots);
         let holder = thread::spawn(move || {
-            let held = holder_snapshots
-                .all_records
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = holder_snapshots.hold_stored();
             let _ = taken.send(());
             thread::sleep(Duration::from_secs(3));
             drop(held);
@@ -18851,7 +19697,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| anyhow!("the holder took the slot"))?;
         let asked = Instant::now();
-        let answer = snapshots.all_records(
+        let answer = snapshots.stored(
             Deadline::of_query(asked, Some(Duration::from_millis(50))),
             || sink_read(&sink),
             read_stored_records_for_write,
@@ -18895,7 +19741,7 @@ mod tests {
         drop(held);
         let _ = check.join();
         assert_eq!(outcome, Ok(Ok(())), "validated without the store lock");
-        assert_eq!(snapshots.kept_all_records_at(), None, "no store read");
+        assert_eq!(snapshots.kept_stored_at(), None, "no store read");
         Ok(())
     }
 
@@ -18922,13 +19768,14 @@ mod tests {
         // The targets are not in this empty store; the outcome of the
         // validation does not matter here, only how it read the store.
         let _ = validate_and_synthesize_evidence_edges(&[linked], &sink, &snapshots);
-        assert_eq!(snapshots.kept_all_records_at(), Some(0), "one shared read");
-        let reused = snapshots.all_records(
+        assert_eq!(snapshots.kept_stored_at(), Some(0), "one shared read");
+        let reused = snapshots.stored(
             Deadline::none(),
             || sink_read(&sink),
             |_| Err(ApiError::internal("a second read")),
         );
         assert!(reused.is_ok(), "a reader at the same generation reuses it");
+        assert!(!snapshots.keeps_head(), "a write builds no head view");
         Ok(())
     }
 
@@ -19002,10 +19849,10 @@ mod tests {
         let report = ingest_records(std::slice::from_ref(&observation), &mut raw_sink);
         assert!(report.is_success(), "{report:?}");
         let sink = Arc::new(RwLock::new(raw_sink));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
 
         let forget_command = retraction_write_command("forget-331", &[event, tombstone])?;
         let response = apply_write(
@@ -19013,6 +19860,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         assert_eq!(
@@ -19104,16 +19952,17 @@ mod tests {
         let report = ingest_records(std::slice::from_ref(&observation), &mut raw_sink);
         assert!(report.is_success(), "{report:?}");
         let sink = Arc::new(RwLock::new(raw_sink));
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let pair = [event, tombstone];
         apply_write(
             &retraction_write_command("forget-331-a", &pair)?,
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         // A distinct idempotency key forces re-validation and re-ingest of the
@@ -19123,6 +19972,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         let records = {
@@ -21405,6 +22255,7 @@ mod tests {
             records: records.to_vec(),
             dangling_citation_policy: DanglingCitationPolicy::default(),
             persist_indexes: true,
+            ticket: Arc::new(WriteTicket::new()),
             response_tx,
         })
     }
@@ -21416,10 +22267,10 @@ mod tests {
         // daemon refused the whole request; dropping the edges client-side
         // lost the criterion's link. The daemon now takes a restated edge.
         let (temp, sink) = empty_daemon_sink()?;
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore {
-            path: temp.path().join("idempotency.json"),
-            entries: BTreeMap::new(),
-        }));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::with_entries(
+            temp.path().join("idempotency.json"),
+            BTreeMap::new(),
+        )));
         let records = criterion_link_project_records(temp.path())?;
         let handles: Vec<(String, String)> = records
             .iter()
@@ -21448,6 +22299,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         assert_eq!(first.failed, 0, "{:?}", first.failures);
@@ -21478,6 +22330,7 @@ mod tests {
             &sink,
             &idempotency,
             &StoreSnapshots::default(),
+            &WriteTimings::default(),
         )
         .map_err(|error| anyhow!(error.message))?;
         assert_eq!((again.failed, again.inserted), (0, 0), "{again:?}");

@@ -419,8 +419,8 @@ pub(crate) fn query_tests_cmd(
     ) {
         Ok(pair) => pair,
         Err(failure) => {
-            let text =
-                serde_json::to_string(&failure.payload).expect("covering-tests failure serializes");
+            let text = history_window::to_json(&failure.payload)
+                .expect("covering-tests failure serializes");
             if failure.to_stdout {
                 println!("{text}");
             } else {
@@ -514,7 +514,7 @@ pub(crate) fn query_tests_via_daemon(
                     });
                     println!(
                         "{}",
-                        serde_json::to_string(&header)
+                        history_window::to_json(&header)
                             .context("failed to serialize tests_for_symbol header")?
                     );
                     let no_rows: &[serde_json::Value] = &[];
@@ -568,7 +568,7 @@ pub(crate) fn query_tests_via_daemon(
                     _ => 1,
                 };
                 let text =
-                    serde_json::to_string(&error).context("failed to serialize daemon error")?;
+                    history_window::to_json(&error).context("failed to serialize daemon error")?;
                 if exit_code == 2 {
                     println!("{text}");
                 } else {

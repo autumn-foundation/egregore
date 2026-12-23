@@ -192,6 +192,78 @@ fn uses_segment_boundary_prevents_sibling_bleed() {
 }
 
 // ---------------------------------------------------------------------------
+// Nested groups and `{self}` leaves (issue #681).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn uses_reads_nested_groups_and_self_leaves() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let root = temp.path();
+    write_fixture(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"nested_use\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/nested.rs",
+                r#"use std::{fs, process::{Command, Stdio}};
+pub fn a() { Command::new("x").stdin(Stdio::null()).status().ok(); fs::read("x").ok(); }
+"#,
+            ),
+            (
+                "src/selfed.rs",
+                r#"use std::fs::{self, File};
+pub fn b() { fs::write("x", "y").ok(); File::open("x").ok(); }
+"#,
+            ),
+            (
+                "src/plain.rs",
+                r#"use std::process::Command;
+pub fn c() { Command::new("x").status().ok(); }
+"#,
+            ),
+        ],
+    );
+    let graph = root.join("graph.jsonl");
+    let jsonl = scan_repository_at_with_override(root, FIXED_TIME, Some("nested-use"))
+        .expect("fixture repo should scan")
+        .to_jsonl()
+        .expect("graph should serialize");
+    fs::write(&graph, jsonl).expect("fixture graph should be written");
+
+    let sites = |path: &str| -> Vec<String> {
+        let (header, rows) = run_ok(&["query", "uses", path, "--graph", graph.to_str().unwrap()]);
+        assert_eq!(header["total_usage_sites"], rows.len());
+        rows.iter()
+            .map(|row| {
+                format!(
+                    "{} {}",
+                    row["repo_relative_path"].as_str().unwrap(),
+                    row["import_path"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        sites("std::process::Command"),
+        [
+            "src/nested.rs std::process::Command::new",
+            "src/plain.rs std::process::Command::new",
+        ]
+    );
+    assert_eq!(
+        sites("std::fs"),
+        [
+            "src/nested.rs std::fs::read",
+            "src/selfed.rs std::fs::write",
+            "src/selfed.rs std::fs::File::open",
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // External / internal disambiguation.
 // ---------------------------------------------------------------------------
 

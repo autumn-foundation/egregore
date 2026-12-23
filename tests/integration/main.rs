@@ -54,6 +54,8 @@ mod criteria_coverage;
 mod cross_file_calls;
 mod cross_file_constructs;
 mod daemon;
+#[cfg(feature = "embedded-aletheiadb")]
+mod daemon_history_reads;
 mod decision_write;
 mod deep_syntax_scan;
 mod dependency_floors;
@@ -96,6 +98,7 @@ mod history;
 mod history_deltas;
 mod history_first_parent;
 mod history_head_view;
+mod history_window_disclosure;
 
 mod clone_divergence;
 mod effects;
@@ -108,6 +111,7 @@ mod history_streamed_resume;
 mod history_streaming;
 mod history_unit_cache;
 mod history_window;
+mod history_window_anchor;
 mod hot_paths;
 mod identity;
 mod import_github;

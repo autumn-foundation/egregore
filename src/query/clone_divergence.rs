@@ -15,10 +15,13 @@
 //! 2. For each pair, the **co-live** commits are those where both twins have a
 //!    snapshot. A co-live commit with no parent where both twins existed made
 //!    the copy (or brought a twin back) and is not an edit.
-//! 3. A twin is **edited** at a commit when its stored body differs from every
-//!    parent snapshot it has there (the `hotspots` rule: a merge that keeps
-//!    one side's body is not a second edit). Both twins edited is a
-//!    **co-edit**; exactly one is a **lone edit**.
+//! 3. A twin is **edited** at a commit when its stored body differs from its
+//!    body at every **co-live parent** (a parent where both twins existed), so
+//!    a merge that keeps the body of one co-live side is not a second edit.
+//!    Both twins edited is a **co-edit**; exactly one is a **lone edit**. A
+//!    change made on a line without the other twin meets the pair at the
+//!    merge, so the merge is the edit and [`MergedIn`] names the commit that
+//!    wrote the body (#648).
 //! 4. Each lone edit carries the pair similarity before (at the first parent
 //!    where both twins existed) and after. It is **diverging** when the
 //!    similarity dropped and a **twin split** when the parent bodies were
@@ -97,6 +100,17 @@ pub enum Twin {
     B,
 }
 
+/// Where a merge took the edited twin's body from, when that parent line did
+/// not have the other twin.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct MergedIn {
+    /// The first merge parent without the other twin that holds this body.
+    pub parent_commit: String,
+    /// The commit on that line that wrote the body; `None` when it is older
+    /// than the indexed history.
+    pub introduced_by_commit: Option<String>,
+}
+
 /// One commit that changed exactly one twin.
 #[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct LoneEdit {
@@ -115,6 +129,10 @@ pub struct LoneEdit {
     /// The twins' bodies were identical apart from their own names at that
     /// parent.
     pub twin_split: bool,
+    /// Set when this commit is a merge that brought the edit in from a line
+    /// without the other twin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_in: Option<MergedIn>,
 }
 
 /// One near-clone pair with at least one lone edit.
@@ -359,14 +377,61 @@ fn similarity_basis_points(x: &[u128], y: &[u128]) -> u32 {
     u32::try_from(shared * 10_000 / union).unwrap_or(10_000)
 }
 
-/// Whether a twin was edited at a commit: at least one parent snapshot exists
-/// and its body differs from every one of them.
-fn edited(parents: &[String], body: Option<&str>, snaps: &Snaps<'_>) -> bool {
-    let mut present = parents
+/// Whether a twin was edited at a commit: its body differs from its body at
+/// every co-live parent. A commit with no co-live parent edits nothing.
+fn edited(co_live_parents: &[&str], body: Option<&str>, snaps: &Snaps<'_>) -> bool {
+    !co_live_parents.is_empty()
+        && co_live_parents
+            .iter()
+            .all(|p| snaps.get(p).is_some_and(|parent| parent.body != body))
+}
+
+/// The commit that wrote the body `snaps` holds at `from`: follows parents
+/// (first match wins) for as long as one holds the same body. `None` when a
+/// parent that could hold it is outside the indexed history.
+fn introduced_by<'r>(history: &History<'r>, snaps: &Snaps<'r>, from: &'r str) -> Option<&'r str> {
+    let body = snaps.get(from)?.body;
+    let mut at = from;
+    // Bounded by the commit count, so a cyclic parent list cannot hang it.
+    for _ in 0..history.parents.len() {
+        let parents = history.parents.get(at).copied()?;
+        let same = parents
+            .iter()
+            .map(String::as_str)
+            .find(|p| snaps.get(p).is_some_and(|parent| parent.body == body));
+        if let Some(parent) = same {
+            at = parent;
+            continue;
+        }
+        return parents
+            .iter()
+            .all(|p| history.parents.contains_key(p.as_str()))
+            .then_some(at);
+    }
+    None
+}
+
+/// Where the edited twin's body at merge `commit` came from, when a parent
+/// that is not co-live holds it.
+fn merged_in<'r>(
+    history: &History<'r>,
+    commit: &str,
+    co_live_parents: &[&str],
+    snaps: &Snaps<'r>,
+) -> Option<MergedIn> {
+    let body = snaps.get(commit)?.body;
+    let parent = history
+        .parents
+        .get(commit)
+        .copied()?
         .iter()
-        .filter_map(|p| snaps.get(p.as_str()))
-        .peekable();
-    present.peek().is_some() && present.all(|parent| parent.body != body)
+        .map(String::as_str)
+        .filter(|p| !co_live_parents.contains(p))
+        .find(|p| snaps.get(p).is_some_and(|snap| snap.body == body))?;
+    Some(MergedIn {
+        parent_commit: parent.to_owned(),
+        introduced_by_commit: introduced_by(history, snaps, parent).map(ToOwned::to_owned),
+    })
 }
 
 /// A HEAD twin candidate.
@@ -640,9 +705,10 @@ pub fn clone_divergence(
         tie_break: "twin_split_count_desc,diverging_lone_edit_count_desc,\
                     divergence_basis_points_desc,lone_edit_count_desc,a_record_id_asc,\
                     b_record_id_asc",
-        edit_basis: "a twin is edited when its stored body differs from every parent snapshot; \
-                     both edited is a co-edit, one is a lone edit; commits with no parent where \
-                     both twins existed are not edits",
+        edit_basis: "a twin is edited when its stored body differs from its body at every parent \
+                     where both twins existed; both edited is a co-edit, one is a lone edit; \
+                     commits with no such parent are not edits; merged_in names the source of an \
+                     edit a merge brought in from a line without the other twin",
         token_mode: if options.rename_insensitive {
             "rename_insensitive"
         } else {
@@ -670,29 +736,29 @@ pub fn clone_divergence(
     })
 }
 
-/// The co-live commits of a pair in topological order, each with the first
-/// parent where both twins existed (`None` for the commit that made the
-/// copy).
+/// The co-live commits of a pair in topological order, each with its co-live
+/// parents in Git parent order (none for the commit that made the copy).
 fn co_live<'r>(
     history: &History<'r>,
     sa: &Snaps<'r>,
     sb: &Snaps<'r>,
     by_rank: &impl Fn(&&str, &&str) -> std::cmp::Ordering,
-) -> Vec<(&'r str, Option<&'r str>)> {
+) -> Vec<(&'r str, Vec<&'r str>)> {
     let mut commits: Vec<&'r str> = sa.keys().copied().filter(|c| sb.contains_key(c)).collect();
     commits.sort_by(by_rank);
     commits
         .into_iter()
         .map(|c| {
-            let parent = history
+            let parents = history
                 .parents
                 .get(c)
                 .copied()
                 .unwrap_or_default()
                 .iter()
                 .map(String::as_str)
-                .find(|p| sa.contains_key(p) && sb.contains_key(p));
-            (c, parent)
+                .filter(|p| sa.contains_key(p) && sb.contains_key(p))
+                .collect();
+            (c, parents)
         })
         .collect()
 }
@@ -708,7 +774,7 @@ fn walk_pair<'r>(
     shingler: &mut Shingler<'r>,
 ) -> Option<PairWalk> {
     let commits = co_live(history, sa, sb, by_rank);
-    let (first, _) = *commits.first()?;
+    let first = commits.first()?.0;
     let body = |snaps: &Snaps<'r>, c: &str| snaps.get(c).and_then(|s| s.body);
     let since = shingler.similarity(body(sa, first), body(sb, first));
     let mut walk = PairWalk {
@@ -719,13 +785,12 @@ fn walk_pair<'r>(
         co_edits: 0,
         lone_edits: Vec::new(),
     };
-    for (c, parent) in commits {
-        let Some(parent) = parent else {
+    for (c, parents) in commits {
+        let Some(&parent) = parents.first() else {
             continue;
         };
-        let parents = history.parents.get(c).copied().unwrap_or_default();
-        let edited_a = edited(parents, body(sa, c), sa);
-        let edited_b = edited(parents, body(sb, c), sb);
+        let edited_a = edited(&parents, body(sa, c), sa);
+        let edited_b = edited(&parents, body(sb, c), sb);
         if !edited_a && !edited_b {
             continue;
         }
@@ -739,10 +804,10 @@ fn walk_pair<'r>(
             continue;
         }
         let (before_a, before_b) = (body(sa, parent), body(sb, parent));
-        let (side, id) = if edited_a {
-            (Twin::A, a_id)
+        let (side, id, snaps) = if edited_a {
+            (Twin::A, a_id, sa)
         } else {
-            (Twin::B, b_id)
+            (Twin::B, b_id, sb)
         };
         walk.lone_edits.push(LoneEdit {
             commit: c.to_owned(),
@@ -755,6 +820,7 @@ fn walk_pair<'r>(
             similarity_before_basis_points: shingler.similarity(before_a, before_b),
             similarity_after_basis_points: after,
             twin_split: shingler.same_shape(before_a, before_b),
+            merged_in: merged_in(history, c, &parents, snaps),
         });
     }
     Some(walk)
@@ -981,6 +1047,104 @@ mod tests {
             .map(|e| e.commit.as_str())
             .collect();
         assert_eq!(commits, vec!["c2"]);
+    }
+
+    /// c1 has only `a`. c2 -> c3 is the line that edits `a` alone, c4 pastes
+    /// `b` from the old `a`, and c5 merges c3 and c4 in the given order.
+    fn concurrent_copy(merge_parents: &[&str]) -> Vec<GraphRecord> {
+        let (old, fixed) = (body("x", 0), body("fix", 1));
+        let mut records = vec![
+            commit("c1", &[]),
+            commit("c2", &["c1"]),
+            commit("c3", &["c2"]),
+            commit("c4", &["c1"]),
+            commit("c5", merge_parents),
+        ];
+        for (sha, a) in [
+            ("c1", &old),
+            ("c2", &fixed),
+            ("c3", &fixed),
+            ("c4", &old),
+            ("c5", &fixed),
+        ] {
+            records.push(snap("a", sha, a));
+        }
+        records.push(snap("b", "c4", &old));
+        records.push(snap("b", "c5", &old));
+        records
+    }
+
+    #[test]
+    fn a_fix_from_a_line_without_the_copy_is_a_lone_edit_at_the_merge() {
+        for parents in [["c3", "c4"], ["c4", "c3"]] {
+            let mut records = concurrent_copy(&parents);
+            let out = run(&records);
+            assert_eq!(out.untouched_pair_count, 0);
+            assert_eq!(out.pairs.len(), 1);
+            let pair = &out.pairs[0];
+            assert_eq!(pair.twin_since_commit, "c4");
+            assert_eq!(pair.twin_split_count, 1);
+            assert_eq!(pair.lone_edits.len(), 1);
+            let edit = &pair.lone_edits[0];
+            assert_eq!((edit.commit.as_str(), edit.edited), ("c5", Twin::A));
+            assert_eq!(edit.similarity_before_basis_points, 10_000);
+            // The merge's parent only carried the fix; c2 wrote it.
+            assert_eq!(
+                edit.merged_in,
+                Some(MergedIn {
+                    parent_commit: "c3".to_owned(),
+                    introduced_by_commit: Some("c2".to_owned()),
+                })
+            );
+            records.reverse();
+            assert_eq!(out, run(&records));
+        }
+    }
+
+    #[test]
+    fn a_merged_in_fix_older_than_the_indexed_history_has_no_introducer() {
+        // The window starts at c3 and c4: c1 and c2 are not indexed.
+        let mut records = concurrent_copy(&["c3", "c4"]);
+        records.retain(|r| {
+            !matches!(r, GraphRecord::Node { temporal: Some(t), .. }
+                if matches!(t.git_commit.as_str(), "c1" | "c2"))
+        });
+        let out = run(&records);
+        assert_eq!(
+            out.pairs[0].lone_edits[0].merged_in,
+            Some(MergedIn {
+                parent_commit: "c3".to_owned(),
+                introduced_by_commit: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_merge_that_carries_the_fix_into_the_copy_is_a_co_edit() {
+        let mut records = concurrent_copy(&["c3", "c4"]);
+        records.pop();
+        // The merge applies the fix to `b` too, with a difference of its own.
+        records.push(snap("b", "c5", &body("fix", 2)));
+        let out = run(&records);
+        assert_eq!(out.lockstep_pair_count, 1);
+        assert!(out.pairs.is_empty());
+    }
+
+    #[test]
+    fn merging_back_a_line_that_already_took_the_fix_is_not_a_second_edit() {
+        // c5 is a merge of the fix into the copy's branch; c6 merges that
+        // branch back into the line that still has no copy.
+        let mut records = concurrent_copy(&["c4", "c3"]);
+        records.push(commit("c6", &["c3", "c5"]));
+        records.push(snap("a", "c6", &body("fix", 1)));
+        records.push(snap("b", "c6", &body("x", 0)));
+        let out = run(&records);
+        let commits: Vec<&str> = out.pairs[0]
+            .lone_edits
+            .iter()
+            .map(|e| e.commit.as_str())
+            .collect();
+        assert_eq!(commits, vec!["c5"]);
     }
 
     #[test]

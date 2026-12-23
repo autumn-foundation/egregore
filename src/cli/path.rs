@@ -129,7 +129,7 @@ fn emit_endpoint_handle_error(err: &query::FailureHandleError, endpoint: &str) {
     }
     eprintln!(
         "{}",
-        serde_json::to_string(&value).expect("handle error serializes")
+        history_window::to_json(&value).expect("handle error serializes")
     );
 }
 
@@ -203,7 +203,7 @@ fn resolve_path_endpoint(
         add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
         println!(
             "{}",
-            serde_json::to_string(&envelope).expect("envelope serializes")
+            history_window::to_json(&envelope).expect("envelope serializes")
         );
         std::process::exit(2);
     }
@@ -272,7 +272,7 @@ pub(crate) fn query_path_cmd(
             "ok": false,
             "error": { "code": "no_match", "from_handle": from_handle, "to_handle": to_handle },
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     };
 
@@ -340,7 +340,7 @@ pub(crate) fn query_path_cmd(
         OutputFormat::Json => {
             println!(
                 "{}",
-                serde_json::to_string(&header).context("failed to serialize path header")?
+                history_window::to_json(&header).context("failed to serialize path header")?
             );
             for hop in &hop_rows {
                 println!(
