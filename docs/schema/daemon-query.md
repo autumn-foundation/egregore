@@ -130,6 +130,10 @@ result-level `corpus_mode` (`head_anchored`, `single_snapshot`, `commit_pinned`
 or `union`; see [`docs/cli/corpus-modes.md`](../cli/corpus-modes.md)).
 `symbol_by_name` with `as_of.transaction_time` reports `tx_as_of` instead.
 
+Both also report in `page` how many rows matched before the row limit
+(`total_matches`) and the limit that applied (`applied_limit`). A
+`total_matches` above `applied_limit` means that rows were cut (issue #712).
+
 Error responses follow the standard envelope in
 [`docs/schema/daemon-api.md §4`](daemon-api.md).
 
@@ -175,7 +179,7 @@ wins and this document needs a fix.
 | `symbol_by_name`        | implemented | `name: string`, `kind?: string`, `repo?: string`, `all_history?: bool` | Exact name match at HEAD, plus deleted symbols marked `status: "deleted"`; honours `as_of.valid_time` |
 | `symbol_at_commit`      | implemented | `name: string`, `commit: string`, `repo?: string` | Prefix-safe commit lookup |
 | `resolve_record`        | implemented | `record_id: string`, `at?: string`, `as_of?: string` | Record-id handle resolution with drift verdict (issue #160) |
-| `file_defines`          | implemented | `repo_relative_path: string`, `repo?: string` | Symbols defined in a file, at HEAD |
+| `file_defines`          | implemented | `repo_relative_path: string`, `repo?: string`, `all_history?: bool` | Symbols defined in a file, at HEAD |
 | `locate`                | implemented | `repo_relative_path: string`, `line: u64`, `repo?: string`, `at?: string`, `as_of?: string`, `supersession?: string` | Positional query: innermost symbol at `file:line` plus the full trust-separated context bundle (issue #212); daemon face of `eg query locate` |
 | `drift_top_n`           | implemented | `limit?: u64` (default 10, max 100), `repo?: string` | SemanticDrift records ranked by score |
 | `clone_classes`         | implemented | `limit?: u64` (default 50, max 500), `min_size?: u64` (default 2, min 2), `repo?: string` | Exact-duplicate Rust symbol bodies grouped into clone classes (issue #216); honours `as_of.valid_time` |
@@ -408,6 +412,11 @@ List Symbol nodes whose `repo_relative_path` matches the given path, sorted by
 `(span.start_line, record_id)`. Over a `scan-history` store the listing is the
 file at HEAD. Deleted symbols are excluded; look one up by name with
 `symbol_by_name`.
+
+`all_history: true` returns one row per commit each symbol is live at, so it
+also lists a file that HEAD no longer has (issue #712). A value that is not a
+boolean, or `all_history: true` together with `as_of`, returns HTTP 400
+`bad_request`.
 
 **Params:**
 ```json

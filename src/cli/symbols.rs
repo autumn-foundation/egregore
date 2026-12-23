@@ -9,6 +9,7 @@ pub(crate) fn query_symbol_via_daemon(
     as_of: Option<&str>,
     candidate: Option<&str>,
     repo: Option<&str>,
+    corpus: DaemonCorpus,
     format: OutputFormat,
     role: RoleFilter,
 ) -> Result<()> {
@@ -26,17 +27,27 @@ pub(crate) fn query_symbol_via_daemon(
     if let Some(repo) = repo {
         params["repo"] = serde_json::json!(repo);
     }
-    let records = client
-        .query_verb(verb, &params, as_of)
+    if corpus == DaemonCorpus::AllHistory {
+        params["all_history"] = serde_json::json!(true);
+    }
+    let mut result = client
+        .query_verb_raw(verb, &params, as_of)
         .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
-    if repo.is_none() && (at.is_some() || as_of.is_some()) {
+    let pinned = at.is_some() || as_of.is_some();
+    if !pinned {
+        corpus.check_and_stamp(&mut result, false)?;
+    }
+    let records = match result["records"].take() {
+        serde_json::Value::Array(records) => records,
+        _ => Vec::new(),
+    };
+    if repo.is_none() && pinned {
         fail_on_unscoped_daemon_repo_collision(&records);
     }
     // Role scope (issue #238) applies client-side: the daemon verbs predate
     // the selector and return every matching record; the CLI narrows to the
     // requested role. A record without a `role` field (store predates
     // issue #238) matches only `RoleFilter::All`.
-    let pinned = at.is_some() || as_of.is_some();
     let records: Vec<serde_json::Value> = if pinned {
         // `--at` / `--as-of` answer with ONE symbol: the daemon returns every
         // same-named identity's version in view, and the CLI applies the
