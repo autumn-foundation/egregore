@@ -12032,10 +12032,12 @@ fn handle_verb_resolve_record(
         }
     }
 
-    let (stored, snapshot) = match load_stored_records(state, started, budget) {
+    let (at_head, snapshot) = match load_current_state(state, started, budget) {
         Ok(r) => r,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
+    let stored = at_head.stored();
+    let current_view = at_head.anchored().1;
     // Every version of the cited record, and the tombstones.
     let records = stored.at_every_commit(|record| {
         record_id_matches_domain(record.id(), domain)
@@ -12098,7 +12100,7 @@ fn handle_verb_resolve_record(
             }
         }
     } else {
-        resolve_core::find_current_record(&records, record_id, &deleted, &evicted)
+        resolve_core::find_current_record(&current_view, record_id, &deleted, &evicted)
     };
     let Some(pinned) = pinned else {
         return HttpResponse::error_with_id(
@@ -12113,7 +12115,8 @@ fn handle_verb_resolve_record(
     // The verdict: temporal pins compare against the HEAD-anchored current
     // view, exactly like the CLI transport.
     let (verdict, detail, current) = if at.is_some() || as_of.is_some() {
-        let current = resolve_core::find_current_record(&records, record_id, &deleted, &evicted);
+        let current =
+            resolve_core::find_current_record(&current_view, record_id, &deleted, &evicted);
         let (verdict, detail) = resolve_core::drift_verdict_for(pinned, current);
         (verdict, detail, current)
     } else {
@@ -12629,7 +12632,7 @@ fn handle_verb_locate(
         Ok(r) => r,
         Err(e) => return HttpResponse::error_with_id(request_id, e),
     };
-    let records = corpus.records();
+    let records = corpus.anchored();
     let index = corpus.index();
     let selected_repo = match resolve_verb_repo_selector(params, index) {
         Ok(s) => s,
