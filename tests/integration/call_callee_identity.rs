@@ -711,6 +711,46 @@ fn macro_tokens_that_call_no_function_make_no_call() {
 /// Bodies that bind `walk` inside a macro, and whether their call of `walk`
 /// still names the function `a::walk`.
 const MACRO_BINDINGS: &[(&str, &str, bool)] = &[
+    (
+        "generic_comma",
+        "assert!(run(|walk| apply::<A, B<C>>(walk())));",
+        false,
+    ),
+    (
+        "return_generic_comma",
+        "assert!(run(|walk| -> R<A, B> { walk() }));",
+        false,
+    ),
+    (
+        "after_generic_comma",
+        "assert!(run(|walk| f::<A, B>(1), walk()));",
+        true,
+    ),
+    (
+        "block_initializer",
+        "check! { if let Some(walk) = { f } { walk() } else { 1 } }",
+        false,
+    ),
+    (
+        "match_initializer",
+        "check! { if let Some(walk) = match f { _ => g } { walk() } }",
+        false,
+    ),
+    (
+        "if_initializer",
+        "check! { for walk in if f { g } else { h } { walk() } }",
+        false,
+    ),
+    (
+        "in_block_initializer",
+        "check! { if let Some(walk) = { walk() } { 1 } }",
+        true,
+    ),
+    (
+        "tuple_initializer",
+        "check! { while let Some(walk) = f.next()? { walk() } }",
+        false,
+    ),
     ("closure", "assert!(run(|walk| walk()));", false),
     (
         "typed_closure",

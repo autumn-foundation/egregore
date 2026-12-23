@@ -57,6 +57,8 @@ struct Binder {
 /// One token tree's tokens, comments and delimiters left out.
 struct Tokens<'tree, 'source> {
     nodes: Vec<Node<'tree>>,
+    /// Commas between generic arguments, which end no expression.
+    generic_commas: Vec<usize>,
     source: &'source str,
 }
 
@@ -71,7 +73,41 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         if !nodes.is_empty() {
             nodes.remove(0);
         }
-        Self { nodes, source }
+        let mut tokens = Self {
+            nodes,
+            generic_commas: Vec::new(),
+            source,
+        };
+        tokens.generic_commas = tokens.find_generic_commas();
+        tokens
+    }
+
+    /// The commas inside each `::<…>` and each closure's `-> Type`. Any other
+    /// `<` can be a comparison.
+    fn find_generic_commas(&self) -> Vec<usize> {
+        let mut commas = Vec::new();
+        let mut index = 0;
+        while index < self.nodes.len() {
+            let end = match self.text(index) {
+                "::" if self.text(index + 1) == "<" => self.generics_end(index + 1),
+                "->" => self.find(index, |at| self.is_tree(at, '{')),
+                _ => None,
+            };
+            if let Some(end) = end {
+                commas.extend((index..end).filter(|&at| self.text(at) == ","));
+            }
+            index = end.unwrap_or(index) + 1;
+        }
+        commas
+    }
+
+    /// Whether the token at `index` separates expressions or statements.
+    fn is_separator(&self, index: usize) -> bool {
+        match self.text(index) {
+            ";" => true,
+            "," => self.generic_commas.binary_search(&index).is_err(),
+            _ => false,
+        }
     }
 
     fn text(&self, index: usize) -> &'source str {
@@ -108,7 +144,7 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
 
     /// The first index in `from..` whose token satisfies `matches`, before the
     /// next `;`.
-    fn find(&self, from: usize, matches: impl Fn(usize) -> bool) -> Option<usize> {
+    fn find(&self, from: usize, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
         (from..self.nodes.len())
             .take_while(|&index| self.text(index) != ";")
             .find(|&index| matches(index))
@@ -131,6 +167,48 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
             "fn" | "struct" | "enum" | "union" | "trait" | "type" | "mod" | "$"
         );
         (self.is_identifier(index) && !declares).then_some(index)
+    }
+
+    /// The index of the `>` or `>>` that closes the `<` at `open`.
+    fn generics_end(&self, open: usize) -> Option<usize> {
+        let mut depth = 0_usize;
+        self.find(open, |index| {
+            match self.text(index) {
+                "<" => depth += 1,
+                "<<" => depth += 2,
+                ">" => depth = depth.saturating_sub(1),
+                ">>" => depth = depth.saturating_sub(2),
+                _ => {}
+            }
+            depth == 0
+        })
+    }
+
+    /// The index of the body of the `if let`, `while let` or `for` whose
+    /// initializer starts after `from`. Blocks inside the initializer
+    /// (`= { … }`, `= match x { … }`, `= if a { … } else { … }`) are not it.
+    fn body_block(&self, from: usize) -> Option<usize> {
+        let mut inner_bodies = 0_usize;
+        self.find(from + 1, |index| {
+            if matches!(self.text(index), "match" | "if" | "while" | "for") {
+                inner_bodies += 1;
+            }
+            if !self.is_tree(index, '{') {
+                return false;
+            }
+            let before = index - 1;
+            let ends_operand = self.is_identifier(before)
+                || (self.nodes[before].is_named() && self.nodes[before].kind() != "identifier")
+                || matches!(self.text(before), "?" | "await" | ">" | ">>" | "_");
+            if !ends_operand {
+                return false;
+            }
+            if inner_bodies > 0 {
+                inner_bodies -= 1;
+                return false;
+            }
+            true
+        })
     }
 
     /// The index of the `<` that the `>` or `>>` at `close` closes.
@@ -235,7 +313,7 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
                 let Some(names_end) = names_end else {
                     continue;
                 };
-                let Some(block) = self.find(names_end, |at| self.is_tree(at, '{')) else {
+                let Some(block) = self.body_block(names_end) else {
                     continue;
                 };
                 let start = self
@@ -313,7 +391,8 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         for index in 0..=self.nodes.len() {
             let text = self.text(index);
             let body = index + 1;
-            let is_last_guard = guard.is_some() && (text == "," || index == self.nodes.len());
+            let is_last_guard =
+                guard.is_some() && (self.is_separator(index) || index == self.nodes.len());
             if text == "=>" || is_last_guard {
                 let mut names = Vec::new();
                 let pattern_end = assigned.or(guard).unwrap_or(index);
@@ -329,7 +408,8 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
                     },
                 });
             }
-            let ends_arm = matches!(text, "," | ";" | "=>")
+            let ends_arm = self.is_separator(index)
+                || text == "=>"
                 || (self.is_tree(index, '{') && self.before(index) == "=>");
             if ends_arm {
                 arm = body;
@@ -392,7 +472,7 @@ impl RustExtractor<'_, '_> {
         let mut binders = tokens.binders().into_iter().peekable();
         let mut open: Vec<ScopeEnd> = Vec::new();
         for index in 0..tokens.nodes.len() {
-            if matches!(tokens.text(index), "," | ";") {
+            if tokens.is_separator(index) {
                 while open.pop().is_some() {
                     self.local_scopes.pop();
                 }
