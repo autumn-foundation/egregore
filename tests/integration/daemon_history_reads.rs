@@ -80,6 +80,24 @@ impl Served {
             .unwrap_or_else(|e| panic!("{verb} {params}: {e:#}"))
     }
 
+    /// [`Self::verb`] with a row limit.
+    fn limited(&self, verb: &str, params: &Value, max_results: usize) -> Value {
+        let response = http_json(
+            &read_metadata(&self.data_dir),
+            "POST",
+            "/v1/query",
+            &json!({
+                "request_id": "limited",
+                "agent_id": "test",
+                "verb": verb,
+                "params": params,
+                "budget": { "max_results": max_results },
+            }),
+        );
+        let (_, body) = response.split_once("\r\n\r\n").expect("an HTTP body");
+        serde_json::from_str::<Value>(body).expect("JSON body")["result"].clone()
+    }
+
     /// `eg query <args>` against the store, through the daemon or locally.
     fn query(&self, args: &[&str], daemon: bool) -> (Option<i32>, String) {
         let mut full = vec!["query"];
@@ -371,24 +389,16 @@ fn file_defines_all_history_validates_and_reports_what_a_limit_cut() {
         let total = whole["records"].as_array().expect("records").len();
         assert_eq!(whole["page"]["total_matches"], json!(total), "{verb}");
 
-        let response = http_json(
-            &read_metadata(&served.data_dir),
-            "POST",
-            "/v1/query",
-            &json!({
-                "request_id": "limited",
-                "agent_id": "test",
-                "verb": verb,
-                "params": params,
-                "budget": { "max_results": 1 },
-            }),
-        );
-        let (_, body) = response.split_once("\r\n\r\n").expect("an HTTP body");
-        let cut = &serde_json::from_str::<Value>(body).expect("JSON body")["result"];
+        let cut = served.limited(verb, &params, 1);
         assert_eq!(cut["records"].as_array().map(Vec::len), Some(1), "{verb}");
         assert_eq!(cut["page"]["total_matches"], json!(total), "{verb}");
         assert_eq!(cut["page"]["applied_limit"], json!(1), "{verb}");
     }
+
+    // A deleted match that the limit drops still counts.
+    let deleted = served.limited("symbol_by_name", &json!({ "name": "old::legacy" }), 0);
+    assert_eq!(deleted["page"]["returned"], json!(0), "{deleted}");
+    assert_eq!(deleted["page"]["total_matches"], json!(1), "{deleted}");
 
     let path = "src/lib.rs";
     let not_a_bool = served

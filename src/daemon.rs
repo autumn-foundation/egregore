@@ -11801,7 +11801,8 @@ impl SymbolByName<'_> {
                 Some((row, start_line))
             })
             .collect();
-        sort_and_truncate_symbol_results(&mut rows, self.limit);
+        // Not cut to the limit here: the caller counts every match first.
+        sort_and_truncate_symbol_results(&mut rows, usize::MAX);
         rows.into_iter().map(|(row, _)| row).collect()
     }
 }
