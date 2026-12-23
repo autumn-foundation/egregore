@@ -514,6 +514,40 @@ fn private_import_does_not_escape_through_a_child_modules_glob() {
 }
 
 #[test]
+fn glob_ignores_a_root_module_that_a_child_module_shadows() {
+    let scan = scan_call_through_api(&[
+        ("src/bridge.rs", RENAMED),
+        (
+            "src/api.rs",
+            "pub mod bridge {}\npub use bridge::*;\npub use crate::other::*;\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "other::exported"), Some("resolved"));
+    assert_eq!(scan.call("user::go", "a::original"), None);
+}
+
+#[test]
+fn private_import_shadows_the_globs_of_its_module() {
+    let scan = scan_call_through_api(&[
+        (
+            "src/bridge.rs",
+            "use crate::b::unrelated as exported;\npub use crate::b::*;\n",
+        ),
+        (
+            "src/b.rs",
+            "pub fn unrelated() {}\n\npub use crate::a::original as exported;\n",
+        ),
+        (
+            "src/api.rs",
+            "pub use crate::bridge::*;\npub use crate::other::*;\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "other::exported"), Some("resolved"));
+    assert_eq!(scan.call("user::go", "a::original"), None);
+    assert_eq!(scan.call("user::go", "b::unrelated"), None);
+}
+
+#[test]
 fn glob_of_super_leads_to_the_parent_modules_reexport() {
     let scan = scan(&[
         (

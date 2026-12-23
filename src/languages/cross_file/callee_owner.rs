@@ -499,47 +499,50 @@ impl<'facts> DefinitionIndex<'facts> {
             globs.into_iter().map(|glob| open(glob, &[])).collect();
         let mut visited = BTreeSet::new();
         while let Some(opened) = queue.pop_front() {
-            for (target_root, module) in self.modules_opened(&opened) {
-                if !visited.insert((target_root.clone(), module.clone())) {
-                    break;
-                }
-                let at = join_path(&module, leaf);
+            let Some((target_root, module)) = self.module_opened(&opened) else {
+                continue;
+            };
+            if !visited.insert((target_root.clone(), module.clone())) {
+                continue;
+            }
+            let at = join_path(&module, leaf);
+            let defined = self.functions_defined_at(&at, Some(&target_root), &target_root);
+            let imports = self.reexports_at(&at, Some(&target_root), &target_root);
+            if !defined.is_empty() || !imports.is_empty() {
+                // A private import does not leave, but it still shadows the
+                // module's globs.
                 let sees_private = opened
                     .viewers
                     .iter()
                     .all(|(root, viewer)| *root == target_root && is_within(viewer, &module));
-                let holds_name = !self
-                    .functions_defined_at(&at, Some(&target_root), &target_root)
-                    .is_empty()
-                    || self
-                        .reexports_at(&at, Some(&target_root), &target_root)
-                        .iter()
-                        .any(|(_, import)| import.is_public || sees_private);
-                if holds_name {
+                if !defined.is_empty()
+                    || sees_private
+                    || imports.iter().any(|(_, import)| import.is_public)
+                {
                     lookup.found.push((target_root, PathBinding::InCrate(at)));
-                    break;
                 }
-                let inner =
-                    self.reexports_at(&join_path(&module, "*"), Some(&target_root), &target_root);
-                if !inner.is_empty() {
-                    queue.extend(inner.into_iter().map(|glob| open(glob, &opened.viewers)));
-                    break;
-                }
-                let aliased = self.module_alias_targets(&module, &target_root);
-                if !aliased.is_empty() {
-                    if let Some(alias_hops) = opened.alias_hops.checked_sub(1) {
-                        queue.extend(aliased.into_iter().map(|(written_in, target)| {
-                            OpenedModule {
-                                viewers: opened.viewers.clone(),
-                                written_in,
-                                target,
-                                alias_hops,
-                            }
-                        }));
-                    }
-                    break;
-                }
+                continue;
             }
+            let inner =
+                self.reexports_at(&join_path(&module, "*"), Some(&target_root), &target_root);
+            if !inner.is_empty() {
+                queue.extend(inner.into_iter().map(|glob| open(glob, &opened.viewers)));
+                continue;
+            }
+            let Some(alias_hops) = opened.alias_hops.checked_sub(1) else {
+                continue;
+            };
+            let aliased = self.module_alias_targets(&module, &target_root);
+            queue.extend(
+                aliased
+                    .into_iter()
+                    .map(|(written_in, target)| OpenedModule {
+                        viewers: opened.viewers.clone(),
+                        written_in,
+                        target,
+                        alias_hops,
+                    }),
+            );
         }
         lookup
     }
@@ -575,21 +578,23 @@ impl<'facts> DefinitionIndex<'facts> {
         Vec::new()
     }
 
-    /// The modules that `opened` can be, as `(crate root, path)`, likeliest
-    /// first. Empty for a module outside the repository.
-    fn modules_opened(&self, opened: &OpenedModule) -> Vec<(String, String)> {
+    /// The crate root and path of the module that `opened` names, or `None`
+    /// outside the repository.
+    ///
+    /// A relative path is read from the module that writes it. Edition 2015
+    /// reads it from the crate root; its calls then stay `ambiguous`, because
+    /// the facts hold neither the edition nor which modules exist.
+    fn module_opened(&self, opened: &OpenedModule) -> Option<(String, String)> {
         let (crate_root, writer) = &opened.written_in;
-        let in_crate = |path: String| (crate_root.clone(), path);
         match &opened.target {
-            PathBinding::External => Vec::new(),
-            PathBinding::InCrate(path) => vec![in_crate(path.clone())],
+            PathBinding::External => None,
+            PathBinding::InCrate(path) => Some((crate_root.clone(), path.clone())),
             PathBinding::Named(path) => {
                 let (head, rest) = path.split_once("::").unwrap_or((path, ""));
-                if let Some(root) = self.workspace_crate_root(head) {
-                    return vec![(root.to_owned(), rest.to_owned())];
-                }
-                // A child module, or a path from the crate root (edition 2015).
-                vec![in_crate(join_path(writer, path)), in_crate(path.clone())]
+                Some(self.workspace_crate_root(head).map_or_else(
+                    || (crate_root.clone(), join_path(writer, path)),
+                    |root| (root.to_owned(), rest.to_owned()),
+                ))
             }
         }
     }

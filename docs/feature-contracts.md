@@ -711,7 +711,8 @@ its name when that name is unique in the crate, else not at all; an unknown crat
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
 are invisible; the facts do not hold a function's visibility, so a private
-function behind a glob counts as re-exported. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+function behind a glob counts as re-exported, and an edition 2015 glob path that
+starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
 facts did, so `CACHE_SCHEMA_VERSION` went to 38, and to 40 for #719. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 
