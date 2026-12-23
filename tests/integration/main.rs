@@ -55,6 +55,7 @@ mod cross_file_constructs;
 mod daemon;
 #[cfg(feature = "embedded-aletheiadb")]
 mod daemon_history_reads;
+mod daemon_start;
 mod decision_write;
 mod deep_syntax_scan;
 mod dependency_floors;

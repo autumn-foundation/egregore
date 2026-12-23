@@ -6696,7 +6696,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6719,7 +6720,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6728,6 +6730,10 @@ pub(crate) enum DaemonAction {
         /// Access-token lifetime in milliseconds (issue #70). See `Start`.
         #[arg(long)]
         token_ttl_ms: Option<u64>,
+        /// Existing file that receives the error if the daemon fails.
+        /// `eg daemon start` passes it to learn why its child exited.
+        #[arg(long, hide = true)]
+        startup_error_file: Option<PathBuf>,
     },
     /// Report daemon status.
     Status {

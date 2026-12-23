@@ -2934,6 +2934,13 @@ store). `eg ingest --adapter embedded` additionally prints the machine-readable
 write lease; strictly read-only audits read a throwaway snapshot copy. See
 `docs/cli/embedded-concurrency.md`.
 
+### Daemon start failures (#668)
+
+`eg daemon start` watches the `daemon run` process it spawns. If that process exits, the
+start fails at once (exit 1) with `daemon_start_failed` and the daemon's own error; if it
+is still running after 10 s without answering, the start fails with
+`daemon_start_timed_out` and leaves the process alone. See `docs/cli/daemon-start.md`.
+
 ### Daemon operational status (#61)
 
 Daemon operational status (issue #61): `eg daemon status` / `GET /v1/status`
