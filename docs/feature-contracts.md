@@ -3227,6 +3227,8 @@ is HEAD-anchored by default over a `scan-history` store (`--all-history` /
 listed under `absent_targets`, never ranked with a fabricated zero; non-finite
 or negative scores are skipped and listed; every caller is tallied under the
 weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
+No `eg` command writes `SemanticDrift` records (issue #675): this lane and `eg query
+drift` answer only over an external producer's records, and both exit-2 messages say so.
 Rows are re-test prioritization leads, never proof of breakage. Read-only,
 byte-identical across runs and across `--graph`/`--data-dir`. See
 `docs/cli/drift-reach.md`.

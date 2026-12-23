@@ -519,7 +519,9 @@ the CLI's typed codes:
 
 ### `drift_top_n`
 
-Return the top-N `SemanticDrift` nodes ranked by `score` descending.
+Return the top-N `SemanticDrift` nodes ranked by `score` descending. No `eg`
+command writes these records (issue #675), so the answer is empty unless an
+external producer supplied them.
 `SemanticDrift` records are defined by
 [`docs/schema/semantic-drift.md`](semantic-drift.md); `score` and
 `selection_threshold` are JSON numbers.
