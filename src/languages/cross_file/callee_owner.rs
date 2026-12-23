@@ -85,6 +85,20 @@ struct GlobLookup {
     found: Vec<(String, PathBinding)>,
 }
 
+/// A module that a [`GlobLookup`] still has to open.
+struct OpenedModule {
+    /// The crate root and module of every glob on the way here. A private
+    /// import passes only when all of them can see it.
+    viewers: Vec<(String, String)>,
+    /// The crate root and module that `target` is written in.
+    written_in: (String, String),
+    /// The path of the module to open.
+    target: PathBinding,
+    /// How many more module aliases to follow. `mod foo; pub use foo::foo;`
+    /// reads as an alias that makes the path longer each time.
+    alias_hops: usize,
+}
+
 /// How a method takes `self`, or how a caller holds it.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -470,25 +484,37 @@ impl<'facts> DefinitionIndex<'facts> {
             has_globs: !globs.is_empty(),
             found: Vec::new(),
         };
-        let mut queue = VecDeque::from(globs);
+        let open = |(root, glob): (&str, &ModuleImportFact), seen: &[(String, String)]| {
+            let importer = (root.to_owned(), parent_module(&glob.path).to_owned());
+            let mut viewers = seen.to_vec();
+            viewers.push(importer.clone());
+            OpenedModule {
+                viewers,
+                written_in: importer,
+                target: glob.target.clone(),
+                alias_hops: MAX_REEXPORT_HOPS,
+            }
+        };
+        let mut queue: VecDeque<OpenedModule> =
+            globs.into_iter().map(|glob| open(glob, &[])).collect();
         let mut visited = BTreeSet::new();
-        while let Some((import_root, glob)) = queue.pop_front() {
-            let importer = parent_module(&glob.path);
-            for (target_root, module) in self.modules_opened(glob, import_root) {
+        while let Some(opened) = queue.pop_front() {
+            for (target_root, module) in self.modules_opened(&opened) {
                 if !visited.insert((target_root.clone(), module.clone())) {
                     break;
                 }
                 let at = join_path(&module, leaf);
+                let sees_private = opened
+                    .viewers
+                    .iter()
+                    .all(|(root, viewer)| *root == target_root && is_within(viewer, &module));
                 let holds_name = !self
                     .functions_defined_at(&at, Some(&target_root), &target_root)
                     .is_empty()
                     || self
                         .reexports_at(&at, Some(&target_root), &target_root)
                         .iter()
-                        .any(|(_, import)| {
-                            import.is_public
-                                || (target_root == import_root && is_within(importer, &module))
-                        });
+                        .any(|(_, import)| import.is_public || sees_private);
                 if holds_name {
                     lookup.found.push((target_root, PathBinding::InCrate(at)));
                     break;
@@ -496,7 +522,21 @@ impl<'facts> DefinitionIndex<'facts> {
                 let inner =
                     self.reexports_at(&join_path(&module, "*"), Some(&target_root), &target_root);
                 if !inner.is_empty() {
-                    queue.extend(inner);
+                    queue.extend(inner.into_iter().map(|glob| open(glob, &opened.viewers)));
+                    break;
+                }
+                let aliased = self.module_alias_targets(&module, &target_root);
+                if !aliased.is_empty() {
+                    if let Some(alias_hops) = opened.alias_hops.checked_sub(1) {
+                        queue.extend(aliased.into_iter().map(|(written_in, target)| {
+                            OpenedModule {
+                                viewers: opened.viewers.clone(),
+                                written_in,
+                                target,
+                                alias_hops,
+                            }
+                        }));
+                    }
                     break;
                 }
             }
@@ -504,11 +544,43 @@ impl<'facts> DefinitionIndex<'facts> {
         lookup
     }
 
-    /// The modules that `glob` can open, as `(crate root, path)`, likeliest
+    /// What `module` names when an import binds it or a module it is in
+    /// (`use crate::imp as alias;` makes `alias` and `alias::sub`), each with
+    /// the crate root and module that the target is written in.
+    fn module_alias_targets(
+        &self,
+        module: &str,
+        crate_root: &str,
+    ) -> Vec<((String, String), PathBinding)> {
+        let ends = module.match_indices("::").map(|(end, _)| end);
+        for end in ends.chain([module.len()]) {
+            let (alias, rest) = module.split_at(end);
+            let imports = self.reexports_at(alias, Some(crate_root), crate_root);
+            if imports.is_empty() {
+                continue;
+            }
+            return imports
+                .into_iter()
+                .map(|(root, import)| {
+                    let written_in = (root.to_owned(), parent_module(&import.path).to_owned());
+                    let target = match &import.target {
+                        PathBinding::InCrate(path) => PathBinding::InCrate(format!("{path}{rest}")),
+                        PathBinding::Named(path) => PathBinding::Named(format!("{path}{rest}")),
+                        PathBinding::External => PathBinding::External,
+                    };
+                    (written_in, target)
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    /// The modules that `opened` can be, as `(crate root, path)`, likeliest
     /// first. Empty for a module outside the repository.
-    fn modules_opened(&self, glob: &ModuleImportFact, crate_root: &str) -> Vec<(String, String)> {
-        let in_crate = |path: String| (crate_root.to_owned(), path);
-        match &glob.target {
+    fn modules_opened(&self, opened: &OpenedModule) -> Vec<(String, String)> {
+        let (crate_root, writer) = &opened.written_in;
+        let in_crate = |path: String| (crate_root.clone(), path);
+        match &opened.target {
             PathBinding::External => Vec::new(),
             PathBinding::InCrate(path) => vec![in_crate(path.clone())],
             PathBinding::Named(path) => {
@@ -517,8 +589,7 @@ impl<'facts> DefinitionIndex<'facts> {
                     return vec![(root.to_owned(), rest.to_owned())];
                 }
                 // A child module, or a path from the crate root (edition 2015).
-                let child = join_path(parent_module(&glob.path), path);
-                vec![in_crate(child), in_crate(path.clone())]
+                vec![in_crate(join_path(writer, path)), in_crate(path.clone())]
             }
         }
     }

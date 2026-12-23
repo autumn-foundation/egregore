@@ -444,6 +444,76 @@ fn renamed_reexport_behind_a_glob_calls_what_it_names() {
 }
 
 #[test]
+fn glob_of_a_module_alias_opens_the_module_it_names() {
+    let chains: [&[(&str, &str)]; 5] = [
+        &[(
+            "src/api.rs",
+            "use crate::bridge as alias;\npub use self::alias::*;\n",
+        )],
+        &[(
+            "src/api.rs",
+            "use crate::bridge as alias;\npub use alias::*;\n",
+        )],
+        // The alias names the parent of the opened module.
+        &[
+            ("src/outer.rs", "pub mod inner;\n"),
+            ("src/outer/inner.rs", "pub use crate::bridge::*;\n"),
+            (
+                "src/api.rs",
+                "use crate::outer as alias;\npub use alias::inner::*;\n",
+            ),
+        ],
+        // A function that shares its module's name is not an endless alias.
+        &[
+            (
+                "src/api.rs",
+                "pub mod foo;\npub use foo::foo;\npub use foo::*;\npub use crate::bridge::*;\n",
+            ),
+            ("src/api/foo.rs", "crate::declare!(foo);\n"),
+        ],
+        // Aliases that name each other end the lookup of that branch.
+        &[
+            ("src/looped.rs", "pub use crate::api::looped;\n"),
+            (
+                "src/api.rs",
+                "pub use crate::looped::looped;\npub use looped::*;\npub use crate::bridge::*;\n",
+            ),
+        ],
+    ];
+    for (case, modules) in chains.into_iter().enumerate() {
+        let mut modules = modules.to_vec();
+        modules.push(("src/bridge.rs", RENAMED));
+        let scan = scan_call_through_api(&modules);
+        assert_eq!(
+            scan.call("user::go", "a::original"),
+            Some("resolved"),
+            "case {case}"
+        );
+        assert_eq!(
+            scan.call("user::go", "other::exported"),
+            None,
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn private_import_does_not_escape_through_a_child_modules_glob() {
+    let scan = scan_call_through_api(&[
+        (
+            "src/bridge.rs",
+            "use crate::a::original as exported;\n\npub mod inner {\n    pub use super::*;\n}\n",
+        ),
+        (
+            "src/api.rs",
+            "pub use crate::bridge::inner::*;\npub use crate::other::*;\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "other::exported"), Some("resolved"));
+    assert_eq!(scan.call("user::go", "a::original"), None);
+}
+
+#[test]
 fn glob_of_super_leads_to_the_parent_modules_reexport() {
     let scan = scan(&[
         (

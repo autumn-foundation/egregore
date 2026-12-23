@@ -680,7 +680,8 @@ type whose `impl` block holds the candidate:
   crate that the repository does not hold is at most `ambiguous`.
 - **Star re-exports.** When the imported module does not hold the name itself,
   its `pub use m::*` items are followed, through any number of globs, to the
-  module that does (issue #719). A private import does not pass through a glob
+  module that does (issue #719); a glob of an imported module (`use m as n;
+  pub use n::*`) opens the module it names. A private import does not pass through a glob
   from outside its module. When no followed module holds the name (an outside
   crate, a macro), a same-named function elsewhere is at most `ambiguous`.
 
