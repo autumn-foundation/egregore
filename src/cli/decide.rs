@@ -347,6 +347,7 @@ pub(crate) fn decide_cmd(
                                 basis: None,
                                 call_site_spans: None,
                                 is_exhaustive: None,
+                                import_scope: None,
                                 temporal: None,
                                 summary: "PromotionDecision decided on PromoteCandidate".to_owned(),
                                 producer: None,
@@ -395,6 +396,7 @@ pub(crate) fn decide_cmd(
                                         basis: None,
                                         call_site_spans: None,
                                         is_exhaustive: None,
+                                        import_scope: None,
                                         temporal: None,
                                         summary:
                                             "PromotionDecision revoked durable user-context record"
@@ -421,6 +423,7 @@ pub(crate) fn decide_cmd(
                                         basis: None,
                                         call_site_spans: None,
                                         is_exhaustive: None,
+                                        import_scope: None,
                                         temporal: None,
                                         summary: "PromotionDecision materialized durable user-context record".to_owned(),
                                         producer: None,
@@ -446,6 +449,7 @@ pub(crate) fn decide_cmd(
                             basis: None,
                             call_site_spans: None,
                             is_exhaustive: None,
+                            import_scope: None,
                             temporal: None,
                             summary: "PromotionPrompt prompted for PromoteCandidate".to_owned(),
                             producer: None,

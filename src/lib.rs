@@ -218,9 +218,9 @@ pub use history::{
 pub use ir::{
     AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, CallResolution,
     DependencyDeclarationPayload, Domain, EdgeLabel, EgregoreGit, EmbeddingModel,
-    ErrorSignaturePayload, EvidenceLink, Graph, GraphRecord, IdentitySource, LOG_SCHEMA_VERSION,
-    LogEventPayload, LogOccurrenceBucketPayload, LogPayload, LogSourcePayload, MetricKind,
-    NodeKind, NodeProvenance, PRODUCER_ENVELOPE_SCHEMA_VERSION, PROJECT_SCHEMA_VERSION,
+    ErrorSignaturePayload, EvidenceLink, Graph, GraphRecord, IdentitySource, ImportScope,
+    LOG_SCHEMA_VERSION, LogEventPayload, LogOccurrenceBucketPayload, LogPayload, LogSourcePayload,
+    MetricKind, NodeKind, NodeProvenance, PRODUCER_ENVELOPE_SCHEMA_VERSION, PROJECT_SCHEMA_VERSION,
     PatchHandle, Producer, ProducerKind, RepositoryIdentityPayload, SCHEMA_VERSION,
     SEMANTIC_DRIFT_REPLAY_SCORE_TOLERANCE, SEMANTIC_SCHEMA_VERSION, ScanCoveragePayload,
     SelectionBasis, SemanticDriftMetadata, SnapshotHead, SourceSnapshotPayload, SourceSpan,

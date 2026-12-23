@@ -2987,6 +2987,13 @@ store). `eg ingest --adapter embedded` additionally prints the machine-readable
 write lease; strictly read-only audits read a throwaway snapshot copy. See
 `docs/cli/embedded-concurrency.md`.
 
+### Daemon start failures (#668)
+
+`eg daemon start` watches the `daemon run` process it spawns. If that process exits, the
+start fails at once (exit 1) with `daemon_start_failed` and the daemon's own error; if it
+is still running after 10 s without answering, the start fails with
+`daemon_start_timed_out` and leaves the process alone. See `docs/cli/daemon-start.md`.
+
 ### Daemon operational status (#61)
 
 Daemon operational status (issue #61): `eg daemon status` / `GET /v1/status`
@@ -3356,9 +3363,8 @@ abstract / all type symbols by `symbol_kind` (`trait`, `interface` abstract;
 ratio is integer per-mille rounded half up: no float reaches the wire. SDP
 violations list each `from -> to` file pair with `I(to) > I(from)`, gap
 descending. Test-role files and test-role nodes are left out unless
-`--include-tests`, and so is a file-level `IMPORTS` edge that only
-test-scoped `use crate::…` lines explain (`test_only_import_edges`; Codex
-P2 on #657). `--by distance|instability|fan-in|fan-out|sdp-violations`
+`--include-tests`, and so is a file-level `IMPORTS` edge whose
+`import_scope` is `test` (`test_only_import_edges`; issue #659). `--by distance|instability|fan-in|fan-out|sdp-violations`
 (instability ascending, the rest descending; isolated files last; ties on
 fan-in, then path, then record ID). HEAD-anchored by default over a
 `scan-history` store (head-view eligible, ADR 0015). Exit 0 answer, 1

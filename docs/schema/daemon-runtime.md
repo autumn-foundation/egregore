@@ -171,6 +171,8 @@ Startup order:
 6. begin accepting requests
 
 Failing any step before serving rolls back partial metadata when possible.
+`eg daemon start` repeats the failure of the daemon it spawned; see
+[`docs/cli/daemon-start.md`](../cli/daemon-start.md).
 
 ## 7. Shutdown Lifecycle
 

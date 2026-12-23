@@ -173,6 +173,10 @@ use crate::{
 /// (issue #680). A cache written before the fix would replay the skip
 /// diagnostic, or the partial records, of a source file whose bytes did not
 /// change; caches must rebuild.
+/// 35 -> 36: #659 import scope. Rust `Import` records now carry a `role`, and
+/// the import-target pass reads it to stamp each `IMPORTS` edge's
+/// `import_scope`. A cache written before would replay `Import` records with
+/// no role and call every test-only import production; caches must rebuild.
 /// 37 -> 38: call facts carry what the callee's written path refers to, and
 /// mark calls of local bindings (issues #667, #656). A cache written before
 /// would resolve calls without them and keep the same-named wrong callees.
