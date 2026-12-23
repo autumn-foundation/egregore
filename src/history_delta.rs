@@ -2076,7 +2076,6 @@ impl StoreHistory {
                 .iter()
                 .map(|node| node.temporal.clone())
                 .collect(),
-            // This plan only places records; nothing reads its coverage.
             coverage: None,
         };
         let mut rebuilt = Vec::new();

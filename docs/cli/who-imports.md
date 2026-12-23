@@ -74,6 +74,10 @@ is exercised at runtime.
   `deps`, `path`, `transitive-callers`, and `transitive-callees`. Over a `scan`
   (current-tree) graph there is exactly one snapshot, so the answer is the current
   state directly. See [Corpus scope for query lanes](corpus-modes.md).
+- **One row per import site.** The same import written twice in one file (for
+  example, the same `use` inside two functions) gives two rows with distinct
+  record IDs and spans. A store ingested before issue #623 keeps only the last
+  site until the next scan and ingest.
 - **Deterministic.** Rows are ordered by `(repo_relative_path,
   span.start_line, record_id)` and output is byte-identical across repeated
   runs and across `--graph` vs `--data-dir` on an unchanged store.
