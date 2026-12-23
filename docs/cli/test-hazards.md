@@ -114,7 +114,7 @@ clock. On the commit before their fix:
 
 | Test | Answer |
 | --- | --- |
-| `supersede_write::five_identical_…`, `evidence_write::repeated_observation_…` (a record stamped with the current second) | `clock` at hop 3, `build_observation_records -> evidence_producer -> now_rfc3339`, with `--include-ambiguous`; `no_hazards` without, because the scan calls the last step ambiguous (two other modules have a `now_rfc3339`) |
+| `supersede_write::five_identical_…`, `evidence_write::repeated_observation_…` (a record stamped with the current second) | `clock` at hop 3, `build_observation_records -> evidence_producer -> now_rfc3339`, with `--include-ambiguous`; `no_hazards` without, because the scan calls the last step ambiguous (two other modules have a `now_rfc3339`, issue #716) |
 | `repair::successful_repair_leaves_daemon_start_working` (default port in use) | `process` at hop 0, not `network`: the child opens the port |
 
 ## History
