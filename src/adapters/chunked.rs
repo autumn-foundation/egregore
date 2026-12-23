@@ -379,35 +379,67 @@ fn scan_records(
 
 /// Streams the records of `class` that are written in `phase`, in file order.
 ///
-/// Holds the versions of one ID at a time, which stand together in a file in
-/// ID order.
+/// In an eligible graph the versions of one ID stand together: unstamped ones,
+/// then stamped ones, then unstamped ones, each run possibly empty. So a
+/// record's phase shows as it is read, except for a leading unstamped version
+/// of a class with [`WritePhase::Before`] records: only those wait, until a
+/// stamped version or the next ID decides. Every other record is handed on at
+/// once, however many versions its ID has.
 fn for_each_in_phase(
     path: &Path,
     class: u8,
+    phases: MixedPhases,
     phase: WritePhase,
     visit: &mut dyn FnMut(GraphRecord) -> Result<(), ChunkedIngestError>,
 ) -> Result<(), ChunkedIngestError> {
-    let mut versions: Vec<GraphRecord> = Vec::new();
-    let mut flush = |versions: &mut Vec<GraphRecord>| -> Result<(), ChunkedIngestError> {
-        let phases: Vec<WritePhase> = super::write_phases(versions).collect();
-        for (record, of) in versions.drain(..).zip(phases) {
-            if of == phase {
-                visit(record)?;
-            }
-        }
-        Ok(())
-    };
+    let undecided = phases.before[usize::from(class)];
+    let mut leading: Vec<GraphRecord> = Vec::new();
+    let mut id = String::new();
+    let mut stamped = false;
     for_each_record(path, Some(class), &mut |record, _| {
         if class_of(&record) != class {
             return Ok(());
         }
-        if versions.last().is_some_and(|last| last.id() != record.id()) {
-            flush(&mut versions)?;
+        if record.id() != id {
+            record.id().clone_into(&mut id);
+            stamped = false;
+            // No stamped version followed them.
+            if phase == WritePhase::Among {
+                std::mem::take(&mut leading)
+                    .into_iter()
+                    .try_for_each(&mut *visit)?;
+            }
+            leading.clear();
         }
-        versions.push(record);
+        if record.temporal().is_some() {
+            stamped = true;
+            if phase == WritePhase::Before {
+                std::mem::take(&mut leading)
+                    .into_iter()
+                    .try_for_each(&mut *visit)?;
+            }
+            leading.clear();
+        } else if stamped {
+            return if phase == WritePhase::After {
+                visit(record)
+            } else {
+                Ok(())
+            };
+        } else if undecided {
+            if phase != WritePhase::After {
+                leading.push(record);
+            }
+            return Ok(());
+        }
+        if phase == WritePhase::Among {
+            visit(record)?;
+        }
         Ok(())
     })?;
-    flush(&mut versions)
+    if phase == WritePhase::Among {
+        leading.into_iter().try_for_each(visit)?;
+    }
+    Ok(())
 }
 
 /// Sums one chunk's report into the running total.
@@ -463,7 +495,7 @@ pub fn ingest_jsonl_chunked<S: GraphSink>(
             stop
         };
         for phase in phases.passes(class) {
-            for_each_in_phase(path, class, phase, &mut |record| {
+            for_each_in_phase(path, class, phases, phase, &mut |record| {
                 if stopped {
                     return Ok(());
                 }
@@ -779,6 +811,29 @@ mod tests {
             scan_jsonl(&path).expect("scan").eligibility,
             ChunkedEligibility::Ineligible(ChunkedIneligibility::OutOfOrder)
         );
+    }
+
+    /// The versions of one ID reach the sink chunk by chunk, not all at once:
+    /// a read error late in the file comes after the earlier chunks.
+    #[test]
+    fn many_versions_of_one_id_are_not_held() {
+        let mut lines: Vec<String> = (0..10)
+            .map(|version| serde_json::to_string(&symbol(1, version)).expect("json"))
+            .collect();
+        lines.push("not json".to_owned());
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = write_graph(temp.path(), &lines.join("\n"));
+        let mut sink = RecordingSink::default();
+        ingest_jsonl_chunked(
+            &path,
+            MixedPhases::default(),
+            &mut sink,
+            DanglingCitationPolicy::Quarantine,
+            2,
+            &|_| false,
+        )
+        .expect_err("the last line does not parse");
+        assert_eq!(sink.log.len(), 10);
     }
 
     #[test]
