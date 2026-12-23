@@ -48,7 +48,7 @@ pub const TEST_HAZARDS_MAX_DEPTH: usize = 32;
 pub const TEST_HAZARDS_DISCLAIMER: &str = "Leads, not proof: a row says a call path exists in \
      the parsed call graph from a Rust test to a cataloged API, not that the test is flaky (it \
      may pin the value, or never assert on it). A test without a row is not proven \
-     deterministic: calls inside macro arguments (`assert_eq!(f(), ..)`), method calls the \
+     deterministic: calls that a macro's expansion adds, method calls the \
      resolver could not bind, hash iteration order, shared files, thread scheduling and what a \
      child process does are outside this lane; name a dependency's entry points with --also.";
 

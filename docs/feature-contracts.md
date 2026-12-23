@@ -2411,7 +2411,7 @@ hazard, path, position, name, API, ID. `--limit` cuts each list and `tests_trunc
 `sources_truncated` say so. `--max-depth` cuts are counted in `depth_capped_test_count`. HEAD-anchored
 over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` /
 `ambiguous_symbol` / bad `--repo`; 2 `no_tests` / `scope_not_found` / `no_match` (`--test` names
-nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls inside macro arguments and what a
+nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls that a macro's expansion adds and what a
 child process does are out of scope. See `docs/cli/test-hazards.md`.
 
 ### `eg query advisories`
