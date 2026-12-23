@@ -91,6 +91,12 @@ therefore uses:
 with the same source-order ordinal rule. The diagnostic `span` remains attached
 as a non-identity field.
 
+## Imports and Modules
+
+`Import` and `Module` nodes use the same ordinal rule for collisions, but only
+from the second occurrence on. See
+[ADR 0019](0019-repeated-import-and-module-identity.md).
+
 ## Consequences
 
 - Prepending comments or whitespace to a file changes symbol spans but not

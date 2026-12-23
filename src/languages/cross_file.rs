@@ -7427,7 +7427,7 @@ mod tests {
     fn import_edge_carries_the_scope_of_its_use_lines() {
         const TEST_USE: &str = "#[cfg(test)]\nmod tests {\n    use crate::b::Row;\n}\n";
         let both = format!("use crate::b::Store;\n{TEST_USE}");
-        // One path written in both scopes is one `Import` ID (issue #623).
+        // One path written in both scopes is two `Import` nodes (issue #623).
         let same_path = format!("use crate::b::Row;\n{TEST_USE}");
         for (consumer, expected) in [
             ("use crate::b;\n", ImportScope::Production),

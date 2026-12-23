@@ -435,6 +435,15 @@ every store, including the six that changed no identity input. `E` is frozen at
 | additive field, new `NodeKind` / `EdgeLabel`, changed record shape | yes, per §2 | **no**, every ID stays the same |
 | an ADR-0004 identity preimage changes (what `stable_id` hashes) | yes | **yes**, which re-keys every record and strands evidence links into code |
 
+The epoch rule covers a change that moves IDs that were unique, because those
+are the IDs that evidence links rely on. A change that only separates records
+that shared one ID, and leaves every other node ID as it was, bumps neither
+version.
+Issue #623 is the one case so far: a repeated `Import` or `Module` in one file
+takes a source-order ordinal, stored in the existing `disambiguator` field
+([ADR 0019](../adr/0019-repeated-import-and-module-identity.md)). It bumped
+`CACHE_SCHEMA_VERSION` 36 → 37 so that unchanged files are extracted again.
+
 A bump of the epoch must also extend `codegraph_id_epoch_for` (the
 shape-version → epoch map that the exported JSON Schema `id` pattern uses),
 re-pin the golden in `ir::record_id_format_tests`, re-pin

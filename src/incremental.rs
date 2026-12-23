@@ -177,10 +177,13 @@ use crate::{
 /// the import-target pass reads it to stamp each `IMPORTS` edge's
 /// `import_scope`. A cache written before would replay `Import` records with
 /// no role and call every test-only import production; caches must rebuild.
+/// 36 -> 37: a repeated `Import` / `Module` node in one file gets its own ID
+/// (issue #623). A cache written before would replay two records under one ID
+/// for a source file whose bytes did not change; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 36;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 37;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
