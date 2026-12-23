@@ -2028,6 +2028,7 @@ impl StoreHistory {
                 .iter()
                 .map(|node| node.temporal.clone())
                 .collect(),
+            coverage: None,
         };
         let mut rebuilt = Vec::new();
         for (index, record) in records.iter().enumerate() {
