@@ -305,6 +305,19 @@ fn qualified_macro_call_survives_a_local_of_the_same_name() {
 }
 
 #[test]
+fn macro_call_survives_an_import_from_another_file() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod other;\n\npub fn walk() -> bool {\n    true\n}\n\npub fn run() {\n    assert!(walk());\n    {\n        use crate::other::walk;\n        walk();\n    }\n    {\n        let walk = || false;\n        walk();\n    }\n}\n",
+        ),
+        ("src/other.rs", "pub fn walk() -> bool {\n    true\n}\n"),
+    ]);
+    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("run", "other::walk"), Some("resolved"));
+}
+
+#[test]
 fn macro_call_of_a_function_survives_an_external_import_of_the_same_name() {
     let scan = scan(&[(
         "src/lib.rs",

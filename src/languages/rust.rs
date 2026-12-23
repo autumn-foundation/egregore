@@ -2984,11 +2984,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 continue;
             };
             let pair = (call.caller_id.clone(), name.clone());
-            let has_no_callee = call.calls_local_binding
-                || (call.call_kind == CallKind::Direct
-                    && call.callee_path == Some(PathBinding::External));
-            if !has_no_callee
-                && (call.call_kind == CallKind::Direct || call.dispatch_trait.is_some())
+            // An import can lead to a function of another file, which gives
+            // this file's function no edge.
+            let names_this_file = match &call.callee_path {
+                None => !call.calls_local_binding,
+                Some(PathBinding::InCrate(path)) => self.definitions.contains_key(path),
+                Some(PathBinding::Named(_) | PathBinding::External) => false,
+            };
+            if call.dispatch_trait.is_some()
+                || (call.call_kind == CallKind::Direct && names_this_file)
             {
                 repo_wide.insert(pair.clone());
             }
