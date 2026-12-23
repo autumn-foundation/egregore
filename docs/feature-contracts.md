@@ -644,6 +644,59 @@ this shape. The change is extractor precision, not a record-shape change, so
 `tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
 in `src/languages/cross_file.rs`.
 
+### A `resolved` call names its callee's owner (#667, #656)
+
+A shared name is not a shared identity. The extractor records what the path that
+names a callee, or types its receiver, refers to where it is written (the module's own items, its
+imports, the enclosing blocks' imports), and the resolver compares that with the
+type whose `impl` block holds the candidate:
+
+- **Same-named types.** `Config::default()`, `self.m()` and `x.m()` on an `x:
+  Config` never bind a method of another module's `Config`. When the named type has no such method in the graph
+  (a `#[derive(Default)]`), the call is `unresolved`.
+- **Trait-impl methods.** `impl Trait for T` is a certain callee only when `T` is
+  a proven local type and the receiver reaches it without a dereference.
+  Otherwise the edge is `ambiguous`: on an external type (`impl Sealed for
+  String`) or an alias, the type's own method wins; behind a reference, an
+  `impl Trait for &mut T` is found first.
+- **Local bindings.** A bare call of a parameter, `let`, closure parameter or
+  pattern binding is `unresolved`, because its callee is a value and never a
+  graph symbol. The same holds inside a macro's arguments
+  (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
+  before or outside the binding keeps its edge.
+- **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
+  binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
+  crate that the repository does not hold is at most `ambiguous`.
+
+Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
+rust-analyzer judged its call site; before = trunk `481faa9`):
+
+| Repository | `resolved` correct / judged, before | after | true calls with any edge |
+| --- | --- | --- | --- |
+| regex `fde4946` | 2709 / 2731 | 3065 / 3065 | 81.3%, unchanged |
+| http `e8e7ef1` | 365 / 368 | 388 / 388 | 71.8%, unchanged |
+| bytes `67edc2b` | 284 / 286 | 285 / 285 | 64.9%, unchanged |
+| clap `275db34e` | 1289 / 1291 | 1296 / 1297 | 69.4%, unchanged |
+| ripgrep `3e85c6c` | 1456 / 1463 | 1458 / 1458 | 76.3%, unchanged |
+| serde_json `fb0e084` | 389 / 392 | 384 / 386 | 66.9%, unchanged |
+| semver `9e60e4c` | 131 / 131 | 131 / 131 | 87.8%, unchanged |
+| aho-corasick `6c0abf5` | 299 / 302 | 312 / 315 | 80.0%, unchanged |
+
+The first four are the issue's repositories; the fix was developed against
+their errors, and the errors in the other four drove two later rules, so none of
+the eight is an unseen sample. Of the 6 edges still judged wrong, 3 (clap,
+serde_json) sit in `#[cfg]` branches that rust-analyzer did not analyze, and 3
+(aho-corasick) are calls through a generic bound with one in-crate implementor,
+which #267 labels `resolved` by design.
+
+Honest limits: a type that only a glob import brings into scope is identified by
+its name when that name is unique in the crate, else not at all; an unknown crate
+name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
+own library, because the facts do not hold package names; macro-expanded bindings
+are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+facts did, so `CACHE_SCHEMA_VERSION` is now 38. A re-scan re-labels every edge.
+Tests: `tests/integration/call_callee_identity.rs`.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue

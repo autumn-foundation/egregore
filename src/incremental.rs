@@ -180,10 +180,13 @@ use crate::{
 /// 36 -> 37: a repeated `Import` / `Module` node in one file gets its own ID
 /// (issue #623). A cache written before would replay two records under one ID
 /// for a source file whose bytes did not change; caches must rebuild.
+/// 37 -> 38: call facts carry what the callee's written path refers to, and
+/// mark calls of local bindings (issues #667, #656). A cache written before
+/// would resolve calls without them and keep the same-named wrong callees.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 37;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 38;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

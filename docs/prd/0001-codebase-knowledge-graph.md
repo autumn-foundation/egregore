@@ -151,8 +151,8 @@ constructor-style textual matches) carry no `resolution` field — absence means
 
 | `resolution` | Meaning |
 |--------------|---------|
-| `resolved` | The call's name (plus any path/receiver narrowing) matched exactly one in-repo definition, and the call site pins its callee to in-repo code: a bare or path call, a `self.method()` call, or a receiver whose type is provably a unique local type, or a trait whose own method is the match. |
-| `ambiguous` | The name matched two or more in-repo definitions, or one in-repo method behind a receiver of unproven type (issue #589); an edge is emitted to every candidate. |
+| `resolved` | The call's name (plus any path/receiver narrowing) matched exactly one in-repo definition, and the call site pins its callee to in-repo code: a bare or path call, a `self.method()` call, or a receiver whose type is provably a unique local type, or a trait whose own method is the match. A path or `self` call must also name the type that owns the match (issue #667). |
+| `ambiguous` | The name matched two or more in-repo definitions, or one in-repo definition that code outside the graph may outrank: a method behind a receiver of unproven type (issue #589), or a trait-impl method on an alias, an external type or a reference (issue #667); an edge is emitted to every candidate. |
 | `unresolved` | No in-repo definition matched; the edge targets a `Diagnostic` node naming the callee — the call is labeled, not dropped, and never bound to an invented symbol. |
 
 The resolution scope is a documented contract, not folklore:
@@ -165,6 +165,8 @@ The resolution scope is a documented contract, not folklore:
   the graph (`String`), so a single in-repo `as_bytes` is labeled `ambiguous`, not
   `resolved` (issue #589: measured against rust-analyzer, 97% of the false
   `resolved` edges on real crates had this shape).
+- A bare call of a parameter, `let`, closure or pattern binding calls a value, not
+  a graph symbol, so it is `unresolved` (issue #656).
 - **Out of scope:** cross-crate resolution into external dependency source, trait
   dynamic dispatch, macro-expanded call sites, generic monomorphization, and
   cross-language resolution. Method calls with no in-repo candidate and

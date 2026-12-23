@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::super::{
     BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, DefinitionFact, FileFacts,
-    ImplTargetFact, ImplTraitRelationFact, OutOfLineModFact, cross_file_call_records,
-    same_file_call_resolutions,
+    ImplTargetFact, ImplTraitRelationFact, ModuleImportFact, OutOfLineModFact, PathBinding,
+    SelfForm, cross_file_call_records, same_file_call_resolutions,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -61,6 +61,26 @@ fn module_of(path: &str) -> Vec<String> {
     }
 }
 
+/// A random written-path binding to a type or function named `leaf`.
+fn random_binding(rng: &mut Rng, leaf: &str) -> Option<PathBinding> {
+    let prefix = rng.pick(&["", "a::", "b::", "dep::", "elsewhere::"]);
+    match rng.below(4) {
+        0 => None,
+        1 => Some(PathBinding::External),
+        2 => Some(PathBinding::InCrate(format!("{prefix}{leaf}"))),
+        _ => Some(PathBinding::Named(format!("{prefix}{leaf}"))),
+    }
+}
+
+fn random_self_form(rng: &mut Rng) -> Option<SelfForm> {
+    [
+        None,
+        Some(SelfForm::Value),
+        Some(SelfForm::Ref),
+        Some(SelfForm::RefMut),
+    ][rng.below(4)]
+}
+
 /// One random file's facts: one generator for every fact kind the call
 /// resolution reads, so the property test reaches each index dependency.
 #[allow(clippy::too_many_lines)]
@@ -84,6 +104,11 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
         let id = format!("{path}::def{n}::{name}");
         callers.push(id.clone());
         facts.definitions.push(DefinitionFact {
+            is_trait_impl: kind == "method" && rng.below(2) == 0,
+            owner_path: owner
+                .filter(|_| kind == "method")
+                .and_then(|owner| random_binding(rng, owner)),
+            self_form: random_self_form(rng),
             id,
             qualified_name: segments.join("::"),
             simple_name: name.to_owned(),
@@ -115,7 +140,7 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
         let kind = if TRAITS.contains(&leaf) {
             "trait"
         } else {
-            "struct"
+            rng.pick(&["struct", "struct", "type_alias"])
         };
         let mut qualified = module.clone();
         qualified.push(leaf.to_owned());
@@ -136,6 +161,18 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             crate_root: crate_root.clone(),
             module_names: module.clone(),
         });
+    }
+    for _ in 0..rng.below(3) {
+        let mut bound = module.clone();
+        let is_glob = rng.below(3) == 0;
+        bound.push(if is_glob { "*" } else { rng.pick(NAMES) }.to_owned());
+        let named = rng.pick(NAMES);
+        if let Some(target) = random_binding(rng, named) {
+            facts.module_imports.push(ModuleImportFact {
+                path: bound.join("::"),
+                target,
+            });
+        }
     }
     if path == "tests/it.rs" && rng.below(2) == 0 {
         facts.out_of_line_mods.push(OutOfLineModFact {
@@ -167,16 +204,28 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             segments.push(rng.pick(TYPES).to_owned());
         }
         segments.push(name.to_owned());
+        let receiver_owner =
+            (call_kind == CallKind::SelfMethod).then(|| rng.pick(TYPES).to_owned());
+        let receiver_type = (call_kind == CallKind::Method && rng.below(2) == 0)
+            .then(|| rng.pick(TYPES).to_owned());
+        let named = match call_kind {
+            CallKind::Direct => Some(name),
+            CallKind::Path => Some(segments[0].as_str()),
+            CallKind::SelfMethod => receiver_owner.as_deref(),
+            CallKind::Method => receiver_type.as_deref(),
+        };
         facts.call_sites.push(CallSiteFact {
+            callee_path: named.and_then(|named| random_binding(rng, named)),
+            self_form: random_self_form(rng),
+            calls_local_binding: call_kind == CallKind::Direct && rng.below(6) == 0,
             caller_id: caller.clone(),
             caller_name: caller,
             callee_display: segments.join("::"),
             callee_segments: segments,
             call_kind,
             path_root,
-            receiver_owner: (call_kind == CallKind::SelfMethod).then(|| rng.pick(TYPES).to_owned()),
-            receiver_type: (call_kind == CallKind::Method && rng.below(2) == 0)
-                .then(|| rng.pick(TYPES).to_owned()),
+            receiver_owner,
+            receiver_type,
             dispatch_trait: (call_kind == CallKind::Method && rng.below(2) == 0)
                 .then(|| rng.pick(TRAITS).to_owned()),
             span: span(n + 1),
@@ -208,7 +257,7 @@ fn next_tree(rng: &mut Rng, tree: &BTreeMap<String, FileFacts>) -> BTreeMap<Stri
     for _ in 0..=rng.below(2) {
         let path = rng.pick(PATHS);
         let fresh = random_facts(rng, path);
-        match rng.below(8) {
+        match rng.below(9) {
             0 => {
                 next.remove(path);
             }
@@ -223,6 +272,7 @@ fn next_tree(rng: &mut Rng, tree: &BTreeMap<String, FileFacts>) -> BTreeMap<Stri
                     4 => facts.impl_targets = fresh.impl_targets,
                     5 => facts.impl_trait_relations = fresh.impl_trait_relations,
                     6 => facts.out_of_line_mods = fresh.out_of_line_mods,
+                    7 => facts.module_imports = fresh.module_imports,
                     _ => facts.call_sites = fresh.call_sites,
                 }
                 next.insert(path.to_owned(), facts);
@@ -269,6 +319,9 @@ fn incremental_matches_full_resolution_over_random_histories() {
 #[test]
 fn a_new_definition_elsewhere_invalidates_its_callers() {
     let call = CallSiteFact {
+        callee_path: None,
+        self_form: None,
+        calls_local_binding: false,
         caller_id: "src/a.rs::main".to_owned(),
         caller_name: "main".to_owned(),
         callee_display: "helper".to_owned(),
@@ -286,6 +339,9 @@ fn a_new_definition_elsewhere_invalidates_its_callers() {
     };
     let unrelated = FileFacts {
         definitions: vec![DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             id: "src/b.rs::other".to_owned(),
             qualified_name: "b::other".to_owned(),
             simple_name: "other".to_owned(),
@@ -322,6 +378,9 @@ fn a_new_definition_elsewhere_invalidates_its_callers() {
     // Adding the `helper` a.rs calls must re-resolve a.rs.
     if let Some(facts) = tree.get_mut("src/b.rs") {
         facts.definitions.push(DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             id: "src/b.rs::helper".to_owned(),
             qualified_name: "b::helper".to_owned(),
             simple_name: "helper".to_owned(),
@@ -357,6 +416,9 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
             target("t:widget", "Widget", "struct"),
         ],
         definitions: vec![DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             id: "src/lib.rs::Widget::read".to_owned(),
             qualified_name: "Widget::read".to_owned(),
             simple_name: "read".to_owned(),
@@ -369,6 +431,9 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
     };
     let caller = FileFacts {
         call_sites: vec![CallSiteFact {
+            callee_path: None,
+            self_form: None,
+            calls_local_binding: false,
             caller_id: "src/a.rs::main".to_owned(),
             caller_name: "main".to_owned(),
             callee_display: "d.read".to_owned(),
@@ -384,6 +449,9 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
     };
     let other = FileFacts {
         definitions: vec![DefinitionFact {
+            is_trait_impl: false,
+            owner_path: None,
+            self_form: None,
             id: "src/b.rs::unrelated".to_owned(),
             qualified_name: "b::unrelated".to_owned(),
             simple_name: "unrelated".to_owned(),

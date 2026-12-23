@@ -1,0 +1,612 @@
+#![allow(missing_docs)]
+//! A `resolved` CALLS edge points at the callee rustc picks, not at another
+//! symbol that shares its name (issues #667 and #656).
+//!
+//! Each fixture is one class of wrong edge measured against rust-analyzer on
+//! regex, http, bytes and clap: a same-named type in another module, a
+//! trait-impl method picked over one outside the graph, a local closure, and
+//! an import alias. Every wrong case is paired with the nearest correct call,
+//! so dropping edges wholesale cannot pass.
+
+use std::{fs, process::Command};
+
+use aletheia_egregore::scan_repository_at_with_override;
+use serde_json::Value;
+
+const FIXED_TIME: &str = "2026-06-07T00:00:00Z";
+
+struct Scan(Vec<Value>);
+
+fn scan(files: &[(&str, &str)]) -> Scan {
+    let temp = tempfile::tempdir().expect("tempdir");
+    write(temp.path(), files);
+    let jsonl =
+        scan_repository_at_with_override(temp.path(), FIXED_TIME, Some("callee-identity-fixture"))
+            .expect("fixture repo should scan")
+            .to_jsonl()
+            .expect("graph should serialize");
+    Scan(
+        jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("record should be valid JSON"))
+            .collect(),
+    )
+}
+
+fn write(root: &std::path::Path, files: &[(&str, &str)]) {
+    for (relative, contents) in files {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write");
+    }
+}
+
+impl Scan {
+    fn id(&self, name: &str) -> &str {
+        self.0
+            .iter()
+            .find(|record| record["kind"] == "Symbol" && record["name"] == name)
+            .unwrap_or_else(|| panic!("missing symbol {name}"))["id"]
+            .as_str()
+            .expect("id")
+    }
+
+    /// The label of the CALLS edge between two symbols: `None` without an
+    /// edge, `Some("unlabeled")` for one with no resolution.
+    fn call(&self, from: &str, to: &str) -> Option<&str> {
+        let (source, target) = (self.id(from), self.id(to));
+        self.0
+            .iter()
+            .find(|record| {
+                record["label"] == "CALLS"
+                    && record["source"] == source
+                    && record["target"] == target
+            })
+            .map(|edge| edge["resolution"].as_str().unwrap_or("unlabeled"))
+    }
+
+    /// Whether `from` has an `unresolved` CALLS edge.
+    fn has_unresolved_call(&self, from: &str) -> bool {
+        let source = self.id(from);
+        self.0.iter().any(|record| {
+            record["label"] == "CALLS"
+                && record["source"] == source
+                && record["resolution"] == "unresolved"
+        })
+    }
+}
+
+const SYNTAX_CONFIG: &str = "pub struct Config;\n\nimpl Default for Config {\n    fn default() -> Config {\n        Config\n    }\n}\n\nimpl Config {\n    pub fn new() -> Config {\n        Config::default()\n    }\n}\n";
+
+#[test]
+fn path_call_ignores_a_same_named_type_of_another_module() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod syntax;\npub mod dense;\npub mod user;\n",
+        ),
+        ("src/syntax.rs", SYNTAX_CONFIG),
+        (
+            "src/dense.rs",
+            "#[derive(Default)]\npub struct Config;\n\nimpl Config {\n    pub fn fresh() -> Config {\n        Config::default()\n    }\n\n    pub fn fresh_self() -> Config {\n        Self::default()\n    }\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::dense;\nuse crate::syntax::Config;\n\npub fn imported() {\n    Config::default();\n}\n\npub fn through_module() {\n    dense::Config::default();\n}\n\npub fn absolute() {\n    crate::syntax::Config::default();\n}\n",
+        ),
+    ]);
+    let default = "syntax::Default for Config::default";
+    assert_eq!(scan.call("dense::Config::fresh", default), None);
+    assert_eq!(scan.call("dense::Config::fresh_self", default), None);
+    assert_eq!(scan.call("user::through_module", default), None);
+    assert_eq!(scan.call("syntax::Config::new", default), Some("resolved"));
+    assert_eq!(scan.call("user::imported", default), Some("resolved"));
+    assert_eq!(scan.call("user::absolute", default), Some("resolved"));
+}
+
+#[test]
+fn an_impl_in_another_module_still_belongs_to_its_type() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod dense;\npub mod other;\npub mod imp;\n",
+        ),
+        (
+            "src/dense.rs",
+            "pub struct Config;\n\npub fn go() {\n    Config::default();\n}\n",
+        ),
+        (
+            "src/other.rs",
+            "#[derive(Default)]\npub struct Config;\n\npub fn go() {\n    Config::default();\n}\n",
+        ),
+        (
+            "src/imp.rs",
+            "use crate::dense::Config;\n\nimpl Default for Config {\n    fn default() -> Config {\n        Config\n    }\n}\n",
+        ),
+    ]);
+    let default = "imp::Default for Config::default";
+    assert_eq!(scan.call("dense::go", default), Some("resolved"));
+    assert_eq!(scan.call("other::go", default), None);
+}
+
+#[test]
+fn self_call_on_an_external_type_is_not_resolved_to_a_trait_impl() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod sealed;\npub mod uri;\n"),
+        (
+            "src/sealed.rs",
+            "pub trait Sealed {\n    fn as_str(&self) -> &str;\n}\n\nimpl Sealed for String {\n    fn as_str(&self) -> &str {\n        self\n    }\n}\n",
+        ),
+        (
+            "src/uri.rs",
+            "pub struct Uri;\n\nimpl PartialEq<Uri> for String {\n    fn eq(&self, _: &Uri) -> bool {\n        self.as_str().is_empty()\n    }\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        scan.call(
+            "uri::PartialEq<Uri> for String::eq",
+            "sealed::Sealed for String::as_str"
+        ),
+        Some("ambiguous")
+    );
+}
+
+#[test]
+fn prelude_type_is_not_a_same_named_local_type() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod text;\npub mod user;\n"),
+        (
+            "src/text.rs",
+            "pub struct String;\n\nimpl String {\n    pub fn new() -> String {\n        String\n    }\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "pub fn prelude() {\n    String::new();\n}\n\npub fn local() {\n    use crate::text::String;\n    String::new();\n}\n",
+        ),
+    ]);
+    let new = "text::String::new";
+    assert_eq!(scan.call("user::prelude", new), Some("ambiguous"));
+    assert_eq!(scan.call("user::local", new), Some("resolved"));
+}
+
+#[test]
+fn self_call_on_an_alias_is_not_resolved_to_a_trait_impl() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod dense;\npub mod remap;\n"),
+        (
+            "src/dense.rs",
+            "pub struct DFA<T>(T);\npub type OwnedDFA = DFA<Vec<u32>>;\n\nimpl<T> DFA<T> {\n    pub fn stride2(&self) -> usize {\n        1\n    }\n}\n\nimpl OwnedDFA {\n    pub fn shuffle(&self) -> usize {\n        self.stride2() + self.own()\n    }\n\n    fn own(&self) -> usize {\n        2\n    }\n}\n",
+        ),
+        (
+            "src/remap.rs",
+            "use crate::dense::OwnedDFA;\n\npub trait Remappable {\n    fn stride2(&self) -> usize;\n}\n\nimpl Remappable for OwnedDFA {\n    fn stride2(&self) -> usize {\n        3\n    }\n}\n",
+        ),
+    ]);
+    let shuffle = "dense::OwnedDFA::shuffle";
+    assert_eq!(
+        scan.call(shuffle, "remap::Remappable for OwnedDFA::stride2"),
+        Some("ambiguous")
+    );
+    assert_eq!(scan.call(shuffle, "dense::OwnedDFA::own"), Some("resolved"));
+}
+
+#[test]
+fn self_call_that_needs_a_dereference_is_not_resolved_to_a_trait_impl() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct Buf;\n\npub trait BufMut {\n    fn left(&self) -> usize;\n    fn put(&mut self);\n}\n\nimpl BufMut for Buf {\n    fn left(&self) -> usize {\n        1\n    }\n\n    fn put(&mut self) {}\n}\n\nimpl Buf {\n    pub fn shared(&self) -> usize {\n        self.left()\n    }\n\n    pub fn exclusive(&mut self) -> usize {\n        self.put();\n        self.left()\n    }\n}\n",
+    )]);
+    let left = "BufMut for Buf::left";
+    assert_eq!(scan.call("Buf::shared", left), Some("resolved"));
+    assert_eq!(scan.call("Buf::exclusive", left), Some("ambiguous"));
+    assert_eq!(
+        scan.call("Buf::exclusive", "BufMut for Buf::put"),
+        Some("resolved")
+    );
+}
+
+#[test]
+fn call_of_a_local_binding_has_no_edge() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", "pub fn walk() -> i32 {\n    1\n}\n"),
+        (
+            "src/b.rs",
+            "use crate::a::walk;\n\npub fn parameter(walk: impl FnOnce() -> i32) -> i32 {\n    walk()\n}\n\npub fn closure() -> i32 {\n    let walk = || 2;\n    walk()\n}\n\npub fn closure_parameter() {\n    each(|walk: fn() -> i32| walk());\n}\n\npub fn if_let(f: Option<fn() -> i32>) {\n    if let Some(walk) = f {\n        walk();\n    }\n}\n\npub fn arm(f: Option<fn() -> i32>) {\n    match f {\n        Some(walk) if walk() == 1 => {}\n        _ => {}\n    }\n}\n\npub fn looped(fs: Vec<fn() -> i32>) {\n    for walk in fs {\n        walk();\n    }\n}\n\npub fn each(_: impl Fn(fn() -> i32) -> i32) {}\n",
+        ),
+    ]);
+    for caller in [
+        "parameter",
+        "closure",
+        "closure_parameter",
+        "if_let",
+        "arm",
+        "looped",
+    ] {
+        assert_eq!(
+            scan.call(&format!("b::{caller}"), "a::walk"),
+            None,
+            "{caller}"
+        );
+        assert!(
+            scan.has_unresolved_call(&format!("b::{caller}")),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn call_outside_a_local_bindings_scope_keeps_its_edge() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", "pub fn walk() -> i32 {\n    1\n}\n"),
+        (
+            "src/b.rs",
+            "use crate::a::walk;\n\npub fn initializer() -> i32 {\n    let walk = walk();\n    walk\n}\n\npub fn inner_block() -> i32 {\n    {\n        let walk = || 2;\n        walk();\n    }\n    walk()\n}\n\npub fn else_branch(f: Option<fn() -> i32>) {\n    if let Some(walk) = f {\n        walk();\n    } else {\n        walk();\n    }\n}\n\npub fn guard(n: i32) {\n    match n {\n        n if walk() == n => {}\n        _ => {}\n    }\n}\n\npub fn iterated() {\n    for walk in 0..walk() {}\n}\n",
+        ),
+    ]);
+    for caller in [
+        "initializer",
+        "inner_block",
+        "else_branch",
+        "guard",
+        "iterated",
+    ] {
+        assert_eq!(
+            scan.call(&format!("b::{caller}"), "a::walk"),
+            Some("resolved"),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn same_file_call_of_a_local_binding_has_no_edge() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn walk() -> i32 {\n    1\n}\n\npub fn local() -> i32 {\n    let walk = || 2;\n    walk()\n}\n\npub fn both() -> i32 {\n    let first = walk();\n    let walk = || first;\n    walk()\n}\n",
+    )]);
+    assert_eq!(scan.call("local", "walk"), None);
+    assert_eq!(scan.call("both", "walk"), Some("resolved"));
+}
+
+#[test]
+fn call_of_a_local_binding_inside_a_macro_has_no_edge() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn walk() -> i32 {\n    1\n}\n\npub fn checked() {\n    let walk = || 2;\n    assert_eq!(walk(), 2);\n}\n\npub fn real() {\n    assert_eq!(walk(), 1);\n}\n",
+    )]);
+    assert_eq!(scan.call("checked", "walk"), None);
+    assert!(scan.has_unresolved_call("checked"));
+    assert_eq!(scan.call("real", "walk"), Some("unlabeled"));
+}
+
+#[test]
+fn macro_call_of_a_function_survives_a_local_of_the_same_name() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn walk() -> i32 {\n    1\n}\n\npub fn run() {\n    assert_eq!(walk(), 1);\n    {\n        let walk = || 2;\n        walk();\n    }\n}\n\npub fn labeled() {\n    assert_eq!(walk(), 1);\n    walk();\n    {\n        let walk = || 2;\n        walk();\n    }\n}\n",
+    )]);
+    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("labeled", "walk"), Some("resolved"));
+}
+
+#[test]
+fn qualified_macro_call_survives_a_local_of_the_same_name() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod m;\n\npub fn walk() -> bool {\n    true\n}\n\npub fn run() {\n    let walk = || false;\n    assert!(crate::walk());\n    walk();\n}\n\npub fn elsewhere() {\n    let walk = || false;\n    assert!(crate::m::walk());\n    walk();\n}\n",
+        ),
+        ("src/m.rs", "pub fn walk() -> bool {\n    true\n}\n"),
+    ]);
+    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("elsewhere", "walk"), None);
+}
+
+#[test]
+fn macro_call_survives_an_import_from_another_file() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod other;\n\npub fn walk() -> bool {\n    true\n}\n\npub fn run() {\n    assert!(walk());\n    {\n        use crate::other::walk;\n        walk();\n    }\n    {\n        let walk = || false;\n        walk();\n    }\n}\n",
+        ),
+        ("src/other.rs", "pub fn walk() -> bool {\n    true\n}\n"),
+    ]);
+    assert_eq!(scan.call("run", "walk"), Some("unlabeled"));
+    assert_eq!(scan.call("run", "other::walk"), Some("resolved"));
+}
+
+#[test]
+fn macro_call_of_a_function_survives_an_external_import_of_the_same_name() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn swap() -> bool {\n    true\n}\n\npub fn run() {\n    assert!(swap());\n    {\n        use std::mem::swap;\n        swap(&mut 1, &mut 2);\n    }\n}\n\npub fn external() {\n    use std::mem::swap;\n    assert_eq!(swap(&mut 1, &mut 2), ());\n    swap(&mut 1, &mut 2);\n}\n",
+    )]);
+    assert_eq!(scan.call("run", "swap"), Some("unlabeled"));
+    assert_eq!(scan.call("external", "swap"), None);
+}
+
+#[test]
+fn reexport_of_an_unknown_crate_is_not_a_certain_callee() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/api.rs", "pub use vendor::read as exported;\n"),
+        ("src/other.rs", "pub fn read() {}\n"),
+        (
+            "src/user.rs",
+            "use crate::api::exported as invoke;\n\npub fn go() {\n    invoke();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "other::read"), Some("ambiguous"));
+}
+
+#[test]
+fn glob_reexport_from_outside_is_not_a_certain_callee() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod chain;\npub mod local;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/api.rs", "pub use std::mem::*;\n"),
+        ("src/chain.rs", "pub use crate::api::*;\n"),
+        (
+            "src/local.rs",
+            "pub use crate::other::{*};\npub use std::mem::*;\n",
+        ),
+        ("src/other.rs", "pub fn swap() {}\n"),
+        (
+            "src/user.rs",
+            "pub fn outside() {\n    use crate::api::swap as invoke;\n    invoke();\n}\n\npub fn two_hops() {\n    use crate::chain::swap as invoke;\n    invoke();\n}\n\npub fn inside() {\n    use crate::local::swap as invoke;\n    invoke();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::outside", "other::swap"), Some("ambiguous"));
+    assert_eq!(
+        scan.call("user::two_hops", "other::swap"),
+        Some("ambiguous")
+    );
+    assert_eq!(scan.call("user::inside", "other::swap"), Some("resolved"));
+}
+
+#[test]
+fn receiver_type_is_read_where_the_binding_is_declared() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\npub mod user;\n"),
+        (
+            "src/a.rs",
+            "pub struct Config;\n\nimpl Config {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct Other;\n\nimpl Other {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::a::Config;\n\npub fn parameter(x: Config) {\n    use crate::b::Other as Config;\n    x.go();\n}\n\npub fn outer_let() {\n    let x: Config = make();\n    {\n        use crate::b::Other as Config;\n        x.go();\n    }\n}\n\npub fn inner_let() {\n    use crate::b::Other as Config;\n    let x: Config = make();\n    x.go();\n}\n",
+        ),
+    ]);
+    for caller in ["parameter", "outer_let"] {
+        let from = format!("user::{caller}");
+        assert_eq!(
+            scan.call(&from, "a::Config::go"),
+            Some("resolved"),
+            "{caller}"
+        );
+        assert_eq!(scan.call(&from, "b::Other::go"), None, "{caller}");
+    }
+    assert_eq!(scan.call("user::inner_let", "a::Config::go"), None);
+}
+
+#[test]
+fn import_of_a_reexport_calls_what_the_reexport_names() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod api;\npub mod front;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/a.rs", "pub fn original() {}\n"),
+        (
+            "src/api.rs",
+            "pub use crate::a::original as exported;\npub use std::mem::swap;\n",
+        ),
+        ("src/front.rs", "pub use crate::api::exported as shown;\n"),
+        (
+            "src/other.rs",
+            "pub fn exported() {}\n\npub fn shown() {}\n\npub fn swap() {}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::api::exported as invoke;\nuse crate::api::swap;\nuse crate::front::shown;\nuse crate::other::exported;\n\npub fn renamed() {\n    invoke();\n}\n\npub fn two_hops() {\n    shown();\n}\n\npub fn external() {\n    swap();\n}\n\npub fn direct() {\n    exported();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::renamed", "a::original"), Some("resolved"));
+    assert_eq!(scan.call("user::renamed", "other::exported"), None);
+    assert_eq!(scan.call("user::two_hops", "a::original"), Some("resolved"));
+    assert_eq!(scan.call("user::two_hops", "other::shown"), None);
+    assert_eq!(scan.call("user::external", "other::swap"), None);
+    assert_eq!(
+        scan.call("user::direct", "other::exported"),
+        Some("resolved")
+    );
+}
+
+#[test]
+fn import_names_the_callee_of_a_bare_call() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+        (
+            "src/a.rs",
+            "pub fn s() {}\n\npub fn size() {}\n\npub fn swap() {}\n",
+        ),
+        ("src/b.rs", "pub fn size() {}\n"),
+        (
+            "src/c.rs",
+            "use std::mem;\nuse std::mem::swap;\nuse crate::b::size;\nuse crate::a::size as renamed;\n\npub fn std_alias() {\n    use core::mem::size_of as s;\n    s::<u8>();\n}\n\npub fn std_import(a: &mut u8, b: &mut u8) {\n    swap(a, b);\n    mem::swap(a, b);\n}\n\npub fn picks_b() {\n    size();\n}\n\npub fn picks_a() {\n    renamed();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("c::std_alias", "a::s"), None);
+    assert_eq!(scan.call("c::std_import", "a::swap"), None);
+    assert_eq!(scan.call("c::picks_b", "b::size"), Some("resolved"));
+    assert_eq!(scan.call("c::picks_b", "a::size"), None);
+    assert_eq!(scan.call("c::picks_a", "a::size"), Some("resolved"));
+}
+
+#[test]
+fn reference_receiver_is_not_resolved_to_an_owned_trait_impl() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod map;\nuse map::Map;\n\npub fn shared(map: &Map) {\n    map.into_iter();\n}\n\npub fn owned(map: Map) {\n    map.into_iter();\n}\n",
+        ),
+        (
+            "src/map.rs",
+            "pub struct Map;\n\nimpl IntoIterator for Map {\n    type Item = u8;\n    type IntoIter = std::vec::IntoIter<u8>;\n\n    fn into_iter(self) -> Self::IntoIter {\n        Vec::new().into_iter()\n    }\n}\n\nimpl<'a> IntoIterator for &'a Map {\n    type Item = u8;\n    type IntoIter = std::vec::IntoIter<u8>;\n\n    fn into_iter(self) -> Self::IntoIter {\n        Vec::new().into_iter()\n    }\n}\n",
+        ),
+    ]);
+    let into_iter = "map::IntoIterator for Map::into_iter";
+    assert_eq!(scan.call("shared", into_iter), Some("ambiguous"));
+    assert_eq!(scan.call("owned", into_iter), Some("resolved"));
+}
+
+#[test]
+fn typed_receiver_of_a_same_named_external_type_is_not_resolved() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct Error;\n\nimpl Error {\n    pub fn depth(&self) -> usize {\n        1\n    }\n}\n\npub fn foreign(err: walkdir::Error) -> usize {\n    err.depth()\n}\n\npub fn own(err: &Error) -> usize {\n    err.depth()\n}\n",
+    )]);
+    assert_eq!(scan.call("foreign", "Error::depth"), Some("ambiguous"));
+    assert_eq!(scan.call("own", "Error::depth"), Some("resolved"));
+}
+
+#[test]
+fn unknown_crate_name_means_the_package_only_in_an_auxiliary_target() {
+    let library = "pub mod de;\npub mod user;\n\npub use de::from_str;\n";
+    let scan = scan(&[
+        ("src/lib.rs", library),
+        ("src/de.rs", "pub fn from_str() {}\n"),
+        (
+            "src/user.rs",
+            "use toml::from_str;\n\npub fn foreign() {\n    from_str();\n}\n",
+        ),
+        (
+            "tests/it.rs",
+            "use my_package::from_str;\n\n#[test]\nfn own() {\n    from_str();\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        scan.call("user::foreign", "de::from_str"),
+        Some("ambiguous")
+    );
+    assert_eq!(scan.call("own", "de::from_str"), Some("resolved"));
+}
+
+#[test]
+fn binary_reaches_its_library_by_package_name() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod repo;\n"),
+        (
+            "src/repo.rs",
+            "pub struct Index;\n\nimpl Index {\n    pub fn owner(&self) {}\n}\n\npub fn open() {}\n",
+        ),
+        (
+            "src/main.rs",
+            "use my_package::repo::{Index, open};\n\nfn show(index: &Index) {\n    index.owner();\n    open();\n}\n\nfn main() {}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("show", "repo::Index::owner"), Some("resolved"));
+    assert_eq!(scan.call("show", "repo::open"), Some("resolved"));
+}
+
+#[test]
+fn path_through_a_re_export_reaches_the_definition() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod query;\npub mod cli;\n"),
+        (
+            "src/query/mod.rs",
+            "pub mod repo;\npub use repo::{Index, open};\n",
+        ),
+        (
+            "src/query/repo.rs",
+            "pub struct Index;\n\nimpl Index {\n    pub fn owner(&self) {}\n}\n\npub fn open() {}\n",
+        ),
+        (
+            "src/cli.rs",
+            "use super::*;\n\npub fn show(index: &query::Index) {\n    index.owner();\n}\n\npub fn load() {\n    use query::open;\n    open();\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        scan.call("cli::show", "query::repo::Index::owner"),
+        Some("resolved")
+    );
+    assert_eq!(
+        scan.call("cli::load", "query::repo::open"),
+        Some("resolved")
+    );
+}
+
+#[test]
+fn function_wins_over_an_imported_module_of_the_same_name() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "use scip::types::descriptor;\n\nfn descriptor() {}\n\npub fn build() {\n    descriptor();\n}\n",
+    )]);
+    assert_eq!(scan.call("build", "descriptor"), Some("resolved"));
+}
+
+#[test]
+fn a_variable_does_not_shadow_a_module_of_the_same_name() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod syntax;\npub mod api;\n"),
+        (
+            "src/syntax.rs",
+            "pub struct Config;\n\nimpl Config {\n    pub fn octal(&self) {}\n}\n",
+        ),
+        (
+            "src/api.rs",
+            "use crate::syntax;\n\npub struct Config;\n\npub fn build(syntax: &syntax::Config) {\n    syntax.octal();\n    syntax::Config::octal(syntax);\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        scan.call("api::build", "syntax::Config::octal"),
+        Some("resolved")
+    );
+}
+
+/// The issue #656 repro, through the binary.
+#[test]
+fn transitive_callers_skip_callers_of_a_same_named_closure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    write(
+        temp.path(),
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            (
+                "src/a.rs",
+                "pub fn walk() -> i32 {\n    1\n}\n\npub fn real() -> i32 {\n    walk()\n}\n",
+            ),
+            (
+                "src/b.rs",
+                "pub fn run(walk: impl FnOnce() -> i32) -> i32 {\n    walk()\n}\n",
+            ),
+        ],
+    );
+    let graph = temp.path().join("g.jsonl");
+    let eg = env!("CARGO_BIN_EXE_eg");
+    let scanned = Command::new(eg)
+        .args(["scan".as_ref(), temp.path(), "--out".as_ref(), &graph])
+        .output()
+        .expect("eg scan");
+    assert!(scanned.status.success(), "{scanned:?}");
+    let answer = Command::new(eg)
+        .args(["query", "transitive-callers", "a::walk", "--format", "text"])
+        .arg("--graph")
+        .arg(&graph)
+        .output()
+        .expect("eg query");
+    let text = String::from_utf8_lossy(&answer.stdout);
+    assert!(text.contains("a::real"), "{text}");
+    assert!(!text.contains("b::run"), "{text}");
+}
