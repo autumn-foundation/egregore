@@ -183,10 +183,13 @@ use crate::{
 /// 37 -> 38: call facts carry what the callee's written path refers to, and
 /// mark calls of local bindings (issues #667, #656). A cache written before
 /// would resolve calls without them and keep the same-named wrong callees.
+/// 38 -> 39: a bare call carries the functions it names in the caller's own
+/// module (issue #716). A cache written before would keep an `ambiguous` edge
+/// to every same-named function of other modules.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 38;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 39;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

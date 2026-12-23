@@ -694,7 +694,34 @@ its name when that name is unique in the crate, else not at all; an unknown crat
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
 are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` is now 38. A re-scan re-labels every edge.
+facts did, so `CACHE_SCHEMA_VERSION` went 37 → 38. A re-scan re-labels every edge.
+Tests: `tests/integration/call_callee_identity.rs`.
+
+### A bare call means the caller's own module (#716)
+
+`now()` in module `a` is `a::now` when `a` defines that function, whatever other
+modules define. The extractor records the function's ID on the call
+(`own_functions`), the edge is `resolved`, and no other definition gets an edge.
+The name stays with the rules above when something nearer or a `cfg` can bind it:
+a local binding, an item or import of an enclosing block (also around a nested
+function), a glob import in a block, or a module-level import of the same name.
+A module-level glob import does not compete, because a module's own item shadows
+it. `#[cfg]` alternatives of the function are `ambiguous` among themselves.
+
+When one file defines the name in several places, the edge goes to the caller's
+own function, not to the last definition in the file.
+
+Measured against rust-analyzer 1.95.0 on ripgrep, serde_json, regex and clap
+(2026-12-23): 6819 of 6822 judged `resolved` edges are correct, before 6203 of
+6206; the 3 wrong ones are the same and none is a bare call. No true call lost
+its edge. On this repository `ambiguous` edges fell from 527,932 to 261,318 and
+the graph file from 593 MB to 407 MB.
+
+Honest limits: a function that a macro generates is not in the graph, so its
+callers keep the old fan-out; a call inside a macro's arguments keeps its
+unlabeled same-file edge. A function under a `#[cfg]` is `resolved` even when a
+glob import supplies the name in the other configuration. No record shape
+changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 38 → 39.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)

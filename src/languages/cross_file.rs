@@ -271,16 +271,21 @@ pub struct CallSiteFact {
     /// by name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub calls_local_binding: bool,
+    /// Record IDs of the functions that a bare call names in the caller's own
+    /// module (issue #716): more than one only for `cfg` alternatives. When it
+    /// is not empty, nothing else in the repository can be the callee.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_functions: Vec<String>,
     /// Source span of the call expression.
     pub span: SourceSpan,
 }
 
 impl CallSiteFact {
-    /// Whether the per-file textual pass must leave this call's (caller, name)
-    /// pair to the repo-wide pass, because matching it by name alone is wrong:
-    /// a trait dispatch (issue #267), a call of a local binding (issue #656),
-    /// or a bare call of a function imported from outside the repository.
-    pub(crate) fn suppresses_textual_edge(&self) -> bool {
+    /// Whether matching this call's (caller, name) pair by name alone is wrong
+    /// whatever the file defines: a trait dispatch (issue #267), a call of a
+    /// local binding (issue #656), or a bare call of a function imported from
+    /// outside the repository.
+    fn defies_name_match(&self) -> bool {
         self.dispatch_trait.is_some()
             || self.calls_local_binding
             || (self.call_kind == CallKind::Direct
@@ -594,6 +599,38 @@ pub struct FileFacts {
 }
 
 impl FileFacts {
+    /// The calls whose (caller, name) pair the per-file textual pass must leave
+    /// to the repo-wide pass, because matching it by name alone is wrong.
+    ///
+    /// The textual pass links a simple name to the file's last definition of
+    /// it. A bare call can mean another one: its own module's function (issue
+    /// #716), or the function that an import names.
+    pub(crate) fn textually_unmatchable_calls(&self) -> impl Iterator<Item = &CallSiteFact> {
+        let textual_targets: BTreeMap<&str, &DefinitionFact> = self
+            .definitions
+            .iter()
+            .map(|definition| (definition.simple_name.as_str(), definition))
+            .collect();
+        self.call_sites.iter().filter(move |call| {
+            if call.defies_name_match() {
+                return true;
+            }
+            let target = call
+                .callee_segments
+                .last()
+                .and_then(|name| textual_targets.get(name.as_str()));
+            let Some(target) = target.filter(|_| call.call_kind == CallKind::Direct) else {
+                return false;
+            };
+            match (call.own_functions.as_slice(), &call.callee_path) {
+                ([], None) => false,
+                ([], Some(PathBinding::InCrate(path))) => *path != target.qualified_name,
+                ([], Some(PathBinding::Named(_) | PathBinding::External)) => true,
+                (own, _) => own != [target.id.as_str()],
+            }
+        })
+    }
+
     /// Returns `true` when the file exported no cross-file resolution facts of
     /// any kind.
     #[must_use]
@@ -2152,7 +2189,7 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
 }
 
 /// Per-body set of simple callee names whose textual match is suppressed
-/// ([`CallSiteFact::suppresses_textual_edge`]). The per-file textual pass suppresses its own CALLS edge for
+/// ([`FileFacts::textually_unmatchable_calls`]). The per-file textual pass suppresses its own CALLS edge for
 /// these names (the repo-wide pass owns those pairs, same-file
 /// included), so the cross-file pass must emit the same-file pairs it would
 /// otherwise skip — for the dispatch sites AND for any static site in the same
@@ -2161,10 +2198,8 @@ fn join_segments(dir: &[String], suffix: &str) -> Option<String> {
 /// suppression.
 fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>> {
     let mut suppressed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for call in &facts.call_sites {
-        if call.suppresses_textual_edge()
-            && let Some(simple_name) = call.callee_segments.last()
-        {
+    for call in facts.textually_unmatchable_calls() {
+        if let Some(simple_name) = call.callee_segments.last() {
             suppressed
                 .entry(call.caller_id.as_str())
                 .or_default()
@@ -2388,6 +2423,11 @@ fn resolve_file_calls(
 ) -> FileCallMaps {
     let mut maps = FileCallMaps::default();
     let dispatch_suppressed = dispatch_suppressed_names(facts);
+    let definitions_by_id: BTreeMap<&str, &DefinitionFact> = facts
+        .definitions
+        .iter()
+        .map(|definition| (definition.id.as_str(), definition))
+        .collect();
     for call in &facts.call_sites {
         let Some(simple_name) = call.callee_segments.last() else {
             continue;
@@ -2423,7 +2463,19 @@ fn resolve_file_calls(
             record_block_local_call(call, &block_locals, &mut maps.edges);
             continue;
         }
-        let candidates = index.candidates(call, simple_name, caller_crate_root);
+        // A function of the caller's own module is always in the caller's file,
+        // so this reads nothing from the repo-wide index.
+        let own_functions: Vec<&DefinitionFact> = call
+            .own_functions
+            .iter()
+            .filter_map(|id| definitions_by_id.get(id.as_str()).copied())
+            .collect();
+        let calls_own_module = !own_functions.is_empty();
+        let candidates = if calls_own_module {
+            own_functions
+        } else {
+            index.candidates(call, simple_name, caller_crate_root)
+        };
         let is_dispatch = call.dispatch_trait.is_some();
         // Same-file pairs are emitted by the per-file textual pass for
         // ordinary names; for dispatch-suppressed names that pass stays
@@ -2433,7 +2485,11 @@ fn resolve_file_calls(
             || dispatch_suppressed
                 .get(call.caller_id.as_str())
                 .is_some_and(|names| names.contains(simple_name.as_str()));
-        match index.call_resolution(call, &candidates, caller_crate_root) {
+        let resolution = match candidates.as_slice() {
+            [_] if calls_own_module => Some(CallResolution::Resolved),
+            _ => index.call_resolution(call, &candidates, caller_crate_root),
+        };
+        match resolution {
             None => {
                 if let Some(trait_path) = &call.dispatch_trait {
                     record_unresolved_dispatch(
@@ -2723,6 +2779,7 @@ pub fn cross_file_route_records(
                 callee_path: None,
                 self_form: None,
                 calls_local_binding: false,
+                own_functions: Vec::new(),
                 caller_id: site.owner_id.clone(),
                 caller_name: site.owner_name.clone(),
                 callee_display: site.handler_display.clone(),
@@ -4623,7 +4680,7 @@ impl<'facts> DefinitionIndex<'facts> {
     }
 }
 
-fn is_free_function(definition: &DefinitionFact) -> bool {
+pub(crate) fn is_free_function(definition: &DefinitionFact) -> bool {
     // Trait methods keep `symbol_kind == "function"` but are NOT free
     // functions: a bare `read()` (`Direct`, or a single-segment `Path`) can
     // never invoke a trait method, so excluding them here closes the
@@ -4718,6 +4775,7 @@ mod tests {
             callee_path: None,
             self_form: None,
             calls_local_binding: false,
+            own_functions: Vec::new(),
             caller_id: caller_id.to_owned(),
             caller_name: caller_id.to_owned(),
             callee_display: display.to_owned(),

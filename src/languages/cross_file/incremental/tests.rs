@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::super::{
     BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, DefinitionFact, FileFacts,
     ImplTargetFact, ImplTraitRelationFact, ModuleImportFact, OutOfLineModFact, PathBinding,
-    SelfForm, cross_file_call_records, same_file_call_resolutions,
+    SelfForm, cross_file_call_records, is_free_function, same_file_call_resolutions,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -218,6 +218,11 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             callee_path: named.and_then(|named| random_binding(rng, named)),
             self_form: random_self_form(rng),
             calls_local_binding: call_kind == CallKind::Direct && rng.below(6) == 0,
+            own_functions: if call_kind == CallKind::Direct && rng.below(3) == 0 {
+                own_functions(&facts, name)
+            } else {
+                Vec::new()
+            },
             caller_id: caller.clone(),
             caller_name: caller,
             callee_display: segments.join("::"),
@@ -232,6 +237,15 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
         });
     }
     facts
+}
+
+/// The file's functions named `name`, as the extractor lists them.
+fn own_functions(facts: &FileFacts, name: &str) -> Vec<String> {
+    let named = |definition: &&DefinitionFact| {
+        definition.simple_name == name && is_free_function(definition)
+    };
+    let functions = facts.definitions.iter().filter(named);
+    functions.map(|definition| definition.id.clone()).collect()
 }
 
 fn random_tree(rng: &mut Rng) -> BTreeMap<String, FileFacts> {
@@ -322,6 +336,7 @@ fn a_new_definition_elsewhere_invalidates_its_callers() {
         callee_path: None,
         self_form: None,
         calls_local_binding: false,
+        own_functions: Vec::new(),
         caller_id: "src/a.rs::main".to_owned(),
         caller_name: "main".to_owned(),
         callee_display: "helper".to_owned(),
@@ -434,6 +449,7 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
             callee_path: None,
             self_form: None,
             calls_local_binding: false,
+            own_functions: Vec::new(),
             caller_id: "src/a.rs::main".to_owned(),
             caller_name: "main".to_owned(),
             callee_display: "d.read".to_owned(),
