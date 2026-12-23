@@ -3125,7 +3125,9 @@ The lane reads two AST-derived relations only: `CALLS` edges whose
 `resolution` is `unresolved`, and each file's `IMPORTS` edges. Every written
 callee is resolved against the file's `use` declarations, so the lane is
 **alias-aware**: `use a::b::c as d; d(...)` reports under `a::b::c`, and a bare
-`spawn` imported via `use tokio::spawn;` reports under `tokio::spawn`.
+`spawn` imported via `use tokio::spawn;` reports under `tokio::spawn`. Nested
+groups and `self` leaves bind too: `use std::{fs::{self, File}, process::Command};`
+binds `fs`, `File` and `Command` to their full paths (issue #681).
 Matching is **segment-aware**: `aletheiadb` matches `aletheiadb::Store::open`
 but `tokio::spaw` never matches `tokio::spawn`. An ambiguous alias (two
 imports binding the same name in one file) resolves to nothing — resolution
