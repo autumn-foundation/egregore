@@ -87,6 +87,7 @@ mod task_overlap;
 mod task_evidence_gate;
 // Appended (issue #119); kept at the end to minimize cross-lane merge conflicts.
 mod task_list;
+mod test_hazards;
 mod transaction_time;
 mod transitive_callees;
 mod transitive_callers;
@@ -189,6 +190,7 @@ pub use stability::*;
 pub use subsystem::*;
 pub use symbols::*;
 pub use task_evidence::*;
+pub use test_hazards::*;
 pub use transaction_time::*;
 pub use transitive_callees::*;
 pub use transitive_callers::*;

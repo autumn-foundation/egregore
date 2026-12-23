@@ -880,6 +880,28 @@ impl CacheFile {
     }
 }
 
+/// The one field of a cache file that says which repository it describes.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Deserialize)]
+struct CacheIdentity {
+    #[serde(default)]
+    repository_id: Option<String>,
+}
+
+/// The `repository_id` recorded in the cache file text `raw`, or `None` when
+/// it is absent, empty or `raw` is not a readable cache.
+///
+/// Everything else in the cache is checked for JSON syntax and skipped, never
+/// built: a cache holds every extracted record of the repository, and
+/// [`CacheFile::load`] is about to parse them anyway.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn cached_repository_id(raw: &str) -> Option<String> {
+    serde_json::from_str::<CacheIdentity>(raw)
+        .ok()
+        .and_then(|cache| cache.repository_id)
+        .filter(|id| !id.is_empty())
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 struct CachedFile {
     hash: String,
@@ -1162,6 +1184,58 @@ mod tests {
     use super::{UNREADABLE_SOURCE_CACHE_HASH, file_hash, scan_repository_incremental_at};
     use crate::fs::SourceFile;
     use crate::ir::{GraphRecord, NodeKind, stable_id};
+
+    /// Reading only `repository_id` answers what a full parse of the cache
+    /// answers, for a cache this build wrote and for ones it cannot use.
+    #[cfg(feature = "embedded-aletheiadb")]
+    #[test]
+    fn cached_repository_id_matches_a_full_parse() {
+        let full_parse = |raw: &str| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()?
+                .get("repository_id")?
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        };
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        std::fs::write(repo.join("lib.rs"), "pub fn f() {}\n").expect("write");
+        let cache = temp.path().join("cache.json");
+        scan_repository_incremental_at(&repo, &cache, "2026-01-01T00:00:00Z").expect("scan");
+        let written = std::fs::read_to_string(&cache).expect("read cache");
+        assert!(super::cached_repository_id(&written).is_some());
+        assert_eq!(super::cached_repository_id(&written), full_parse(&written));
+
+        for (raw, expected) in [
+            // An older schema, with records this build could not decode.
+            (
+                r#"{"schema_version":4,"repository_id":"old","files":{"a.rs":{"records":[7]}}}"#,
+                Some("old"),
+            ),
+            // Only the top-level field counts, wherever it stands.
+            (
+                r#"{"files":{"repository_id":"nested"},"repository_id":"top"}"#,
+                Some("top"),
+            ),
+            (r#"{"repository_id":"a\u0062\n"}"#, Some("ab\n")),
+            (r#"{"files":{"repository_id":"nested"}}"#, None),
+            (r#"{"repository_id":""}"#, None),
+            (r#"{"repository_id":null}"#, None),
+            (r#"{"repository_id":7}"#, None),
+            (r#"{"repository_id":"cut","files":{"#, None),
+            ("", None),
+        ] {
+            assert_eq!(
+                super::cached_repository_id(raw).as_deref(),
+                expected,
+                "{raw}"
+            );
+            assert_eq!(super::cached_repository_id(raw), full_parse(raw), "{raw}");
+        }
+    }
 
     /// The HEAD-stale diff retires exactly the tree-shaped records of the
     /// HEAD replay that the working tree no longer has: never a history-only

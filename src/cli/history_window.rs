@@ -592,6 +592,7 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::Uses { repo, .. }
         | Q::Suppressions { repo, .. }
         | Q::Effects { repo, .. }
+        | Q::TestHazards { repo, .. }
         | Q::Since { repo, .. } => repo.as_ref(),
         #[cfg(feature = "embeddings")]
         Q::Semantic { repo, .. }
