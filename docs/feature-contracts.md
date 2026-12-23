@@ -2251,7 +2251,8 @@ matches the resulting path against a closed catalog of `std` entry points, plus 
 `async_std` twins in `fs`, `net` and `process`. Kinds, in answer order: `process`, `network`,
 `fs_write`, `fs_read`, `env`, `clock`, `exit`; `--also KIND=PATH` adds a dependency's entry points
 (`matched_by: also`). One row is one (function, written callee) pair with `path_basis`
-(`full_path` / `file_import` / `super_glob`). A call whose import is missing or conflicting is
+(`full_path` / `file_import` / `super_glob`). An import whose path starts with another imported name
+is followed to its end. A call whose import is missing, or conflicting at any step, is
 counted in `unproven_call_count`, never guessed; a test-code call is counted in `test_row_count`
 unless `--include-tests`. `call_span` is present only on the function that holds the file's first
 call with that spelling, else `call_span_absent_reason`. `--from <name | record ID>` keeps what one

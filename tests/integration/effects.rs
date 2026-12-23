@@ -9,7 +9,7 @@
 
 #![allow(missing_docs, clippy::doc_markdown)]
 
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 
 use aletheia_egregore::{
     GraphRecord,
@@ -498,6 +498,131 @@ mod two {
         ask(&scan(dir.path()), &EffectsOptions::default()),
         Err(EffectsError::NoEffects {
             unproven_call_count: 2,
+            test_row_count: 0,
+            depth_capped: false,
+        })
+    );
+}
+
+#[test]
+fn an_import_that_starts_with_an_imported_name_is_followed_to_its_full_path() {
+    // Two steps (`slurp`), three (`Proc`), and an import of its own head's
+    // name (`fs`). `::disk` is a crate, not the import named `disk`.
+    let dir = fixture_repo(&[
+        (
+            "src/lib.rs",
+            r#"use std as base;
+use base::process as proc;
+use proc::Command as Proc;
+use std::fs as disk;
+use disk::read as slurp;
+use ::disk::write as absolute;
+
+pub mod own;
+
+pub fn load() {
+    slurp("x").ok();
+}
+
+pub fn run() {
+    Proc::new("x");
+}
+
+pub fn elsewhere() {
+    absolute("x", "y");
+}
+"#,
+        ),
+        (
+            "src/own.rs",
+            "use fs::read as fs;\n\npub fn own() {\n    fs(\"x\");\n}\n",
+        ),
+    ]);
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    assert_eq!(
+        lines(&report),
+        [
+            "process run std::process::Command::new",
+            "fs_read load std::fs::read",
+        ]
+    );
+    assert!(report.rows.iter().all(|r| r.path_basis == "file_import"));
+    assert_eq!(report.unproven_call_count, 0, "{report:#?}");
+}
+
+#[test]
+fn a_chain_of_imports_continues_in_the_parent_module_it_reaches() {
+    // `cmd.rs` finds `disk` through its glob; what `disk` starts with is then
+    // read in `lib.rs`, where `base` is bound, not in `cmd.rs`.
+    let dir = fixture_repo(&[
+        (
+            "src/lib.rs",
+            "use std as base;\nuse base::fs as disk;\n\npub mod cmd;\n",
+        ),
+        (
+            "src/cmd.rs",
+            "use super::*;\nuse disk::read;\nuse other::base;\n\npub fn run() {\n    read(\"x\").ok();\n}\n",
+        ),
+    ]);
+    let report = ask(&scan(dir.path()), &EffectsOptions::default()).expect("answer");
+    assert_eq!(lines(&report), ["fs_read cmd::run std::fs::read"]);
+    assert_eq!(report.rows[0].path_basis, "super_glob");
+}
+
+#[test]
+fn a_cycle_of_imports_ends_without_an_effect() {
+    let dir = fixture_repo(&[(
+        "src/lib.rs",
+        "use b::read as a;\nuse a::write as b;\n\npub fn run() {\n    a(\"x\");\n    b(\"x\");\n}\n",
+    )]);
+    assert_eq!(
+        ask(&scan(dir.path()), &EffectsOptions::default()),
+        Err(EffectsError::NoEffects {
+            unproven_call_count: 0,
+            test_row_count: 0,
+            depth_capped: false,
+        })
+    );
+}
+
+#[test]
+fn a_conflict_inside_a_chain_of_imports_is_counted() {
+    // `slurp` has one binding, but the `disk` it starts with has two. `fs` in
+    // `twice.rs` names a module and a function, so `fs(..)` could be either.
+    let dir = fixture_repo(&[
+        (
+            "src/lib.rs",
+            "pub mod twice;\n\nmod one {\n    use std::fs as disk;\n    use disk::read as slurp;\n    pub fn run() {\n        slurp(\"x\").ok();\n    }\n}\nmod two {\n    use crate::store as disk;\n}\n",
+        ),
+        (
+            "src/twice.rs",
+            "use std::fs;\nuse fs::read as fs;\n\npub fn run() {\n    fs(\"x\").ok();\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        ask(&scan(dir.path()), &EffectsOptions::default()),
+        Err(EffectsError::NoEffects {
+            unproven_call_count: 2,
+            test_row_count: 0,
+            depth_capped: false,
+        })
+    );
+}
+
+#[test]
+fn a_chain_with_too_many_readings_is_counted_not_walked() {
+    // Forty names with two bindings each: 2^40 paths `n0` could be.
+    let mut source = String::new();
+    for i in 0..40 {
+        let next = i + 1;
+        writeln!(source, "use n{next}::a as n{i};\nuse n{next}::b as n{i};").unwrap();
+    }
+    source.push_str("\npub fn run() {\n    n0(\"x\");\n}\n");
+    let dir = fixture_repo(&[("src/lib.rs", &source)]);
+    assert_eq!(
+        ask(&scan(dir.path()), &EffectsOptions::default()),
+        Err(EffectsError::NoEffects {
+            unproven_call_count: 1,
             test_row_count: 0,
             depth_capped: false,
         })
