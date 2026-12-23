@@ -100,13 +100,13 @@ impl EmbeddedAletheiaSink {
             } else {
                 self.read_node_record_internal(&record_id, node_id)
             };
-            let superseded_deletion_of = if is_tombstone {
-                property("deleted_id")?.filter(|deleted_id| {
-                    // An older copy of a tombstone ID was only written again
-                    // because a write in between had superseded it.
-                    self.tombstone_ids.get(&record_id) != Some(&node_id)
-                        || self.tombstone_node_is_stale(node_id, deleted_id)
-                })
+            // An older copy of a tombstone ID was only written again because a
+            // write in between had superseded it.
+            let superseded = is_tombstone
+                && (self.tombstone_ids.get(&record_id) != Some(&node_id)
+                    || self.stored_tombstone_is_stale(&record_id)?);
+            let superseded_deletion_of = if superseded {
+                property("deleted_id")?
             } else {
                 None
             };

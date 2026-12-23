@@ -1373,19 +1373,8 @@ impl EmbeddedAletheiaSink {
         // has a superseded tombstone beside the active one, and a deleted row must cite
         // the active one (issue #713).
         let mut stale_tombstone_record_ids = std::collections::BTreeSet::new();
-        for (tombstone_record_id, &tombstone_node_id) in &self.tombstone_ids {
-            let node = self
-                .view_node(tombstone_node_id)
-                .map_err(|error| read_back_error("read_all_records", error.to_string()))?;
-            let Some(deleted_id) = optional_str_property(
-                "read_all_records",
-                "deleted_id",
-                node.get_property("deleted_id"),
-            )?
-            else {
-                continue;
-            };
-            if self.tombstone_node_is_stale(tombstone_node_id, &deleted_id) {
+        for tombstone_record_id in self.tombstone_ids.keys() {
+            if self.stored_tombstone_is_stale(tombstone_record_id)? {
                 stale_tombstone_record_ids.insert(tombstone_record_id.as_str());
             }
         }
