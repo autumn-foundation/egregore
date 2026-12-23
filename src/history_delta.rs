@@ -1818,19 +1818,48 @@ fn compare_concatenated(left: [&[u8]; 3], right: [&[u8]; 3]) -> Ordering {
 /// whose lines tie are equal (a `GraphRecord` serializes every field it has,
 /// with no skipped fields and no unordered maps), so how ties land cannot
 /// show.
+///
+/// The versions of an ID that also has an unstamped version (a working-tree
+/// scan or refresh) then go back to the order of the file: a reader takes the
+/// last one as current (issue #713).
 fn sort_by_line(records: Vec<(usize, GraphRecord)>, stored: usize) -> Vec<GraphRecord> {
     let mut keys = LineKeys::new(stored);
     let mut sorted: Vec<GraphRecord> = Vec::with_capacity(records.len());
     let mut order: Vec<(LineKey, usize)> = Vec::with_capacity(records.len());
+    let mut origins: Vec<usize> = Vec::with_capacity(records.len());
     for (origin, mut record) in records {
         order.push((keys.key(origin, &mut record), sorted.len()));
+        origins.push(origin);
         sorted.push(record);
     }
     order.sort_unstable_by(|left, right| keys.compare(&left.0, &right.0));
-    let source: Vec<usize> = order.into_iter().map(|(_, slot)| slot).collect();
+    let mut source: Vec<usize> = order.into_iter().map(|(_, slot)| slot).collect();
     drop(keys);
+    restore_write_order(&sorted, &origins, &mut source);
     permute_in_place(&mut sorted, &source);
     sorted
+}
+
+/// Reorders the slots of `source`, a line-sorted permutation of `records`: the
+/// versions of a node or edge ID that has an unstamped one stand in the order
+/// of the stored records they come from. Copies of one stored record keep
+/// their line order, and so does every other ID.
+fn restore_write_order(records: &[GraphRecord], origins: &[usize], source: &mut [usize]) {
+    let same_id = |left: &usize, right: &usize| {
+        let (left, right) = (&records[*left], &records[*right]);
+        std::mem::discriminant(left) == std::mem::discriminant(right) && left.id() == right.id()
+    };
+    for versions in source.chunk_by_mut(same_id) {
+        let unstamped = |slot: &usize| match &records[*slot] {
+            GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
+                temporal.is_none()
+            }
+            GraphRecord::Tombstone { .. } => false,
+        };
+        if versions.len() > 1 && versions.iter().any(unstamped) {
+            versions.sort_by_key(|&slot| origins[slot]);
+        }
+    }
 }
 
 /// Rearranges `items` so position `i` holds the item that was at

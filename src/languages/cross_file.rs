@@ -3533,6 +3533,20 @@ pub(crate) fn bind_import_path(path: &str, module_names: &[String]) -> Option<Pa
     })
 }
 
+/// [`bind_import_path`] for the module that `use module::*;` opens. The module
+/// can be a bare `crate` or `super`; the crate root is `InCrate("")`.
+pub(crate) fn bind_glob_path(module: &str, module_names: &[String]) -> Option<PathBinding> {
+    let opened = |path: String| {
+        path.strip_suffix('*')
+            .map(|path| path.trim_end_matches("::").to_owned())
+    };
+    match bind_import_path(&format!("{module}::*"), module_names)? {
+        PathBinding::InCrate(path) => opened(path).map(PathBinding::InCrate),
+        PathBinding::Named(path) => opened(path).map(PathBinding::Named),
+        PathBinding::External => Some(PathBinding::External),
+    }
+}
+
 /// Normalizes an absolute `crate::`/`self::`/`super::` trait path to the
 /// crate-root-relative qualified name the index keys on (issue #344), mirroring
 /// the local resolver's `normalize_local_trait_path`.

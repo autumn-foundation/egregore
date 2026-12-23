@@ -540,10 +540,15 @@ read-only) and emits nodes, edges, valid-time tombstones, diagnostics,
 superseded versions, and unknown-version records across all domains in the exact
 shapes `scan`/`ingest` emit, so re-ingesting the export into a fresh `--data-dir`
 reproduces the `eg inspect` totals and per-domain/kind/schema-version counts
-(parity holds for stores without retractions). Lines are sorted and `\n`-joined
-as `Graph::to_jsonl` does, so repeated exports of an unchanged store are
-byte-identical. The one deliberate deviation from "every physical record": a
-record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
+(parity holds for stores ingested once, without retractions). Order (#713):
+edges, nodes, tombstones, each by record ID, and the versions of one ID in write
+order, so the last one is current for `--graph` reads and for a re-ingest; a
+tombstone that a later write superseded and an edge version that a later one
+repeats are left out; in a store with history the working-tree versions of an ID
+stand after its commit versions when newer, else before them, and ingest writes
+them after (or before) every commit version of the batch. Repeated exports of an
+unchanged store are byte-identical. The privacy deviation from "every physical
+record": a record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
 re-emitted (every physical version of the suppressed id is dropped, fail-closed
 on privacy, AND any surviving edge whose source/target endpoint is a suppressed
 id is dropped — the JSONL analog of the serving read's liveness, so no live edge
@@ -678,6 +683,12 @@ type whose `impl` block holds the candidate:
 - **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
   binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
   crate that the repository does not hold is at most `ambiguous`.
+- **Star re-exports.** When the imported module does not hold the name itself,
+  its `pub use m::*` items are followed, through any number of globs, to the
+  module that does (issue #719); a glob of an imported module (`use m as n;
+  pub use n::*`) opens the module it names. A private import does not pass through a glob
+  from outside its module. When no followed module holds the name (an outside
+  crate, a macro), a same-named function elsewhere is at most `ambiguous`.
 
 Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
 rust-analyzer judged its call site; before = trunk `481faa9`):
@@ -704,8 +715,10 @@ Honest limits: a type that only a glob import brings into scope is identified by
 its name when that name is unique in the crate, else not at all; an unknown crate
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
-are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` went 37 → 38. A re-scan re-labels every edge.
+are invisible; the facts do not hold a function's visibility, so a private
+function behind a glob counts as re-exported, and an edition 2015 glob path that
+starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+facts did, so `CACHE_SCHEMA_VERSION` went to 38, and to 40 for #719. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### A bare call means the caller's own module (#716)
@@ -732,7 +745,7 @@ Honest limits: a function that a macro generates is not in the graph, so its
 callers keep the old fan-out; a call inside a macro's arguments keeps its
 unlabeled same-file edge. A function under a `#[cfg]` is `resolved` even when a
 glob import supplies the name in the other configuration. No record shape
-changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 38 → 39.
+changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 40 → 41.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
@@ -2837,7 +2850,7 @@ FAIL-CLOSED (`failed_evidence` > `dangling_evidence` > `ambiguous_versions` >
 so a passing link can never mask a failing or dangling one; every handle rides on
 the row in `closing_links` with its own closed-set `resolution` so the derivation
 is auditable rather than asserted. ORDERING: Egregore writes graph JSONL with
-lexicographically SORTED lines (`Graph::to_jsonl`, `eg export`), so over `--graph`
+lexicographically SORTED lines (`Graph::to_jsonl`; only `eg export` keeps the write order of one id), so over `--graph`
 the relative order of two writes of one id says NOTHING about which is current —
 this lane therefore never decides an outcome by position: when live versions of a
 closing record DISAGREE the link resolves `ambiguous_versions` and the criterion is
