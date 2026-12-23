@@ -735,6 +735,11 @@ const RUN: &str = r#"{"format":"littleguy-run/1","agent":"vesper","session":"cha
 
 const POST: &str = r#"{"format":"board-post/1","board":"widget","thread":"t-12","post":"p-40","author":"vesper","at":"2026-12-07T10:02:00Z","text":"The parser change broke the empty-input case."}"#;
 
+const SPAN: &str = r#"{"format":"span-rollup/1","service":"littleguy","revision":"0c039b0e5a1f4b8f0d6a2c9e7b1d3f5a8c0e2d4b","name":"execute_tool {name}","code":{"path":"crates/littleguy/src/tools/run.rs","line":88},"hour":"2026-12-13T22:00:00Z","count":3,"errors":1,"error_kinds":["timeout"],"p50_us":900,"p95_us":4000,"max_us":4100,"histogram":{"base_us":1,"counts":[[9,2],[11,1]]},"exemplars":["4bf92f3577b34da6a3ce929d0e0e4736"],"agents":["vesper"]}"#;
+
+const LOG: &str = "2026-12-07T10:00:00Z WARN lg::engine: model call failed: timeout after 30s\n\
+                   2026-12-07T10:05:00Z ERROR lg::tools: tool board__post failed: 429\n";
+
 fn post_data(index: &Index, path: &str, body: &str) -> (u16, Value) {
     let response = match ureq::post(&format!("{}{path}", index.base))
         .set("Authorization", &format!("Bearer {TOKEN}"))
@@ -790,6 +795,53 @@ fn runs_and_posts_are_written_once_however_often_they_come() {
     assert_eq!(count(&index, "ToolCall"), 2);
     assert_eq!(count(&index, "Observation"), 1);
     assert_eq!(count(&index, "Artifact"), 1);
+}
+
+/// The stored versions of every record kind, by class and kind.
+fn counts(index: &Index) -> Value {
+    let output = Command::new(cargo_bin("eg"))
+        .args(["inspect", "--data-dir"])
+        .arg(&index.data_dir)
+        .output()
+        .expect("inspect runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("inspect json");
+    report["domain_counts"].clone()
+}
+
+/// Issue #639: a feed that timed out sends its batch again, under a new
+/// idempotency key, and the first send may have committed.
+#[test]
+fn a_redelivered_batch_adds_nothing_in_any_feed() {
+    let index = start();
+    let project = concat!(
+        r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
+        "\n",
+        r#"{"kind":"task","local_id":"proposal-7","title":"Fix the empty input case","status":"open","priority":"normal","assignees":["vesper"],"labels":["branch"],"created_at":"2026-12-07T10:00:00Z","updated_at":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+    );
+    let batches = [
+        ("/feed/runs", RUN),
+        ("/feed/board", POST),
+        ("/feed/logs?agent=vesper", LOG),
+        ("/feed/spans?repo=acme/widget", SPAN),
+        ("/feed/project", project),
+    ];
+    for (path, body) in batches {
+        let (status, reply) = post_data(&index, path, body);
+        assert_eq!(status, 200, "{path}: {reply}");
+        let first = counts(&index);
+        // An importer stamps the second it runs in. The batch comes again in
+        // a later one.
+        thread::sleep(Duration::from_millis(1_100));
+        let (status, reply) = post_data(&index, path, body);
+        assert_eq!(status, 200, "{path}: {reply}");
+        assert_eq!(counts(&index), first, "{path}");
+    }
 }
 
 #[test]

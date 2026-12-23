@@ -60,10 +60,20 @@ made them differ.
    co-live commit with no parent where both twins existed (the commit that
    made the copy, or brought one back) is not an edit.
 4. **Edits.** A twin is *edited* at a commit when its stored body (the
-   comment-stripped, whitespace-collapsed body, #206) differs from every
-   parent snapshot it has there, the same rule as `hotspots`: a merge that
-   keeps one side's body is not a second edit. Both twins edited is a
-   **co-edit**; one twin edited is a **lone edit**.
+   comment-stripped, whitespace-collapsed body, #206) differs from its body at
+   every **co-live parent**, a parent where both twins existed. A merge that
+   keeps the body of one co-live side is therefore not a second edit. Both
+   twins edited is a **co-edit**; one twin edited is a **lone edit**.
+
+   A copy pasted on one branch while the original is fixed on another meets
+   the fix only at the merge, so **the merge is the lone edit** (#648). Its
+   `merged_in` names where the body came from: `parent_commit`, the merge
+   parent without the other twin that holds it, and `introduced_by_commit`,
+   the commit on that line that wrote it (`null` when that is older than the
+   indexed history or the window). If the line changed the twin several times,
+   only the commit that wrote the merged body is named. `merged_in` is absent
+   on every other lone edit, including a merge whose result matches no such
+   parent.
 5. **Similarity over time.** Each lone edit carries the pair similarity
    before (at the first parent where both twins existed) and after. A lone
    edit that lowers it is **diverging**. A lone edit whose parent bodies had
@@ -112,13 +122,15 @@ One JSON line:
    "co_edit_count":1,"lone_edit_count":1,"diverging_lone_edit_count":1,"twin_split_count":1,
    "lone_edits":[{"commit":"9ad3…","valid_time":"2026-01-03T00:00:00Z","edited":"a",
      "edited_record_id":"codegraph:v…","similarity_before_basis_points":10000,
-     "similarity_after_basis_points":8125,"twin_split":true}]}],
+     "similarity_after_basis_points":8125,"twin_split":true,
+     "merged_in":{"parent_commit":"77b1…","introduced_by_commit":"c02e…"}}]}],
  "corpus_mode":"union","corpus_mode_source":"default","corpus_disclaimer":"…"}}
 ```
 
 `--format text` prints one header line, the disclaimer, then per pair one line
 citing both twins by `name @ path:start-end` and one indented line per lone
-edit. Paths and names are control-character sanitized.
+edit, ending in `merged in from <commit>` when a merge brought the edit in.
+Paths and names are control-character sanitized.
 
 ## Exit codes
 
@@ -140,5 +152,10 @@ edit. Paths and names are control-character sanitized.
 - **A lone edit is not a bug.** Twins are often meant to differ (a
   deliberate divergence). The lane says where a fix *could* have been
   missed; reading both bodies decides.
+- **One fix can be several lone edits.** Two long-lived branches that each
+  merge the same fix are two merges, so two lone edits; they share one
+  `introduced_by_commit`. A cherry-picked fix counts once per commit.
+- **Twins that first meet at a merge** (no parent had both) start at that
+  merge; what either line did before is not on the pair.
 - A window (`--max-commits`, `--commits-since`) hides edits before it, and
   `twin_since_commit` is then the oldest windowed commit, not the copy.

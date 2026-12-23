@@ -53,6 +53,8 @@ mod criteria_coverage;
 mod cross_file_calls;
 mod cross_file_constructs;
 mod daemon;
+#[cfg(feature = "embedded-aletheiadb")]
+mod daemon_history_reads;
 mod daemon_start;
 mod decision_write;
 mod deep_syntax_scan;
@@ -257,6 +259,8 @@ mod store_contention;
 mod store_export;
 #[cfg(feature = "embedded-aletheiadb")]
 mod store_write_order;
+#[cfg(feature = "embedded-aletheiadb")]
+mod stored_record_repair;
 mod supersede_write;
 mod symbol_latency;
 mod symbol_metadata;

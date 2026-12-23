@@ -58,6 +58,31 @@ pub(crate) fn daemon(action: DaemonAction) -> Result<()> {
     }
 }
 
+/// One line for each stage of the write path that has run, in path order.
+#[cfg(feature = "embedded-aletheiadb")]
+fn write_stage_lines(status: &serde_json::Value) -> Vec<String> {
+    [
+        "queue_wait",
+        "validate",
+        "receipt",
+        "ingest",
+        "index_persist",
+    ]
+    .iter()
+    .filter_map(|name| {
+        let stage = &status["write_stages"][name];
+        let count = stage["count"].as_u64().filter(|count| *count > 0)?;
+        let ms = |field: &str| stage[field].as_u64().unwrap_or(0);
+        Some(format!(
+            "write stage {name}: {count} runs, last {} ms, max {} ms, total {} ms",
+            ms("last_ms"),
+            ms("max_ms"),
+            ms("total_ms")
+        ))
+    })
+    .collect()
+}
+
 /// Renders the daemon write-admission pressure block in human-readable form.
 ///
 /// The HTTP `GET /v1/status` JSON remains the stable machine-readable contract;
@@ -70,6 +95,9 @@ pub(crate) fn render_daemon_pressure(status: &serde_json::Value) {
     let capacity = pressure["queue_capacity"].as_u64().unwrap_or(0);
     let rejections = pressure["total_rejections"].as_u64().unwrap_or(0);
     println!("pressure: {state} (write queue {depth}/{capacity}, {rejections} rejected)");
+    if let Some(age_ms) = pressure["oldest_pending"]["age_ms"].as_u64() {
+        println!("  oldest pending write: {age_ms} ms");
+    }
     match state {
         "saturated" => {
             let retry_after_ms = pressure["retry_after_ms"].as_u64().unwrap_or(500);
@@ -84,5 +112,27 @@ pub(crate) fn render_daemon_pressure(status: &serde_json::Value) {
         _ => {
             println!("  daemon is idle and accepting writes.");
         }
+    }
+    for line in write_stage_lines(status) {
+        println!("{line}");
+    }
+}
+
+#[cfg(all(test, feature = "embedded-aletheiadb"))]
+mod tests {
+    use super::write_stage_lines;
+
+    #[test]
+    fn only_write_stages_that_ran_are_listed() {
+        let status = serde_json::json!({ "write_stages": {
+            "ingest": { "count": 2, "last_ms": 3, "max_ms": 9, "total_ms": 12 },
+            "receipt": { "count": 0, "last_ms": 0, "max_ms": 0, "total_ms": 0 },
+        }});
+        assert_eq!(
+            write_stage_lines(&status),
+            ["write stage ingest: 2 runs, last 3 ms, max 9 ms, total 12 ms"]
+        );
+        // A daemon that predates the field lists none.
+        assert!(write_stage_lines(&serde_json::json!({})).is_empty());
     }
 }

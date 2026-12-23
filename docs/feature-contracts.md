@@ -277,6 +277,21 @@ installable observability seam, so the engine's own reason cannot be quoted; and
 there is NO automatic repair — the remedy is a fresh `--data-dir`. See
 `docs/cli/semantic-index-identity.md` and `docs/cli/store-upgrade.md`.
 
+### `eg repair run --records` (#613)
+
+Finds stored records that no longer decode and, under `--confirm`, takes them
+out in one transaction under the store lease. List by default, from a private
+copy. A tombstone with only its producer damaged is rewritten in place of
+retired, so a deletion is never undone. Records of an unknown schema version and
+entities that Egregore did not write are counted and never changed; a damaged
+node with such an edge is kept (`keep_protected_edge`). Rows carry a
+record ID only when it has the form of a known domain, and never a stored value.
+Every decode error names the record's domain, its storage ID and this command.
+HONEST LIMITS: a wrong string that still decodes is not found, and content comes
+back only by ingesting the source again. The cause, a kill between the renames of
+the string table and the graph file, is prevented by ADR 0018. See
+`docs/cli/repair.md`.
+
 ## Runtime logs
 
 ### `eg scan-logs` (#319/#320/#321)
@@ -848,6 +863,11 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
 contract is documented once in `docs/cli/corpus-modes.md`.
 
+History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
+commit look absent. A window that leaves out a commit named by `--at`, `--as-of` or a range is
+refused with `commit_outside_history_window`, and a window that holds no stored commit with
+`empty_history_window` (both exit 2, JSON envelope on stdout in every `--format`).
+
 ```powershell
 # Symbol-level cross-domain context
 cargo run -- query context <symbol_name> --graph graph.jsonl
@@ -1134,8 +1154,9 @@ reads `agent_observation` for any agent claim whatever its evidence), the daemon
 `observations_for_symbol` / `criteria_for_task` verbs, and the MCP
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
 All three transports call the SAME derivation, so the RULE cannot drift; the one
-caveat is that CLI lanes derive over their corpus-filtered slice while the daemon
-has no corpus selector — same rule, potentially a different snapshot. Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
+cross-domain verbs have no corpus selector (`observations_for_symbol` reads the
+HEAD-anchored corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1736,6 +1757,21 @@ store snapshot as the records: one store copy and one engine open per answer
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
+### Daemon reads of a history store (#638)
+
+The daemon answers unpinned verbs from the head view of a `scan-history` store
+and never rebuilds every commit (ADR 0020). A plain `symbol_by_name` returns
+what `eg query symbol` returns: one row per live symbol at HEAD, then deleted
+symbols as `status: "deleted"` rows with the same `deletion` object.
+`params.all_history: true` returns one row per commit (the behavior before
+#638); it is refused with `as_of`. `file_defines` lists the file at HEAD (it
+answered nothing over a history store before), `observations_for_symbol` and
+`clone_classes` (and `eg query clones`, which used to count deleted bodies as
+live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
+`symbol_by_name` and `file_defines`. Verbs pinned to a commit or instant answer
+as before. `eg query symbol --daemon --format text` prints the deletion lines of
+the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
+
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
 `eg query symbols <PATTERN>` used to list every commit version of every
@@ -2231,7 +2267,8 @@ matches the resulting path against a closed catalog of `std` entry points, plus 
 `async_std` twins in `fs`, `net` and `process`. Kinds, in answer order: `process`, `network`,
 `fs_write`, `fs_read`, `env`, `clock`, `exit`; `--also KIND=PATH` adds a dependency's entry points
 (`matched_by: also`). One row is one (function, written callee) pair with `path_basis`
-(`full_path` / `file_import` / `super_glob`). A call whose import is missing or conflicting is
+(`full_path` / `file_import` / `super_glob`). An import whose path starts with another imported name
+is followed to its end. A call whose import is missing, or conflicting at any step, is
 counted in `unproven_call_count`, never guessed; a test-code call is counted in `test_row_count`
 unless `--include-tests`. `call_span` is present only on the function that holds the file's first
 call with that spelling, else `call_span_absent_reason`. `--from <name | record ID>` keeps what one
@@ -2862,7 +2899,9 @@ different content. Before this it re-versioned every node: the store grew by one
 version per node per refresh. An unchanged node's current version keeps the
 `valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
 current-tree rows read "recorded since first seen". A committer-date or agent-set
-`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`valid_time` is compared exactly. A project node's `transaction_time`, the instant
+of its import, is cleared too (#639), so importing an unchanged project file again
+adds no row. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
 `reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
 `docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
 `docs/cli/refresh.md`.
@@ -2901,7 +2940,15 @@ counted at the single write-admission reject site so background job-path
 rejections count too), `timeout` (`query_timeout`), `auth` (`unauthorized`), and
 `schema_validation` (`unknown_schema_version`). The existing `pressure` block
 (#45) and scalar fields are unchanged; a status read is strictly read-only and
-never mutates jobs or counters. Every field is a count/age/timestamp/code — safe
+never mutates jobs or counters. Issue #639 adds `pressure.oldest_pending` (the
+admission time and age of the oldest pending write) and `write_stages` (count and
+last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
+`index_persist`). A write request waits for its result at most `wait_ms` (default
+25 s, below the client's own timeout): a write the worker has not started by then is
+given up as `429 queue_full` with nothing written, and one that runs answers
+`504 write_pending` and may still commit. A receipt is appended to a
+journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2). The daemon serves at most
+`write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
 to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
 operational triage. See `docs/cli/daemon-status.md` and
 `docs/schema/daemon-api.md`.
@@ -3213,6 +3260,8 @@ is HEAD-anchored by default over a `scan-history` store (`--all-history` /
 listed under `absent_targets`, never ranked with a fabricated zero; non-finite
 or negative scores are skipped and listed; every caller is tallied under the
 weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
+No `eg` command writes `SemanticDrift` records (issue #675): this lane and `eg query
+drift` answer only over an external producer's records, and both exit-2 messages say so.
 Rows are re-test prioritization leads, never proof of breakage. Read-only,
 byte-identical across runs and across `--graph`/`--data-dir`. See
 `docs/cli/drift-reach.md`.
@@ -3262,7 +3311,10 @@ twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
 the first `fn`, the twin's own name, is masked), and every co-live commit
 (both twins present, at least one parent where both were present) sorts body
-changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+changes, judged against those co-live parents only, into co-edits and lone
+edits. A fix merged in from a line without the other twin is a lone edit at
+the merge, with `merged_in` {`parent_commit`, `introduced_by_commit`} (#648).
+Lone edits
 carry similarity before/after and `twin_split` (parent bodies identical apart
 from the names). Only pairs with a lone edit are listed; identical pairs at
 HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in

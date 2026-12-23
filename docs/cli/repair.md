@@ -9,13 +9,14 @@
 `eg repair` is the documented safe lane for recovering **stale or inconsistent
 local daemon control-plane state** without corrupting the shared graph,
 duplicating writes, leaking tokens, or training agents to bypass the one-owner
-rule. It operates only on the runtime sidecar (`.egregore-runtime/`) — never on
-graph records, never on the embedded store's index files.
+rule. It operates only on the runtime sidecar (`.egregore-runtime/`), with one
+exception: [`--records`](#stored-record-repair-issue-613) takes graph records
+that no longer decode out of the store.
 
 ```
 eg repair preflight --data-dir <dir> [--format json|text]
 eg repair run       --data-dir <dir> [--dry-run | --confirm]
-                                     [--quarantine]
+                                     [--quarantine | --receipts | --records]
                                      [--format json|text]
                                      [--transaction-time <rfc3339>]
 ```
@@ -32,7 +33,8 @@ nothing.
    they never create, modify, or delete any runtime file (not even the lock
    file).
 2. **Structural repairs only.** Repair removes or quarantines *stale runtime
-   metadata* whose owner is provably gone. It never guesses record content,
+   metadata* whose owner is provably gone, and under `--records` removes stored
+   records that do not decode. It never guesses record content,
    never edits graph payloads, never migrates schemas, and never performs
    storage-engine surgery. Anything not provably repairable is **reported, not
    touched**.
@@ -146,7 +148,7 @@ to step 4.
 ## Write-receipt repair (issue #460 / #72 AC5/AC6)
 
 `eg repair run --receipts` classifies and repairs the daemon's write-receipt
-(`idempotency.json`) state — the dangling receipts a crashed daemon leaves that
+(`idempotency.json` and the two files beside it) state — the dangling receipts a crashed daemon leaves that
 public diagnostics flag as "manual repair required". It is a distinct phase from
 the runtime-metadata repair above: it gates on active store ownership itself and
 does not run the ownership-verdict branches.
@@ -202,10 +204,74 @@ hashes. Output is redaction-safe — only idempotency keys, record IDs, payload
 `records`/`response`/payload bytes never do. Scans are byte-identical across runs
 on an unchanged store.
 
+## Stored-record repair (issue #613)
+
+One stored record that does not decode makes every read of the whole store fail,
+and with it every daemon write and `eg serve` feed. The error names the record:
+
+```
+read-back verification failed for record codegraph:v12:…: producer_json invalid: expected value
+at line 1 column 1 (domain codegraph, stored node 91; `eg repair run --data-dir <dir> --records`
+lists every stored record that does not decode)
+```
+
+When the stored ID is itself damaged, the error says `(stored node 91)` and
+`domain unknown` and does not repeat the stored value.
+
+```
+eg daemon stop --data-dir <dir>
+eg repair run --data-dir <dir> --records               # list (read-only)
+eg repair run --data-dir <dir> --records --confirm     # take them out
+```
+
+The list form reads a private copy and works beside a live daemon. `--confirm`
+holds the store lease, makes all changes in one transaction, and reads the store
+again into `post_scan`. A store with an owner is refused
+(`live_daemon_active`).
+
+**Ingest the sources again afterwards.** Repair cannot restore content. A record
+that was taken out, and every readable edge that ended at it
+(`attached_edges`), comes back when its scan, import or feed runs again.
+
+| `action` | Applies to | Effect of `--confirm` |
+| --- | --- | --- |
+| `retire` | a node, an edge, or a tombstone that cannot be rewritten | Deletes the stored version, with the edges of a node. Transaction-time history before the repair keeps it. |
+| `rewrite_tombstone` | a tombstone with only its producer or write sequence damaged | Drops the producer, gives a damaged sequence the newest value in the store, and keeps the rest in place, so what it deleted stays deleted until its source is ingested again. |
+| `keep_protected_edge` | a node with an edge from a newer `eg`, or one that Egregore did not write | Nothing, because the edge would go away with the node. If no other record can be repaired, the session is refused with `protected_edges`. Build a fresh store from the sources. |
+
+A `tombstone` row with action `retire` no longer names what it deleted. Run the
+`eg forget` or `eg forget-repo` that wrote it again.
+
+### Output
+
+The report carries a `stored_record_report` object with `scan`, `mutated` and,
+after a change, `post_scan`. A scan holds:
+
+| Field | Meaning |
+| --- | --- |
+| `scanned_nodes`, `scanned_edges` | Entities read. Tombstones count as nodes. |
+| `undecodable[]` | One row per record: `record_type` (`node`, `tombstone`, `edge`), `storage_id`, `record_id` and `domain` (null when the stored ID is damaged), `reason` (`missing_record_id`, `undecodable_property`), `property`, `action`. |
+| `attached_edges` | Readable edges that go away with a damaged node. |
+| `unknown_versions` | Records of a schema version this build does not know. Never changed: use a newer `eg`. |
+| `foreign_entities` | Entities with no Egregore property. Never changed. |
+
+No row repeats a stored value other than a record ID of a known domain.
+
+### Limits
+
+- The scan finds records that do not *decode*. Damage that puts one valid string
+  in the place of another, such as a wrong file name, decodes and is not found.
+  If the scan finds many records, build a fresh store from the sources instead.
+- An as-of read (`--tx-as-of`) from before the repair still meets the damaged
+  version and fails.
+
+The known cause was a kill during the first index persist after a restart. `eg`
+now prevents it ([ADR 0018](../adr/0018-string-ids-stay-append-only.md)).
+
 ## Out of scope
 
 No AletheiaDB page/WAL repair, compaction, vacuuming, or storage surgery; no
-graph-record editing, deletion, or schema migration; no bypass of daemon auth,
+graph-record editing or schema migration, and no deletion of a readable record; no bypass of daemon auth,
 lease ownership, or redaction policy; no backup/restore, remote repair service,
 or MCP tool. Store inspection belongs to `eg inspect` (#125/#47);
 store-vs-working-tree staleness belongs to `eg freshness` (#82).
