@@ -2951,6 +2951,11 @@ A repeated `eg init` tombstones the live working-tree records its scan no
 longer produces (`incremental::live_working_tree_ids` /
 `stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
 directory's file cache, so renamed code is never answered as live (#676).
+In the embedded store only a later current-state write supersedes a tombstone;
+a commit observation of the same ID does not, so replaying history after a
+deletion never revives a deleted edge, and a stored observation of a retired
+ID is not written again (#714). An eviction tombstone (`eg forget-repo`) hides
+commit observations too, so a later one of those still supersedes it.
 Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
 `tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
