@@ -1589,7 +1589,7 @@ macro_rules! graph_record_with_field_structs {
         /// its tag (a variant identifier: name or index).
         #[derive(Deserialize)]
         #[serde(variant_identifier, rename_all = "snake_case")]
-        enum GraphRecordTag {
+        pub(crate) enum GraphRecordTag {
             $($variant,)*
         }
 
@@ -2288,7 +2288,7 @@ pub enum GraphRecord {
 struct TagFirstRecord(GraphRecord);
 
 /// Whether a map key is `record_type`, read without allocating.
-struct FirstKeyIsTag(bool);
+pub(crate) struct FirstKeyIsTag(pub(crate) bool);
 
 impl<'de> Deserialize<'de> for FirstKeyIsTag {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -2339,7 +2339,9 @@ impl GraphRecord {
 
 /// Refuses a second `record_type` key in a record whose first key was the
 /// tag, with the error the derived internally tagged enum gives.
-fn refuse_duplicate_record_type<'de, D>(_deserializer: D) -> std::result::Result<(), D::Error>
+pub(crate) fn refuse_duplicate_record_type<'de, D>(
+    _deserializer: D,
+) -> std::result::Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {

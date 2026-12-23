@@ -137,6 +137,13 @@ that place it. It answers byte-identically to a full rebuild of every commit
 `--all-history`, `--at`, `--as-of` and the history lanes rebuild past commits,
 narrowed as below (ADR 0016). `EGREGORE_HISTORY_VIEW=every` forces the full,
 unbudgeted rebuild for any read.
+
+A streamed `--graph` read (the head view, or a window below) checks every line
+for JSON syntax, schema version and the fields that place a record in history.
+It checks the other fields only on the lines it keeps, so a mistyped field in
+a superseded version does not fail the query. Run `eg validate` to check every
+field of every line.
+
 `orient` and `locate` read the HEAD-anchored corpus over a history graph (one
 version per live ID); before ADR 0015 they listed every commit's copy.
 
