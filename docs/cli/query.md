@@ -1166,7 +1166,8 @@ field prints nothing.
 
 A scoped query that matches nothing exits **2** (`no match found`); the filter
 is order-preserving, so a scoped answer is always a subsequence of the
-unscoped one. On `--daemon` the filter applies client-side. Full contract,
+unscoped one. On `--daemon` the filter applies client-side, to the `role` that
+the daemon returns on each row. Full contract,
 including the closed signal set and the out-of-line propagation rule, in
 [`test-production-roles.md`](test-production-roles.md).
 

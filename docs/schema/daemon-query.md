@@ -333,9 +333,18 @@ true at valid time V, as known by transaction time T." The row set is byte-equal
   "kind":               "Symbol",
   "repo_relative_path": "src/lib.rs",
   "span":               { "start_line": 5, "end_line": 12 },
-  "git_commit":         "abc1234..."
+  "git_commit":         "abc1234...",
+  "role":               "production",
+  "cfg":                ["feature = \"nova\""]
 }
 ```
+
+`role` (`"test"` or `"production"`, issue #238) and `cfg` (the
+conditional-compilation gates, issue #190) are the record's own values, as in
+`eg query symbol`. A record without the value omits the field: a missing `role`
+means unknown, not production. The verbs take no role parameter.
+`eg query symbol|file --daemon --role` filters the returned rows, so
+`budget.max_results` counts rows of every role.
 
 `git_commit` is present only for temporal (history-replay) records. The
 temporal verbs (`symbol_at_commit`, and `symbol_by_name` with

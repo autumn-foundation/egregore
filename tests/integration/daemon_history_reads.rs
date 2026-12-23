@@ -118,6 +118,8 @@ fn row_facts(row: &Value) -> String {
         "span": row["span"],
         "status": row["status"],
         "deletion": row["deletion"],
+        "role": row["role"],
+        "cfg": row["cfg"],
     })
     .to_string()
 }
@@ -359,6 +361,32 @@ fn a_symbol_retired_by_a_refresh_stays_searchable() {
         let local = facts_of_lines(&served.query(&["symbol", name], false).1);
         assert!(!rows.is_empty(), "{name} stays searchable");
         assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), local, "{name}");
+    }
+}
+
+/// Issue #711: the rows had no `role`, so `--role production` dropped them all.
+#[test]
+fn a_role_scope_keeps_live_past_and_deleted_production_symbols() {
+    let served = serve(|_, _| {});
+    let commits = served.commits();
+    let first = commits.first().expect("a commit").as_str();
+    let lanes: [&[&str]; 5] = [
+        &["symbol", "user"],
+        &["symbol", "old::legacy"],
+        &["symbol", "user", "--at", first],
+        &["symbol", "user", "--as-of", "2030-01-01T00:00:00Z"],
+        &["file", "src/lib.rs"],
+    ];
+    for lane in lanes {
+        let scoped = |role: &str, daemon: bool| {
+            let (code, stdout) = served.query(&[lane, &["--role", role]].concat(), daemon);
+            (code, facts_of_lines(&stdout))
+        };
+        let production = scoped("production", true);
+        assert_eq!(production.0, Some(0), "{lane:?}");
+        assert!(!production.1.is_empty(), "{lane:?}");
+        assert_eq!(production, scoped("production", false), "{lane:?}");
+        assert_eq!(scoped("test", true), scoped("test", false), "{lane:?}");
     }
 }
 
