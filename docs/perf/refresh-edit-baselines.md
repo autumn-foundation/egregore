@@ -38,3 +38,23 @@ Where the instructions go, as direct callees of `refresh_once`:
 | persist the indexes | 10.6% | 11.4% |
 | parse the cache into a JSON tree to read `repository_id`, and drop it | 6.5% | 5.3% |
 | copy every scanned record once more | 1.0% | 1.1% |
+
+## Read one field, keep one copy of the records
+
+`refresh_once` checks that the cache belongs to this repository before it
+scans. It parsed the whole cache, every extracted record included, into a
+`serde_json::Value` for that one string, and the scan then parsed the same file
+again. `incremental::cached_repository_id` now reads the string and skips the
+rest without building it. The refresh also takes the scanned records out of
+the graph instead of copying them.
+
+| Counter | serde_json | | ripgrep | |
+| --- | ---: | ---: | ---: | ---: |
+| instructions | 5,149,446,477 | −6.9% | 17,580,812,240 | −5.9% |
+| heap blocks | 3,443,965 | −13.5% | 11,986,800 | −15.1% |
+| heap bytes | 1,187,059,513 | −6.5% | 4,322,032,903 | −12.8% |
+| peak heap bytes | 214,832,126 | −20.3% | 803,326,614 | −21.3% |
+
+Bytes read and written do not change. The exported store and the cache hash
+the same before and after on both repositories. Skipping over the cache text
+still costs 1.6% of instructions on ripgrep (280M).
