@@ -256,7 +256,8 @@ pub fn head_anchored_view<'records>(
 /// A store read already leaves those versions out; a graph file written by
 /// `eg export` or by appending scans carries them (issue #713). Commit-stamped
 /// versions stay, and so does every version of a project node, which a store
-/// read also returns.
+/// read also returns. Error signatures and occurrence buckets stay too: each
+/// version is the observation of one scan, and readers sum them (issue #363).
 #[must_use]
 pub fn without_superseded_versions(records: &[GraphRecord]) -> Option<Vec<&GraphRecord>> {
     let mut seen_nodes: HashSet<&str> = HashSet::with_capacity(records.len());
@@ -265,6 +266,10 @@ pub fn without_superseded_versions(records: &[GraphRecord]) -> Option<Vec<&Graph
         .iter()
         .rev()
         .filter(|record| match record {
+            GraphRecord::Node {
+                kind: NodeKind::ErrorSignature | NodeKind::LogOccurrenceBucket,
+                ..
+            } => true,
             GraphRecord::Node {
                 id, temporal: None, ..
             } => seen_nodes.insert(id) || id.starts_with("project:v1:"),
@@ -1381,24 +1386,26 @@ mod corpus_tests {
     }
 
     /// The last unstamped version of an ID stays; commit-stamped versions,
-    /// project nodes and tombstones are not versions of the working tree.
+    /// project nodes and log observations do not replace each other.
     #[test]
     fn without_superseded_versions_keeps_the_last_unstamped_write() {
         let unstamped = |id: &str, summary: &str| {
-            GraphRecord::node(
-                id.to_owned(),
-                NodeKind::Symbol,
-                None,
-                None,
-                None,
-                summary.to_owned(),
-            )
+            let kind = match id {
+                "log:v1:signature" => NodeKind::ErrorSignature,
+                "log:v1:bucket" => NodeKind::LogOccurrenceBucket,
+                _ => NodeKind::Symbol,
+            };
+            GraphRecord::node(id.to_owned(), kind, None, None, None, summary.to_owned())
         };
         let records = vec![
             sym("codegraph:alpha", "alpha", C1, T1),
             unstamped("codegraph:alpha", "old"),
             unstamped("project:v1:task", "open"),
             unstamped("project:v1:task", "closed"),
+            unstamped("log:v1:signature", "scan 1"),
+            unstamped("log:v1:signature", "scan 2"),
+            unstamped("log:v1:bucket", "scan 1"),
+            unstamped("log:v1:bucket", "scan 2"),
             unstamped("codegraph:alpha", "new"),
         ];
         let kept: Vec<GraphRecord> = without_superseded_versions(&records)
