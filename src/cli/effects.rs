@@ -35,11 +35,11 @@ impl From<EffectKindArg> for query::EffectKind {
 }
 
 /// Parses every `--also` value, or prints `invalid_also` and exits 1.
-pub(crate) fn parse_effect_rules(values: &[String]) -> Vec<query::EffectRule> {
+pub(crate) fn parse_also<R>(values: &[String], parse: fn(&str) -> Result<R, String>) -> Vec<R> {
     values
         .iter()
         .map(|value| {
-            query::EffectRule::parse(value).unwrap_or_else(|expected| {
+            parse(value).unwrap_or_else(|expected| {
                 let envelope = serde_json::json!({
                     "ok": false,
                     "error": {

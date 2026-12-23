@@ -276,6 +276,7 @@ mod task_ready_import;
 mod task_render_control_chars;
 mod temporal;
 mod temporal_status;
+mod test_hazards;
 mod token_cost;
 mod trait_dispatch;
 mod trait_method_signatures;

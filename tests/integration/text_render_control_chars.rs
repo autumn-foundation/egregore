@@ -203,6 +203,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["debt-markers", "--graph", graph_s],
         vec!["unsafe-sites", "--graph", graph_s],
         vec!["effects", "--graph", graph_s],
+        vec!["test-hazards", "--graph", graph_s],
         vec!["unwrap-expect", "--graph", graph_s],
         vec!["undocumented", "--graph", graph_s],
         vec!["transitive-callers", "helper", "--graph", graph_s],
