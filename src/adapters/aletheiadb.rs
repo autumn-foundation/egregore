@@ -33,9 +33,11 @@ use crate::{
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
+mod physical;
 mod string_table;
 mod undecodable;
 
+pub use physical::{StoredVersion, StoredVersionBody, StoredVersionClass};
 pub use undecodable::{
     RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
     UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
@@ -1367,22 +1369,12 @@ impl EmbeddedAletheiaSink {
         let active_tombstoned = self.active_deleted_ids()?;
 
         // Determine which tombstone *records* are stale so they are not re-emitted.
-        // A tombstone is stale when its deleted_id is NOT in active_tombstoned (the write
-        // that it was meant to suppress has been superseded by a newer write).
+        // Each tombstone is judged by itself: an ID deleted, restored and deleted again
+        // has a superseded tombstone beside the active one, and a deleted row must cite
+        // the active one (issue #713).
         let mut stale_tombstone_record_ids = std::collections::BTreeSet::new();
-        for (tombstone_record_id, &tombstone_node_id) in &self.tombstone_ids {
-            let node = self
-                .view_node(tombstone_node_id)
-                .map_err(|error| read_back_error("read_all_records", error.to_string()))?;
-            let Some(deleted_id) = optional_str_property(
-                "read_all_records",
-                "deleted_id",
-                node.get_property("deleted_id"),
-            )?
-            else {
-                continue;
-            };
-            if !active_tombstoned.contains(deleted_id.as_str()) {
+        for tombstone_record_id in self.tombstone_ids.keys() {
+            if self.stored_tombstone_is_stale(tombstone_record_id)? {
                 stale_tombstone_record_ids.insert(tombstone_record_id.as_str());
             }
         }
@@ -2510,115 +2502,6 @@ impl EmbeddedAletheiaSink {
             }
         };
         Some(value)
-    }
-
-    /// Reads all physical records stored in the database for inspection.
-    /// This retrieves every single node, tombstone, and edge physically stored in `AletheiaDB`
-    /// without temporal deduplication, tombstone filtering, or schema version validation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a physical record cannot be read.
-    pub fn inspect_all_records(&self) -> AdapterResult<InspectStoreReport> {
-        let mut report = InspectStoreReport::default();
-
-        // 1. Iterate over every single physical node in AletheiaDB
-        for node_id in self.view_node_ids() {
-            let node = self
-                .view_node(node_id)
-                .map_err(|error| read_back_error("inspect_all_records", error.to_string()))?;
-            let Some(record_id) = optional_str_property(
-                "inspect_all_records",
-                "codegraph_id",
-                node.get_property("codegraph_id"),
-            )?
-            else {
-                continue;
-            };
-
-            let record_type = optional_str_property(
-                "inspect_all_records",
-                "record_type",
-                node.get_property("record_type"),
-            )?;
-
-            let version = Self::node_record_version_from_properties(
-                &node,
-                &record_id,
-                record_type.as_deref(),
-            )?;
-            let is_known = crate::schema_version::is_known_record_version(&version);
-
-            if is_known {
-                let record = if record_type.as_deref() == Some("tombstone") {
-                    self.read_tombstone_record_internal(&record_id, node_id)?
-                } else {
-                    self.read_node_record_internal(&record_id, node_id)?
-                };
-                report.records.push(record);
-            } else {
-                // Preserve the reconstructed canonical record line so `eg export`
-                // (issue #155) can re-emit an unknown-version record verbatim.
-                // A record physically present via the normal `eg ingest` path
-                // always carries a known kind and every required property, so
-                // reconstruction succeeds; only an artificially raw-injected node
-                // lacking a required property (e.g. `summary`) reconstructs to
-                // `None`, which export surfaces as an enumerated skip diagnostic
-                // rather than a silent drop. Counting behavior is unchanged: the
-                // record is still counted only under `unknown_schema_versions`.
-                let raw_line = if record_type.as_deref() == Some("tombstone") {
-                    self.read_tombstone_record_internal(&record_id, node_id)
-                } else {
-                    self.read_node_record_internal(&record_id, node_id)
-                }
-                .ok()
-                .as_ref()
-                .and_then(|record| serde_json::to_string(record).ok());
-                report.unknown_schema_versions.push(
-                    crate::schema_version::UnknownSchemaVersion::new(version)
-                        .with_raw_line(raw_line),
-                );
-            }
-        }
-
-        // 2. Iterate over every single physical edge in AletheiaDB
-        for node_id in self.view_node_ids() {
-            for edge_id in self.view_outgoing_edges(node_id) {
-                let edge = self
-                    .view_edge(edge_id)
-                    .map_err(|error| read_back_error("inspect_all_records", error.to_string()))?;
-                let Some(codegraph_id) = optional_str_property(
-                    "inspect_all_records",
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                else {
-                    continue;
-                };
-
-                let version = Self::edge_record_version_from_properties(&edge, &codegraph_id)?;
-                let is_known = crate::schema_version::is_known_record_version(&version);
-
-                if is_known {
-                    let record = self.read_edge_record_internal(&codegraph_id, edge_id)?;
-                    report.records.push(record);
-                } else {
-                    // Preserve the reconstructed canonical edge line for
-                    // `eg export` (issue #155); see the node branch above.
-                    let raw_line = self
-                        .read_edge_record_internal(&codegraph_id, edge_id)
-                        .ok()
-                        .as_ref()
-                        .and_then(|record| serde_json::to_string(record).ok());
-                    report.unknown_schema_versions.push(
-                        crate::schema_version::UnknownSchemaVersion::new(version)
-                            .with_raw_line(raw_line),
-                    );
-                }
-            }
-        }
-
-        Ok(report)
     }
 
     /// Reads the transaction-time-current serving view of the store with the

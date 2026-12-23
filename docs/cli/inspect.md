@@ -177,8 +177,8 @@ full-scan path stamps `valid_time` at **seconds** precision, so two full scans o
 the same repository within the **same UTC second** share a `valid_time`; the
 `coverage_generation` field (a nanosecond RFC 3339 instant captured at scan time,
 non-identity, additive) breaks that tie so the **newer** version wins
-deterministically, regardless of physical line order (immune to `eg export`'s
-lexicographic `lines.sort_unstable()`).
+deterministically, regardless of physical line order (a sorted or concatenated
+file included).
 
 Residual ties fall through to the byte-deterministic content tiebreak: two scans
 within the **same nanosecond**, or a legacy `ScanCoverage` record produced before

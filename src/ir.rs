@@ -4204,6 +4204,15 @@ impl GraphRecord {
         cloned
     }
 
+    /// The commit provenance of a node or an edge, if it carries one.
+    #[must_use]
+    pub const fn temporal(&self) -> Option<&TemporalMetadata> {
+        match self {
+            Self::Node { temporal, .. } | Self::Edge { temporal, .. } => temporal.as_ref(),
+            Self::Tombstone { .. } => None,
+        }
+    }
+
     /// Returns the producer identity envelope if present.
     ///
     /// `None` indicates a legacy record written before the producer envelope was

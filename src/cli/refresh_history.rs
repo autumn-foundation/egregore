@@ -603,6 +603,7 @@ fn ingest_history_delta(delta: &Path, data_dir: &Path) -> Result<usize> {
     let report = if scan.eligibility == ChunkedEligibility::Eligible {
         ingest_jsonl_chunked(
             delta,
+            scan.phases,
             &mut sink,
             crate::adapters::DanglingCitationPolicy::Quarantine,
             DEFAULT_INGEST_CHUNK_RECORDS,

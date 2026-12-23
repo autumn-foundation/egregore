@@ -31,7 +31,10 @@ pub use aletheiadb::compare_semantic_matches;
 #[cfg(all(test, feature = "embedded-aletheiadb"))]
 pub(crate) use aletheiadb::read_snapshot_opens_for_test;
 #[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::{EmbeddedAletheiaSink, SharedStoreFacts, StoreReadSnapshot};
+pub use aletheiadb::{
+    EmbeddedAletheiaSink, SharedStoreFacts, StoreReadSnapshot, StoredVersion, StoredVersionBody,
+    StoredVersionClass,
+};
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{
     RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
@@ -1009,14 +1012,65 @@ pub(crate) fn validate_adapter_record_version(record: &GraphRecord) -> AdapterRe
     })
 }
 
+/// When a batch writes a version of a record, relative to the commit-stamped
+/// nodes (or edges) of the batch (issue #713).
+///
+/// A store that holds a `scan-history` ingest reads its commits as blocks and
+/// asks whether an unstamped version was written before or after a block. A
+/// batch in plain ID order would put unstamped versions in the middle of the
+/// commits of other records, so a restored export would read a commit as
+/// newer than the working-tree edit that replaced it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum WritePhase {
+    /// An unstamped version that every commit version of its ID follows.
+    Before,
+    /// Any other record.
+    Among,
+    /// An unstamped version that follows every commit version of its ID.
+    After,
+}
+
+/// The phase of each version of one node or edge ID, in the given order.
+///
+/// An ID with only stamped or only unstamped versions is all
+/// [`WritePhase::Among`].
+pub(crate) fn write_phases<R: std::borrow::Borrow<GraphRecord>>(
+    versions: &[R],
+) -> impl Iterator<Item = WritePhase> + use<R> {
+    let stamped = |record: &R| record.borrow().temporal().is_some();
+    let commits = versions
+        .iter()
+        .position(stamped)
+        .zip(versions.iter().rposition(stamped));
+    (0..versions.len()).map(move |index| match commits {
+        Some((first, _)) if index < first => WritePhase::Before,
+        Some((_, last)) if index > last => WritePhase::After,
+        Some(_) | None => WritePhase::Among,
+    })
+}
+
+/// The write order of a batch: nodes, then edges, then tombstones; each by
+/// [`WritePhase`], then by ID, with the given order kept for one ID.
 fn ordered_records<'a>(records: impl IntoIterator<Item = &'a GraphRecord>) -> Vec<&'a GraphRecord> {
+    const fn class(record: &GraphRecord) -> u8 {
+        match record {
+            GraphRecord::Node { .. } => 0,
+            GraphRecord::Edge { .. } => 1,
+            GraphRecord::Tombstone { .. } => 2,
+        }
+    }
     let mut ordered = records.into_iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|record| match record {
-        GraphRecord::Node { .. } => (0_u8, record.id()),
-        GraphRecord::Edge { .. } => (1_u8, record.id()),
-        GraphRecord::Tombstone { .. } => (2_u8, record.id()),
-    });
-    ordered
+    ordered.sort_by_key(|record| (class(record), record.id()));
+    let phases: Vec<WritePhase> = ordered
+        .chunk_by(|left, right| class(left) == class(right) && left.id() == right.id())
+        .flat_map(write_phases)
+        .collect();
+    if phases.iter().all(|phase| *phase == WritePhase::Among) {
+        return ordered;
+    }
+    let mut placed: Vec<(WritePhase, &GraphRecord)> = phases.into_iter().zip(ordered).collect();
+    placed.sort_by_key(|(phase, record)| (class(record), *phase));
+    placed.into_iter().map(|(_, record)| record).collect()
 }
 
 #[cfg(test)]

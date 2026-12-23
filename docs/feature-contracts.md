@@ -540,10 +540,15 @@ read-only) and emits nodes, edges, valid-time tombstones, diagnostics,
 superseded versions, and unknown-version records across all domains in the exact
 shapes `scan`/`ingest` emit, so re-ingesting the export into a fresh `--data-dir`
 reproduces the `eg inspect` totals and per-domain/kind/schema-version counts
-(parity holds for stores without retractions). Lines are sorted and `\n`-joined
-as `Graph::to_jsonl` does, so repeated exports of an unchanged store are
-byte-identical. The one deliberate deviation from "every physical record": a
-record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
+(parity holds for stores ingested once, without retractions). Order (#713):
+edges, nodes, tombstones, each by record ID, and the versions of one ID in write
+order, so the last one is current for `--graph` reads and for a re-ingest; a
+tombstone that a later write superseded and an edge version that a later one
+repeats are left out; in a store with history the working-tree versions of an ID
+stand after its commit versions when newer, else before them, and ingest writes
+them after (or before) every commit version of the batch. Repeated exports of an
+unchanged store are byte-identical. The privacy deviation from "every physical
+record": a record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
 re-emitted (every physical version of the suppressed id is dropped, fail-closed
 on privacy, AND any surviving edge whose source/target endpoint is a suppressed
 id is dropped — the JSONL analog of the serving read's liveness, so no live edge
@@ -2810,7 +2815,7 @@ FAIL-CLOSED (`failed_evidence` > `dangling_evidence` > `ambiguous_versions` >
 so a passing link can never mask a failing or dangling one; every handle rides on
 the row in `closing_links` with its own closed-set `resolution` so the derivation
 is auditable rather than asserted. ORDERING: Egregore writes graph JSONL with
-lexicographically SORTED lines (`Graph::to_jsonl`, `eg export`), so over `--graph`
+lexicographically SORTED lines (`Graph::to_jsonl`; only `eg export` keeps the write order of one id), so over `--graph`
 the relative order of two writes of one id says NOTHING about which is current —
 this lane therefore never decides an outcome by position: when live versions of a
 closing record DISAGREE the link resolves `ambiguous_versions` and the criterion is
