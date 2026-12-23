@@ -255,6 +255,17 @@ $ echo $?
 The pre-existing `git_unavailable`, `not_a_git_repository`, and
 `git_history_unreadable` diagnostics are unchanged.
 
+### Partial clones
+
+`eg` never downloads Git objects: a repository's `.git/config` would choose
+the host and the programs of that download. Replay reads every commit's
+source, so in a partial clone (`git clone --filter=blob:none`) it fails on the
+first object that is missing. Fetch the missing objects yourself, then replay:
+
+```sh
+git fetch --refetch --no-filter origin
+```
+
 ## Per-commit deltas
 
 Replay computes the **whole tree's state at every commit**, but it writes only

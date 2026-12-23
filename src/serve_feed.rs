@@ -643,9 +643,10 @@ fn bounded(text: &str) -> String {
     clean.trim().chars().take(ERROR_MAX_CHARS).collect()
 }
 
-/// A git command with the credential in its environment only.
+/// A git command that may fetch the remote the request names, with the
+/// credential in its environment only.
 fn git(request: &CodeFeedRequest) -> Command {
-    let mut command = crate::git_command::git();
+    let mut command = crate::git_command::network_git();
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");
