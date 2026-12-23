@@ -701,6 +701,22 @@ fn macro_tokens_that_call_no_function_make_no_call() {
         ("attribute", "items! { #[walk(a)] struct A; }"),
         ("text", "println!(\"walk()\"); /* walk() */"),
         ("comparison", "assert!(walk > (1));"),
+        (
+            "function_body",
+            "check! { fn f(n: u8) -> [u8; 1] { walk(); } }",
+        ),
+        (
+            "impl_body",
+            "check! { impl T for S { fn f(&self) { walk(); } } }",
+        ),
+        (
+            "trait_body",
+            "check! { trait T { fn f(&self) { walk(); } } }",
+        ),
+        (
+            "module_body",
+            "check! { mod m { fn f() { crate::a::walk(); } } }",
+        ),
     ];
     let scan = scan_callers_of_walk(bodies.iter().map(|(name, body)| (*name, *body)));
     for (name, body) in bodies {
@@ -711,6 +727,7 @@ fn macro_tokens_that_call_no_function_make_no_call() {
 /// Bodies that bind `walk` inside a macro, and whether their call of `walk`
 /// still names the function `a::walk`.
 const MACRO_BINDINGS: &[(&str, &str, bool)] = &[
+    ("after_item", "check! { fn f() { 1 } walk(); }", true),
     (
         "generic_comma",
         "assert!(run(|walk| apply::<A, B<C>>(walk())));",

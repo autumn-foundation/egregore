@@ -724,6 +724,8 @@ the macro's tokens bind (closure parameters, `let`, `if let`, `for`, match arms,
 `select!` branches, `matches!` guards, a declared `fn`) are local bindings in their
 own scope, so a call of one is `unresolved`. Attributes, macro names, constructors
 and mentions without an argument list are not calls.
+The body of an item that the macro's tokens declare is skipped: its calls are not the
+enclosing function's.
 
 Measured on eight crates from crates.io (2026-12-23; before = trunk `86fd0ac`),
 over calls whose caller and callee rust-analyzer 1.95.0 judged:

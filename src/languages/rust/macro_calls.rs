@@ -169,6 +169,19 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         (self.is_identifier(index) && !declares).then_some(index)
     }
 
+    /// The index of the body of the `fn`, `impl`, `trait` or `mod` item that
+    /// starts at `index`.
+    fn item_body(&self, index: usize) -> Option<usize> {
+        let is_item = match self.text(index) {
+            "fn" | "trait" | "mod" => self.is_identifier(index + 1),
+            "impl" => true,
+            _ => false,
+        };
+        is_item
+            .then(|| self.find(index, |at| self.is_tree(at, '{')))
+            .flatten()
+    }
+
     /// The index of the `>` or `>>` that closes the `<` at `open`.
     fn generics_end(&self, open: usize) -> Option<usize> {
         let mut depth = 0_usize;
@@ -471,6 +484,7 @@ impl RustExtractor<'_, '_> {
         }
         let mut binders = tokens.binders().into_iter().peekable();
         let mut open: Vec<ScopeEnd> = Vec::new();
+        let mut item_end = 0;
         for index in 0..tokens.nodes.len() {
             if tokens.is_separator(index) {
                 while open.pop().is_some() {
@@ -486,15 +500,23 @@ impl RustExtractor<'_, '_> {
                     self.local_scopes.bind_variable(name);
                 }
             }
+            if index >= item_end
+                && let Some(body) = tokens.item_body(index)
+            {
+                item_end = body + 1;
+            }
             if tokens.nodes[index].kind() != "token_tree" || tokens.is_attribute(index) {
                 continue;
             }
-            if tokens.is_tree(index, '(')
-                && let Some(name) = tokens.callee(index)
-            {
-                self.record_macro_call(&tokens, name, index, body);
+            // An item's calls are its own, not the enclosing function's.
+            if index >= item_end {
+                if tokens.is_tree(index, '(')
+                    && let Some(name) = tokens.callee(index)
+                {
+                    self.record_macro_call(&tokens, name, index, body);
+                }
+                self.collect_token_tree_calls(tokens.nodes[index], body);
             }
-            self.collect_token_tree_calls(tokens.nodes[index], body);
             if tokens.is_tree(index, '{') {
                 while matches!(open.last(), Some(ScopeEnd::Block(block)) if *block <= index) {
                     open.pop();
