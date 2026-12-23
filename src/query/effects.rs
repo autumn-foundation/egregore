@@ -112,6 +112,11 @@ impl EffectKind {
         }
     }
 
+    /// The catalog kind of a full API path (`std::fs::read`), or `None`.
+    pub(super) fn of_path(path: &str) -> Option<Self> {
+        catalog_kind(path)
+    }
+
     /// The `std` entry points of this kind, as paths below the crate name.
     const fn catalog(self) -> &'static [&'static str] {
         match self {
