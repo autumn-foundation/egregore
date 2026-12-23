@@ -277,6 +277,7 @@ const LANES: &[&[&str]] = &[
     &["manifest-deps"],
     &["undocumented"],
     &["dead-code"],
+    &["clones"],
     &["orient"],
     &["deprecated-symbols"],
     &["blind-spots"],

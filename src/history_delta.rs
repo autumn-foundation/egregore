@@ -670,15 +670,27 @@ impl Chains {
         records: &'a [R],
         state: &mut HashMap<&'a str, Vec<usize>>,
     ) {
+        self.apply_only(node, records, None, state);
+    }
+
+    /// [`Self::apply`], tracking only the records whose ID is in `only`
+    /// (every record when `None`).
+    fn apply_only<'a, R: ChainRecord>(
+        &self,
+        node: usize,
+        records: &'a [R],
+        only: Option<&HashSet<&str>>,
+        state: &mut HashMap<&'a str, Vec<usize>>,
+    ) {
         for id in &self.nodes[node].retired {
             state.remove(id.as_str());
         }
         let mut upserts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for &index in &self.routed[node] {
-            upserts
-                .entry(records[index].chain_id())
-                .or_default()
-                .push(index);
+            let id = records[index].chain_id();
+            if only.is_none_or(|only| only.contains(id)) {
+                upserts.entry(id).or_default().push(index);
+            }
         }
         state.extend(upserts);
     }
@@ -1017,6 +1029,20 @@ fn plan_placements<R: ChainRecord>(
     chains: &Chains,
     view: &HistoryView,
 ) -> Vec<Placement> {
+    plan_placements_of(records, chains, view, None)
+}
+
+/// [`plan_placements`] for the records whose ID is in `only` (every record
+/// when `None`). The placement of any other record is meaningless.
+///
+/// The filter is by ID, never by version: a version ends when a later commit
+/// replaces or retires its ID, so every version of a tracked ID is walked.
+fn plan_placements_of<R: ChainRecord>(
+    records: &[R],
+    chains: &Chains,
+    view: &HistoryView,
+    only: Option<&HashSet<&str>>,
+) -> Vec<Placement> {
     let children = chains.children();
     let window = match view {
         HistoryView::Window(window) => Some(window::resolve(window, chains, records)),
@@ -1035,7 +1061,7 @@ fn plan_placements<R: ChainRecord>(
         let mut stack: Vec<(usize, HashMap<&str, Vec<usize>>)> = vec![(root, HashMap::new())];
         while let Some((node, mut state)) = stack.pop() {
             visited[node] = true;
-            chains.apply(node, records, &mut state);
+            chains.apply_only(node, records, only, &mut state);
             merges.visit(node, records, &state, &mut copies);
             let node_tag = u32::try_from(node).unwrap_or(u32::MAX);
             let kids = &children[node];
@@ -1793,88 +1819,193 @@ pub fn materialize_in_store_order_with(
     records: Vec<GraphRecord>,
     view: &HistoryView,
 ) -> Vec<GraphRecord> {
-    let chain_shas: HashSet<String> = records
-        .iter()
-        .filter(|record| record.history_delta().is_some())
-        .filter_map(|record| record_commit(record).map(str::to_owned))
-        .collect();
-    if chain_shas.is_empty() {
+    let Some(order) = StoreOrder::of(&records) else {
         return records;
-    }
-    let is_chain =
-        |record: &GraphRecord| record_commit(record).is_some_and(|sha| chain_shas.contains(sha));
-    let is_edge = |record: &GraphRecord| matches!(record, GraphRecord::Edge { .. });
+    };
+    order.arrange(materialize_indexed_with(records, view))
+}
 
-    // Runs of stored chain records, per stream (false: nodes, true: edges),
-    // split by a stored non-chain record that shares an ID with a chain
-    // record: another version of a code record (a plain scan) written
-    // between two replays. Other records (a replay's own unstamped
-    // `Repository CONTAINS Commit` edges, project records) keep their place
-    // without splitting a run. `run_of[index]` is the run a stored chain
-    // record belongs to; runs are numbered across both streams.
-    let chain_ids: HashSet<&str> = records
-        .iter()
-        .filter(|record| is_chain(record))
-        .map(GraphRecord::id)
-        .collect();
-    let mut boundary = vec![false; records.len()];
-    for (index, record) in records.iter().enumerate() {
-        boundary[index] = !is_chain(record) && chain_ids.contains(record.id());
-    }
-    drop(chain_ids);
-    let mut run_of: Vec<Option<usize>> = vec![None; records.len()];
-    let mut run_count = 0usize;
-    let mut open_run: [Option<usize>; 2] = [None, None];
-    // Last run holding a stored record of each commit, per stream.
-    let mut commit_run: HashMap<(bool, String), usize> = HashMap::new();
-    for (index, record) in records.iter().enumerate() {
-        let stream = usize::from(is_edge(record));
-        if is_chain(record) {
-            let run = *open_run[stream].get_or_insert_with(|| {
-                run_count += 1;
-                run_count - 1
-            });
-            run_of[index] = Some(run);
-            if let Some(sha) = record_commit(record) {
-                let entry = commit_run
-                    .entry((stream == 1, sha.to_owned()))
-                    .or_insert(run);
-                *entry = (*entry).max(run);
-            }
-        } else if boundary[index] {
-            open_run[stream] = None;
+/// Where the rebuilt chain records of a store read go
+/// ([`materialize_in_store_order`]).
+#[derive(Debug)]
+struct StoreOrder {
+    /// The SHAs of the delta-marked commits.
+    chain_shas: HashSet<String>,
+    /// The run of each stored chain record; `None` for any other record.
+    run_of: Vec<Option<usize>>,
+    /// The index of each run's first stored record.
+    run_start: Vec<usize>,
+    /// Last run holding a stored record of each commit, per stream (`true`:
+    /// edges).
+    commit_run: HashMap<(bool, String), usize>,
+}
+
+impl StoreOrder {
+    /// The runs of `records`; `None` when no record carries a delta marker.
+    fn of(records: &[GraphRecord]) -> Option<Self> {
+        let chain_shas: HashSet<String> = records
+            .iter()
+            .filter(|record| record.history_delta().is_some())
+            .filter_map(|record| record_commit(record).map(str::to_owned))
+            .collect();
+        if chain_shas.is_empty() {
+            return None;
         }
-    }
-
-    let stored = records.len();
-    let materialized = materialize_indexed_with(records, view);
-    // Where each run goes: the place of its first stored record.
-    let mut runs: Vec<Vec<(usize, GraphRecord)>> = vec![Vec::new(); run_count];
-    let mut layout: Vec<Result<GraphRecord, usize>> = Vec::with_capacity(materialized.len());
-    let mut placed = vec![false; run_count];
-    for (origin, record) in materialized {
-        let Some(origin_run) = run_of[origin].filter(|_| is_chain(&record)) else {
-            layout.push(Ok(record));
-            continue;
+        let is_chain = |record: &GraphRecord| {
+            record_commit(record).is_some_and(|sha| chain_shas.contains(sha))
         };
-        if !placed[origin_run] {
-            placed[origin_run] = true;
-            layout.push(Err(origin_run));
+
+        // Runs of stored chain records, per stream (false: nodes, true:
+        // edges), split by a stored non-chain record that shares an ID with a
+        // chain record: another version of a code record (a plain scan)
+        // written between two replays. Other records (a replay's own unstamped
+        // `Repository CONTAINS Commit` edges, project records) keep their
+        // place without splitting a run. `run_of[index]` is the run a stored
+        // chain record belongs to; runs are numbered across both streams.
+        let chain_ids: HashSet<&str> = records
+            .iter()
+            .filter(|record| is_chain(record))
+            .map(GraphRecord::id)
+            .collect();
+        let mut run_of: Vec<Option<usize>> = vec![None; records.len()];
+        let mut run_start: Vec<usize> = Vec::new();
+        let mut open_run: [Option<usize>; 2] = [None, None];
+        let mut commit_run: HashMap<(bool, String), usize> = HashMap::new();
+        for (index, record) in records.iter().enumerate() {
+            let edge = is_edge(record);
+            let open = &mut open_run[usize::from(edge)];
+            if is_chain(record) {
+                let run = *open.get_or_insert_with(|| {
+                    run_start.push(index);
+                    run_start.len() - 1
+                });
+                run_of[index] = Some(run);
+                if let Some(sha) = record_commit(record) {
+                    let entry = commit_run.entry((edge, sha.to_owned())).or_insert(run);
+                    *entry = (*entry).max(run);
+                }
+            } else if chain_ids.contains(record.id()) {
+                *open = None;
+            }
         }
-        let run = record_commit(&record)
-            .and_then(|sha| commit_run.get(&(is_edge(&record), sha.to_owned())))
-            .copied()
-            .unwrap_or(origin_run);
-        runs[run].push((origin, record));
+        Some(Self {
+            chain_shas,
+            run_of,
+            run_start,
+            commit_run,
+        })
     }
-    let mut output = Vec::with_capacity(layout.len());
-    for slot in layout {
-        match slot {
-            Ok(record) => output.push(record),
-            Err(run) => output.extend(sort_by_line(std::mem::take(&mut runs[run]), stored)),
+
+    /// Puts rebuilt records, each paired with the index of the stored record
+    /// it was rebuilt from, in store order.
+    ///
+    /// Each run goes to the place of its first *stored* record, whether or
+    /// not that record was rebuilt, so a rebuild of fewer records gives a
+    /// subsequence of the full one.
+    fn arrange(&self, rebuilt: Vec<(usize, GraphRecord)>) -> Vec<GraphRecord> {
+        let mut runs: Vec<Vec<(usize, GraphRecord)>> = vec![Vec::new(); self.run_start.len()];
+        // Each slot is a record that keeps its place, or a run, keyed by the
+        // stored index it stands at.
+        let mut layout: Vec<(usize, Result<GraphRecord, usize>)> = self
+            .run_start
+            .iter()
+            .enumerate()
+            .map(|(run, &start)| (start, Err(run)))
+            .collect();
+        for (origin, record) in rebuilt {
+            let commit = record_commit(&record).filter(|sha| self.chain_shas.contains(*sha));
+            let (Some(origin_run), Some(sha)) = (self.run_of[origin], commit) else {
+                layout.push((origin, Ok(record)));
+                continue;
+            };
+            let run = self
+                .commit_run
+                .get(&(is_edge(&record), sha.to_owned()))
+                .copied()
+                .unwrap_or(origin_run);
+            runs[run].push((origin, record));
         }
+        // Stable: a record rebuilt more than once keeps its copies in order.
+        layout.sort_by_key(|&(place, _)| place);
+        let mut output =
+            Vec::with_capacity(layout.len() + runs.iter().map(Vec::len).sum::<usize>());
+        for (_, slot) in layout {
+            match slot {
+                Ok(record) => output.push(record),
+                Err(run) => output.extend(sort_by_line(
+                    std::mem::take(&mut runs[run]),
+                    self.run_of.len(),
+                )),
+            }
+        }
+        output
     }
-    output
+}
+
+const fn is_edge(record: &GraphRecord) -> bool {
+    matches!(record, GraphRecord::Edge { .. })
+}
+
+/// The delta chains of a store read, worked out once so that many small
+/// rebuilds can share them (issue #638).
+///
+/// A long-lived reader keeps the stored records and this plan, then rebuilds
+/// only the records an answer needs, instead of every record at every commit.
+#[derive(Debug)]
+pub struct StoreHistory {
+    chains: Chains,
+    order: StoreOrder,
+}
+
+impl StoreHistory {
+    /// Works out the chains of `records` (a store read, in store order);
+    /// `None` when it holds no delta-encoded history.
+    #[must_use]
+    pub fn of(records: &[GraphRecord]) -> Option<Self> {
+        Some(Self {
+            order: StoreOrder::of(records)?,
+            chains: Chains::build(records)?,
+        })
+    }
+
+    /// The records of [`materialize_in_store_order_with`] over `records`
+    /// under `view` that satisfy `wanted`, in the same order. The rest are
+    /// never built.
+    ///
+    /// `records` must be the slice this plan was made of. `wanted` is asked
+    /// about stored records, so it must not look at `temporal`: that is the
+    /// one field in which a rebuilt copy differs from its stored record.
+    #[must_use]
+    pub fn rebuild(
+        &self,
+        records: &[GraphRecord],
+        view: &HistoryView,
+        wanted: impl Fn(&GraphRecord) -> bool,
+    ) -> Vec<GraphRecord> {
+        let hits: Vec<bool> = records.iter().map(wanted).collect();
+        let ids: HashSet<&str> = records
+            .iter()
+            .zip(&hits)
+            .filter(|(_, hit)| **hit)
+            .map(|(record, _)| record.id())
+            .collect();
+        let plan = HistoryReadPlan {
+            placements: plan_placements_of(records, &self.chains, view, Some(&ids)),
+            temporals: self
+                .chains
+                .nodes
+                .iter()
+                .map(|node| node.temporal.clone())
+                .collect(),
+        };
+        let mut rebuilt = Vec::new();
+        for (index, record) in records.iter().enumerate() {
+            if hits[index] && plan.keeps(index) {
+                plan.place(index, record.clone(), &mut rebuilt);
+            }
+        }
+        self.order.arrange(rebuilt)
+    }
 }
 
 /// The encoder state at `tip_sha` of `repository_id`'s delta chain.

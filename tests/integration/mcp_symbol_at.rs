@@ -1062,6 +1062,11 @@ impl Drop for RunningDaemon {
 }
 
 pub fn start_daemon(data_dir: &Path) -> RunningDaemon {
+    start_daemon_with_env(data_dir, &[])
+}
+
+/// [`start_daemon`] with extra environment variables for the daemon process.
+pub fn start_daemon_with_env(data_dir: &Path, envs: &[(&str, &str)]) -> RunningDaemon {
     fs::create_dir_all(data_dir).expect("should create data dir");
     let mut command = ProcessCommand::new(cargo_bin("egregore"));
     command
@@ -1073,7 +1078,8 @@ pub fn start_daemon(data_dir: &Path) -> RunningDaemon {
         .arg("0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .envs(envs.iter().copied());
     let child = command.spawn().expect("daemon should spawn");
     let start = Instant::now();
     loop {
