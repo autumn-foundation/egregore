@@ -2244,7 +2244,8 @@ runs, `--format text` view available. See `docs/cli/hotspots.md`.
 `eg query panic-reach` joins the panic inventories (`unwrap-expect` #223 production sites,
 `risk-markers` #210 `panic!`/stub macros outside test code) with the public API surface (#213)
 through the call graph. Entry points are public functions (declared or re-exported) and `pub`
-methods of public types. Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
+methods of public types; a method's owner is the type its `impl` block names, resolved across
+modules, imports and re-exports by record ID, never by leaf name (#619). Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
 widens and rows disclose `path_resolution`) up to `--max-depth` (default 6, max 32, 0 = own body).
 Rows carry the reachable site count, per-category counts, the nearest site and one witness chain
 (smallest `(parent, edge)` pointer per hop), plus `depth_capped` when counts are lower bounds. The

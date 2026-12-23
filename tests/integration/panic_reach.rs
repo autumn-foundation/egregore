@@ -626,3 +626,203 @@ fn methods_of_generic_public_types_are_entry_points() {
     assert_eq!(row.api_path, "api::Gate::open");
     assert_eq!(row.nearest_site.category, "panic");
 }
+
+/// `api_path`s of the `public_method` rows, sorted.
+fn method_paths(files: &[(&str, &str)]) -> Vec<String> {
+    let dir = fixture_repo(&[]);
+    for (path, body) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let records = scan(dir.path());
+    let index = RepositoryIndex::build(&records);
+    let mut paths: Vec<String> = match panic_reach(&records, &index, &PanicReachOptions::default())
+    {
+        Ok(report) => report
+            .rows
+            .into_iter()
+            .filter(|row| row.entry_basis == "public_method")
+            .map(|row| row.api_path)
+            .collect(),
+        Err(PanicReachError::NoEntryPoints) => Vec::new(),
+        Err(other) => panic!("unexpected absence: {other}"),
+    };
+    paths.sort();
+    paths
+}
+
+#[test]
+fn methods_of_a_qualified_impl_self_type_are_entry_points() {
+    // Issue #619: the owner keeps the path as written (`crate::Gate`), but the
+    // public type is keyed `Gate`.
+    let paths = method_paths(&[(
+        "src/lib.rs",
+        "pub struct Gate;\npub struct Wide<T>(T);\n\
+         impl crate::Gate { pub fn open(&self) { panic!() } }\n\
+         impl self::Wide<u8> { pub fn narrow(&self) { panic!() } }\n\
+         impl<F: Fn() -> u8> crate::Wide<F> where F: Clone { pub fn call(&self) { panic!() } }\n",
+    )]);
+    assert_eq!(paths, ["Gate::open", "Wide::call", "Wide::narrow"]);
+}
+
+#[test]
+fn methods_of_an_impl_in_another_module_are_entry_points() {
+    // Issue #619: these owners carry the impl module's prefix (`api::ext::…`),
+    // not the type's declaring path.
+    let paths = method_paths(&[
+        ("src/lib.rs", "pub mod api;\n"),
+        (
+            "src/api/mod.rs",
+            "mod ext;\nmod globbed;\nmod used;\npub struct Gate;\npub struct Wide<T>(T);\npub struct Tall<T>(T);\n",
+        ),
+        (
+            "src/api/ext.rs",
+            "impl super::Gate { pub fn open(&self) { panic!() } }\n\
+             impl<T> super::Wide<T> { pub fn generic(&self) { panic!() } }\n\
+             impl super::Wide<u8> { pub fn concrete(&self) { panic!() } }\n",
+        ),
+        (
+            "src/api/globbed.rs",
+            "use super::*;\nimpl<T> Tall<T> { pub fn globbed(&self) { panic!() } }\n",
+        ),
+        (
+            "src/api/used.rs",
+            "use super::{Gate, Tall as Alias};\nuse crate::api;\n\
+             impl Gate { pub fn shut(&self) { panic!() } }\n\
+             impl<T> Alias<T> { pub fn aliased(&self) { panic!() } }\n\
+             impl<T> api::Wide<T> { pub fn through_module(&self) { panic!() } }\n",
+        ),
+    ]);
+    assert_eq!(
+        paths,
+        [
+            "api::Gate::open",
+            "api::Gate::shut",
+            "api::Tall::aliased",
+            "api::Tall::globbed",
+            "api::Wide::concrete",
+            "api::Wide::generic",
+            "api::Wide::through_module",
+        ]
+    );
+}
+
+#[test]
+fn an_impl_through_a_reexported_path_reaches_the_reexported_type() {
+    let paths = method_paths(&[
+        (
+            "src/lib.rs",
+            "mod imp;\nmod ext;\npub use imp::Gate as Door;\n",
+        ),
+        ("src/imp.rs", "pub struct Gate;\n"),
+        (
+            "src/ext.rs",
+            "impl crate::Door { pub fn a(&self) { panic!() } }\n\
+             impl crate::imp::Gate { pub fn b(&self) { panic!() } }\n",
+        ),
+    ]);
+    assert_eq!(paths, ["Door::a", "Door::b"]);
+}
+
+#[test]
+fn a_same_named_private_type_never_lends_its_methods_to_the_public_one() {
+    // Each impl names a private type; a public type shares only its leaf name
+    // with it, or sits where a leaf-only match would look.
+    let paths = method_paths(&[
+        (
+            "src/lib.rs",
+            "pub mod api;\nmod hidden;\npub struct Wide<T>(T);\npub struct Gate;\n\
+             impl<T> hidden::Wide<T> { pub fn at_root(&self) { panic!() } }\n",
+        ),
+        (
+            "src/hidden.rs",
+            "pub struct Wide<T>(T);\npub struct Gate;\n",
+        ),
+        (
+            "src/api.rs",
+            "use crate::hidden::Gate;\npub struct Wide<T>(T);\n\
+             impl<T> crate::hidden::Wide<T> { pub fn qualified(&self) { panic!() } }\n\
+             impl Gate { pub fn imported(&self) { panic!() } }\n",
+        ),
+    ]);
+    assert_eq!(paths, Vec::<String>::new());
+}
+
+#[test]
+fn a_cross_module_impl_is_read_at_head_only() {
+    // The impl moves from the public type to a private one: the old
+    // impl-to-type edge must not keep the method on the public type.
+    let lib = |ty: &str| {
+        format!(
+            "pub struct Gate;\nstruct Inner;\npub fn go() {{ panic!() }}\n\
+             mod ext {{ impl crate::{ty} {{ pub fn open(&self) {{ panic!() }} }} }}\n"
+        )
+    };
+    let dir = fixture_repo(&[]);
+    let (_out, history) = history_graph(dir.path(), &[&lib("Inner"), &lib("Gate")]);
+    let report = run(&load(&history), &PanicReachOptions::default());
+    assert_eq!(report.entry_point_count, 2, "{report:#?}");
+
+    let dir = fixture_repo(&[]);
+    let (_out, history) = history_graph(dir.path(), &[&lib("Gate"), &lib("Inner")]);
+    let report = run(&load(&history), &PanicReachOptions::default());
+    assert_eq!(report.entry_point_count, 1, "{report:#?}");
+}
+
+#[test]
+fn a_function_local_import_binds_only_inside_that_function() {
+    // The extractor hangs a block-local `use` on the file, so its scope has to
+    // come from its span.
+    let paths = method_paths(&[
+        (
+            "src/lib.rs",
+            "mod hidden;\nmod ext;\npub struct Gate<T>(T);\npub struct Wide<T>(T);\n\
+             impl<T> Gate<T> { pub fn open(&self) { panic!() } }\n\
+             fn helper() { use crate::hidden::Gate; }\n",
+        ),
+        (
+            "src/hidden.rs",
+            "pub struct Gate<T>(T);\npub struct Wide<T>(T);\n",
+        ),
+        (
+            "src/ext.rs",
+            "use crate::Wide;\n\
+             impl<T> Wide<T> { pub fn module_import(&self) { panic!() } }\n\
+             fn local() {\n    use crate::hidden::Wide;\n    \
+             impl<T> Wide<T> { pub fn local_import(&self) { panic!() } }\n}\n",
+        ),
+    ]);
+    assert_eq!(paths, ["Gate::open", "Wide::module_import"]);
+}
+
+#[test]
+fn a_type_that_is_public_in_one_cfg_only_keeps_its_methods() {
+    // The extractor binds the impl to one of the two declarations; the type is
+    // on the surface when either is public.
+    let public = "#[cfg(feature = \"api\")]\npub struct Gate;\n";
+    let private = "#[cfg(not(feature = \"api\"))]\nstruct Gate;\n";
+    let body = "impl Gate { pub fn open(&self) { panic!() } }\n";
+    for lib in [
+        format!("{public}{private}{body}"),
+        format!("{private}{public}{body}"),
+    ] {
+        assert_eq!(
+            method_paths(&[("src/lib.rs", &lib)]),
+            ["Gate::open"],
+            "{lib}"
+        );
+    }
+}
+
+#[test]
+fn a_private_type_of_the_binary_never_lends_methods_to_the_library() {
+    let paths = method_paths(&[
+        ("src/lib.rs", "pub struct Gate;\n"),
+        (
+            "src/main.rs",
+            "struct Gate;\nimpl Gate { pub fn open(&self) { panic!() } }\nfn main() {}\n",
+        ),
+    ]);
+    assert_eq!(paths, Vec::<String>::new());
+}

@@ -54,6 +54,7 @@ mod log_deltas;
 mod memory_audit;
 mod memory_collapse;
 mod memory_decisions;
+mod method_owner;
 mod name_suggestions;
 mod near_clones;
 mod orientation;
