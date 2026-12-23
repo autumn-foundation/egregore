@@ -308,6 +308,11 @@ node keeps its stored version, and its `valid_time` stays the time it was
 first recorded. `eg refresh` takes the same path (see
 [`refresh.md`](refresh.md)).
 
+A project node's `transaction_time` is the instant of its import, so the
+convergence form clears it as well (issue #639). A file that holds several
+revisions of one task still writes them all again: each is compared with the
+current version, which is the last revision.
+
 Out of scope: incremental refresh from working-tree *edits* (issue #98) and
 daemon request-level idempotency keys (already in `src/daemon.rs`) are
 separate mechanisms with their own contracts.

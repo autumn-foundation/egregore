@@ -4092,7 +4092,7 @@ impl GraphRecord {
     /// Returns the form of this record the embedded store compares to decide
     /// whether an incoming record is already stored (issues #130, #553).
     ///
-    /// Two per-run wall-clock stamps are cleared, so re-observing an unchanged
+    /// The per-run wall-clock stamps are cleared, so re-observing an unchanged
     /// fact never mints a new version:
     ///
     /// - `producer.producer_started_at` (see
@@ -4102,7 +4102,10 @@ impl GraphRecord {
     ///   (`docs/schema/temporal-selectors.md`). The source field is kept, so
     ///   an inferred stamp only ever matches another inferred stamp; a
     ///   committer-date `valid_time` (`scan-history`) or an agent-set one is
-    ///   always compared exactly.
+    ///   always compared exactly;
+    /// - a project node's `transaction_time`, the instant of the import that
+    ///   sent it. Importing an unchanged project file again adds no row
+    ///   (`docs/schema/local-project-jsonl.md`, issue #639).
     ///
     /// The stored version, with its first-observed `valid_time`, stays the
     /// current one: an unchanged node reads as recorded since it was first
@@ -4119,6 +4122,15 @@ impl GraphRecord {
                 == Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME)
         {
             *valid_time = None;
+        }
+        if let Self::Node {
+            domain,
+            transaction_time,
+            ..
+        } = &mut cloned
+            && domain.as_deref() == Some("project")
+        {
+            *transaction_time = None;
         }
         cloned
     }
@@ -6368,6 +6380,20 @@ mod convergence_form_tests {
         let first = symbol().with_valid_time("2026-01-01T00:00:00Z", "git_commit_committer_date");
         let second = symbol().with_valid_time("2026-01-02T00:00:00Z", "git_commit_committer_date");
         assert_ne!(first.convergence_form(), second.convergence_form());
+    }
+
+    #[test]
+    fn only_a_project_node_ignores_its_import_time() {
+        let at = |domain: &str, time: &str| {
+            let mut record = symbol().with_transaction_time(time);
+            if let GraphRecord::Node { domain: d, .. } = &mut record {
+                *d = Some(domain.to_owned());
+            }
+            record.convergence_form()
+        };
+        let (first, second) = ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z");
+        assert_eq!(at("project", first), at("project", second));
+        assert_ne!(at("agent_memory", first), at("agent_memory", second));
     }
 
     #[test]

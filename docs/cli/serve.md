@@ -329,8 +329,9 @@ answers when the batch is written:
 - `503 shutdown_in_progress` with `retry_after_ms` and a `Retry-After`
   header: the daemon is stopping. Send the batch again once it is back.
 - `504 daemon_timeout` with a one-line `detail`: the daemon did not answer
-  in time. A write that it admitted may still commit. A batch sent again
-  writes the same records.
+  in time. A write that it admitted may still commit; when the daemon knows
+  that it is still running, the detail says so. A batch sent again writes
+  the same records, whether or not the first send committed.
 - `502 feed_failed` with a one-line `detail`: a reader or the daemon failed
   in any other way.
 
@@ -372,8 +373,12 @@ the requests before it stay written, as earlier domains of a batch always
 did, and a batch sent again writes the same records.
 
 A run line and a post line make the same records each time, so a batch
-sent twice writes nothing new. Lines of one batch that share a record,
-such as two runs of one agent or two posts of one author, write it once.
+sent twice writes nothing new. The same holds for a log batch, a span batch
+and a project file: a batch sent again gets a new idempotency key, and the
+store finds every record of it unchanged (issue #639). The exception is a
+project file with several revisions of one task: sent again, it stores those
+revisions again, and the last one stays current. Lines of one batch that
+share a record, such as two runs of one agent or two posts of one author, write it once.
 A session of two runs spans the first start and the last end of the
 batch. Each log batch is its own log source, named
 by the hash of its text, so two batches of one hour add up.

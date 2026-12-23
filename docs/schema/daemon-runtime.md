@@ -39,7 +39,18 @@ The v1 runtime directory file set is closed:
 |---|---|---|---|---|---|
 | `egregored.lock` | Daemon startup | Clients never read content | Advisory lock file | Held for daemon lifetime; released by OS on process death; may linger | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
 | `egregored.json` | Daemon startup and graceful shutdown | Clients on connect | JSON schema in section 3 | Rewritten on every start; rewritten with `state: "stopped"` on graceful shutdown; left in place | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
-| `idempotency.json` | Daemon only | Daemon only | Internal JSON journal | Created on startup; may change without a schema bump because it is not client contract | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
+| `idempotency.json` | Daemon only | Daemon only | Internal JSON: the write receipts at the last fold | Created on startup; may change without a schema bump because it is not client contract | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
+| `idempotency.journal.jsonl` | Daemon only | Daemon only | Internal JSONL: the receipts committed since the last fold, one per line | Created by the first commit; folded into `idempotency.json` and removed when it grows as large as that file (at least 1 MiB), and at graceful stop | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
+| `idempotency.pending.json` | Daemon only | Daemon only | Internal JSON: the receipts of writes that have not committed, with their records | Written before each write; removed when no write is pending | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
+
+Additive note (issue #639): the write receipts are three files, so that a
+receipt costs its own size and not the size of every receipt before it. A
+reader takes `idempotency.json`, applies the journal lines in order, and then
+adds each pending receipt whose key has not committed. A last journal line
+without its newline is a torn append and is dropped. `eg repair run
+--receipts` reads all three. An older daemon reads only `idempotency.json`:
+stop the daemon cleanly before a downgrade, and every committed receipt is in
+that file.
 
 Any future file, such as structured logs, is an additive contract update in
 this document.
@@ -116,7 +127,8 @@ NOT silently fall back to embedded mutation.
 - runtime directory: `0700`
 - `egregored.lock`: `0600`
 - `egregored.json`: `0600`
-- `idempotency.json`: `0600`
+- `idempotency.json`, `idempotency.journal.jsonl` and
+  `idempotency.pending.json`: `0600`
 
 ### Windows ACL contract
 
@@ -208,7 +220,7 @@ Rotation semantics:
   its cutover window) is rejected with `unauthorized`, not `token_rotated`.
 - On daemon restart a fresh token is issued unconditionally; pre-restart
   tokens fail closed as `unauthorized`. Committed writes are not duplicated
-  by client retries because the idempotency store (`idempotency.json` in the
+  by client retries because the idempotency store (the `idempotency.*` files in the
   runtime dir) survives restarts and the retry resends the identical
   idempotency key.
 
