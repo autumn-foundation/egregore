@@ -86,6 +86,8 @@ if [[ -z "$corpus" ]]; then
 fi
 command -v valgrind >/dev/null || { echo "valgrind is required" >&2; exit 2; }
 command -v callgrind_annotate >/dev/null || { echo "callgrind_annotate is required" >&2; exit 2; }
+# Absolute, because `git -C` below resolves a relative worktree path elsewhere.
+corpus="$(cd "$corpus" && pwd)"
 eg_bin="$(cd "$(dirname "$eg_bin")" && pwd)/$(basename "$eg_bin")"
 mkdir -p "$out_dir"
 
