@@ -310,6 +310,47 @@ fn a_use_the_lane_cannot_judge_is_unclear_not_guessed() {
 }
 
 #[test]
+fn a_running_value_settles_only_when_its_steps_commute() {
+    let sig = "pub fn f(m: &HashMap<u32, u32>, out: &mut Vec<u32>) -> u32 { let mut n = 10u32; let mut t = 0u32; for (k, v) in m";
+    let case = |step: &str| format!("{sig} {{ {step} }} n + t + out[0] }}");
+    let unclear = [
+        "n %= *k;",
+        // Each operator commutes with itself, not with the other one.
+        "n *= 31; n += *k;",
+        "if *k > 1 { n |= *v; } else { n &= *v; }",
+        // The running value is read before the loop ends.
+        "n += *k; t += n;",
+        "n += n * *k;",
+        // The last item written to one place stays.
+        "out[0] = *k;",
+        "out[t as usize] = *k; t += 1;",
+        "out[0] %= *k;",
+    ]
+    .map(case);
+    let settled = [
+        "n += *k; n -= *v;",
+        "n *= *k;",
+        "n ^= *k; t |= *v;",
+        "n /= *k + 1;",
+        "n += *k; t += *v;",
+        "out[0] += *k;",
+        "out[*k as usize] = *v;",
+        "out[*k as usize] += *v;",
+    ]
+    .map(case);
+    let cases: Vec<(&str, &str)> = unclear
+        .iter()
+        .map(|source| (source.as_str(), "unclear loop_effect for m"))
+        .chain(
+            settled
+                .iter()
+                .map(|source| (source.as_str(), "settled=1 unproven=0")),
+        )
+        .collect();
+    check(&cases);
+}
+
+#[test]
 fn a_sort_that_may_not_run_does_not_settle_the_order() {
     check(&[
         (

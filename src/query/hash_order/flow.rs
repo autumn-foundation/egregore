@@ -1114,7 +1114,9 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                         node.child_by_field_name("left"),
                         node.child_by_field_name("right"),
                     ) && !self.is_local_to(left, body)
-                        && bare(left).kind() != "index_expression"
+                        // One slot per item, like an insert under its key.
+                        && !(bare(left).kind() == "index_expression"
+                            && self.mentions_local(left, body))
                         && !(right.kind().ends_with("_literal")
                             && self.place(left).is_some_and(|place| {
                                 self.only_ever_set_to(&place, self.text(right), body)
@@ -1131,7 +1133,8 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                         match self.type_of(left).map(|ty| ty.class) {
                             Some(Class::Sequence) => note(APPENDED),
                             Some(Class::Float) => note((Verdict::Exposed, "float_sum")),
-                            _ => accumulates = true,
+                            _ if self.steps_commute(left, body) => accumulates = true,
+                            _ => note(LOOP_EFFECT),
                         }
                     }
                 }
@@ -1149,6 +1152,37 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             note(LOOP_EFFECT);
         }
         worst
+    }
+
+    /// Whether the running value `target` ends the same in every order: each
+    /// mention of it in `body` updates it, with operators that commute.
+    fn steps_commute(&self, target: Node<'t>, body: Node<'t>) -> bool {
+        let place = self.place(target);
+        let text = self.text(bare(target));
+        let mut family = None;
+        let mut commute = true;
+        each_node(body, &mut |node| {
+            let same = match (&place, self.place(node)) {
+                (Some(place), Some(other)) => *place == other,
+                // `S { n }` reads `n`; an indexed target has only its text.
+                (Some(_), None) => {
+                    node.kind() == "shorthand_field_identifier" && self.text(node) == text
+                }
+                (None, None) => self.text(bare(node)) == text,
+                (None, Some(_)) => false,
+            };
+            if same {
+                let step = node
+                    .parent()
+                    .filter(|step| step.kind() == "compound_assignment_expr")
+                    .filter(|step| step.child_by_field_name("left") == Some(node))
+                    .and_then(|step| step.child_by_field_name("operator"))
+                    .and_then(|operator| commuting_family(self.text(operator)));
+                commute &= step.is_some() && step == *family.get_or_insert(step);
+            }
+            !same
+        });
+        commute
     }
 
     /// Whether `body` is the closure of `for_each` or `inspect`, whose value
@@ -1248,6 +1282,16 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             true
         });
         mentioned
+    }
+}
+
+/// Integer updates of one family give the same value in any order. `%=` does
+/// not even commute with itself.
+fn commuting_family(operator: &str) -> Option<&str> {
+    match operator {
+        "+=" | "-=" => Some("+="),
+        "*=" | "/=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => Some(operator),
+        _ => None,
     }
 }
 

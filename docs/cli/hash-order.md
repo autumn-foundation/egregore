@@ -55,7 +55,7 @@ Every iteration over a random-order collection gets one:
 | `position` | numbers the items (`enumerate`, `position`) |
 | `float_sum` | adds `f32` or `f64` values, whose sum depends on the order of its terms |
 | `passed_on` | (`unclear`) hands the iterator to a call, a `fold` or its caller |
-| `loop_effect` | (`unclear`) calls a method or assigns a variable that outlives the loop |
+| `loop_effect` | (`unclear`) calls a method or assigns a variable that outlives the loop, or updates a running value in steps that may not commute (`n %= k`, `n *= 31; n += k`, a total read inside the loop) |
 | `maybe_sorted` | (`unclear`) sorts the list on some paths only: in a branch or a closure, or after something read, copied or returned the list |
 
 `count`, `any`, `all`, `min`, `max`, an integer `sum`, collecting into a B-tree,
@@ -144,7 +144,7 @@ deterministic. The lane does not see:
 - a type nothing states: `Default::default()`, a closure parameter, a map inside
   another map's value;
 - which of several errors `?` returns from a loop, and which value wins when two
-  items are inserted under one key;
+  items are inserted under one key or written to one index;
 - whether a sort is total: `sort_by_key` on a list in hash order leaves equal
   keys in hash order;
 - what a caller does with a returned list, and dependencies;
