@@ -1,9 +1,6 @@
 use serde_json::Value;
 
-use super::{
-    BROWSE_MAX_LIMIT, BrowseQuery, FIELD_MAX_CHARS, ROW_SUMMARY_MAX_CHARS, browse_nodes,
-    node_neighbors,
-};
+use super::{BROWSE_MAX_LIMIT, BrowseQuery, FIELD_MAX_CHARS, ROW_SUMMARY_MAX_CHARS};
 use crate::ir::{
     EdgeLabel, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload, SCHEMA_VERSION,
 };
@@ -14,6 +11,29 @@ const FILE_A: &str = "codegraph:v1:file-a";
 const FILE_B: &str = "codegraph:v1:file-b";
 const SYM_A: &str = "codegraph:v1:sym-a";
 const OBS: &str = "agent_memory:v1:obs-1";
+
+/// `records` as `eg serve` reads them for the explorer.
+#[cfg(feature = "embedded-aletheiadb")]
+fn slim(records: &[GraphRecord]) -> crate::slim_records::SlimRecords {
+    let json = serde_json::to_string(records).expect("the records encode");
+    serde_json::from_str(&json).expect("the records read as slim ones")
+}
+
+/// The answer over the full records, which the slim ones must give as well.
+fn browse_nodes(records: &[GraphRecord], query: &BrowseQuery<'_>) -> Value {
+    let answer = super::browse_nodes(records, query);
+    #[cfg(feature = "embedded-aletheiadb")]
+    assert_eq!(super::browse_nodes(slim(records).records(), query), answer);
+    answer
+}
+
+/// The answer over the full records, which the slim ones must give as well.
+fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> Value {
+    let answer = super::node_neighbors(records, id, limit);
+    #[cfg(feature = "embedded-aletheiadb")]
+    assert_eq!(slim(records).node_neighbors(id, limit), answer);
+    answer
+}
 
 fn repo(id: &str, basename: &str) -> GraphRecord {
     GraphRecord::node(

@@ -5,6 +5,7 @@ use crate::ir::{
     EdgeLabel, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload, SnapshotHead,
     SourceSnapshotPayload, parse_codegraph_id,
 };
+use crate::record_shape::{EdgeShape, NodeShape, RecordShape, Shape};
 
 /// Why a repository selector failed to resolve.
 ///
@@ -143,6 +144,12 @@ impl RepositoryIndex {
     /// Builds the index from a record slice.
     #[must_use]
     pub fn build(records: &[GraphRecord]) -> Self {
+        Self::build_from(records)
+    }
+
+    /// Builds the index from a slice of any record form ([`RecordShape`]).
+    #[must_use]
+    pub fn build_from<R: RecordShape>(records: &[R]) -> Self {
         // Tombstoned repositories (e.g. an identity change in an incremental
         // scan) are not part of the current state: they must neither resolve
         // as selectors nor make a live repository's selector ambiguous. Over an
@@ -165,19 +172,15 @@ impl RepositoryIndex {
         let latest_repo: BTreeMap<&str, usize> = records
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| match r {
-                GraphRecord::Node {
-                    id,
-                    kind: NodeKind::Repository,
-                    ..
-                } => Some((id.as_str(), i)),
+            .filter_map(|(i, r)| match r.shape() {
+                Shape::Node(node) if node.kind == NodeKind::Repository => Some((node.id, i)),
                 _ => None,
             })
             .collect();
 
         let mut repos: BTreeMap<String, RepositoryEntry> = BTreeMap::new();
         for (record_index, record) in records.iter().enumerate() {
-            let GraphRecord::Node {
+            let Shape::Node(NodeShape {
                 id,
                 kind: NodeKind::Repository,
                 name,
@@ -185,19 +188,19 @@ impl RepositoryIndex {
                 source_snapshot,
                 ingested_at,
                 ..
-            } = record
+            }) = record.shape()
             else {
                 continue;
             };
-            if latest_repo.get(id.as_str()) != Some(&record_index) {
+            if latest_repo.get(id) != Some(&record_index) {
                 continue;
             }
-            if liveness.deleted(id.as_str()) {
+            if liveness.deleted(id) {
                 continue;
             }
             let mut selectors: BTreeSet<String> = BTreeSet::new();
-            let mut display = name.clone();
-            if let Some(payload) = repository_identity.as_deref() {
+            let mut display = name.map(str::to_owned);
+            if let Some(payload) = repository_identity {
                 selectors.insert(payload.basename.clone());
                 for handle in [
                     payload.remote_url.as_deref(),
@@ -226,13 +229,15 @@ impl RepositoryIndex {
                 .map(str::to_owned)
                 .collect();
             selectors.extend(shorts);
-            repos.entry(id.clone()).or_insert_with(|| RepositoryEntry {
-                display: display.unwrap_or_else(|| id.clone()),
-                selectors,
-                identity: repository_identity.as_deref().cloned(),
-                source_snapshot: source_snapshot.as_deref().cloned(),
-                ingested_at: ingested_at.clone().map(Into::into),
-            });
+            repos
+                .entry(id.to_owned())
+                .or_insert_with(|| RepositoryEntry {
+                    display: display.unwrap_or_else(|| id.to_owned()),
+                    selectors,
+                    identity: repository_identity.cloned(),
+                    source_snapshot: source_snapshot.cloned(),
+                    ingested_at: ingested_at.map(str::to_owned),
+                });
         }
 
         // Containment adjacency over the deterministic code-graph topology.
@@ -250,19 +255,19 @@ impl RepositoryIndex {
         // write wins.
         let mut node_kind: BTreeMap<&str, NodeKind> = BTreeMap::new();
         for record in records {
-            if let GraphRecord::Node { id, kind, .. } = record {
-                node_kind.entry(id.as_str()).or_insert(*kind);
+            if let Shape::Node(node) = record.shape() {
+                node_kind.entry(node.id).or_insert(node.kind);
             }
         }
         let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (position, record) in records.iter().enumerate() {
-            let GraphRecord::Edge {
+            let Shape::Edge(EdgeShape {
                 id,
                 label,
                 source,
                 target,
                 ..
-            } = record
+            }) = record.shape()
             else {
                 continue;
             };
@@ -277,17 +282,17 @@ impl RepositoryIndex {
             let is_containment = match label {
                 EdgeLabel::Contains | EdgeLabel::Defines => true,
                 EdgeLabel::Imports => node_kind
-                    .get(target.as_str())
+                    .get(target)
                     .is_some_and(|kind| *kind == NodeKind::Import),
                 _ => false,
             };
             if !is_containment {
                 continue;
             }
-            if liveness.deleted(id.as_str()) || !liveness.is_latest_edge_version(id, position) {
+            if liveness.deleted(id) || !liveness.is_latest_edge_version(id, position) {
                 continue;
             }
-            adjacency.entry(source.as_str()).or_default().push(target);
+            adjacency.entry(source).or_default().push(target);
         }
 
         let mut owner: BTreeMap<String, String> = BTreeMap::new();
@@ -314,35 +319,35 @@ impl RepositoryIndex {
         // it stays unattributed (fail closed) rather than guess.
         let mut file_owners_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for record in records {
-            if let GraphRecord::Node {
+            if let Shape::Node(NodeShape {
                 id,
                 kind: NodeKind::File,
-                repo_relative_path: Some(path),
+                path: Some(path),
                 ..
-            } = record
-                && let Some(repo_id) = owner.get(id.as_str())
+            }) = record.shape()
+                && let Some(repo_id) = owner.get(id)
             {
                 file_owners_by_path
-                    .entry(path.as_str())
+                    .entry(path)
                     .or_default()
                     .insert(repo_id.as_str());
             }
         }
         let mut diagnostic_owners: Vec<(String, String)> = Vec::new();
         for record in records {
-            if let GraphRecord::Node {
+            if let Shape::Node(NodeShape {
                 id,
                 kind: NodeKind::Diagnostic,
-                repo_relative_path: Some(path),
+                path: Some(path),
                 ..
-            } = record
-                && !owner.contains_key(id.as_str())
-                && !liveness.deleted(id.as_str())
-                && let Some(repos_for_path) = file_owners_by_path.get(path.as_str())
+            }) = record.shape()
+                && !owner.contains_key(id)
+                && !liveness.deleted(id)
+                && let Some(repos_for_path) = file_owners_by_path.get(path)
                 && repos_for_path.len() == 1
                 && let Some(repo_id) = repos_for_path.iter().next()
             {
-                diagnostic_owners.push((id.clone(), (*repo_id).to_owned()));
+                diagnostic_owners.push((id.to_owned(), (*repo_id).to_owned()));
             }
         }
         for (id, repo_id) in diagnostic_owners {
@@ -354,43 +359,40 @@ impl RepositoryIndex {
         // or the drift metadata's record handles.
         let mut drift_targets: BTreeMap<&str, &str> = BTreeMap::new();
         for record in records {
-            if let GraphRecord::Edge {
+            if let Shape::Edge(EdgeShape {
                 label: EdgeLabel::DriftsFrom,
                 source,
                 target,
                 ..
-            } = record
+            }) = record.shape()
             {
-                drift_targets.entry(source.as_str()).or_insert(target);
+                drift_targets.entry(source).or_insert(target);
             }
         }
         for record in records {
-            let GraphRecord::Node {
+            let Shape::Node(NodeShape {
                 id,
                 kind: NodeKind::SemanticDrift,
-                semantic_drift,
+                drift,
                 ..
-            } = record
+            }) = record.shape()
             else {
                 continue;
             };
-            if owner.contains_key(id.as_str()) {
+            if owner.contains_key(id) {
                 continue;
             }
-            let target = drift_targets.get(id.as_str()).copied().or_else(|| {
-                semantic_drift
-                    .as_deref()
-                    .map(|d| d.target_record_id.as_str())
-            });
-            let fallback = semantic_drift
-                .as_deref()
-                .map(|d| d.prior_record_id.as_str());
+            let target = drift_targets
+                .get(id)
+                .copied()
+                .or_else(|| drift.map(|(target, _)| target));
+            let fallback = drift.map(|(_, prior)| prior);
             let resolved = target
                 .and_then(|t| owner.get(t))
                 .or_else(|| fallback.and_then(|t| owner.get(t)))
                 .cloned();
             if let Some(repo_id) = resolved {
-                owner.insert(id.clone(), repo_id);
+                owner.insert(id.to_owned(), repo_id);
             }
         }
         // Log-domain nodes (issue #362, schema v3): `scan-logs` persists a
@@ -407,18 +409,16 @@ impl RepositoryIndex {
         // older `Repository` schema version aligns with the highest-version
         // selector the same way code owners do.
         for record in records {
-            if let GraphRecord::Node {
+            if let Shape::Node(NodeShape {
                 id,
-                log: Some(payload),
+                log_repository: Some(repo_id),
                 ..
-            } = record
+            }) = record.shape()
+                && !repo_id.is_empty()
             {
-                let repo_id = payload.repository_id();
-                if !repo_id.is_empty() {
-                    owner
-                        .entry(id.clone())
-                        .or_insert_with(|| repo_id.to_owned());
-                }
+                owner
+                    .entry(id.to_owned())
+                    .or_insert_with(|| repo_id.to_owned());
             }
         }
 

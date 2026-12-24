@@ -153,3 +153,113 @@ fn a_forget_does_not_wait_for_a_read_under_way() {
         .expect("reads");
     assert_eq!(records.len(), 1);
 }
+
+fn slim_store(len: usize) -> SlimRecords {
+    let json = serde_json::to_string(&store(len)).expect("the records encode");
+    serde_json::from_str(&json).expect("the records read as slim ones")
+}
+
+/// A slim read that must find records in the cache.
+fn no_read() -> Result<SlimRecords, String> {
+    Err("the cache must answer".to_owned())
+}
+
+#[test]
+fn a_slim_read_is_kept_until_a_write() {
+    let cache = RecordsCache::new();
+    let slim = |records| match records {
+        ReadRecords::Slim(records) => records,
+        ReadRecords::Full(_) => panic!("a slim read"),
+    };
+    let first = slim(
+        cache
+            .get_or_read_slim(Some(generation(3)), || Ok::<_, String>(slim_store(2)))
+            .expect("reads"),
+    );
+    let second = slim(
+        cache
+            .get_or_read_slim(Some(generation(3)), no_read)
+            .expect("reuses"),
+    );
+    assert!(Arc::ptr_eq(&first, &second));
+    let after = slim(
+        cache
+            .get_or_read_slim(Some(generation(4)), || Ok::<_, String>(slim_store(5)))
+            .expect("reads again"),
+    );
+    assert_eq!(after.records().len(), 5);
+}
+
+#[test]
+fn the_explorer_reuses_the_full_records() {
+    let cache = RecordsCache::new();
+    let full = cache
+        .get_or_read(Some(generation(3)), || Ok::<_, String>(store(2)))
+        .expect("reads");
+    let kept = cache
+        .get_or_read_slim(Some(generation(3)), no_read)
+        .expect("reuses");
+    assert!(matches!(kept, ReadRecords::Full(kept) if Arc::ptr_eq(&kept, &full)));
+}
+
+/// Each form lets go of the other before it reads, so the server never keeps
+/// both.
+#[test]
+fn a_read_of_one_form_lets_go_of_the_other_first() {
+    let cache = RecordsCache::new();
+    let ReadRecords::Slim(slim) = cache
+        .get_or_read_slim(Some(generation(3)), || Ok::<_, String>(slim_store(2)))
+        .expect("reads")
+    else {
+        panic!("a slim read");
+    };
+    let full = cache
+        .get_or_read(Some(generation(3)), || {
+            assert_eq!(Arc::strong_count(&slim), 1, "gone before the read");
+            Ok::<_, String>(store(2))
+        })
+        .expect("reads");
+    cache
+        .get_or_read_slim(Some(generation(4)), || {
+            assert_eq!(Arc::strong_count(&full), 1, "gone before the read");
+            Ok::<_, String>(slim_store(2))
+        })
+        .expect("reads");
+}
+
+/// An explorer call that comes during a full read waits for it and uses it,
+/// so one read and one copy serve both.
+#[test]
+fn the_explorer_waits_for_a_full_read_under_way() {
+    let cache = RecordsCache::new();
+    let (started, reading) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let cache = &cache;
+        scope.spawn(move || {
+            cache.get_or_read(Some(generation(3)), || {
+                started.send(()).expect("the test listens");
+                finished.recv().map_err(|error| error.to_string())?;
+                Ok::<_, String>(store(2))
+            })
+        });
+        reading.recv().expect("the full read starts");
+        let explorer = scope.spawn(|| cache.get_or_read_slim(Some(generation(3)), no_read));
+        // A second read would fail at once. A waiting call is still there.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!explorer.is_finished(), "it waits for the read");
+        finish.send(()).expect("the read waits");
+        let kept = explorer.join().expect("no panic").expect("reuses");
+        assert!(matches!(kept, ReadRecords::Full(_)));
+    });
+}
+
+#[test]
+fn forget_lets_go_of_the_slim_copy() {
+    let cache = RecordsCache::new();
+    let slim = cache
+        .get_or_read_slim(Some(generation(3)), || Ok::<_, String>(slim_store(2)))
+        .expect("reads");
+    cache.forget();
+    assert!(matches!(slim, ReadRecords::Slim(slim) if Arc::strong_count(&slim) == 1));
+}

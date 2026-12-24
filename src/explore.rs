@@ -10,7 +10,9 @@
 //! - [`node_neighbors`]: one node, its fields, and the edges in and out of
 //!   it with a short row for the node at the other end.
 //!
-//! Both are pure functions of the record slice, so a test needs no daemon.
+//! Both are pure functions of the records, so a test needs no daemon. They
+//! read any record form ([`RecordShape`]): `eg serve` answers from a slim copy
+//! of the store.
 //! Each id appears once: the latest write of a node wins, and a node whose
 //! latest write is a tombstone is gone (the shared [`Liveness`] gate). A
 //! history store keeps several versions of one id, and a row counts them.
@@ -27,7 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::ir::{GraphRecord, NodeKind};
 use crate::query::RepositoryIndex;
 use crate::query::liveness::Liveness;
-use crate::schema_version::record_version;
+use crate::record_shape::{EdgeShape, NodeShape, RecordShape, Shape};
 
 /// The default page size of [`browse_nodes`].
 pub const BROWSE_DEFAULT_LIMIT: usize = 50;
@@ -77,11 +79,11 @@ struct Current<'a> {
 }
 
 impl<'a> Current<'a> {
-    fn new(records: &'a [GraphRecord], liveness: &Liveness<'a>) -> Self {
+    fn new<R: RecordShape>(records: &'a [R], liveness: &Liveness<'a, R>) -> Self {
         let mut nodes: BTreeMap<&'a str, (usize, usize)> = BTreeMap::new();
         for (index, record) in records.iter().enumerate() {
-            if let GraphRecord::Node { id, .. } = record {
-                let entry = nodes.entry(id.as_str()).or_insert((index, 0));
+            if let Shape::Node(node) = record.shape() {
+                let entry = nodes.entry(node.id).or_insert((index, 0));
                 entry.0 = index;
                 entry.1 += 1;
             }
@@ -90,10 +92,23 @@ impl<'a> Current<'a> {
         Self { nodes }
     }
 
-    fn get(&self, records: &'a [GraphRecord], id: &str) -> Option<(&'a GraphRecord, usize)> {
-        self.nodes
-            .get(id)
-            .and_then(|(index, versions)| records.get(*index).map(|record| (record, *versions)))
+    /// The current version of `id`: its position, its fields and the number
+    /// of its versions.
+    fn get<R: RecordShape>(
+        &self,
+        records: &'a [R],
+        id: &str,
+    ) -> Option<(usize, NodeShape<'a>, usize)> {
+        let (index, versions) = *self.nodes.get(id)?;
+        Some((index, node_at(records, index)?, versions))
+    }
+}
+
+/// The node at `index` of `records`.
+fn node_at<R: RecordShape>(records: &[R], index: usize) -> Option<NodeShape<'_>> {
+    match records.get(index)?.shape() {
+        Shape::Node(node) => Some(node),
+        _ => None,
     }
 }
 
@@ -110,8 +125,8 @@ impl<'a> Current<'a> {
 /// repository selector that resolves to none or to several is the stable
 /// error envelope of `blast_radius`.
 #[must_use]
-pub fn browse_nodes(records: &[GraphRecord], query: &BrowseQuery<'_>) -> Value {
-    let index = RepositoryIndex::build(records);
+pub fn browse_nodes<R: RecordShape>(records: &[R], query: &BrowseQuery<'_>) -> Value {
+    let index = RepositoryIndex::build_from(records);
     let scope = match query.repo.filter(|repo| !repo.is_empty()) {
         None => None,
         Some(selector) => match index.resolve_selector(selector) {
@@ -135,34 +150,34 @@ pub fn browse_nodes(records: &[GraphRecord], query: &BrowseQuery<'_>) -> Value {
         usize::try_from(limit).map_or(BROWSE_MAX_LIMIT, |limit| limit.clamp(1, BROWSE_MAX_LIMIT))
     });
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut domains: BTreeMap<String, usize> = BTreeMap::new();
-    let mut matched: Vec<(&str, &GraphRecord, usize)> = Vec::new();
+    let mut domains: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut matched: Vec<(&str, NodeShape<'_>, usize)> = Vec::new();
     for (id, (position, versions)) in &current.nodes {
-        let Some(record) = records.get(*position) else {
+        let Some(node) = node_at(records, *position) else {
             continue;
         };
         if scope
             .as_deref()
-            .is_some_and(|scope| repo_of(record, &index) != Some(scope))
+            .is_some_and(|scope| repo_of(&node, &index) != Some(scope))
         {
             continue;
         }
         if needle
             .as_deref()
-            .is_some_and(|needle| !text_matches(record, needle))
+            .is_some_and(|needle| !text_matches(&node, needle))
         {
             continue;
         }
-        let kind = record.node_kind_name().unwrap_or_default();
-        let domain = record_version(record).domain;
+        let kind = node.kind.as_str();
+        let domain = node.domain();
         *kinds.entry(kind).or_default() += 1;
-        *domains.entry(domain.clone()).or_default() += 1;
+        *domains.entry(domain).or_default() += 1;
         if query.kind.is_some_and(|wanted| wanted != kind)
             || query.domain.is_some_and(|wanted| wanted != domain)
         {
             continue;
         }
-        matched.push((id, record, *versions));
+        matched.push((id, node, *versions));
     }
     let total = matched.len();
     let start = query.after.map_or(0, |after| {
@@ -172,7 +187,7 @@ pub fn browse_nodes(records: &[GraphRecord], query: &BrowseQuery<'_>) -> Value {
         .iter()
         .skip(start)
         .take(limit)
-        .map(|(_, record, versions)| node_row(record, *versions, &index))
+        .map(|(_, node, versions)| node_row(node, *versions, &index))
         .collect();
     let next_after = (start + page.len() < total)
         .then(|| {
@@ -223,6 +238,21 @@ pub fn browse_nodes(records: &[GraphRecord], query: &BrowseQuery<'_>) -> Value {
 /// An id with no live node is the stable `no_match` error envelope.
 #[must_use]
 pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> Value {
+    neighbors_of(records, id, limit, |position| {
+        records
+            .get(position)
+            .and_then(|record| serde_json::to_value(record).ok())
+    })
+}
+
+/// [`node_neighbors`] over any record form. `whole` gives the JSON of the
+/// whole record at a position of `records`.
+pub(crate) fn neighbors_of<R: RecordShape>(
+    records: &[R],
+    id: &str,
+    limit: Option<u64>,
+    whole: impl FnOnce(usize) -> Option<Value>,
+) -> Value {
     let id = id.trim();
     if id.is_empty() {
         return json!({
@@ -234,10 +264,10 @@ pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> 
             },
         });
     }
-    let index = RepositoryIndex::build(records);
+    let index = RepositoryIndex::build_from(records);
     let liveness = Liveness::new(records);
     let current = Current::new(records, &liveness);
-    let Some((record, versions)) = current.get(records, id) else {
+    let Some((position, node, versions)) = current.get(records, id) else {
         return json!({
             "ok": false,
             "error": { "code": "no_match", "id": sanitized(id) },
@@ -251,28 +281,28 @@ pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> 
     let mut outgoing: Vec<(&str, &str, &str)> = Vec::new();
     let mut incoming: Vec<(&str, &str, &str)> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for (position, edge) in records.iter().enumerate().rev() {
-        let GraphRecord::Edge {
+    for (edge_position, edge) in records.iter().enumerate().rev() {
+        let Shape::Edge(EdgeShape {
             id: edge_id,
             label,
             source,
             target,
             ..
-        } = edge
+        }) = edge.shape()
         else {
             continue;
         };
-        if !liveness.is_latest_edge_version(edge_id, position)
+        if !liveness.is_latest_edge_version(edge_id, edge_position)
             || liveness.deleted(edge_id)
-            || !seen.insert(edge_id.as_str())
+            || !seen.insert(edge_id)
         {
             continue;
         }
         if source == id {
-            outgoing.push((label.as_str(), target.as_str(), edge_id.as_str()));
+            outgoing.push((label.as_str(), target, edge_id));
         }
         if target == id {
-            incoming.push((label.as_str(), source.as_str(), edge_id.as_str()));
+            incoming.push((label.as_str(), source, edge_id));
         }
     }
     outgoing.sort_unstable();
@@ -284,7 +314,7 @@ pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> 
             .map(|(label, other, edge_id)| {
                 let node = current.get(records, other).map_or_else(
                     || json!({ "id": sanitized(other), "missing": true }),
-                    |(record, versions)| node_row(record, versions, &index),
+                    |(_, node, versions)| node_row(&node, versions, &index),
                 );
                 json!({ "edge_id": sanitized(edge_id), "label": label, "node": node })
             })
@@ -299,8 +329,8 @@ pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> 
     };
     json!({
         "ok": true,
-        "node": node_row(record, versions, &index),
-        "fields": bounded_value(serde_json::to_value(record).unwrap_or(Value::Null)),
+        "node": node_row(&node, versions, &index),
+        "fields": bounded_value(whole(position).unwrap_or(Value::Null)),
         "outgoing": rows(&outgoing),
         "incoming": rows(&incoming),
         "counts": { "outgoing": outgoing.len(), "incoming": incoming.len() },
@@ -310,75 +340,42 @@ pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> 
     })
 }
 
-/// Whether `record` holds `needle` (lowercase) in its id, name, path or
-/// title.
-fn text_matches(record: &GraphRecord, needle: &str) -> bool {
-    let GraphRecord::Node {
-        id,
-        name,
-        repo_relative_path,
-        title,
-        ..
-    } = record
-    else {
-        return false;
-    };
-    [
-        Some(id.as_str()),
-        name.as_deref(),
-        repo_relative_path.as_deref(),
-        title.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| value.to_lowercase().contains(needle))
+/// Whether `node` holds `needle` (lowercase) in its id, name, path or title.
+fn text_matches(node: &NodeShape<'_>, needle: &str) -> bool {
+    [Some(node.id), node.name, node.path, node.title]
+        .into_iter()
+        .flatten()
+        .any(|value| value.to_lowercase().contains(needle))
 }
 
 /// The short row of one node: its id, kind, domain, name, path, span,
 /// repository and summary, and the number of versions of its id.
-fn node_row(record: &GraphRecord, versions: usize, index: &RepositoryIndex) -> Value {
-    let GraphRecord::Node {
-        id,
-        kind,
-        name,
-        repo_relative_path,
-        span,
-        title,
-        summary,
-        symbol_kind,
-        ..
-    } = record
-    else {
-        return Value::Null;
-    };
-    let repo = repo_of(record, index);
+fn node_row(node: &NodeShape<'_>, versions: usize, index: &RepositoryIndex) -> Value {
+    let repo = repo_of(node, index);
     json!({
-        "id": sanitized(id),
-        "kind": kind.as_str(),
-        "domain": record_version(record).domain,
-        "name": name.as_deref().or(title.as_deref()).map(|name| bounded(name, ROW_SUMMARY_MAX_CHARS)),
-        "symbol_kind": symbol_kind.as_deref().map(sanitized),
-        "path": repo_relative_path.as_deref().map(sanitized),
-        "span": span.as_ref().map(|span| json!({
-            "start_line": span.start_line,
-            "end_line": span.end_line,
+        "id": sanitized(node.id),
+        "kind": node.kind.as_str(),
+        "domain": node.domain(),
+        "name": node.name.or(node.title).map(|name| bounded(name, ROW_SUMMARY_MAX_CHARS)),
+        "symbol_kind": node.symbol_kind.map(sanitized),
+        "path": node.path.map(sanitized),
+        "span": node.lines.map(|(start_line, end_line)| json!({
+            "start_line": start_line,
+            "end_line": end_line,
         })),
         "repo": repo.map(sanitized),
         "repo_display": repo.and_then(|repo| index.display_of(repo)).map(sanitized),
-        "summary": bounded(summary, ROW_SUMMARY_MAX_CHARS),
+        "summary": bounded(node.summary, ROW_SUMMARY_MAX_CHARS),
         "versions": versions,
-        "blast_radius": matches!(kind, NodeKind::File | NodeKind::Symbol),
+        "blast_radius": matches!(node.kind, NodeKind::File | NodeKind::Symbol),
     })
 }
 
-/// The repository of `record`: its owner, or itself for a repository.
-fn repo_of<'a>(record: &'a GraphRecord, index: &'a RepositoryIndex) -> Option<&'a str> {
-    let GraphRecord::Node { id, kind, .. } = record else {
-        return None;
-    };
+/// The repository of `node`: its owner, or itself for a repository.
+fn repo_of<'a>(node: &NodeShape<'a>, index: &'a RepositoryIndex) -> Option<&'a str> {
     index
-        .owner_of(id)
-        .or_else(|| (*kind == NodeKind::Repository).then_some(id.as_str()))
+        .owner_of(node.id)
+        .or_else(|| (node.kind == NodeKind::Repository).then_some(node.id))
 }
 
 /// `value` with each control character as `.`.
