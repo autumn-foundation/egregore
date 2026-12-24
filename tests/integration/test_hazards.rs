@@ -266,6 +266,27 @@ fn a_test_that_reaches_two_sources_of_one_hazard_shows_the_nearest_and_counts_bo
 }
 
 #[test]
+fn a_call_inside_an_assertion_is_followed() {
+    let records = scan_files(&[(
+        "src/lib.rs",
+        "use std::time::Instant;\n\n\
+         fn load() -> u8 {\n    Instant::now();\n    1\n}\n\
+         #[test]\nfn through() {\n    assert_eq!(load(), 1);\n}\n\
+         #[test]\nfn direct() {\n    assert!(Instant::now().elapsed().as_secs() < 9);\n}\n",
+    )]);
+    let report = ask(&records, &TestHazardsOptions::default()).expect("answer");
+    let lines = test_lines(&report);
+    for test in ["direct", "through"] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(test) && line.contains("clock")),
+            "{test}: {lines:?}"
+        );
+    }
+}
+
+#[test]
 fn two_spellings_of_one_call_are_one_source() {
     let records = scan_files(&[(
         "src/lib.rs",

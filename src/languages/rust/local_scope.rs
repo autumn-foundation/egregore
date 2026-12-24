@@ -62,6 +62,26 @@ impl LocalScopes {
         }
     }
 
+    /// Adds the variable `name` to the innermost scope.
+    pub(super) fn bind_variable(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.variables.push(name.to_owned());
+        }
+    }
+
+    /// How many scopes are open.
+    pub(super) const fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Whether a scope opened at `depth` or deeper binds the variable `name`.
+    pub(super) fn binds_variable_from(&self, depth: usize, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .skip(depth)
+            .any(|scope| scope.variables.iter().any(|variable| variable == name))
+    }
+
     /// Records a block's `fn` item or `use` declaration, which the whole block
     /// sees whatever its position.
     pub(super) fn declare_block_item(&mut self, item: Node<'_>, source: &str) {
@@ -138,6 +158,12 @@ pub(super) fn import_bindings(node: Node<'_>, source: &str) -> Vec<(String, Stri
         collect_self_leaves(argument, source, "", &mut out);
     }
     out
+}
+
+/// Whether a `use` declaration has a visibility modifier (`pub`, `pub(crate)`).
+pub(super) fn is_public_use(node: Node<'_>) -> bool {
+    node.named_child(0)
+        .is_some_and(|child| child.kind() == "visibility_modifier")
 }
 
 /// Whether a `use` declaration holds a `*` leaf.

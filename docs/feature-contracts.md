@@ -540,10 +540,15 @@ read-only) and emits nodes, edges, valid-time tombstones, diagnostics,
 superseded versions, and unknown-version records across all domains in the exact
 shapes `scan`/`ingest` emit, so re-ingesting the export into a fresh `--data-dir`
 reproduces the `eg inspect` totals and per-domain/kind/schema-version counts
-(parity holds for stores without retractions). Lines are sorted and `\n`-joined
-as `Graph::to_jsonl` does, so repeated exports of an unchanged store are
-byte-identical. The one deliberate deviation from "every physical record": a
-record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
+(parity holds for stores ingested once, without retractions). Order (#713):
+edges, nodes, tombstones, each by record ID, and the versions of one ID in write
+order, so the last one is current for `--graph` reads and for a re-ingest; a
+tombstone that a later write superseded and an edge version that a later one
+repeats are left out; in a store with history the working-tree versions of an ID
+stand after its commit versions when newer, else before them, and ingest writes
+them after (or before) every commit version of the batch. Repeated exports of an
+unchanged store are byte-identical. The privacy deviation from "every physical
+record": a record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
 re-emitted (every physical version of the suppressed id is dropped, fail-closed
 on privacy, AND any surviving edge whose source/target endpoint is a suppressed
 id is dropped — the JSONL analog of the serving read's liveness, so no live edge
@@ -678,6 +683,12 @@ type whose `impl` block holds the candidate:
 - **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
   binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
   crate that the repository does not hold is at most `ambiguous`.
+- **Star re-exports.** When the imported module does not hold the name itself,
+  its `pub use m::*` items are followed, through any number of globs, to the
+  module that does (issue #719); a glob of an imported module (`use m as n;
+  pub use n::*`) opens the module it names. A private import does not pass through a glob
+  from outside its module. When no followed module holds the name (an outside
+  crate, a macro), a same-named function elsewhere is at most `ambiguous`.
 
 Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
 rust-analyzer judged its call site; before = trunk `481faa9`):
@@ -704,9 +715,57 @@ Honest limits: a type that only a glob import brings into scope is identified by
 its name when that name is unique in the crate, else not at all; an unknown crate
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
-are invisible. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` is now 38. A re-scan re-labels every edge.
+are invisible; the facts do not hold a function's visibility, so a private
+function behind a glob counts as re-exported, and an edition 2015 glob path that
+starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+facts did, so `CACHE_SCHEMA_VERSION` went to 38, and to 40 for #719. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
+
+### Calls inside macro arguments are call sites (#709)
+
+Tree-sitter leaves a macro's arguments as a token tree, so a call there used to
+reach the graph only through the same-file textual pass: no `resolution`, no
+callee in another file, and no edge at all when the same body also called a local
+binding of that name (`assert!(self.walk()); let walk = || false; walk();`).
+
+The extractor now reads each call from the tokens and records the same call fact as
+for a call outside a macro: `name(…)`, `path::name(…)`, `self.name(…)`,
+`receiver.name(…)`, each with an optional turbofish, at any nesting. The resolver
+therefore labels these edges `resolved`, `ambiguous` or `unresolved` by the rules
+above, across files, and a `resolved` edge cites the call's own span. Names that
+the macro's tokens bind (closure parameters, `let`, `if let`, `for`, match arms,
+`select!` branches, `matches!` guards, a declared `fn`) are local bindings in their
+own scope, so a call of one is `unresolved`. Attributes, macro names, constructors
+and mentions without an argument list are not calls.
+The body of an item that the macro's tokens declare is skipped: its calls are not the
+enclosing function's.
+
+Measured on eight crates from crates.io (2026-12-23; before = trunk `86fd0ac`),
+over calls whose caller and callee rust-analyzer 1.95.0 judged:
+
+| Crate | `resolved` edges, before → after | confirmed by rust-analyzer | true calls with any edge |
+| --- | --- | --- | --- |
+| regex-automata 0.4.19 | 1723 → 1839 | 1723 → 1825 | 3838 → 3913 of 4524 |
+| clap_builder 4.6.0 | 828 → 958 | 820 → 863 | 1613 → 1641 of 1817 |
+| h2 0.4.21 | 535 → 599 | 535 → 599 | 1585 → 1649 of 1780 |
+| indexmap 2.14.0 | 565 → 621 | 565 → 621 | 1033 → 1183 of 1240 |
+| http 1.4.0 | 347 → 385 | 347 → 385 | 580 → 626 of 793 |
+| aho-corasick 1.1.4 | 312 → 337 | 298 → 298 | 581 of 730, unchanged |
+| bytes 1.11.1 | 237 → 246 | 231 → 231 | 433 of 600, unchanged |
+| hyper 1.13.1 | 25 → 26 | 25 → 26 | 44 of 63, unchanged |
+
+The new `resolved` edges without confirmation are calls for which rust-analyzer's
+index holds no reference to that function on that line, right or wrong. Each was read
+by hand and none was wrong. No edge that was `resolved` before changed.
+
+Honest limits: a macro is not expanded, so calls in its body are invisible, and
+tokens that only look like a call (`name (…)` in a macro's own syntax) are read as
+one; a `use` or a typed `let` inside a macro's arguments is not read. A method call
+on a receiver of unproven type links every same-named method here too, so a
+repository whose tests assert on common method names gets more `ambiguous` edges:
+Egregore's own graph grew from 724k to 861k records, almost all of them. No record
+shape changed, so `SCHEMA_VERSION` is unchanged; the cached call facts did, so
+`CACHE_SCHEMA_VERSION` is now 42. Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -721,8 +780,8 @@ prev-sibling attribute walk with Tree-sitter node walking (never regex),
 route-registration macro in the closed set (`routes![handler_a, handler_b]`,
 the Rocket/autumn shape) emits one new `REGISTERS_ROUTE` edge from the Symbol
 owning the invocation to each registered handler `Symbol`: the bare handler
-identifiers are pulled from the macro's token tree (all other macro token trees
-stay unwalked) and resolved repo-wide through the CALLS `DefinitionIndex`
+identifiers are pulled from the macro's token tree (other macros'
+token trees are read for calls only, #709) and resolved repo-wide through the CALLS `DefinitionIndex`
 (free-function pool + #440 crate-root confinement), bound ONLY on a UNIQUE
 resolution — 0 or ≥2 candidates mint NOTHING (no edge, no diagnostic), the
 no-wrong-edge doctrine. `REGISTERS_ROUTE` is code-graph topology (excluded from
@@ -1838,6 +1897,15 @@ live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
 as before. `eg query symbol --daemon --format text` prints the deletion lines of
 the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
 
+`eg query symbol` and `eg query file` with `--daemon` pass `--all-history` on
+and refuse contradicting corpus flags with `unsupported_combination`, as without
+`--daemon` (#712; they used to drop the flags and answer at HEAD). For this,
+`file_defines` takes `params.all_history` too. Unpinned rows carry the local
+lane's `corpus_*` fields. Both verbs report `page.total_matches` and
+`page.applied_limit`, and an answer that the daemon's row limit cut says so
+(`result_complete: false` per row, `daemon_row_limit` on stderr). See
+`docs/cli/corpus-modes.md`.
+
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
 `eg query symbols <PATTERN>` used to list every commit version of every
@@ -2367,7 +2435,7 @@ hazard, path, position, name, API, ID. `--limit` cuts each list and `tests_trunc
 `sources_truncated` say so. `--max-depth` cuts are counted in `depth_capped_test_count`. HEAD-anchored
 over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` /
 `ambiguous_symbol` / bad `--repo`; 2 `no_tests` / `scope_not_found` / `no_match` (`--test` names
-nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls inside macro arguments and what a
+nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls that a macro's expansion adds and what a
 child process does are out of scope. See `docs/cli/test-hazards.md`.
 
 ### `eg query advisories`
@@ -2810,7 +2878,7 @@ FAIL-CLOSED (`failed_evidence` > `dangling_evidence` > `ambiguous_versions` >
 so a passing link can never mask a failing or dangling one; every handle rides on
 the row in `closing_links` with its own closed-set `resolution` so the derivation
 is auditable rather than asserted. ORDERING: Egregore writes graph JSONL with
-lexicographically SORTED lines (`Graph::to_jsonl`, `eg export`), so over `--graph`
+lexicographically SORTED lines (`Graph::to_jsonl`; only `eg export` keeps the write order of one id), so over `--graph`
 the relative order of two writes of one id says NOTHING about which is current —
 this lane therefore never decides an outcome by position: when live versions of a
 closing record DISAGREE the link resolves `ambiguous_versions` and the criterion is
@@ -2980,6 +3048,11 @@ A repeated `eg init` tombstones the live working-tree records its scan no
 longer produces (`incremental::live_working_tree_ids` /
 `stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
 directory's file cache, so renamed code is never answered as live (#676).
+In the embedded store only a later current-state write supersedes a tombstone;
+a commit observation of the same ID does not, so replaying history after a
+deletion never revives a deleted edge, and a stored observation of a retired
+ID is not written again (#714). An eviction tombstone (`eg forget-repo`) hides
+commit observations too, so a later one of those still supersedes it.
 Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
 `tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 

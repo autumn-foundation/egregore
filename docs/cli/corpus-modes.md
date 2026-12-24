@@ -29,7 +29,7 @@ emits three fields in its summary envelope:
 | `union` | The union of all commit snapshots — no head anchoring. An edge or target removed at a later commit **still appears**. This is the by-design default for history-analysis lanes, and the opt-in (`--all-history`) view for the flipped code lanes. |
 | `windowed_union` | The union of the commit snapshots inside a `--max-commits` / `--commits-since` window that left older commits out (issue #628). `union` always means every commit. |
 | `commit_pinned` | A single commit's snapshot, selected by `--at <sha>` or `--as-of <instant>`. |
-| `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. |
+| `single_snapshot` | A snapshot-less store (a plain `eg scan`, a non-git filesystem-fallback scan, or a hand-built JSONL fixture with no `Repository.source_snapshot`): a keep-last-per-id current state, where head and union are the same set. Over `--graph`, a version that a later line of the same ID replaces is left out (issue #713), as a store read leaves it out; `--all-history` lists it. Log signatures and occurrence buckets are the exception: each version is one scan's observation, and all of them are read. |
 
 #### A window that leaves HEAD out
 
@@ -75,6 +75,15 @@ Mutual exclusion (all violations exit `1` with a machine-readable
 - `--at-head` cannot be combined with `--all-history`.
 - Neither `--at-head` nor `--all-history` can be combined with `--at`/`--as-of`
   (a temporal pin already selects a single-commit corpus).
+
+`eg query symbol` and `eg query file` honor both flags, and refuse the same
+combinations, with `--daemon` (issue #712). The daemon answers at HEAD unless
+`--all-history` is given, so `--at-head` only makes that explicit. Rows carry the
+corpus the daemon reports, so over a store that does not know its HEAD they say
+`single_snapshot`, also with `--at-head`. The daemon returns at most 5,000 rows:
+when more match, each row carries `result_complete: false` and `total_matches`,
+and stderr carries a `daemon_row_limit` diagnostic. A running daemon that is too
+old to support `--all-history` is refused with exit 1, never answered at HEAD.
 
 ## Per-category defaults
 

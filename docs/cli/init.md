@@ -41,7 +41,10 @@ produces (a renamed function, a deleted file) is tombstoned with the tree
 batch, so `query symbol` answers it as `status: deleted`, not as live code
 (issue #676). This works with full history, with a bounded history and outside
 Git. History versions, other repositories in the store and records other
-producers wrote are never touched. It is the rule the first `eg refresh`
+producers wrote are never touched. A later `init` ingests the old commits
+again, and that does not bring a retired edge back: a deleted caller stays out
+of the counts of `query unreferenced`, `orient` and `dead-code` until the
+working tree has it again (issue #714). It is the rule the first `eg refresh`
 applies, over the read of the store `init` makes anyway. `init` also deletes
 `<data-dir>/codegraph-cache.json`: that cache describes the store before the
 rebuild. The next refresh rebuilds it.

@@ -33,9 +33,11 @@ use crate::{
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
+mod physical;
 mod string_table;
 mod undecodable;
 
+pub use physical::{StoredVersion, StoredVersionBody, StoredVersionClass};
 pub use undecodable::{
     RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
     UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
@@ -182,7 +184,7 @@ pub struct EmbeddedAletheiaSink {
     /// Enables detecting whether an edge was re-ingested after its tombstone.
     write_seq: u64,
     /// Latest `egregore_seq` stored for each edge `codegraph_id`.
-    edge_seqs: BTreeMap<String, u64>,
+    edge_seqs: BTreeMap<String, EdgeWriteSeqs>,
     /// Every physical `AletheiaDB` edge carrying each edge `codegraph_id`,
     /// in creation order. Rebuilt from a full scan at open and appended on
     /// every successful `create_edge`, so it always equals what a full scan
@@ -193,8 +195,9 @@ pub struct EmbeddedAletheiaSink {
     edge_ids_by_record: BTreeMap<String, Vec<::aletheiadb::EdgeId>>,
     /// `egregore_seq` stored on each tombstone node, keyed by `AletheiaDB` `NodeId`.
     tombstone_node_seqs: BTreeMap<::aletheiadb::NodeId, u64>,
-    /// Count of physical `AletheiaDB` edges per `codegraph_id` that were written before the
-    /// `egregore_seq` system was introduced (i.e., they have no `egregore_seq` property).
+    /// Count of physical current-state (not commit-stamped) `AletheiaDB` edges per
+    /// `codegraph_id` that were written before the `egregore_seq` system was
+    /// introduced (i.e., they have no `egregore_seq` property).
     /// Used as a fallback staleness check when both the edge and tombstone lack sequence metadata.
     legacy_edge_counts: BTreeMap<String, usize>,
     /// Whether the bulk (batched-transaction) write path serves
@@ -1393,22 +1396,12 @@ impl EmbeddedAletheiaSink {
         let active_tombstoned = self.active_deleted_ids()?;
 
         // Determine which tombstone *records* are stale so they are not re-emitted.
-        // A tombstone is stale when its deleted_id is NOT in active_tombstoned (the write
-        // that it was meant to suppress has been superseded by a newer write).
+        // Each tombstone is judged by itself: an ID deleted, restored and deleted again
+        // has a superseded tombstone beside the active one, and a deleted row must cite
+        // the active one (issue #713).
         let mut stale_tombstone_record_ids = std::collections::BTreeSet::new();
-        for (tombstone_record_id, &tombstone_node_id) in &self.tombstone_ids {
-            let node = self
-                .view_node(tombstone_node_id)
-                .map_err(|error| read_back_error("read_all_records", error.to_string()))?;
-            let Some(deleted_id) = optional_str_property(
-                "read_all_records",
-                "deleted_id",
-                node.get_property("deleted_id"),
-            )?
-            else {
-                continue;
-            };
-            if !active_tombstoned.contains(deleted_id.as_str()) {
+        for tombstone_record_id in self.tombstone_ids.keys() {
+            if self.stored_tombstone_is_stale(tombstone_record_id)? {
                 stale_tombstone_record_ids.insert(tombstone_record_id.as_str());
             }
         }
@@ -2538,115 +2531,6 @@ impl EmbeddedAletheiaSink {
         Some(value)
     }
 
-    /// Reads all physical records stored in the database for inspection.
-    /// This retrieves every single node, tombstone, and edge physically stored in `AletheiaDB`
-    /// without temporal deduplication, tombstone filtering, or schema version validation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a physical record cannot be read.
-    pub fn inspect_all_records(&self) -> AdapterResult<InspectStoreReport> {
-        let mut report = InspectStoreReport::default();
-
-        // 1. Iterate over every single physical node in AletheiaDB
-        for node_id in self.view_node_ids() {
-            let node = self
-                .view_node(node_id)
-                .map_err(|error| read_back_error("inspect_all_records", error.to_string()))?;
-            let Some(record_id) = optional_str_property(
-                "inspect_all_records",
-                "codegraph_id",
-                node.get_property("codegraph_id"),
-            )?
-            else {
-                continue;
-            };
-
-            let record_type = optional_str_property(
-                "inspect_all_records",
-                "record_type",
-                node.get_property("record_type"),
-            )?;
-
-            let version = Self::node_record_version_from_properties(
-                &node,
-                &record_id,
-                record_type.as_deref(),
-            )?;
-            let is_known = crate::schema_version::is_known_record_version(&version);
-
-            if is_known {
-                let record = if record_type.as_deref() == Some("tombstone") {
-                    self.read_tombstone_record_internal(&record_id, node_id)?
-                } else {
-                    self.read_node_record_internal(&record_id, node_id)?
-                };
-                report.records.push(record);
-            } else {
-                // Preserve the reconstructed canonical record line so `eg export`
-                // (issue #155) can re-emit an unknown-version record verbatim.
-                // A record physically present via the normal `eg ingest` path
-                // always carries a known kind and every required property, so
-                // reconstruction succeeds; only an artificially raw-injected node
-                // lacking a required property (e.g. `summary`) reconstructs to
-                // `None`, which export surfaces as an enumerated skip diagnostic
-                // rather than a silent drop. Counting behavior is unchanged: the
-                // record is still counted only under `unknown_schema_versions`.
-                let raw_line = if record_type.as_deref() == Some("tombstone") {
-                    self.read_tombstone_record_internal(&record_id, node_id)
-                } else {
-                    self.read_node_record_internal(&record_id, node_id)
-                }
-                .ok()
-                .as_ref()
-                .and_then(|record| serde_json::to_string(record).ok());
-                report.unknown_schema_versions.push(
-                    crate::schema_version::UnknownSchemaVersion::new(version)
-                        .with_raw_line(raw_line),
-                );
-            }
-        }
-
-        // 2. Iterate over every single physical edge in AletheiaDB
-        for node_id in self.view_node_ids() {
-            for edge_id in self.view_outgoing_edges(node_id) {
-                let edge = self
-                    .view_edge(edge_id)
-                    .map_err(|error| read_back_error("inspect_all_records", error.to_string()))?;
-                let Some(codegraph_id) = optional_str_property(
-                    "inspect_all_records",
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                else {
-                    continue;
-                };
-
-                let version = Self::edge_record_version_from_properties(&edge, &codegraph_id)?;
-                let is_known = crate::schema_version::is_known_record_version(&version);
-
-                if is_known {
-                    let record = self.read_edge_record_internal(&codegraph_id, edge_id)?;
-                    report.records.push(record);
-                } else {
-                    // Preserve the reconstructed canonical edge line for
-                    // `eg export` (issue #155); see the node branch above.
-                    let raw_line = self
-                        .read_edge_record_internal(&codegraph_id, edge_id)
-                        .ok()
-                        .as_ref()
-                        .and_then(|record| serde_json::to_string(record).ok());
-                    report.unknown_schema_versions.push(
-                        crate::schema_version::UnknownSchemaVersion::new(version)
-                            .with_raw_line(raw_line),
-                    );
-                }
-            }
-        }
-
-        Ok(report)
-    }
-
     /// Reads the transaction-time-current serving view of the store with the
     /// same record selection as [`Self::read_all_records`]: the latest
     /// physical version per stable non-temporal ID (superseded prior versions
@@ -3207,7 +3091,16 @@ impl EmbeddedAletheiaSink {
             else {
                 continue;
             };
-            if !self.tombstone_node_is_stale(tombstone_node_id, &deleted_id) {
+            let tombstone_id = optional_str_property(
+                "active_deleted_ids",
+                "codegraph_id",
+                node.get_property("codegraph_id"),
+            )?;
+            if !self.tombstone_node_is_stale(
+                tombstone_node_id,
+                &deleted_id,
+                tombstone_id.is_some_and(|id| is_eviction_tombstone_id(&id, &deleted_id)),
+            ) {
                 deleted.insert(deleted_id);
             }
         }
@@ -3246,8 +3139,8 @@ impl EmbeddedAletheiaSink {
             else {
                 continue;
             };
-            if tombstone_id == crate::repo_evict::eviction_tombstone_id(&deleted_id).0
-                && !self.tombstone_node_is_stale(tombstone_node_id, &deleted_id)
+            if is_eviction_tombstone_id(&tombstone_id, &deleted_id)
+                && !self.tombstone_node_is_stale(tombstone_node_id, &deleted_id, true)
             {
                 suppressed.insert(deleted_id);
             }
@@ -3258,10 +3151,17 @@ impl EmbeddedAletheiaSink {
     /// Returns true when the physical tombstone at `tombstone_node_id` no
     /// longer suppresses `deleted_id` because a newer write of that record
     /// supersedes it.
+    ///
+    /// Only a current-state write does. A commit observation says what one
+    /// commit held, not what the code holds now, so replaying history after a
+    /// deletion must not bring the deleted edge back (issue #714). A
+    /// repository-eviction tombstone also hides commit observations, so for
+    /// `is_eviction` a later one of those supersedes it too.
     fn tombstone_node_is_stale(
         &self,
         tombstone_node_id: ::aletheiadb::NodeId,
         deleted_id: &str,
+        is_eviction: bool,
     ) -> bool {
         // Tombstone is stale if the node record was re-ingested after it (higher NodeId).
         let node_stale = self
@@ -3281,7 +3181,13 @@ impl EmbeddedAletheiaSink {
         //   (None, Some(_)):           false   — edge written before upgrade ⇒ older than tombstone
         //   (None, None):              legacy  — fall back to count-based duplicate detection
         let tombstone_seq = self.tombstone_node_seqs.get(&tombstone_node_id).copied();
-        let edge_seq = self.edge_seqs.get(deleted_id).copied();
+        let edge_seq = self.edge_seqs.get(deleted_id).and_then(|seqs| {
+            if is_eviction {
+                seqs.any
+            } else {
+                seqs.current_state
+            }
+        });
         let edge_stale = match (edge_seq, tombstone_seq) {
             (Some(es), Some(ts)) => es > ts,
             (Some(_), None) => true,
@@ -3312,7 +3218,38 @@ impl EmbeddedAletheiaSink {
         else {
             return Ok(false);
         };
-        Ok(self.tombstone_node_is_stale(tombstone_node_id, &deleted_id))
+        Ok(self.tombstone_node_is_stale(
+            tombstone_node_id,
+            &deleted_id,
+            is_eviction_tombstone_id(tombstone_record_id, &deleted_id),
+        ))
+    }
+
+    /// Whether an active repository-eviction tombstone hides `record_id`.
+    fn is_actively_evicted(&self, record_id: &str) -> bool {
+        self.tombstone_ids
+            .get(&crate::repo_evict::eviction_tombstone_id(record_id).0)
+            .is_some_and(|&node_id| !self.tombstone_node_is_stale(node_id, record_id, true))
+    }
+
+    /// Whether `record`, already stored byte for byte, must be written again
+    /// because a tombstone hides the stored copy.
+    ///
+    /// `deleted` is [`Self::active_deleted_ids`]. A commit observation is
+    /// hidden by an eviction only: under any other tombstone it stays
+    /// readable, so writing it again would only add a duplicate on every
+    /// ingest (issue #714).
+    fn needs_revival(&self, record: &GraphRecord, deleted: &BTreeSet<String>) -> bool {
+        deleted.contains(record.id())
+            && (!is_commit_stamped(record) || self.is_actively_evicted(record.id()))
+    }
+
+    /// [`Self::needs_revival`] for one record, without a set at hand.
+    fn needs_revival_now(&self, record: &GraphRecord) -> AdapterResult<bool> {
+        if is_commit_stamped(record) {
+            return Ok(self.is_actively_evicted(record.id()));
+        }
+        Ok(self.active_deleted_ids()?.contains(record.id()))
     }
 
     /// Returns true if the store contains any records whose ID does not start with `codegraph:`.
@@ -3531,6 +3468,7 @@ impl EmbeddedAletheiaSink {
                     .entry(id.clone())
                     .or_default()
                     .push(edge_id);
+                let commit_stamped = edge.get_property("git_commit").is_some();
                 let seq_str = optional_str_property(
                     "rebuild_lookup_indexes",
                     "egregore_seq",
@@ -3538,14 +3476,15 @@ impl EmbeddedAletheiaSink {
                 )?;
                 match seq_str.as_deref().and_then(|s| s.parse::<u64>().ok()) {
                     Some(seq) => {
-                        let entry = self.edge_seqs.entry(id).or_insert(0);
-                        if seq > *entry {
-                            *entry = seq;
-                        }
+                        self.edge_seqs
+                            .entry(id)
+                            .or_default()
+                            .note(seq, commit_stamped);
                         if seq > self.write_seq {
                             self.write_seq = seq;
                         }
                     }
+                    None if commit_stamped => {}
                     None => {
                         // Edge predates egregore_seq; count it for the legacy staleness fallback.
                         *self.legacy_edge_counts.entry(id).or_default() += 1;
@@ -3662,7 +3601,7 @@ impl EmbeddedAletheiaSink {
         // current read view surfaces the node again. Without this, an identical
         // re-emit would match and short-circuit, leaving the tombstone latest.
         if self.expected_record_state(record)? == ExpectedRecordState::Matched
-            && !self.active_deleted_ids()?.contains(record.id())
+            && !self.needs_revival_now(record)?
         {
             #[cfg(feature = "embeddings")]
             self.backfill_embedding_for_matched_node(record)?;
@@ -4618,7 +4557,7 @@ impl EmbeddedAletheiaSink {
         // current read view (`read_all_records`) surfaces the edge again. Mirrors
         // the `write_tombstone` staleness short-circuit convention.
         if self.expected_record_state(record)? == ExpectedRecordState::Matched
-            && !self.active_deleted_ids()?.contains(record.id())
+            && !self.needs_revival_now(record)?
         {
             return Ok(WriteOutcome::Unchanged);
         }
@@ -4773,7 +4712,10 @@ impl EmbeddedAletheiaSink {
 
         self.record_handles
             .insert(id.clone(), StoredRecord::Edge(edge_id));
-        self.edge_seqs.insert(id, seq);
+        self.edge_seqs
+            .entry(id)
+            .or_default()
+            .note(seq, is_commit_stamped(record));
         Ok(())
     }
 
@@ -5092,17 +5034,14 @@ impl EmbeddedAletheiaSink {
             *id_counts.entry(record.id()).or_default() += 1;
         }
         let input_ids: BTreeSet<&str> = id_counts.keys().copied().collect();
-        // An actively tombstoned ID is order-sensitive even across distinct
+        // An actively evicted ID is order-sensitive even across distinct
         // commits: the first revival makes the tombstone stale, so later
-        // matching observations become `unchanged`. Keep those (and every
-        // ID if the tombstone set cannot be read) on the per-record path.
+        // matching observations become `unchanged`. Keep those on the
+        // per-record path. No other tombstone reacts to a commit observation.
         let mut independent = independent_temporal_observation_ids(records);
+        independent.retain(|id| !self.is_actively_evicted(id));
         // A tombstone in this call does the same for its target once it
         // commits, so its target keeps the per-record path too.
-        match self.active_deleted_ids() {
-            Ok(deleted) => independent.retain(|id| !deleted.contains(*id)),
-            Err(_) => independent.clear(),
-        }
         for record in records {
             if let GraphRecord::Tombstone { deleted_id, .. } = record {
                 independent.remove(deleted_id.as_str());
@@ -5203,7 +5142,9 @@ impl EmbeddedAletheiaSink {
                 GraphRecord::Node { .. } => match self.expected_record_state(record) {
                     Err(error) => items.push(BulkChunkItem::Failed(error)),
                     Ok(state) => {
-                        if state == ExpectedRecordState::Matched && !deleted.contains(record.id()) {
+                        if state == ExpectedRecordState::Matched
+                            && !self.needs_revival(record, &deleted)
+                        {
                             #[cfg(feature = "embeddings")]
                             if let Err(error) = self.backfill_embedding_for_matched_node(record) {
                                 items.push(BulkChunkItem::Failed(error));
@@ -5240,7 +5181,7 @@ impl EmbeddedAletheiaSink {
                         Err(error) => items.push(BulkChunkItem::Failed(error)),
                         Ok(state) => {
                             if state == ExpectedRecordState::Matched
-                                && !deleted.contains(record.id())
+                                && !self.needs_revival(record, &deleted)
                             {
                                 items.push(BulkChunkItem::Unchanged);
                             } else {
@@ -6818,6 +6759,44 @@ fn source_span_from_properties<'a>(
 /// The `git_commit` an edge record's temporal metadata carries, `None` for a
 /// non-temporal edge (or a node/tombstone, which never reach edge
 /// classification).
+/// The latest `egregore_seq` written for one edge `codegraph_id`.
+#[derive(Debug, Clone, Copy, Default)]
+struct EdgeWriteSeqs {
+    /// Over every write.
+    any: Option<u64>,
+    /// Over the current-state writes: the ones not stamped with a commit.
+    current_state: Option<u64>,
+}
+
+impl EdgeWriteSeqs {
+    fn note(&mut self, seq: u64, commit_stamped: bool) {
+        self.any = self.any.max(Some(seq));
+        if !commit_stamped {
+            self.current_state = self.current_state.max(Some(seq));
+        }
+    }
+}
+
+/// Whether `record` is an observation of one commit (`scan-history`) rather
+/// than a current-state record.
+const fn is_commit_stamped(record: &GraphRecord) -> bool {
+    matches!(
+        record,
+        GraphRecord::Node {
+            temporal: Some(_),
+            ..
+        } | GraphRecord::Edge {
+            temporal: Some(_),
+            ..
+        }
+    )
+}
+
+/// Whether `tombstone_id` is the repository-eviction tombstone of `deleted_id`.
+fn is_eviction_tombstone_id(tombstone_id: &str, deleted_id: &str) -> bool {
+    tombstone_id == crate::repo_evict::eviction_tombstone_id(deleted_id).0
+}
+
 const fn edge_record_git_commit(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Edge {
@@ -12591,6 +12570,158 @@ mod bulk_tests {
         );
     }
 
+    /// Bounded model check of edge liveness (issue #714): over every sequence
+    /// of up to four writes of one edge ID (current-state, a commit
+    /// observation, its tombstone), before and after a reopen, on both write
+    /// paths:
+    ///
+    /// - the current-state edge is live exactly when a current-state write
+    ///   follows the last tombstone;
+    /// - the commit observation is readable once written, and is stored once
+    ///   however often it is ingested.
+    #[test]
+    fn only_a_current_state_write_revives_a_tombstoned_edge() {
+        const EDGE: &str = "codegraph:v1:e";
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Op {
+            Current,
+            Commit,
+            Tombstone,
+        }
+        const OPS: [Op; 3] = [Op::Current, Op::Commit, Op::Tombstone];
+        let check = |sink: &EmbeddedAletheiaSink, ops: &[Op]| {
+            let last = |op| ops.iter().rposition(|&o| o == op);
+            let edges: Vec<bool> = sink
+                .read_all_records()
+                .expect("store reads")
+                .iter()
+                .filter(|r| r.id() == EDGE)
+                .map(is_commit_stamped)
+                .collect();
+            let live = edges.iter().filter(|&&stamped| !stamped).count();
+            assert_eq!(
+                live == 1,
+                last(Op::Current) > last(Op::Tombstone),
+                "{ops:?}"
+            );
+            let observed = edges.len() - live;
+            assert_eq!(observed == 1, ops.contains(&Op::Commit), "{ops:?}");
+            let stored = sink.edge_ids_by_record.get(EDGE).map_or(0, Vec::len);
+            let revivals = ops
+                .iter()
+                .enumerate()
+                .filter(|&(at, &op)| {
+                    op == Op::Current
+                        && ops[..at]
+                            .iter()
+                            .rfind(|&&o| o != Op::Commit)
+                            .is_none_or(|&o| o == Op::Tombstone)
+                })
+                .count();
+            assert_eq!(stored, revivals + observed, "{ops:?}");
+        };
+        for bulk in [false, true] {
+            for code in 0..OPS.len().pow(4) {
+                let ops: Vec<Op> = (0..4).map(|i| OPS[code / OPS.len().pow(i) % 3]).collect();
+                let temp = tempfile::tempdir().expect("temp dir");
+                let dir = temp.path().join("store");
+                {
+                    let mut sink = EmbeddedAletheiaSink::open(&dir).expect("opens");
+                    sink.set_bulk_writes(bulk, 2);
+                    let nodes = [
+                        b_node("codegraph:v1:s", "s"),
+                        b_node("codegraph:v1:t", "t"),
+                        b_temporal_node("codegraph:v1:s", "s", "c1"),
+                        b_temporal_node("codegraph:v1:t", "t", "c1"),
+                    ];
+                    for node in &nodes {
+                        sink.write_record(node).expect("node writes");
+                    }
+                    for (at, op) in ops.iter().enumerate() {
+                        let record = match op {
+                            Op::Current => b_edge(EDGE, "codegraph:v1:s", "codegraph:v1:t"),
+                            Op::Commit => {
+                                b_temporal_edge(EDGE, "codegraph:v1:s", "codegraph:v1:t", "c1")
+                            }
+                            Op::Tombstone => GraphRecord::Tombstone {
+                                id: format!("codegraph:v1:tomb-{at}"),
+                                schema_version: crate::ir::SCHEMA_VERSION,
+                                deleted_id: EDGE.to_owned(),
+                                summary: "retired".to_owned(),
+                                producer: None,
+                            },
+                        };
+                        // The second record takes the batch down the bulk path.
+                        for result in sink.write_and_verify_records(&[&record, &nodes[0]]) {
+                            result.expect("record writes");
+                        }
+                        check(&sink, &ops[..=at]);
+                    }
+                }
+                let reopened = EmbeddedAletheiaSink::open(&dir).expect("reopens");
+                check(&reopened, &ops);
+            }
+        }
+    }
+
+    /// A commit-stamped node under a tombstone stays readable, so ingesting
+    /// it again must not add a copy each time.
+    #[test]
+    fn reingesting_a_retired_nodes_commit_observation_adds_nothing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut sink = EmbeddedAletheiaSink::open(temp.path().join("store")).expect("opens");
+        let observed = b_temporal_node("codegraph:v1:n", "n", "c1");
+        let write = |sink: &mut EmbeddedAletheiaSink, record: &GraphRecord| {
+            sink.write_record(record).expect("record writes")
+        };
+        write(&mut sink, &b_node("codegraph:v1:n", "n"));
+        write(&mut sink, &observed);
+        write(
+            &mut sink,
+            &GraphRecord::Tombstone {
+                id: "codegraph:v1:tomb".to_owned(),
+                schema_version: crate::ir::SCHEMA_VERSION,
+                deleted_id: "codegraph:v1:n".to_owned(),
+                summary: "retired".to_owned(),
+                producer: None,
+            },
+        );
+        assert_eq!(write(&mut sink, &observed), WriteOutcome::Unchanged);
+        assert_eq!(
+            write(&mut sink, &b_node("codegraph:v1:n", "n")),
+            WriteOutcome::Inserted
+        );
+    }
+
+    /// An eviction hides commit observations too, so a re-ingest of one still
+    /// supersedes its tombstone and is written again.
+    #[test]
+    fn a_commit_observation_supersedes_an_eviction_tombstone() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut sink = EmbeddedAletheiaSink::open(temp.path().join("store")).expect("opens");
+        let edge = b_temporal_edge("codegraph:v1:e", "codegraph:v1:s", "codegraph:v1:t", "c1");
+        for record in [
+            b_temporal_node("codegraph:v1:s", "s", "c1"),
+            b_temporal_node("codegraph:v1:t", "t", "c1"),
+            edge.clone(),
+            GraphRecord::Tombstone {
+                id: crate::repo_evict::eviction_tombstone_id("codegraph:v1:e").0,
+                schema_version: crate::ir::SCHEMA_VERSION,
+                deleted_id: "codegraph:v1:e".to_owned(),
+                summary: "evicted".to_owned(),
+                producer: None,
+            },
+        ] {
+            sink.write_record(&record).expect("record writes");
+        }
+        assert!(sink.is_actively_evicted("codegraph:v1:e"));
+        let outcome = sink.write_record(&edge).expect("edge writes");
+        assert_eq!(outcome, WriteOutcome::Inserted);
+        assert!(!sink.is_actively_evicted("codegraph:v1:e"));
+        let outcome = sink.write_record(&edge).expect("edge writes");
+        assert_eq!(outcome, WriteOutcome::Unchanged);
+    }
+
     fn edge_source_node(sink: &EmbeddedAletheiaSink, edge_record_id: &str) -> ::aletheiadb::NodeId {
         let Some(StoredRecord::Edge(edge_id)) = sink.record_handles.get(edge_record_id).copied()
         else {
@@ -12895,16 +13026,20 @@ mod bulk_tests {
         assert_eq!(physical_records(&per_record), physical_records(&bulk));
     }
 
-    /// Re-ingesting distinct-commit observations of an ACTIVELY TOMBSTONED
-    /// ID is order-sensitive: the first revival makes the tombstone stale,
-    /// so the sequential path reports every later matching observation
+    /// Re-ingesting distinct-commit observations of an ACTIVELY EVICTED ID
+    /// is order-sensitive: the first revival makes the tombstone stale, so
+    /// the sequential path reports every later matching observation
     /// `unchanged`. Such IDs keep the per-record path (Codex review on #525).
+    /// Under any other tombstone they revive nothing and stay batched (#714).
     #[test]
-    fn bulk_keeps_tombstoned_distinct_commit_observations_per_record() {
+    fn bulk_keeps_evicted_distinct_commit_observations_per_record() {
         let temp = tempfile::tempdir().expect("temp dir");
         let (mut per_record, mut bulk) = open_wide_pair(&temp);
         let records = history_shaped_batch();
-        let tombstones = vec![b_tombstone("codegraph:v1:hist-te", "codegraph:v1:hist-e")];
+        let tombstones = vec![b_tombstone(
+            &crate::repo_evict::eviction_tombstone_id("codegraph:v1:hist-e").0,
+            "codegraph:v1:hist-e",
+        )];
         for sink in [&mut per_record, &mut bulk] {
             let first =
                 ingest_records_with_policy(&records, sink, DanglingCitationPolicy::Quarantine);
@@ -12937,7 +13072,7 @@ mod bulk_tests {
         assert_eq!(
             bulk.per_record_fallback_writes - fallbacks_before,
             3,
-            "the three observations of the tombstoned ID go per-record"
+            "the three observations of the evicted ID go per-record"
         );
     }
 

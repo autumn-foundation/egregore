@@ -461,6 +461,7 @@ fn ingest_daemon_batched(
         || scan.eligibility != ChunkedEligibility::Eligible
         || scan.has_tombstones
         || scan.has_non_codegraph
+        || scan.mixes_versions
     {
         return Ok(false);
     }
@@ -598,6 +599,7 @@ fn ingest_embedded_chunked(
     }
     let report = ingest_jsonl_chunked(
         graph,
+        scan.phases,
         &mut sink,
         dangling_citation_policy,
         DEFAULT_INGEST_CHUNK_RECORDS,

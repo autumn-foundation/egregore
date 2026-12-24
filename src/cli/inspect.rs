@@ -517,8 +517,8 @@ impl InspectCounts {
         // node's `valid_time` (= the scan's transaction time, stamped by
         // `with_valid_time_inferred`), parsed to a UTC instant — a serialized,
         // export-preserved, scan-recency-monotonic signal. Physical input/file
-        // order is NOT a valid freshness signal: `eg export` (issue #402) writes
-        // canonical JSONL after a LEXICOGRAPHIC `lines.sort_unstable()`, so a
+        // order is NOT a valid freshness signal: canonical JSONL (`Graph::to_jsonl`,
+        // and `eg export` before issue #713) is sorted by line, so a
         // stale line can sort after the current one and a "keep-last-by-order"
         // rule would then report stale coverage. The tie-break (fully-ordered
         // canonical serialization of the summary) keeps output byte-identical
@@ -531,8 +531,7 @@ impl InspectCounts {
         // `ScanCoveragePayload` breaks that tie — `CoverageFreshness` compares
         // `valid_time`, THEN `coverage_generation` (both parsed to UTC
         // instants), so the newer of two same-second versions wins
-        // deterministically regardless of physical line order (immune to
-        // `eg export`'s lexicographic `lines.sort_unstable()`). Residual ties
+        // deterministically regardless of physical line order. Residual ties
         // fall through to the content tie-break: two scans within the SAME
         // NANOSECOND, or a legacy coverage record produced before this field
         // (only seconds `valid_time`, `coverage_generation` absent). For those
