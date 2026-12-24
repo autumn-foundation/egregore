@@ -34,7 +34,7 @@ use aletheia_egregore::{
     EdgeLabel, EvidenceLink, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload,
     SourceSpan,
     ir::{
-        AGENT_MEMORY_SCHEMA_VERSION, USER_CONTEXT_SCHEMA_VERSION, UserContextFields,
+        AGENT_MEMORY_SCHEMA_VERSION, USER_CONTEXT_SCHEMA_VERSION, UserContextPayload,
         UserContextScope, VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, stable_id,
         user_context_stable_id, verification_stable_id,
     },
@@ -397,13 +397,13 @@ fn candidate(builder: &mut Builder, label: &str, key: &str, supporting: &[String
         *domain = Some("user_context".to_owned());
         *confidence = Some("0.9".to_owned());
         *valid_time = Some("2026-06-01T09:30:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(format!("candidate rule {key}")),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             supporting_evidence: Some(supporting.iter().map(|t| support_link(t)).collect()),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     builder.push(record);
@@ -448,12 +448,12 @@ fn decision(
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
         *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             candidate_id: Some(candidate_id.to_owned()),
             outcome: outcome.map(str::to_owned),
             decided_at: Some(decided_at.to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     builder.push(record);

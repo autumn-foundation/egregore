@@ -47,6 +47,7 @@ embedded-aletheiadb = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
+    "dep:zstd",
 ]
 embeddings = ["embedded-aletheiadb", "aletheiadb/embeddings", "dep:tokio"]
 nova = ["embedded-aletheiadb", "aletheiadb/nova"]
@@ -122,6 +123,9 @@ schemars = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"], optional = true }
 ureq = "2.12"
 zeroize = "1.8.2"
+# The daemon keeps the answer of `GET /v1/records` packed between writes.
+# Already in the lock file through aletheiadb, so it adds no crate.
+zstd = { version = "0.13", default-features = false, optional = true }
 tree-sitter = "0.26.8"
 tree-sitter-rust = "0.24.2"
 tree-sitter-python = "0.25.0"

@@ -584,9 +584,7 @@ pub fn first_unscrubbed_field(record: &GraphRecord) -> Option<&'static str> {
 
 /// The first nested `user_context` prose field that [`scrub_record`] clears and
 /// that is still populated.
-const fn first_unscrubbed_user_context_field(
-    user_context: &UserContextFields,
-) -> Option<&'static str> {
+fn first_unscrubbed_user_context_field(user_context: &UserContextFields) -> Option<&'static str> {
     if user_context.proposed_rule_text.is_some() {
         return Some("user_context.proposed_rule_text");
     }

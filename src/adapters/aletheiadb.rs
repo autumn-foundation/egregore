@@ -2554,6 +2554,33 @@ impl EmbeddedAletheiaSink {
     /// Returns an error if a physical record, tombstone, or edge cannot be
     /// read.
     pub fn inspect_current_records(&self) -> AdapterResult<InspectStoreReport> {
+        let mut records = Vec::new();
+        let unknown_schema_versions = self.visit_current_records(|record| {
+            records.push(record);
+            Ok(())
+        })?;
+        Ok(InspectStoreReport {
+            records,
+            unknown_schema_versions,
+        })
+    }
+
+    /// [`Self::inspect_current_records`], one record at a time: `visit` gets
+    /// each record in the order of the report, and the unknown-version tally
+    /// comes back.
+    ///
+    /// A reader that turns each record into something smaller never holds the
+    /// store as records. On a store of 760,000 records that list alone is
+    /// over 2 GB.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a physical record, tombstone, or edge cannot be
+    /// read, or the first error of `visit`.
+    pub fn visit_current_records(
+        &self,
+        mut visit: impl FnMut(GraphRecord) -> AdapterResult<()>,
+    ) -> AdapterResult<Vec<crate::schema_version::UnknownSchemaVersion>> {
         let active_tombstoned = self.active_deleted_ids()?;
         // Issue #472: record IDs whose ACTIVE tombstone is a repository-eviction
         // tombstone (self-verifying). Their temporal candidates are suppressed
@@ -2570,7 +2597,7 @@ impl EmbeddedAletheiaSink {
             current_temporal.extend(commits.values().map(|candidate| candidate.storage_id));
         }
 
-        let mut report = InspectStoreReport::default();
+        let mut unknown_schema_versions = Vec::new();
 
         for node_id in self.view_node_ids() {
             let node = self
@@ -2595,8 +2622,7 @@ impl EmbeddedAletheiaSink {
                 record_type.as_deref(),
             )?;
             if !crate::schema_version::is_known_record_version(&version) {
-                report
-                    .unknown_schema_versions
+                unknown_schema_versions
                     .push(crate::schema_version::UnknownSchemaVersion::new(version));
                 continue;
             }
@@ -2611,9 +2637,7 @@ impl EmbeddedAletheiaSink {
                 {
                     continue;
                 }
-                report
-                    .records
-                    .push(self.read_tombstone_record_internal(&record_id, node_id)?);
+                visit(self.read_tombstone_record_internal(&record_id, node_id)?)?;
                 continue;
             }
             let is_current = if record_id.starts_with("project:v1:") {
@@ -2634,9 +2658,7 @@ impl EmbeddedAletheiaSink {
                     && self.node_lookup.non_temporal.get(record_id.as_str()) == Some(&node_id)
             };
             if is_current {
-                report
-                    .records
-                    .push(self.read_node_record_internal(&record_id, node_id)?);
+                visit(self.read_node_record_internal(&record_id, node_id)?)?;
             }
         }
 
@@ -2658,8 +2680,7 @@ impl EmbeddedAletheiaSink {
                 };
                 let version = Self::edge_record_version_from_properties(&edge, &codegraph_id)?;
                 if !crate::schema_version::is_known_record_version(&version) {
-                    report
-                        .unknown_schema_versions
+                    unknown_schema_versions
                         .push(crate::schema_version::UnknownSchemaVersion::new(version));
                 }
             }
@@ -2673,12 +2694,10 @@ impl EmbeddedAletheiaSink {
                 // Already tallied in the physical sweep above.
                 continue;
             }
-            report
-                .records
-                .push(self.read_edge_record_internal(&codegraph_id, edge_id)?);
+            visit(self.read_edge_record_internal(&codegraph_id, edge_id)?)?;
         }
 
-        Ok(report)
+        Ok(unknown_schema_versions)
     }
 
     fn node_record_version_from_properties(
@@ -2740,6 +2759,12 @@ impl EmbeddedAletheiaSink {
             label,
             schema_version,
         ))
+    }
+
+    /// Whether the store holds an observation of the node `record_id` at some
+    /// commit. A record without one is live in one state only.
+    pub(crate) fn has_commit_observation(&self, record_id: &str) -> bool {
+        self.node_lookup.by_commit.contains_key(record_id)
     }
 
     /// Reads a graph record back by stable ID.

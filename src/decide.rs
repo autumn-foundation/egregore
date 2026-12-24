@@ -15,7 +15,7 @@ use anyhow::{Result, anyhow};
 use chrono::Utc;
 
 use crate::{
-    GraphRecord, NodeKind, UserContextFields, UserContextScope,
+    GraphRecord, NodeKind, UserContextPayload, UserContextScope,
     ir::{USER_CONTEXT_SCHEMA_VERSION, user_context_stable_id},
     redaction::redact_value,
 };
@@ -545,13 +545,13 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
         if crate::redaction::is_redacted(&redacted_prompt_text) {
             *redaction_policy_version = Some(crate::redaction::REDACTION_POLICY_VERSION.to_owned());
         }
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             candidate_id: Some(req.candidate_id.clone()),
             prompt_surface: Some(req.prompt_surface.clone()),
             prompt_text: Some(redacted_prompt_text),
             prompted_at: Some(prompted_at),
             prompted_to: Some(req.prompted_to.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -563,14 +563,14 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
 
     let mut generated_records = vec![prompt_node];
 
-    let mut decision_fields = UserContextFields {
+    let mut decision_fields = UserContextPayload {
         candidate_id: Some(req.candidate_id.clone()),
         prompt_id: Some(prompt_id),
         outcome: Some(req.outcome.clone()),
         decided_at: Some(decided_at.clone()),
         decided_by: Some(req.decided_by.clone()),
         decision_rationale: req.rationale.as_ref().map(|r| redact_value(r)),
-        ..UserContextFields::empty()
+        ..UserContextPayload::empty()
     };
 
     // 5. Materialize or Revoke if approved
@@ -824,12 +824,12 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
                 *valid_time = Some(valid_time_str.clone());
                 *valid_time_source = Some("inferred_from_transaction_time".to_owned());
 
-                let mut durable_fields = UserContextFields {
+                let mut durable_fields = UserContextPayload {
                     scope: Some(scope),
                     approval_decision_id: Some(decision_id.clone()),
                     active_from: Some(valid_time_str.clone()),
                     proposed_rule_kind: Some(proposed_rule_kind.to_owned()),
-                    ..UserContextFields::empty()
+                    ..UserContextPayload::empty()
                 };
 
                 match materialized_kind {
@@ -872,7 +872,7 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
                     _ => unreachable!(),
                 }
 
-                *user_context = durable_fields;
+                *user_context = durable_fields.into();
                 if rule_has_redaction {
                     *redaction_policy_version =
                         Some(crate::redaction::REDACTION_POLICY_VERSION.to_owned());
@@ -923,7 +923,7 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
         *domain = Some("user_context".to_owned());
         *valid_time = Some(valid_time_str);
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = decision_fields;
+        *user_context = decision_fields.into();
         if decision_has_redaction {
             *redaction_policy_version = Some(crate::redaction::REDACTION_POLICY_VERSION.to_owned());
         }

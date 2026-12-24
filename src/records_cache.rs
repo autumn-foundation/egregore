@@ -17,7 +17,7 @@
 //! it, so a burst of calls after a write costs one read, and one copy of
 //! the store in memory, not one per call.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use crate::GraphRecord;
 use crate::daemon::StoreGeneration;
@@ -65,6 +65,19 @@ impl RecordsCache {
         // meanwhile waits for this read instead of making its own.
         drop(last);
         Ok(records)
+    }
+
+    /// Lets go of the kept records, for work that needs the memory or makes
+    /// them out of date. A call that uses them keeps its share until it ends,
+    /// and a read under way is left alone.
+    pub fn forget(&self) {
+        let kept = match self.last.try_lock() {
+            Ok(mut last) => last.take(),
+            Err(TryLockError::Poisoned(last)) => last.into_inner().take(),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        // Dropped with the lock free.
+        drop(kept);
     }
 }
 

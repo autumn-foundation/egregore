@@ -1097,12 +1097,12 @@ pub struct UserContextScope {
     pub lifecycle_phase: Option<String>,
 }
 
-/// Flat user-context fields carried by `GraphRecord::Node`.
+/// The populated user-context fields of a node ([`UserContextFields`]).
 ///
 /// The fields are flattened into node JSON so the schema remains a normal
 /// record shape instead of a nested metadata blob.
 #[derive(schemars::JsonSchema, Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Default)]
-pub struct UserContextFields {
+pub struct UserContextPayload {
     /// Candidate durable rule body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposed_rule_text: Option<String>,
@@ -1192,7 +1192,7 @@ pub struct UserContextFields {
     pub enforcement_level: Option<String>,
 }
 
-impl UserContextFields {
+impl UserContextPayload {
     /// Empty user-context field set.
     #[must_use]
     pub const fn empty() -> Self {
@@ -1261,6 +1261,89 @@ impl UserContextFields {
             && self.alternatives_rejected.is_none()
             && self.constraint_text.is_none()
             && self.enforcement_level.is_none()
+    }
+}
+
+/// Flat user-context fields carried by `GraphRecord::Node`.
+///
+/// The payload is on the heap, and absent when no field is populated. Only
+/// user-context records populate it, and held inline it was a fifth of every
+/// record in memory, edges included: a reader of a whole store paid 768 bytes
+/// a record for it.
+///
+/// It reads as a [`UserContextPayload`] either way, and the JSON is the same.
+#[derive(Debug, Clone, Default)]
+pub struct UserContextFields(Option<Box<UserContextPayload>>);
+
+/// What [`UserContextFields`] reads as when no field is populated.
+static EMPTY_USER_CONTEXT: UserContextPayload = UserContextPayload::empty();
+
+impl UserContextFields {
+    /// Empty user-context field set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(None)
+    }
+}
+
+impl From<UserContextPayload> for UserContextFields {
+    fn from(payload: UserContextPayload) -> Self {
+        Self((!payload.is_empty()).then(|| Box::new(payload)))
+    }
+}
+
+impl std::ops::Deref for UserContextFields {
+    type Target = UserContextPayload;
+
+    fn deref(&self) -> &UserContextPayload {
+        self.0.as_deref().unwrap_or(&EMPTY_USER_CONTEXT)
+    }
+}
+
+impl std::ops::DerefMut for UserContextFields {
+    fn deref_mut(&mut self) -> &mut UserContextPayload {
+        self.0.get_or_insert_with(Box::default)
+    }
+}
+
+/// Compares the fields: an allocated payload with no field populated equals
+/// an absent one.
+impl PartialEq for UserContextFields {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for UserContextFields {}
+
+impl Serialize for UserContextFields {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UserContextFields {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        UserContextPayload::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl schemars::JsonSchema for UserContextFields {
+    fn inline_schema() -> bool {
+        UserContextPayload::inline_schema()
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "UserContextFields".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        UserContextPayload::json_schema(generator)
     }
 }
 
@@ -6711,6 +6794,36 @@ mod domain_id_prefix_tests {
             assert_eq!(tail.len(), 64, "{domain}: blake3 hex tail");
             assert!(tail.bytes().all(|b| b.is_ascii_hexdigit()), "{domain}");
         }
+    }
+}
+
+#[cfg(test)]
+mod record_size_tests {
+    use super::*;
+
+    /// A reader of a whole store holds one of these per record, and an edge
+    /// takes as much as the widest node. Put a new field that few records
+    /// populate in a box.
+    #[test]
+    fn a_record_stays_within_its_memory_budget() {
+        let bytes = std::mem::size_of::<GraphRecord>();
+        assert!(bytes <= 2_816, "GraphRecord takes {bytes} bytes");
+    }
+
+    #[test]
+    fn an_absent_user_context_reads_and_compares_as_an_empty_one() {
+        let absent = UserContextFields::empty();
+        let mut written = UserContextFields::empty();
+        assert!(absent.is_empty());
+        written.rule_text = None;
+        assert_eq!(absent, written);
+        assert_eq!(
+            serde_json::to_string(&absent).expect("serializes"),
+            serde_json::to_string(&written).expect("serializes"),
+        );
+        written.rule_text = Some("use tabs".to_owned());
+        assert_ne!(absent, written);
+        assert_eq!(written.rule_text.as_deref(), Some("use tabs"));
     }
 }
 

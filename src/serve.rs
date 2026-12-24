@@ -39,6 +39,7 @@ use rmcp::transport::streamable_http_server::{
 };
 
 use crate::mcp::{EgregoreMcpServer, ServedPins};
+use crate::records_cache::RecordsCache;
 use crate::run_log::{RunRecord, SERVE_RUN_FILE, StopReason, StopSignals, exit_now};
 use crate::serve_data::{DataError, DataFeed, DataFeeds};
 use crate::serve_feed::{
@@ -217,13 +218,15 @@ fn allowed_hosts(extra: &[String]) -> Vec<String> {
 /// Builds the rmcp service for one config.
 fn mcp_service(
     config: &ServeConfig,
+    records: Arc<RecordsCache>,
 ) -> StreamableHttpService<EgregoreMcpServer, NeverSessionManager> {
     let server = EgregoreMcpServer::served(
         config.data_dir.clone(),
         ServedPins {
             repo_path: config.repo_path.clone(),
         },
-    );
+    )
+    .with_records_cache(records);
     let rmcp_config = StreamableHttpServerConfig::default()
         .with_stateful_mode(false)
         .with_json_response(true);
@@ -444,13 +447,15 @@ async fn serve(
     let mut signals = StopSignals::listen().context("failed to listen for stop signals")?;
     println!("{}", serde_json::json!({ "listening": bound.to_string() }));
     let token: Arc<str> = Arc::from(token);
-    let mcp = mcp_service(config);
+    let records = Arc::new(RecordsCache::new());
+    let mcp = mcp_service(config, Arc::clone(&records));
     let feed_config = FeedConfig {
         data_dir: config.data_dir.clone(),
         feeds_dir: config.feeds_dir.clone(),
         allow_local_remotes: config.allow_local_remotes,
         eg: std::env::current_exe().context("failed to find the eg binary")?,
         limits: config.feed_limits,
+        records,
     };
     let data = Arc::new(DataFeeds::new(feed_config.clone()));
     let feeds = Arc::new(Feeds::new(feed_config));
