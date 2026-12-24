@@ -178,6 +178,8 @@ pub mod serve;
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_feed;
+/// A value that many records in a row carry unchanged.
+pub mod shared_value;
 /// A Sprite task that keeps the index Sprite running while it works.
 pub mod sprite_task;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).
@@ -190,6 +192,8 @@ pub mod temporal_status;
 pub mod test_capture;
 /// The test-command classifier every transcript importer shares.
 pub mod test_command;
+/// Text that takes one pointer in the record that holds it.
+pub mod thin_text;
 /// Query-answer token-cost measurement against the ripgrep baseline (issue #84).
 pub mod token_cost;
 /// `rust-swe-agent` `.traj` importer (M2 agent-memory source).

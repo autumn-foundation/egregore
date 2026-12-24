@@ -140,7 +140,7 @@ fn seed() -> Fixture {
         ..
     } = &mut task
     {
-        *title = Some("Expose prior failed attempts".to_owned());
+        *title = Some("Expose prior failed attempts".into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
 
@@ -161,7 +161,7 @@ fn seed() -> Fixture {
     } = &mut agent
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
+        *aid = Some("agent_1".into());
     }
 
     let session_id = agent_memory_stable_id(&["node", "agent_session", "agent_1", "sess_1"]);
@@ -180,7 +180,7 @@ fn seed() -> Fixture {
     } = &mut session
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some("sess_1".to_owned());
+        *sid = Some("sess_1".into());
     }
 
     // ── Patch artifact (protected patch bytes must not leak) ─────────────────
@@ -203,8 +203,8 @@ fn seed() -> Fixture {
     } = &mut patch_artifact
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("rejected_validation".to_owned());
-        *patch_bytes_hash = Some("blake3:patchhash".to_owned());
+        *patch_status = Some("rejected_validation".into());
+        *patch_bytes_hash = Some("blake3:patchhash".into());
         *patch_handle = Some(Box::new(PatchHandle {
             path: "protected/patch_63.patch".to_owned(),
             inline: Some(RAW_PATCH_SENTINEL.to_owned()),
@@ -234,15 +234,15 @@ fn seed() -> Fixture {
     } = &mut runtime_fail
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("fail".to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *executed_at = Some("2026-01-15T00:00:00Z".to_owned());
+        *status = Some("fail".into());
+        *verification_kind = Some("test_run".into());
+        *executed_at = Some("2026-01-15T00:00:00Z".into());
         *stdout_handle = Some(Box::new(OutputHandle {
             inline: Some(RAW_STDOUT_SENTINEL.to_owned()),
             hash: "blake3:stdouthash".to_owned(),
             bytes: 4096,
         }));
-        *source_artifact_path = Some("ci/test.log".to_owned());
+        *source_artifact_path = Some("ci/test.log".into());
         *evidence_links = Some(vec![
             link(&symbol_id, "codegraph", "VALIDATED_BY"),
             link(&file_id, "codegraph", "VALIDATED_BY"),
@@ -269,9 +269,9 @@ fn seed() -> Fixture {
     } = &mut success
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *executed_at = Some("2026-03-01T00:00:00Z".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("test_run".into());
+        *executed_at = Some("2026-03-01T00:00:00Z".into());
         *evidence_links = Some(vec![
             link(&symbol_id, "codegraph", "VALIDATED_BY"),
             link(&file_id, "codegraph", "VALIDATED_BY"),
@@ -304,15 +304,15 @@ fn seed() -> Fixture {
         ..
     } = &mut fail1
     {
-        *text = Some(format!("{RAW_FAILURE_TEXT_SENTINEL}: assertion failed"));
-        *failure_kind = Some("command_failure".to_owned());
+        *text = Some(format!("{RAW_FAILURE_TEXT_SENTINEL}: assertion failed").into());
+        *failure_kind = Some("command_failure".into());
         *exit_code = Some(1);
-        *aid = Some("agent_1".to_owned());
-        *agent_kind = Some("claude-code".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-        *source_artifact_path = Some("trajectories/run-1.traj".to_owned());
-        *source_artifact_hash = Some("blake3:trajhash1".to_owned());
+        *aid = Some("agent_1".into());
+        *agent_kind = Some("claude-code".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
+        *source_artifact_path = Some("trajectories/run-1.traj".into());
+        *source_artifact_hash = Some("blake3:trajhash1".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![
             link(&symbol_id, "codegraph", "FAILED_ON"),
@@ -346,14 +346,13 @@ fn seed() -> Fixture {
         ..
     } = &mut fail2
     {
-        *text = Some(format!(
-            "{RAW_FAILURE_TEXT_SENTINEL} <REDACTED:api_token:abcd1234ef56>"
-        ));
-        *failure_kind = Some("patch_invalid".to_owned());
-        *aid = Some("agent_1".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-04-01T00:00:00Z".to_owned());
-        *source_artifact_path = Some("trajectories/run-2.traj".to_owned());
+        *text =
+            Some(format!("{RAW_FAILURE_TEXT_SENTINEL} <REDACTED:api_token:abcd1234ef56>").into());
+        *failure_kind = Some("patch_invalid".into());
+        *aid = Some("agent_1".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-04-01T00:00:00Z".into());
+        *source_artifact_path = Some("trajectories/run-2.traj".into());
         *redaction_policy_version = Some("1".to_owned());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![
@@ -855,11 +854,11 @@ fn failure_node(
         ..
     } = &mut n
     {
-        *fk = Some(failure_kind.to_owned());
-        *oa = observed_at.map(str::to_owned);
+        *fk = Some(failure_kind.to_owned().into());
+        *oa = observed_at.map(str::to_owned).map(Into::into);
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent_x".to_owned());
-        *session_id = Some("sess_x".to_owned());
+        *agent_id = Some("agent_x".into());
+        *session_id = Some("sess_x".into());
         if !links.is_empty() {
             *evidence_links = Some(links);
         }
@@ -897,11 +896,11 @@ fn verification_node(
     } = &mut n
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *s = status.map(str::to_owned);
+        *s = status.map(str::to_owned).map(Into::into);
         *ec = exit_code;
-        *ea = executed_at.map(str::to_owned);
-        *oa = observed_at.map(str::to_owned);
-        *verification_kind = Some("command_run".to_owned());
+        *ea = executed_at.map(str::to_owned).map(Into::into);
+        *oa = observed_at.map(str::to_owned).map(Into::into);
+        *verification_kind = Some("command_run".into());
         if !links.is_empty() {
             *evidence_links = Some(links);
         }
@@ -992,7 +991,7 @@ fn task_query_includes_acceptance_criterion_failures() {
     } = &mut ac
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *parent_task_id = Some(task_id.clone());
+        *parent_task_id = Some(task_id.clone().into());
     }
     // A failure attached to the acceptance criterion, not the task directly.
     let fail = failure_node(
@@ -1074,8 +1073,8 @@ fn failed_on_patch_and_command_run_are_surfaced() {
     } = &mut patch
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("invalid".to_owned());
-        *patch_bytes_hash = Some("blake3:ph".to_owned());
+        *patch_status = Some("invalid".into());
+        *patch_bytes_hash = Some("blake3:ph".into());
     }
     let cmd_id = verification_stable_id(&["v", "failed_cmd"]);
     let cmd = verification_node(
@@ -1274,7 +1273,7 @@ fn task_supersession_follows_acceptance_criterion_closure_edge() {
     } = &mut ac
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *parent_task_id = Some(task_id.clone());
+        *parent_task_id = Some(task_id.clone().into());
     }
     // A failure on the AC, then a passing run that CLOSES the AC (AC -> Verification).
     let fail = failure_node(
@@ -1378,7 +1377,7 @@ fn source_handle_returns_only_matched_seed_failures() {
             vec![link(&symbol_id, "codegraph", "FAILED_ON")],
         );
         if let GraphRecord::Node { source_handle, .. } = &mut f {
-            *source_handle = Some(src.to_owned());
+            *source_handle = Some(src.to_owned().into());
         }
         f
     };
@@ -1433,8 +1432,8 @@ fn file_query_relays_through_patch_artifact_to_failure() {
     } = &mut patch
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("invalid".to_owned());
-        *patch_bytes_hash = Some("blake3:rp".to_owned());
+        *patch_status = Some("invalid".into());
+        *patch_bytes_hash = Some("blake3:rp".into());
         *target_files = Some(vec![file_path.to_owned()]);
     }
     let fail_id = agent_memory_stable_id(&["failure", "relay_fail"]);
@@ -1507,8 +1506,8 @@ fn ac_verification_link_id_supersedes_without_closure_edge() {
     } = &mut ac
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *parent_task_id = Some(task_id.clone());
-        *verification_link_id = Some(pass_id.clone()); // no CLOSES edge present
+        *parent_task_id = Some(task_id.clone().into());
+        *verification_link_id = Some(pass_id.clone().into()); // no CLOSES edge present
     }
     let fail = failure_node(
         &agent_memory_stable_id(&["failure", "vlink_fail"]),
@@ -1553,7 +1552,7 @@ fn task_shaped_source_handle_falls_through_to_source_match() {
         vec![link(&symbol_id, "codegraph", "FAILED_ON")],
     );
     if let GraphRecord::Node { source_handle, .. } = &mut fail {
-        *source_handle = Some("acme/widget#999".to_owned());
+        *source_handle = Some("acme/widget#999".into());
     }
     let (_t, graph) = write_graph(vec![symbol, fail]);
     let (code, stdout, stderr) = run_graph(&graph, "acme/widget#999", &[]);
@@ -1585,8 +1584,8 @@ fn edge_based_provenance_is_surfaced() {
         ..
     } = &mut fail
     {
-        *failure_kind = Some("command_failure".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
+        *failure_kind = Some("command_failure".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![link(&symbol_id, "codegraph", "FAILED_ON")]);
     }
@@ -1655,7 +1654,7 @@ fn tombstoned_source_handle_exits_2_stale() {
         vec![],
     );
     if let GraphRecord::Node { source_handle, .. } = &mut fail {
-        *source_handle = Some("trajectories/deleted.traj".to_owned());
+        *source_handle = Some("trajectories/deleted.traj".into());
     }
     let tombstone = tombstone_for(&fail_id);
     let (_t, graph) = write_graph(vec![fail, tombstone]);
@@ -1820,7 +1819,7 @@ fn tombstoned_external_link_does_not_resolve_task() {
     } = &mut task
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *source_external_link_id = Some(ext_id.clone());
+        *source_external_link_id = Some(ext_id.clone().into());
     }
     let mut ext = GraphRecord::node(
         ext_id.clone(),
@@ -1838,8 +1837,8 @@ fn tombstoned_external_link_does_not_resolve_task() {
     } = &mut ext
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *system_native_id = Some("issue:5".to_owned());
-        *repository_remote = Some("https://github.com/acme/widget".to_owned());
+        *system_native_id = Some("issue:5".into());
+        *repository_remote = Some("https://github.com/acme/widget".into());
     }
     let fail = failure_node(
         &agent_memory_stable_id(&["failure", "ext_fail"]),
@@ -1876,8 +1875,8 @@ fn external_link(id: &str, native: &str, remote: &str) -> GraphRecord {
     } = &mut e
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *system_native_id = Some(native.to_owned());
-        *repository_remote = Some(remote.to_owned());
+        *system_native_id = Some(native.to_owned().into());
+        *repository_remote = Some(remote.to_owned().into());
     }
     e
 }
@@ -1898,7 +1897,7 @@ fn task_with_ext(id: &str, ext_id: &str) -> GraphRecord {
     } = &mut t
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *source_external_link_id = Some(ext_id.to_owned());
+        *source_external_link_id = Some(ext_id.to_owned().into());
     }
     t
 }
@@ -1963,7 +1962,7 @@ fn source_query_anchors_through_patch_to_file() {
     } = &mut patch
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("invalid".to_owned());
+        *patch_status = Some("invalid".into());
     }
     let fail_id = agent_memory_stable_id(&["failure", "sp_fail"]);
     let mut fail = failure_node(
@@ -1973,7 +1972,7 @@ fn source_query_anchors_through_patch_to_file() {
         vec![],
     );
     if let GraphRecord::Node { source_handle, .. } = &mut fail {
-        *source_handle = Some("trajectories/sp.traj".to_owned());
+        *source_handle = Some("trajectories/sp.traj".into());
     }
     let failed_on = GraphRecord::edge(
         EdgeLabel::FailedOn,
@@ -2103,7 +2102,7 @@ fn tombstoned_session_record_id_handle_is_stale() {
         session_id: sid, ..
     } = &mut fail
     {
-        *sid = Some(session_id.clone());
+        *sid = Some(session_id.clone().into());
     }
     let tombstone = tombstone_for(&session_id);
     let (_t, graph) = write_graph(vec![session, fail, tombstone]);
@@ -2181,7 +2180,7 @@ fn agent_session_record_id_resolves_authored_failures() {
     } = &mut session
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some("sk1".to_owned());
+        *sid = Some("sk1".into());
     }
     // F1: provenance only via AUTHORED_BY edge.
     let f1_id = agent_memory_stable_id(&["failure", "s2_f1"]);
@@ -2210,7 +2209,7 @@ fn agent_session_record_id_resolves_authored_failures() {
         session_id: sid, ..
     } = &mut f2
     {
-        *sid = Some("sk1".to_owned());
+        *sid = Some("sk1".into());
     }
     let (_t, graph) = write_graph(vec![session, f1, authored, f2]);
     let (code, stdout, stderr) = run_graph(&graph, &session_id, &[]);

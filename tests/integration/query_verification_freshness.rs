@@ -124,17 +124,15 @@ fn ver_node(
     } = &mut rec
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
-        *vk = verification_kind.map(str::to_owned);
-        *st = Some(status.to_owned());
-        *ea = executed_at.map(str::to_owned);
-        *sap = source_artifact_path.map(str::to_owned);
-        *sah = source_artifact_hash.map(str::to_owned);
+        *domain = Some("verification".into());
+        *vk = verification_kind.map(str::to_owned).map(Into::into);
+        *st = Some(status.to_owned().into());
+        *ea = executed_at.map(str::to_owned).map(Into::into);
+        *sap = source_artifact_path.map(str::to_owned).map(Into::into);
+        *sah = source_artifact_hash.map(str::to_owned).map(Into::into);
         if let Some(commit) = git_commit {
-            *temporal = Some(temporal_at(
-                commit,
-                executed_at.unwrap_or("2026-01-01T00:00:00Z"),
-            ));
+            *temporal =
+                Some(temporal_at(commit, executed_at.unwrap_or("2026-01-01T00:00:00Z")).into());
         }
     }
     (id, rec)
@@ -603,9 +601,9 @@ fn agent_memory_domain_command_run_is_not_classified_as_verification() {
         ..
     } = &mut agent_cmd_run
     {
-        *status = Some("pass".to_owned());
-        *executed_at = Some("2026-01-02T00:00:00Z".to_owned());
-        *temporal_field = Some(temporal("c1", "2026-01-02T00:00:00Z"));
+        *status = Some("pass".into());
+        *executed_at = Some("2026-01-02T00:00:00Z".into());
+        *temporal_field = Some(temporal("c1", "2026-01-02T00:00:00Z").into());
     }
     let agent_cmd_edge = cite_edge(EdgeLabel::MentionsSymbol, &agent_cmd_id, &sym_id);
 

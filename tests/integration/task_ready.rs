@@ -331,8 +331,8 @@ fn github_backed_task_resolves_source_handle_through_external_link() {
         ..
     } = &mut task
     {
-        *status = Some("open".to_owned());
-        *source_external_link_id = Some(link_id.clone());
+        *status = Some("open".into());
+        *source_external_link_id = Some(link_id.clone().into());
     }
     let mut link = GraphRecord::node(
         link_id,
@@ -348,8 +348,8 @@ fn github_backed_task_resolves_source_handle_through_external_link() {
         ..
     } = &mut link
     {
-        *system_native_id = Some("issue:42".to_owned());
-        *url = Some("https://github.com/example/repo/issues/42".to_owned());
+        *system_native_id = Some("issue:42".into());
+        *url = Some("https://github.com/example/repo/issues/42".into());
     }
     let report = ready_report(&[task, link]);
     assert_eq!(report.ready.len(), 1);

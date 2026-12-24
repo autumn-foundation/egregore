@@ -146,13 +146,13 @@ mod failure_history_tests {
             ..
         } = &mut early
         {
-            *text = Some(format!("{RAW_TRANSCRIPT_SENTINEL}: assertion failed"));
-            *failure_kind = Some("command_failure".to_owned());
+            *text = Some(format!("{RAW_TRANSCRIPT_SENTINEL}: assertion failed").into());
+            *failure_kind = Some("command_failure".into());
             *exit_code = Some(1);
-            *agent_id = Some("agent_1".to_owned());
-            *session_id = Some("sess_1".to_owned());
-            *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-            *source_artifact_path = Some("trajectories/mcp188-early.traj".to_owned());
+            *agent_id = Some("agent_1".into());
+            *session_id = Some("sess_1".into());
+            *observed_at = Some("2026-01-01T00:00:00Z".into());
+            *source_artifact_path = Some("trajectories/mcp188-early.traj".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
             *evidence_links = Some(vec![link(&symbol_id, "codegraph", "FAILED_ON")]);
         }
@@ -180,11 +180,11 @@ mod failure_history_tests {
             ..
         } = &mut late
         {
-            *text = Some(format!("{RAW_TRANSCRIPT_SENTINEL}: still broken"));
-            *failure_kind = Some("patch_invalid".to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *session_id = Some("sess_1".to_owned());
-            *observed_at = Some("2026-04-01T00:00:00Z".to_owned());
+            *text = Some(format!("{RAW_TRANSCRIPT_SENTINEL}: still broken").into());
+            *failure_kind = Some("patch_invalid".into());
+            *agent_id = Some("agent_1".into());
+            *session_id = Some("sess_1".into());
+            *observed_at = Some("2026-04-01T00:00:00Z".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
             *evidence_links = Some(vec![link(&symbol_id, "codegraph", "FAILED_ON")]);
         }
@@ -211,9 +211,9 @@ mod failure_history_tests {
         } = &mut runtime
         {
             *schema_version = VERIFICATION_SCHEMA_VERSION;
-            *status = Some("fail".to_owned());
-            *verification_kind = Some("test_run".to_owned());
-            *executed_at = Some("2026-02-01T00:00:00Z".to_owned());
+            *status = Some("fail".into());
+            *verification_kind = Some("test_run".into());
+            *executed_at = Some("2026-02-01T00:00:00Z".into());
             *stdout_handle = Some(Box::new(OutputHandle {
                 inline: Some(RAW_STDOUT_SENTINEL.to_owned()),
                 hash: "blake3:mcp188stdout".to_owned(),
@@ -244,9 +244,9 @@ mod failure_history_tests {
         } = &mut success
         {
             *schema_version = VERIFICATION_SCHEMA_VERSION;
-            *status = Some("pass".to_owned());
-            *verification_kind = Some("test_run".to_owned());
-            *executed_at = Some("2026-03-01T00:00:00Z".to_owned());
+            *status = Some("pass".into());
+            *verification_kind = Some("test_run".into());
+            *executed_at = Some("2026-03-01T00:00:00Z".into());
             *evidence_links = Some(vec![link(&symbol_id, "codegraph", "VALIDATED_BY")]);
         }
         records.push(success);
@@ -272,8 +272,8 @@ mod failure_history_tests {
         } = &mut patch
         {
             *schema_version = ARTIFACT_SCHEMA_VERSION;
-            *patch_status = Some("rejected_validation".to_owned());
-            *patch_bytes_hash = Some("blake3:mcp188patch".to_owned());
+            *patch_status = Some("rejected_validation".into());
+            *patch_bytes_hash = Some("blake3:mcp188patch".into());
             *patch_handle = Some(Box::new(PatchHandle {
                 path: "protected/mcp188.patch".to_owned(),
                 inline: Some(RAW_PATCH_SENTINEL.to_owned()),

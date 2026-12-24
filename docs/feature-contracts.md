@@ -3312,6 +3312,9 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `service_stop`, and the start line says how the last run ended (`last_run`:
 `none`, `clean`, `failed`, `unclean` with `last_phase` and `same_boot`, or
 `unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
+`GET /v1/records` streams its answer from a compressed copy, so a read of a
+store of 762,000 records peaks at 5.5 GiB over both processes, where it was
+killed past 13 GiB. See "Memory of a large store" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
 at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
 stops `/health` or another request: before, a tool ran on an async worker,

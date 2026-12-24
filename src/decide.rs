@@ -538,7 +538,7 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
     } = prompt_node
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some(valid_time_str.clone());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         let redacted_prompt_text = redact_value(&prompt_text);
@@ -820,7 +820,7 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
             } = materialized_node
             {
                 *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-                *domain = Some("user_context".to_owned());
+                *domain = Some("user_context".into());
                 *valid_time = Some(valid_time_str.clone());
                 *valid_time_source = Some("inferred_from_transaction_time".to_owned());
 
@@ -920,7 +920,7 @@ pub fn decide_candidate(records: &[GraphRecord], req: &DecideRequest) -> Result<
     } = decision_node
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some(valid_time_str);
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         *user_context = decision_fields.into();

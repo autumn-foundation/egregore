@@ -2959,18 +2959,18 @@ fn dangling_citation_observation(id: &str, target: &str, body: &str) -> GraphRec
     } = &mut record
     {
         *evidence_links = Some(vec![link]);
-        *text = Some(body.to_owned());
+        *text = Some(body.to_owned().into());
         // Agent-memory observations validate against
         // AGENT_MEMORY_SCHEMA_VERSION, not the codegraph SCHEMA_VERSION
         // that GraphRecord::node stamps.
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         // The daemon requires these fields on agent-memory Observation nodes.
-        *agent_id = Some("test-agent".to_owned());
-        *agent_kind = Some("codex".to_owned());
-        *session_id = Some("test-session".to_owned());
-        *observed_at = Some("2026-09-17T00:00:00Z".to_owned());
-        *ingested_at = Some("2026-09-17T00:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("test-agent".into());
+        *agent_kind = Some("codex".into());
+        *session_id = Some("test-session".into());
+        *observed_at = Some("2026-09-17T00:00:00Z".into());
+        *ingested_at = Some("2026-09-17T00:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
     record
 }
@@ -3071,8 +3071,8 @@ fn daemon_ingest_applies_dangling_citation_policy() {
     } = &mut agent
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("test-agent".to_owned());
-        *agent_kind = Some("codex".to_owned());
+        *agent_id = Some("test-agent".into());
+        *agent_kind = Some("codex".into());
         *name = Some("test-agent".to_owned());
     }
 
@@ -4189,13 +4189,13 @@ fn seed_observations(data_dir: &Path, observations: &[(&str, &str, &str)]) {
             ..
         } = &mut record
         {
-            *text = Some((*text_value).to_owned());
-            *agent_id = Some("test-agent".to_owned());
-            *agent_kind = Some("codex".to_owned());
-            *node_session_id = Some((*session_id).to_owned());
-            *observed_at = Some("2026-05-24T00:00:00Z".to_owned());
-            *ingested_at = Some("2026-05-24T00:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
+            *text = Some((*text_value).to_owned().into());
+            *agent_id = Some("test-agent".into());
+            *agent_kind = Some("codex".into());
+            *node_session_id = Some((*session_id).to_owned().into());
+            *observed_at = Some("2026-05-24T00:00:00Z".into());
+            *ingested_at = Some("2026-05-24T00:00:00Z".into());
+            *confidence = Some("1.0".into());
             *valid_time = Some("2026-05-24T00:00:00Z".to_owned());
             *valid_time_source = Some("observation_observed_at".to_owned());
         }
@@ -4231,13 +4231,15 @@ fn seed_agent_memory_nodes(data_dir: &Path, nodes: &[(&str, NodeKind, &str, &str
             ..
         } = &mut record
         {
-            *text = matches!(*kind, NodeKind::Observation).then(|| (*summary).to_owned());
-            *agent_id = Some("test-agent".to_owned());
-            *agent_kind = Some("codex".to_owned());
-            *node_session_id = Some((*session_id).to_owned());
-            *observed_at = Some("2026-05-24T00:00:00Z".to_owned());
-            *ingested_at = Some("2026-05-24T00:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
+            *text = matches!(*kind, NodeKind::Observation)
+                .then(|| (*summary).to_owned())
+                .map(Into::into);
+            *agent_id = Some("test-agent".into());
+            *agent_kind = Some("codex".into());
+            *node_session_id = Some((*session_id).to_owned().into());
+            *observed_at = Some("2026-05-24T00:00:00Z".into());
+            *ingested_at = Some("2026-05-24T00:00:00Z".into());
+            *confidence = Some("1.0".into());
             *valid_time = Some("2026-05-24T00:00:00Z".to_owned());
             *valid_time_source = Some("observation_observed_at".to_owned());
         }
@@ -14851,12 +14853,12 @@ fn agent_sessions_fixture_records() -> Vec<GraphRecord> {
             ..
         } = &mut record
         {
-            *node_agent_id = Some("sessions-agent-1".to_owned());
-            *agent_kind = Some("claude-code".to_owned());
-            *node_session_id = Some("sessions-sess-1".to_owned());
-            *observed_at = Some(observed.to_owned());
-            *ingested_at = Some(observed.to_owned());
-            *confidence = Some("1.0".to_owned());
+            *node_agent_id = Some("sessions-agent-1".into());
+            *agent_kind = Some("claude-code".into());
+            *node_session_id = Some("sessions-sess-1".into());
+            *observed_at = Some(observed.to_owned().into());
+            *ingested_at = Some(observed.to_owned().into());
+            *confidence = Some("1.0".into());
         }
         record
     };
@@ -14876,8 +14878,8 @@ fn agent_sessions_fixture_records() -> Vec<GraphRecord> {
         ..
     } = &mut agent
     {
-        *node_agent_id = Some("sessions-agent-1".to_owned());
-        *agent_kind = Some("claude-code".to_owned());
+        *node_agent_id = Some("sessions-agent-1".into());
+        *agent_kind = Some("claude-code".into());
     }
 
     vec![
@@ -15391,12 +15393,12 @@ fn agent_sessions_for_repo_budget_max_results_bounds_rows() {
             ..
         } = &mut record
         {
-            *node_agent_id = Some("sessions-agent-1".to_owned());
-            *agent_kind = Some("claude-code".to_owned());
-            *node_session_id = Some("sessions-sess-2".to_owned());
-            *observed_at = Some(observed.to_owned());
-            *ingested_at = Some(observed.to_owned());
-            *confidence = Some("1.0".to_owned());
+            *node_agent_id = Some("sessions-agent-1".into());
+            *agent_kind = Some("claude-code".into());
+            *node_session_id = Some("sessions-sess-2".into());
+            *observed_at = Some(observed.to_owned().into());
+            *ingested_at = Some(observed.to_owned().into());
+            *confidence = Some("1.0".into());
         }
         record
     };

@@ -286,7 +286,7 @@ pub(super) fn counted_edge_labels() -> Vec<&'static str> {
 }
 
 /// The temporal version key of a node or edge, when it carries one.
-const fn version_key(record: &GraphRecord) -> Option<(&str, &str)> {
+fn version_key(record: &GraphRecord) -> Option<(&str, &str)> {
     match record {
         GraphRecord::Node {
             temporal: Some(t), ..

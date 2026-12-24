@@ -182,6 +182,25 @@ The record is `eg-serve.run.json` in `--feeds-dir` for `eg serve`, and
 `egregored.run.json` in the runtime directory for the daemon. It is a
 diagnostic: a record that cannot be written never stops a service.
 
+## Memory of a large store
+
+The daemon holds the graph, and a read tool holds each record in `eg serve`.
+The daemon sends the records one at a time from a compressed copy, so an
+answer never exists as one text or one tree. A data feed reads the store
+only for a citation that a commit narrows.
+
+On a store of 762,000 records (408,000 nodes, 354,000 edges; Linux, 4
+cores), both processes together:
+
+| Step | Before | Now |
+|---|---|---|
+| Daemon after its start | 3.9 GiB | 3.8 GiB |
+| First `browse_nodes` | killed past 13 GiB | 21 s, peak 5.5 GiB |
+| 80 board posts, daemon only | peak 7.4 GiB | peak 4.1 GiB |
+| `browse_nodes` after two such feeds | not reached | 22 s, peak 6.7 GiB |
+
+A host for such a store needs 8 GiB.
+
 ## The code feed: `/feed/code` and `/feed/status`
 
 zerg feeds the index of an owner (zerg ADR `a-shared-index`). It sends
@@ -286,7 +305,12 @@ tree at a time, so neither grows with the history (issue #651). On
 `littleguy` a resume of 3 trunk commits from a 1.29 GB frontier peaked at
 2,753 MiB in 147 s; a full replay of its 240 trunk commits peaked at
 2,527 MiB in 453 s (dev build). A resume that fails for any reason, a
-limit included, falls back to the full replay. The memory cap reads `VmRSS` from
+limit included, falls back to the full replay.
+
+The host also has to keep room for the daemon. A child is stopped with
+`feed_memory_exceeded` when the host has less than 512 MiB available and
+the child holds more than that remainder. `eg serve` drops the records of
+its last read before a child runs. The memory cap reads `VmRSS` from
 `/proc/<pid>/status`, so it applies on Linux only; elsewhere only the time
 limit applies. A child that grows past the cap and ends between two checks
 is not caught.

@@ -30,6 +30,7 @@ use crate::{
         DeclaredProperty, DeclaredTypeToken, DropOutcome, EntityKindToken, LabelConformance,
         ViolationRow,
     },
+    shared_value::Shared,
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
@@ -3858,7 +3859,7 @@ impl EmbeddedAletheiaSink {
         {
             builder = builder.insert("crate_attribution_json", json.as_str());
         }
-        builder = insert_temporal(builder, temporal.as_ref());
+        builder = insert_temporal(builder, temporal.as_deref());
         builder = insert_semantic_drift(builder, semantic_drift.as_deref());
         builder = insert_optional(builder, "node_valid_time", valid_time.as_deref());
         builder = insert_optional(
@@ -4175,7 +4176,7 @@ impl EmbeddedAletheiaSink {
         let GraphRecord::Node { id, temporal, .. } = record else {
             return None;
         };
-        let node_id = self.node_id_for_observation(id, temporal.as_ref())?;
+        let node_id = self.node_id_for_observation(id, temporal.as_deref())?;
         self.view_node(node_id)
             .ok()?
             .get_property("embedding")
@@ -4203,7 +4204,7 @@ impl EmbeddedAletheiaSink {
         // physical node at; those copies share the vector of the version
         // live at their commit.
         let node_id = self
-            .node_id_for_observation(id, temporal.as_ref())
+            .node_id_for_observation(id, temporal.as_deref())
             .or_else(|| {
                 temporal
                     .as_ref()
@@ -4227,7 +4228,7 @@ impl EmbeddedAletheiaSink {
         let Some(vector) = self.embedding_vectors.get(&key).cloned() else {
             return Ok(());
         };
-        let Some(node_id) = self.node_id_for_observation(id, temporal.as_ref()) else {
+        let Some(node_id) = self.node_id_for_observation(id, temporal.as_deref()) else {
             return Ok(());
         };
 
@@ -4295,7 +4296,7 @@ impl EmbeddedAletheiaSink {
             if id == &identity_id {
                 continue;
             }
-            let Some(node_id) = self.node_id_for_observation(id, temporal.as_ref()) else {
+            let Some(node_id) = self.node_id_for_observation(id, temporal.as_deref()) else {
                 continue;
             };
             let node = self
@@ -4597,8 +4598,8 @@ impl EmbeddedAletheiaSink {
         else {
             unreachable!("write_edge called with non-edge record");
         };
-        let source_id = self.resolve_node_id(id, source, temporal.as_ref(), "source")?;
-        let target_id = self.resolve_node_id(id, target, temporal.as_ref(), "target")?;
+        let source_id = self.resolve_node_id(id, source, temporal.as_deref(), "source")?;
+        let target_id = self.resolve_node_id(id, target, temporal.as_deref(), "target")?;
         let prepared = self.prepare_edge_write(record);
         let edge_id = self
             .db
@@ -4683,7 +4684,7 @@ impl EmbeddedAletheiaSink {
             "call_site_spans_json",
             call_site_spans_json.as_deref(),
         );
-        builder = insert_temporal(builder, temporal.as_ref());
+        builder = insert_temporal(builder, temporal.as_deref());
         if let Some(p) = producer
             && let Ok(json) = serde_json::to_string(p)
         {
@@ -5211,7 +5212,7 @@ impl EmbeddedAletheiaSink {
                                 let source_ref = match self.bulk_endpoint_ref(
                                     record,
                                     source,
-                                    temporal.as_ref(),
+                                    temporal.as_deref(),
                                     "source",
                                     &chunk_node_writes,
                                 ) {
@@ -5227,7 +5228,7 @@ impl EmbeddedAletheiaSink {
                                 let target_ref = match self.bulk_endpoint_ref(
                                     record,
                                     target,
-                                    temporal.as_ref(),
+                                    temporal.as_deref(),
                                     "target",
                                     &chunk_node_writes,
                                 ) {
@@ -5570,7 +5571,8 @@ impl EmbeddedAletheiaSink {
                 "call_context",
                 node.get_property("call_context"),
             )?,
-            note: optional_str_property(record_id, "note", node.get_property("note"))?,
+            note: optional_str_property(record_id, "note", node.get_property("note"))?
+                .map(Into::into),
             content_signature: optional_str_property(
                 record_id,
                 "content_signature",
@@ -5661,7 +5663,8 @@ impl EmbeddedAletheiaSink {
             .map_err(|e| {
                 read_back_error(record_id, format!("crate_attribution_json invalid: {e}"))
             })?,
-            temporal: temporal_from_properties(record_id, |key| node.get_property(key))?,
+            temporal: temporal_from_properties(record_id, |key| node.get_property(key))?
+                .map(Into::into),
             semantic_drift: semantic_drift_from_properties(record_id, |key| {
                 node.get_property(key)
             })?,
@@ -5674,55 +5677,66 @@ impl EmbeddedAletheiaSink {
             .map(serde_json::from_str::<Vec<EvidenceLink>>)
             .transpose()
             .map_err(|e| read_back_error(record_id, format!("evidence_links_json invalid: {e}")))?,
-            text: optional_str_property(record_id, "text", node.get_property("text"))?,
+            text: optional_str_property(record_id, "text", node.get_property("text"))?
+                .map(Into::into),
             // Decision-only fields (issue #191); symmetric with `write_node`.
             decision_text: optional_str_property(
                 record_id,
                 "decision_text",
                 node.get_property("decision_text"),
-            )?,
+            )?
+            .map(Into::into),
             rationale_summary: optional_str_property(
                 record_id,
                 "rationale_summary",
                 node.get_property("rationale_summary"),
-            )?,
+            )?
+            .map(Into::into),
             superseded_by: optional_str_property(
                 record_id,
                 "superseded_by",
                 node.get_property("superseded_by"),
-            )?,
-            agent_id: optional_str_property(record_id, "agent_id", node.get_property("agent_id"))?,
+            )?
+            .map(Into::into),
+            agent_id: optional_str_property(record_id, "agent_id", node.get_property("agent_id"))?
+                .map(Into::into),
             agent_kind: optional_str_property(
                 record_id,
                 "agent_kind",
                 node.get_property("agent_kind"),
-            )?,
+            )?
+            .map(Into::into),
             session_id: optional_str_property(
                 record_id,
                 "session_id",
                 node.get_property("session_id"),
-            )?,
+            )?
+            .map(Into::into),
             // Stored under "prov_observed_at" to avoid collision with temporal "observed_at".
             observed_at: optional_str_property(
                 record_id,
                 "prov_observed_at",
                 node.get_property("prov_observed_at"),
-            )?,
+            )?
+            .map(Into::into),
             ingested_at: optional_str_property(
                 record_id,
                 "ingested_at",
                 node.get_property("ingested_at"),
-            )?,
+            )?
+            .map(Into::into),
             confidence: optional_str_property(
                 record_id,
                 "confidence",
                 node.get_property("confidence"),
-            )?,
+            )?
+            .map(Into::into),
             source_handle: optional_str_property(
                 record_id,
                 "source_handle",
                 node.get_property("source_handle"),
-            )?,
+            )?
+            .map(Into::into),
             redaction_policy_version: optional_str_property(
                 record_id,
                 "redaction_policy_version",
@@ -5732,12 +5746,14 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "author_name",
                 node.get_property("author_name"),
-            )?,
+            )?
+            .map(Into::into),
             author_email: optional_str_property(
                 record_id,
                 "author_email",
                 node.get_property("author_email"),
-            )?,
+            )?
+            .map(Into::into),
             repository_identity: optional_str_property(
                 record_id,
                 "repository_identity_json",
@@ -5847,8 +5863,10 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "entity_id",
                 node.get_property("entity_id"),
-            )?,
-            title: optional_str_property(record_id, "title", node.get_property("title"))?,
+            )?
+            .map(Into::into),
+            title: optional_str_property(record_id, "title", node.get_property("title"))?
+                .map(Into::into),
             body_handle: optional_str_property(
                 record_id,
                 "body_handle_json",
@@ -5863,12 +5881,14 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "source_kind",
                 node.get_property("source_kind"),
-            )?,
+            )?
+            .map(Into::into),
             source_external_link_id: optional_str_property(
                 record_id,
                 "source_external_link_id",
                 node.get_property("source_external_link_id"),
-            )?,
+            )?
+            .map(Into::into),
             assignees: optional_str_property(
                 record_id,
                 "assignees_json",
@@ -5887,12 +5907,14 @@ impl EmbeddedAletheiaSink {
             .map(serde_json::from_str::<Vec<String>>)
             .transpose()
             .map_err(|e| read_back_error(record_id, format!("labels_json invalid: {e}")))?,
-            priority: optional_str_property(record_id, "priority", node.get_property("priority"))?,
+            priority: optional_str_property(record_id, "priority", node.get_property("priority"))?
+                .map(Into::into),
             parent_task_id: optional_str_property(
                 record_id,
                 "parent_task_id",
                 node.get_property("parent_task_id"),
-            )?,
+            )?
+            .map(Into::into),
             ordinal: optional_str_property(record_id, "ordinal", node.get_property("ordinal"))?
                 .as_deref()
                 .map(str::parse::<u32>)
@@ -5902,83 +5924,102 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "verification_link_id",
                 node.get_property("verification_link_id"),
-            )?,
+            )?
+            .map(Into::into),
             // GitHub PR-promoted flat Task fields (issue #333).
-            head_sha: optional_str_property(record_id, "head_sha", node.get_property("head_sha"))?,
-            head_ref: optional_str_property(record_id, "head_ref", node.get_property("head_ref"))?,
-            base_ref: optional_str_property(record_id, "base_ref", node.get_property("base_ref"))?,
+            head_sha: optional_str_property(record_id, "head_sha", node.get_property("head_sha"))?
+                .map(Into::into),
+            head_ref: optional_str_property(record_id, "head_ref", node.get_property("head_ref"))?
+                .map(Into::into),
+            base_ref: optional_str_property(record_id, "base_ref", node.get_property("base_ref"))?
+                .map(Into::into),
             merge_commit_sha: optional_str_property(
                 record_id,
                 "merge_commit_sha",
                 node.get_property("merge_commit_sha"),
-            )?,
+            )?
+            .map(Into::into),
             merged_at: optional_str_property(
                 record_id,
                 "merged_at",
                 node.get_property("merged_at"),
-            )?,
+            )?
+            .map(Into::into),
             draft: optional_str_property(record_id, "draft", node.get_property("draft"))?
                 .as_deref()
                 .map(|s| s == "true"),
-            system: optional_str_property(record_id, "system", node.get_property("system"))?,
-            url: optional_str_property(record_id, "url", node.get_property("url"))?,
+            system: optional_str_property(record_id, "system", node.get_property("system"))?
+                .map(Into::into),
+            url: optional_str_property(record_id, "url", node.get_property("url"))?.map(Into::into),
             system_native_id: optional_str_property(
                 record_id,
                 "system_native_id",
                 node.get_property("system_native_id"),
-            )?,
+            )?
+            .map(Into::into),
             repository_remote: optional_str_property(
                 record_id,
                 "repository_remote",
                 node.get_property("repository_remote"),
-            )?,
+            )?
+            .map(Into::into),
             discovered_at: optional_str_property(
                 record_id,
                 "discovered_at",
                 node.get_property("discovered_at"),
-            )?,
+            )?
+            .map(Into::into),
             transaction_time: optional_str_property(
                 record_id,
                 "transaction_time",
                 node.get_property("transaction_time"),
-            )?,
+            )?
+            .map(Into::into),
             summary: required_str_property(record_id, "summary", node.get_property("summary"))?,
-            domain: optional_str_property(record_id, "domain", node.get_property("domain"))?,
+            domain: optional_str_property(record_id, "domain", node.get_property("domain"))?
+                .map(Into::into),
             importer_id: optional_str_property(
                 record_id,
                 "importer_id",
                 node.get_property("importer_id"),
-            )?,
+            )?
+            .map(Into::into),
             importer_version: optional_str_property(
                 record_id,
                 "importer_version",
                 node.get_property("importer_version"),
-            )?,
+            )?
+            .map(Into::into),
             source_artifact_path: optional_str_property(
                 record_id,
                 "source_artifact_path",
                 node.get_property("source_artifact_path"),
-            )?,
+            )?
+            .map(Into::into),
             source_artifact_hash: optional_str_property(
                 record_id,
                 "source_artifact_hash",
                 node.get_property("source_artifact_hash"),
-            )?,
+            )?
+            .map(Into::into),
             patch_status: optional_str_property(
                 record_id,
                 "patch_status",
                 node.get_property("patch_status"),
-            )?,
+            )?
+            .map(Into::into),
             base_commit: optional_str_property(
                 record_id,
                 "base_commit",
                 node.get_property("base_commit"),
-            )?,
+            )?
+            .map(Into::into),
             unknown_base_reason: optional_str_property(
                 record_id,
                 "unknown_base_reason",
                 node.get_property("unknown_base_reason"),
-            )?,
+            )?
+            .map(Into::into),
             target_files: optional_str_property(
                 record_id,
                 "target_files_json",
@@ -5992,7 +6033,8 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "patch_bytes_hash",
                 node.get_property("patch_bytes_hash"),
-            )?,
+            )?
+            .map(Into::into),
             patch_bytes_size: optional_str_property(
                 record_id,
                 "patch_bytes_size",
@@ -6018,32 +6060,38 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "validation_summary",
                 node.get_property("validation_summary"),
-            )?,
+            )?
+            .map(Into::into),
             producer_session_id: optional_str_property(
                 record_id,
                 "producer_session_id",
                 node.get_property("producer_session_id"),
-            )?,
+            )?
+            .map(Into::into),
             edit_kind: optional_str_property(
                 record_id,
                 "edit_kind",
                 node.get_property("edit_kind"),
-            )?,
+            )?
+            .map(Into::into),
             before_hash: optional_str_property(
                 record_id,
                 "before_hash",
                 node.get_property("before_hash"),
-            )?,
+            )?
+            .map(Into::into),
             after_hash: optional_str_property(
                 record_id,
                 "after_hash",
                 node.get_property("after_hash"),
-            )?,
+            )?
+            .map(Into::into),
             rename_to: optional_str_property(
                 record_id,
                 "rename_to",
                 node.get_property("rename_to"),
-            )?,
+            )?
+            .map(Into::into),
             hunk_count: optional_str_property(
                 record_id,
                 "hunk_count",
@@ -6057,27 +6105,32 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "linked_patch_id",
                 node.get_property("linked_patch_id"),
-            )?,
+            )?
+            .map(Into::into),
             linked_turn_id: optional_str_property(
                 record_id,
                 "linked_turn_id",
                 node.get_property("linked_turn_id"),
-            )?,
+            )?
+            .map(Into::into),
             tool_name: optional_str_property(
                 record_id,
                 "tool_name",
                 node.get_property("tool_name"),
-            )?,
+            )?
+            .map(Into::into),
             tool_kind: optional_str_property(
                 record_id,
                 "tool_kind",
                 node.get_property("tool_kind"),
-            )?,
+            )?
+            .map(Into::into),
             arguments_summary: optional_str_property(
                 record_id,
                 "arguments_summary",
                 node.get_property("arguments_summary"),
-            )?,
+            )?
+            .map(Into::into),
             arguments_handle: optional_str_property(
                 record_id,
                 "arguments_handle_json",
@@ -6102,22 +6155,26 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "produced_evidence_id",
                 node.get_property("produced_evidence_id"),
-            )?,
+            )?
+            .map(Into::into),
             started_at: optional_str_property(
                 record_id,
                 "started_at",
                 node.get_property("started_at"),
-            )?,
+            )?
+            .map(Into::into),
             finished_at: optional_str_property(
                 record_id,
                 "finished_at",
                 node.get_property("finished_at"),
-            )?,
+            )?
+            .map(Into::into),
             failure_kind: optional_str_property(
                 record_id,
                 "failure_kind",
                 node.get_property("failure_kind"),
-            )?,
+            )?
+            .map(Into::into),
             exit_code: optional_str_property(
                 record_id,
                 "exit_code",
@@ -6160,34 +6217,42 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "evidence_quality",
                 node.get_property("evidence_quality"),
-            )?,
+            )?
+            .map(Into::into),
             executed_at: optional_str_property(
                 record_id,
                 "executed_at",
                 node.get_property("executed_at"),
-            )?,
+            )?
+            .map(Into::into),
             verification_kind: optional_str_property(
                 record_id,
                 "verification_kind",
                 node.get_property("verification_kind"),
-            )?,
-            status: optional_str_property(record_id, "status", node.get_property("status"))?,
+            )?
+            .map(Into::into),
+            status: optional_str_property(record_id, "status", node.get_property("status"))?
+                .map(Into::into),
             review_kind: optional_str_property(
                 record_id,
                 "review_kind",
                 node.get_property("review_kind"),
-            )?,
+            )?
+            .map(Into::into),
             review_state: optional_str_property(
                 record_id,
                 "review_state",
                 node.get_property("review_state"),
-            )?,
+            )?
+            .map(Into::into),
             in_reply_to_id: optional_str_property(
                 record_id,
                 "in_reply_to_id",
                 node.get_property("in_reply_to_id"),
-            )?,
-            author: optional_str_property(record_id, "author", node.get_property("author"))?,
+            )?
+            .map(Into::into),
+            author: optional_str_property(record_id, "author", node.get_property("author"))?
+                .map(Into::into),
             diff_hunk_handle: optional_str_property(
                 record_id,
                 "diff_hunk_handle_json",
@@ -6202,22 +6267,26 @@ impl EmbeddedAletheiaSink {
                 record_id,
                 "review_side",
                 node.get_property("review_side"),
-            )?,
+            )?
+            .map(Into::into),
             review_commit_sha: optional_str_property(
                 record_id,
                 "review_commit_sha",
                 node.get_property("review_commit_sha"),
-            )?,
+            )?
+            .map(Into::into),
             identity_system: optional_str_property(
                 record_id,
                 "identity_system",
                 node.get_property("identity_system"),
-            )?,
+            )?
+            .map(Into::into),
             transition_kind: optional_str_property(
                 record_id,
                 "transition_kind",
                 node.get_property("transition_kind"),
-            )?,
+            )?
+            .map(Into::into),
             user_context: optional_str_property(
                 record_id,
                 "user_context_json",
@@ -6234,7 +6303,7 @@ impl EmbeddedAletheiaSink {
                 node.get_property("producer_json"),
             )?
             .as_deref()
-            .map(serde_json::from_str::<Producer>)
+            .map(serde_json::from_str::<Shared<Producer>>)
             .transpose()
             .map_err(|e| read_back_error(record_id, format!("producer_json invalid: {e}")))?,
         };
@@ -6304,7 +6373,7 @@ impl EmbeddedAletheiaSink {
                 node.get_property("producer_json"),
             )?
             .as_deref()
-            .map(serde_json::from_str::<Producer>)
+            .map(serde_json::from_str::<Shared<Producer>>)
             .transpose()
             .map_err(|e| read_back_error(record_id, format!("producer_json invalid: {e}")))?,
         };
@@ -6455,7 +6524,8 @@ impl EmbeddedAletheiaSink {
                 })
             })
             .transpose()?,
-            temporal: temporal_from_properties(record_id, |key| edge.get_property(key))?,
+            temporal: temporal_from_properties(record_id, |key| edge.get_property(key))?
+                .map(Into::into),
             summary: required_str_property(record_id, "summary", edge.get_property("summary"))?,
             producer: optional_str_property(
                 record_id,
@@ -6463,7 +6533,7 @@ impl EmbeddedAletheiaSink {
                 edge.get_property("producer_json"),
             )?
             .as_deref()
-            .map(serde_json::from_str::<Producer>)
+            .map(serde_json::from_str::<Shared<Producer>>)
             .transpose()
             .map_err(|e| read_back_error(record_id, format!("producer_json invalid: {e}")))?,
         };
@@ -6819,7 +6889,7 @@ fn is_eviction_tombstone_id(tombstone_id: &str, deleted_id: &str) -> bool {
     tombstone_id == crate::repo_evict::eviction_tombstone_id(deleted_id).0
 }
 
-const fn edge_record_git_commit(record: &GraphRecord) -> Option<&str> {
+fn edge_record_git_commit(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Edge {
             temporal: Some(temporal),
@@ -9337,13 +9407,13 @@ mod tests {
         } = &mut task
         {
             *schema_version = crate::ir::PROJECT_SCHEMA_VERSION;
-            *domain = Some("project".to_owned());
-            *source_kind = Some("github_pr".to_owned());
-            *head_sha = Some("headsha333".to_owned());
-            *head_ref = Some("feature-333".to_owned());
-            *base_ref = Some("main".to_owned());
-            *merge_commit_sha = Some("mergesha333".to_owned());
-            *merged_at = Some("2026-07-10T00:00:00Z".to_owned());
+            *domain = Some("project".into());
+            *source_kind = Some("github_pr".into());
+            *head_sha = Some("headsha333".into());
+            *head_ref = Some("feature-333".into());
+            *base_ref = Some("main".into());
+            *merge_commit_sha = Some("mergesha333".into());
+            *merged_at = Some("2026-07-10T00:00:00Z".into());
             *draft = Some(true);
         }
 
@@ -9595,7 +9665,7 @@ mod tests {
         } = obs
         {
             *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("the parser silently skips empty input".to_owned());
+            *text = Some("the parser silently skips empty input".into());
         }
         let mut vectors = EmbeddingVectorMap::new();
         vectors.insert(
@@ -9890,7 +9960,7 @@ mod tests {
         } = obs
         {
             *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("the parser silently skips empty input".to_owned());
+            *text = Some("the parser silently skips empty input".into());
         }
         let mut vectors = EmbeddingVectorMap::new();
         vectors.insert(
@@ -10988,9 +11058,9 @@ mod tests {
         } = &mut identity
         {
             *schema_version = crate::ir::PROJECT_SCHEMA_VERSION;
-            *domain = Some("project".to_owned());
-            *author = Some("octocat".to_owned());
-            *identity_system = Some("github".to_owned());
+            *domain = Some("project".into());
+            *author = Some("octocat".into());
+            *identity_system = Some("github".into());
         }
 
         let review_id = stable_id(&["node", "review", "pr_review:3:100"]);
@@ -11105,10 +11175,10 @@ mod tests {
         } = &mut trans
         {
             *schema_version = crate::ir::PROJECT_SCHEMA_VERSION;
-            *domain = Some("project".to_owned());
-            *author = Some("maintainer".to_owned());
-            *transition_kind = Some("review_dismissed".to_owned());
-            *system_native_id = Some("timeline:5001".to_owned());
+            *domain = Some("project".into());
+            *author = Some("maintainer".into());
+            *transition_kind = Some("review_dismissed".into());
+            *system_native_id = Some("timeline:5001".into());
         }
         let mut review_node = GraphRecord::node(
             review_id.clone(),
@@ -11125,7 +11195,7 @@ mod tests {
         } = &mut review_node
         {
             *schema_version = crate::ir::PROJECT_SCHEMA_VERSION;
-            *domain = Some("project".to_owned());
+            *domain = Some("project".into());
         }
         let edge = GraphRecord::project_edge(
             EdgeLabel::TransitionsReview,
@@ -12028,7 +12098,10 @@ mod tests {
         let GraphRecord::Edge { temporal, .. } = edge else {
             unreachable!("filtered to edges");
         };
-        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("c2"));
+        assert_eq!(
+            temporal.map(|t| t.git_commit.clone()).as_deref(),
+            Some("c2")
+        );
     }
 
     /// An `OBSERVES` link to `codegraph:v1:sym`, optionally pinned.
@@ -12114,7 +12187,7 @@ mod tests {
                         label: EdgeLabel::Observes,
                         temporal,
                         ..
-                    } => Some(temporal.map(|t| t.git_commit)),
+                    } => Some(temporal.map(|t| t.git_commit.clone())),
                     _ => None,
                 })
                 .collect()
@@ -12544,7 +12617,7 @@ mod bulk_tests {
     fn b_temporal_node(id: &str, summary: &str, commit: &str) -> GraphRecord {
         let mut record = b_node(id, summary);
         if let GraphRecord::Node { temporal, .. } = &mut record {
-            *temporal = Some(b_temporal(commit));
+            *temporal = Some(b_temporal(commit).into());
         }
         record
     }
@@ -12552,7 +12625,7 @@ mod bulk_tests {
     fn b_temporal_edge(id: &str, source: &str, target: &str, commit: &str) -> GraphRecord {
         let mut record = b_edge(id, source, target);
         if let GraphRecord::Edge { temporal, .. } = &mut record {
-            *temporal = Some(b_temporal(commit));
+            *temporal = Some(b_temporal(commit).into());
         }
         record
     }

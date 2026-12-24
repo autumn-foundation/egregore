@@ -6554,7 +6554,7 @@ pub fn validate_agent_memory_record_for_cli(
                 anyhow::bail!("{ts_field} '{ts}' is not a valid RFC 3339 timestamp");
             }
         }
-        if *kind == NodeKind::Observation && confidence.as_ref().is_none_or(String::is_empty) {
+        if *kind == NodeKind::Observation && confidence.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!("confidence (required for Observation nodes)");
         }
         if matches!(kind, NodeKind::ToolCall | NodeKind::FileEdit)
@@ -6570,7 +6570,7 @@ pub fn validate_agent_memory_record_for_cli(
                 anyhow::bail!("confidence '{conf_str}' must be in the range [0.0, 1.0]");
             }
         }
-        if *kind == NodeKind::Observation && text.as_ref().is_none_or(String::is_empty) {
+        if *kind == NodeKind::Observation && text.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!("text (required for Observation nodes)");
         }
         if matches!(kind, NodeKind::Agent | NodeKind::AgentSession)
@@ -8423,7 +8423,7 @@ fn current_temporal_commit<'a>(
                 id: node_id,
                 temporal: Some(t),
                 ..
-            } if node_id == id => Some(t),
+            } if node_id == id => Some(&**t),
             _ => None,
         })
         .collect();
@@ -8490,7 +8490,7 @@ fn lookup_node_source_kind(
         return Ok(in_batch.map(str::to_owned));
     }
     match sink.read_back(id) {
-        Ok(Some(GraphRecord::Node { source_kind, .. })) => Ok(source_kind),
+        Ok(Some(GraphRecord::Node { source_kind, .. })) => Ok(source_kind.map(Into::into)),
         Ok(_) => Ok(None),
         Err(e) => Err(ApiError::internal(e.to_string())),
     }
@@ -8752,13 +8752,13 @@ fn validate_retraction_node(
         return Ok(());
     };
 
-    if text.as_ref().is_none_or(String::is_empty) {
+    if text.as_deref().is_none_or(str::is_empty) {
         return Err("text (required for Retraction nodes)".to_owned());
     }
     if summary.is_empty() {
         return Err("summary (required for Retraction nodes)".to_owned());
     }
-    if agent_id.as_ref().is_none_or(String::is_empty) {
+    if agent_id.as_deref().is_none_or(str::is_empty) {
         return Err("agent_id (required for Retraction nodes)".to_owned());
     }
 
@@ -9287,7 +9287,7 @@ fn validate_and_synthesize_evidence_edges(
                     }
                     // confidence is required only for Observation nodes; optional for others.
                     if *kind == NodeKind::Observation
-                        && confidence.as_ref().is_none_or(String::is_empty)
+                        && confidence.as_deref().is_none_or(str::is_empty)
                     {
                         return Err(ApiError::missing_field(
                             "confidence (required for Observation nodes)",
@@ -9315,8 +9315,7 @@ fn validate_and_synthesize_evidence_edges(
                         }
                     }
                     // text is additionally required for Observation nodes.
-                    if *kind == NodeKind::Observation && text.as_ref().is_none_or(String::is_empty)
-                    {
+                    if *kind == NodeKind::Observation && text.as_deref().is_none_or(str::is_empty) {
                         return Err(ApiError::missing_field(
                             "text (required for Observation nodes)",
                         ));
@@ -16087,12 +16086,12 @@ fn agent_registration_records(registration: &AgentRegisterFull) -> Vec<GraphReco
     } = &mut agent_node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(registration.agent_id.clone());
-        *agent_kind = Some(registration.agent_kind.clone());
+        *agent_id = Some(registration.agent_id.clone().into());
+        *agent_kind = Some(registration.agent_kind.clone().into());
         // The Agent node represents a stable identity, so no session-specific or
         // time-varying fields are stored here; the payload must be identical on
         // every registration that shares the same agent_id.
-        *confidence = Some("1.0".to_owned());
+        *confidence = Some("1.0".into());
     }
     let mut session_node = GraphRecord::node(
         session_node_id.clone(),
@@ -16117,12 +16116,12 @@ fn agent_registration_records(registration: &AgentRegisterFull) -> Vec<GraphReco
     } = &mut session_node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(registration.agent_id.clone());
-        *agent_kind = Some(registration.agent_kind.clone());
-        *session_id = Some(registration.session_id.clone());
-        *confidence = Some("1.0".to_owned());
-        *observed_at = Some(now.clone());
-        *ingested_at = Some(now);
+        *agent_id = Some(registration.agent_id.clone().into());
+        *agent_kind = Some(registration.agent_kind.clone().into());
+        *session_id = Some(registration.session_id.clone().into());
+        *confidence = Some("1.0".into());
+        *observed_at = Some(now.clone().into());
+        *ingested_at = Some(now.into());
     }
     vec![
         agent_node,
@@ -17438,7 +17437,7 @@ mod tests {
                     ..
                 } = record
                 {
-                    *source_kind = attribution.map(str::to_owned);
+                    *source_kind = attribution.map(str::to_owned).map(Into::into);
                 }
                 record
             })
@@ -17657,7 +17656,7 @@ mod tests {
                 source_kind: sk, ..
             } = &mut record
             {
-                *sk = source_kind.map(str::to_owned);
+                *sk = source_kind.map(str::to_owned).map(Into::into);
             }
             record
         }
@@ -18131,10 +18130,10 @@ mod tests {
         } = record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("the parser silently skips empty input".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-forget".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *text = Some("the parser silently skips empty input".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-forget".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
         }
         let mut raw_sink =
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
@@ -18259,10 +18258,10 @@ mod tests {
         } = record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("leaked-customer-name-acme-corp".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-forget-all".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *text = Some("leaked-customer-name-acme-corp".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-forget-all".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
         }
         let mut raw_sink =
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
@@ -18325,8 +18324,7 @@ mod tests {
             .collect();
         assert!(
             !returned_ids.contains(&obs_id.as_str()),
-            "retracted record must not appear in GET /v1/records: {}",
-            body
+            "retracted record must not appear in GET /v1/records: {body}"
         );
         let serialized = body.to_string();
         assert!(
@@ -18338,13 +18336,11 @@ mod tests {
         // tombstone are part of the transaction-time-current view.
         assert!(
             returned_ids.contains(&event.retraction_id.as_str()),
-            "retraction event must stay visible in GET /v1/records: {}",
-            body
+            "retraction event must stay visible in GET /v1/records: {body}"
         );
         assert!(
             returned_ids.contains(&event.tombstone_id.as_str()),
-            "retraction tombstone must stay visible in GET /v1/records: {}",
-            body
+            "retraction tombstone must stay visible in GET /v1/records: {body}"
         );
         Ok(())
     }
@@ -18381,10 +18377,10 @@ mod tests {
             } = record
             {
                 *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-                *record_text = Some(text.to_owned());
-                *agent_id = Some("agent-1".to_owned());
-                *session_id = Some("sess-forget-revive".to_owned());
-                *record_observed_at = Some(observed_at.to_owned());
+                *record_text = Some(text.to_owned().into());
+                *agent_id = Some("agent-1".into());
+                *session_id = Some("sess-forget-revive".into());
+                *record_observed_at = Some(observed_at.to_owned().into());
             }
             record
         };
@@ -18460,8 +18456,7 @@ mod tests {
                 .filter(|id| **id == obs_id.as_str())
                 .count(),
             1,
-            "revived record must appear exactly once in GET /v1/records: {}",
-            body
+            "revived record must appear exactly once in GET /v1/records: {body}"
         );
         let serialized = body.to_string();
         assert!(
@@ -18474,14 +18469,12 @@ mod tests {
         );
         assert!(
             returned_ids.contains(&event.retraction_id.as_str()),
-            "retraction event must stay visible in GET /v1/records: {}",
-            body
+            "retraction event must stay visible in GET /v1/records: {body}"
         );
         assert!(
             !returned_ids.contains(&event.tombstone_id.as_str()),
             "stale retraction tombstone must not be re-served (consumers would \
-             re-suppress the revived record): {}",
-            body
+             re-suppress the revived record): {body}"
         );
         Ok(())
     }
@@ -19533,10 +19526,10 @@ mod tests {
         } = observation
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("the parser silently skips empty input".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-331".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *text = Some("the parser silently skips empty input".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-331".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
         }
         let mut raw_sink =
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
@@ -19922,7 +19915,7 @@ mod tests {
                     name: Some(name),
                     temporal: Some(temporal),
                     ..
-                } if name == "keep" => Some((id.as_str(), temporal)),
+                } if name == "keep" => Some((id.as_str(), &**temporal)),
                 _ => None,
             })
             .collect();
@@ -20081,12 +20074,10 @@ mod tests {
                 *evidence_links = Some(vec![link.clone()]);
             }
         });
-        let (_temp, sink) = empty_daemon_sink()?;
-        {
-            let mut sink = sink.write().map_err(|_| anyhow!("poisoned"))?;
-            assert!(ingest_records(&[target], &mut *sink).is_success());
-        }
-        let sink = sink.read().map_err(|_| anyhow!("poisoned"))?;
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let mut sink =
+            EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
+        assert!(ingest_records(&[target], &mut sink).is_success());
         assert!(!needs_store_records(&citing, &sink));
         let store = StoreRecordsOnce::new(&sink, None);
         let (cited, commit) = resolve_evidence_target(&link, &sink, &[], &store)
@@ -20460,7 +20451,7 @@ mod tests {
             }),
             ("agent_id", |node| {
                 if let GraphRecord::Node { agent_id, .. } = node {
-                    *agent_id = Some(String::new());
+                    *agent_id = Some(String::new().into());
                 }
             }),
             ("transaction_time", |node| {
@@ -20476,7 +20467,7 @@ mod tests {
                     transaction_time, ..
                 } = node
                 {
-                    *transaction_time = Some("not-a-timestamp".to_owned());
+                    *transaction_time = Some("not-a-timestamp".into());
                 }
             }),
             ("valid_time", |node| {

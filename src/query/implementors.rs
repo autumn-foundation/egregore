@@ -255,7 +255,7 @@ pub fn symbols_as_of_valid_time_per_symbol<'records>(
 fn pick_as_of_snapshot<'r>(
     candidates: &[(&'r GraphRecord, DateTime<chrono::FixedOffset>)],
 ) -> Option<&'r GraphRecord> {
-    const fn temporal_of(r: &GraphRecord) -> Option<&TemporalMetadata> {
+    fn temporal_of(r: &GraphRecord) -> Option<&TemporalMetadata> {
         match r {
             GraphRecord::Node {
                 temporal: Some(t), ..

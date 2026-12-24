@@ -683,10 +683,10 @@ mod embedded {
             ..
         } = &mut node
         {
-            *source_handle = Some(repo_id.to_owned());
-            *agent_id = Some("op-1".to_owned());
-            *text = Some("offboarded customer repository".to_owned());
-            *transaction_time = Some(TX.to_owned());
+            *source_handle = Some(repo_id.to_owned().into());
+            *agent_id = Some("op-1".into());
+            *text = Some("offboarded customer repository".into());
+            *transaction_time = Some(TX.to_owned().into());
             *valid_time = Some(TX.to_owned());
             *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         }

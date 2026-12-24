@@ -79,7 +79,7 @@ fn seed() -> Fixture {
     } = agent
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
+        *aid = Some("agent_1".into());
     }
 
     let session_id = agent_memory_stable_id(&["node", "agent_session", "agent_1", "sess_1"]);
@@ -98,7 +98,7 @@ fn seed() -> Fixture {
     } = session
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some("sess_1".to_owned());
+        *sid = Some("sess_1".into());
     }
 
     // ── Code handles ────────────────────────────────────────────────────────
@@ -140,7 +140,7 @@ fn seed() -> Fixture {
         ..
     } = task
     {
-        *title = Some("Expose memory evidence audit".to_owned());
+        *title = Some("Expose memory evidence audit".into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
 
@@ -160,8 +160,8 @@ fn seed() -> Fixture {
         ..
     } = ac
     {
-        *status = Some("verified".to_owned());
-        *parent_task_id = Some(task_id.clone());
+        *status = Some("verified".into());
+        *parent_task_id = Some(task_id.clone().into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
 
@@ -183,8 +183,8 @@ fn seed() -> Fixture {
     } = ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("command_run".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("command_run".into());
     }
 
     // ── Protected command evidence (raw stdout must not leak) ───────────────
@@ -211,8 +211,8 @@ fn seed() -> Fixture {
             hash: "blake3:stdouthash".to_owned(),
             bytes: 4096,
         }));
-        *evidence_quality = Some("verbatim".to_owned());
-        *source_artifact_path = Some("ci/test.sh".to_owned());
+        *evidence_quality = Some("verbatim".into());
+        *source_artifact_path = Some("ci/test.sh".into());
     }
 
     // ── Protected patch artifact (raw patch bytes must not leak) ────────────
@@ -234,8 +234,8 @@ fn seed() -> Fixture {
     } = patch_artifact
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *patch_status = Some("valid".to_owned());
-        *patch_bytes_hash = Some("blake3:patchhash".to_owned());
+        *patch_status = Some("valid".into());
+        *patch_bytes_hash = Some("blake3:patchhash".into());
         *patch_handle = Some(Box::new(aletheia_egregore::ir::PatchHandle {
             path: "protected/patch_64.patch".to_owned(),
             inline: Some(RAW_PATCH_SENTINEL.to_owned()),
@@ -273,20 +273,20 @@ fn seed() -> Fixture {
         ..
     } = claim
     {
-        *text = Some(format!(
-            "Refactored foo; {RAW_CLAIM_TEXT_SENTINEL} <REDACTED:secret:abcd1234>"
-        ));
-        *aid = Some("agent_1".to_owned());
-        *agent_kind = Some("claude-code".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-03T12:00:00Z".to_owned());
-        *ingested_at = Some("2026-06-03T12:00:01Z".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *source_handle = Some("src/lib.rs:sha256:deadbeef".to_owned());
-        *sap = Some(source_artifact_path.clone());
-        *source_artifact_hash = Some("blake3:trajhash1".to_owned());
+        *text = Some(
+            format!("Refactored foo; {RAW_CLAIM_TEXT_SENTINEL} <REDACTED:secret:abcd1234>").into(),
+        );
+        *aid = Some("agent_1".into());
+        *agent_kind = Some("claude-code".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-06-03T12:00:00Z".into());
+        *ingested_at = Some("2026-06-03T12:00:01Z".into());
+        *confidence = Some("0.9".into());
+        *source_handle = Some("src/lib.rs:sha256:deadbeef".into());
+        *sap = Some(source_artifact_path.clone().into());
+        *source_artifact_hash = Some("blake3:trajhash1".into());
         *redaction_policy_version = Some("1".to_owned());
-        *superseded_by = Some(decision_id.clone());
+        *superseded_by = Some(decision_id.clone().into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![
             link(&file_id, "codegraph", "OBSERVES"),
@@ -322,12 +322,12 @@ fn seed() -> Fixture {
         ..
     } = contra
     {
-        *text = Some("foo refactor introduced a regression".to_owned());
-        *aid = Some("agent_2".to_owned());
-        *sid = Some("sess_2".to_owned());
-        *observed_at = Some("2026-06-04T09:00:00Z".to_owned());
-        *confidence = Some("0.6".to_owned());
-        *source_handle = Some("trajectories/run-2.traj".to_owned());
+        *text = Some("foo refactor introduced a regression".into());
+        *aid = Some("agent_2".into());
+        *sid = Some("sess_2".into());
+        *observed_at = Some("2026-06-04T09:00:00Z".into());
+        *confidence = Some("0.6".into());
+        *source_handle = Some("trajectories/run-2.traj".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         // Only cites code — no verification backing, so it is UNVERIFIED.
         *evidence_links = Some(vec![link(&file_id, "codegraph", "OBSERVES")]);
@@ -353,11 +353,11 @@ fn seed() -> Fixture {
         ..
     } = decision
     {
-        *aid = Some("agent_1".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-05T09:00:00Z".to_owned());
-        *confidence = Some("0.95".to_owned());
-        *source_handle = Some("trajectories/run-3.traj".to_owned());
+        *aid = Some("agent_1".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-06-05T09:00:00Z".into());
+        *confidence = Some("0.95".into());
+        *source_handle = Some("trajectories/run-3.traj".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![link(&ver_id, "verification", "VALIDATED_BY")]);
     }
@@ -724,9 +724,9 @@ fn audit_denormalized_contradicts_link_routes_to_contradicting() {
         ..
     } = claim
     {
-        *aid = Some("a".to_owned());
-        *sid = Some("s".to_owned());
-        *source_handle = Some("trajectories/run.traj".to_owned());
+        *aid = Some("a".into());
+        *sid = Some("s".into());
+        *source_handle = Some("trajectories/run.traj".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         // The contradiction exists ONLY as a denormalized evidence link.
         *evidence_links = Some(vec![link(&contra_id, "agent_memory", "CONTRADICTS")]);
@@ -748,9 +748,9 @@ fn audit_denormalized_contradicts_link_routes_to_contradicting() {
         ..
     } = contra
     {
-        *aid = Some("b".to_owned());
-        *sid = Some("s2".to_owned());
-        *source_handle = Some("trajectories/run2.traj".to_owned());
+        *aid = Some("b".into());
+        *sid = Some("s2".into());
+        *source_handle = Some("trajectories/run2.traj".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
     }
 
@@ -791,7 +791,7 @@ fn audit_session_scope_resolves_by_session_id_field() {
         ..
     } = session
     {
-        *sid = Some("real-key".to_owned());
+        *sid = Some("real-key".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
     }
 
@@ -811,9 +811,9 @@ fn audit_session_scope_resolves_by_session_id_field() {
         ..
     } = claim
     {
-        *aid = Some("a".to_owned());
-        *sid = Some("real-key".to_owned());
-        *source_handle = Some("trajectories/run.traj".to_owned());
+        *aid = Some("a".into());
+        *sid = Some("real-key".into());
+        *source_handle = Some("trajectories/run.traj".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
     }
 
@@ -845,9 +845,9 @@ fn audit_stale_when_node_and_tombstone_both_present() {
         ..
     } = claim
     {
-        *aid = Some("a".to_owned());
-        *sid = Some("s".to_owned());
-        *source_handle = Some("trajectories/run.traj".to_owned());
+        *aid = Some("a".into());
+        *sid = Some("s".into());
+        *source_handle = Some("trajectories/run.traj".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![link(
             &stable_id(&["node", "File", "src/lib.rs"]),
@@ -913,9 +913,9 @@ fn mk_obs(id: &str, source_handle: &str, links: Vec<EvidenceLink>) -> GraphRecor
         ..
     } = n
     {
-        *a = Some("a".to_owned());
-        *s = Some("s".to_owned());
-        *sh = Some(source_handle.to_owned());
+        *a = Some("a".into());
+        *s = Some("s".into());
+        *sh = Some(source_handle.to_owned().into());
         *sv = AGENT_MEMORY_SCHEMA_VERSION;
         if !links.is_empty() {
             *el = Some(links);
@@ -936,7 +936,7 @@ fn audit_reads_superseded_by_without_evidence_links() {
         ..
     } = claim
     {
-        *superseded_by = Some(decision_id.clone());
+        *superseded_by = Some(decision_id.clone().into());
     }
     let decision = agent_node(&decision_id, NodeKind::Decision, None);
 
@@ -1000,7 +1000,7 @@ fn audit_verified_only_requires_backing_relation() {
     } = ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
+        *status = Some("pass".into());
     }
     let contradicts = GraphRecord::edge(
         EdgeLabel::Contradicts,
@@ -1055,7 +1055,7 @@ fn audit_tombstoned_evidence_target_is_stale() {
     } = ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
+        *status = Some("pass".into());
     }
     let tombstone = GraphRecord::Tombstone {
         id: stable_id(&["tombstone", &ver_id]),
@@ -1149,7 +1149,7 @@ fn audit_direct_relates_to_edge_is_surfaced() {
     } = ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
+        *status = Some("pass".into());
     }
     let edge = GraphRecord::edge(
         EdgeLabel::RelatesTo,
@@ -1257,7 +1257,7 @@ fn audit_tombstoned_scope_handle_is_stale() {
         ..
     } = session
     {
-        *sid = Some("k".to_owned());
+        *sid = Some("k".into());
     }
     let mut claim = mk_obs(&claim_id, "run.traj", vec![]);
     if let GraphRecord::Node {
@@ -1265,7 +1265,7 @@ fn audit_tombstoned_scope_handle_is_stale() {
         ..
     } = claim
     {
-        *sid = Some("k".to_owned());
+        *sid = Some("k".into());
     }
     let tombstone = GraphRecord::Tombstone {
         id: stable_id(&["tombstone", &session_node]),
@@ -1418,8 +1418,8 @@ fn dependency_declaration_evidence_lands_in_related_code_handles() {
     } = &mut claim
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent_1".to_owned());
-        *text = Some("we already depend on serde".to_owned());
+        *agent_id = Some("agent_1".into());
+        *text = Some("we already depend on serde".into());
         *evidence_links = Some(vec![link(&dep_id, "codegraph", "MENTIONS_SYMBOL")]);
     }
 

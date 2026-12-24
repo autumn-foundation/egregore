@@ -1811,7 +1811,7 @@ fn one_record_of_each_kind() -> Vec<GraphRecord> {
             )
             .with_temporal(t.clone());
             if let GraphRecord::Node { domain: slot, .. } = &mut node {
-                *slot = domain.map(str::to_owned);
+                *slot = domain.map(str::to_owned).map(Into::into);
             }
             records.push(node.clone().with_history_delta(marker(None, &[])));
             records.push(node.with_history_delta(marker(Some("b\"ase"), &["x", "y\\z"])));

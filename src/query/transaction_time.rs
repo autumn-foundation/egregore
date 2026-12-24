@@ -118,7 +118,7 @@ fn node_valid_time(record: &GraphRecord) -> Option<&str> {
 
 /// Returns the Git commit SHA of a history-replay (temporal) record.
 #[must_use]
-const fn node_git_commit(record: &GraphRecord) -> Option<&str> {
+fn node_git_commit(record: &GraphRecord) -> Option<&str> {
     if let GraphRecord::Node {
         temporal: Some(t), ..
     } = record

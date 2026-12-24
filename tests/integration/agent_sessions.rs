@@ -253,8 +253,8 @@ fn agent(builder: &mut Builder, label: &str, agent_id_value: &str) -> String {
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(agent_id_value.to_owned());
-        *agent_kind = Some("claude-code".to_owned());
+        *agent_id = Some(agent_id_value.to_owned().into());
+        *agent_kind = Some("claude-code".into());
     }
     builder.push(record);
     builder.label(label, &id);
@@ -285,13 +285,15 @@ fn memory_node(
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = agent_id_value.map(str::to_owned);
-        *agent_kind = agent_id_value.map(|_| "claude-code".to_owned());
-        *session_id = session_id_value.map(str::to_owned);
-        *observed_at = observed.map(str::to_owned);
-        *ingested_at = observed.map(str::to_owned);
-        *confidence = Some("1.0".to_owned());
-        *text = text_value.map(str::to_owned);
+        *agent_id = agent_id_value.map(str::to_owned).map(Into::into);
+        *agent_kind = agent_id_value
+            .map(|_| "claude-code".to_owned())
+            .map(Into::into);
+        *session_id = session_id_value.map(str::to_owned).map(Into::into);
+        *observed_at = observed.map(str::to_owned).map(Into::into);
+        *ingested_at = observed.map(str::to_owned).map(Into::into);
+        *confidence = Some("1.0".into());
+        *text = text_value.map(str::to_owned).map(Into::into);
     }
     record
 }
@@ -413,11 +415,11 @@ fn task(
     } = &mut record
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *domain = Some("project".to_owned());
-        *entity_id = Some(id.clone());
-        *title = Some(title_text.to_owned());
-        *status = Some(status_value.to_owned());
-        *source_kind = Some("local_task".to_owned());
+        *domain = Some("project".into());
+        *entity_id = Some(id.clone().into());
+        *title = Some(title_text.to_owned().into());
+        *status = Some(status_value.to_owned().into());
+        *source_kind = Some("local_task".into());
         *valid_time = Some("2026-03-01T00:00:00Z".to_owned());
     }
     builder.push(record);
@@ -587,9 +589,9 @@ fn seed_scope_into(builder: &mut Builder) {
     } = &mut command_run
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("command_run".to_owned());
-        *executed_at = Some("2026-03-01T10:06:00Z".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("command_run".into());
+        *executed_at = Some("2026-03-01T10:06:00Z".into());
         *stdout_handle = Some(Box::new(OutputHandle {
             inline: Some(RAW_STDOUT.to_owned()),
             hash: "blake3:stdouthash".to_owned(),
@@ -618,8 +620,8 @@ fn seed_scope_into(builder: &mut Builder) {
     } = &mut patch
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("applied".to_owned());
-        *patch_bytes_hash = Some("blake3:patchhash".to_owned());
+        *patch_status = Some("applied".into());
+        *patch_bytes_hash = Some("blake3:patchhash".into());
         *patch_handle = Some(Box::new(PatchHandle {
             path: "protected/patch-1.patch".to_owned(),
             inline: Some(RAW_PATCH.to_owned()),

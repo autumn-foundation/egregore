@@ -267,7 +267,7 @@ mod tests {
 
     fn with_author(mut r: GraphRecord, login: &str) -> GraphRecord {
         if let GraphRecord::Node { author, .. } = &mut r {
-            *author = Some(login.to_owned());
+            *author = Some(login.to_owned().into());
         }
         r
     }
@@ -277,7 +277,7 @@ mod tests {
             review_commit_sha, ..
         } = &mut r
         {
-            *review_commit_sha = Some(sha.to_owned());
+            *review_commit_sha = Some(sha.to_owned().into());
         }
         r
     }
@@ -287,7 +287,7 @@ mod tests {
             system_native_id, ..
         } = &mut r
         {
-            *system_native_id = Some(s.to_owned());
+            *system_native_id = Some(s.to_owned().into());
         }
         r
     }
@@ -303,7 +303,7 @@ mod tests {
         match pr {
             GraphRecord::Node {
                 head_sha: Some(h), ..
-            } => h.clone(),
+            } => h.clone().into(),
             _ => panic!("pr has no head_sha"),
         }
     }

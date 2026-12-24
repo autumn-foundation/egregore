@@ -73,10 +73,10 @@ fn observation(seed: &str, summary: &str) -> GraphRecord {
         ..
     } = &mut obs
     {
-        *agent_id = Some("agent:trust_test".to_owned());
-        *session_id = Some("session:trust_test".to_owned());
-        *observed_at = Some("2026-03-01T12:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:trust_test".into());
+        *session_id = Some("session:trust_test".into());
+        *observed_at = Some("2026-03-01T12:00:00Z".into());
+        *confidence = Some("0.9".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
     }
     obs
@@ -100,9 +100,9 @@ fn test_run(seed: &str, run_status: &str) -> GraphRecord {
     } = &mut run
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some(run_status.to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *executed_at = Some("2026-03-01T12:30:00Z".to_owned());
+        *status = Some(run_status.to_owned().into());
+        *verification_kind = Some("test_run".into());
+        *executed_at = Some("2026-03-01T12:30:00Z".into());
     }
     run
 }
@@ -247,7 +247,7 @@ fn fixture_trust_graph() -> TrustFixture {
         ..
     } = &mut task
     {
-        *title = Some("Harden trusted_function".to_owned());
+        *title = Some("Harden trusted_function".into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
     link(&mut task, "MENTIONS_SYMBOL", &symbol_id, "codegraph");
@@ -695,7 +695,7 @@ fn agent_minted_command_evidence_does_not_confer_agent_verified_end_to_end() {
     } = &mut self_signed
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
+        *status = Some("pass".into());
         *exit_code = Some(0);
     }
     let self_signed_id = self_signed.id().to_owned();

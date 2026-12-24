@@ -667,7 +667,7 @@ fn stamp_mcp_producer(outcome: &mut crate::evidence::EvidenceWriteOutcome, obser
         match record {
             GraphRecord::Node { producer: p, .. }
             | GraphRecord::Edge { producer: p, .. }
-            | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone()),
+            | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone().into()),
         }
     }
 }

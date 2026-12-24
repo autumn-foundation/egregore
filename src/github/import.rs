@@ -662,13 +662,13 @@ fn handoff_record(source_repo: &str, transaction_time: &str, emitted: usize) -> 
     } = &mut rec
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *domain = Some(records::DOMAIN.to_owned());
-        *entity_id = Some(id);
+        *domain = Some(records::DOMAIN.to_owned().into());
+        *entity_id = Some(id.into());
         *valid_time = Some(transaction_time.to_owned());
         *valid_time_source = Some("github_updated_at".to_owned());
-        *tt = Some(transaction_time.to_owned());
-        *importer_id = Some(records::IMPORTER_ID.to_owned());
-        *importer_version = Some(records::IMPORTER_VERSION.to_owned());
+        *tt = Some(transaction_time.to_owned().into());
+        *importer_id = Some(records::IMPORTER_ID.to_owned().into());
+        *importer_version = Some(records::IMPORTER_VERSION.to_owned().into());
         *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
     }
     rec

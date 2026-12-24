@@ -1203,12 +1203,12 @@ fn authored_observation(
     } = obs
     {
         *sv = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some(agent_id.to_owned());
-        *ak = Some("claude-code".to_owned());
-        *sid = Some(session_id.to_owned());
-        *oa = Some("2026-06-03T12:00:00Z".to_owned());
-        *ia = Some("2026-06-03T12:00:01Z".to_owned());
-        *sh = Some(format!("trajectories/{session_id}.traj"));
+        *aid = Some(agent_id.to_owned().into());
+        *ak = Some("claude-code".into());
+        *sid = Some(session_id.to_owned().into());
+        *oa = Some("2026-06-03T12:00:00Z".into());
+        *ia = Some("2026-06-03T12:00:01Z".into());
+        *sh = Some(format!("trajectories/{session_id}.traj").into());
         *el = Some(vec![EvidenceLink {
             target_record_id: Some(target_symbol_id.to_owned()),
             target_domain: "codegraph".to_owned(),

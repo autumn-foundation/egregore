@@ -218,7 +218,7 @@ fn with_task(mut records: Vec<GraphRecord>) -> (Vec<GraphRecord>, String) {
     } = task
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *title = Some("Implement thing".to_owned());
+        *title = Some("Implement thing".into());
     }
     records.push(task);
     (records, task_id)

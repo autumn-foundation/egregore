@@ -68,12 +68,12 @@ mod embedded {
         } = &mut node
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *node_text = Some(text.to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-156".to_owned());
-            *observed_at = Some("2026-09-01T00:00:00Z".to_owned());
-            *source_handle = Some("session-sess-156.jsonl".to_owned());
-            *transaction_time = Some("2026-09-01T00:00:00Z".to_owned());
+            *node_text = Some(text.to_owned().into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-156".into());
+            *observed_at = Some("2026-09-01T00:00:00Z".into());
+            *source_handle = Some("session-sess-156.jsonl".into());
+            *transaction_time = Some("2026-09-01T00:00:00Z".into());
             *valid_time = Some("2026-09-01T00:00:00Z".to_owned());
             *valid_time_source = Some("inferred_from_transaction_time".to_owned());
             *evidence_links = Some(links);
@@ -101,11 +101,11 @@ mod embedded {
         } = &mut node
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *node_text = Some(text.to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *failure_kind = Some("timeout".to_owned());
-            *transaction_time = Some("2026-09-01T00:00:00Z".to_owned());
-            *source_handle = Some("session-sess-156.jsonl".to_owned());
+            *node_text = Some(text.to_owned().into());
+            *agent_id = Some("agent-1".into());
+            *failure_kind = Some("timeout".into());
+            *transaction_time = Some("2026-09-01T00:00:00Z".into());
+            *source_handle = Some("session-sess-156.jsonl".into());
         }
         node
     }

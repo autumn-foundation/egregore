@@ -760,7 +760,7 @@ fn records_equal_ignoring_producer(a: &GraphRecord, b: &GraphRecord) -> bool {
 
 /// Valid-time of a code-graph node version: `temporal.valid_time` when
 /// present, else the node-level `valid_time` (current-tree `scan`/`refresh`).
-const fn version_valid(record: &GraphRecord) -> Option<&str> {
+fn version_valid(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
             temporal: Some(t), ..
@@ -1395,7 +1395,7 @@ pub fn verification_freshness(
         let anchor = record_anchor(record, &index.commit_valid_time);
         let reported_kind = verification_kind
             .clone()
-            .unwrap_or_else(|| kind.as_str().to_owned());
+            .unwrap_or_else(|| kind.as_str().to_owned().into());
 
         if let Some(citations) = citations_by_source.get(id.as_str()) {
             for (relation, target_id) in citations {
@@ -1403,8 +1403,8 @@ pub fn verification_freshness(
                     classify_citation(&index, anchor.as_ref(), relation, target_id);
                 entries.push(VerificationFreshnessEntry {
                     verification_record_id: id.clone(),
-                    verification_kind: reported_kind.clone(),
-                    status: status.clone(),
+                    verification_kind: reported_kind.clone().into(),
+                    status: status.clone().map(Into::into),
                     freshness_lead: verdict.is_stale().then_some(FRESHNESS_LEAD),
                     verdict,
                     anchor: anchor.clone().unwrap_or_default(),
@@ -1485,8 +1485,8 @@ pub fn verification_freshness(
             };
             entries.push(VerificationFreshnessEntry {
                 verification_record_id: id.clone(),
-                verification_kind: reported_kind.clone(),
-                status: status.clone(),
+                verification_kind: reported_kind.clone().into(),
+                status: status.clone().map(Into::into),
                 freshness_lead: verdict.is_stale().then_some(FRESHNESS_LEAD),
                 verdict,
                 anchor: anchor.clone().unwrap_or_default(),

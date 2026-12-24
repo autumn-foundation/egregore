@@ -215,7 +215,7 @@ fn vector(
             text: format!("symbol {name}"),
             repo_relative_path: Some("src/lib.rs".to_owned()),
             name: Some(name.to_owned()),
-            temporal: Some(temporal(commit, valid_time)),
+            temporal: Some(temporal(commit, valid_time).into()),
         },
         vector: values,
     }

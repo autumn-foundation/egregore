@@ -653,7 +653,7 @@ mod tests {
             transaction_time, ..
         } = &mut bad
         {
-            *transaction_time = Some("not-a-time".to_owned());
+            *transaction_time = Some("not-a-time".into());
         }
         let records = vec![node("good", NodeKind::Symbol, T2), bad];
         let result = transaction_delta(&records, T0, &[], None, 500).expect("valid request");

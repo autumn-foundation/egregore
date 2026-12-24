@@ -1426,14 +1426,17 @@ mod tests {
         // in the code domain: both must survive.
         let mut history_version = gone_symbol.clone();
         if let GraphRecord::Node { temporal, .. } = &mut history_version {
-            *temporal = Some(TemporalMetadata {
-                git_commit: "c".repeat(40),
-                git_parent_commits: Vec::new(),
-                valid_time: "2026-01-01T00:00:00Z".to_owned(),
-                author_time: None,
-                observed_at: "2026-01-01T00:00:00Z".to_owned(),
-                valid_time_source: None,
-            });
+            *temporal = Some(
+                TemporalMetadata {
+                    git_commit: "c".repeat(40),
+                    git_parent_commits: Vec::new(),
+                    valid_time: "2026-01-01T00:00:00Z".to_owned(),
+                    author_time: None,
+                    observed_at: "2026-01-01T00:00:00Z".to_owned(),
+                    valid_time_source: None,
+                }
+                .into(),
+            );
         }
         let mut foreign_producer = gone_symbol.clone();
         if let GraphRecord::Node {

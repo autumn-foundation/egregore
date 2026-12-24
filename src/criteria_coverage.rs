@@ -867,8 +867,8 @@ pub fn run_criteria_coverage(
         // dropped: an absent status is not "no version", it is a version whose
         // status is unknown. Discarding it would let a task with one
         // `closed_completed` version and one status-less version look unanimous.
-        let deciding_statuses_of = |parent: &str| -> Vec<Option<&String>> {
-            let versions: Vec<(Option<&str>, Option<&String>)> = node_versions
+        let deciding_statuses_of = |parent: &str| -> Vec<Option<&str>> {
+            let versions: Vec<(Option<&str>, Option<&str>)> = node_versions
                 .get(parent)
                 .into_iter()
                 .flatten()
@@ -878,7 +878,7 @@ pub fn run_criteria_coverage(
                         status,
                         transaction_time,
                         ..
-                    } => Some((transaction_time.as_deref(), status.as_ref())),
+                    } => Some((transaction_time.as_deref(), status.as_deref())),
                     _ => None,
                 })
                 .collect();
@@ -909,7 +909,7 @@ pub fn run_criteria_coverage(
         // would make `open` and ` OPEN ` equivalent to the gate but DIFFERENT to
         // the ambiguity check — a false `parent_task_status_ambiguous` claiming
         // versions record different states when they record the same one.
-        let normalized = |status: Option<&String>| -> Option<String> {
+        let normalized = |status: Option<&str>| -> Option<String> {
             status.map(|s| s.trim().to_ascii_lowercase())
         };
         let is_done = |status: &str| {
@@ -918,7 +918,7 @@ pub fn run_criteria_coverage(
         let has_done_version = |parent: &str| {
             deciding_statuses_of(parent)
                 .iter()
-                .any(|status| status.is_some_and(|s| is_done(s)))
+                .any(|status| status.is_some_and(&is_done))
         };
         // Version ambiguity is evaluated over EVERY candidate parent, matching
         // exactly the set the gate reads. Checking only the displayed parent
@@ -978,12 +978,12 @@ pub fn run_criteria_coverage(
             // store actually says rather than a rewritten form.
             let distinct: BTreeSet<Option<String>> =
                 deciding.iter().copied().map(normalized).collect();
-            let recorded: BTreeSet<&String> = deciding.iter().copied().flatten().collect();
+            let recorded: BTreeSet<&str> = deciding.iter().copied().flatten().collect();
             recorded
                 .iter()
                 .find(|s| is_done(s))
                 .or_else(|| (distinct.len() == 1).then(|| recorded.first()).flatten())
-                .map(|s| (*s).clone())
+                .copied()
         });
         // Resolution is evaluated across EVERY candidate, not just the displayed
         // one. Selecting the deciding parent first would let a live edge target
@@ -1045,7 +1045,7 @@ pub fn run_criteria_coverage(
         rows.push(CriterionRowJson {
             record_id: handle_field(id),
             parent_task_id: resolved_parent.map(handle_field),
-            parent_task_status: parent_task_status.as_deref().map(bounded_field),
+            parent_task_status: parent_task_status.map(bounded_field),
             criterion_status: status.as_deref().map(bounded_field),
             ordinal: *ordinal,
             bucket: bucket.as_wire().to_owned(),
@@ -1296,9 +1296,9 @@ mod tests {
             status: s, title, ..
         } = &mut r
         {
-            *s = Some(status.to_owned());
+            *s = Some(status.to_owned().into());
             // A secret title that must never escape into the report.
-            *title = Some("SECRET-TASK-TITLE".to_owned());
+            *title = Some("SECRET-TASK-TITLE".into());
         }
         r
     }
@@ -1312,7 +1312,7 @@ mod tests {
             ..
         } = &mut r
         {
-            *tt = Some(transaction_time.to_owned());
+            *tt = Some(transaction_time.to_owned().into());
         }
         r
     }
@@ -1335,11 +1335,11 @@ mod tests {
             ..
         } = &mut r
         {
-            *parent_task_id = Some(parent.to_owned());
+            *parent_task_id = Some(parent.to_owned().into());
             *o = Some(ordinal);
-            *s = Some(status.to_owned());
+            *s = Some(status.to_owned().into());
             // Verbatim falsifiable claim: must never escape into the report.
-            *text = Some("SECRET-CRITERION-TEXT".to_owned());
+            *text = Some("SECRET-CRITERION-TEXT".into());
         }
         r
     }
@@ -1350,7 +1350,7 @@ mod tests {
             ..
         } = &mut r
         {
-            *verification_link_id = Some(target.to_owned());
+            *verification_link_id = Some(target.to_owned().into());
         }
         r
     }
@@ -1372,13 +1372,13 @@ mod tests {
             ..
         } = &mut r
         {
-            *s = status.map(ToOwned::to_owned);
+            *s = status.map(ToOwned::to_owned).map(Into::into);
             *exit_code = code;
-            *text = Some("SECRET-COMMAND-OUTPUT".to_owned());
+            *text = Some("SECRET-COMMAND-OUTPUT".into());
             // Every real writer populates an evidence handle; the write path
             // refuses a verification record without one.
-            *source_artifact_path = Some("tests/run.sh".to_owned());
-            *source_artifact_hash = Some("blake3:fixture".to_owned());
+            *source_artifact_path = Some("tests/run.sh".into());
+            *source_artifact_hash = Some("blake3:fixture".into());
         }
         r
     }
@@ -1415,7 +1415,7 @@ mod tests {
             status, exit_code, ..
         } = &mut r
         {
-            *status = Some("pass".to_owned());
+            *status = Some("pass".into());
             *exit_code = Some(0);
         }
         r
@@ -2061,13 +2061,16 @@ mod tests {
     fn the_closing_records_producer_is_disclosed() {
         let mut passing = verification(VER_PASS_1, NodeKind::TestRun, Some("pass"), None);
         if let GraphRecord::Node { producer, .. } = &mut passing {
-            *producer = Some(crate::ir::Producer {
-                egregore_version: "0.0.0".to_owned(),
-                egregore_git: None,
-                producer_kind: crate::ir::ProducerKind::ClaudeCodeImporter,
-                producer_components: std::collections::BTreeMap::new(),
-                producer_started_at: "2026-01-01T00:00:00Z".to_owned(),
-            });
+            *producer = Some(
+                crate::ir::Producer {
+                    egregore_version: "0.0.0".to_owned(),
+                    egregore_git: None,
+                    producer_kind: crate::ir::ProducerKind::ClaudeCodeImporter,
+                    producer_components: std::collections::BTreeMap::new(),
+                    producer_started_at: "2026-01-01T00:00:00Z".to_owned(),
+                }
+                .into(),
+            );
         }
         let records = vec![
             task(TASK_DONE, "closed_completed"),
@@ -2104,12 +2107,12 @@ mod tests {
             ..
         } = &mut evil
         {
-            *status = Some(hostile.clone());
-            *verification_kind = Some(hostile.clone());
+            *status = Some(hostile.clone().into());
+            *verification_kind = Some(hostile.clone().into());
         }
         let mut crit = criterion(AC_P1, TASK_DONE, 0, &hostile);
         if let GraphRecord::Node { source_handle, .. } = &mut crit {
-            *source_handle = Some("handle\nforged: line".to_owned());
+            *source_handle = Some("handle\nforged: line".into());
         }
         let records = vec![
             task(TASK_DONE, &hostile),
@@ -2523,7 +2526,7 @@ mod tests {
             transaction_time, ..
         } = &mut garbled
         {
-            *transaction_time = Some("not-a-timestamp".to_owned());
+            *transaction_time = Some("not-a-timestamp".into());
         }
         let bad = vec![
             task_at(TASK_DONE, "closed_completed", "2026-01-01T00:00:00Z"),

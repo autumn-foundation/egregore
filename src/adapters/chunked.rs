@@ -909,7 +909,7 @@ mod tests {
                 target_span: None,
                 target_git_commit: None,
             }]);
-            *text = Some("seen".to_owned());
+            *text = Some("seen".into());
             *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
         }
         graph.push(observation);

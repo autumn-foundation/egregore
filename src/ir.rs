@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use std::{cell::RefCell, sync::Weak, thread::LocalKey};
+
+use crate::{
+    error::Result,
+    shared_value::{Repeated, Shared},
+    thin_text::ThinText,
+};
 
 /// Current schema version for code-graph records.
 ///
@@ -229,6 +235,13 @@ pub struct Producer {
     pub producer_started_at: String,
 }
 
+impl Repeated for Producer {
+    fn last_decoded() -> &'static LocalKey<RefCell<Weak<Self>>> {
+        thread_local!(static LAST: RefCell<Weak<Producer>> = const { RefCell::new(Weak::new()) });
+        &LAST
+    }
+}
+
 /// Complete in-memory graph emitted by a scan.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
@@ -302,6 +315,7 @@ impl Graph {
     /// `docs/schema/producer-version.md`.
     #[must_use]
     pub fn stamp_producer(self, producer: &Producer) -> Self {
+        let producer = Shared::from(producer.clone());
         Self {
             records: self
                 .records
@@ -1805,7 +1819,7 @@ pub enum GraphRecord {
         /// Absent on all other node kinds. Additive per
         /// `docs/schema/schema-versioning.md §2`; never an identity input.
         #[serde(skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
+        note: Option<ThinText>,
         // ── Body content signature (issue #206) ───────────────────────────────
         /// Compact BLAKE3 handle over the normalized source body of nodes whose
         /// display `summary` is name-only, so a body change with an unchanged
@@ -1916,7 +1930,7 @@ pub enum GraphRecord {
         crate_attribution: Option<CrateAttribution>,
         /// Git and bitemporal provenance for history-backed records.
         #[serde(skip_serializing_if = "Option::is_none")]
-        temporal: Option<TemporalMetadata>,
+        temporal: Option<Shared<TemporalMetadata>>,
         /// Semantic drift details for drift marker nodes.
         #[serde(skip_serializing_if = "Option::is_none")]
         semantic_drift: Option<Box<SemanticDriftMetadata>>,
@@ -1970,49 +1984,49 @@ pub enum GraphRecord {
         // ── Agent-memory provenance fields (absent for code-graph nodes) ─────
         /// Observation body text (Observation nodes).
         #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
+        text: Option<ThinText>,
         /// The decision statement (Decision nodes; issue #191). Additive:
         /// absent on records produced before the IR read it (unknown, never
         /// fabricated).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision_text: Option<String>,
+        decision_text: Option<ThinText>,
         /// Why the agent made the decision (Decision nodes; issue #191).
         /// Additive: absent on records produced before the IR read it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        rationale_summary: Option<String>,
+        rationale_summary: Option<ThinText>,
         /// ID of the record that supersedes this one.
         #[serde(skip_serializing_if = "Option::is_none")]
-        superseded_by: Option<String>,
+        superseded_by: Option<ThinText>,
         /// Stable agent identity (agent-authored nodes).
         #[serde(skip_serializing_if = "Option::is_none")]
-        agent_id: Option<String>,
+        agent_id: Option<ThinText>,
         /// Agent kind enum value (agent-authored nodes).
         #[serde(skip_serializing_if = "Option::is_none")]
-        agent_kind: Option<String>,
+        agent_kind: Option<ThinText>,
         /// Agent session ID (agent-authored nodes).
         #[serde(skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
+        session_id: Option<ThinText>,
         /// Wall-clock time the agent observed the fact (RFC 3339).
         #[serde(skip_serializing_if = "Option::is_none")]
-        observed_at: Option<String>,
+        observed_at: Option<ThinText>,
         /// Transaction time when the daemon committed the record (RFC 3339).
         #[serde(skip_serializing_if = "Option::is_none")]
-        ingested_at: Option<String>,
+        ingested_at: Option<ThinText>,
         /// Extraction confidence `[0.0, 1.0]` (Observation, Decision, Lesson).
         #[serde(skip_serializing_if = "Option::is_none")]
-        confidence: Option<String>,
+        confidence: Option<ThinText>,
         /// Artifact path or hash the record was extracted from.
         #[serde(skip_serializing_if = "Option::is_none")]
-        source_handle: Option<String>,
+        source_handle: Option<ThinText>,
         /// Redaction policy version when any field passed through redaction.
         #[serde(skip_serializing_if = "Option::is_none")]
         redaction_policy_version: Option<String>,
         /// Display name of the Git author (present on Commit nodes).
         #[serde(skip_serializing_if = "Option::is_none")]
-        author_name: Option<String>,
+        author_name: Option<ThinText>,
         /// Email address of the Git author (present on Commit nodes).
         #[serde(skip_serializing_if = "Option::is_none")]
-        author_email: Option<String>,
+        author_email: Option<ThinText>,
         /// RFC 3339 valid time for current-tree (non-history) scan records.
         /// For history-backed records use `temporal.valid_time` instead.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2024,19 +2038,19 @@ pub enum GraphRecord {
         // ── Project-domain fields (docs/schema/project-graph.md) ─────────────
         /// Stable entity ID within the project domain across mutations.
         #[serde(skip_serializing_if = "Option::is_none")]
-        entity_id: Option<String>,
+        entity_id: Option<ThinText>,
         /// Task title.
         #[serde(skip_serializing_if = "Option::is_none")]
-        title: Option<String>,
+        title: Option<ThinText>,
         /// Redacted body handle for task body text.
         #[serde(skip_serializing_if = "Option::is_none")]
         body_handle: Option<Box<OutputHandle>>,
         /// Project task source kind.
         #[serde(skip_serializing_if = "Option::is_none")]
-        source_kind: Option<String>,
+        source_kind: Option<ThinText>,
         /// Record ID of the `ExternalLink` carrying the source-system handle.
         #[serde(skip_serializing_if = "Option::is_none")]
-        source_external_link_id: Option<String>,
+        source_external_link_id: Option<ThinText>,
         /// Opaque assignee identifiers.
         #[serde(skip_serializing_if = "Option::is_none")]
         assignees: Option<Vec<String>>,
@@ -2045,16 +2059,16 @@ pub enum GraphRecord {
         labels: Option<Vec<String>>,
         /// Project priority enum value.
         #[serde(skip_serializing_if = "Option::is_none")]
-        priority: Option<String>,
+        priority: Option<ThinText>,
         /// Owning `Task` record ID for an `AcceptanceCriterion`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        parent_task_id: Option<String>,
+        parent_task_id: Option<ThinText>,
         /// Position within the parent task's AC list.
         #[serde(skip_serializing_if = "Option::is_none")]
         ordinal: Option<u32>,
         /// Optional verification-domain record that closed an AC.
         #[serde(skip_serializing_if = "Option::is_none")]
-        verification_link_id: Option<String>,
+        verification_link_id: Option<ThinText>,
         // ── GitHub PR-promoted fields (issue #333; consumed by #334/#338) ────
         // Optional first-class flat fields promoted from the redacted body blob
         // so queries/joins/citations can reach them. Set only on PR-derived
@@ -2062,74 +2076,74 @@ pub enum GraphRecord {
         // query substrate per `docs/schema/import-github.md` §8; never redacted.
         /// Head (source-branch) commit SHA of a pull request.
         #[serde(skip_serializing_if = "Option::is_none", default)]
-        head_sha: Option<String>,
+        head_sha: Option<ThinText>,
         /// Head (source-branch) ref name of a pull request.
         #[serde(skip_serializing_if = "Option::is_none", default)]
-        head_ref: Option<String>,
+        head_ref: Option<ThinText>,
         /// Base (target-branch) ref name of a pull request.
         #[serde(skip_serializing_if = "Option::is_none", default)]
-        base_ref: Option<String>,
+        base_ref: Option<ThinText>,
         /// Merge commit SHA of a pull request; `Some` only when merged.
         #[serde(skip_serializing_if = "Option::is_none", default)]
-        merge_commit_sha: Option<String>,
+        merge_commit_sha: Option<ThinText>,
         /// Merge timestamp (recorded string form); `Some` means merged.
         #[serde(skip_serializing_if = "Option::is_none", default)]
-        merged_at: Option<String>,
+        merged_at: Option<ThinText>,
         /// Draft flag of a pull request.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         draft: Option<bool>,
         /// External system enum value for `ExternalLink`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        system: Option<String>,
+        system: Option<ThinText>,
         /// Canonical URL or `file://` path for `ExternalLink`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        url: Option<String>,
+        url: Option<ThinText>,
         /// Source-system-native ID for `ExternalLink`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        system_native_id: Option<String>,
+        system_native_id: Option<ThinText>,
         /// VCS remote when applicable.
         #[serde(skip_serializing_if = "Option::is_none")]
-        repository_remote: Option<String>,
+        repository_remote: Option<ThinText>,
         /// RFC3339 timestamp when an importer first saw this external handle.
         #[serde(skip_serializing_if = "Option::is_none")]
-        discovered_at: Option<String>,
+        discovered_at: Option<ThinText>,
         /// RFC3339 store transaction time for project-domain mutations.
         #[serde(skip_serializing_if = "Option::is_none")]
-        transaction_time: Option<String>,
+        transaction_time: Option<ThinText>,
         /// Agent-facing summary.
         summary: String,
         // ── Importer provenance fields (absent for non-imported records) ─────
         /// Domain identifier (`"agent_memory"`, `"codegraph"`).
         #[serde(skip_serializing_if = "Option::is_none")]
-        domain: Option<String>,
+        domain: Option<ThinText>,
         /// Importer identity for trajectory-imported records (e.g. `"traj-importer"`).
         #[serde(skip_serializing_if = "Option::is_none")]
-        importer_id: Option<String>,
+        importer_id: Option<ThinText>,
         /// Importer version string (e.g. `"0.1.0"`).
         #[serde(skip_serializing_if = "Option::is_none")]
-        importer_version: Option<String>,
+        importer_version: Option<ThinText>,
         /// Repo-relative or fixture-relative path to the raw source artifact.
         #[serde(skip_serializing_if = "Option::is_none")]
-        source_artifact_path: Option<String>,
+        source_artifact_path: Option<ThinText>,
         /// BLAKE3 hex hash of the raw source artifact bytes.
         #[serde(skip_serializing_if = "Option::is_none")]
-        source_artifact_hash: Option<String>,
+        source_artifact_hash: Option<ThinText>,
         // ── Record-type-specific fields (M2 trajectory import) ───────────────
         /// Patch validation status for `PatchArtifact` records.
         #[serde(skip_serializing_if = "Option::is_none")]
-        patch_status: Option<String>,
+        patch_status: Option<ThinText>,
         /// Git SHA the patch was authored against, when known.
         #[serde(skip_serializing_if = "Option::is_none")]
-        base_commit: Option<String>,
+        base_commit: Option<ThinText>,
         /// Reason `base_commit` is absent.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unknown_base_reason: Option<String>,
+        unknown_base_reason: Option<ThinText>,
         /// Repo-relative files touched by the patch.
         #[serde(skip_serializing_if = "Option::is_none")]
         target_files: Option<Vec<String>>,
         /// BLAKE3 hash of the raw patch bytes.
         #[serde(skip_serializing_if = "Option::is_none")]
-        patch_bytes_hash: Option<String>,
+        patch_bytes_hash: Option<ThinText>,
         /// Raw patch byte length.
         #[serde(skip_serializing_if = "Option::is_none")]
         patch_bytes_size: Option<u64>,
@@ -2138,40 +2152,40 @@ pub enum GraphRecord {
         patch_handle: Option<Box<PatchHandle>>,
         /// Human-readable validation reason, redacted by policy.
         #[serde(skip_serializing_if = "Option::is_none")]
-        validation_summary: Option<String>,
+        validation_summary: Option<ThinText>,
         /// `AgentSession` record ID that produced this patch.
         #[serde(skip_serializing_if = "Option::is_none")]
-        producer_session_id: Option<String>,
+        producer_session_id: Option<ThinText>,
         /// File edit operation kind.
         #[serde(skip_serializing_if = "Option::is_none")]
-        edit_kind: Option<String>,
+        edit_kind: Option<ThinText>,
         /// BLAKE3 hash before a file edit.
         #[serde(skip_serializing_if = "Option::is_none")]
-        before_hash: Option<String>,
+        before_hash: Option<ThinText>,
         /// BLAKE3 hash after a file edit.
         #[serde(skip_serializing_if = "Option::is_none")]
-        after_hash: Option<String>,
+        after_hash: Option<ThinText>,
         /// Rename target path for rename edits.
         #[serde(skip_serializing_if = "Option::is_none")]
-        rename_to: Option<String>,
+        rename_to: Option<ThinText>,
         /// Number of hunks in the edit.
         #[serde(skip_serializing_if = "Option::is_none")]
         hunk_count: Option<u32>,
         /// `PatchArtifact` record ID containing this edit's bytes.
         #[serde(skip_serializing_if = "Option::is_none")]
-        linked_patch_id: Option<String>,
+        linked_patch_id: Option<ThinText>,
         /// `AgentTurn` record ID associated with this action.
         #[serde(skip_serializing_if = "Option::is_none")]
-        linked_turn_id: Option<String>,
+        linked_turn_id: Option<ThinText>,
         /// Invoked tool name.
         #[serde(skip_serializing_if = "Option::is_none")]
-        tool_name: Option<String>,
+        tool_name: Option<ThinText>,
         /// Producer-classified tool behavior kind.
         #[serde(skip_serializing_if = "Option::is_none")]
-        tool_kind: Option<String>,
+        tool_kind: Option<ThinText>,
         /// Redacted one-line argument summary.
         #[serde(skip_serializing_if = "Option::is_none")]
-        arguments_summary: Option<String>,
+        arguments_summary: Option<ThinText>,
         /// Raw arguments handle.
         #[serde(skip_serializing_if = "Option::is_none")]
         arguments_handle: Option<Box<OutputHandle>>,
@@ -2180,16 +2194,16 @@ pub enum GraphRecord {
         result_handle: Option<Box<OutputHandle>>,
         /// Verification record produced by this tool call.
         #[serde(skip_serializing_if = "Option::is_none")]
-        produced_evidence_id: Option<String>,
+        produced_evidence_id: Option<ThinText>,
         /// RFC 3339 tool start time.
         #[serde(skip_serializing_if = "Option::is_none")]
-        started_at: Option<String>,
+        started_at: Option<ThinText>,
         /// RFC 3339 tool finish time; absent when interrupted.
         #[serde(skip_serializing_if = "Option::is_none")]
-        finished_at: Option<String>,
+        finished_at: Option<ThinText>,
         /// Failure classification for `Failure` records: `"command_failure"`, `"patch_invalid"`, etc.
         #[serde(skip_serializing_if = "Option::is_none")]
-        failure_kind: Option<String>,
+        failure_kind: Option<ThinText>,
         /// Shell exit code for `CommandRun` records.
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_code: Option<i64>,
@@ -2206,35 +2220,35 @@ pub enum GraphRecord {
         /// Evidence quality enum for verification-domain records:
         /// `verbatim`, `summarized`, or `referenced_only`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        evidence_quality: Option<String>,
+        evidence_quality: Option<ThinText>,
         /// RFC 3339 timestamp when the evidence was produced (verification domain).
         #[serde(skip_serializing_if = "Option::is_none")]
-        executed_at: Option<String>,
+        executed_at: Option<ThinText>,
         /// Verification kind for `Verification` umbrella records:
         /// `test_run`, `command_run`, `ci_status`, etc.
         #[serde(skip_serializing_if = "Option::is_none")]
-        verification_kind: Option<String>,
+        verification_kind: Option<ThinText>,
         /// Pass/fail status for verification-domain records:
         /// `passed`, `failed`, `errored`, `skipped`, or `inconclusive`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
+        status: Option<ThinText>,
         // ── GitHub project.Review fields (docs/schema/import-github.md §6) ────
         /// Review kind for `project.Review` records imported from GitHub:
         /// `issue_comment`, `pr_review`, or `pr_review_comment`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        review_kind: Option<String>,
+        review_kind: Option<ThinText>,
         /// PR review summary state for `pr_review` records:
         /// `approved`, `changes_requested`, `commented`, `dismissed`, or `pending`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        review_state: Option<String>,
+        review_state: Option<ThinText>,
         /// Parent review-comment record ID for threaded `pr_review_comment`
         /// records (`in_reply_to_id` chain); absent on thread roots.
         #[serde(skip_serializing_if = "Option::is_none")]
-        in_reply_to_id: Option<String>,
+        in_reply_to_id: Option<ThinText>,
         /// Author login for GitHub-sourced records. Plaintext query substrate
         /// per `docs/schema/import-github.md` §8; never redacted.
         #[serde(skip_serializing_if = "Option::is_none")]
-        author: Option<String>,
+        author: Option<ThinText>,
         /// Redacted diff-hunk handle for `pr_review_comment` records.
         #[serde(skip_serializing_if = "Option::is_none")]
         diff_hunk_handle: Option<Box<OutputHandle>>,
@@ -2242,7 +2256,7 @@ pub enum GraphRecord {
         /// `RIGHT` (new file). Disambiguates the source location a path/line
         /// pair refers to. Plaintext query substrate; never redacted.
         #[serde(skip_serializing_if = "Option::is_none")]
-        review_side: Option<String>,
+        review_side: Option<ThinText>,
         /// Commit SHA the review was anchored to for `pr_review` and
         /// `pr_review_comment` records — the GitHub payload's `commit_id`, the
         /// exact commit the reviewer looked at (issue #334). Populated whenever
@@ -2254,7 +2268,7 @@ pub enum GraphRecord {
         /// never redacted. Legacy records lacking the field deserialize to
         /// `None`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        review_commit_sha: Option<String>,
+        review_commit_sha: Option<ThinText>,
         /// Source system for an `ExternalIdentity` node (issue #335). Always
         /// `"github"` for importer-minted identities; the identity's `author`
         /// field carries the login. Together `(identity_system, author)` are the
@@ -2263,7 +2277,7 @@ pub enum GraphRecord {
         /// `docs/schema/import-github.md` §8 (the author-login carve-out); never
         /// redacted. Legacy records lacking the field deserialize to `None`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        identity_system: Option<String>,
+        identity_system: Option<ThinText>,
         /// Transition kind for a `ReviewStateTransition` node (issue #336). One
         /// of the closed set `review_dismissed` / `review_requested` /
         /// `review_request_removed`, sourced from a GitHub PR-timeline event.
@@ -2276,14 +2290,14 @@ pub enum GraphRecord {
         /// `system_native_id`; the dismissal message (when present) is redacted
         /// into `body_handle`. Legacy/other-kind records deserialize to `None`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        transition_kind: Option<String>,
+        transition_kind: Option<ThinText>,
         /// User-context domain fields, flattened into node JSON.
         #[serde(flatten)]
         user_context: UserContextFields,
         /// Producer identity envelope. `None` for legacy records written before
         /// this field was introduced; see `docs/schema/producer-version.md`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        producer: Option<Producer>,
+        producer: Option<Shared<Producer>>,
     },
     /// A graph edge.
     Edge(EdgeFields) {
@@ -2352,13 +2366,13 @@ pub enum GraphRecord {
         import_scope: Option<ImportScope>,
         /// Git and bitemporal provenance for history-backed records.
         #[serde(skip_serializing_if = "Option::is_none")]
-        temporal: Option<TemporalMetadata>,
+        temporal: Option<Shared<TemporalMetadata>>,
         /// Agent-facing summary.
         summary: String,
         /// Producer identity envelope. `None` for legacy records written before
         /// this field was introduced; see `docs/schema/producer-version.md`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        producer: Option<Producer>,
+        producer: Option<Shared<Producer>>,
     },
     /// A deleted graph entity marker emitted by incremental scans.
     Tombstone(TombstoneFields) {
@@ -2373,7 +2387,7 @@ pub enum GraphRecord {
         /// Producer identity envelope. `None` for legacy records written before
         /// this field was introduced; see `docs/schema/producer-version.md`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        producer: Option<Producer>,
+        producer: Option<Shared<Producer>>,
     },
 }
 }
@@ -3390,17 +3404,17 @@ impl GraphRecord {
 
     /// Attaches Git and bitemporal provenance to a node or edge record.
     #[must_use]
-    pub fn with_temporal(mut self, temporal_metadata: TemporalMetadata) -> Self {
+    pub fn with_temporal(mut self, temporal_metadata: impl Into<Shared<TemporalMetadata>>) -> Self {
         self.set_temporal(temporal_metadata);
         self
     }
 
     /// In-place form of [`Self::with_temporal`], for hot loops where moving
     /// the (large, inline) record through a builder would copy it.
-    pub fn set_temporal(&mut self, temporal_metadata: TemporalMetadata) {
+    pub fn set_temporal(&mut self, temporal_metadata: impl Into<Shared<TemporalMetadata>>) {
         match self {
             Self::Node { temporal, .. } | Self::Edge { temporal, .. } => {
-                *temporal = Some(temporal_metadata);
+                *temporal = Some(temporal_metadata.into());
             }
             Self::Tombstone { .. } => {}
         }
@@ -3415,8 +3429,8 @@ impl GraphRecord {
             ..
         } = &mut self
         {
-            *author_name = name;
-            *author_email = email;
+            *author_name = name.map(Into::into);
+            *author_email = email.map(Into::into);
         }
         self
     }
@@ -3458,7 +3472,7 @@ impl GraphRecord {
     #[must_use]
     pub fn with_note(mut self, marker_note: &str) -> Self {
         if let Self::Node { note, .. } = &mut self {
-            *note = Some(marker_note.to_owned());
+            *note = Some(marker_note.to_owned().into());
         }
         self
     }
@@ -3471,7 +3485,7 @@ impl GraphRecord {
             ..
         } = &mut self
         {
-            *field = Some(decision_text.to_owned());
+            *field = Some(decision_text.to_owned().into());
         }
         self
     }
@@ -3484,7 +3498,7 @@ impl GraphRecord {
             ..
         } = &mut self
         {
-            *field = Some(rationale_summary.to_owned());
+            *field = Some(rationale_summary.to_owned().into());
         }
         self
     }
@@ -3848,7 +3862,7 @@ impl GraphRecord {
             ..
         } = &mut self
         {
-            *domain = Some(domain_name.to_owned());
+            *domain = Some(domain_name.to_owned().into());
             *schema_version = schema;
         }
         self
@@ -4133,7 +4147,7 @@ impl GraphRecord {
         {
             *valid_time = Some(node_valid_time.into());
             *valid_time_source = Some(node_valid_time_source.into());
-            *ingested_at = Some(node_ingested_at.into());
+            *ingested_at = Some(node_ingested_at.into().into());
         }
         self
     }
@@ -4150,7 +4164,7 @@ impl GraphRecord {
             transaction_time, ..
         } = &mut self
         {
-            *transaction_time = Some(tx_time.into());
+            *transaction_time = Some(tx_time.into().into());
         }
         self
     }
@@ -4159,7 +4173,7 @@ impl GraphRecord {
     #[must_use]
     pub fn with_superseded_by(mut self, target_id: impl Into<String>) -> Self {
         if let Self::Node { superseded_by, .. } = &mut self {
-            *superseded_by = Some(target_id.into());
+            *superseded_by = Some(target_id.into().into());
         }
         self
     }
@@ -4185,7 +4199,7 @@ impl GraphRecord {
     #[must_use]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         if let Self::Node { title: t, .. } = &mut self {
-            *t = Some(title.into());
+            *t = Some(title.into().into());
         }
         self
     }
@@ -4199,7 +4213,7 @@ impl GraphRecord {
             ..
         } = &mut self
         {
-            *h = Some(hash.into());
+            *h = Some(hash.into().into());
         }
         self
     }
@@ -4209,12 +4223,12 @@ impl GraphRecord {
     /// The `producer` field is a non-identity envelope: it MUST NOT contribute
     /// to any stable ID composition. See `docs/schema/producer-version.md`.
     #[must_use]
-    pub fn with_producer(mut self, producer: Producer) -> Self {
+    pub fn with_producer(mut self, producer: impl Into<Shared<Producer>>) -> Self {
         match &mut self {
             Self::Node { producer: p, .. }
             | Self::Edge { producer: p, .. }
             | Self::Tombstone { producer: p, .. } => {
-                *p = Some(producer);
+                *p = Some(producer.into());
             }
         }
         self
@@ -4341,9 +4355,9 @@ impl GraphRecord {
 
     /// The commit provenance of a node or an edge, if it carries one.
     #[must_use]
-    pub const fn temporal(&self) -> Option<&TemporalMetadata> {
+    pub fn temporal(&self) -> Option<&TemporalMetadata> {
         match self {
-            Self::Node { temporal, .. } | Self::Edge { temporal, .. } => temporal.as_ref(),
+            Self::Node { temporal, .. } | Self::Edge { temporal, .. } => temporal.as_deref(),
             Self::Tombstone { .. } => None,
         }
     }
@@ -4353,11 +4367,11 @@ impl GraphRecord {
     /// `None` indicates a legacy record written before the producer envelope was
     /// introduced; see `docs/schema/producer-version.md §Legacy-Record Policy`.
     #[must_use]
-    pub const fn producer(&self) -> Option<&Producer> {
+    pub fn producer(&self) -> Option<&Producer> {
         match self {
             Self::Node { producer, .. }
             | Self::Edge { producer, .. }
-            | Self::Tombstone { producer, .. } => producer.as_ref(),
+            | Self::Tombstone { producer, .. } => producer.as_deref(),
         }
     }
 }
@@ -4381,6 +4395,13 @@ pub struct TemporalMetadata {
     /// Source of the `valid_time` field. See `docs/schema/temporal-selectors.md`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_time_source: Option<String>,
+}
+
+impl Repeated for TemporalMetadata {
+    fn last_decoded() -> &'static LocalKey<RefCell<Weak<Self>>> {
+        thread_local!(static LAST: RefCell<Weak<TemporalMetadata>> = const { RefCell::new(Weak::new()) });
+        &LAST
+    }
 }
 
 /// Reserved graph domains.
@@ -6636,7 +6657,7 @@ mod convergence_form_tests {
         let at = |domain: &str, time: &str| {
             let mut record = symbol().with_transaction_time(time);
             if let GraphRecord::Node { domain: d, .. } = &mut record {
-                *d = Some(domain.to_owned());
+                *d = Some(domain.to_owned().into());
             }
             record.convergence_form()
         };
@@ -6691,11 +6712,11 @@ mod convergence_form_tests {
         else {
             panic!("symbol is a node");
         };
-        *producer = by.cloned();
-        *transaction_time = transaction.map(str::to_owned);
+        *producer = by.cloned().map(Into::into);
+        *transaction_time = transaction.map(Into::into);
         *valid_time = valid.map(str::to_owned);
         *valid_time_source = source.map(str::to_owned);
-        *domain = domain_name.map(str::to_owned);
+        *domain = domain_name.map(Into::into);
         record
     }
 
@@ -6741,7 +6762,7 @@ mod convergence_form_tests {
                     summary.to_owned(),
                 );
                 if let GraphRecord::Edge { producer, .. } = &mut edge {
-                    producer.clone_from(by);
+                    *producer = by.clone().map(Into::into);
                 }
                 records.push(edge);
                 records.push(GraphRecord::Tombstone {
@@ -6749,7 +6770,7 @@ mod convergence_form_tests {
                     schema_version: SCHEMA_VERSION,
                     deleted_id: "a".to_owned(),
                     summary: summary.to_owned(),
-                    producer: by.clone(),
+                    producer: by.clone().map(Into::into),
                 });
             }
         }
@@ -6968,7 +6989,7 @@ mod record_size_tests {
     #[test]
     fn a_record_stays_within_its_memory_budget() {
         let bytes = std::mem::size_of::<GraphRecord>();
-        assert!(bytes <= 2_816, "GraphRecord takes {bytes} bytes");
+        assert!(bytes <= 1_536, "GraphRecord takes {bytes} bytes");
     }
 
     #[test]

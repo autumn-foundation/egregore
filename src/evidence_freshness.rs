@@ -1188,10 +1188,10 @@ pub fn evidence_link_freshness(records: &[GraphRecord]) -> Vec<FreshnessVerdictE
         }
 
         let provenance = VerdictProvenance {
-            agent_id: agent_id.clone(),
-            session_id: session_id.clone(),
-            observed_at: observed_at.clone(),
-            confidence: confidence.clone(),
+            agent_id: agent_id.clone().map(Into::into),
+            session_id: session_id.clone().map(Into::into),
+            observed_at: observed_at.clone().map(Into::into),
+            confidence: confidence.clone().map(Into::into),
             redaction_policy_version: redaction_policy_version.clone(),
         };
         // Anchor order: an explicit `valid_time` (when the fact was true) first,
@@ -1664,7 +1664,7 @@ fn at_or_before<'a>(versions: &[&'a GraphRecord], anchor_vt: &str) -> Option<&'a
         })
 }
 
-pub(crate) const fn version_commit(record: &GraphRecord) -> Option<&str> {
+pub(crate) fn version_commit(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
             temporal: Some(t), ..
@@ -1677,7 +1677,7 @@ pub(crate) const fn version_commit(record: &GraphRecord) -> Option<&str> {
 /// `temporal.valid_time`; falls back to the node-level `valid_time` stamped on
 /// current-tree `scan`/`refresh` records so repeated current-tree snapshots are
 /// still ordered and comparable.
-pub(crate) const fn version_valid(record: &GraphRecord) -> Option<&str> {
+pub(crate) fn version_valid(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
             temporal: Some(t), ..

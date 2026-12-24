@@ -147,12 +147,12 @@ fn agent_node(
         ..
     } = &mut node
     {
-        *text = Some(summary.to_owned());
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *source_handle = Some("trajectories/run-1.traj".to_owned());
+        *text = Some(summary.to_owned().into());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("sess_1".into());
+        *observed_at = Some("2026-06-01T00:00:00Z".into());
+        *confidence = Some("0.9".into());
+        *source_handle = Some("trajectories/run-1.traj".into());
         *sv = schema_version;
         *evidence_links = Some(links);
     }
@@ -209,7 +209,7 @@ fn seed_context() -> (Fixture, String) {
             ..
         } = &mut task
         {
-            *title = Some(format!("budget task {i}"));
+            *title = Some(format!("budget task {i}").into());
             *schema_version = PROJECT_SCHEMA_VERSION;
             *evidence_links = Some(vec![link(&probe, "codegraph", "RELATES_TO")]);
         }
@@ -241,7 +241,7 @@ fn seed_context() -> (Fixture, String) {
             ..
         } = &mut ver
         {
-            *status = Some("pass".to_owned());
+            *status = Some("pass".into());
             *schema_version = VERIFICATION_SCHEMA_VERSION;
             *evidence_links = Some(vec![link(&probe, "codegraph", "VALIDATED_BY")]);
         }
@@ -275,7 +275,7 @@ fn seed_memory() -> (Fixture, String) {
         ..
     } = &mut task
     {
-        *title = Some("budget memory task".to_owned());
+        *title = Some("budget memory task".into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
     graph.push(task);
@@ -295,7 +295,7 @@ fn seed_memory() -> (Fixture, String) {
         ..
     } = &mut ver
     {
-        *status = Some("pass".to_owned());
+        *status = Some("pass".into());
         *schema_version = VERIFICATION_SCHEMA_VERSION;
     }
     graph.push(ver);
@@ -384,12 +384,12 @@ fn seed_failures() -> (Fixture, String) {
             ..
         } = &mut fail
         {
-            *text = Some(format!("agent failure {i}"));
-            *failure_kind = Some("command_failure".to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *session_id = Some("sess_1".to_owned());
-            *observed_at = Some(format!("2026-06-0{}T00:00:00Z", i + 1));
-            *source_handle = Some("trajectories/run-1.traj".to_owned());
+            *text = Some(format!("agent failure {i}").into());
+            *failure_kind = Some("command_failure".into());
+            *agent_id = Some("agent_1".into());
+            *session_id = Some("sess_1".into());
+            *observed_at = Some(format!("2026-06-0{}T00:00:00Z", i + 1).into());
+            *source_handle = Some("trajectories/run-1.traj".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
             *evidence_links = Some(vec![link(&probe, "codegraph", "FAILED_ON")]);
         }
@@ -415,9 +415,9 @@ fn seed_failures() -> (Fixture, String) {
             ..
         } = &mut ver
         {
-            *status = Some("fail".to_owned());
-            *verification_kind = Some("test_run".to_owned());
-            *executed_at = Some(format!("2026-06-1{}T00:00:00Z", i + 1));
+            *status = Some("fail".into());
+            *verification_kind = Some("test_run".into());
+            *executed_at = Some(format!("2026-06-1{}T00:00:00Z", i + 1).into());
             *schema_version = VERIFICATION_SCHEMA_VERSION;
             *evidence_links = Some(vec![link(&probe, "codegraph", "VALIDATED_BY")]);
         }
@@ -442,9 +442,9 @@ fn seed_failures() -> (Fixture, String) {
         ..
     } = &mut success
     {
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *executed_at = Some("2026-06-20T00:00:00Z".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("test_run".into());
+        *executed_at = Some("2026-06-20T00:00:00Z".into());
         *schema_version = VERIFICATION_SCHEMA_VERSION;
         *evidence_links = Some(vec![link(&probe, "codegraph", "VALIDATED_BY")]);
     }
@@ -468,8 +468,8 @@ fn seed_failures() -> (Fixture, String) {
     } = &mut patch
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("rejected_validation".to_owned());
-        *patch_bytes_hash = Some("blake3:budgetpatch".to_owned());
+        *patch_status = Some("rejected_validation".into());
+        *patch_bytes_hash = Some("blake3:budgetpatch".into());
     }
     graph.push(patch);
     graph.push(GraphRecord::edge(

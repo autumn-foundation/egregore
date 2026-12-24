@@ -320,8 +320,18 @@ impl InternEstimator {
                     signature,
                     doc,
                     call_context,
-                    note,
                     content_signature,
+                    redaction_policy_version,
+                    valid_time,
+                    valid_time_source,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    values.insert(field.clone());
+                }
+                for field in [
+                    note,
                     text,
                     decision_text,
                     rationale_summary,
@@ -333,11 +343,8 @@ impl InternEstimator {
                     ingested_at,
                     confidence,
                     source_handle,
-                    redaction_policy_version,
                     author_name,
                     author_email,
-                    valid_time,
-                    valid_time_source,
                     entity_id,
                     title,
                     source_kind,
@@ -396,7 +403,7 @@ impl InternEstimator {
                 .into_iter()
                 .flatten()
                 {
-                    values.insert(field.clone());
+                    values.insert(field.to_string());
                 }
                 // Numeric fields the adapter interns via `.to_string()`.
                 insert_num(values, disambiguator.as_ref());

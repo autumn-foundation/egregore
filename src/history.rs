@@ -16,7 +16,9 @@ use crate::{
         EdgeLabel, Graph, GraphRecord, HistoryReplayTipPayload, NodeKind, Producer, ProducerKind,
         SnapshotHead, SourceSnapshotPayload, TemporalMetadata, stable_id,
     },
-    repository_record_from_identity, scan_source_text_records, validate_repository,
+    repository_record_from_identity, scan_source_text_records,
+    shared_value::Shared,
+    validate_repository,
 };
 
 /// Scans every Git commit reachable from `HEAD` into deterministic temporal
@@ -737,10 +739,10 @@ fn append_producer_json(line: &str, producer_json: &str) -> Option<String> {
 }
 
 /// The temporal metadata a record carries, if any.
-const fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
+fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
     match record {
         GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
-            temporal.as_ref()
+            temporal.as_deref()
         }
         GraphRecord::Tombstone { .. } => None,
     }
@@ -1795,7 +1797,7 @@ fn foreign_repository_record_ids(graph: &Graph, repository_id: &str) -> BTreeSet
 
 /// The commit SHA a record's temporal provenance attributes it to, if any
 /// (issue #224).
-const fn record_git_commit(record: &GraphRecord) -> Option<&str> {
+fn record_git_commit(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
             temporal: Some(temporal),
@@ -2405,7 +2407,7 @@ fn push_cross_file_records(
         records.shrink_to_fit();
         records
     });
-    let temporal = commit.temporal();
+    let temporal = Shared::from(commit.temporal());
     for record in cross_file.iter() {
         let mut record = record.clone();
         record.set_temporal(temporal.clone());
