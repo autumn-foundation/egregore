@@ -137,16 +137,18 @@ Rust `CALLS` edges are produced by two deterministic passes:
 2. A repo-wide resolution pass links call sites to definitions in **other files of the
    same scanned repository**, using only facts the scan already extracts (Tree-sitter
    call expressions, module paths, qualified names, impl owners). Call sites come from
-   the AST, so names appearing only in comments, string literals, macro token trees, or
-   as substrings of longer identifiers never produce edges.
+   the AST, so names appearing only in comments, string literals, or as substrings of
+   longer identifiers never produce edges. A call inside a macro's arguments is read from
+   the macro's tokens and is a call site like any other (issue #709); the macro is not
+   expanded.
 
 Every edge emitted by the repo-wide pass carries a `resolution` field. Same-file
 `CALLS` edges backed by a Tree-sitter call site carry the same field, computed
 against the repo-wide definition index (issue #134): a same-file call whose simple
 name also matches definitions in other files is labeled `ambiguous`, and an
 `ambiguous` label clears the asserted `1.0` confidence. Per-file `CALLS` edges with
-no corresponding Tree-sitter call site (calls inside macro token trees,
-constructor-style textual matches) carry no `resolution` field — absence means
+no corresponding Tree-sitter call site (constructor-style textual matches,
+`<T as Trait>::name()` calls) carry no `resolution` field — absence means
 "outside the resolution contract", never "resolved".
 
 | `resolution` | Meaning |

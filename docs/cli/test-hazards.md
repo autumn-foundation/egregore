@@ -135,8 +135,8 @@ HEAD-anchored: over a `scan-history` graph the lane reads each repository's
 A row is a lead, not a verdict: the test may pin the value, or never assert on
 it. A test without a row is **not** proven deterministic. The lane does not see:
 
-- calls written inside macro arguments, which tests are full of:
-  `assert_eq!(load(), 1)` hides `load`, `let got = load();` does not;
+- calls that a macro's expansion adds. A call written in its arguments is seen:
+  `assert_eq!(load(), 1)` reaches `load`;
 - method calls whose receiver the scan could not resolve, trait-object and
   generic dispatch, function values, FFI, and dependencies without an `--also`;
 - what a child process does. A test that drives a binary shows `process` and

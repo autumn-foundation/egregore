@@ -186,10 +186,13 @@ use crate::{
 /// 39 -> 40: module-import facts say whether the import is public, and hold
 /// `pub use super::*` and `pub use crate::*` (issue #719). A cache written
 /// before would miss both and follow star re-exports to the wrong function.
+/// 41 -> 42: a call inside a macro's arguments is a call fact like any other
+/// (issue #709). A cache written before would replay the facts without it and
+/// lose or leave unlabeled its edge; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 40;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 42;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
