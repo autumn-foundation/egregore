@@ -2127,7 +2127,7 @@ with `--no-index`; a failed auto-build prints a one-line stderr warning and neve
 fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic `.idx.tmp`
 + rename, deterministic bytes) and refuses (exit 2) any graph a cold load would
 reject. A query path never writes it; `eg init`/`eg refresh` build none. Migrated lanes (`deps`, `context`/`symbol`, `at`/`locate`, `file`,
-`who-imports`, `transitive-callers`, `transitive-callees`, `tests`) take the fast path only for the plain current-state, unscoped
+`who-imports`, `transitive-callers`, `transitive-callees`, `tests`, `change-impact`) take the fast path only for the plain current-state, unscoped
 invocation; `--repo`/`--at`/`--as-of`/`--repo-path` and every other `--graph`
 lane stay on the cold full-file scan. Composing with #457 (which made
 `deps`/`who-imports` HEAD-anchor by default over a history store), the index

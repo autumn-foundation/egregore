@@ -397,6 +397,59 @@ fn differential_transitive_callees() {
     }
 }
 
+/// `change-impact` hydrates the handle's neighbourhood through the index;
+/// every outcome matches the cold scan: callers, callees, a construction site,
+/// an importer matched by name, a method whose container is its impl block's
+/// file, an edge from a source no record defines, a file path, a record-id
+/// handle of each kind, a shared name, a tombstoned symbol, a miss, a
+/// task-shaped handle, and every depth / budget / corpus flag.
+#[test]
+fn differential_change_impact() {
+    let mut graph = seed_graph();
+    let alpha = sym_id("src/a.rs", "alpha");
+    let beta = sym_id("src/b.rs", "beta");
+    let top = symbol(&mut graph, "src/b.rs", "top", (40, 42));
+    edge(&mut graph, EdgeLabel::Calls, &top, &alpha, "calls");
+    edge(&mut graph, EdgeLabel::Constructs, &top, &beta, "builds");
+    let gone = sym_id("src/gone.rs", "gone");
+    edge(&mut graph, EdgeLabel::Calls, &gone, &beta, "dangling");
+    let method = symbol(&mut graph, "src/b.rs", "Widget::render", (50, 52));
+    let block = symbol(&mut graph, "src/b.rs", "impl Widget", (48, 60));
+    edge(&mut graph, EdgeLabel::Contains, &block, &method, "owns");
+    let by_name = import(&mut graph, "src/dup1.rs", "crate::b::{beta, top as t}", 1);
+    let (_t, path) = write_graph(&graph);
+    for handle in [
+        "alpha",
+        alpha.as_str(),
+        "beta",
+        "top",
+        "MyTrait",
+        "Widget::render",
+        "dup",
+        "gamma",
+        "does_not_exist",
+        "src/a.rs",
+        "src/b.rs",
+        file_id("src/b.rs").as_str(),
+        by_name.as_str(),
+        "owner/repo#12",
+    ] {
+        for flags in [
+            &[][..],
+            &["--depth", "0"][..],
+            &["--depth", "3"][..],
+            &["--max-records", "2"][..],
+            &["--at-head"][..],
+            &["--all-history"][..],
+            &["--repo", "r"][..],
+        ] {
+            let mut args = vec!["query", "change-impact", handle];
+            args.extend_from_slice(flags);
+            assert_lane_identical(&path, &args);
+        }
+    }
+}
+
 /// `query tests` hydrates the handle's closure plus its inbound reach through
 /// the index; every outcome matches the cold scan: a direct and a transitive
 /// test, a test that only `REFERENCES` the symbol (never reported), a
@@ -826,6 +879,7 @@ fn differential_all_migrated_lanes_history() {
     assert_lane_identical(&graph, &["query", "locate", "src/h.rs:3"]);
     assert_lane_identical(&graph, &["query", "file", "src/h.rs"]);
     assert_lane_identical(&graph, &["query", "who-imports", "serde::Serialize"]);
+    assert_lane_identical(&graph, &["query", "change-impact", "anchor"]);
 }
 
 /// The index built over a history graph records the history signal, and its
