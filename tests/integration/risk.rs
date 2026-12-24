@@ -731,6 +731,30 @@ fn a_member_that_builds_only_a_binary_has_no_public_api() {
 }
 
 #[test]
+fn a_binary_beside_a_library_is_not_its_public_api() {
+    let fixture = Fixture::new(20, "");
+    fixture.package(
+        "m",
+        "m",
+        "",
+        &[
+            ("src/lib.rs", "mod api;\n"),
+            (
+                "src/main.rs",
+                "pub mod api;\npub fn gone() {}\nfn main() {}\n",
+            ),
+            ("src/api.rs", "pub fn also() {}\npub fn kept() {}\n"),
+        ],
+    );
+    fixture.commit("member");
+    fixture.edit("m/src/main.rs", "pub fn gone() {}\n", "");
+    // Only the binary makes `api` public.
+    fixture.edit("m/src/api.rs", "pub fn also() {}\n", "");
+    let answer = fixture.assess(&[]);
+    assert_eq!(answer["level"], "low", "{answer:#}");
+}
+
+#[test]
 fn a_library_at_an_unusual_place_gives_unknown() {
     let fixture = Fixture::new(20, "");
     let lib = "pub fn gone() {}\npub fn kept() {}\n";

@@ -59,7 +59,7 @@ never a silent empty payload, never synthesized items (AC6).
   commit (`commit_pinned`). See [Corpus scope for query lanes](corpus-modes.md).
 - The surface covers the **library crate at the repository root and the one of
   every workspace member** (issue #737). A member is a directory with a
-  `src/lib.rs`; one with only `src/main.rs` exports nothing. `src/bin/**` holds
+  `src/lib.rs`; one with only `src/main.rs` exports nothing. `src/bin/**`, and `src/main.rs` beside a `src/lib.rs`, hold
   separate binary crates; `tests/`, `examples/`, and `benches/` are separate
   target crates — `pub` items there are never part of the library contract, and
   neither is a package nested below one of them.

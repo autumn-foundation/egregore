@@ -45,7 +45,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::library_crates::library_crate_dir;
+use super::library_crates::LibraryCrates;
 use super::liveness::Liveness;
 use super::method_owner::{MethodOwners, PublicTypes};
 use super::{RepositoryIndex, public_api_surface, risk_markers, unwrap_expect_sites};
@@ -596,6 +596,16 @@ pub(super) fn entry_points<'a>(
         }
     }
     let owners = MethodOwners::new(records, index, graph);
+    let mut crates = LibraryCrates::default();
+    for record in nodes.values() {
+        if let GraphRecord::Node {
+            repo_relative_path: Some(path),
+            ..
+        } = record
+        {
+            crates.note(path);
+        }
+    }
     for (id, record) in nodes {
         let GraphRecord::Node {
             kind: NodeKind::Symbol,
@@ -614,7 +624,7 @@ pub(super) fn entry_points<'a>(
         if kind != "method" || visibility != "public" || *role == Some(SymbolRole::Test) {
             continue;
         }
-        let Some(crate_dir) = library_crate_dir(path) else {
+        let Some(crate_dir) = crates.dir_of(path) else {
             continue;
         };
         let repository = index.owner_of(id);
