@@ -1037,3 +1037,48 @@ fn git_output<const N: usize>(repo: &Path, args: [&str; N]) -> String {
         .trim()
         .to_owned()
 }
+
+#[test]
+fn public_api_deltas_reads_each_workspace_member_against_its_own_modules() {
+    // Issue #737: `api` is public in `a` and private in `b`.
+    let function = |path: &str, sha: &str, time: &str| {
+        rust_symbol(
+            "api::gone",
+            "function",
+            path,
+            "public",
+            "fn gone()",
+            "G",
+            sha,
+            time,
+        )
+    };
+    let mut records = vec![
+        commit("c1sha0000", &[], T1),
+        commit("c2sha0000", &["c1sha0000"], T2),
+    ];
+    for (sha, time) in [("c1sha0000", T1), ("c2sha0000", T2)] {
+        records.push(rust_module("api", "a/src/lib.rs", "public", sha, time));
+        records.push(rust_module("api", "b/src/lib.rs", "private", sha, time));
+        // A member without `src/lib.rs` builds only a binary.
+        records.push(rust_module("api", "c/src/main.rs", "public", sha, time));
+    }
+    for path in ["a/src/api.rs", "b/src/api.rs", "c/src/api.rs"] {
+        records.push(function(path, "c1sha0000", T1));
+    }
+    let report = public_api_deltas(
+        &records,
+        "c1",
+        "c2",
+        None,
+        PublicApiDeltasOptions::default(),
+    )
+    .expect("range should resolve");
+    let removed: Vec<&str> = report
+        .removed
+        .iter()
+        .map(|row| row.repo_relative_path)
+        .collect();
+    assert_eq!(removed, ["a/src/api.rs"]);
+    assert_eq!(report.counts.internal_changes, 2);
+}

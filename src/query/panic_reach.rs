@@ -15,7 +15,7 @@
 //! Entry points (closed set):
 //!
 //! Test-role symbols (`#[cfg(test)] pub mod` helpers) are never entry points,
-//! and methods are read from the library crate only (not `src/bin/**`).
+//! and methods are read from library crates only (not `src/bin/**`).
 //!
 //! - `public_fn`: a `function` item on the public API surface, declared;
 //! - `reexported_fn`: a `function` reached only through a `pub use`;
@@ -45,6 +45,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::library_crates::library_crate_dir;
 use super::liveness::Liveness;
 use super::method_owner::{MethodOwners, PublicTypes};
 use super::{RepositoryIndex, public_api_surface, risk_markers, unwrap_expect_sites};
@@ -225,7 +226,7 @@ pub struct PanicReachReport {
 pub enum PanicReachError {
     /// No public Rust function or method in scope.
     #[error(
-        "no public Rust function or method in scope (the lane reads a library crate under src/)"
+        "no public Rust function or method in scope (the lane reads library crates under src/)"
     )]
     NoEntryPoints,
     /// No production panic site in scope.
@@ -577,7 +578,8 @@ pub(super) fn entry_points<'a>(
                 }
             }
             "struct" | "enum" | "trait" => {
-                public_types.insert(index.owner_of(record.id()), record.id(), name, &item.path);
+                let owner = (index.owner_of(record.id()), item.crate_dir);
+                public_types.insert(owner, record.id(), name, &item.path);
             }
             _ => {}
         }
@@ -607,22 +609,24 @@ pub(super) fn entry_points<'a>(
         else {
             continue;
         };
-        // Same library-crate scope as the public API surface: a binary crate
+        // Only a library target's methods: a binary crate
         // under `src/bin/**` can declare a same-named type at its own root.
-        if kind != "method"
-            || visibility != "public"
-            || *role == Some(SymbolRole::Test)
-            || !super::public_api::is_library_crate_path(path)
-        {
+        if kind != "method" || visibility != "public" || *role == Some(SymbolRole::Test) {
             continue;
         }
-        if repo.is_some_and(|scope| index.owner_of(id) != Some(scope)) {
+        let Some(crate_dir) = library_crate_dir(path) else {
+            continue;
+        };
+        let repository = index.owner_of(id);
+        if repo.is_some_and(|scope| repository != Some(scope)) {
             continue;
         }
         let Some((owner, method)) = name.rsplit_once("::") else {
             continue;
         };
-        if let Some(type_path) = owners.public_type_path(id, owner, &public_types) {
+        if let Some(type_path) =
+            owners.public_type_path((repository, crate_dir), id, owner, &public_types)
+        {
             entries.push(Entry {
                 record,
                 basis: "public_method",

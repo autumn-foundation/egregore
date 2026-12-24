@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    PUBLIC_API_SYMBOL_KINDS, PublicApiDiagnostic, RepositoryIndex, is_library_crate_path,
+    PUBLIC_API_SYMBOL_KINDS, PublicApiDiagnostic, RepositoryIndex, library_crates::LibraryCrates,
     public_api_surface,
 };
 use crate::ir::{GraphRecord, NodeKind, SnapshotHead, SourceSpan, TemporalMetadata};
@@ -135,7 +135,7 @@ pub fn undocumented_public_api<'a>(
     let surface = public_api_surface(records, index, repo_scope);
 
     // Doc-auditable symbol records in the current-state view, mirroring the
-    // surface's scope: the Rust library crate, minus tombstones, within the
+    // surface's scope: the Rust library crates, minus tombstones, within the
     // repo scope, and — like `public_api_surface` — anchored to each
     // repository's stamped HEAD so a symbol deleted at HEAD never resurfaces in
     // the `--include-private` widening (issue #431). Reachability itself is
@@ -192,6 +192,7 @@ pub fn undocumented_public_api<'a>(
             .is_none_or(|head_sha| t.git_commit == *head_sha)
     };
 
+    let mut crates = LibraryCrates::default();
     let mut symbols: BTreeMap<&str, &'a GraphRecord> = BTreeMap::new();
     // Doc facts recorded at `pub use` sites: rustdoc exposes a doc comment
     // written above the re-export on the public item, so a site doc counts
@@ -215,11 +216,11 @@ pub fn undocumented_public_api<'a>(
             || liveness.deleted(id.as_str())
             || !is_owned(id)
             || !owned_record_is_current(id, temporal.as_ref())
-            || !repo_relative_path
-                .as_deref()
-                .is_some_and(is_library_crate_path)
         {
             continue;
+        }
+        if let Some(path) = repo_relative_path {
+            crates.note(path);
         }
         match kind {
             NodeKind::Symbol => {
@@ -239,6 +240,14 @@ pub fn undocumented_public_api<'a>(
             _ => {}
         }
     }
+
+    symbols.retain(|_, record| {
+        matches!(
+            record,
+            GraphRecord::Node { repo_relative_path: Some(path), .. }
+                if crates.dir_of(path).is_some()
+        )
+    });
 
     let mut report = UndocumentedReport::default();
 

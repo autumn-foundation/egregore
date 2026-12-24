@@ -1,7 +1,7 @@
 # eg query public-api
 
-Enumerate the crate's **externally-reachable public API surface** — the set of
-items this crate actually exports to the outside world — from recorded
+Enumerate each library crate's **externally-reachable public API surface** — the set of
+items a crate actually exports to the outside world — from recorded
 per-symbol visibility (issue #124) and module containment. Local-first, no
 network, no build.
 
@@ -57,9 +57,17 @@ never a silent empty payload, never synthesized items (AC6).
   (`head_anchored`, or `single_snapshot` for a snapshot-less store) /
   `corpus_mode_source` / `corpus_disclaimer`; `--at`/`--as-of` pin a single
   commit (`commit_pinned`). See [Corpus scope for query lanes](corpus-modes.md).
-- The surface is the **library crate rooted at `src/`**. `src/bin/**` holds
+- The surface covers the **library crate at the repository root and the one of
+  every workspace member** (issue #737). A member is a directory with a
+  `src/lib.rs`; one with only `src/main.rs` exports nothing. `src/bin/**` holds
   separate binary crates; `tests/`, `examples/`, and `benches/` are separate
-  target crates — `pub` items there are never part of the library contract.
+  target crates — `pub` items there are never part of the library contract, and
+  neither is a package nested below one of them.
+- Module visibility and re-export targets resolve **within one crate**. A
+  `pub use other_member::Item` is a row of kind `reexport` without a target
+  record; `Item` itself is listed under the member that declares it.
+- A library somewhere else (`[lib] path = "lib.rs"`) is not read, nor is a
+  package below another package's `src/`.
 - Enumerated item kinds: `function`, `struct`, `enum`, `trait`, `type_alias`,
   `const`, `static`, `module`, plus re-export rows. Methods, trait members,
   and `impl` blocks are declaration details of their owning items, not
@@ -82,7 +90,7 @@ never a silent empty payload, never synthesized items (AC6).
 ## Output shape
 
 Deterministic, byte-identical across repeated runs on an unchanged graph.
-Items are sorted by (`path`, `kind`, `record_id`).
+Items are sorted by (`path`, crate directory, `kind`, `record_id`).
 
 ```json
 {
@@ -94,6 +102,7 @@ Items are sorted by (`path`, `kind`, `record_id`).
       "record_id": "codegraph:v4:...",
       "kind": "struct",
       "path": "api::Widget",
+      "package": "widget",
       "visibility": "public",
       "repo_relative_path": "src/api.rs",
       "span": { "start_byte": 0, "end_byte": 42, "start_line": 3, "end_line": 5 },
@@ -103,6 +112,7 @@ Items are sorted by (`path`, `kind`, `record_id`).
       "record_id": "codegraph:v4:...",
       "kind": "struct",
       "path": "Secret",
+      "package": "widget",
       "visibility": "public",
       "repo_relative_path": "src/lib.rs",
       "span": { "start_byte": 120, "end_byte": 144, "start_line": 9, "end_line": 9 },
@@ -122,6 +132,10 @@ Items are sorted by (`path`, `kind`, `record_id`).
 }
 ```
 
+- `package` is the owning Cargo package's declared name, when the scan recorded
+  one (see [crate attribution](crate-attribution.md)). `path` is relative to the
+  crate, so two workspace members can share a `path`; `package` and
+  `repo_relative_path` tell them apart.
 - `path` is the externally visible crate-relative fully-qualified path; for a
   re-export it is the path created **by** the re-export (alias-aware), not the
   target's original path.
