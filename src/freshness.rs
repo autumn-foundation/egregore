@@ -15,7 +15,8 @@
 //!
 //! Documented in `docs/cli/freshness.md` and `docs/schema/source-snapshot.md`.
 
-use crate::ir::{GraphRecord, NodeKind, SnapshotHead, SourceSnapshotPayload};
+use crate::ir::{NodeKind, SnapshotHead, SourceSnapshotPayload};
+use crate::record_shape::{NodeShape, RecordShape, Shape};
 
 /// Freshness of a store relative to the current working tree.
 ///
@@ -97,8 +98,8 @@ pub fn classify(
 /// Returns `None` when the matched (or sole) repository carries no snapshot
 /// (pre-stamping stores).
 #[must_use]
-pub fn stored_snapshot<'a>(
-    records: &'a [GraphRecord],
+pub fn stored_snapshot<'a, R: RecordShape>(
+    records: &'a [R],
     repository_id: &str,
 ) -> Option<&'a SourceSnapshotPayload> {
     stored_snapshot_with_owner(records, repository_id).map(|(_, snapshot)| snapshot)
@@ -113,27 +114,21 @@ pub fn stored_snapshot<'a>(
 /// `--repo-id-override`, whose rows are owned by the overridden ID — stamping
 /// against the recomputed identity would leave every row unstamped (PR #186).
 #[must_use]
-pub fn stored_snapshot_with_owner<'a>(
-    records: &'a [GraphRecord],
+pub fn stored_snapshot_with_owner<'a, R: RecordShape>(
+    records: &'a [R],
     repository_id: &str,
 ) -> Option<(&'a str, &'a SourceSnapshotPayload)> {
     let mut repository_nodes = 0usize;
     let mut matched: Option<(&'a str, &'a SourceSnapshotPayload)> = None;
     let mut sole: Option<(&'a str, &'a SourceSnapshotPayload)> = None;
     for record in records {
-        if let GraphRecord::Node {
-            kind: NodeKind::Repository,
-            id,
-            source_snapshot,
-            ..
-        } = record
-        {
+        if let Some(repository) = repository_node(record) {
             repository_nodes += 1;
-            if let Some(snapshot) = source_snapshot.as_deref() {
-                if id == repository_id {
-                    matched = Some((id.as_str(), snapshot));
+            if let Some(snapshot) = repository.source_snapshot {
+                if repository.id == repository_id {
+                    matched = Some((repository.id, snapshot));
                 }
-                sole = Some((id.as_str(), snapshot));
+                sole = Some((repository.id, snapshot));
             }
         }
     }
@@ -151,23 +146,18 @@ pub fn stored_snapshot_with_owner<'a>(
 /// repository's snapshot (which could even read `fresh`) under the caller's
 /// unmatched identity (PR #186 follow-up YY1).
 #[must_use]
-pub fn stored_snapshot_exact<'a>(
-    records: &'a [GraphRecord],
+pub fn stored_snapshot_exact<'a, R: RecordShape>(
+    records: &'a [R],
     repository_id: &str,
 ) -> Option<&'a SourceSnapshotPayload> {
-    records.iter().find_map(|record| {
-        if let GraphRecord::Node {
-            kind: NodeKind::Repository,
-            id,
-            source_snapshot,
-            ..
-        } = record
-            && id == repository_id
-        {
-            return source_snapshot.as_deref();
-        }
-        None
-    })
+    records
+        .iter()
+        .filter_map(repository_node)
+        .find_map(|repository| {
+            (repository.id == repository_id)
+                .then_some(repository.source_snapshot)
+                .flatten()
+        })
 }
 
 /// Returns the stored snapshot and its owner when exactly **one** `Repository`
@@ -180,26 +170,30 @@ pub fn stored_snapshot_exact<'a>(
 /// used. When multiple stamped repositories are present the caller must require
 /// an explicit repository selector.
 #[must_use]
-pub fn stored_snapshot_sole_stamped<'a>(
-    records: &'a [GraphRecord],
+pub fn stored_snapshot_sole_stamped<'a, R: RecordShape>(
+    records: &'a [R],
 ) -> Option<(&'a str, &'a SourceSnapshotPayload)> {
     let mut stamped: Option<(&'a str, &'a SourceSnapshotPayload)> = None;
     for record in records {
-        if let GraphRecord::Node {
-            kind: NodeKind::Repository,
-            id,
-            source_snapshot: Some(snapshot),
-            ..
-        } = record
+        if let Some(repository) = repository_node(record)
+            && let Some(snapshot) = repository.source_snapshot
         {
             if stamped.is_some() {
                 // More than one stamped repository — result is ambiguous.
                 return None;
             }
-            stamped = Some((id.as_str(), snapshot));
+            stamped = Some((repository.id, snapshot));
         }
     }
     stamped
+}
+
+/// `record`, when it is a `Repository` node.
+fn repository_node<R: RecordShape>(record: &R) -> Option<NodeShape<'_>> {
+    match record.shape() {
+        Shape::Node(node) if node.kind == NodeKind::Repository => Some(node),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

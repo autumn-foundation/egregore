@@ -153,3 +153,70 @@ fn a_forget_does_not_wait_for_a_read_under_way() {
         .expect("reads");
     assert_eq!(records.len(), 1);
 }
+
+fn slim_store(len: usize) -> SlimRecords {
+    let json = serde_json::to_string(&store(len)).expect("the records encode");
+    serde_json::from_str(&json).expect("the records read as slim ones")
+}
+
+#[test]
+fn a_slim_read_is_kept_until_a_write() {
+    let cache = RecordsCache::new();
+    let read = |len: usize| move || Ok::<_, String>(slim_store(len));
+    let first = cache
+        .get_or_read_slim(Some(generation(3)), read(2))
+        .expect("reads");
+    let second = cache
+        .get_or_read_slim(Some(generation(3)), read(5))
+        .expect("reuses");
+    assert!(Arc::ptr_eq(&first, &second));
+    let after = cache
+        .get_or_read_slim(Some(generation(4)), read(5))
+        .expect("reads again");
+    assert_eq!(after.records().len(), 5);
+    assert!(
+        cache.kept(&generation(4)).is_none(),
+        "a slim read holds no full records"
+    );
+}
+
+#[test]
+fn a_full_read_lets_go_of_the_slim_copy() {
+    let cache = RecordsCache::new();
+    let slim = cache
+        .get_or_read_slim(Some(generation(3)), || Ok::<_, String>(slim_store(2)))
+        .expect("reads");
+    let full = cache
+        .get_or_read(Some(generation(3)), || Ok::<_, String>(store(2)))
+        .expect("reads");
+    assert_eq!(Arc::strong_count(&slim), 1, "only this test holds it");
+    let kept = cache.kept(&generation(3)).expect("the full records");
+    assert!(Arc::ptr_eq(&kept, &full));
+    assert!(cache.kept(&generation(4)).is_none());
+}
+
+/// A write makes the full records stale. The explorer then reads a slim
+/// copy, and the server does not hold both.
+#[test]
+fn a_slim_read_lets_go_of_the_stale_full_records() {
+    let cache = RecordsCache::new();
+    let full = cache
+        .get_or_read(Some(generation(3)), || Ok::<_, String>(store(2)))
+        .expect("reads");
+    cache
+        .get_or_read_slim(Some(generation(4)), || {
+            assert_eq!(Arc::strong_count(&full), 1, "gone before the read");
+            Ok::<_, String>(slim_store(2))
+        })
+        .expect("reads");
+}
+
+#[test]
+fn forget_lets_go_of_the_slim_copy() {
+    let cache = RecordsCache::new();
+    let slim = cache
+        .get_or_read_slim(Some(generation(3)), || Ok::<_, String>(slim_store(2)))
+        .expect("reads");
+    cache.forget();
+    assert_eq!(Arc::strong_count(&slim), 1);
+}

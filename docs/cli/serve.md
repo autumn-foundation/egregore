@@ -185,24 +185,30 @@ diagnostic: a record that cannot be written never stops a service.
 ## Memory of a large store
 
 The daemon holds the graph, and a read tool holds each record in `eg serve`.
+The two tools of the explorer, `browse_nodes` and `node_neighbors`, need a
+few fields of each record. They hold a slim copy instead, with the whole
+nodes as compressed text, unless another tool read the records since the
+last write. The answers are the same.
 The daemon sends the records one at a time from a compressed copy, so an
 answer never exists as one text or one tree. A data feed reads the store
 only for a citation that a commit narrows.
 
 On a store of 765,000 records (173,000 nodes, 592,000 edges; Linux, 4
-cores), both processes together:
+cores), the peak of both processes together:
 
-| Step | Before | Now |
+| Step | Full records | Slim copy |
 |---|---|---|
-| Daemon after its start | 3.9 GiB | 3.8 GiB |
-| First `browse_nodes` | killed past 13 GiB | 21 s, peak 5.5 GiB |
-| 80 board posts, daemon only | peak 7.4 GiB | peak 4.1 GiB |
-| `browse_nodes` after two such feeds | not reached | 22 s, peak 6.7 GiB |
+| Daemon after its start | 3.8 GiB | 3.8 GiB |
+| First `browse_nodes` | 21 s, 5.5 GiB | 20 s, 4.3 GiB |
+| `browse_nodes` after two board feeds | 6.7 GiB | 5.6 GiB |
+| Held by `eg serve` between calls | 1.5 GiB | 0.3 GiB |
 
-A host for such a store needs 8 GiB. The mix matters more than the count: a
-node takes the daemon about 7.5 KiB and an edge about 4.5 KiB. The same
-number of records with 408,000 nodes comes to about 4.4 GiB after the start
-and an estimated peak of 7.5 GiB, which leaves an 8 GiB host little room.
+A tool that needs the whole records, such as `blast_radius`, still costs what
+the first column says. A host for such a store needs 8 GiB. The mix matters
+more than the count: a node takes the daemon about 7.5 KiB and an edge about
+4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
+after the start. With the whole records that is an estimated peak of 7.5 GiB,
+which leaves an 8 GiB host little room.
 
 ## The code feed: `/feed/code` and `/feed/status`
 
