@@ -7,10 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::patch::{FileStatus, PatchFile, Target};
+use super::members::members;
+use super::patch::{self, FileStatus, PatchFile, Target};
 use super::{Reason, after_text, is_scanned};
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
-use crate::query::{PublicApiSurface, RepositoryIndex, public_api_surface};
+use crate::languages::normalize_line_endings;
+use crate::query::{PublicApiItem, PublicApiSurface, RepositoryIndex, public_api_surface};
 use crate::scan_scope::ScanScope;
 
 /// The changed files as they stand after the change.
@@ -20,12 +22,17 @@ pub struct After {
     replaced: BTreeSet<String>,
     /// The records of the new contents.
     records: Vec<GraphRecord>,
+    /// Those contents by path.
+    texts: BTreeMap<String, String>,
+    /// The contents at the base, by base path.
+    base_texts: BTreeMap<String, String>,
 }
 
 /// Reads the changed files as they stand after the change. A file that cannot
 /// be read as code goes to `unparsed` and keeps its base records.
 pub fn read_after(
     repo: &Path,
+    base: &str,
     target: &Target,
     code: &[&PatchFile],
     scope: &ScanScope,
@@ -38,15 +45,27 @@ pub fn read_after(
                 path: repo.join(&file.path),
                 repo_relative_path: file.path.clone(),
             };
-            let records = after_text(repo, target, &file.path)
-                .and_then(|text| crate::scan_source_text_records(&source, &text, "eg-risk").ok());
-            let Some((records, _)) = records else {
+            let read = after_text(repo, target, &file.path).and_then(|text| {
+                let scan = crate::scan_source_text_records(&source, &text, "eg-risk");
+                Some((text, scan.ok()?.0))
+            });
+            let Some((text, records)) = read else {
                 unparsed.push(file.path.clone());
                 continue;
             };
             after.records.extend(records);
+            after
+                .texts
+                .insert(file.path.clone(), normalize_line_endings(&text));
         }
-        after.replaced.extend(file.old_path.clone());
+        if let Some(path) = &file.old_path {
+            after.replaced.insert(path.clone());
+            if let Some(text) = patch::file_at(repo, base, path) {
+                after
+                    .base_texts
+                    .insert(path.clone(), normalize_line_endings(&text));
+            }
+        }
     }
     after
 }
@@ -68,17 +87,14 @@ pub fn public_reasons(current: &[&GraphRecord], after: &After) -> Vec<Reason> {
     now.extend(api_records(after.records.iter()));
 
     let old = surface_of(&before);
-    let new = Declared::of(&surface_of(&now), &now);
-    let old_signatures = signatures(&before);
+    let old_details = Details::of(&before, &after.base_texts);
+    let new = Declared::of(&surface_of(&now), &Details::of(&now, &after.texts));
     let mut reasons = Vec::new();
     let mut removed: BTreeSet<&str> = BTreeSet::new();
     // Sorted by path, so a module comes before what it holds.
     for item in &old.items {
-        let signature = item
-            .signature
-            .or_else(|| old_signatures.get(item.target_record_id?).copied());
-        let key = (item.path.clone(), item.kind.clone());
-        let (code, verb) = match new.items.get(&key) {
+        let declared = new.items.get(&(item.path.clone(), item.kind.clone()));
+        let (code, verb) = match declared {
             None => {
                 let known = ancestors(&item.path).any(|module| removed.contains(module));
                 removed.insert(&item.path);
@@ -88,8 +104,11 @@ pub fn public_reasons(current: &[&GraphRecord], after: &After) -> Vec<Reason> {
                 }
                 ("public_item_removed", "removes")
             }
-            Some(declared) if !declared.contains(signature.unwrap_or_default()) => {
+            Some(now) if !now.signatures.contains(&old_details.signature(item)) => {
                 ("public_item_changed", "changes the declaration of")
+            }
+            Some(now) if now.lacks_any(old_details.members(item).as_ref()) => {
+                ("public_item_changed", "removes or changes a member of")
             }
             Some(_) => continue,
         };
@@ -109,31 +128,107 @@ pub fn public_reasons(current: &[&GraphRecord], after: &After) -> Vec<Reason> {
     reasons
 }
 
+/// What is declared under one path and kind. `cfg` variants give several.
+struct Declaration {
+    signatures: BTreeSet<String>,
+    /// `None` when one of them is in a file whose contents were not read.
+    members: Option<BTreeSet<String>>,
+}
+
+impl Declaration {
+    fn lacks_any(&self, members: Option<&BTreeSet<String>>) -> bool {
+        match (members, &self.members) {
+            (Some(old), Some(new)) => !old.is_subset(new),
+            _ => false,
+        }
+    }
+}
+
 /// What one surface declares, owned so that it can be compared with another.
 struct Declared {
-    /// Signatures by path and kind. `cfg` variants give an item several.
-    items: BTreeMap<(String, String), BTreeSet<String>>,
+    items: BTreeMap<(String, String), Declaration>,
     /// Glob re-exports, whose items cannot be listed.
     globs: BTreeSet<String>,
 }
 
 impl Declared {
-    fn of(surface: &PublicApiSurface<'_>, records: &[GraphRecord]) -> Self {
-        let by_id = signatures(records);
-        let mut items: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+    fn of(surface: &PublicApiSurface<'_>, details: &Details<'_>) -> Self {
+        let mut items: BTreeMap<_, Declaration> = BTreeMap::new();
         for item in &surface.items {
-            let signature = item
-                .signature
-                .or_else(|| by_id.get(item.target_record_id?).copied());
-            items
+            let members = details.members(item);
+            let entry = items
                 .entry((item.path.clone(), item.kind.clone()))
-                .or_default()
-                .insert(signature.unwrap_or_default().to_owned());
+                .or_insert_with(|| Declaration {
+                    signatures: BTreeSet::new(),
+                    members: Some(BTreeSet::new()),
+                });
+            entry.signatures.insert(details.signature(item));
+            entry.members = entry.members.take().zip(members).map(|(mut all, more)| {
+                all.extend(more);
+                all
+            });
         }
         Self {
             items,
             globs: globs(surface).map(|(_, glob)| glob.to_owned()).collect(),
         }
+    }
+}
+
+/// Looks up what a surface row leaves out about its declaration.
+struct Details<'a> {
+    nodes: BTreeMap<&'a str, &'a GraphRecord>,
+    texts: &'a BTreeMap<String, String>,
+}
+
+impl<'a> Details<'a> {
+    fn of(records: &'a [GraphRecord], texts: &'a BTreeMap<String, String>) -> Self {
+        let nodes = records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node { id, .. } => Some((id.as_str(), record)),
+                _ => None,
+            })
+            .collect();
+        Self { nodes, texts }
+    }
+
+    fn declaration(&self, item: &PublicApiItem<'_>) -> Option<&'a GraphRecord> {
+        let id = if item.via_reexport {
+            item.target_record_id?
+        } else {
+            item.record_id
+        };
+        self.nodes.get(id).copied()
+    }
+
+    /// The declaration's header. A re-export of something outside the graph,
+    /// such as another crate's type, is known only by its target.
+    fn signature(&self, item: &PublicApiItem<'_>) -> String {
+        match self.declaration(item) {
+            Some(GraphRecord::Node { signature, .. }) => signature.clone().unwrap_or_default(),
+            _ => item.target.clone().unwrap_or_default(),
+        }
+    }
+
+    /// `None` when the declaring file is not one of the texts.
+    fn members(&self, item: &PublicApiItem<'_>) -> Option<BTreeSet<String>> {
+        let Some(GraphRecord::Node {
+            repo_relative_path: Some(path),
+            span: Some(span),
+            ..
+        }) = self.declaration(item)
+        else {
+            return None;
+        };
+        let source = self.texts.get(path)?.get(span.start_byte..span.end_byte)?;
+        Some(
+            if matches!(item.kind.as_str(), "struct" | "enum" | "trait") {
+                members(source)
+            } else {
+                BTreeSet::new()
+            },
+        )
     }
 }
 
@@ -204,18 +299,4 @@ fn api_records<'a>(records: impl Iterator<Item = &'a GraphRecord>) -> Vec<GraphR
 
 fn surface_of(records: &[GraphRecord]) -> PublicApiSurface<'_> {
     public_api_surface(records, &RepositoryIndex::build(records), None)
-}
-
-fn signatures(records: &[GraphRecord]) -> BTreeMap<&str, &str> {
-    records
-        .iter()
-        .filter_map(|record| match record {
-            GraphRecord::Node {
-                id,
-                signature: Some(signature),
-                ..
-            } => Some((id.as_str(), signature.as_str())),
-            _ => None,
-        })
-        .collect()
 }

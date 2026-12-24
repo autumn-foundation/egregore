@@ -402,6 +402,48 @@ fn taking_away_the_way_to_a_public_item_is_a_removal() {
     );
 }
 
+#[test]
+fn a_public_type_changes_with_its_members_and_a_reexport_with_its_target() {
+    let fixture = Fixture::new(20, "");
+    let api = "mod inner;\npub use inner::Shape;\npub use std::io::Error;\n\n\
+               pub struct Config {\n    pub name: String,\n    size: u8,\n}\n\nfn private";
+    fixture.edit("src/lib.rs", "fn private", api);
+    fixture.write(
+        "src/inner.rs",
+        "pub enum Shape {\n    Round,\n    Flat,\n}\n",
+    );
+    fixture.commit("types");
+    let config = "removes or changes a member of public struct Config";
+    let shape = "removes or changes a member of public enum Shape";
+    let error = "changes the declaration of public reexport Error";
+
+    for (file, from, to, detail) in [
+        ("src/lib.rs", "    pub name: String,\n", "", Some(config)),
+        ("src/lib.rs", "    size: u8,\n", "", None),
+        (
+            "src/lib.rs",
+            "std::io::Error",
+            "std::fmt::Error",
+            Some(error),
+        ),
+        ("src/inner.rs", "    Flat,\n", "", Some(shape)),
+        (
+            "src/inner.rs",
+            "    Flat,\n",
+            "    Flat,\n    Tall,\n",
+            None,
+        ),
+    ] {
+        fixture.edit(file, from, to);
+        let answer = fixture.assess(&[]);
+        let rows = answer["reasons"]["rows"].as_array().expect("rows");
+        let details: Vec<_> = rows.iter().map(|row| row["detail"].as_str()).collect();
+        let expected: Vec<_> = detail.into_iter().map(Some).collect();
+        assert_eq!(details, expected, "{file}: {from:?} -> {to:?}");
+        fixture.git(&["checkout", "-q", "."]);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_name_that_git_quotes_can_be_reviewed() {

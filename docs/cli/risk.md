@@ -54,7 +54,7 @@ score, and the level is then `unknown` unless a `high` rule matched.
 | Code | Meaning |
 | --- | --- |
 | `public_item_removed` | An item of the library's public API is gone or can no longer be reached, because of its declaration, its re-export or a module above it |
-| `public_item_changed` | Its declaration changed |
+| `public_item_changed` | Its declaration changed, or it lost or changed a public field, an enum variant or a trait item |
 | `widely_called` | A changed function has 20 or more production callers |
 | `risk_rules_changed` | The change edits the `[risk]` rules |
 

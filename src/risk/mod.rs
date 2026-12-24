@@ -13,6 +13,7 @@
 
 mod base_tree;
 pub(crate) mod level;
+mod members;
 pub(crate) mod patch;
 mod reach;
 mod surface;
@@ -416,7 +417,14 @@ impl BaseSide<'_> {
             .filter(|file| old_code(file) || is_scanned(&file.path, self.scope))
             .collect();
         let mut unparsed = paths_of(files, FileClass::Unparsed, self.scope);
-        let after = surface::read_after(self.repo, target, &code, self.scope, &mut unparsed);
+        let after = surface::read_after(
+            self.repo,
+            self.commit,
+            target,
+            &code,
+            self.scope,
+            &mut unparsed,
+        );
         let reach = if code.iter().any(|file| old_code(file)) {
             let identity = crate::identity::compute_repository_identity(
                 self.repo,
