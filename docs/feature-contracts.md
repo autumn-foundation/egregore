@@ -3363,6 +3363,11 @@ went from 4.5 s to 0.4 s. `DaemonClient` waits out `queue_full` for up to
 `eg query semantic --daemon` answers a store with no vector index (exit 2)
 before it loads a model. See "What a write costs the worker" in
 `docs/schema/daemon-api.md`.
+Two minutes after their last use, `eg serve`, `eg mcp` and the daemon drop the
+copies of the store that they keep between calls, and on x86-64 Linux the
+binaries return freed memory to the system while idle (ADR 0022). An answer
+does not change; the first call after such a pause reads the store again. See
+"Memory at rest" in `docs/cli/serve.md`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

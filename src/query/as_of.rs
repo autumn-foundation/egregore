@@ -487,6 +487,60 @@ pub fn non_head_current_record_ids(
     not_current
 }
 
+/// The records of a history store that are current at HEAD: `records` without
+/// the IDs of [`non_head_current_record_ids`], in the same order.
+///
+/// Borrows when nothing is left out, or when the left-out records come first,
+/// as [`put_head_records_last`] leaves them. A copy of a large store is
+/// gigabytes, once for each call that runs.
+#[must_use]
+pub fn head_view<'r>(
+    records: &'r [GraphRecord],
+    index: &RepositoryIndex,
+) -> std::borrow::Cow<'r, [GraphRecord]> {
+    let non_current = non_head_current_record_ids(records, index);
+    let is_current = |record: &GraphRecord| !non_current.contains(record.id());
+    let left_out = records.iter().take_while(|r| !is_current(r)).count();
+    let rest = &records[left_out..];
+    if rest.iter().all(is_current) {
+        return rest.into();
+    }
+    rest.iter()
+        .filter(|r| is_current(r))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// Moves the records that are not current at HEAD to the front, so that
+/// [`head_view`] is a slice of `records` and not a copy.
+///
+/// Liveness reads the write order of an ID and of the tombstones that delete
+/// it. All versions of an ID move together in their order, and a tombstone
+/// stays behind them, so an active one stays active. An ID that was written
+/// again after its tombstone would be deleted by the move. Records with such an
+/// ID off HEAD keep their order, and the view is a copy.
+pub fn put_head_records_last(records: &mut Vec<GraphRecord>) {
+    let non_current = non_head_current_record_ids(records, &RepositoryIndex::build(records));
+    if non_current.is_empty() {
+        return;
+    }
+    let liveness = super::liveness::Liveness::new(records);
+    let written_again = records.iter().any(|record| {
+        matches!(record, GraphRecord::Tombstone { deleted_id, .. }
+            if non_current.contains(deleted_id) && !liveness.tombstone_active(deleted_id))
+    });
+    if written_again {
+        return;
+    }
+    let mut left_out: Vec<GraphRecord> = records
+        .extract_if(.., |record| non_current.contains(record.id()))
+        .collect();
+    let moved = left_out.len();
+    records.append(&mut left_out);
+    records.rotate_right(moved);
+}
+
 /// Whether a temporal version of `id` was recorded at its owning repository's
 /// stamped HEAD commit (any repository's HEAD when no owner resolves; a
 /// repository with no stamped HEAD counts every version as current).
@@ -953,6 +1007,15 @@ mod corpus_tests {
         .with_temporal(temporal(commit, vt))
     }
 
+    /// A version from a working-tree scan: no commit.
+    fn tree_sym(id: &str) -> GraphRecord {
+        let mut record = sym(id, "s", C2, T2);
+        if let GraphRecord::Node { temporal, .. } = &mut record {
+            *temporal = None;
+        }
+        record
+    }
+
     // ── refresh-retired symbols vs the HEAD anchor ──────────────────────────
     fn retire(deleted_id: &str) -> GraphRecord {
         GraphRecord::Tombstone {
@@ -1141,6 +1204,95 @@ mod corpus_tests {
         ];
         let index = RepositoryIndex::build(&records);
         assert!(non_head_current_record_ids(&records, &index).is_empty());
+    }
+
+    /// The view borrows once the records are ordered, and holds the same
+    /// records as the copy did before.
+    #[test]
+    fn ordered_records_give_the_head_view_without_a_copy() {
+        use std::borrow::Cow;
+
+        let mut records = vec![
+            sym("codegraph:old", "old", C1, T1),
+            sym("codegraph:a", "a", C1, T1),
+            repo_node("repo", Some(C2)),
+            sym("codegraph:old2", "old2", C1, T1),
+            sym("codegraph:a", "a", C2, T2),
+            sym("codegraph:b", "b", C2, T2),
+        ];
+        let index = RepositoryIndex::build(&records);
+        let copied = head_view(&records, &index).into_owned();
+        assert_eq!(copied.len(), 4);
+        assert!(matches!(head_view(&records, &index), Cow::Owned(_)));
+
+        let before = records.clone();
+        put_head_records_last(&mut records);
+        let Cow::Borrowed(view) = head_view(&records, &index) else {
+            panic!("the view of ordered records is a slice");
+        };
+        assert_eq!(view, copied, "same records, same order");
+        assert_eq!(
+            records[..2],
+            [before[0].clone(), before[3].clone()],
+            "nothing is lost"
+        );
+    }
+
+    /// Whatever the order of commits, refreshes and tombstones, ordering the
+    /// records changes no view and revives or deletes nothing.
+    #[test]
+    fn ordering_the_records_changes_no_answer() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(22);
+        let ids = ["codegraph:a", "codegraph:b", "codegraph:c"];
+        let mut borrowed = 0;
+        for _ in 0..4_000 {
+            let mut records = vec![repo_node("repo", Some(C2))];
+            for _ in 0..rng.gen_range(0..8) {
+                let id = ids[rng.gen_range(0..ids.len())];
+                records.push(match rng.gen_range(0..4) {
+                    0 => sym(id, "s", C1, T1),
+                    1 => sym(id, "s", C2, T2),
+                    2 => tree_sym(id),
+                    _ => retire(id),
+                });
+            }
+            let answers = |records: &[GraphRecord]| {
+                let index = RepositoryIndex::build(records);
+                let live = super::super::liveness::Liveness::new(records);
+                (
+                    head_view(records, &index).into_owned(),
+                    ids.map(|id| (live.deleted(id), live.tombstone_active(id))),
+                )
+            };
+            let before = answers(&records);
+            put_head_records_last(&mut records);
+            assert_eq!(answers(&records), before, "{records:?}");
+            let index = RepositoryIndex::build(&records);
+            borrowed += usize::from(matches!(
+                head_view(&records, &index),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+        assert!(borrowed > 2_000, "only {borrowed} of 4000 views are shared");
+    }
+
+    /// A store with no HEAD stamp keeps its order and is its own view.
+    #[test]
+    fn a_store_without_a_snapshot_is_its_own_head_view() {
+        let mut records = vec![
+            sym("codegraph:a", "a", C1, T1),
+            sym("codegraph:b", "b", C2, T2),
+        ];
+        let before = records.clone();
+        put_head_records_last(&mut records);
+        assert_eq!(records, before);
+        let index = RepositoryIndex::build(&records);
+        assert!(matches!(
+            head_view(&records, &index),
+            std::borrow::Cow::Borrowed(view) if view.len() == 2
+        ));
     }
 
     #[test]

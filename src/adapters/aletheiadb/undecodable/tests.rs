@@ -145,7 +145,7 @@ fn a_damaged_node_is_retired_and_its_source_restores_it() {
 fn a_damaged_edge_is_retired_alone() {
     let temp = tempfile::tempdir().expect("temp dir");
     let sink = store(&temp);
-    let edge_id = sink.edge_ids_by_record[EDGE][0];
+    let edge_id = sink.edge_ids_by_record.get(EDGE).expect("stored edge")[0];
     let properties = ::aletheiadb::PropertyMapBuilder::new()
         .insert("label", "some stored text")
         .build();
@@ -181,7 +181,12 @@ fn two_damaged_nodes_and_their_damaged_edge_are_retired_together() {
         .insert("producer_json", "91")
         .build();
     sink.db
-        .write(|tx| tx.update_edge(sink.edge_ids_by_record[EDGE][0], properties))
+        .write(|tx| {
+            tx.update_edge(
+                sink.edge_ids_by_record.get(EDGE).expect("stored edge")[0],
+                properties,
+            )
+        })
         .expect("damage edge");
     drop(sink);
 
@@ -407,7 +412,10 @@ fn a_write_sequence_that_blocks_the_open_is_found_and_repaired() {
         sink.db
             .write(|tx| {
                 if record_id == EDGE {
-                    tx.update_edge(sink.edge_ids_by_record[EDGE][0], damage())
+                    tx.update_edge(
+                        sink.edge_ids_by_record.get(EDGE).expect("stored edge")[0],
+                        damage(),
+                    )
                 } else {
                     tx.update_node(node_id(&sink, record_id), damage())
                 }

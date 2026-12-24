@@ -18,6 +18,7 @@ mod accuracy;
 mod advisories;
 mod advisory_paths;
 mod agent_sessions;
+mod allocator;
 mod ambiguous_time_views;
 mod antigravity;
 mod asof_file_symbols;

@@ -35,6 +35,7 @@ use crate::{
     cli::covering_tests::covering_tests_response_value,
     cli::locate::locate_response_value,
     identity::{is_local_remote_url, repository_id_matches_payload},
+    idle_release::{KEEP_IDLE, release_when_idle},
     ir::{
         AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, EdgeLabel, EvidenceLink, GraphRecord,
         IdentitySource, NodeKind, OutputHandle, PROJECT_SCHEMA_VERSION,
@@ -2030,6 +2031,7 @@ fn build_server_state(
     let shutdown = Arc::new(AtomicBool::new(false));
     let pressure = Arc::new(PressureTracker::new(config.write_queue_capacity));
     let snapshots = Arc::new(StoreSnapshots::default());
+    release_when_idle(&snapshots, KEEP_IDLE);
     let state = Arc::new(ServerState {
         tokens: Arc::clone(tokens),
         store_identity: store_identity_text(&config.data_dir),
@@ -19739,6 +19741,39 @@ mod tests {
         assert_eq!(snapshots.kept_stored_at(), None);
         assert_eq!(Arc::strong_count(&head), 1, "only this reader holds it");
         assert_eq!(Arc::strong_count(&records), 1, "only this reader holds it");
+        Ok(())
+    }
+
+    /// Without a write the snapshots go once no reader has used them for a
+    /// while, and stay while one has or still does.
+    #[test]
+    fn idle_snapshots_are_freed() -> Result<()> {
+        use crate::idle_release::ReleaseIdle;
+
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = StoreSnapshots::default();
+        let read = || {
+            snapshots
+                .head(
+                    Deadline::none(),
+                    || sink_read(&sink),
+                    read_stored_records_for_query,
+                )
+                .map_err(|error| anyhow!(error.message))
+        };
+        drop(read()?);
+        let after_first = Instant::now();
+        let head = read()?;
+        snapshots.release_idle(after_first);
+        assert!(snapshots.keeps_head(), "a reader came since");
+        snapshots.release_idle(Instant::now());
+        assert!(snapshots.keeps_head(), "a reader still holds it");
+        drop(head);
+        snapshots.release_idle(Instant::now());
+        assert!(!snapshots.keeps_head());
+        assert_eq!(snapshots.kept_stored_at(), None);
+        drop(read()?);
+        assert!(snapshots.keeps_head(), "the next reader reads again");
         Ok(())
     }
 

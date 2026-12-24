@@ -22,3 +22,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0019: Repeated Imports and Modules Get a Source-Order Ordinal](0019-repeated-import-and-module-identity.md)
 - [0020: The Daemon Keeps the Head View and Rebuilds Only What a Verb Names](0020-daemon-reads-keep-the-head-view.md)
 - [0021: A Change's Risk Score Is Its Size, Ranked Against Past Changes](0021-size-ranked-change-risk.md)
+- [0022: The Servers Give Memory Back](0022-memory-at-rest.md)

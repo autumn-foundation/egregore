@@ -47,6 +47,10 @@ at a time, so a burst of calls after a write costs one read. A daemon that
 reports no `store_generation` gets a fresh read for every call
 (`src/records_cache.rs`).
 
+Two minutes after the last tool call ends, `eg serve` drops the kept records,
+and the daemon drops its own kept reads. The next call reads the store again.
+See "Memory at rest" below and ADR 0022.
+
 Before this, a tool ran on an async worker. A Sprite has few cores, so a
 few slow calls stopped every worker, and zerg saw `/health` and
 `search_code` time out at 120 seconds while the index was up.
@@ -209,6 +213,22 @@ more than the count: a node takes the daemon about 7.5 KiB and an edge about
 4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
 after the start. With the whole records that is an estimated peak of 7.5 GiB,
 which leaves an 8 GiB host little room.
+
+## Memory at rest
+
+A burst of calls does not leave memory behind (ADR 0022). On x86-64 Linux
+the binaries use jemalloc, which returns freed memory while the process is
+idle. Kept copies of the store go two minutes after their last use.
+
+On a plain scan of 533,000 records (89,000 nodes, 444,000 edges; Linux, 4
+cores, AletheiaDB 0.5.0), both processes together, in MB:
+
+| Step | Before | Now |
+|---|---|---|
+| After the start | 2,738 | 2,274 |
+| Peak of one `blast_radius` | 4,941 | 3,463 |
+| Peak of four `blast_radius` calls at once | 8,449 | 3,929 |
+| At rest after those calls | 5,268, until the next write | 2,233 |
 
 ## The code feed: `/feed/code` and `/feed/status`
 

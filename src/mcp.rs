@@ -91,6 +91,7 @@ use crate::{
         build_observation_records_with_producer, mcp_observation_producer, now_rfc3339,
         validate_observation_request,
     },
+    idle_release::{IdleRecords, KEEP_IDLE, release_when_idle},
     ir::{EdgeLabel, EvidenceLink},
     mcp_contract::MCP_CONTRACT_VERSION,
     query,
@@ -451,6 +452,8 @@ pub struct EgregoreMcpServer {
     tool_slots: Arc<Semaphore>,
     /// The records of the last read, shared by every clone.
     records: Arc<RecordsCache>,
+    /// Drops `records` once no call has run for a while.
+    idle: Option<Arc<IdleRecords>>,
 }
 
 /// How many tool calls run at once in one server.
@@ -545,7 +548,11 @@ impl EgregoreMcpServer {
         self.records.get_or_read(generation, || {
             client
                 .get_all_records()
-                .map(|(records, _unknown, _ts)| records)
+                .map(|(mut records, _unknown, _ts)| {
+                    // Concurrent calls over HEAD then share these records.
+                    crate::query::put_head_records_last(&mut records);
+                    records
+                })
         })
     }
 
@@ -581,6 +588,16 @@ impl EgregoreMcpServer {
     #[must_use]
     pub(crate) fn with_records_cache(mut self, records: Arc<RecordsCache>) -> Self {
         self.records = records;
+        self
+    }
+
+    /// Drops the kept records once no tool call has run for [`KEEP_IDLE`].
+    /// Call it last: it watches the records that the server holds now.
+    #[must_use]
+    pub(crate) fn release_records_when_idle(mut self) -> Self {
+        let idle = Arc::new(IdleRecords::new(Arc::clone(&self.records)));
+        release_when_idle(&idle, KEEP_IDLE);
+        self.idle = Some(idle);
         self
     }
 
@@ -873,6 +890,7 @@ impl EgregoreMcpServer {
             served: None,
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
             records: Arc::new(RecordsCache::new()),
+            idle: None,
         }
     }
 
@@ -887,6 +905,7 @@ impl EgregoreMcpServer {
             served: Some(pins),
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
             records: Arc::new(RecordsCache::new()),
+            idle: None,
         }
     }
 
@@ -1673,6 +1692,7 @@ impl ServerHandler for EgregoreMcpServer {
         let server = self.clone();
         let runtime = tokio::runtime::Handle::current();
         run_tool_off_the_workers(&self.tool_slots, move || {
+            let _running = server.idle.as_ref().map(|idle| idle.call());
             let call = ToolCallContext::new(&server, request, context);
             runtime.block_on(Self::tool_router().call(call))
         })
@@ -1806,7 +1826,7 @@ pub fn run_stdio_with_repo_path(
     default_data_dir: &Path,
     default_repo_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let server = EgregoreMcpServer::new(default_data_dir.to_path_buf());
+    let server = EgregoreMcpServer::new(default_data_dir.to_path_buf()).release_records_when_idle();
     let server = match default_repo_path {
         Some(repo_path) => server.with_repo_path(repo_path.to_path_buf()),
         None => server,

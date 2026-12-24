@@ -226,7 +226,8 @@ fn mcp_service(
             repo_path: config.repo_path.clone(),
         },
     )
-    .with_records_cache(records);
+    .with_records_cache(records)
+    .release_records_when_idle();
     let rmcp_config = StreamableHttpServerConfig::default()
         .with_stateful_mode(false)
         .with_json_response(true);
