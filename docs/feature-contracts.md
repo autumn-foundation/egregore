@@ -2468,6 +2468,25 @@ over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / 
 nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls that a macro's expansion adds and what a
 child process does are out of scope. See `docs/cli/test-hazards.md`.
 
+### `eg query hash-order`
+
+`eg query hash-order` lists the iterations over a randomly seeded `HashMap` / `HashSet` (`std`,
+`hashbrown`, `ahash`) whose order can reach a result. Stored function bodies are parsed with
+Tree-sitter; a collection's type comes from an annotation, a constructor, a struct field or the
+return type behind a resolved `CALLS` edge (`type_basis`), read through the file's imports. Each
+iteration is `exposed` (`collected`, `appended`, `written`, `first_match`, `tie_break`, `position`,
+`float_sum`), `unclear` (`passed_on`, `loop_effect`, `maybe_sorted`, `tie_break`; a row only with
+`--include-unclear`) or settled (counted). A list the same function sorts later on every path is settled. A
+collection with its own hasher argument is left out; one no import proves is counted in
+`unproven_site_count`; test code in `test_site_count` unless `--include-tests`. Rows cite the
+function's span and a `site_ordinal`, with `site_span_absent_reason`, because stored bodies keep no
+line breaks. `--from` keeps what one function reaches over resolved `CALLS`, with hop, witness and
+`depth_capped`. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `ambiguous_symbol` / bad `--repo`; 2 `no_rust_functions` / `scope_not_found` /
+`no_match` (`--from` names nothing) / `no_hash_order`. Leads, never proof (`disclaimer`): macro
+arguments, `{:?}` and serialization of a map, and types nothing states are out of scope. See
+`docs/cli/hash-order.md`.
+
 ### `eg query advisories`
 
 `eg query advisories` joins the locked versions of directly-declared Cargo dependencies
@@ -3315,8 +3334,11 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `none`, `clean`, `failed`, `unclean` with `last_phase` and `same_boot`, or
 `unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
-store of 762,000 records peaks at 5.5 GiB over both processes, where it was
-killed past 13 GiB. See "Memory of a large store" in `docs/cli/serve.md`.
+store of 765,000 records peaks at 5.5 GiB over both processes, where it was
+killed past 13 GiB. `browse_nodes` and `node_neighbors` read it into a slim
+copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
+whole records take 1.5 GiB; the answers are the same. See "Memory of a large
+store" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
 at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
 stops `/health` or another request: before, a tool ran on an async worker,

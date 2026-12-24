@@ -154,7 +154,7 @@ does — so an absent field never means "this kind happens not to be covered".
 |---|---|
 | `no_enclosing_manifest` | No `Cargo.toml` in any ancestor directory **within the repository**. Typically a stray source file outside every crate — though it also covers a scan rooted inside a crate, whose manifest sits above the scan root. |
 | `virtual_manifest_only` | Every enclosing manifest is a virtual workspace root, which declares no package. |
-| `unnamed_package` | The nearest manifest declares a `[package]` whose `name` is absent or Cargo-invalid. |
+| `unnamed_package` | The nearest manifest declares a `[package]` whose `name` is absent, Cargo-invalid, or longer than 2048 bytes. |
 | `unusable_manifest` (malformed `[package]`) | The nearest manifest declares a `[package]` that wrong-types a known field (`name`/`links`/`default-run` strings; `version`/`edition`/`rust-version`/`description`/`homepage`/`repository`/`license`/`license-file`/`documentation` a string or the `x.workspace = true` inheritance table; `authors`/`keywords`/`categories`/`exclude`/`include` string arrays or inherited; `readme` a string, bool, or inherited; `publish` a bool, string array, or inherited; `build` a string, bool, or string
 array; and the
 automatic-target switches `autolib`/`autobins`/`autoexamples`/`autotests`/`autobenches`

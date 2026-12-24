@@ -2041,6 +2041,17 @@ fn replay_commit_sources(
                 );
                 continue;
             }
+            BlobExtraction::NameTooLong => {
+                replay_skip_diagnostic(
+                    repository_id,
+                    commit,
+                    path,
+                    graph,
+                    "name_too_long",
+                    crate::NAME_TOO_LONG_SUMMARY,
+                );
+                continue;
+            }
         };
         let change_id = change_ids_by_path.get(path);
         for record in records {
@@ -2168,6 +2179,8 @@ enum BlobExtraction {
     Unparseable,
     /// The blob's syntax tree exceeds the depth budget.
     SyntaxTooDeep,
+    /// A name or an inherited `cfg` condition in the blob is too long.
+    NameTooLong,
 }
 
 /// Per-replay memos: manifest outcomes by blob OID, and source extractions
@@ -2284,6 +2297,7 @@ fn extract_committed_blob(
         Ok((records, facts)) => Ok((BlobExtraction::Extracted(records), facts)),
         Err(CodegraphError::Parse { .. }) => skipped(BlobExtraction::Unparseable),
         Err(CodegraphError::SyntaxTooDeep { .. }) => skipped(BlobExtraction::SyntaxTooDeep),
+        Err(CodegraphError::NameTooLong { .. }) => skipped(BlobExtraction::NameTooLong),
         Err(error) => Err(error),
     }
 }

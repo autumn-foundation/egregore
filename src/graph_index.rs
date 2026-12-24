@@ -441,31 +441,40 @@ fn read_exact_at(file: &fs::File, mut buf: &mut [u8], mut offset: u64) -> std::i
     Ok(())
 }
 
-/// Reads the record line that starts at `offset` in a graph file. Returns
-/// `Ok(None)` when the line does not parse.
-fn read_record_in_file(file: &fs::File, offset: u64) -> std::io::Result<Option<GraphRecord>> {
+/// Reads the record line that starts at `offset` in a graph file into `buf`,
+/// over whatever an earlier read left there. Returns `Ok(None)` when the line
+/// does not parse.
+///
+/// `buf` only grows, so a caller that passes the same one for every line
+/// allocates and zeroes it once instead of once a line.
+fn read_record_in_file(
+    file: &fs::File,
+    offset: u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<GraphRecord>> {
     const CHUNK: usize = 8192;
     let file_len = file.metadata()?.len();
-    let mut line: Vec<u8> = Vec::new();
+    // Bytes of `buf` that this line has filled; the rest is stale.
+    let mut filled = 0usize;
     let mut at = offset;
-    loop {
-        if at >= file_len {
-            break;
-        }
+    while at < file_len {
         let want = CHUNK.min(usize::try_from(file_len - at).unwrap_or(CHUNK));
-        let mut chunk = vec![0u8; want];
-        read_exact_at(file, &mut chunk, at)?;
-        if let Some(end) = chunk.iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&chunk[..end]);
+        let end = filled + want;
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        let chunk = &mut buf[filled..end];
+        read_exact_at(file, chunk, at)?;
+        if let Some(newline) = chunk.iter().position(|b| *b == b'\n') {
+            filled += newline;
             break;
         }
-        line.extend_from_slice(&chunk);
+        filled = end;
         at += want as u64;
     }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    let Ok(text) = std::str::from_utf8(&line) else {
+    let line = &buf[..filled];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let Ok(text) = std::str::from_utf8(line) else {
         return Ok(None);
     };
     Ok(match read_record_line(text) {
@@ -649,6 +658,8 @@ struct FileView {
     /// more lines than the cold scan. [`LazyGraphIndex::hydrate_many`] empties
     /// it, so it never outlives one read.
     decoded: RefCell<HashMap<u64, Rc<GraphRecord>>>,
+    /// The buffer every record line is read into (see [`read_record_in_file`]).
+    line: RefCell<Vec<u8>>,
 }
 
 impl FileView {
@@ -659,6 +670,11 @@ impl FileView {
             start,
             len,
         }
+    }
+
+    /// Reads and decodes the record line at `offset`.
+    fn read_record(&self, offset: u64) -> std::io::Result<Option<GraphRecord>> {
+        read_record_in_file(&self.graph, offset, &mut self.line.borrow_mut())
     }
 }
 
@@ -674,7 +690,7 @@ impl IndexView for FileView {
         if let Some(record) = self.decoded.borrow().get(&offset) {
             return Some(Rc::clone(record));
         }
-        let Some(record) = read_record_in_file(&self.graph, offset).unwrap_or(None) else {
+        let Some(record) = self.read_record(offset).unwrap_or(None) else {
             // A validated index only points at lines that parsed at build
             // time, so a miss means damage or a changed graph.
             self.failed.set(true);
@@ -1044,6 +1060,7 @@ impl LazyGraphIndex {
                 tables: header.tables,
                 failed: Cell::new(false),
                 decoded: RefCell::default(),
+                line: RefCell::default(),
             },
             has_temporal_history: header.has_temporal_history,
         })
@@ -1104,7 +1121,7 @@ impl LazyGraphIndex {
         for offset in offsets {
             let record = match decoded.remove(&offset) {
                 Some(record) => Some(Rc::unwrap_or_clone(record)),
-                None => read_record_in_file(&self.view.graph, offset)?,
+                None => self.view.read_record(offset)?,
             };
             match record {
                 Some(record) => records.push(record),
@@ -2657,6 +2674,95 @@ mod tests {
         assert!(index.view.decoded.borrow().is_empty());
         let again = index.hydrate(&selector).expect("read").expect("targeted");
         assert_eq!(again, read);
+    }
+
+    /// A `Symbol` record line of exactly `len` bytes, named after `n`.
+    fn line_of(n: usize, len: usize) -> String {
+        let line = |text: String| {
+            let mut graph = Graph::new();
+            graph.push(GraphRecord::syntax_node(
+                sym_id("src/x.rs", &format!("f{n}")),
+                NodeKind::Symbol,
+                "src/x.rs".to_owned(),
+                span(1, 2),
+                format!("f{n}"),
+                "rust",
+                text,
+            ));
+            jsonl(&graph).trim_end().to_owned()
+        };
+        // The signature may be written more than once, so grow it to fit.
+        let base = line(String::new()).len();
+        let copies = line("x".to_owned()).len() - base;
+        assert_eq!((len - base) % copies, 0, "no line of {len} bytes");
+        let built = line("x".repeat((len - base) / copies));
+        assert_eq!(built.len(), len);
+        built
+    }
+
+    /// Every line reads as it does from memory, whichever line was read into
+    /// the buffer before it: shorter, longer, ending on either side of a chunk
+    /// boundary, `\r\n`-terminated, unreadable, or last with no newline.
+    #[test]
+    fn a_reused_line_buffer_reads_every_line_like_memory() {
+        let lens = [
+            1000, 8190, 8191, 8192, 8193, 8194, 1001, 16383, 16384, 16385, 40_000, 1002,
+        ];
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = Vec::new();
+        let mut push = |line: &[u8], end: &[u8]| {
+            offsets.push(bytes.len() as u64);
+            bytes.extend_from_slice(line);
+            bytes.extend_from_slice(end);
+        };
+        for (n, len) in lens.into_iter().enumerate() {
+            push(line_of(2 * n, len).as_bytes(), b"\n");
+            push(line_of(2 * n + 1, len).as_bytes(), b"\r\n");
+        }
+        push(b"{\"record_type\":", b"\n");
+        push(b"\xff\xfe", b"\n");
+        push(b"", b"\n");
+        push(line_of(99, 1003).as_bytes(), b"");
+        // Past the end of the file.
+        offsets.push(bytes.len() as u64);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("graph.jsonl");
+        fs::write(&path, &bytes).expect("write graph");
+        let file = fs::File::open(&path).expect("open graph");
+
+        let expected: Vec<Option<GraphRecord>> = offsets
+            .iter()
+            .map(|at| read_record_at(&bytes, *at))
+            .collect();
+        assert_eq!(expected.iter().flatten().count(), 2 * lens.len() + 1);
+        for first in 0..offsets.len() {
+            for second in 0..offsets.len() {
+                let mut buf = Vec::new();
+                for n in [first, second] {
+                    let read = read_record_in_file(&file, offsets[n], &mut buf).expect("read");
+                    assert!(read == expected[n], "line {n} after line {first}");
+                }
+            }
+        }
+    }
+
+    /// An index reads all its record lines into one buffer.
+    #[test]
+    fn an_index_reads_every_line_into_one_buffer() {
+        let (dir, path) = write_indexed(&sample_graph());
+        let index = LazyGraphIndex::open(&path).expect("open");
+        let selector = Selector::ByKind("Symbol".to_owned());
+        index.hydrate(&selector).expect("read").expect("targeted");
+        let buffer = |index: &LazyGraphIndex| {
+            let line = index.view.line.borrow();
+            (line.as_ptr(), line.capacity())
+        };
+        let first = buffer(&index);
+        assert!(first.1 > 0, "the lines went through the buffer");
+        index.hydrate(&selector).expect("read").expect("targeted");
+        assert_eq!(buffer(&index), first);
+        drop(dir);
     }
 
     /// Adds what an outbound walk can meet beyond [`random_call_graph`]:

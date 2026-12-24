@@ -76,6 +76,7 @@ mod failure_hotspots;
 mod file_at_point;
 mod forget;
 mod freshness_cmd;
+mod hash_order;
 mod hidden_coupling;
 mod history_window;
 mod hot_paths;
@@ -240,6 +241,7 @@ pub(crate) use file_at_point::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use forget::*;
 pub(crate) use freshness_cmd::*;
+pub(crate) use hash_order::*;
 pub(crate) use hidden_coupling::*;
 pub(crate) use hot_paths::*;
 pub(crate) use hotspots::*;
@@ -2676,6 +2678,59 @@ pub(crate) enum QuerySubcommand {
         include_tests: bool,
         /// Maximum rows returned (default 200, max 5000).
         #[arg(long, default_value_t = query::EFFECTS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List where the random iteration order of a `HashMap` or `HashSet` can
+    /// reach a result: a `Vec` or `String` built from it and not sorted, output
+    /// written in a loop, the first match, a tie in `max_by_key`, a float sum.
+    /// Iterations that cannot show the order (`count`, a `BTreeMap`, a list
+    /// sorted afterwards) are counted, never listed.
+    ///
+    /// `--from <function>` keeps only the functions that one reaches through
+    /// the call graph, with a witness call chain per row. HEAD-anchored over a
+    /// scan-history store. Rows are leads, never proof. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/hash-order.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, or a `--from` name that
+    /// several functions share; 2 typed absence: no Rust function in scope
+    /// (`no_rust_functions`), `--under` matches none (`scope_not_found`),
+    /// `--from` names none (`no_match`), or nothing to list (`no_hash_order`).
+    HashOrder {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict functions to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Keep only functions under this repo-relative path prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Keep only functions reached from this one: an exact qualified name
+        /// or a record ID.
+        #[arg(long)]
+        from: Option<String>,
+        /// Hop bound of the --from walk (default 12, max 32); 0 reads only the
+        /// function's own body.
+        #[arg(long, requires = "from")]
+        max_depth: Option<usize>,
+        /// Let the --from walk follow `ambiguous` call edges (every same-named
+        /// candidate). Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long, requires = "from")]
+        include_ambiguous: bool,
+        /// Report test code as well.
+        #[arg(long)]
+        include_tests: bool,
+        /// List iterations whose use the lane cannot judge as well.
+        #[arg(long)]
+        include_unclear: bool,
+        /// Maximum rows returned (default 200, max 5000).
+        #[arg(long, default_value_t = query::HASH_ORDER_DEFAULT_LIMIT)]
         limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
@@ -9932,6 +9987,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
         | Q::Effects { .. }
+        | Q::HashOrder { .. }
         | Q::TestHazards { .. } => true,
         _ => false,
     }
@@ -11034,6 +11090,40 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_effects_cmd(&records, &index, &options, format)
+        }
+        QuerySubcommand::HashOrder {
+            graph,
+            data_dir,
+            repo,
+            under,
+            from,
+            max_depth,
+            include_ambiguous,
+            include_tests,
+            include_unclear,
+            limit,
+            format,
+        } => {
+            let max_depth = max_depth.unwrap_or(query::HASH_ORDER_DEFAULT_MAX_DEPTH);
+            check_bound("--limit", limit, 1, query::HASH_ORDER_MAX_LIMIT);
+            check_bound("--max-depth", max_depth, 0, query::HASH_ORDER_MAX_DEPTH);
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::HashOrderOptions {
+                repo: selected.as_deref(),
+                under: under.as_deref(),
+                from: from.as_deref(),
+                max_depth,
+                include_ambiguous,
+                include_tests,
+                include_unclear,
+                limit,
+            };
+            query_hash_order_cmd(&records, &index, &options, format)
         }
         QuerySubcommand::TestHazards {
             graph,

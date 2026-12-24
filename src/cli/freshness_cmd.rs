@@ -1,4 +1,5 @@
 use super::*;
+use crate::record_shape::{NodeShape, RecordShape, Shape};
 
 /// Machine-readable report emitted by `eg freshness`.
 ///
@@ -72,9 +73,9 @@ pub(crate) fn freshness_message(verdict: Freshness) -> String {
 /// `git` commands (`GIT_OPTIONAL_LOCKS=0`, so the index is never refreshed) and
 /// never writes to the store, the tree, or any runtime files. Always produces a
 /// verdict — including `unknown` — never an error.
-pub(crate) fn assess_freshness(
+pub(crate) fn assess_freshness<R: RecordShape>(
     repo_path: &Path,
-    records: &[GraphRecord],
+    records: &[R],
     graph: Option<&Path>,
     data_dir: Option<&Path>,
     repo_id_override: Option<&str>,
@@ -136,7 +137,7 @@ pub(crate) fn assess_freshness(
     // store already requires a re-scan.
     if verdict.is_fresh() {
         let removed = identity::index_hidden_absent_source_inputs(repo_path);
-        let index = query::RepositoryIndex::build(records);
+        let index = query::RepositoryIndex::build_from(records);
         if cited_source_stale_on_disk(records, &index, &report_repository_id, repo_path, &removed) {
             verdict = Freshness::StaleDirty;
         }
@@ -450,8 +451,8 @@ pub(crate) fn path_behind_nested_git(repo_path: &Path, rel: &str) -> bool {
 ///   paths from [`identity::index_hidden_absent_source_inputs`] — a sparse-checkout
 ///   cone change removed a scanned file (FFF1) vs. a baseline omission (AAA1);
 /// - a cited file now sitting behind a nested `.git` sentinel (GGG3).
-pub(crate) fn cited_source_stale_on_disk(
-    records: &[GraphRecord],
+pub(crate) fn cited_source_stale_on_disk<R: RecordShape>(
+    records: &[R],
     index: &query::RepositoryIndex,
     owner_id: &str,
     repo_path: &Path,
@@ -460,14 +461,14 @@ pub(crate) fn cited_source_stale_on_disk(
     let removed: std::collections::HashSet<&str> = removed.iter().map(String::as_str).collect();
     records.iter().any(|record| {
         matches!(
-            record,
-            GraphRecord::Node {
+            record.shape(),
+            Shape::Node(NodeShape {
                 kind: NodeKind::File,
                 id,
-                repo_relative_path: Some(path),
+                path: Some(path),
                 ..
-            } if index.owner_of(id) == Some(owner_id)
-                && (removed.contains(path.as_str()) || path_behind_nested_git(repo_path, path))
+            }) if index.owner_of(id) == Some(owner_id)
+                && (removed.contains(path) || path_behind_nested_git(repo_path, path))
         )
     })
 }

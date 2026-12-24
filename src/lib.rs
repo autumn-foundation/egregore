@@ -136,6 +136,8 @@ pub mod query;
 pub mod query_budget;
 /// Cold query-latency budget measurement for time-to-first-symbol-answer (issue #255).
 pub mod query_latency;
+/// What a whole-store pass reads of a record.
+pub mod record_shape;
 /// A Tokio runtime that sync code may use inside or outside another runtime.
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod records_cache;
@@ -183,6 +185,9 @@ pub mod serve_data;
 pub mod serve_feed;
 /// A value that many records in a row carry unchanged.
 pub mod shared_value;
+/// The records of a store, cut down to what the explorer reads.
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod slim_records;
 /// A Sprite task that keeps the index Sprite running while it works.
 pub mod sprite_task;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).
@@ -881,6 +886,11 @@ pub(crate) enum SourceFileScanOutcome {
 pub(crate) const SYNTAX_TOO_DEEP_SUMMARY: &str =
     "skipped source file: syntax nests deeper than the extraction depth limit";
 
+/// Fixed summary of the `name_too_long` skip diagnostic, shared by the scan
+/// funnel and history replay so both name the class identically.
+pub(crate) const NAME_TOO_LONG_SUMMARY: &str =
+    "skipped source file: a name or cfg condition in it is longer than the extraction length limit";
+
 /// Builds the `Diagnostic` node for a source file skipped during scanning
 /// (issue #438).
 ///
@@ -997,6 +1007,20 @@ pub(crate) fn scan_source_file_records(
                     &repo_relative_path,
                     "syntax_too_deep",
                     SYNTAX_TOO_DEEP_SUMMARY,
+                )),
+                repo_relative_path,
+                extension,
+            });
+        }
+        // The fifth skip class: records repeat the names around them, so a
+        // very long one would multiply into more memory than the host has.
+        Err(CodegraphError::NameTooLong { .. }) => {
+            return Ok(SourceFileScanOutcome::Skipped {
+                diagnostic: Box::new(skipped_source_diagnostic(
+                    repository_id,
+                    &repo_relative_path,
+                    "name_too_long",
+                    NAME_TOO_LONG_SUMMARY,
                 )),
                 repo_relative_path,
                 extension,

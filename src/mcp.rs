@@ -95,9 +95,11 @@ use crate::{
     ir::{EdgeLabel, EvidenceLink},
     mcp_contract::MCP_CONTRACT_VERSION,
     query,
-    records_cache::RecordsCache,
+    record_shape::RecordShape,
+    records_cache::{ReadRecords, RecordsCache},
     schema_version::{UnknownSchemaVersion, record_version, validate_record_version},
     semantic_confidence::{ConfidenceBand, SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_SELECTION_BASIS},
+    slim_records::SlimRecords,
 };
 
 // ── Tool parameter types ──────────────────────────────────────────────────────
@@ -552,6 +554,33 @@ impl EgregoreMcpServer {
                     records
                 })
         })
+    }
+
+    /// Answers a call of the explorer, which reads a few fields of each
+    /// record. It takes the full records when a call since the last write
+    /// read them, else a slim copy ([`SlimRecords`]), which takes a small
+    /// part of the memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `daemon_not_running` or `daemon_stale` envelope.
+    fn explore(
+        &self,
+        data_dir: &Path,
+        over_records: impl FnOnce(&[GraphRecord]) -> Value,
+        over_slim: impl FnOnce(&SlimRecords) -> Value,
+    ) -> Result<Value, Value> {
+        let failed = |error: anyhow::Error| daemon_error(&error.to_string());
+        let client = DaemonClient::from_data_dir(data_dir).map_err(failed)?;
+        // As in `current_records`: a fresh read reports the real failure.
+        let generation = client.store_generation().ok().flatten();
+        self.records
+            .get_or_read_slim(generation, || client.get_slim_records())
+            .map(|records| match records {
+                ReadRecords::Full(records) => over_records(&records),
+                ReadRecords::Slim(records) => over_slim(&records),
+            })
+            .map_err(failed)
     }
 
     /// Keeps the records of the last read in `records`, which the feeds of
@@ -1466,23 +1495,33 @@ impl EgregoreMcpServer {
     pub fn browse_nodes(&self, Parameters(args): Parameters<BrowseNodesArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let records = match self.read_records(&data_dir) {
-            Ok(records) => records,
-            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
+        let query = crate::explore::BrowseQuery {
+            text: args.text.as_deref(),
+            kind: args.kind.as_deref(),
+            domain: args.domain.as_deref(),
+            repo: args.repo.as_deref(),
+            after: args.after.as_deref(),
+            limit: args.limit,
         };
-        let mut payload = crate::explore::browse_nodes(
-            &records,
-            &crate::explore::BrowseQuery {
-                text: args.text.as_deref(),
-                kind: args.kind.as_deref(),
-                domain: args.domain.as_deref(),
-                repo: args.repo.as_deref(),
-                after: args.after.as_deref(),
-                limit: args.limit,
+        let answer = self.explore(
+            &data_dir,
+            |records| {
+                let mut payload = crate::explore::browse_nodes(records, &query);
+                stamp_freshness_on_payload(&mut payload, records, &repo_path, Some(&data_dir));
+                payload
+            },
+            |slim| {
+                let mut payload = crate::explore::browse_nodes(slim.records(), &query);
+                stamp_freshness_on_payload(
+                    &mut payload,
+                    slim.records(),
+                    &repo_path,
+                    Some(&data_dir),
+                );
+                payload
             },
         );
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        serde_json::to_string(&answer.unwrap_or_else(|error| error)).unwrap_or_default()
     }
 
     /// Returns one node, its fields, and the edges in and out of it with a
@@ -1502,13 +1541,25 @@ impl EgregoreMcpServer {
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let records = match self.read_records(&data_dir) {
-            Ok(records) => records,
-            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
-        };
-        let mut payload = crate::explore::node_neighbors(&records, &args.id, args.limit);
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        let answer = self.explore(
+            &data_dir,
+            |records| {
+                let mut payload = crate::explore::node_neighbors(records, &args.id, args.limit);
+                stamp_freshness_on_payload(&mut payload, records, &repo_path, Some(&data_dir));
+                payload
+            },
+            |slim| {
+                let mut payload = slim.node_neighbors(&args.id, args.limit);
+                stamp_freshness_on_payload(
+                    &mut payload,
+                    slim.records(),
+                    &repo_path,
+                    Some(&data_dir),
+                );
+                payload
+            },
+        );
+        serde_json::to_string(&answer.unwrap_or_else(|error| error)).unwrap_or_default()
     }
 
     /// The span signatures of the store by p95, error rate or count, over a
@@ -3094,8 +3145,8 @@ fn symbol_at_row(record: &GraphRecord) -> Option<Value> {
 /// byte-identical across calls (the stored `scanned_at` is record data, fixed
 /// for a fixed store).
 #[must_use]
-pub fn tool_freshness_stamp(
-    records: &[GraphRecord],
+pub fn tool_freshness_stamp<R: RecordShape>(
+    records: &[R],
     repo_path: &Path,
     data_dir: Option<&Path>,
 ) -> Value {
@@ -3124,9 +3175,9 @@ pub fn tool_freshness_stamp(
 /// Freshness is a trust signal, never suppression: the stamp is purely additive
 /// and the full answer payload is preserved. Error payloads (`ok: false`) are
 /// left untouched — freshness annotates answers, not failures.
-pub fn stamp_freshness_on_payload(
+pub fn stamp_freshness_on_payload<R: RecordShape>(
     payload: &mut Value,
-    records: &[GraphRecord],
+    records: &[R],
     repo_path: &Path,
     data_dir: Option<&Path>,
 ) {

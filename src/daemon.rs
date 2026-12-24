@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use chrono::DateTime;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 mod receipts;
@@ -49,6 +49,7 @@ use crate::{
         RecordVersion, UNKNOWN_SCHEMA_VERSION_CODE, UnknownSchemaVersion, accepted_record_tuples,
         validate_record_version,
     },
+    slim_records::SlimRecords,
 };
 
 mod packed_records;
@@ -2439,26 +2440,27 @@ pub struct StoreGeneration {
 
 /// The body of a `GET /v1/records` answer.
 #[derive(Deserialize)]
-struct AllRecordsEnvelope {
-    result: AllRecordsResult,
+struct AllRecordsEnvelope<T> {
+    result: AllRecordsResult<T>,
 }
 
 #[derive(Deserialize)]
-struct AllRecordsResult {
-    records: Vec<GraphRecord>,
+struct AllRecordsResult<T> {
+    records: T,
     #[serde(default)]
     unknown_schema_versions: Vec<UnknownSchemaVersion>,
     #[serde(default)]
     snapshot_timestamp: Option<serde_json::Value>,
 }
 
-/// What the store holds: its records, the tally of records of an unknown
-/// schema version, and the snapshot time.
-type AllRecords = (Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String);
+/// What the store holds: its records in the form that the caller reads them
+/// into, the tally of records of an unknown schema version, and the snapshot
+/// time.
+type AllRecords<T = Vec<GraphRecord>> = (T, Vec<UnknownSchemaVersion>, String);
 
 /// How the daemon answered `GET /v1/records`.
-enum RecordsRead {
-    Records(AllRecords),
+enum RecordsRead<T> {
+    Records(AllRecords<T>),
     Refused { status: u16, body: String },
 }
 
@@ -2472,8 +2474,8 @@ const RECORDS_READ_BUFFER_BYTES: usize = 256 * 1024;
 /// JSON tree, then a clone of the records out of it, held three copies of
 /// the whole store at once: over a store of 140,000 records, more than a
 /// gigabyte. Even the text alone is over half a gigabyte at 760,000.
-fn parse_all_records_response(body: impl Read) -> Result<AllRecords> {
-    let envelope: AllRecordsEnvelope =
+fn parse_all_records_response<T: DeserializeOwned>(body: impl Read) -> Result<AllRecords<T>> {
+    let envelope: AllRecordsEnvelope<T> =
         serde_json::from_reader(body).context("failed to parse daemon records response")?;
     let result = envelope.result;
     let snapshot_timestamp = result
@@ -3452,6 +3454,21 @@ impl DaemonClient {
     /// Returns an error if the daemon does not respond successfully or the
     /// response cannot be parsed.
     pub fn get_all_records(&self) -> Result<(Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String)> {
+        self.read_all_records()
+    }
+
+    /// Fetches all records from the daemon, cut down as they arrive to what
+    /// the explorer reads. The whole records are never in memory together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon does not respond successfully or the
+    /// response cannot be parsed.
+    pub fn get_slim_records(&self) -> Result<SlimRecords> {
+        self.read_all_records().map(|(records, _, _)| records)
+    }
+
+    fn read_all_records<T: DeserializeOwned>(&self) -> Result<AllRecords<T>> {
         let answer = self.request_records()?;
         let refused = match answer {
             RecordsRead::Records(records) => return Ok(records),
@@ -3475,7 +3492,7 @@ impl DaemonClient {
 
     /// Asks for every record once, and decodes them as they arrive: the text
     /// of the answer is never in memory as a whole.
-    fn request_records(&self) -> Result<RecordsRead> {
+    fn request_records<T: DeserializeOwned>(&self) -> Result<RecordsRead<T>> {
         let stream = self.send("GET", "/v1/records", None, CLIENT_OPERATION_TIMEOUT, true)?;
         let mut answer = BufReader::with_capacity(RECORDS_READ_BUFFER_BYTES, stream);
         let status = read_response_head(&mut answer)?;
@@ -17088,7 +17105,8 @@ mod records_response_tests {
             r#"{{"ok":true,"result":{{"records":[{EDGE}],"unknown_schema_versions":[],"snapshot_timestamp":"2026-12-18T17:00:00Z"}}}}"#
         );
         let (records, unknown, at) =
-            parse_all_records_response(body.as_bytes()).expect("the body parses");
+            parse_all_records_response::<Vec<GraphRecord>>(body.as_bytes())
+                .expect("the body parses");
         let tree: serde_json::Value = serde_json::from_str(&body).expect("JSON");
         let through_tree: Vec<GraphRecord> =
             serde_json::from_value(tree["result"]["records"].clone()).expect("records");
@@ -17112,7 +17130,7 @@ mod records_response_tests {
         ] {
             let body = format!(r#"{{"ok":true,"result":{result}}}"#);
             let (records, unknown, at) =
-                parse_all_records_response(body.as_bytes()).expect("parses");
+                parse_all_records_response::<Vec<GraphRecord>>(body.as_bytes()).expect("parses");
             assert!(records.is_empty(), "{result}");
             assert!(unknown.is_empty(), "{result}");
             assert_eq!(at, "", "{result}");
@@ -17125,7 +17143,7 @@ mod records_response_tests {
         let body = format!(r#"{{"ok":true,"result":{{"records":[{EDGE},{EDGE}]}}}}"#);
         for end in [body.len() - 1, body.len() - 3, body.len() / 2] {
             assert!(
-                parse_all_records_response(&body.as_bytes()[..end]).is_err(),
+                parse_all_records_response::<Vec<GraphRecord>>(&body.as_bytes()[..end]).is_err(),
                 "cut at {end}"
             );
         }
@@ -17147,7 +17165,7 @@ mod records_response_tests {
     fn a_body_without_records_is_an_error() {
         for body in ["{}", r#"{"ok":true,"result":{}}"#, "not json"] {
             assert!(
-                parse_all_records_response(body.as_bytes()).is_err(),
+                parse_all_records_response::<Vec<GraphRecord>>(body.as_bytes()).is_err(),
                 "{body}"
             );
         }

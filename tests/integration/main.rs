@@ -92,6 +92,7 @@ mod freshness;
 mod git_scope_scan;
 mod go_scan;
 mod graph_index;
+mod hash_order;
 #[cfg(feature = "embedded-aletheiadb")]
 mod head_anchor_versions_558;
 #[cfg(feature = "embedded-aletheiadb")]
@@ -315,3 +316,5 @@ mod git_config_command_exec;
 mod scan_symlink_escape;
 // Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
 mod write_error_remedy;
+// Warden: one long name in a source file never exhausts memory in eg scan.
+mod long_name_scan;

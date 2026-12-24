@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::ir::GraphRecord;
+use crate::record_shape::{RecordShape, Shape};
 
 /// Precomputed latest-write-wins liveness view over an append-ordered record
 /// slice. See the module docs for the invariant and its equivalence to the
@@ -55,9 +56,9 @@ use crate::ir::GraphRecord;
 /// [`Liveness::is_latest_node_version`] call, because most callers only ask
 /// [`Liveness::deleted`]. Every answer equals the eager all-id build (the
 /// `matches_eager_reference_on_every_short_sequence` test enumerates it).
-pub struct Liveness<'a> {
+pub struct Liveness<'a, R = GraphRecord> {
     /// The append-ordered slice the lazy version maps are built from.
-    records: &'a [GraphRecord],
+    records: &'a [R],
     /// Greatest index of a `Node`/`Edge` write per TOMBSTONED id (cross-kind).
     /// Lookup-only, so hashed: no answer depends on its iteration order.
     last_write: HashMap<&'a str, usize>,
@@ -74,24 +75,24 @@ pub struct Liveness<'a> {
     has_temporal: HashSet<&'a str>,
 }
 
-impl<'a> Liveness<'a> {
+impl<'a, R: RecordShape> Liveness<'a, R> {
     /// Builds the liveness view: one pass collects the tombstones, and only when
     /// there is at least one a second pass records the writes of tombstoned ids.
-    pub fn new(records: &'a [GraphRecord]) -> Self {
+    pub fn new(records: &'a [R]) -> Self {
         let mut last_tomb: HashMap<&'a str, usize> = HashMap::new();
         for (index, r) in records.iter().enumerate() {
-            if let GraphRecord::Tombstone { deleted_id, .. } = r {
-                last_tomb.insert(deleted_id.as_str(), index);
+            if let Shape::Tombstone { deleted_id } = r.shape() {
+                last_tomb.insert(deleted_id, index);
             }
         }
         let mut last_write: HashMap<&'a str, usize> = HashMap::new();
         let mut has_temporal: HashSet<&'a str> = HashSet::new();
         if !last_tomb.is_empty() {
             for (index, r) in records.iter().enumerate() {
-                let (id, temporal) = match r {
-                    GraphRecord::Node { id, temporal, .. }
-                    | GraphRecord::Edge { id, temporal, .. } => (id.as_str(), temporal.is_some()),
-                    GraphRecord::Tombstone { .. } => continue,
+                let (id, temporal) = match r.shape() {
+                    Shape::Node(node) => (node.id, node.temporal),
+                    Shape::Edge(edge) => (edge.id, edge.temporal),
+                    Shape::Tombstone { .. } => continue,
                 };
                 if let Some((&key, _)) = last_tomb.get_key_value(id) {
                     last_write.insert(key, index);
@@ -116,8 +117,8 @@ impl<'a> Liveness<'a> {
         self.last_edge_write.get_or_init(|| {
             let mut map = BTreeMap::new();
             for (index, r) in self.records.iter().enumerate() {
-                if let GraphRecord::Edge { id, .. } = r {
-                    map.insert(id.as_str(), index);
+                if let Shape::Edge(edge) = r.shape() {
+                    map.insert(edge.id, index);
                 }
             }
             map
@@ -129,8 +130,8 @@ impl<'a> Liveness<'a> {
         self.last_node_write.get_or_init(|| {
             let mut map = BTreeMap::new();
             for (index, r) in self.records.iter().enumerate() {
-                if let GraphRecord::Node { id, .. } = r {
-                    map.insert(id.as_str(), index);
+                if let Shape::Node(node) = r.shape() {
+                    map.insert(node.id, index);
                 }
             }
             map

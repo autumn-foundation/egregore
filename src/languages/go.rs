@@ -76,13 +76,18 @@ pub fn extract_file_source(
             path: file.path.clone(),
         })?;
 
-    super::common::walk_within_stack_budget(tree.root_node(), &file.path, || {
-        let mut extractor = GoExtractor::new(file, file_id, repository_id, graph, source);
-        extractor.walk(tree.root_node());
-        extractor.emit_pending_heritage_edges();
-        extractor.emit_reference_edges();
-        Ok(())
-    })
+    super::common::walk_within_budget(
+        tree.root_node(),
+        &file.path,
+        super::common::no_gates,
+        || {
+            let mut extractor = GoExtractor::new(file, file_id, repository_id, graph, source);
+            extractor.walk(tree.root_node());
+            extractor.emit_pending_heritage_edges();
+            extractor.emit_reference_edges();
+            Ok(())
+        },
+    )
 }
 
 /// A deferred embedding relationship, resolved to an `Implements` edge after the

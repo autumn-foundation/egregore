@@ -1,0 +1,144 @@
+# Indexed `--graph` read baselines (Ledger)
+
+Harness: `scripts/perf/indexed-read-callgrind.sh` (valgrind callgrind and dhat,
+strace; deterministic counts, wall-clock is not a counter here).
+
+## Workload
+
+One query of each lane that reads through the `<graph>.idx` sidecar `eg scan`
+writes by default, over multi-repository scan graphs of three sizes:
+
+| graph | records | tombstones | contents |
+| --- | ---: | ---: | --- |
+| r1 | 1,414 | 0 | semver 280ebcb |
+| r2 | 13,646 | 0 | semver + serde_json fb0e084 |
+| r4 | 63,518 | 0 | itoa 9339ca9 + semver + serde_json + ripgrep 3e85c6c |
+| churn | 107,022 | 2,010 | itoa + semver + serde_json, ripgrep 72a1303 (3e85c6c~300), one tombstone per ID the newer scan dropped, ripgrep 3e85c6c |
+| hist | 9,701 | 0 | `scan-history` of semver, 100 commits (equivalence only) |
+
+A record line of r4 is 779 bytes on average; 72 of its 63,518 lines are longer
+than 8 KiB.
+
+| run | query |
+| --- | --- |
+| symbol, change-impact | `VersionReq` |
+| deps, callers, callees, tests | `identifier::Identifier::is_empty` |
+| at, file | `src/parse.rs:40`, `src/parse.rs` |
+| who-imports | `std::fmt` |
+| hub-impact | `change-impact convert::str --depth 3`, the widest read |
+
+Columns: `Ir` total instructions; `lines` calls into
+`schema_version::read_record_line` (graph records decoded); `line read + decode`
+the inclusive Ir share of `graph_index::read_record_in_file`; `memset` its self
+Ir share; `heap bytes` and `heap blocks` dhat totals; `preads` and `pread bytes`
+positional reads of the graph file.
+
+## Baseline (trunk bbce2a5)
+
+| run | graph | Ir | lines | line read + decode | memset | heap bytes | heap blocks | preads | pread bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| symbol | r1 | 29,411,180 | 383 | 41.2% | 11.0% | 9,383,949 | 20,474 | 448 | 3,403,776 |
+| deps | r1 | 30,955,895 | 434 | 42.9% | 11.7% | 10,718,570 | 20,683 | 500 | 3,829,760 |
+| at | r1 | 20,852,788 | 209 | 32.9% | 8.5% | 6,325,057 | 13,146 | 275 | 1,981,608 |
+| file | r1 | 21,779,464 | 209 | 31.6% | 8.1% | 6,693,399 | 14,379 | 275 | 1,981,608 |
+| who-imports | r1 | 15,134,322 | 61 | 16.7% | 3.5% | 4,208,198 | 9,817 | 126 | 761,000 |
+| callers | r1 | 42,172,860 | 603 | 44.7% | 12.0% | 13,747,966 | 29,235 | 669 | 5,203,529 |
+| callees | r1 | 35,229,975 | 487 | 42.6% | 11.6% | 11,748,193 | 23,805 | 553 | 4,261,455 |
+| tests | r1 | 41,622,067 | 603 | 45.3% | 12.1% | 13,561,634 | 29,254 | 669 | 5,203,529 |
+| change-impact | r1 | 18,436,977 | 140 | 29.8% | 6.5% | 5,475,054 | 10,871 | 207 | 1,424,552 |
+| symbol | r2 | 43,772,502 | 667 | 49.0% | 12.8% | 13,992,203 | 31,215 | 732 | 5,730,304 |
+| deps | r2 | 31,382,601 | 435 | 42.5% | 11.6% | 10,784,650 | 21,356 | 501 | 3,837,952 |
+| at | r2 | 21,259,199 | 210 | 32.5% | 8.4% | 6,391,898 | 13,777 | 276 | 1,994,752 |
+| file | r2 | 22,184,853 | 210 | 31.2% | 8.1% | 6,762,252 | 15,022 | 276 | 1,994,752 |
+| who-imports | r2 | 34,680,887 | 334 | 40.0% | 8.2% | 9,163,028 | 27,947 | 399 | 3,002,368 |
+| callers | r2 | 43,099,609 | 604 | 43.8% | 11.8% | 13,887,906 | 30,724 | 670 | 5,222,400 |
+| callees | r2 | 35,777,595 | 488 | 42.1% | 11.4% | 11,832,277 | 24,683 | 554 | 4,272,128 |
+| tests | r2 | 42,531,721 | 604 | 44.4% | 12.0% | 13,701,574 | 30,743 | 670 | 5,222,400 |
+| change-impact | r2 | 31,649,508 | 413 | 53.3% | 10.9% | 9,038,144 | 17,758 | 480 | 3,665,920 |
+| symbol | r4 | 53,876,171 | 817 | 49.6% | 12.9% | 16,830,998 | 40,479 | 883 | 6,967,296 |
+| deps | r4 | 31,717,053 | 437 | 42.3% | 11.6% | 10,843,676 | 21,753 | 503 | 3,854,336 |
+| at | r4 | 21,655,699 | 212 | 32.3% | 8.4% | 6,460,122 | 14,317 | 278 | 2,011,136 |
+| file | r4 | 22,586,201 | 212 | 31.0% | 8.1% | 6,834,236 | 15,585 | 278 | 2,011,136 |
+| who-imports | r4 | 68,246,713 | 756 | 46.8% | 9.4% | 17,120,846 | 61,057 | 821 | 6,453,666 |
+| callers | r4 | 43,750,385 | 606 | 43.4% | 11.7% | 14,026,645 | 31,627 | 672 | 5,238,784 |
+| callees | r4 | 36,222,601 | 490 | 41.8% | 11.4% | 11,902,692 | 25,241 | 556 | 4,288,512 |
+| tests | r4 | 43,188,817 | 606 | 43.9% | 11.9% | 13,840,313 | 31,646 | 672 | 5,238,784 |
+| change-impact | r4 | 53,171,567 | 835 | 65.6% | 13.0% | 14,634,661 | 28,620 | 902 | 7,117,218 |
+| hub-impact | r4 | 924,028,040 | 11,938 | 40.0% | 11.7% | 246,799,391 | 898,949 | 12,035 | 98,318,754 |
+
+`read_record_in_file` allocates and zeroes a fresh 8 KiB chunk for every line it
+reads, to copy out a line that averages 779 bytes. By dhat allocation site over
+r4, that one chunk is 33.1% of all heap bytes of `deps`, 35.5% of `callers`,
+36.1% of `who-imports`, 39.7% of `hub-impact` and 46.8% of `change-impact`.
+Zeroing it is most of the `memset` column, 3.5–13.0% of instructions.
+
+Equivalence: 420 answers (15 handles x 8 lane and flag forms, 5 files x 3 lanes,
+4 modules and one `--repo` read, over r4, churn and hist), 226 of them rc 0,
+each row's scan-time `valid_time` masked. The indexed answers equal the cold
+scan's. Equivalence sha256
+`7a9a9ee8d992a025973d587c6e279ffb5c4e20dfe319c81f2a269a277dca69a0`.
+
+## After: one line buffer an index
+
+`FileView` owns the buffer and `read_record_in_file` reads every line into it.
+The buffer only grows, to the longest line read so far rounded up to a chunk, so
+it is zeroed once. Which lines are read, and the reads that fetch them, are
+unchanged: `(=)` marks a counter equal to its baseline.
+
+| run | graph | heap bytes | Δ | heap blocks | Δ | Ir | Δ | memset | lines | pread bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| symbol | r1 | 5,966,755 | −36.4% | 19,709 | −3.7% | 26,176,794 | −11.0% | 0.3% | 383 (=) | 3,403,776 (=) |
+| deps | r1 | 6,832,375 | −36.3% | 19,815 | −4.2% | 27,312,935 | −11.8% | 0.2% | 434 (=) | 3,829,760 (=) |
+| at | r1 | 4,451,717 | −29.6% | 12,728 | −3.2% | 19,113,363 | −8.3% | 0.3% | 209 (=) | 1,981,608 (=) |
+| file | r1 | 4,820,059 | −28.0% | 13,961 | −2.9% | 20,024,090 | −8.1% | 0.3% | 209 (=) | 1,981,608 (=) |
+| who-imports | r1 | 3,672,015 | −12.7% | 9,696 | −1.2% | 14,635,835 | −3.3% | 0.3% | 61 (=) | 761,000 (=) |
+| callers | r1 | 8,355,593 | −39.2% | 28,029 | −4.1% | 37,106,025 | −12.0% | 0.3% | 603 (=) | 5,203,529 (=) |
+| callees | r1 | 7,390,011 | −37.1% | 22,831 | −4.1% | 31,123,764 | −11.7% | 0.2% | 487 (=) | 4,261,455 (=) |
+| tests | r1 | 8,169,253 | −39.8% | 28,048 | −4.1% | 36,543,941 | −12.2% | 0.3% | 603 (=) | 5,203,529 (=) |
+| change-impact | r1 | 4,172,661 | −23.8% | 10,587 | −2.6% | 17,278,194 | −6.3% | 0.3% | 140 (=) | 1,424,552 (=) |
+| symbol | r2 | 8,022,067 | −42.7% | 29,882 | −4.3% | 38,152,850 | −12.8% | 0.4% | 667 (=) | 5,730,304 (=) |
+| deps | r2 | 6,889,399 | −36.1% | 20,486 | −4.1% | 27,726,593 | −11.6% | 0.3% | 435 (=) | 3,837,952 (=) |
+| at | r2 | 4,504,550 | −29.5% | 13,357 | −3.0% | 19,505,610 | −8.2% | 0.4% | 210 (=) | 1,994,752 (=) |
+| file | r2 | 4,874,904 | −27.9% | 14,602 | −2.8% | 20,432,346 | −7.9% | 0.4% | 210 (=) | 1,994,752 (=) |
+| who-imports | r2 | 6,163,485 | −32.7% | 27,280 | −2.4% | 31,860,135 | −8.1% | 0.3% | 334 (=) | 3,002,368 (=) |
+| callers | r2 | 8,475,798 | −39.0% | 29,516 | −3.9% | 38,042,163 | −11.7% | 0.4% | 604 (=) | 5,222,400 (=) |
+| callees | r2 | 7,462,558 | −36.9% | 23,707 | −4.0% | 31,663,960 | −11.5% | 0.3% | 488 (=) | 4,272,128 (=) |
+| tests | r2 | 8,289,458 | −39.5% | 29,535 | −3.9% | 37,435,863 | −12.0% | 0.4% | 604 (=) | 5,222,400 (=) |
+| change-impact | r2 | 5,272,391 | −41.7% | 16,928 | −4.7% | 28,201,450 | −10.9% | 0.2% | 413 (=) | 3,665,920 (=) |
+| symbol | r4 | 9,498,797 | −43.6% | 38,845 | −4.0% | 46,991,207 | −12.8% | 0.5% | 817 (=) | 6,967,296 (=) |
+| deps | r4 | 6,930,297 | −36.1% | 20,879 | −4.0% | 28,043,267 | −11.6% | 0.3% | 437 (=) | 3,854,336 (=) |
+| at | r4 | 4,554,646 | −29.5% | 13,893 | −3.0% | 19,882,151 | −8.2% | 0.4% | 212 (=) | 2,011,136 (=) |
+| file | r4 | 4,928,760 | −27.9% | 15,161 | −2.7% | 20,812,106 | −7.9% | 0.4% | 212 (=) | 2,011,136 (=) |
+| who-imports | r4 | 10,295,744 | −39.9% | 59,546 | −2.5% | 61,880,152 | −9.3% | 0.4% | 756 (=) | 6,453,666 (=) |
+| callers | r4 | 8,596,409 | −38.7% | 30,415 | −3.8% | 38,648,343 | −11.7% | 0.4% | 606 (=) | 5,238,784 (=) |
+| callees | r4 | 7,514,845 | −36.9% | 24,261 | −3.9% | 32,087,369 | −11.4% | 0.3% | 490 (=) | 4,288,512 (=) |
+| tests | r4 | 8,410,069 | −39.2% | 30,434 | −3.8% | 38,080,067 | −11.8% | 0.4% | 606 (=) | 5,238,784 (=) |
+| change-impact | r4 | 7,043,349 | −51.9% | 26,946 | −5.8% | 46,243,010 | −13.0% | 0.1% | 835 (=) | 7,117,218 (=) |
+| hub-impact | r4 | 139,686,359 | −43.4% | 875,034 | −2.7% | 824,493,223 | −10.8% | 1.2% | 11,938 (=) | 98,318,754 (=) |
+
+Over r4 every lane allocates 27.9–51.9% fewer heap bytes. The smallest gain is
+`who-imports` on r1 (−12.7%), which reads 61 lines. Instructions fall 3.3–13.0%,
+almost all of it the zeroing (`memset` 3.5–13.0% before, at most 1.2% after).
+
+Equivalence: the same 420 answers, sha256
+`7a9a9ee8d992a025973d587c6e279ffb5c4e20dfe319c81f2a269a277dca69a0`, identical to
+the baseline and to the cold scan.
+
+## What is left: index lookups
+
+Each posting-list lookup is a binary search over the table on disk, two
+positional reads a step (the entry, then its key). Over r4 those reads outnumber
+the reads of the graph itself:
+
+| run | preads of the graph | preads of the index | index bytes read |
+| --- | ---: | ---: | ---: |
+| callers r1 | 669 | 9,079 | 424,666 |
+| callers r2 | 670 | 11,888 | 567,777 |
+| callers r4 | 672 | 13,344 | 641,372 |
+| change-impact r4 | 902 | 2,800 | 137,627 |
+| symbol r4 | 883 | 22,211 | 1,091,348 |
+| who-imports r4 | 821 | 24,925 | 1,179,159 |
+| hub-impact r4 | 12,035 | 1,101,116 | 52,411,672 |
+
+The index file of r4 is 9,589,244 bytes, so `hub-impact` reads it more than five
+times over. This change does not touch them.

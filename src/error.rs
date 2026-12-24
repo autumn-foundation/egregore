@@ -108,6 +108,17 @@ pub enum CodegraphError {
         limit: usize,
     },
 
+    /// The file parsed, but a name in it, counted with the names of the scopes
+    /// around it, or the `cfg` conditions an item inherits are longer than the
+    /// extractors accept ([`crate::languages::common::INHERITED_TEXT_LIMITS`]).
+    /// Like [`Self::Parse`] it is a per-file skip, never an abort of the whole
+    /// scan.
+    #[error("a name or an inherited cfg condition in {path} is too long")]
+    NameTooLong {
+        /// Source file path.
+        path: PathBuf,
+    },
+
     /// A Git command failed while replaying history.
     #[error("git command failed ({command}): {message}")]
     GitCommand {
