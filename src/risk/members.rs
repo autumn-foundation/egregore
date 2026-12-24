@@ -47,7 +47,14 @@ pub fn members(source: &str) -> BTreeSet<String> {
         _ => children(body)
             .into_iter()
             .filter(|node| !matches!(node.kind(), "{" | "}"))
-            .map(|node| tokens(node, source))
+            .flat_map(|node| {
+                let text = tokens(node, source);
+                // A default body is a member of its own: implementors break when
+                // it goes, and not when it is added.
+                let default = (node.kind() == "function_item").then(|| format!("{text} default"));
+                [Some(text), default]
+            })
+            .flatten()
             .filter(|text| !text.is_empty())
             .collect(),
     }
@@ -172,6 +179,14 @@ mod tests {
                 "{before} -> {after}"
             );
         }
+    }
+
+    #[test]
+    fn a_trait_method_can_gain_a_default_body_but_not_lose_it() {
+        let required = members("pub trait T { fn f(&self); }");
+        let default = members("pub trait T { fn f(&self) {} }");
+        assert!(required.is_subset(&default));
+        assert!(!default.is_subset(&required));
     }
 
     #[test]
