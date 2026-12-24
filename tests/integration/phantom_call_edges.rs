@@ -234,7 +234,7 @@ fn same_file_call_to_unique_definition_is_labeled_resolved() {
 }
 
 #[test]
-fn same_file_call_with_in_repo_collision_is_labeled_ambiguous() {
+fn same_file_call_with_in_repo_collision_is_labeled_by_what_the_name_means() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let repo = temp.path();
     write_fixture(
@@ -242,7 +242,7 @@ fn same_file_call_with_in_repo_collision_is_labeled_ambiguous() {
         &[
             (
                 "src/alpha.rs",
-                "pub fn dupe() -> usize {\n    1\n}\n\npub fn alpha_caller() -> usize {\n    dupe()\n}\n",
+                "pub fn dupe() -> usize {\n    1\n}\n\npub fn alpha_caller() -> usize {\n    dupe()\n}\n\npub fn glob_caller() -> usize {\n    use crate::delta::*;\n    dupe()\n}\n",
             ),
             ("src/delta.rs", "pub fn dupe() -> usize {\n    2\n}\n"),
         ],
@@ -252,11 +252,21 @@ fn same_file_call_with_in_repo_collision_is_labeled_ambiguous() {
     let alpha_dupe = symbol_id(&records, "function", "alpha::dupe", "src/alpha.rs");
     let alpha_caller = symbol_id(&records, "function", "alpha::alpha_caller", "src/alpha.rs");
 
-    let call_edge = edge(&records, "CALLS", &alpha_caller, &alpha_dupe)
+    let glob_caller = symbol_id(&records, "function", "alpha::glob_caller", "src/alpha.rs");
+    let delta_dupe = symbol_id(&records, "function", "delta::dupe", "src/delta.rs");
+
+    // The caller's own module defines the name, so no other module competes
+    // (issue #716).
+    let own_edge = edge(&records, "CALLS", &alpha_caller, &alpha_dupe)
+        .expect("same-file call should produce a CALLS edge");
+    assert_eq!(own_edge["resolution"], "resolved", "{own_edge}");
+    assert!(edge(&records, "CALLS", &alpha_caller, &delta_dupe).is_none());
+
+    let call_edge = edge(&records, "CALLS", &glob_caller, &alpha_dupe)
         .expect("same-file call should produce a CALLS edge");
     assert_eq!(
         call_edge["resolution"], "ambiguous",
-        "a same-file call whose simple name matches two in-repo definitions must be \
+        "a same-file call that a glob import in the block can also bind must be \
          labeled ambiguous, not asserted as uniquely resolved: {call_edge}"
     );
     assert!(

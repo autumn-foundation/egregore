@@ -314,7 +314,7 @@ fn macro_call_survives_an_import_from_another_file() {
         ),
         ("src/other.rs", "pub fn walk() -> bool {\n    true\n}\n"),
     ]);
-    assert_eq!(scan.call("run", "walk"), Some("ambiguous"));
+    assert_eq!(scan.call("run", "walk"), Some("resolved"));
     assert_eq!(scan.call("run", "other::walk"), Some("resolved"));
 }
 
@@ -825,6 +825,172 @@ fn a_variable_does_not_shadow_a_module_of_the_same_name() {
         scan.call("api::build", "syntax::Config::octal"),
         Some("resolved")
     );
+}
+
+/// The issue #716 repro: a private function of another module is no candidate.
+#[test]
+fn bare_call_means_the_callers_own_module() {
+    let scan = scan(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod c;\n"),
+        (
+            "src/a.rs",
+            "use crate::c::*;\n\npub(crate) fn now() -> u8 {\n    1\n}\n\npub fn plain() {\n    let n = now();\n    take(&n);\n}\n\nfn take(_: &u8) {}\n",
+        ),
+        ("src/b.rs", "fn now() -> u8 {\n    2\n}\n"),
+        (
+            "src/c.rs",
+            "pub fn now() -> u8 {\n    3\n}\n\npub struct Clock;\n\nimpl Clock {\n    pub fn now(&self) -> u8 {\n        now()\n    }\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("a::plain", "a::now"), Some("resolved"));
+    assert_eq!(scan.call("a::plain", "b::now"), None);
+    assert_eq!(scan.call("a::plain", "c::now"), None);
+    assert_eq!(scan.call("c::Clock::now", "c::now"), Some("resolved"));
+    assert_eq!(scan.call("c::Clock::now", "a::now"), None);
+}
+
+/// `main.rs` and `lib.rs` share a crate root, so the file tells them apart.
+#[test]
+fn bare_call_in_a_binary_means_the_binarys_own_function() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub fn run() {}\n"),
+        ("src/main.rs", "fn run() {}\n\nfn main() {\n    run();\n}\n"),
+    ]);
+    let source = scan.id("main");
+    let calls: Vec<_> = scan
+        .0
+        .iter()
+        .filter(|record| record["label"] == "CALLS" && record["source"] == source)
+        .collect();
+    let [call] = calls.as_slice() else {
+        panic!("one call expected: {calls:?}");
+    };
+    assert_eq!(call["resolution"], "resolved");
+    let target = scan
+        .0
+        .iter()
+        .find(|record| record["id"] == call["target"])
+        .expect("target");
+    assert_eq!(target["repo_relative_path"], "src/main.rs");
+}
+
+/// Two modules of one file: each caller reaches its own function, whichever
+/// the file defines last.
+#[test]
+fn bare_call_means_the_own_module_within_one_file() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "mod a {\n    pub fn now() -> u8 {\n        1\n    }\n\n    pub fn plain() -> u8 {\n        now()\n    }\n}\n\nmod b {\n    pub fn now() -> u8 {\n        2\n    }\n\n    pub fn plain() -> u8 {\n        now()\n    }\n\n    pub fn both(clock: &Clock) -> u8 {\n        now() + clock.now()\n    }\n\n    pub struct Clock;\n\n    impl Clock {\n        pub fn now(&self) -> u8 {\n            3\n        }\n    }\n}\n\npub fn root() -> u8 {\n    a::now()\n}\n",
+    )]);
+    assert_eq!(scan.call("a::plain", "a::now"), Some("resolved"));
+    assert_eq!(scan.call("a::plain", "b::now"), None);
+    assert_eq!(scan.call("a::plain", "b::Clock::now"), None);
+    assert_eq!(scan.call("b::plain", "b::now"), Some("resolved"));
+    assert_eq!(scan.call("b::plain", "a::now"), None);
+    assert_eq!(scan.call("b::both", "b::now"), Some("resolved"));
+    assert_eq!(scan.call("b::both", "b::Clock::now"), Some("resolved"));
+    assert_eq!(scan.call("root", "a::now"), Some("resolved"));
+}
+
+/// A name that something nearer or a `cfg` can bind stays uncertain.
+#[test]
+fn own_module_function_yields_to_nearer_names() {
+    let other = "pub fn now() -> u8 {\n    2\n}\n";
+    for (case, body) in [
+        (
+            "an import in the block",
+            "pub fn plain() {\n    use crate::b::now;\n    now();\n}\n",
+        ),
+        (
+            "an import around a nested function",
+            "pub fn plain() {\n    use crate::b::now;\n    fn nested() {\n        now();\n    }\n    nested();\n}\n",
+        ),
+    ] {
+        let source = format!("fn now() -> u8 {{\n    1\n}}\n\n{body}");
+        let scan = scan(&[
+            ("src/lib.rs", "mod a;\nmod b;\n"),
+            ("src/a.rs", &source),
+            ("src/b.rs", other),
+        ]);
+        let caller = if body.contains("nested") {
+            "a::nested"
+        } else {
+            "a::plain"
+        };
+        assert_eq!(scan.call(caller, "b::now"), Some("resolved"), "{case}");
+        assert_ne!(scan.call(caller, "a::now"), Some("resolved"), "{case}");
+    }
+    for (case, source, caller) in [
+        (
+            "a glob import in the block",
+            "fn now() -> u8 {\n    1\n}\n\npub fn plain() {\n    use crate::b::*;\n    now();\n}\n",
+            "a::plain",
+        ),
+        (
+            "a sibling function in the enclosing body",
+            "fn now() -> u8 {\n    1\n}\n\npub fn plain() {\n    fn now() {}\n    fn nested() {\n        now();\n    }\n    nested();\n}\n",
+            "a::nested",
+        ),
+        (
+            "a foreign function in the block",
+            "fn now() -> u8 {\n    1\n}\n\npub fn plain() {\n    extern \"C\" {\n        fn now() -> u8;\n    }\n    unsafe { now() };\n}\n",
+            "a::plain",
+        ),
+        (
+            "a cfg alternative import",
+            "#[cfg(unix)]\nfn now() -> u8 {\n    1\n}\n#[cfg(not(unix))]\nuse crate::b::now;\n\npub fn plain() {\n    now();\n}\n",
+            "a::plain",
+        ),
+    ] {
+        let scan = scan(&[
+            ("src/lib.rs", "mod a;\nmod b;\n"),
+            ("src/a.rs", source),
+            ("src/b.rs", other),
+        ]);
+        let source = scan.id(caller);
+        let resolved = scan.0.iter().any(|record| {
+            record["label"] == "CALLS"
+                && record["source"] == source
+                && record["resolution"] == "resolved"
+        });
+        assert!(!resolved, "{case}");
+    }
+}
+
+/// `cfg` alternatives of one function are all candidates, and only they are.
+#[test]
+fn cfg_alternatives_of_the_own_function_are_the_only_candidates() {
+    let scan = scan(&[
+        ("src/lib.rs", "mod a;\nmod b;\n"),
+        (
+            "src/a.rs",
+            "#[cfg(unix)]\nfn now() -> u8 {\n    1\n}\n\n#[cfg(not(unix))]\nfn now() -> u8 {\n    2\n}\n\npub fn plain() {\n    now();\n}\n",
+        ),
+        ("src/b.rs", "pub fn now() -> u8 {\n    3\n}\n"),
+    ]);
+    let source = scan.id("a::plain");
+    let calls: Vec<_> = scan
+        .0
+        .iter()
+        .filter(|record| record["label"] == "CALLS" && record["source"] == source)
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().all(|call| call["resolution"] == "ambiguous"));
+    assert_eq!(scan.call("a::plain", "b::now"), None);
+}
+
+/// A same-named function in a child module does not hide the root's import.
+#[test]
+fn child_module_function_does_not_hide_an_import() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod b;\nuse b::now;\n\nmod inner {\n    fn now() {}\n}\n\npub fn plain() {\n    now();\n}\n",
+        ),
+        ("src/b.rs", "pub fn now() {}\n"),
+    ]);
+    assert_eq!(scan.call("plain", "b::now"), Some("resolved"));
+    assert_eq!(scan.call("plain", "inner::now"), None);
 }
 
 /// The issue #656 repro, through the binary.

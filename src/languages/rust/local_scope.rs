@@ -82,16 +82,25 @@ impl LocalScopes {
             .any(|scope| scope.variables.iter().any(|variable| variable == name))
     }
 
-    /// Records a block's `fn` item or `use` declaration, which the whole block
+    /// Records a block's value item (`fn`, `const`, `static`, a foreign function)
+    /// or `use` declaration, which the whole block
     /// sees whatever its position.
     pub(super) fn declare_block_item(&mut self, item: Node<'_>, source: &str) {
         let Some(scope) = self.scopes.last_mut() else {
             return;
         };
         match item.kind() {
-            "function_item" => {
+            "function_item" | "function_signature_item" | "const_item" | "static_item" => {
                 if let Some(name) = item.child_by_field_name("name") {
                     scope.items.push(node_source(name, source).to_owned());
+                }
+            }
+            "foreign_mod_item" => {
+                if let Some(body) = item.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for declaration in body.named_children(&mut cursor) {
+                        self.declare_block_item(declaration, source);
+                    }
                 }
             }
             "use_declaration" => {

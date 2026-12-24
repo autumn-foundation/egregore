@@ -306,8 +306,11 @@ fn the_corpus_flags_answer_the_same_through_the_daemon() {
         .map(|name| ["symbol", name])
         .chain(PATHS.iter().map(|path| ["file", path]));
     for [lane, handle] in lanes {
-        for flag in [None, Some("--at-head"), Some("--all-history")] {
-            let mut args = vec![lane, handle];
+        for (flag, role) in [None, Some("--at-head"), Some("--all-history")]
+            .into_iter()
+            .flat_map(|flag| ["all", "production", "test"].map(|role| (flag, role)))
+        {
+            let mut args = vec![lane, handle, "--role", role];
             args.extend(flag);
             let (code, local) = served.query(&args, false);
             let (daemon_code, daemon) = served.query(&args, true);
