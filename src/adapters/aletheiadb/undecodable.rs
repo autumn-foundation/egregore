@@ -10,8 +10,8 @@ use ::aletheiadb::{
 use serde::Serialize;
 
 use super::{
-    AdapterError, AdapterResult, EmbeddedAletheiaSink, acquire_write_lease, classify_store_error,
-    copy_store_for_read, read_back_error, temporal_read_key_from_properties,
+    AdapterError, AdapterResult, EmbeddedAletheiaSink, IndexesOnClose, acquire_write_lease,
+    classify_store_error, copy_store_for_read, read_back_error, temporal_read_key_from_properties,
 };
 use crate::{daemon::IngestDomain, schema_constraints::TOMBSTONE_LABEL};
 
@@ -109,7 +109,8 @@ pub struct StoredRecordRepairReport {
 /// Returns an error when the store cannot be copied or opened.
 pub fn scan_stored_records(data_dir: &Path) -> AdapterResult<StoredRecordScan> {
     let (_copy, root) = copy_store_for_read(data_dir)?;
-    EmbeddedAletheiaSink::open_unindexed(&root, None, None)?.scan_undecodable()
+    EmbeddedAletheiaSink::open_unindexed(&root, None, None, IndexesOnClose::Leave)?
+        .scan_undecodable()
 }
 
 /// Takes every undecodable record out of the store, in one transaction, under
@@ -133,7 +134,8 @@ pub fn repair_stored_records(data_dir: &Path) -> AdapterResult<StoredRecordRepai
         });
     }
     let lease = acquire_write_lease(data_dir)?;
-    let sink = EmbeddedAletheiaSink::open_unindexed(data_dir, Some(lease), None)?;
+    let sink =
+        EmbeddedAletheiaSink::open_unindexed(data_dir, Some(lease), None, IndexesOnClose::Persist)?;
     let scan = sink.scan_undecodable()?;
     let is_repairable =
         |row: &UndecodableRecord| row.action != RecordRepairAction::KeepProtectedEdge;

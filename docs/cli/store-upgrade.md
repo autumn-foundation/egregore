@@ -1,10 +1,42 @@
 # Upgrading an embedded store across `AletheiaDB` releases
 
 Egregore's embedded store (`--data-dir`) is an `AletheiaDB` data directory.
-Egregore now links `AletheiaDB` **0.4.0** (0.3.0 before it, then 0.2.0 and
-0.1.1).
+Egregore now links `AletheiaDB` **0.5.0** (0.4.0 before it, then 0.3.0, 0.2.0
+and 0.1.1).
 This page is for operators who have an existing `.egregore` directory written
 by an older `eg` build.
+
+## `AletheiaDB` 0.4.0 → 0.5.0
+
+**Short version:** a store written by a 0.4.0-linked `eg` opens in place, also
+after a crash. There is no WAL drain, no re-ingest, and no data migration.
+
+**Do not downgrade afterwards.** 0.5.0 writes a newer WAL segment version (17,
+or 18 when encrypted), because it logs the version ID of each new node and edge.
+Once a 0.5.0-linked `eg` has written to a data directory, a 0.4.0-linked `eg`
+refuses to open it (`Unsupported WAL version`) and changes nothing in it. Copy a
+store you cannot regenerate before its first 0.5.0 open: that copy is the only
+way back.
+
+What 0.5.0 changes for Egregore:
+
+- **A read no longer rewrites the indexes of its private copy** (#645). Closing
+  a store used to persist every index, even for a copy that the read deletes
+  right after. Egregore now sets `persist_on_shutdown = false` on every private
+  copy. A store that a writer opens still persists when it closes.
+- **One live handle per directory.** Every open takes an OS lock on
+  `writer.lock` in `wal/` and `indexes/`, and a second open fails while the
+  first is alive. Egregore's store lease already allows one writer, and reads
+  open a private copy, so no `eg` command opens a live directory twice. A
+  program of your own that opens the directory beside a running daemon is now
+  refused.
+- **An open can fail where it used to lose history.** If the persisted version
+  history does not restore, the open now fails; it used to warn, open with part
+  of the history, and save that part at the next persist.
+- **Inert for Egregore:** the AQL, Cypher, and SQL changes, the server and MCP
+  changes, `.albk` backups, Parquet import, and the provenance chain changes
+  (Egregore uses none of them on an operator's store), and the opt-in `cnsa2`
+  crypto profile (encrypted stores keep HKDF-SHA256).
 
 ## `AletheiaDB` 0.3.0 → 0.4.0
 

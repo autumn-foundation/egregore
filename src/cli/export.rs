@@ -61,7 +61,7 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
     validate_existing_embedded_store(data_dir)?;
 
     let (store_root, _readonly_guard) = readonly_audit_store(data_dir)?;
-    let sink = EmbeddedAletheiaSink::open_unleased(&store_root)
+    let sink = EmbeddedAletheiaSink::open_private_copy(&store_root)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
     let mut versions = sink.stored_versions().map_err(|error| {
         anyhow::anyhow!(

@@ -576,6 +576,15 @@ impl std::ops::Deref for StoreReadSnapshot {
     }
 }
 
+/// What closing a sink does to the index files of the store under it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexesOnClose {
+    /// Persist every index, so the next open replays less of the WAL.
+    Persist,
+    /// Leave them alone: the directory is a copy nobody opens again.
+    Leave,
+}
+
 /// Copies the store at `data_dir` into a private temporary directory, holding
 /// the write lease for the duration when it is free. Returns the temporary
 /// directory guard and the copied store root.
@@ -643,15 +652,23 @@ impl EmbeddedAletheiaSink {
     ///
     /// `AletheiaDB` has no read-only open: opening replays the WAL and its
     /// background persistence rewrites the index files under `data_dir`. So
-    /// this is only sound over a directory nothing else can be writing — a
-    /// private copy, or a store whose lease the caller already holds. Every
-    /// read of an operator's store goes through [`Self::open_read_snapshot`]
-    /// instead: opening the live directory while a writer (an ingest, a
+    /// this is only sound over a store whose lease the caller already holds. A
+    /// private copy opens with [`Self::open_private_copy`]. Every read of an
+    /// operator's store goes through [`Self::open_read_snapshot`] instead: opening the live directory while a writer (an ingest, a
     /// refresh, a running daemon) works in it let both persist the same files
     /// at once and left the store permanently unreadable.
     pub(crate) fn open_unleased(data_dir: impl AsRef<Path>) -> AdapterResult<Self> {
         let data_dir = data_dir.as_ref();
         Self::open_inner(data_dir, None)
+    }
+
+    /// Opens a throwaway private copy of a store, for reading only.
+    ///
+    /// Closing the sink leaves the copy's index files as they were copied.
+    /// `AletheiaDB` would otherwise rewrite the whole index set on close, into
+    /// a directory the caller is about to delete (issue #645).
+    pub(crate) fn open_private_copy(copy_root: impl AsRef<Path>) -> AdapterResult<Self> {
+        Self::open_inner_at(copy_root.as_ref(), None, None, IndexesOnClose::Leave)
     }
 
     /// Opens a read-only view of `data_dir` over a PRIVATE COPY of the store,
@@ -674,7 +691,7 @@ impl EmbeddedAletheiaSink {
         #[cfg(test)]
         READ_SNAPSHOT_OPENS.with(|opens| opens.set(opens.get() + 1));
         let (copy, root) = copy_store_for_read(data_dir.as_ref())?;
-        let sink = Self::open_inner(&root, None)?;
+        let sink = Self::open_private_copy(&root)?;
         Ok(StoreReadSnapshot { sink, _copy: copy })
     }
 
@@ -691,7 +708,8 @@ impl EmbeddedAletheiaSink {
     /// The view is the caller's responsibility to keep read-only: open it over
     /// a throwaway copy of the store when anything else (such as enabling the
     /// temporal vector index, which persists a config sidecar) could touch the
-    /// directory.
+    /// directory. Closing it leaves the index files as they are, as
+    /// [`Self::open_private_copy`] does.
     ///
     /// # Errors
     ///
@@ -700,7 +718,12 @@ impl EmbeddedAletheiaSink {
         data_dir: impl AsRef<Path>,
         as_of: DateTime<Utc>,
     ) -> AdapterResult<Self> {
-        Self::open_inner_at(data_dir.as_ref(), None, Some(commit_clock_cutoff(as_of)))
+        Self::open_inner_at(
+            data_dir.as_ref(),
+            None,
+            Some(commit_clock_cutoff(as_of)),
+            IndexesOnClose::Leave,
+        )
     }
 
     /// The node as this view sees it: current state, or as of the pinned
@@ -811,15 +834,16 @@ impl EmbeddedAletheiaSink {
     }
 
     fn open_inner(data_dir: &Path, lease: Option<StoreLease>) -> AdapterResult<Self> {
-        Self::open_inner_at(data_dir, lease, None)
+        Self::open_inner_at(data_dir, lease, None, IndexesOnClose::Persist)
     }
 
     fn open_inner_at(
         data_dir: &Path,
         lease: Option<StoreLease>,
         read_as_of: Option<::aletheiadb::Timestamp>,
+        indexes_on_close: IndexesOnClose,
     ) -> AdapterResult<Self> {
-        let mut sink = Self::open_unindexed(data_dir, lease, read_as_of)?;
+        let mut sink = Self::open_unindexed(data_dir, lease, read_as_of, indexes_on_close)?;
         sink.rebuild_lookup_indexes()?;
         Ok(sink)
     }
@@ -831,6 +855,7 @@ impl EmbeddedAletheiaSink {
         data_dir: &Path,
         lease: Option<StoreLease>,
         read_as_of: Option<::aletheiadb::Timestamp>,
+        indexes_on_close: IndexesOnClose,
     ) -> AdapterResult<Self> {
         // Test-only: cap concurrent embedded stores (and serialise under disk
         // pressure) before spinning up the store's background flush thread.
@@ -840,6 +865,7 @@ impl EmbeddedAletheiaSink {
         if is_fresh_data_dir(data_dir) {
             config.persistence.load_on_startup = false;
         }
+        config.persistence.persist_on_shutdown = indexes_on_close == IndexesOnClose::Persist;
         // Issue #54: resolve the store's storage mode from the Egregore
         // marker cross-checked against the engine's durable encryption
         // authority, fail-closed. Absent marker = legacy plaintext; the
@@ -9634,6 +9660,71 @@ mod tests {
         );
     }
 
+    /// Dates every index file of a store an hour back, so a later rewrite
+    /// shows even within one tick of the filesystem clock.
+    fn age_index_files(data_dir: &Path) -> BTreeMap<PathBuf, std::time::SystemTime> {
+        let past = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+        for path in index_file_times(data_dir).into_keys() {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("index file should open")
+                .set_modified(past)
+                .expect("index file time should set");
+        }
+        let times = index_file_times(data_dir);
+        assert!(!times.is_empty(), "the store should hold index files");
+        times
+    }
+
+    /// The modification time of every index file of a store. Leaves out the
+    /// engine's lock file, which every open writes its process ID into.
+    fn index_file_times(data_dir: &Path) -> BTreeMap<PathBuf, std::time::SystemTime> {
+        let mut times = BTreeMap::new();
+        let mut pending = vec![data_dir.join("indexes")];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).expect("index dir should list") {
+                let path = entry.expect("index entry should read").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().is_some_and(|name| name != "writer.lock") {
+                    let modified = path.metadata().and_then(|meta| meta.modified());
+                    times.insert(path, modified.expect("index file time should read"));
+                }
+            }
+        }
+        times
+    }
+
+    /// Issue #645: a read closes its private copy without rewriting the
+    /// copy's index files, on the current-state and the as-of path. A leased
+    /// open still persists them.
+    #[test]
+    fn closing_a_private_copy_leaves_its_index_files_alone() {
+        let temp = tempfile::tempdir().expect("temp dir should create");
+        let data_dir = temp.path().join("private-copy-store");
+        let id = stable_id(&["node", "symbol", "src/lib.rs", "private-copy"]);
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store should open");
+        sink.write_record(&current_symbol_record(&id, "private copy", 20))
+            .expect("symbol should write");
+        drop(sink);
+        let before = age_index_files(&data_dir);
+
+        let copy = EmbeddedAletheiaSink::open_private_copy(&data_dir).expect("copy should open");
+        assert_eq!(copy.read_all_records().expect("copy should read").len(), 1);
+        drop(copy);
+        assert_eq!(index_file_times(&data_dir), before);
+
+        let view = EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, Utc::now())
+            .expect("as-of view should open");
+        assert_eq!(view.read_all_records().expect("view should read").len(), 1);
+        drop(view);
+        assert_eq!(index_file_times(&data_dir), before);
+
+        drop(EmbeddedAletheiaSink::open(&data_dir).expect("store should reopen"));
+        assert_ne!(index_file_times(&data_dir), before);
+    }
+
     #[test]
     fn as_of_view_hides_records_committed_after_the_pin() {
         let temp = tempfile::tempdir().expect("temp dir should be created");
@@ -9743,6 +9834,8 @@ mod tests {
             .semantic_search_inner(&[1.0, 0.0], 10)
             .expect("as-of search should rerun");
         assert_eq!(semantic_ids(&again.matches), semantic_ids(&outcome.matches));
+        // The engine allows one live handle per directory.
+        drop(view);
 
         let empty = EmbeddedAletheiaSink::open_unleased_as_of(&data_dir, before_anything)
             .expect("as-of view should open");

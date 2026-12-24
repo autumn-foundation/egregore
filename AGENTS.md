@@ -22,7 +22,7 @@ cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
 
 The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
-Egregore links `AletheiaDB` 0.4.0. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
+Egregore links `AletheiaDB` 0.5.0. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
 
 ## Orient with eg first
 
