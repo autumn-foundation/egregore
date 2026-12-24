@@ -10,10 +10,12 @@ use std::{
 use tree_sitter::{Node, Parser, TreeCursor};
 
 mod local_scope;
+mod macro_calls;
 
 use self::local_scope::{
     LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings, is_public_use,
 };
+use self::macro_calls::Receiver;
 use crate::{
     error::{CodegraphError, Result},
     fs::SourceFile,
@@ -341,10 +343,6 @@ struct RustExtractor<'graph, 'source> {
     public_imports: BTreeSet<(Vec<String>, String)>,
     /// Modules with a glob import, which can bind any name.
     glob_import_modules: BTreeSet<Vec<String>>,
-    /// `(caller ID, name)` of every bare call inside a macro's arguments whose
-    /// name is neither a local binding nor an import from outside the
-    /// repository. Only the textual pass sees these calls.
-    macro_calls: BTreeSet<(String, String)>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
     inherent_impl_types: BTreeSet<String>,
@@ -369,8 +367,6 @@ struct UnboundPath {
 enum PathUser {
     Definition(usize),
     CallSite(usize),
-    /// A bare call inside a macro's arguments, by its caller's ID.
-    MacroCall(String),
 }
 
 /// The provable type of a receiver binding (issue #441).
@@ -389,9 +385,8 @@ struct TypedBinding {
 
 /// The callee-side components of a [`CallSiteFact`]: everything the callee
 /// `function` node's kind determines, before the caller identity and span
-/// are attached. Lets [`call_site_fact`](RustExtractor::call_site_fact) stay
-/// small by delegating method-receiver resolution to
-/// [`method_call_callee`](RustExtractor::method_call_callee).
+/// are attached. A call inside a macro's arguments builds the same components
+/// from its tokens (see `macro_calls`).
 struct CallCallee {
     display: String,
     segments: Vec<String>,
@@ -401,6 +396,37 @@ struct CallCallee {
     receiver_type: Option<String>,
     receiver_form: Option<SelfForm>,
     dispatch_trait: Option<String>,
+}
+
+impl CallCallee {
+    /// The call-site fact for this callee, or `None` when a path segment is
+    /// not a plain name.
+    fn into_fact(
+        self,
+        caller_id: &str,
+        caller_name: &str,
+        span: SourceSpan,
+    ) -> Option<CallSiteFact> {
+        if self.segments.is_empty() || self.segments.iter().any(|name| !is_simple_ident(name)) {
+            return None;
+        }
+        Some(CallSiteFact {
+            caller_id: caller_id.to_owned(),
+            caller_name: caller_name.to_owned(),
+            callee_display: self.display,
+            callee_segments: self.segments,
+            call_kind: self.call_kind,
+            path_root: self.path_root,
+            receiver_owner: self.receiver_owner,
+            receiver_type: self.receiver_type,
+            dispatch_trait: self.dispatch_trait,
+            callee_path: None,
+            self_form: self.receiver_form,
+            calls_local_binding: false,
+            own_functions: Vec::new(),
+            span,
+        })
+    }
 }
 
 impl<'graph, 'source> RustExtractor<'graph, 'source> {
@@ -455,7 +481,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             module_imports: BTreeMap::new(),
             public_imports: BTreeSet::new(),
             glob_import_modules: BTreeSet::new(),
-            macro_calls: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
         }
@@ -1067,8 +1092,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     ///
     /// Recursion stops at nested definition scopes (`fn`, `impl`, `trait`,
     /// `mod`) — those register their own symbols and collect their own calls —
-    /// and never enters macro token trees, comments, or string literals
-    /// (Tree-sitter parses none of them as `call_expression`).
+    /// and never enters comments or string literals. Calls inside a macro's
+    /// arguments are read from its tokens (`macro_calls`, issue #709).
     fn collect_call_sites(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
         // One cursor for the whole body: a `node.walk()` plus a collected
         // child `Vec` per level allocated twice for every node visited.
@@ -1137,17 +1162,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         match child.kind() {
             "function_item" | "impl_item" | "trait_item" | "mod_item" | "macro_definition" => {}
             "macro_invocation" => {
-                // Macro token trees are otherwise never walked (Tree-sitter
-                // parses none of their contents as `call_expression`). A
-                // NARROW exception (issue #445): a route-registration macro
-                // in the closed set (`routes![…]`) contributes one
-                // route-registration reference per bare handler identifier.
+                // A route-registration macro in the closed set (`routes![…]`,
+                // issue #445) also contributes one route-registration
+                // reference per bare handler identifier.
                 self.collect_route_registrations(child, caller_id, caller_name);
-                self.collect_local_calls_in_macro(child, caller_id, caller_name);
+                self.collect_macro_call_sites(child, caller_id, caller_name);
             }
             "call_expression" => {
                 if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
-                    self.record_call_site(fact, child);
+                    let receiver_scope = self.call_receiver_scope(child);
+                    self.record_call_site(fact, receiver_scope);
                 }
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
             }
@@ -1178,70 +1202,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
             }
             _ => self.collect_call_sites_at(cursor, caller_id, caller_name),
-        }
-    }
-
-    /// Records each `name(…)` in a macro's token tree whose `name` is a local
-    /// binding (issue #656). The textual pass reads macro tokens, so without
-    /// the fact `assert_eq!(walk(), 2)` on a closure `walk` would call a
-    /// same-file function `walk`. Any other name goes to `macro_calls` alone.
-    fn collect_local_calls_in_macro(&mut self, node: Node<'_>, caller_id: &str, caller_name: &str) {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            if child.kind() == "token_tree" {
-                self.collect_local_calls_in_macro(child, caller_id, caller_name);
-                continue;
-            }
-            let is_call = child.kind() == "identifier"
-                && child.next_sibling().is_some_and(|next| {
-                    next.kind() == "token_tree" && self.node_text(next).starts_with('(')
-                });
-            if !is_call {
-                continue;
-            }
-            let name = self.node_text(child);
-            let before = self.source[..child.start_byte()].trim_end();
-            if before.ends_with('.') && !before.ends_with("..") {
-                continue;
-            }
-            // `crate::walk()` skips every local binding. A path through
-            // another module does not name this body's `walk`.
-            let local = if let Some(qualifier) = before.strip_suffix("::") {
-                let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                let last = qualifier.trim_end().rsplit(|c| !is_word(c)).next();
-                if !matches!(last, Some("crate" | "self" | "super")) {
-                    continue;
-                }
-                None
-            } else {
-                self.local_scopes.lookup_value(name)
-            };
-            if local != Some(LocalName::Variable) {
-                self.unbound_paths.push(UnboundPath {
-                    user: PathUser::MacroCall(caller_id.to_owned()),
-                    module_names: self.module_names.clone(),
-                    path: name.to_owned(),
-                    local,
-                    in_glob_block: self.local_scopes.has_glob_import(),
-                });
-                continue;
-            }
-            self.facts.call_sites.push(CallSiteFact {
-                caller_id: caller_id.to_owned(),
-                caller_name: caller_name.to_owned(),
-                callee_display: name.to_owned(),
-                callee_segments: vec![name.to_owned()],
-                call_kind: CallKind::Direct,
-                path_root: CallPathRoot::Unqualified,
-                receiver_owner: None,
-                receiver_type: None,
-                dispatch_trait: None,
-                callee_path: None,
-                self_form: None,
-                calls_local_binding: true,
-                own_functions: Vec::new(),
-                span: span(child),
-            });
         }
     }
 
@@ -1292,7 +1252,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     }
 
     /// Records a call site and queues the path that names its callee.
-    fn record_call_site(&mut self, mut fact: CallSiteFact, call: Node<'_>) {
+    /// `receiver_scope` is the [`Self::receiver_scope`] of a typed receiver.
+    fn record_call_site(
+        &mut self,
+        mut fact: CallSiteFact,
+        receiver_scope: Option<(Option<LocalName>, bool)>,
+    ) {
         let written = match fact.call_kind {
             CallKind::Direct => Some(fact.callee_display.clone()),
             CallKind::Path => fact
@@ -1321,16 +1286,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 match fact.call_kind {
                     CallKind::Direct => (self.local_scopes.lookup_value(head), in_glob_block),
                     // The receiver's type was written at its declaration.
-                    CallKind::Method => call
-                        .child_by_field_name("function")
-                        .and_then(|function| {
-                            let function =
-                                function.child_by_field_name("function").unwrap_or(function);
-                            self.receiver_binding(function)
-                        })
-                        .map_or((None, false), |binding| {
-                            (binding.local.clone(), binding.in_glob_block)
-                        }),
+                    CallKind::Method => receiver_scope.unwrap_or((None, false)),
                     _ => (self.local_scopes.lookup_type(head), in_glob_block),
                 }
             };
@@ -1387,11 +1343,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                         call.own_functions = own_functions.to_vec();
                     }
                     call.callee_path = binding;
-                }
-                PathUser::MacroCall(caller_id) => {
-                    if binding != Some(PathBinding::External) {
-                        self.macro_calls.insert((caller_id, unbound.path));
-                    }
                 }
             }
         }
@@ -1531,77 +1482,68 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             function = function.child_by_field_name("function")?;
         }
         let callee = match function.kind() {
-            "identifier" => {
-                let name = self.node_text(function).trim().to_owned();
-                CallCallee {
-                    display: name.clone(),
-                    segments: vec![name],
-                    call_kind: CallKind::Direct,
-                    receiver_owner: None,
-                    path_root: CallPathRoot::Unqualified,
-                    receiver_type: None,
-                    receiver_form: None,
-                    dispatch_trait: None,
-                }
-            }
-            "scoped_identifier" => {
-                let display = self.node_text(function).trim().to_owned();
-                let segments = self.normalize_call_path(&display)?;
-                // Classify the leading crate scope BEFORE it is lost to
-                // normalization (issue #440): a `crate`/`self`/`super` head names
-                // the caller's own crate; any other head may name a workspace
-                // crate, so retain the raw first segment for the registry lookup.
-                let path_root = match display.split("::").next().map(str::trim) {
-                    Some("crate" | "self" | "super") => CallPathRoot::CurrentCrate,
-                    Some(first) if !first.is_empty() => CallPathRoot::Leading(first.to_owned()),
-                    _ => CallPathRoot::Unqualified,
-                };
-                CallCallee {
-                    display,
-                    segments,
-                    call_kind: CallKind::Path,
-                    receiver_owner: None,
-                    path_root,
-                    receiver_type: None,
-                    receiver_form: None,
-                    dispatch_trait: None,
-                }
-            }
+            "identifier" => Self::direct_callee(self.node_text(function).trim()),
+            "scoped_identifier" => self.path_callee(self.node_text(function).trim())?,
             "field_expression" => self.method_call_callee(function)?,
             _ => return None,
         };
-        if callee.segments.is_empty()
-            || callee
-                .segments
-                .iter()
-                .any(|segment| !is_simple_ident(segment))
-        {
-            return None;
+        callee.into_fact(caller_id, caller_name, span(node))
+    }
+
+    /// The callee of a bare call `name()`.
+    fn direct_callee(name: &str) -> CallCallee {
+        CallCallee {
+            display: name.to_owned(),
+            segments: vec![name.to_owned()],
+            call_kind: CallKind::Direct,
+            receiver_owner: None,
+            path_root: CallPathRoot::Unqualified,
+            receiver_type: None,
+            receiver_form: None,
+            dispatch_trait: None,
         }
-        Some(CallSiteFact {
-            caller_id: caller_id.to_owned(),
-            caller_name: caller_name.to_owned(),
-            callee_display: callee.display,
-            callee_segments: callee.segments,
-            call_kind: callee.call_kind,
-            path_root: callee.path_root,
-            receiver_owner: callee.receiver_owner,
-            receiver_type: callee.receiver_type,
-            dispatch_trait: callee.dispatch_trait,
-            callee_path: None,
-            self_form: callee.receiver_form,
-            calls_local_binding: false,
-            own_functions: Vec::new(),
-            span: span(node),
+    }
+
+    /// The callee of a path call `a::b::name()`, written `display`.
+    fn path_callee(&self, display: &str) -> Option<CallCallee> {
+        let segments = self.normalize_call_path(display)?;
+        // Classify the leading crate scope BEFORE it is lost to
+        // normalization (issue #440): a `crate`/`self`/`super` head names
+        // the caller's own crate; any other head may name a workspace
+        // crate, so retain the raw first segment for the registry lookup.
+        let path_root = match display.split("::").next().map(str::trim) {
+            Some("crate" | "self" | "super") => CallPathRoot::CurrentCrate,
+            Some(first) if !first.is_empty() => CallPathRoot::Leading(first.to_owned()),
+            _ => CallPathRoot::Unqualified,
+        };
+        Some(CallCallee {
+            display: display.to_owned(),
+            segments,
+            call_kind: CallKind::Path,
+            receiver_owner: None,
+            path_root,
+            receiver_type: None,
+            receiver_form: None,
+            dispatch_trait: None,
         })
     }
 
-    /// The typed binding that a `field_expression` callee is called on.
-    fn receiver_binding(&self, function: Node<'_>) -> Option<&TypedBinding> {
-        function
-            .child_by_field_name("value")
-            .filter(|value| value.kind() == "identifier")
-            .and_then(|value| self.type_env.get(self.node_text(value).trim()))
+    /// What the declared type of the variable `name` refers to, and whether a
+    /// glob import is in scope there; `None` when its type is not known.
+    fn receiver_scope(&self, name: &str) -> Option<(Option<LocalName>, bool)> {
+        self.type_env
+            .get(name)
+            .map(|binding| (binding.local.clone(), binding.in_glob_block))
+    }
+
+    /// [`Self::receiver_scope`] of a method call's receiver.
+    fn call_receiver_scope(&self, call: Node<'_>) -> Option<(Option<LocalName>, bool)> {
+        let function = call.child_by_field_name("function")?;
+        let function = function.child_by_field_name("function").unwrap_or(function);
+        let value = function.child_by_field_name("value")?;
+        (value.kind() == "identifier")
+            .then(|| self.receiver_scope(self.node_text(value).trim()))
+            .flatten()
     }
 
     /// Records what the declared type of `name` refers to in the current
@@ -1614,20 +1556,33 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         }
     }
 
-    /// Resolves the callee components of a `field_expression` call
-    /// (`receiver.method()`): the method name plus the receiver-derived
-    /// narrowing facts — the `self`-receiver owner (issue #390), the provable
-    /// receiver type (issue #441), and the provable trait-dispatch binding
-    /// (issue #267). Returns `None` when the field is not a plain method
-    /// identifier.
+    /// The callee of a `field_expression` call (`receiver.method()`), or `None`
+    /// when the field is not a plain method identifier.
     fn method_call_callee(&self, function: Node<'_>) -> Option<CallCallee> {
         let field = function.child_by_field_name("field")?;
         if field.kind() != "field_identifier" {
             return None;
         }
-        let name = self.node_text(field).trim().to_owned();
-        let receiver_value = function.child_by_field_name("value");
-        let receiver_is_self = receiver_value.is_some_and(|value| value.kind() == "self");
+        let receiver = match function.child_by_field_name("value") {
+            Some(value) if value.kind() == "self" => Receiver::SelfValue,
+            Some(value) if value.kind() == "identifier" => {
+                Receiver::Name(self.node_text(value).trim())
+            }
+            _ => Receiver::Other,
+        };
+        Some(self.method_callee(self.node_text(field).trim(), receiver))
+    }
+
+    /// The callee of the method call `receiver.name()`: the method name plus
+    /// the receiver-derived narrowing facts, which are the `self`-receiver
+    /// owner (issue #390), the provable receiver type (issue #441), and the
+    /// provable trait-dispatch binding (issue #267).
+    fn method_callee(&self, name: &str, receiver: Receiver<'_>) -> CallCallee {
+        let receiver_is_self = matches!(receiver, Receiver::SelfValue);
+        let variable = match receiver {
+            Receiver::Name(variable) => Some(variable),
+            Receiver::SelfValue | Receiver::Other => None,
+        };
         let owner = receiver_is_self
             .then(|| {
                 // A `self.method()` receiver call carries the owner of
@@ -1660,8 +1615,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // type's own method. A `self` receiver keeps `receiver_owner`
         // only; a receiver that is not a bare identifier, or whose name
         // is not a provable binding, gets `None` (today's fan-out).
-        let (receiver_type, receiver_form) = self
-            .receiver_binding(function)
+        let (receiver_type, receiver_form) = variable
+            .and_then(|variable| self.type_env.get(variable))
             .map(|binding| (binding.type_path.clone(), binding.form))
             .unzip();
         // Provable trait-dispatch binding (issue #267): for a
@@ -1671,24 +1626,18 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // parameter), stamp the trait path as written so the
         // resolver can expand the call to every known in-crate
         // implementor method.
-        let dispatch_trait = (!receiver_is_self)
-            .then(|| receiver_value.filter(|value| value.kind() == "identifier"))
-            .flatten()
-            .and_then(|value| {
-                self.dispatch_trait_env
-                    .get(self.node_text(value).trim())
-                    .cloned()
-            });
-        Some(CallCallee {
-            display: name.clone(),
-            segments: vec![name],
+        let dispatch_trait =
+            variable.and_then(|variable| self.dispatch_trait_env.get(variable).cloned());
+        CallCallee {
+            display: name.to_owned(),
+            segments: vec![name.to_owned()],
             call_kind,
             receiver_owner: owner,
             path_root: CallPathRoot::Unqualified,
             receiver_type,
             receiver_form,
             dispatch_trait,
-        })
+        }
     }
 
     /// Classifies one `struct_expression` (`Type { … }`) into a
@@ -3103,35 +3052,13 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // (`FileFacts::textually_unmatchable_calls`) are repo-wide owned: the cross-file pass emits those
         // pairs with their resolution labels (same-file included). The textual
         // pass stays silent for them so its unlabeled edges never collide with
-        // (shadow) the owning pass's stable edge IDs. A pair stays textual when
-        // a macro calls the function and no other call in the body can give the
-        // repo-wide pass that edge.
-        let mut suppressed: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut repo_wide: BTreeSet<(String, String)> = BTreeSet::new();
-        for call in &self.facts.call_sites {
-            let Some(name) = call.callee_segments.last() else {
-                continue;
-            };
-            let pair = (call.caller_id.clone(), name.clone());
-            // An import can lead to a function of another file, which gives
-            // this file's function no edge.
-            let names_this_file = match &call.callee_path {
-                None => !call.calls_local_binding,
-                Some(PathBinding::InCrate(path)) => self.definitions.contains_key(path),
-                Some(PathBinding::Named(_) | PathBinding::External) => false,
-            };
-            if call.dispatch_trait.is_some()
-                || (call.call_kind == CallKind::Direct && names_this_file)
-            {
-                repo_wide.insert(pair);
-            }
-        }
-        for call in self.facts.textually_unmatchable_calls() {
-            if let Some(name) = call.callee_segments.last() {
-                suppressed.insert((call.caller_id.clone(), name.clone()));
-            }
-        }
-        suppressed.retain(|pair| repo_wide.contains(pair) || !self.macro_calls.contains(pair));
+        // (shadow) the owning pass's stable edge IDs. A call inside a macro has
+        // a call-site fact too, so the owning pass sees every call of the pair.
+        let suppressed: BTreeSet<(String, String)> = self
+            .facts
+            .textually_unmatchable_calls()
+            .filter_map(|call| Some((call.caller_id.clone(), call.callee_segments.last()?.clone())))
+            .collect();
         // A block-local `fn` shadows its bare simple name for the enclosing
         // body (issue #422): the text pass must not emit an edge from the
         // enclosing body to the shadowed module-level definition — the bare
