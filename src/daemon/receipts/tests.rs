@@ -341,6 +341,25 @@ fn an_expired_key_can_be_used_again_and_survives_a_crash() {
     assert_eq!(on_disk(&path), [("a".into(), true, "2".into())]);
 }
 
+/// A crash left the pending receipt of a write whose commit then expired.
+#[test]
+fn an_expired_commit_does_not_bring_back_its_pending_receipt() {
+    let (_dir, path, mut store) = store();
+    store
+        .set_entry_durably("a".to_owned(), pending("1"))
+        .expect("set");
+    let pending_file = path.with_file_name(PENDING_FILE);
+    let left = fs::read(&pending_file).expect("the pending receipt");
+    store
+        .set_entry_durably("a".to_owned(), committed_at("1", Some(1)))
+        .expect("set");
+    fs::write(&pending_file, left).expect("left behind");
+
+    let mut store = IdempotencyStore::load(path.clone()).expect("loads");
+    assert_eq!(store.drop_expired(NOW).expect("sweeps"), 1);
+    assert_eq!(on_disk(&path), []);
+}
+
 #[test]
 fn the_sweep_runs_when_due_and_then_hourly() {
     let (_dir, _path, mut store) = store();

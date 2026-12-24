@@ -28,6 +28,9 @@ Memory at rest is what the servers must keep low (ADR 0022).
 5. **A receipt with no commit time is dated at the first sweep.** An upgrade
    therefore frees the old receipts a day later, not at once.
 
+6. **A finished background job expires with its receipt.** The daemon looks up
+   a job by the same key, so a job that stayed would keep that key taken.
+
 ## Consequences
 
 - A retry later than that is a new write. If the store still holds the same

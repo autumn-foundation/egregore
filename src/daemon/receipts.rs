@@ -356,14 +356,16 @@ impl IdempotencyStore {
         for entry in self.entries.values_mut() {
             dated |= entry.date(now);
         }
-        let retention = u64::try_from(RETENTION.as_millis()).unwrap_or(u64::MAX);
-        let oldest = now.saturating_sub(retention);
+        let oldest = oldest_kept(now);
         let expired = self
             .entries
             .values()
             .filter(|entry| entry.committed_before(oldest))
             .count();
         if dated || expired > 0 {
+            // A crash can leave the pending receipt of a committed write
+            // behind. Without its commit it would read as a pending write.
+            self.write_pending()?;
             self.fold_since(oldest)?;
             self.entries
                 .retain(|_, entry| !entry.committed_before(oldest));
@@ -418,6 +420,11 @@ impl IdempotencyStore {
     }
 }
 
+/// The earliest commit that is still kept at `now`.
+pub(super) fn oldest_kept(now: u64) -> u64 {
+    now.saturating_sub(u64::try_from(RETENTION.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Runs [`IdempotencyStore::drop_expired`] at startup and then hourly.
 pub(super) struct ReceiptSweep {
     next: Instant,
@@ -429,25 +436,25 @@ impl ReceiptSweep {
         Self { next: now }
     }
 
-    /// Sweeps if a sweep is due. A failure is logged and never stops the
+    /// Sweeps if a sweep is due, and returns whether it was. A failure is logged and never stops the
     /// daemon: the receipts stay as they were until the next sweep.
     pub(super) fn run_if_due(
         &mut self,
         store: &Mutex<IdempotencyStore>,
         now: Instant,
         now_unix_ms: u64,
-    ) {
+    ) -> bool {
         if now < self.next {
-            return;
+            return false;
         }
         self.next = now + SWEEP_EVERY;
         // A poisoned store already refuses every write.
-        let Ok(mut store) = store.lock() else {
-            return;
-        };
-        if let Err(error) = store.drop_expired(now_unix_ms) {
+        if let Ok(mut store) = store.lock()
+            && let Err(error) = store.drop_expired(now_unix_ms)
+        {
             log_tidy_failure("receipt_expiry", &error);
         }
+        true
     }
 }
 

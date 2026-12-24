@@ -25,7 +25,7 @@ use serde_json::json;
 
 mod receipts;
 
-use receipts::{IdempotencyEntry, IdempotencyFile, IdempotencyStore, ReceiptSweep};
+use receipts::{IdempotencyEntry, IdempotencyFile, IdempotencyStore, ReceiptSweep, oldest_kept};
 
 use crate::{
     adapters::{
@@ -1280,6 +1280,10 @@ struct JobStatus {
     /// computation rather than fabricating an age.
     #[serde(default)]
     created_at_unix_ms: u64,
+    /// When the job completed or failed. A finished job expires with its
+    /// write receipt (ADR 0023); a job without this time never does.
+    #[serde(skip)]
+    finished_at_unix_ms: Option<u64>,
     #[serde(skip)]
     payload_hash: String,
 }
@@ -2056,6 +2060,23 @@ fn build_server_state(
     })
 }
 
+/// Drops the expired write receipts and finished jobs, if a sweep is due.
+fn sweep_expired(sweep: &mut ReceiptSweep, state: &ServerState) {
+    let now = unix_ms_u64();
+    if sweep.run_if_due(&state.idempotency, Instant::now(), now) {
+        drop_finished_jobs(state, oldest_kept(now));
+    }
+}
+
+/// Drops the jobs that finished before `oldest`. A job answers for its
+/// idempotency key as a receipt does, so one that stayed would keep an
+/// expired key from being used again.
+fn drop_finished_jobs(state: &ServerState, oldest: u64) {
+    if let Ok(mut jobs) = state.jobs.lock() {
+        jobs.retain(|_, job| job.finished_at_unix_ms.is_none_or(|at| at >= oldest));
+    }
+}
+
 /// Runs one scheduled token rotation when its instant has passed (issue #70).
 ///
 /// Commits the new token to the in-memory rotation state FIRST (the old token
@@ -2209,7 +2230,7 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
     // Swept once before the first request, so no request meets a receipt
     // that expired while the daemon was down.
     let mut receipt_sweep = ReceiptSweep::due_at(Instant::now());
-    receipt_sweep.run_if_due(&shared.idempotency, Instant::now(), unix_ms_u64());
+    sweep_expired(&mut receipt_sweep, &shared.state);
     // Not before the store is open: a signal during the restore must end the
     // process at once, since nothing checks the flag until the accept loop.
     let signalled = Arc::new(OnceLock::new());
@@ -2260,7 +2281,7 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
             &mut next_rotation_at_unix_ms,
             &mut unpublished_rotation,
         );
-        receipt_sweep.run_if_due(&shared.idempotency, Instant::now(), unix_ms_u64());
+        sweep_expired(&mut receipt_sweep, &state);
         let Some(slot) = slots.take() else {
             thread::sleep(Duration::from_millis(20));
             continue;
@@ -15746,6 +15767,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
         report: None,
         events: vec!["queued".to_owned()],
         created_at_unix_ms: unix_ms_u64(),
+        finished_at_unix_ms: None,
         payload_hash: payload_hash.clone(),
     };
 
@@ -15768,7 +15790,11 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
         }
         // Rehydrate job into state.jobs so GET /v1/jobs/{id} works after restart.
         match &entry {
-            IdempotencyEntry::Committed { response, .. } => {
+            IdempotencyEntry::Committed {
+                response,
+                committed_at_unix_ms,
+                ..
+            } => {
                 if let Ok(mut jobs) = state.jobs.lock() {
                     jobs.entry(job_id.clone()).or_insert_with(|| JobStatus {
                         job_id: job_id.clone(),
@@ -15780,6 +15806,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
                             "completed".to_owned(),
                         ],
                         created_at_unix_ms: unix_ms_u64(),
+                        finished_at_unix_ms: committed_at_unix_ms.or_else(|| Some(unix_ms_u64())),
                         payload_hash: payload_hash.clone(),
                     });
                 }
@@ -15792,6 +15819,7 @@ fn handle_job_ingest(request: &HttpRequest, state: &ServerState) -> HttpResponse
                         report: None,
                         events: vec!["queued".to_owned()],
                         created_at_unix_ms: unix_ms_u64(),
+                        finished_at_unix_ms: None,
                         payload_hash: payload_hash.clone(),
                     });
                 }
@@ -16073,6 +16101,7 @@ fn update_job(
         job.events.push(event.to_owned());
         if let Some(report) = report {
             job.report = Some(report);
+            job.finished_at_unix_ms = Some(unix_ms_u64());
         }
     }
 }
@@ -19034,9 +19063,54 @@ mod tests {
                 report: None,
                 events: vec![status.to_owned()],
                 created_at_unix_ms,
+                finished_at_unix_ms: None,
                 payload_hash: String::new(),
             },
         );
+    }
+
+    /// A finished job must not hold its idempotency key, or its memory,
+    /// longer than its receipt. An unfinished one stays, however old.
+    #[test]
+    fn a_finished_job_expires_with_its_receipt() -> Result<()> {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let (state, _tx, _rx) = build_pressure_test_state(temp.path(), 2)?;
+        for (job_id, status) in [
+            ("done", "queued"),
+            ("failed", "queued"),
+            ("open", "running"),
+        ] {
+            insert_status_job(&state, job_id, status, 1);
+        }
+        let report = DaemonIngestResponse {
+            attempted: 0,
+            succeeded: 0,
+            failed: 0,
+            failures: Vec::new(),
+            record_ids: Vec::new(),
+            idempotent: false,
+            inserted: 0,
+            unchanged: 0,
+        };
+        let before = unix_ms_u64();
+        update_job(
+            &state,
+            "done",
+            "completed",
+            "completed",
+            Some(report.clone()),
+        );
+        update_job(&state, "failed", "failed", "failed", Some(report));
+        update_job(&state, "open", "running", "started", None);
+
+        let left = || state.jobs.lock().expect("jobs lock").len();
+        drop_finished_jobs(&state, before);
+        assert_eq!(left(), 3, "not expired yet");
+        drop_finished_jobs(&state, u64::MAX);
+        let jobs = state.jobs.lock().expect("jobs lock");
+        assert_eq!(jobs.keys().collect::<Vec<_>>(), ["open"]);
+        drop(jobs);
+        Ok(())
     }
 
     /// AC1/AC2 (a): the status payload counts jobs into the closed
