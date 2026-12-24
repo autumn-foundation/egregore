@@ -72,6 +72,8 @@ fi
 command -v valgrind >/dev/null || { echo "valgrind is required" >&2; exit 2; }
 command -v callgrind_annotate >/dev/null || { echo "callgrind_annotate is required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 2; }
+# Absolute, because `git -C` below resolves a relative worktree path elsewhere.
+corpus="$(cd "$corpus" && pwd)"
 eg_bin="$(cd "$(dirname "$eg_bin")" && pwd)/$(basename "$eg_bin")"
 corpus="$(cd "$corpus" && pwd)"
 mkdir -p "$out_dir"
