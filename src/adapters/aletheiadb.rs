@@ -4901,7 +4901,6 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<ExpectedRecordState> {
         let mut saw_same_id = false;
         if let Some(candidates) = edge_index.get(record.id()) {
-            let expected = record.convergence_form();
             let expected_commit = edge_record_git_commit(record);
             for &edge_id in candidates {
                 saw_same_id = true;
@@ -4910,8 +4909,7 @@ impl EmbeddedAletheiaSink {
                 }
                 if self
                     .read_edge_record(record.id(), edge_id)?
-                    .convergence_form()
-                    == expected
+                    .converges_with(record)
                 {
                     return Ok(ExpectedRecordState::Matched);
                 }
@@ -5425,12 +5423,13 @@ impl EmbeddedAletheiaSink {
     }
 
     fn compare_latest_record(&self, record: &GraphRecord) -> AdapterResult<ExpectedRecordState> {
-        match self.read_back(record.id())? {
-            Some(read_back) if read_back.convergence_form() == record.convergence_form() => {
-                Ok(ExpectedRecordState::Matched)
-            }
-            Some(_) => Ok(ExpectedRecordState::Mismatched),
-            None => Ok(ExpectedRecordState::Missing),
+        let Some(read_back) = self.read_back(record.id())? else {
+            return Ok(ExpectedRecordState::Missing);
+        };
+        if read_back.converges_with(record) {
+            Ok(ExpectedRecordState::Matched)
+        } else {
+            Ok(ExpectedRecordState::Mismatched)
         }
     }
 
@@ -5441,7 +5440,7 @@ impl EmbeddedAletheiaSink {
         expected: &GraphRecord,
     ) -> AdapterResult<ExpectedRecordState> {
         let read_back = self.read_node_record(record_id, node_id)?;
-        if read_back.convergence_form() == expected.convergence_form() {
+        if read_back.converges_with(expected) {
             Ok(ExpectedRecordState::Matched)
         } else {
             Ok(ExpectedRecordState::Mismatched)
@@ -5477,15 +5476,13 @@ impl EmbeddedAletheiaSink {
         );
         let saw_same_id = !candidates.is_empty();
         let expected_commit = edge_record_git_commit(expected);
-        let expected = expected.convergence_form();
         for edge_id in candidates {
             if !self.edge_version_commit_matches(record_id, edge_id, expected_commit)? {
                 continue;
             }
             if self
                 .read_edge_record(record_id, edge_id)?
-                .convergence_form()
-                == expected
+                .converges_with(expected)
             {
                 return Ok(ExpectedRecordState::Matched);
             }

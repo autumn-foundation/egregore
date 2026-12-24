@@ -4266,6 +4266,58 @@ impl GraphRecord {
         cloned
     }
 
+    /// Whether this record, just rebuilt from the store, equals `incoming` in
+    /// [`Self::convergence_form`], decided without cloning either one.
+    ///
+    /// The store asks this once per record of every re-ingest and refresh.
+    /// Each stamp the form clears on both sides is copied from `incoming` into
+    /// this owned record, so `==` still compares every other field. A stamp
+    /// cleared on one side only leaves the field that decides it (`producer`,
+    /// `valid_time_source` or `domain`) different, so the records stay unequal.
+    #[must_use]
+    pub fn converges_with(mut self, incoming: &Self) -> bool {
+        if let (
+            Self::Node { producer: own, .. }
+            | Self::Edge { producer: own, .. }
+            | Self::Tombstone { producer: own, .. },
+            Self::Node { producer: new, .. }
+            | Self::Edge { producer: new, .. }
+            | Self::Tombstone { producer: new, .. },
+        ) = (&mut self, incoming)
+            && let (Some(own), Some(new)) = (own, new)
+        {
+            own.producer_started_at.clone_from(&new.producer_started_at);
+        }
+        if let (
+            Self::Node {
+                valid_time,
+                valid_time_source,
+                domain,
+                transaction_time,
+                ..
+            },
+            Self::Node {
+                valid_time: new_valid_time,
+                valid_time_source: new_valid_time_source,
+                domain: new_domain,
+                transaction_time: new_transaction_time,
+                ..
+            },
+        ) = (&mut self, incoming)
+        {
+            let inferred = Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME);
+            if valid_time_source.as_deref() == inferred
+                && new_valid_time_source.as_deref() == inferred
+            {
+                valid_time.clone_from(new_valid_time);
+            }
+            if domain.as_deref() == Some("project") && new_domain.as_deref() == Some("project") {
+                transaction_time.clone_from(new_transaction_time);
+            }
+        }
+        self == *incoming
+    }
+
     /// Returns a clone with `producer.producer_started_at` set to an empty string.
     ///
     /// Use for store idempotency comparisons: version fields (`egregore_version`,
@@ -6541,7 +6593,10 @@ mod decision_fields_tests {
 mod convergence_form_tests {
     //! Issue #553: the store's unchanged check ignores per-run wall-clock
     //! stamps, and only those.
-    use super::{GraphRecord, SourceSpan, VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME};
+    use super::{
+        EdgeLabel, GraphRecord, Producer, ProducerKind, SCHEMA_VERSION, SourceSpan,
+        VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME,
+    };
 
     fn symbol() -> GraphRecord {
         GraphRecord::symbol(
@@ -6607,6 +6662,112 @@ mod convergence_form_tests {
             *summary = "fn answer() -> u32".to_owned();
         }
         assert_ne!(first.convergence_form(), second.convergence_form());
+    }
+
+    fn producer(started: &str, version: &str) -> Producer {
+        Producer {
+            egregore_version: version.to_owned(),
+            egregore_git: None,
+            producer_kind: ProducerKind::CodeGraphExtractor,
+            producer_components: std::collections::BTreeMap::new(),
+            producer_started_at: started.to_owned(),
+        }
+    }
+
+    /// `symbol()` with one value in each field the convergence form reads.
+    fn stamped_node(
+        by: Option<&Producer>,
+        [transaction, valid, source, domain_name]: [Option<&str>; 4],
+    ) -> GraphRecord {
+        let mut record = symbol();
+        let GraphRecord::Node {
+            producer,
+            transaction_time,
+            valid_time,
+            valid_time_source,
+            domain,
+            ..
+        } = &mut record
+        else {
+            panic!("symbol is a node");
+        };
+        *producer = by.cloned();
+        *transaction_time = transaction.map(str::to_owned);
+        *valid_time = valid.map(str::to_owned);
+        *valid_time_source = source.map(str::to_owned);
+        *domain = domain_name.map(str::to_owned);
+        record
+    }
+
+    /// `converges_with` must agree with the convergence form it stands in for
+    /// on every pair: each stamp absent, present or moved, under each field
+    /// that decides whether it is cleared, across all three record kinds.
+    #[test]
+    fn converges_with_agrees_with_the_convergence_form_on_every_pair() {
+        let producers = [
+            None,
+            Some(producer("t1", "1.0.0")),
+            Some(producer("t2", "1.0.0")),
+            Some(producer("t1", "2.0.0")),
+        ];
+        let times = [None, Some("t1"), Some("t2")];
+        let sources = [
+            None,
+            Some(VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME),
+            Some("git_commit_committer_date"),
+        ];
+        let domains = [None, Some("project"), Some("agent_memory")];
+
+        let mut records = Vec::new();
+        for by in &producers {
+            for transaction in times {
+                for valid in times {
+                    for source in sources {
+                        for domain in domains {
+                            records.push(stamped_node(
+                                by.as_ref(),
+                                [transaction, valid, source, domain],
+                            ));
+                        }
+                    }
+                }
+            }
+            for summary in ["one", "two"] {
+                let mut edge = GraphRecord::edge(
+                    EdgeLabel::Calls,
+                    "a".to_owned(),
+                    "b".to_owned(),
+                    None,
+                    summary.to_owned(),
+                );
+                if let GraphRecord::Edge { producer, .. } = &mut edge {
+                    producer.clone_from(by);
+                }
+                records.push(edge);
+                records.push(GraphRecord::Tombstone {
+                    id: "tombstone".to_owned(),
+                    schema_version: SCHEMA_VERSION,
+                    deleted_id: "a".to_owned(),
+                    summary: summary.to_owned(),
+                    producer: by.clone(),
+                });
+            }
+        }
+
+        let forms: Vec<_> = records.iter().map(GraphRecord::convergence_form).collect();
+        let mut converged = 0;
+        for (stored, stored_form) in records.iter().zip(&forms) {
+            for (incoming, incoming_form) in records.iter().zip(&forms) {
+                let expected = stored_form == incoming_form;
+                converged += usize::from(expected && stored != incoming);
+                assert_eq!(
+                    stored.clone().converges_with(incoming),
+                    expected,
+                    "stored {stored:?}\nincoming {incoming:?}"
+                );
+            }
+        }
+        assert!(converged > 0, "the grid holds pairs only a stamp separates");
     }
 
     #[test]
