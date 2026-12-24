@@ -196,7 +196,7 @@ pub struct UnsafeReachReport {
 pub enum UnsafeReachError {
     /// No public Rust function or method in scope.
     #[error(
-        "no public Rust function or method in scope (the lane reads a library crate under src/)"
+        "no public Rust function or method in scope (the lane reads library crates under src/)"
     )]
     NoEntryPoints,
     /// No unsafe block or unsafe fn in scope.

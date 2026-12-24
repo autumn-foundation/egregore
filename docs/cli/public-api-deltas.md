@@ -73,6 +73,10 @@ Notes on semantics:
   are always tallied in `counts.internal_changes` and listed only with
   `--include-internal`, inside a group labeled
   `internal_not_public_surface`.
+- **Each workspace member is its own crate** (issue #737): an item is checked
+  against the modules of its own crate, at each endpoint. The scope is that of
+  [`public-api`](public-api.md#scope-and-bounds). `name` is relative to the crate;
+  `repo_relative_path` tells two members apart.
 - **Renames surface as a pair** (`removed` + `added`): symbol identity is
   path- and name-based, exactly as in `eg query deltas`.
 - **Removals carry a tombstone handle**: the row's `record_id`, path, and

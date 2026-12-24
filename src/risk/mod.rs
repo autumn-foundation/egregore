@@ -13,6 +13,7 @@
 
 mod base_tree;
 pub(crate) mod level;
+mod library_root;
 mod members;
 pub(crate) mod patch;
 mod reach;
@@ -325,6 +326,7 @@ pub(crate) fn assess(
         commit: &base,
         config: &config,
         scope: &scope,
+        at_base: &at_base,
         graph,
     };
     let mut reach = base_side.reach(&target, &files, &mut unknowns)?;
@@ -396,6 +398,8 @@ struct BaseSide<'a> {
     commit: &'a str,
     config: &'a ProjectConfig,
     scope: &'a ScanScope,
+    /// Every path in the base commit.
+    at_base: &'a BTreeSet<String>,
     graph: Option<&'a [GraphRecord]>,
 }
 
@@ -451,6 +455,14 @@ impl BaseSide<'_> {
         } else {
             reach::Reach::default()
         };
+        let unread = library_root::unread_libraries(self.repo, self.commit, self.at_base, &code);
+        if !unread.is_empty() {
+            unknowns.push(Unknown {
+                code: "public_api_not_checked",
+                detail: "the public API of these files' packages was not compared: the library is not at src/lib.rs, or Cargo.toml cannot be read".to_owned(),
+                paths: Listed::new(unread, MAX_ROWS),
+            });
+        }
         if !unparsed.is_empty() {
             unparsed.sort();
             unparsed.dedup();

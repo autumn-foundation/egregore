@@ -18,14 +18,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::RepositoryIndex;
+use super::library_crates::library_crate_dir;
 use super::panic_reach::ReachGraph;
-use super::public_api::{
-    import_bindings, is_library_crate_path, join_use_path, resolve_use_target,
-};
+use super::public_api::{import_bindings, join_use_path, resolve_use_target};
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
 
-/// A qualified name inside one repository.
-type RepoName<'a> = (Option<&'a str>, String);
+/// One crate: its repository and its directory there. Two workspace members can
+/// declare the same qualified name.
+pub(super) type CrateKey<'a> = (Option<&'a str>, &'a str);
+
+/// A qualified name inside one crate.
+type CrateName<'a> = (CrateKey<'a>, String);
 
 /// The types on the public API surface, by record ID and by every path that
 /// names them.
@@ -34,20 +37,14 @@ pub(super) struct PublicTypes<'a> {
     /// Smallest API path per type record.
     path_by_id: BTreeMap<&'a str, String>,
     /// Declared qualified name to type record.
-    id_by_name: BTreeMap<RepoName<'a>, &'a str>,
+    id_by_name: BTreeMap<CrateName<'a>, &'a str>,
     /// API path (a re-export's included) to type record.
-    id_by_api_path: BTreeMap<RepoName<'a>, &'a str>,
+    id_by_api_path: BTreeMap<CrateName<'a>, &'a str>,
 }
 
 impl<'a> PublicTypes<'a> {
     /// Adds one surface item that names the type `id`, declared as `name`.
-    pub(super) fn insert(
-        &mut self,
-        repo: Option<&'a str>,
-        id: &'a str,
-        name: &str,
-        api_path: &str,
-    ) {
+    pub(super) fn insert(&mut self, owner: CrateKey<'a>, id: &'a str, name: &str, api_path: &str) {
         let slot = self
             .path_by_id
             .entry(id)
@@ -61,7 +58,7 @@ impl<'a> PublicTypes<'a> {
             (&mut self.id_by_name, name),
             (&mut self.id_by_api_path, api_path),
         ] {
-            let slot = map.entry((repo, key.to_owned())).or_insert(id);
+            let slot = map.entry((owner, key.to_owned())).or_insert(id);
             *slot = (*slot).min(id);
         }
     }
@@ -95,7 +92,7 @@ pub(super) struct MethodOwners<'a> {
     scope_of_impl: BTreeMap<&'a str, Scope<'a>>,
     imports: BTreeMap<Scope<'a>, ScopeImports>,
     /// Every `struct` / `enum` the library declares, public or not.
-    declared: BTreeSet<RepoName<'a>>,
+    declared: BTreeSet<CrateName<'a>>,
     /// `struct` / `enum` record to its qualified name and file.
     declarations: BTreeMap<&'a str, (&'a str, &'a str)>,
 }
@@ -129,13 +126,14 @@ impl<'a> MethodOwners<'a> {
                 owners.impl_names.insert(id, name);
             } else if matches!(kind, "function" | "method" | "test") {
                 functions.insert(index.owner_of(id), id, record);
-            } else if is_nominal(kind) && in_library(record) {
+            } else if is_nominal(kind)
+                && let Some((path, ..)) = location(record)
+                && let Some(dir) = library_crate_dir(path)
+            {
                 owners
                     .declared
-                    .insert((index.owner_of(id), name.to_owned()));
-                if let Some((path, ..)) = location(record) {
-                    owners.declarations.insert(id, (name, path));
-                }
+                    .insert(((index.owner_of(id), dir), name.to_owned()));
+                owners.declarations.insert(id, (name, path));
             }
         }
         for (position, record) in records.iter().enumerate() {
@@ -210,24 +208,25 @@ impl<'a> MethodOwners<'a> {
     }
 
     /// The API path of the public type that owns `method`, or `None` when its
-    /// owner is not on the surface.
+    /// owner is not on the surface. `krate` is the crate that declares the
+    /// method.
     ///
     /// `owner` is the method's qualified name without its last segment. It is
     /// used only for a method outside an `impl` block (a trait's own method),
     /// where it is the trait's qualified name.
     pub(super) fn public_type_path<'p>(
         &self,
+        krate: CrateKey<'_>,
         method: &str,
         owner: &str,
         types: &'p PublicTypes<'_>,
     ) -> Option<&'p str> {
-        let repo = self.index.owner_of(method);
         let type_id = match self.impl_of_method.get(method) {
             Some(impl_id) => match self.type_of_impl.get(impl_id) {
                 Some(type_id) => type_id,
-                None => self.resolve_header(repo, impl_id, types)?,
+                None => self.resolve_header(krate, impl_id, types)?,
             },
-            None => types.id_by_name.get(&(repo, owner.to_owned())).copied()?,
+            None => types.id_by_name.get(&(krate, owner.to_owned())).copied()?,
         };
         types
             .path_by_id
@@ -235,7 +234,7 @@ impl<'a> MethodOwners<'a> {
             .or_else(|| {
                 types
                     .path_by_id
-                    .get(self.public_twin(repo, type_id, types)?)
+                    .get(self.public_twin(krate, type_id, types)?)
             })
             .map(String::as_str)
     }
@@ -246,19 +245,19 @@ impl<'a> MethodOwners<'a> {
     /// because `src/main.rs` and `src/lib.rs` each have their own crate root.
     fn public_twin<'t>(
         &self,
-        repo: Option<&str>,
+        krate: CrateKey<'_>,
         type_id: &str,
         types: &PublicTypes<'t>,
     ) -> Option<&'t str> {
         let (name, file) = self.declarations.get(type_id)?;
-        let twin = *types.id_by_name.get(&(repo, (*name).to_owned()))?;
+        let twin = *types.id_by_name.get(&(krate, (*name).to_owned()))?;
         (self.declarations.get(twin)?.1 == *file).then_some(twin)
     }
 
     /// Resolves an `impl` header the extractor left unbound.
     fn resolve_header<'t>(
         &self,
-        repo: Option<&str>,
+        krate: CrateKey<'_>,
         impl_id: &str,
         types: &PublicTypes<'t>,
     ) -> Option<&'t str> {
@@ -271,7 +270,7 @@ impl<'a> MethodOwners<'a> {
         // `None`: the name is free. `Some(None)`: it is taken by a type that is
         // not public, which ends the search.
         let lookup = |name: &str| -> Option<Option<&'t str>> {
-            let key = (repo, name.to_owned());
+            let key = (krate, name.to_owned());
             types
                 .id_by_name
                 .get(&key)
@@ -389,13 +388,6 @@ fn symbol(record: &GraphRecord) -> Option<(&str, &str)> {
 /// Whether a symbol kind is a type an inherent `impl` can name.
 fn is_nominal(kind: &str) -> bool {
     matches!(kind, "struct" | "enum")
-}
-
-fn in_library(record: &GraphRecord) -> bool {
-    matches!(
-        record,
-        GraphRecord::Node { repo_relative_path: Some(path), .. } if is_library_crate_path(path)
-    )
 }
 
 /// Splits an `impl` symbol's qualified name into the module it sits in and the

@@ -68,8 +68,9 @@ audit documentation.
 
 ## Scope and bounds
 
-- **Rust only**, at the **current** graph state, over the **library crate
-  rooted at `src/`** (excluding `src/bin/**`, tests, examples, benches) —
+- **Rust only**, at the **current** graph state, over the **library
+  crates** of the repository root and of every workspace member with a
+  `src/lib.rs` (excluding `src/bin/**`, tests, examples, benches) —
   the same scope as `eg query public-api`.
 - Default audited kinds: `function`, `struct`, `enum`, `trait`, `type_alias`,
   `const`, `static`, plus `pub use` re-export rows whose target resolves

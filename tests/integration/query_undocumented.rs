@@ -888,3 +888,26 @@ fn embedded_store_round_trips_import_site_docs() {
          got {paths:?}"
     );
 }
+
+#[test]
+fn undocumented_audits_workspace_member_libraries() {
+    // Issue #737: a member with only `src/main.rs` exports nothing.
+    let temp = tempfile::tempdir().expect("temp dir");
+    for (file, text) in [
+        ("lib/src/lib.rs", "pub fn bare() {}\nfn inner() {}\n"),
+        ("tool/src/main.rs", "pub fn helper() {}\nfn main() {}\n"),
+    ] {
+        let path = temp.path().join(file);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    }
+    let jsonl = scan_repository_at_with_override(temp.path(), FIXED_TIME, Some("workspace"))
+        .expect("scan")
+        .to_jsonl()
+        .expect("serialize");
+    let graph = temp.path().join("graph.jsonl");
+    fs::write(&graph, jsonl).expect("write graph");
+    assert_eq!(item_paths(&run_undocumented(&graph, &[])), ["bare"]);
+    let all = run_undocumented(&graph, &["--include-private"]);
+    assert_eq!(item_paths(&all), ["bare", "inner"]);
+}

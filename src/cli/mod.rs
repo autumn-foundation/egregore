@@ -4201,8 +4201,9 @@ pub(crate) enum QuerySubcommand {
     /// `pub(crate)` / `pub(super)` / `pub(in path)` items are crate-internal
     /// and excluded (tallied in `counts`).
     ///
-    /// Scope: the Rust library crate rooted at `src/` (excluding `src/bin/`)
-    /// at the current graph state. Output is deterministic and byte-stable.
+    /// Scope: the Rust library crate at the repository root and those of
+    /// workspace members with a `src/lib.rs` (excluding `src/bin/`), at the
+    /// current graph state. Output is deterministic and byte-stable.
     /// Parse-derived: never a build-verified or semver claim.
     ///
     /// An empty surface is an explicit machine-readable success (`ok:true`,
@@ -4374,7 +4375,7 @@ pub(crate) enum QuerySubcommand {
     ///
     /// Composes the issue #118 range-delta mechanics with the issue #124
     /// per-symbol visibility/signature capture to classify changes to the
-    /// Rust library crate's externally-reachable public API surface between
+    /// Rust library crates' externally-reachable public API surface between
     /// two commit handles (full SHA or unique prefix): `added`, `removed`,
     /// `signature_changed`, `visibility_narrowed`, `visibility_widened`.
     /// Non-exported symbol deltas never appear as public-API changes; they

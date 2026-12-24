@@ -1965,8 +1965,8 @@ See `docs/cli/lifeline.md`.
 
 ### `eg query public-api` (#213)
 
-`eg query public-api` enumerates the Rust library crate's externally-reachable public API
-surface from recorded per-symbol visibility (issue #124) and module containment — never a
+`eg query public-api` enumerates the externally-reachable public API surface of the Rust
+library at the repository root and of every workspace member with a `src/lib.rs` (#737), from recorded per-symbol visibility (issue #124) and module containment — never a
 `pub` token grep. `pub` items trapped in non-`pub` modules are excluded; `pub use` re-exports
 are included and attributed to the re-export site; `pub(crate)`/`pub(super)`/`pub(in path)`
 items are crate-internal and tallied, not listed. Every row carries a stable record ID plus a
@@ -3213,7 +3213,8 @@ evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
 review a change. The `score` is the share of past first-parent changes that added
 fewer production lines; under 20 past changes it is `null`. The graph of the base
 commit gives reasons (`public_item_removed`, `public_item_changed`,
-`widely_called`) and tests to run, and never feeds the score. `[[risk.rule]]`
+`widely_called`) and tests to run, and never feeds the score. A changed package
+whose library is not at `src/lib.rs` is the unknown `public_api_not_checked` (#737). `[[risk.rule]]`
 entries, the scan scope and the identity override come from `egregore.toml` at the
 base, so a change cannot relax its own rules; editing them is itself a reason
 (`risk_rules_changed`). Levels, first match wins: `high`, `unknown`, `elevated`,

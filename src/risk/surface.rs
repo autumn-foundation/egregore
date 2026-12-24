@@ -12,7 +12,9 @@ use super::patch::{self, FileStatus, PatchFile, Target};
 use super::{Reason, after_text, is_scanned};
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
 use crate::languages::normalize_line_endings;
-use crate::query::{PublicApiItem, PublicApiSurface, RepositoryIndex, public_api_surface};
+use crate::query::{
+    PublicApiItem, PublicApiSurface, RepositoryIndex, library_crate_dir, public_api_surface,
+};
 use crate::scan_scope::ScanScope;
 
 /// The changed files as they stand after the change.
@@ -90,14 +92,15 @@ pub fn public_reasons(current: &[&GraphRecord], after: &After) -> Vec<Reason> {
     let old_details = Details::of(&before, &after.base_texts);
     let new = Declared::of(&surface_of(&now), &Details::of(&now, &after.texts));
     let mut reasons = Vec::new();
-    let mut removed: BTreeSet<&str> = BTreeSet::new();
+    let mut removed: BTreeSet<(&str, &str)> = BTreeSet::new();
     // Sorted by path, so a module comes before what it holds.
     for item in &old.items {
-        let declared = new.items.get(&(item.path.clone(), item.kind.clone()));
+        let declared = new.items.get(&item_key(item));
         let (code, verb) = match declared {
             None => {
-                let known = ancestors(&item.path).any(|module| removed.contains(module));
-                removed.insert(&item.path);
+                let known =
+                    ancestors(&item.path).any(|module| removed.contains(&(item.crate_dir, module)));
+                removed.insert((item.crate_dir, &item.path));
                 if known {
                     // The module's own row says it.
                     continue;
@@ -115,17 +118,37 @@ pub fn public_reasons(current: &[&GraphRecord], after: &After) -> Vec<Reason> {
         reasons.push(Reason {
             code,
             detail: format!(
-                "{verb} public {} {}",
+                "{verb} public {} {}{}",
                 item.kind.replace('_', " "),
-                item.path
+                item.path,
+                place_of(item)
             ),
             record_id: Some(item.record_id.to_owned()),
             path: item.repo_relative_path.map(str::to_owned),
             line: item.span.map(|span| span.start_line),
         });
     }
-    reasons.extend(removed_globs(&before, &old, &new.globs));
+    reasons.extend(removed_globs(&old_details, &old, &new.globs));
     reasons
+}
+
+/// Crate directory, path and kind: what one item is known by on both sides.
+type ItemKey = (String, String, String);
+
+fn item_key(item: &PublicApiItem<'_>) -> ItemKey {
+    (
+        item.crate_dir.to_owned(),
+        item.path.clone(),
+        item.kind.clone(),
+    )
+}
+
+/// Names the workspace member of an item, whose path is relative to its crate.
+fn place_of(item: &PublicApiItem<'_>) -> String {
+    if item.crate_dir.is_empty() {
+        return String::new();
+    }
+    format!(" in {}", item.package.unwrap_or(item.crate_dir))
 }
 
 /// What is declared under one path and kind. `cfg` variants give several.
@@ -146,9 +169,9 @@ impl Declaration {
 
 /// What one surface declares, owned so that it can be compared with another.
 struct Declared {
-    items: BTreeMap<(String, String), Declaration>,
+    items: BTreeMap<ItemKey, Declaration>,
     /// Glob re-exports, whose items cannot be listed.
-    globs: BTreeSet<String>,
+    globs: BTreeSet<(String, String)>,
 }
 
 impl Declared {
@@ -156,12 +179,10 @@ impl Declared {
         let mut items: BTreeMap<_, Declaration> = BTreeMap::new();
         for item in &surface.items {
             let members = details.members(item);
-            let entry = items
-                .entry((item.path.clone(), item.kind.clone()))
-                .or_insert_with(|| Declaration {
-                    signatures: BTreeSet::new(),
-                    members: Some(BTreeSet::new()),
-                });
+            let entry = items.entry(item_key(item)).or_insert_with(|| Declaration {
+                signatures: BTreeSet::new(),
+                members: Some(BTreeSet::new()),
+            });
             entry.signatures.insert(details.signature(item));
             entry.members = entry.members.take().zip(members).map(|(mut all, more)| {
                 all.extend(more);
@@ -170,7 +191,9 @@ impl Declared {
         }
         Self {
             items,
-            globs: globs(surface).map(|(_, glob)| glob.to_owned()).collect(),
+            globs: globs(surface)
+                .map(|(id, glob)| (details.crate_dir(id).to_owned(), glob.to_owned()))
+                .collect(),
         }
     }
 }
@@ -191,6 +214,17 @@ impl<'a> Details<'a> {
             })
             .collect();
         Self { nodes, texts }
+    }
+
+    /// The directory of the crate that the record `id` is in.
+    fn crate_dir(&self, id: &str) -> &'a str {
+        match self.nodes.get(id) {
+            Some(GraphRecord::Node {
+                repo_relative_path: Some(path),
+                ..
+            }) => library_crate_dir(path).unwrap_or_default(),
+            _ => "",
+        }
     }
 
     fn declaration(&self, item: &PublicApiItem<'_>) -> Option<&'a GraphRecord> {
@@ -245,23 +279,23 @@ fn globs<'a>(surface: &'a PublicApiSurface<'_>) -> impl Iterator<Item = (&'a str
 }
 
 fn removed_globs(
-    records: &[GraphRecord],
+    details: &Details<'_>,
     old: &PublicApiSurface<'_>,
-    kept: &BTreeSet<String>,
+    kept: &BTreeSet<(String, String)>,
 ) -> Vec<Reason> {
     globs(old)
-        .filter(|(_, glob)| !kept.contains(*glob))
+        .filter(|(id, glob)| {
+            !kept.contains(&(details.crate_dir(id).to_owned(), (*glob).to_owned()))
+        })
         .map(|(id, glob)| {
-            let place = records.iter().find_map(|record| match record {
-                GraphRecord::Node {
-                    id: found,
+            let (path, span) = match details.nodes.get(id) {
+                Some(GraphRecord::Node {
                     repo_relative_path,
                     span,
                     ..
-                } if found == id => Some((repo_relative_path.clone(), *span)),
-                _ => None,
-            });
-            let (path, span) = place.unwrap_or_default();
+                }) => (repo_relative_path.clone(), *span),
+                _ => (None, None),
+            };
             Reason {
                 code: "public_item_removed",
                 detail: format!("removes {glob}"),

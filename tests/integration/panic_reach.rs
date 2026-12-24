@@ -826,3 +826,28 @@ fn a_private_type_of_the_binary_never_lends_methods_to_the_library() {
     ]);
     assert_eq!(paths, Vec::<String>::new());
 }
+
+#[test]
+fn workspace_members_lend_methods_only_to_their_own_types() {
+    // Issue #737: both members declare `Gate`, and only `a` exports it.
+    let gate = "impl Gate { pub fn open(&self) -> u8 { Some(1).unwrap() } }\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, decl) in [("a", "pub struct Gate;\n"), ("b", "struct Gate;\n")] {
+        let root = dir.path().join("crates").join(name);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), format!("{decl}{gate}")).unwrap();
+    }
+    let records = scan(dir.path());
+    let report = run(&records, &PanicReachOptions::default());
+    let files: Vec<&str> = report
+        .rows
+        .iter()
+        .map(|row| row.repo_relative_path.as_str())
+        .collect();
+    assert_eq!(files, ["crates/a/src/lib.rs"]);
+}
