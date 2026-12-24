@@ -92,6 +92,8 @@ eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,
 eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query test-hazards     --data-dir <DIR>  [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query hash-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--from <NAME|RECORD_ID>] [--max-depth N] [--include-ambiguous] [--include-tests] [--include-unclear] [--limit N] [--format json|text]
+eg query hash-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--from <NAME|RECORD_ID>] [--max-depth N] [--include-ambiguous] [--include-tests] [--include-unclear] [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
@@ -323,6 +325,11 @@ Evidence-backed audit subcommands have their own pages:
   call chain; `sources` ranks those calls by the tests that share them, and
   `--test` explains one test by the name CI prints
   ([test-hazards.md](test-hazards.md)).
+- `eg query hash-order` — **where can hash iteration order reach a result?**
+  Every Rust function that collects, prints, picks or breaks a tie in the
+  random order of a `HashMap` or `HashSet` without sorting; `--from` keeps what
+  one function can reach, with a witness call chain
+  ([hash-order.md](hash-order.md)).
 - `eg query unsafe-reach` — rank **public entry points by the `unsafe` code
   they can reach, safe wrappers first**: joins the unsafe-site inventory
   (#222) with the public API surface (#213) through the same walk as

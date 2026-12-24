@@ -316,6 +316,22 @@ pub struct EffectReach {
     pub witness: Vec<PanicWitnessStep>,
 }
 
+impl EffectReach {
+    pub(super) fn of_witness(hop: usize, witness: Vec<PanicWitnessStep>) -> Self {
+        let ambiguous = Some(CallResolution::Ambiguous.as_str());
+        let path_resolution = if witness.iter().any(|s| s.via_resolution == ambiguous) {
+            "ambiguous"
+        } else {
+            "resolved"
+        };
+        Self {
+            hop,
+            path_resolution,
+            witness,
+        }
+    }
+}
+
 /// One function calling one outside-world API.
 #[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct EffectRow {
@@ -377,6 +393,17 @@ pub struct EffectAnchor {
     pub depth_capped: bool,
     /// Edges the walk followed.
     pub traversal: &'static str,
+}
+
+impl EffectAnchor {
+    /// The [`Self::traversal`] of a walk.
+    pub(super) const fn traversal(include_ambiguous: bool) -> &'static str {
+        if include_ambiguous {
+            "outbound CALLS, resolved and ambiguous"
+        } else {
+            "outbound CALLS, resolved only"
+        }
+    }
 }
 
 /// Deterministic effects report.
@@ -480,11 +507,11 @@ impl EffectsError {
 }
 
 /// `(repository, file)`: two repositories in one store can share a path.
-type FileKey<'a> = (Option<&'a str>, &'a str);
+pub(super) type FileKey<'a> = (Option<&'a str>, &'a str);
 
 /// What one file's `use` declarations bind.
 #[derive(Default)]
-struct FileImports {
+pub(super) struct FileImports {
     /// Each bound name with every distinct path it is bound to.
     names: BTreeMap<String, BTreeSet<String>>,
     /// The file's own module has a `use super::*`. One inside an inline
@@ -492,9 +519,9 @@ struct FileImports {
     super_glob: bool,
 }
 
-type Imports<'a> = BTreeMap<FileKey<'a>, FileImports>;
+pub(super) type Imports<'a> = BTreeMap<FileKey<'a>, FileImports>;
 
-fn read_imports<'a>(
+pub(super) fn read_imports<'a>(
     records: &'a [GraphRecord],
     graph: &ReachGraph<'a, '_>,
     index: &'a RepositoryIndex,
@@ -622,7 +649,7 @@ fn bindings_of(
 }
 
 /// A callee after reading through imports.
-enum Callee {
+pub(super) enum Callee {
     /// The full path an import gives it, and which import.
     Imported(String, &'static str),
     /// Nothing binds the first segment: the path stands as written.
@@ -639,7 +666,7 @@ enum Callee {
 const MAX_BINDINGS_FOLLOWED: usize = 256;
 
 /// A path without the whitespace Rust allows around `::` (`std :: fs`).
-fn compact_path(path: &str) -> String {
+pub(super) fn compact_path(path: &str) -> String {
     path.split("::")
         .map(str::trim)
         .collect::<Vec<_>>()
@@ -653,7 +680,7 @@ fn compact_path(path: &str) -> String {
 /// that import. No binding is followed twice on one path, so a cycle ends, and
 /// `use fs::read as fs` does not read its own `fs`. A leading `::` starts at a
 /// crate, which no import renames.
-fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Callee {
+pub(super) fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Callee {
     let (repo, path) = file;
     let mut full = BTreeSet::new();
     let mut through_glob = false;
@@ -744,7 +771,7 @@ fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
 /// `name::..` there is not the imported one: a type parameter of the function
 /// or of its `impl` (whose header is part of a method's name), or an item in
 /// the body.
-fn declares_type(function: &Function<'_>, name: &str) -> bool {
+pub(super) fn declares_type(function: &Function<'_>, name: &str) -> bool {
     // Any mention in the header counts: a miss is counted, a guess is not.
     let owner = function
         .name
@@ -928,17 +955,10 @@ pub fn effects(
                     .is_none()
                     .then_some("first_call_site_is_in_another_function"),
                 reach: reached.as_ref().zip(hop.flatten()).map(|(walk, (hop, _))| {
-                    let witness = witness_chain(call.caller, &walk.visited, &graph.nodes);
-                    let ambiguous = Some(CallResolution::Ambiguous.as_str());
-                    EffectReach {
-                        hop: *hop,
-                        path_resolution: if witness.iter().any(|s| s.via_resolution == ambiguous) {
-                            "ambiguous"
-                        } else {
-                            "resolved"
-                        },
-                        witness,
-                    }
+                    EffectReach::of_witness(
+                        *hop,
+                        witness_chain(call.caller, &walk.visited, &graph.nodes),
+                    )
                 }),
                 repository_id: index.owner_of(call.caller).map(str::to_owned),
             },
@@ -980,11 +1000,7 @@ pub fn effects(
             reached_function_count: walk.visited.len(),
             max_depth: options.max_depth,
             depth_capped,
-            traversal: if options.include_ambiguous {
-                "outbound CALLS, resolved and ambiguous"
-            } else {
-                "outbound CALLS, resolved only"
-            },
+            traversal: EffectAnchor::traversal(options.include_ambiguous),
         }),
         rows: rows.into_iter().map(|(_, row)| row).collect(),
         corpus_mode: "head_anchored",
@@ -993,18 +1009,18 @@ pub fn effects(
 }
 
 /// The facts read off one Rust function, method or test `Symbol`.
-struct Function<'a> {
-    name: &'a str,
-    path: &'a str,
-    span: Option<SourceSpan>,
-    role: Option<&'static str>,
-    is_test: bool,
+pub(super) struct Function<'a> {
+    pub(super) name: &'a str,
+    pub(super) path: &'a str,
+    pub(super) span: Option<SourceSpan>,
+    pub(super) role: Option<&'static str>,
+    pub(super) is_test: bool,
     /// The stored source body, when the scan kept one.
-    body: Option<&'a str>,
+    pub(super) body: Option<&'a str>,
 }
 
 impl<'a> Function<'a> {
-    fn read(record: &'a GraphRecord) -> Option<Self> {
+    pub(super) fn read(record: &'a GraphRecord) -> Option<Self> {
         let GraphRecord::Node {
             kind: NodeKind::Symbol,
             symbol_kind: Some(symbol_kind),
@@ -1032,7 +1048,7 @@ impl<'a> Function<'a> {
 }
 
 /// The one function `handle` names, by record ID or exact qualified name.
-fn find_function<'a>(
+pub(super) fn find_function<'a>(
     functions: &BTreeMap<&'a str, Function<'a>>,
     handle: &str,
 ) -> Result<&'a str, EffectsError> {
