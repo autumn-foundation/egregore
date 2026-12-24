@@ -132,8 +132,55 @@ holds the Sprite and is listed there.
 
 ## Exit codes
 
-`eg serve` runs until it is stopped. It exits 1 when the token is missing
-or short, or the address cannot be bound.
+`eg serve` runs until it is stopped, and then exits 0. It exits 1 when the
+token is missing or short, or the address cannot be bound. A second stop
+signal during the drain exits 130.
+
+## Stops and starts in the log
+
+SIGTERM or Ctrl-C stops `eg serve` and `eg daemon run` cleanly. A Sprite
+sends SIGTERM and kills what still runs some seconds later.
+
+- `eg serve` takes no new connection and gives the requests in flight 5
+  seconds to end. A feed run that it cut off goes on from its last step at
+  the next feed.
+- The daemon does what `eg daemon stop` does: it drains the accepted
+  writes, persists the indexes, folds the receipts, and writes
+  `state: "stopped"`.
+
+Each one writes a JSON line to stderr when it starts, when it begins to
+stop, and when it stopped (`src/run_log.rs`). `service` is `eg-serve` or
+`egd`:
+
+```text
+{"egregore_event":"service_start","service":"egd","last_run":"clean","last_reason":"sigterm",...}
+{"egregore_event":"service_stopping","service":"egd","reason":"sigterm",...}
+{"egregore_event":"service_stop","service":"egd","reason":"sigterm",...}
+```
+
+`reason` is `sigterm`, `interrupt`, `shutdown_request` (`eg daemon stop`)
+or `failed`. `last_run` in the start line says how the run before it ended:
+
+| `last_run` | Meaning |
+|---|---|
+| `clean` | It stopped for `last_reason`. |
+| `failed` | It returned a failure, which its log names. |
+| `unclean` | It ended with no word. `last_phase` is `starting` or `serving`. |
+| `none` | No run left a record. |
+| `unknown` | The record cannot be read, or another live process holds it. |
+
+An unclean end is a lead, not proof of a crash. With `same_boot: true` the
+machine kept running and lost this process, as an out-of-memory kill, a
+crash or a restart of the container does. With `same_boot: false` the
+machine booted since, as when a host drops a suspended Sprite and wakes it
+later. `null` means that the host names no boot (only Linux does).
+
+A `service_stopping` line with no `service_stop` after it means that the
+drain took longer than the host allowed.
+
+The record is `eg-serve.run.json` in `--feeds-dir` for `eg serve`, and
+`egregored.run.json` in the runtime directory for the daemon. It is a
+diagnostic: a record that cannot be written never stops a service.
 
 ## The code feed: `/feed/code` and `/feed/status`
 

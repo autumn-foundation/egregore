@@ -117,8 +117,9 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "service"], optio
 schemars = "1"
 # `signal`: `eg refresh --watch` finishes its current refresh on Ctrl-C /
 # SIGTERM instead of dying mid-write. Adds no crate (signal-hook-registry is
-# already in the lock file).
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"], optional = true }
+# already in the lock file). `eg serve` and the daemon drain on the same
+# signals; `macros` and `time` are for the bounded drain of `eg serve`.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"], optional = true }
 ureq = "2.12"
 zeroize = "1.8.2"
 tree-sitter = "0.26.8"

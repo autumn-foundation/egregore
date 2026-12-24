@@ -9,7 +9,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -43,6 +43,7 @@ use crate::{
         VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, user_context_stable_id,
     },
     query as graph_query,
+    run_log::{DAEMON_RUN_FILE, RunRecord, StopReason, on_stop_signal},
     schema_version::{
         RecordVersion, UNKNOWN_SCHEMA_VERSION_CODE, UnknownSchemaVersion, accepted_record_tuples,
         validate_record_version,
@@ -2087,8 +2088,20 @@ fn daemon_storage_mode(data_dir: &Path) -> (String, Option<String>) {
 ///
 /// Returns an error if the store cannot be opened, the data-dir lease cannot be
 /// acquired, or the HTTP listener fails.
-#[allow(clippy::too_many_lines)] // Startup sequence; was already at the lint threshold on trunk.
 pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
+    let mut record = None;
+    let result = serve_until_stopped(config, &mut record);
+    if let (Err(_), Some(record)) = (&result, &record) {
+        record.stop(StopReason::Failed);
+    }
+    result
+}
+
+/// Runs the daemon until a stop request or a stop signal. It fills `record`
+/// once it holds the store lease, so a start that another live daemon refuses
+/// never touches the record of that daemon.
+#[allow(clippy::too_many_lines)] // Startup sequence; was already at the lint threshold on trunk.
+fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) -> Result<()> {
     if config.token_ttl_ms.is_some_and(|ttl_ms| ttl_ms == 0) {
         anyhow::bail!("--token-ttl-ms must be positive when token rotation is enabled");
     }
@@ -2114,6 +2127,10 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
             |metadata| already_running_error(&config.data_dir, &metadata),
         ));
     };
+    let record = record.insert(RunRecord::start(
+        "egd",
+        &runtime_dir(&config.data_dir).join(DAEMON_RUN_FILE),
+    ));
     let sink = EmbeddedAletheiaSink::open_unleased(&config.data_dir).with_context(|| {
         format!(
             "failed to open embedded store {}",
@@ -2157,6 +2174,17 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     let sink = Arc::new(RwLock::new(sink));
     let (write_tx, write_rx) = mpsc::sync_channel(config.write_queue_capacity);
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
+    // Not before the store is open: a signal during the restore must end the
+    // process at once, since nothing checks the flag until the accept loop.
+    let signalled = Arc::new(OnceLock::new());
+    on_stop_signal({
+        let shutdown = Arc::clone(&shared.shutdown);
+        let signalled = Arc::clone(&signalled);
+        move |reason| {
+            let _ = signalled.set(reason);
+            shutdown.store(true, Ordering::SeqCst);
+        }
+    });
     // Published only once the receipts are loaded: a client that reads
     // `running` must not find a daemon that then fails to start.
     write_metadata(&config.data_dir, &metadata)?;
@@ -2184,6 +2212,7 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
             .write_queue_capacity
             .saturating_add(CONNECTION_HEADROOM),
     );
+    record.serving();
     while !shutdown.load(Ordering::SeqCst) {
         maybe_rotate_token(
             config,
@@ -2214,6 +2243,11 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         }
     }
 
+    let reason = signalled
+        .get()
+        .copied()
+        .unwrap_or(StopReason::ShutdownRequest);
+    record.stopping(reason);
     drop(state);
     let _ = worker.join();
     // A daemon that stops leaves every committed receipt in one file.
@@ -2231,6 +2265,7 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     };
     let _ = write_metadata(&config.data_dir, &stopped_metadata);
     let _ = lease.write_metadata(&stopped_metadata);
+    record.stop(reason);
     Ok(())
 }
 

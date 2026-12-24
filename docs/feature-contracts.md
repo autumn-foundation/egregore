@@ -3306,6 +3306,12 @@ On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
 `egd`) while a feed run, an ingest job, or a call past one second runs, so
 the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds
 nothing. See "Keeping the Sprite awake" in `docs/cli/serve.md`.
+SIGTERM and Ctrl-C stop both cleanly (exit 0): `eg serve` drains for 5
+seconds, and the daemon stops as on `eg daemon stop`. Each logs its start,
+its stop and the reason to stderr as `service_start`, `service_stopping` and
+`service_stop`, and the start line says how the last run ended (`last_run`:
+`none`, `clean`, `failed`, `unclean` with `last_phase` and `same_boot`, or
+`unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
 at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
 stops `/health` or another request: before, a tool ran on an async worker,

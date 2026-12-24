@@ -153,6 +153,9 @@ pub mod repo_evict;
 /// Standing citable review-coverage gate over merged PRs (issue #339).
 pub mod review_coverage;
 pub(crate) mod risk;
+/// Start and stop lines of a long-running service, and how its last run ended.
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod run_log;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod runtime_bridge;
 /// Operator scan scope from `egregore.toml` `[scan] include`/`exclude`.
