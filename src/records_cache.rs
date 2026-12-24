@@ -18,10 +18,11 @@
 //! the store in memory, not one per call.
 //!
 //! The explorer reads a few fields of each record, so it takes a
-//! [`SlimRecords`] copy instead. The cache keeps the slim copy only while it
-//! holds no full one: with the full records at hand, the explorer reads those.
+//! [`SlimRecords`] copy instead. One slot holds the last read of either form,
+//! so the server never keeps both: with the full records at hand, the explorer
+//! reads those, and a full read replaces a slim copy.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use crate::GraphRecord;
 use crate::daemon::StoreGeneration;
@@ -30,9 +31,16 @@ use crate::slim_records::SlimRecords;
 /// The records of the last read, and the generation they belong to.
 #[derive(Debug, Default)]
 pub struct RecordsCache {
-    last: LastRead<Vec<GraphRecord>>,
-    /// The slim copy that the explorer reads.
-    slim: LastRead<SlimRecords>,
+    last: Mutex<Option<(StoreGeneration, ReadRecords)>>,
+}
+
+/// The records of one read, in the form that it asked for.
+#[derive(Debug, Clone)]
+pub enum ReadRecords {
+    /// Every record whole.
+    Full(Arc<Vec<GraphRecord>>),
+    /// What the explorer reads of each record.
+    Slim(Arc<SlimRecords>),
 }
 
 impl RecordsCache {
@@ -55,21 +63,22 @@ impl RecordsCache {
         generation: Option<StoreGeneration>,
         read: impl FnOnce() -> Result<Vec<GraphRecord>, E>,
     ) -> Result<Arc<Vec<GraphRecord>>, E> {
-        let records = self.last.get_or_read(generation, read)?;
-        // The explorer reads these from here on.
-        self.slim.forget();
-        Ok(records)
+        self.reuse_or_read(
+            generation,
+            |kept| match kept {
+                ReadRecords::Full(records) => Some(Arc::clone(records)),
+                ReadRecords::Slim(_) => None,
+            },
+            || {
+                let records = Arc::new(read()?);
+                Ok((ReadRecords::Full(Arc::clone(&records)), records))
+            },
+        )
     }
 
-    /// The kept records, when they belong to `generation`. It never waits: a
-    /// read under way answers `None`.
-    #[must_use]
-    pub fn kept(&self, generation: &StoreGeneration) -> Option<Arc<Vec<GraphRecord>>> {
-        self.last.kept(generation)
-    }
-
-    /// [`Self::get_or_read`] for the slim copy. Ask [`Self::kept`] first: a
-    /// slim read lets go of the full records.
+    /// The records of the store at `generation` for the explorer: the kept
+    /// ones in either form when they belong to it, else the slim answer of
+    /// `read`, which is then kept.
     ///
     /// # Errors
     ///
@@ -78,78 +87,53 @@ impl RecordsCache {
         &self,
         generation: Option<StoreGeneration>,
         read: impl FnOnce() -> Result<SlimRecords, E>,
-    ) -> Result<Arc<SlimRecords>, E> {
-        self.slim.get_or_read(generation, || {
-            // Kept records of an older generation serve no later call.
-            self.last.forget();
-            read()
-        })
+    ) -> Result<ReadRecords, E> {
+        self.reuse_or_read(
+            generation,
+            |kept| Some(kept.clone()),
+            || {
+                let records = ReadRecords::Slim(Arc::new(read()?));
+                Ok((records.clone(), records))
+            },
+        )
+    }
+
+    /// What `reuse` makes of the kept records when they belong to
+    /// `generation`, else what `read` answers. `read` gives the records to
+    /// keep, then the answer.
+    fn reuse_or_read<T, E>(
+        &self,
+        generation: Option<StoreGeneration>,
+        reuse: impl FnOnce(&ReadRecords) -> Option<T>,
+        read: impl FnOnce() -> Result<(ReadRecords, T), E>,
+    ) -> Result<T, E> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(wanted), Some((kept, records))) = (&generation, last.as_ref())
+            && wanted == kept
+            && let Some(answer) = reuse(records)
+        {
+            return Ok(answer);
+        }
+        // Let go of the old copy before the new one arrives, so the server
+        // holds at most one copy that no call uses.
+        *last = None;
+        let (records, answer) = read()?;
+        *last = generation.map(|generation| (generation, records));
+        // The lock is held through the read on purpose: a call that comes
+        // meanwhile waits for this read instead of making its own.
+        drop(last);
+        Ok(answer)
     }
 
     /// Lets go of the kept records, for work that needs the memory or makes
     /// them out of date. A call that uses them keeps its share until it ends,
     /// and a read under way is left alone.
     pub fn forget(&self) {
-        self.last.forget();
-        self.slim.forget();
-    }
-}
-
-/// The answer of the last read of one kind, and its generation.
-#[derive(Debug)]
-struct LastRead<T>(Mutex<Option<Kept<T>>>);
-
-type Kept<T> = (StoreGeneration, Arc<T>);
-
-impl<T> Default for LastRead<T> {
-    fn default() -> Self {
-        Self(Mutex::new(None))
-    }
-}
-
-impl<T> LastRead<T> {
-    fn get_or_read<E>(
-        &self,
-        generation: Option<StoreGeneration>,
-        read: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Arc<T>, E> {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let (Some(wanted), Some((kept, records))) = (&generation, last.as_ref())
-            && wanted == kept
-        {
-            return Ok(Arc::clone(records));
-        }
-        // Let go of the old copy before the new one arrives, so the server
-        // holds at most one copy that no call uses.
-        *last = None;
-        let records = Arc::new(read()?);
-        if let Some(generation) = generation {
-            *last = Some((generation, Arc::clone(&records)));
-        }
-        // The lock is held through the read on purpose: a call that comes
-        // meanwhile waits for this read instead of making its own.
-        drop(last);
-        Ok(records)
-    }
-
-    /// The kept answer, unless a read is under way.
-    fn free(&self) -> Option<MutexGuard<'_, Option<Kept<T>>>> {
-        match self.0.try_lock() {
-            Ok(last) => Some(last),
-            Err(TryLockError::Poisoned(last)) => Some(last.into_inner()),
+        let kept = match self.last.try_lock() {
+            Ok(mut last) => last.take(),
+            Err(TryLockError::Poisoned(last)) => last.into_inner().take(),
             Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    fn kept(&self, generation: &StoreGeneration) -> Option<Arc<T>> {
-        self.free()?
-            .as_ref()
-            .filter(|(kept, _)| kept == generation)
-            .map(|(_, records)| Arc::clone(records))
-    }
-
-    fn forget(&self) {
-        let kept = self.free().and_then(|mut last| last.take());
+        };
         // Dropped with the lock free.
         drop(kept);
     }

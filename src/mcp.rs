@@ -95,7 +95,7 @@ use crate::{
     mcp_contract::MCP_CONTRACT_VERSION,
     query,
     record_shape::RecordShape,
-    records_cache::RecordsCache,
+    records_cache::{ReadRecords, RecordsCache},
     schema_version::{UnknownSchemaVersion, record_version, validate_record_version},
     semantic_confidence::{ConfidenceBand, SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_SELECTION_BASIS},
     slim_records::SlimRecords,
@@ -567,15 +567,12 @@ impl EgregoreMcpServer {
         let client = DaemonClient::from_data_dir(data_dir).map_err(failed)?;
         // As in `current_records`: a fresh read reports the real failure.
         let generation = client.store_generation().ok().flatten();
-        if let Some(records) = generation
-            .as_ref()
-            .and_then(|generation| self.records.kept(generation))
-        {
-            return Ok(over_records(&records));
-        }
         self.records
             .get_or_read_slim(generation, || client.get_slim_records())
-            .map(|slim| over_slim(&slim))
+            .map(|records| match records {
+                ReadRecords::Full(records) => over_records(&records),
+                ReadRecords::Slim(records) => over_slim(&records),
+            })
             .map_err(failed)
     }
 
