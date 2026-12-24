@@ -182,7 +182,7 @@ fn resolved_calls_edges_retain_call_site_spans_ambiguous_edges_do_not() {
             ("src/delta.rs", "pub fn dupe() -> usize {\n    2\n}\n"),
             (
                 "src/gamma.rs",
-                "pub fn dupe() -> usize {\n    3\n}\n\npub fn calls_dupe() -> usize {\n    dupe()\n}\n",
+                "pub fn dupe() -> usize {\n    3\n}\n\npub fn calls_dupe() -> usize {\n    use crate::delta::*;\n    dupe()\n}\n",
             ),
         ],
     );
@@ -205,8 +205,8 @@ fn resolved_calls_edges_retain_call_site_spans_ambiguous_edges_do_not() {
     );
     assert_eq!(spans[0]["end_line"].as_u64(), Some(4));
 
-    // The bare `dupe()` call in gamma.rs matches two in-repo definitions, so
-    // both edges (the cross-file fan-out to delta::dupe and the same-file
+    // The block's glob import can bind the bare `dupe()` call in gamma.rs, so
+    // its own module's `dupe` is not certain (issue #716): both edges (the cross-file fan-out to delta::dupe and the same-file
     // edge to gamma::dupe) are ambiguous and must carry no spans.
     let delta_dupe = symbol_id(&records, "function", "delta::dupe", "src/delta.rs");
     let gamma_dupe = symbol_id(&records, "function", "gamma::dupe", "src/gamma.rs");
@@ -320,7 +320,7 @@ fn cross_file_edges_are_byte_stable_across_repeated_scans() {
             ),
             (
                 "src/beta.rs",
-                "pub fn beta_caller() -> usize {\n    shared_helper() + external_dep::widget()\n}\npub fn dupe() {}\npub fn calls_dupe() {\n    dupe();\n}\n",
+                "pub fn beta_caller() -> usize {\n    shared_helper() + external_dep::widget()\n}\npub fn dupe() {}\npub fn calls_dupe() {\n    use crate::alpha::*;\n    dupe();\n}\n",
             ),
         ],
     );
