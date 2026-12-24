@@ -63,3 +63,54 @@ fn a_store_without_history_keeps_its_records_and_order() {
 fn a_store_without_spans_has_no_pins() {
     assert_eq!(SpanPins::of(&[symbol("a", Some("c1"))]), None);
 }
+
+fn commit(id: &str, sha: &str) -> GraphRecord {
+    record(&json!({
+        "record_type": "node", "id": id, "kind": "Commit", "schema_version": 1,
+        "summary": id,
+        "temporal": {
+            "git_commit": sha, "git_parent_commits": [],
+            "observed_at": "2026-03-01T00:00:00Z", "valid_time": "2026-03-01T00:00:00Z",
+        },
+    }))
+}
+
+fn repository(id: &str, head: &str) -> GraphRecord {
+    record(&json!({
+        "record_type": "node", "id": id, "kind": "Repository", "schema_version": 1,
+        "summary": id,
+        "source_snapshot": { "repository_id": id, "head": { "state": "commit", "sha": head }, "dirty": false,
+                             "scanned_at": "2026-03-05T00:00:00Z" },
+    }))
+}
+
+fn span_of(repository: &str, revision: &str, function: &str) -> GraphRecord {
+    record(&json!({
+        "record_type": "node", "id": format!("span:v1:{repository}:{revision}:{function}"),
+        "kind": "SpanSignature", "schema_version": 1, "summary": function,
+        "log": {
+            "log_kind": "span_signature", "repository_id": repository, "service": "app",
+            "revision": revision, "name": function,
+            "code": { "function": function },
+        },
+    }))
+}
+
+/// A commit can be the `HEAD` of a fork and an old build of its origin.
+#[test]
+fn the_head_of_another_repository_is_still_an_old_build_of_this_one() {
+    let mut records = vec![
+        repository("origin", "c2"),
+        repository("fork", "c1"),
+        commit("origin:c1", "c1"),
+        commit("origin:c2", "c2"),
+        commit("fork:c1", "c1"),
+        span_of("fork", "c1", "app::unpinned"),
+    ];
+    assert_eq!(SpanPins::of(&records), None, "the fork runs its HEAD");
+    records.push(span_of("origin", "c1", "app::total"));
+    let pins = SpanPins::of(&records).expect("the origin runs an old build");
+    assert_eq!(pins.commits(), CommitFilter::Pinned(vec!["c1".to_owned()]));
+    assert!(pins.names.contains("total"));
+    assert!(!pins.names.contains("unpinned"));
+}

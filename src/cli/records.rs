@@ -34,14 +34,16 @@ pub(crate) fn load_head_view_records(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<Vec<GraphRecord>> {
-    load_records_with_view(graph, data_dir, HistoryView::Head)
+    load_records_with_view(graph, data_dir, HistoryView::Head, None)
 }
 
 /// Loads `view`, whatever read the command selected and without a budget.
+/// With `pins`, only the records of `view` that a span can resolve to.
 fn load_records_with_view(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
     view: HistoryView,
+    pins: Option<SpanPins>,
 ) -> Result<Vec<GraphRecord>> {
     let previous = HISTORY_READ
         .lock()
@@ -52,6 +54,7 @@ fn load_records_with_view(
         budget: usize::MAX,
         window: None,
         over_budget_advice: "",
+        pins,
     });
     let loaded = load_query_records(graph, data_dir);
     if let Ok(mut selected) = HISTORY_READ.lock() {
@@ -82,9 +85,8 @@ pub(crate) fn load_blast_radius_records(
         (selected, Vec::new())
     };
     if let Some(pins) = SpanPins::of(&head) {
-        let mut pinned = load_records_with_view(graph, data_dir, pins.view())?;
-        pinned.retain(|record| pins.wants(record));
-        versions.extend(pinned);
+        let view = pins.view();
+        versions.extend(load_records_with_view(graph, data_dir, view, Some(pins))?);
     }
     Ok(join_snapshots(head, versions))
 }
@@ -102,6 +104,10 @@ pub(crate) struct HistoryRead {
     pub window: Option<WindowCheck>,
     /// How to make an over-budget read fit, for its refusal message.
     pub over_budget_advice: &'static str,
+    /// Keep only the records that these spans can resolve to. They are chosen
+    /// before anything is built, so many old builds cost what they name, not
+    /// their whole trees.
+    pub pins: Option<SpanPins>,
 }
 
 /// A window flag, and what the query needs the window to hold.
@@ -437,6 +443,9 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
     let whole = || -> Result<Vec<GraphRecord>> {
         let jsonl = fs::read_to_string(graph).with_context(read_error)?;
         let records = crate::adapters::records_from_jsonl(&jsonl).map_err(parse_error)?;
+        if let Some(pins) = &read.pins {
+            return Ok(pins.versions(records));
+        }
         check_window(&records, read)?;
         check_budget(
             crate::history_delta::planned_emission(&records, &read.view),
@@ -481,8 +490,10 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         // route (SHAs shared across repositories): read the whole file.
         return whole();
     };
-    check_budget(plan.emitted(), read)?;
-    history_window::note_coverage(plan.window_coverage().map(<[_]>::to_vec));
+    if read.pins.is_none() {
+        check_budget(plan.emitted(), read)?;
+        history_window::note_coverage(plan.window_coverage().map(<[_]>::to_vec));
+    }
     let mut placed = Vec::new();
     let mut position = 0usize;
     let mut lines = open()?;
@@ -490,7 +501,9 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         if plan.keeps(position) {
             let record =
                 crate::adapters::record_from_jsonl_line(line, number).map_err(parse_error)?;
-            plan.place(position, record, &mut placed);
+            if read.pins.as_ref().is_none_or(|pins| pins.wants(&record)) {
+                plan.place(position, record, &mut placed);
+            }
         }
         position += 1;
     }
@@ -512,6 +525,9 @@ fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
         return sink.read_all_records().map_err(read_err);
     };
     let physical = sink.read_all_records_physical().map_err(read_err)?;
+    if let Some(pins) = &read.pins {
+        return Ok(pins.versions(physical));
+    }
     check_window(&physical, &read)?;
     check_budget(
         crate::history_delta::planned_emission(&physical, &read.view),
@@ -1591,5 +1607,88 @@ mod transitive_callers_read_tests {
         std::fs::remove_file(index_path_for(&path)).expect("drop index");
         let records = load_transitive_callers_records_from_jsonl(&path, "leaf").expect("cold read");
         assert_eq!(records.len(), total);
+    }
+}
+
+#[cfg(test)]
+mod pinned_read_tests {
+    use super::*;
+    use crate::history_delta::DeltaEncoder;
+    use serde_json::json;
+
+    /// Three commits of three symbols, and a span that ran `wanted` at the
+    /// first one.
+    fn history_with_a_span() -> Vec<GraphRecord> {
+        let mut encoder = DeltaEncoder::new();
+        let mut records = Vec::new();
+        for (index, sha) in ["c0", "c1", "c2"].iter().enumerate() {
+            let parents: Vec<String> = index
+                .checked_sub(1)
+                .map(|parent| format!("c{parent}"))
+                .into_iter()
+                .collect();
+            let node = |id: &str, kind: &str, name: &str| {
+                serde_json::from_value(json!({
+                    "record_type": "node", "id": id, "kind": kind, "schema_version": 1,
+                    "name": name, "repo_relative_path": "src/lib.rs",
+                    "summary": format!("{name} v{index}"),
+                    "temporal": {
+                        "git_commit": sha, "git_parent_commits": parents,
+                        "valid_time": format!("2026-01-0{}T00:00:00Z", index + 1),
+                        "observed_at": format!("2026-01-0{}T00:00:00Z", index + 1),
+                    },
+                }))
+                .expect("the record parses")
+            };
+            let commit = vec![
+                node(&format!("commit:{sha}"), "Commit", sha),
+                node("sym:wanted", "Symbol", "wanted"),
+                node("sym:other", "Symbol", "other"),
+                node("sym:third", "Symbol", "third"),
+            ];
+            records.extend(encoder.encode_commit(sha, commit));
+        }
+        records.push(
+            serde_json::from_value(json!({
+                "record_type": "node", "id": "span:v1:s", "kind": "SpanSignature",
+                "schema_version": crate::ir::LOG_SCHEMA_VERSION, "summary": "s",
+                "log": {
+                    "log_kind": "span_signature", "repository_id": "repo", "service": "app",
+                    "revision": "c0", "name": "s", "code": { "function": "app::wanted" },
+                },
+            }))
+            .expect("the span parses"),
+        );
+        records
+    }
+
+    /// The read of the builds that spans name keeps only what a span can
+    /// resolve to, whichever way it reads the graph.
+    #[test]
+    fn a_pinned_read_builds_only_what_the_spans_name() {
+        let records = history_with_a_span();
+        let pins = SpanPins::of(&records).expect("the span names an old build");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let graph = temp.path().join("graph.jsonl");
+        let lines: Vec<String> = records
+            .iter()
+            .map(|record| serde_json::to_string(record).expect("serialize"))
+            .collect();
+        fs::write(&graph, lines.join("\n")).expect("graph writes");
+        let read = HistoryRead {
+            view: pins.view(),
+            budget: 0,
+            window: None,
+            over_budget_advice: "",
+            pins: Some(pins.clone()),
+        };
+        let streamed = load_view_from_jsonl(&graph, &read).expect("the graph reads");
+        assert_eq!(streamed.len(), 1, "{streamed:?}");
+        assert_eq!(streamed[0].id(), "sym:wanted");
+        assert_eq!(
+            serde_json::to_value(&streamed[0]).expect("serialize")["summary"],
+            "wanted v0"
+        );
+        assert_eq!(pins.versions(records), streamed);
     }
 }

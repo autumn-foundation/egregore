@@ -358,6 +358,7 @@ pub(crate) fn resolve_history_read(
             budget: usize::MAX,
             window: None,
             over_budget_advice: "",
+            pins: None,
         });
     }
     let selector = commit_selector(subcommand);
@@ -393,6 +394,7 @@ pub(crate) fn resolve_history_read(
         budget,
         window,
         over_budget_advice,
+        pins: None,
     })
 }
 

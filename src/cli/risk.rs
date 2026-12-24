@@ -47,6 +47,7 @@ fn load_base_graph(path: &Path) -> Result<Vec<GraphRecord>> {
         budget: usize::MAX,
         window: None,
         over_budget_advice: "",
+        pins: None,
     });
     load_records_from_jsonl(path)
 }
