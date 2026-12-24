@@ -1134,6 +1134,26 @@ fn macro_tokens_that_call_no_function_make_no_call() {
             "module_body",
             "check! { mod m { fn f() { crate::a::walk(); } } }",
         ),
+        (
+            "macro_body",
+            "check! { macro_rules! m { () => { crate::a::walk(); } } }",
+        ),
+        (
+            "macro_body_in_parentheses",
+            "check! { macro_rules! m (() => { walk() }); }",
+        ),
+        (
+            "macro_body_in_brackets",
+            "check! { macro_rules! m [() => { walk() }]; }",
+        ),
+        (
+            "macro_named_walk",
+            "check! { macro_rules! walk (() => {}); }",
+        ),
+        (
+            "macro_with_interpolated_name",
+            "quote! { macro_rules! #name { () => { walk() } } }",
+        ),
     ];
     let scan = scan_callers_of_walk(bodies.iter().map(|(name, body)| (*name, *body)));
     for (name, body) in bodies {
@@ -1144,6 +1164,66 @@ fn macro_tokens_that_call_no_function_make_no_call() {
 /// Bodies that bind `walk` inside a macro, and whether their call of `walk`
 /// still names the function `a::walk`.
 const MACRO_BINDINGS: &[(&str, &str, bool)] = &[
+    (
+        "branch_precondition",
+        "select! { walk = f, if g => { walk(); } }",
+        false,
+    ),
+    (
+        "branch_precondition_expression",
+        "select! { n = f => g, Some(walk) = h, if g => walk(), }",
+        false,
+    ),
+    (
+        "in_branch_precondition",
+        "select! { walk = f, if walk() => { 1 } }",
+        true,
+    ),
+    (
+        "after_branch_precondition",
+        "select! { walk = f, if g => { 1 } n = h => { walk() } }",
+        true,
+    ),
+    (
+        "after_branch_precondition_expression",
+        "select! { walk = f, if g => 1, n = h, if g => walk() }",
+        true,
+    ),
+    (
+        "named_argument_before_if",
+        "check!(walk = f, if g { 1 } else { 2 }, n => walk());",
+        true,
+    ),
+    (
+        "inner_closure_parameters",
+        "check!(|walk: F| move |_: (), _: ()| walk());",
+        false,
+    ),
+    (
+        "inner_closure_last_parameter",
+        "check!(|n: u8| |m: u8, walk: F| walk());",
+        false,
+    ),
+    (
+        "after_inner_closure_parameters",
+        "check!(|walk: F| |_: (), _: ()| 1, walk());",
+        true,
+    ),
+    (
+        "after_closure_with_function_type",
+        "check!(|walk: fn() -> u8, n: u8| 1, walk(), { 1 });",
+        true,
+    ),
+    (
+        "after_leading_bar_arms",
+        "check! { | walk => 1, | n => walk() }",
+        true,
+    ),
+    (
+        "after_macro_definition",
+        "check! { macro_rules! m { () => { 1 } } walk(); }",
+        true,
+    ),
     ("nested_closure", "check!(|_: ()| |walk: F| walk());", false),
     (
         "closure_after_operator",

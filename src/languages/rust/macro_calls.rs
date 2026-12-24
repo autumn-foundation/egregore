@@ -57,8 +57,9 @@ struct Binder {
 /// One token tree's tokens, comments and delimiters left out.
 struct Tokens<'tree, 'source> {
     nodes: Vec<Node<'tree>>,
-    /// Commas between generic arguments, which end no expression.
-    generic_commas: Vec<usize>,
+    /// Commas inside generic arguments and closure parameters, which end no
+    /// expression.
+    inner_commas: Vec<usize>,
     source: &'source str,
 }
 
@@ -75,22 +76,23 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         }
         let mut tokens = Self {
             nodes,
-            generic_commas: Vec::new(),
+            inner_commas: Vec::new(),
             source,
         };
-        tokens.generic_commas = tokens.find_generic_commas();
+        tokens.inner_commas = tokens.find_inner_commas();
         tokens
     }
 
-    /// The commas inside each `::<…>` and each closure's `-> Type`. Any other
-    /// `<` can be a comparison.
-    fn find_generic_commas(&self) -> Vec<usize> {
+    /// The commas inside each `::<…>`, each closure's `|…|` and each closure's
+    /// `-> Type`. Any other `<` can be a comparison.
+    fn find_inner_commas(&self) -> Vec<usize> {
         let mut commas = Vec::new();
         let mut index = 0;
         while index < self.nodes.len() {
             let end = match self.text(index) {
                 "::" if self.text(index + 1) == "<" => self.generics_end(index + 1),
                 "->" => self.find(index, |at| self.is_tree(at, '{')),
+                "|" => self.closure_parameters_end(index),
                 _ => None,
             };
             if let Some(end) = end {
@@ -101,11 +103,22 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         commas
     }
 
+    /// The index of the `|` that closes the closure parameters opened by the
+    /// `|` at `open`, or `None` when that `|` is an operator or starts a match
+    /// arm.
+    fn closure_parameters_end(&self, open: usize) -> Option<usize> {
+        if self.text(open) != "|" || (open > 0 && self.ends_operand(open - 1)) {
+            return None;
+        }
+        self.find(open + 1, |at| matches!(self.text(at), "|" | "=>"))
+            .filter(|&at| self.text(at) == "|")
+    }
+
     /// Whether the token at `index` separates expressions or statements.
     fn is_separator(&self, index: usize) -> bool {
         match self.text(index) {
             ";" => true,
-            "," => self.generic_commas.binary_search(&index).is_err(),
+            "," => self.inner_commas.binary_search(&index).is_err(),
             _ => false,
         }
     }
@@ -169,9 +182,12 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
         (self.is_identifier(index) && !declares).then_some(index)
     }
 
-    /// The index of the body of the `fn`, `impl`, `trait` or `mod` item that
-    /// starts at `index`.
+    /// The index of the body of the `fn`, `impl`, `trait`, `mod` or
+    /// `macro_rules!` item that starts at `index`.
     fn item_body(&self, index: usize) -> Option<usize> {
+        if self.text(index) == "macro_rules" && self.text(index + 1) == "!" {
+            return self.find(index, |at| self.nodes[at].kind() == "token_tree");
+        }
         let is_item = match self.text(index) {
             "fn" | "trait" | "mod" => self.is_identifier(index + 1),
             "impl" => true,
@@ -354,11 +370,7 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
     fn closure_binders(&self, out: &mut Vec<Binder>) {
         let mut index = 0;
         while index < self.nodes.len() {
-            let opens = self.text(index) == "|" && (index == 0 || !self.ends_operand(index - 1));
-            let close = opens
-                .then(|| self.find(index + 1, |at| self.text(at) == "|"))
-                .flatten();
-            let Some(close) = close else {
+            let Some(close) = self.closure_parameters_end(index) else {
                 index += 1;
                 continue;
             };
@@ -383,8 +395,8 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
     }
 
     /// Binders of `pattern => body` and `pattern if guard => body` arms, of
-    /// `pattern = future => body` branches (`select!`), and of a last
-    /// `pattern if guard` (`matches!`).
+    /// `pattern = future => body` and `pattern = future, if condition => body`
+    /// branches (`select!`), and of a last `pattern if guard` (`matches!`).
     fn arm_binders(&self, out: &mut Vec<Binder>) {
         let mut arm = 0;
         let mut guard = None;
@@ -409,7 +421,8 @@ impl<'tree, 'source> Tokens<'tree, 'source> {
                     },
                 });
             }
-            let ends_arm = self.is_separator(index)
+            let precedes_condition = assigned.is_some() && text == "," && self.text(body) == "if";
+            let ends_arm = (self.is_separator(index) && !precedes_condition)
                 || text == "=>"
                 || (self.is_tree(index, '{') && self.before(index) == "=>");
             if ends_arm {
