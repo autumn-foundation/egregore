@@ -1,18 +1,24 @@
 # Upgrading an embedded store across `AletheiaDB` releases
 
 Egregore's embedded store (`--data-dir`) is an `AletheiaDB` data directory.
-Egregore now links `AletheiaDB` **0.6.0** (0.4.0 before it, then 0.3.0, 0.2.0
-and 0.1.1; upstream never published 0.5.0).
+Egregore now links `AletheiaDB` **0.5.0** (0.4.0 before it, then 0.3.0, 0.2.0
+and 0.1.1).
 This page is for operators who have an existing `.egregore` directory written
 by an older `eg` build.
 
-## `AletheiaDB` 0.4.0 → 0.6.0
+## `AletheiaDB` 0.4.0 → 0.5.0
 
-**Short version:** a store written by a 0.4.0-linked `eg` opens in place. There
-is no WAL drain, no re-ingest, and no data migration. Upstream leaves the WAL,
-index-persistence, and cold-storage formats unchanged.
+**Short version:** a store written by a 0.4.0-linked `eg` opens in place, also
+after a crash. There is no WAL drain, no re-ingest, and no data migration.
 
-What 0.6.0 changes for Egregore:
+**Do not downgrade afterwards.** 0.5.0 writes a newer WAL segment version (17,
+or 18 when encrypted), because it logs the version ID of each new node and edge.
+Once a 0.5.0-linked `eg` has written to a data directory, a 0.4.0-linked `eg`
+refuses to open it (`Unsupported WAL version`) and changes nothing in it. Copy a
+store you cannot regenerate before its first 0.5.0 open: that copy is the only
+way back.
+
+What 0.5.0 changes for Egregore:
 
 - **A read no longer rewrites the indexes of its private copy** (#645). Closing
   a store used to persist every index, even for a copy that the read deletes
@@ -31,8 +37,6 @@ What 0.6.0 changes for Egregore:
   changes, `.albk` backups, Parquet import, and the provenance chain changes
   (Egregore uses none of them on an operator's store), and the opt-in `cnsa2`
   crypto profile (encrypted stores keep HKDF-SHA256).
-
-Copy a store you cannot regenerate before its first 0.6.0 open.
 
 ## `AletheiaDB` 0.3.0 → 0.4.0
 
