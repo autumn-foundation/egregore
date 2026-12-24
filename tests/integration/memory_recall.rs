@@ -92,17 +92,19 @@ fn memory_node(
         ..
     } = node
     {
-        *t = Some(text.to_owned());
+        *t = Some(text.to_owned().into());
         *sv = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = agent.map(str::to_owned);
-        *ak = agent.map(|_| "claude-code".to_owned());
-        *sid = session.map(str::to_owned);
-        *oa = observed_at.map(str::to_owned);
-        *ia = observed_at.map(|_| "2026-06-03T00:00:01Z".to_owned());
-        *conf = confidence.map(str::to_owned);
-        *sh = source_handle.map(str::to_owned);
+        *aid = agent.map(str::to_owned).map(Into::into);
+        *ak = agent.map(|_| "claude-code".to_owned()).map(Into::into);
+        *sid = session.map(str::to_owned).map(Into::into);
+        *oa = observed_at.map(str::to_owned).map(Into::into);
+        *ia = observed_at
+            .map(|_| "2026-06-03T00:00:01Z".to_owned())
+            .map(Into::into);
+        *conf = confidence.map(str::to_owned).map(Into::into);
+        *sh = source_handle.map(str::to_owned).map(Into::into);
         *el = links;
-        *dom = Some("agent_memory".to_owned());
+        *dom = Some("agent_memory".into());
     }
     node
 }
@@ -124,8 +126,8 @@ fn verification_node(id: &str) -> GraphRecord {
     } = node
     {
         *sv = VERIFICATION_SCHEMA_VERSION;
-        *st = Some("pass".to_owned());
-        *vk = Some("command_run".to_owned());
+        *st = Some("pass".into());
+        *vk = Some("command_run".into());
     }
     node
 }

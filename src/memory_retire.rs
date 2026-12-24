@@ -859,16 +859,16 @@ pub(crate) fn retire_event_from_node(node: &GraphRecord) -> RetireEvent {
     };
     event.receipt_id.clone_from(id);
     if let Some(handle) = source_handle {
-        event.retired_record_id.clone_from(handle);
+        event.retired_record_id = handle.to_string();
     }
     if let Some(agent) = agent_id {
-        event.retired_by.clone_from(agent);
+        event.retired_by = agent.to_string();
     }
     if let Some(tx) = transaction_time {
-        event.retired_at.clone_from(tx);
+        event.retired_at = tx.to_string();
     }
     if let Some(reason) = text {
-        event.reason.clone_from(reason);
+        event.reason = reason.to_string();
     }
     for link in evidence_links.as_deref().unwrap_or(&[]) {
         match link.relation.as_str() {
@@ -908,16 +908,16 @@ pub(crate) fn reinstate_event_from_node(node: &GraphRecord) -> ReinstateEvent {
     };
     event.receipt_id.clone_from(id);
     if let Some(handle) = source_handle {
-        event.reinstated_record_id.clone_from(handle);
+        event.reinstated_record_id = handle.to_string();
     }
     if let Some(agent) = agent_id {
-        event.reinstated_by.clone_from(agent);
+        event.reinstated_by = agent.to_string();
     }
     if let Some(tx) = transaction_time {
-        event.reinstated_at.clone_from(tx);
+        event.reinstated_at = tx.to_string();
     }
     if let Some(reason) = text {
-        event.reason.clone_from(reason);
+        event.reason = reason.to_string();
     }
     event
 }
@@ -945,11 +945,11 @@ fn stamp_receipt(
     } = receipt
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *text = Some(body.to_owned());
-        *agent_id = Some(actor.to_owned());
-        *transaction_time = Some(tx.to_owned());
-        *source_handle = Some(target_id.to_owned());
+        *domain = Some("agent_memory".into());
+        *text = Some(body.to_owned().into());
+        *agent_id = Some(actor.to_owned().into());
+        *transaction_time = Some(tx.to_owned().into());
+        *source_handle = Some(target_id.to_owned().into());
         *valid_time = Some(tx.to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         *evidence_links = if links.is_empty() { None } else { Some(links) };
@@ -976,7 +976,7 @@ pub fn retirement_states(
             ..
         } = record
         {
-            targets.insert(target.clone());
+            targets.insert(target.clone().into());
         }
     }
     targets
@@ -1048,7 +1048,7 @@ pub fn receipt_trail(
                     continue;
                 }
             }
-            ordered.push((tx.clone(), position, record));
+            ordered.push((tx.clone().into(), position, record));
         }
     }
     ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -1577,12 +1577,12 @@ mod tests {
         } = &mut record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *transaction_time = Some(TX.to_owned());
-            *agent_id = Some("agent".to_owned());
-            *session_id = Some("session-1".to_owned());
-            *observed_at = Some(TX.to_owned());
-            *source_handle = Some(format!("obs:{id}"));
+            *domain = Some("agent_memory".into());
+            *transaction_time = Some(TX.to_owned().into());
+            *agent_id = Some("agent".into());
+            *session_id = Some("session-1".into());
+            *observed_at = Some(TX.to_owned().into());
+            *source_handle = Some(format!("obs:{id}").into());
             *valid_time = Some(TX.to_owned());
             *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         }
@@ -1608,10 +1608,10 @@ mod tests {
         } = &mut record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *transaction_time = Some(TX.to_owned());
-            *agent_id = Some("agent".to_owned());
-            *failure_kind = Some("timeout".to_owned());
+            *domain = Some("agent_memory".into());
+            *transaction_time = Some(TX.to_owned().into());
+            *agent_id = Some("agent".into());
+            *failure_kind = Some("timeout".into());
         }
         record
     }

@@ -114,14 +114,14 @@ fn observation(
     } = &mut rec
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(agent.to_owned());
-        *agent_kind = Some("claude-code".to_owned());
-        *session_id = Some(session.to_owned());
-        *observed_at = Some("2026-06-03T12:00:00Z".to_owned());
-        *ingested_at = Some("2026-06-03T12:00:01Z".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *sh = Some(source_handle.to_owned());
-        *t = text.map(str::to_owned);
+        *agent_id = Some(agent.to_owned().into());
+        *agent_kind = Some("claude-code".into());
+        *session_id = Some(session.to_owned().into());
+        *observed_at = Some("2026-06-03T12:00:00Z".into());
+        *ingested_at = Some("2026-06-03T12:00:01Z".into());
+        *confidence = Some("0.9".into());
+        *sh = Some(source_handle.to_owned().into());
+        *t = text.map(str::to_owned).map(Into::into);
         if !links.is_empty() {
             *evidence_links = Some(links);
         }
@@ -156,7 +156,7 @@ fn seed() -> Fixture {
     } = &mut agent
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
+        *aid = Some("agent_1".into());
     }
 
     let session_id = agent_memory_stable_id(&["node", "agent_session", "agent_1", "sess_1"]);
@@ -175,7 +175,7 @@ fn seed() -> Fixture {
     } = &mut session
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some("sess_1".to_owned());
+        *sid = Some("sess_1".into());
     }
 
     // ── Code facts ──────────────────────────────────────────────────────────
@@ -241,7 +241,7 @@ fn seed() -> Fixture {
     } = &mut drift
     {
         *schema_version = SEMANTIC_SCHEMA_VERSION;
-        *domain = Some("semantic".to_owned());
+        *domain = Some("semantic".into());
         *semantic_drift = Some(Box::new(SemanticDriftMetadata {
             embedding_model: EmbeddingModel {
                 provider: "aletheiadb_re_export".to_owned(),
@@ -288,8 +288,8 @@ fn seed() -> Fixture {
     } = &mut task
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *entity_id = Some("task-65".to_owned());
-        *title = Some(format!("Audit completeness {RAW_TASK_BODY_SENTINEL}"));
+        *entity_id = Some("task-65".into());
+        *title = Some(format!("Audit completeness {RAW_TASK_BODY_SENTINEL}").into());
     }
 
     let ac_id = project_stable_id(&["acceptance_criterion", "ac_65_1"]);
@@ -309,8 +309,8 @@ fn seed() -> Fixture {
     } = &mut ac
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *status = Some("verified".to_owned());
-        *parent_task_id = Some(task_id.clone());
+        *status = Some("verified".into());
+        *parent_task_id = Some(task_id.clone().into());
     }
 
     // ── Verification evidence ───────────────────────────────────────────────
@@ -331,8 +331,8 @@ fn seed() -> Fixture {
     } = &mut ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("command_run".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("command_run".into());
     }
 
     let cmd_id = verification_stable_id(&["command_evidence", "cmd_65"]);
@@ -357,7 +357,7 @@ fn seed() -> Fixture {
             hash: "blake3:stdouthash".to_owned(),
             bytes: 4096,
         }));
-        *evidence_quality = Some("verbatim".to_owned());
+        *evidence_quality = Some("verbatim".into());
     }
 
     // ── Artifact behind a protected raw-artifact handle ─────────────────────
@@ -381,9 +381,9 @@ fn seed() -> Fixture {
     } = &mut patch
     {
         *schema_version = ARTIFACT_SCHEMA_VERSION;
-        *patch_status = Some("valid".to_owned());
-        *patch_bytes_hash = Some("blake3:patchhash".to_owned());
-        *source_handle = Some(protected_handle.clone());
+        *patch_status = Some("valid".into());
+        *patch_bytes_hash = Some("blake3:patchhash".into());
+        *source_handle = Some(protected_handle.clone().into());
         *patch_handle = Some(Box::new(PatchHandle {
             path: "protected/patch_65.patch".to_owned(),
             inline: Some(RAW_PATCH_SENTINEL.to_owned()),
@@ -452,11 +452,11 @@ fn seed() -> Fixture {
     } = &mut decision
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-05T09:00:00Z".to_owned());
-        *confidence = Some("0.95".to_owned());
-        *source_handle = Some("trajectories/run-3.traj".to_owned());
+        *aid = Some("agent_1".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-06-05T09:00:00Z".into());
+        *confidence = Some("0.95".into());
+        *source_handle = Some("trajectories/run-3.traj".into());
         *evidence_links = Some(vec![link(&ver_id, "verification", "VALIDATED_BY")]);
     }
 
@@ -536,9 +536,9 @@ fn seed() -> Fixture {
     } = &mut candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         user_context.proposed_rule_kind = Some("preference".to_owned());
         user_context.proposed_rule_text = Some(rule_text.to_owned());
         user_context.scope = Some(UserContextScope::default());
@@ -567,7 +567,7 @@ fn seed() -> Fixture {
     } = &mut prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         user_context.candidate_id = Some(cand_id.clone());
         user_context.prompt_surface = Some("cli".to_owned());
         user_context.prompt_text = Some("Approve this preference?".to_owned());
@@ -591,7 +591,7 @@ fn seed() -> Fixture {
     } = &mut udecision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         user_context.candidate_id = Some(cand_id.clone());
         user_context.prompt_id = Some(prompt_id.clone());
         user_context.outcome = Some("approved".to_owned());
@@ -616,7 +616,7 @@ fn seed() -> Fixture {
     } = &mut pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         user_context.rule_text = Some(rule_text.to_owned());
         user_context.proposed_rule_kind = Some("preference".to_owned());
         user_context.scope = Some(UserContextScope::default());
@@ -645,9 +645,9 @@ fn seed() -> Fixture {
     } = &mut pending_candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.8".to_owned());
-        *evidence_quality = Some("summarized".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.8".into());
+        *evidence_quality = Some("summarized".into());
         user_context.proposed_rule_kind = Some("preference".to_owned());
         user_context.proposed_rule_text = Some("Prefer explicit imports".to_owned());
         user_context.scope = Some(UserContextScope::default());
@@ -1553,7 +1553,7 @@ fn subsystem_drift_classified_by_target_handle() {
     } = &mut drift
     {
         *schema_version = SEMANTIC_SCHEMA_VERSION;
-        *domain = Some("semantic".to_owned());
+        *domain = Some("semantic".into());
         *semantic_drift = Some(Box::new(SemanticDriftMetadata {
             embedding_model: EmbeddingModel {
                 provider: "aletheiadb_re_export".to_owned(),
@@ -1657,7 +1657,7 @@ fn context_drift_classified_by_target_handle() {
     } = &mut drift
     {
         *schema_version = SEMANTIC_SCHEMA_VERSION;
-        *domain = Some("semantic".to_owned());
+        *domain = Some("semantic".into());
         *semantic_drift = Some(Box::new(SemanticDriftMetadata {
             embedding_model: EmbeddingModel {
                 provider: "aletheiadb_re_export".to_owned(),

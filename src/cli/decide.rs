@@ -200,7 +200,7 @@ pub(crate) fn decide_cmd(
                                 }
                             }
                             if let Some(rej_id) = superseded_by {
-                                if seen_ids.insert(rej_id.clone())
+                                if seen_ids.insert(rej_id.clone().into())
                                     && let Some(rej_cand) =
                                         records.iter().rfind(|r| r.id() == *rej_id)
                                 {

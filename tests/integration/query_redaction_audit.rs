@@ -33,7 +33,7 @@ fn with_domain(mut record: GraphRecord, domain: &str) -> GraphRecord {
         ..
     } = record
     {
-        *d = Some(domain.to_owned());
+        *d = Some(domain.to_owned().into());
         *v = match domain {
             "agent_memory" => AGENT_MEMORY_SCHEMA_VERSION,
             "artifact" => ARTIFACT_SCHEMA_VERSION,
@@ -75,7 +75,7 @@ fn planted_records() -> Vec<GraphRecord> {
         "fixture observation".to_owned(),
     );
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some("deployed with key sk-FAKEAUDITKEY0123456789abcdefXYZ for staging".to_owned());
+        *text = Some("deployed with key sk-FAKEAUDITKEY0123456789abcdefXYZ for staging".into());
     }
     records.push(with_domain(r, "agent_memory"));
 
@@ -124,7 +124,7 @@ fn planted_records() -> Vec<GraphRecord> {
         "fixture task".to_owned(),
     );
     if let GraphRecord::Node { title, .. } = &mut r {
-        *title = Some("rotate AKIAFAKEAUDIT0123456 before Friday".to_owned());
+        *title = Some("rotate AKIAFAKEAUDIT0123456 before Friday".into());
     }
     records.push(with_domain(r, "project"));
 
@@ -260,7 +260,7 @@ fn already_handled_records() -> Vec<GraphRecord> {
         ..
     } = &mut r
     {
-        *text = Some("key sk-FAKEV1STAMPED0123456789abcdefXY was rotated".to_owned());
+        *text = Some("key sk-FAKEV1STAMPED0123456789abcdefXY was rotated".into());
         *redaction_policy_version = Some("v1".to_owned());
     }
     records.push(with_domain(r, "agent_memory"));
@@ -275,7 +275,7 @@ fn already_handled_records() -> Vec<GraphRecord> {
         "fixture observation".to_owned(),
     );
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some("<REDACTED:api_token:abcdef123456>".to_owned());
+        *text = Some("<REDACTED:api_token:abcdef123456>".into());
     }
     records.push(with_domain(r, "agent_memory"));
 
@@ -289,7 +289,7 @@ fn already_handled_records() -> Vec<GraphRecord> {
         "fixture observation".to_owned(),
     );
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some("example from the AWS IAM docs: AKIAIOSFODNN7EXAMPLE".to_owned());
+        *text = Some("example from the AWS IAM docs: AKIAIOSFODNN7EXAMPLE".into());
     }
     records.push(with_domain(r, "agent_memory"));
 
@@ -303,7 +303,7 @@ fn already_handled_records() -> Vec<GraphRecord> {
         "fixture observation".to_owned(),
     );
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some("test fixture key sk-test-FAKEAUDITFIXTURE0123456789abcdef for CI".to_owned());
+        *text = Some("test fixture key sk-test-FAKEAUDITFIXTURE0123456789abcdef for CI".into());
     }
     records.push(with_domain(r, "agent_memory"));
 
@@ -317,8 +317,7 @@ fn already_handled_records() -> Vec<GraphRecord> {
         "fixture observation".to_owned(),
     );
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text =
-            Some("ci token dGhpcy1pcy1hLXRlc3QtZml4dHVyZS10b2tlbi0wMTIz in the harness".to_owned());
+        *text = Some("ci token dGhpcy1pcy1hLXRlc3QtZml4dHVyZS10b2tlbi0wMTIz in the harness".into());
     }
     records.push(with_domain(r, "agent_memory"));
 

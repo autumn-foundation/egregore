@@ -186,13 +186,13 @@ fn observation(
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![link]);
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("sess_1".to_owned());
-        *observed_at = Some("2026-02-01T00:00:00Z".to_owned());
-        *conf = Some(confidence.to_owned());
-        *txt = Some(text.to_owned());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("sess_1".into());
+        *observed_at = Some("2026-02-01T00:00:00Z".into());
+        *conf = Some(confidence.to_owned().into());
+        *txt = Some(text.to_owned().into());
         *valid_time = obs_valid_time.map(ToOwned::to_owned);
-        *domain = Some("agent_memory".to_owned());
+        *domain = Some("agent_memory".into());
     }
     node
 }
@@ -466,7 +466,7 @@ fn seed() -> Fixture {
     } = &mut agent
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
+        *aid = Some("agent_1".into());
     }
     graph.push(agent);
 
@@ -2214,7 +2214,7 @@ fn ingested_at_anchors_drift_when_no_observed_at() {
     } = &mut note
     {
         *observed_at = None;
-        *ingested_at = Some("2026-02-01T00:00:00Z".to_owned());
+        *ingested_at = Some("2026-02-01T00:00:00Z".into());
     }
     let records = vec![
         symbol_version(
@@ -4043,12 +4043,12 @@ fn bare_observation(obs_id: &str, text: &str) -> GraphRecord {
     } = &mut node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("sess_1".to_owned());
-        *observed_at = Some("2026-02-01T00:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *txt = Some(text.to_owned());
-        *domain = Some("agent_memory".to_owned());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("sess_1".into());
+        *observed_at = Some("2026-02-01T00:00:00Z".into());
+        *confidence = Some("0.9".into());
+        *txt = Some(text.to_owned().into());
+        *domain = Some("agent_memory".into());
     }
     node
 }
@@ -4212,8 +4212,8 @@ fn distinct_inline_spans_to_same_handle_each_classified() {
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![mk_link(1, 5), mk_link(10, 15)]);
-        *agent_id = Some("agent_1".to_owned());
-        *domain = Some("agent_memory".to_owned());
+        *agent_id = Some("agent_1".into());
+        *domain = Some("agent_memory".into());
     }
     let records = vec![
         symbol_version(

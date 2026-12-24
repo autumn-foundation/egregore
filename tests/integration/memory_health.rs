@@ -59,15 +59,15 @@ fn build_observation(
     } = &mut rec
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = agent_id.map(String::from);
-        *agent_kind = Some("claude-code".to_owned());
-        *sid = session_id.map(String::from);
-        *obs_at = observed_at.map(String::from);
-        *sh = source_handle.map(String::from);
+        *aid = agent_id.map(String::from).map(Into::into);
+        *agent_kind = Some("claude-code".into());
+        *sid = session_id.map(String::from).map(Into::into);
+        *obs_at = observed_at.map(String::from).map(Into::into);
+        *sh = source_handle.map(String::from).map(Into::into);
         if !links.is_empty() {
             *evidence_links = Some(links);
         }
-        *sup_by = superseded_by.map(String::from);
+        *sup_by = superseded_by.map(String::from).map(Into::into);
     }
     rec
 }

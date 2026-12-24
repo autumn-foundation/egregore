@@ -1034,8 +1034,10 @@ impl PrintText for MemoryRecallResult<'_> {
 /// `source_handle: ""` is treated as having no provenance rather than passing
 /// the recall gate and being emitted with an empty handle (issue #91).
 #[cfg(feature = "embeddings")]
-pub(crate) fn non_empty(value: Option<&String>) -> Option<&str> {
-    value.map(String::as_str).filter(|s| !s.trim().is_empty())
+pub(crate) fn non_empty(value: Option<&crate::thin_text::ThinText>) -> Option<&str> {
+    value
+        .map(crate::thin_text::ThinText::as_str)
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Resolves the repositories a memory record belongs to (issue #91).

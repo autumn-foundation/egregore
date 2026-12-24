@@ -102,25 +102,25 @@ pub fn collect_references(record: &GraphRecord) -> Vec<String> {
             ..
         } => {
             if let Some(id) = superseded_by {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = parent_task_id {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = verification_link_id {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = source_external_link_id {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = linked_patch_id {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = linked_turn_id {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = produced_evidence_id {
-                refs.push(id.clone());
+                refs.push(id.clone().into());
             }
             if let Some(id) = &user_context.approval_decision_id {
                 refs.push(id.clone());
@@ -446,15 +446,15 @@ pub fn scrub_record(mut record: GraphRecord) -> GraphRecord {
             let hash = blake3::hash(email.as_bytes());
             let hex = hash.to_hex();
             let prefix = &hex.as_str()[..12];
-            *author_email = Some(format!("<REDACTED:email:{prefix}>"));
+            *author_email = Some(format!("<REDACTED:email:{prefix}>").into());
         }
 
         // 5. Redact other preserved text/metadata fields
         if let Some(t) = title {
-            *t = crate::redaction::redact_value(t);
+            *t = crate::redaction::redact_value(t).into();
         }
         if let Some(name) = author_name {
-            *name = crate::redaction::redact_value(name);
+            *name = crate::redaction::redact_value(name).into();
         }
         *summary = if summary_quotes_raw_text(*kind) {
             scrubbed_summary(*kind, id)
@@ -584,9 +584,7 @@ pub fn first_unscrubbed_field(record: &GraphRecord) -> Option<&'static str> {
 
 /// The first nested `user_context` prose field that [`scrub_record`] clears and
 /// that is still populated.
-const fn first_unscrubbed_user_context_field(
-    user_context: &UserContextFields,
-) -> Option<&'static str> {
+fn first_unscrubbed_user_context_field(user_context: &UserContextFields) -> Option<&'static str> {
     if user_context.proposed_rule_text.is_some() {
         return Some("user_context.proposed_rule_text");
     }

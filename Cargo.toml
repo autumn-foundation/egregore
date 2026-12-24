@@ -47,6 +47,7 @@ embedded-aletheiadb = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
+    "dep:zstd",
 ]
 embeddings = ["embedded-aletheiadb", "aletheiadb/embeddings", "dep:tokio"]
 nova = ["embedded-aletheiadb", "aletheiadb/nova"]
@@ -117,10 +118,14 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "service"], optio
 schemars = "1"
 # `signal`: `eg refresh --watch` finishes its current refresh on Ctrl-C /
 # SIGTERM instead of dying mid-write. Adds no crate (signal-hook-registry is
-# already in the lock file).
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"], optional = true }
+# already in the lock file). `eg serve` and the daemon drain on the same
+# signals; `macros` and `time` are for the bounded drain of `eg serve`.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"], optional = true }
 ureq = "2.12"
 zeroize = "1.8.2"
+# The daemon keeps the answer of `GET /v1/records` packed between writes.
+# Already in the lock file through aletheiadb, so it adds no crate.
+zstd = { version = "0.13", default-features = false, optional = true }
 tree-sitter = "0.26.8"
 tree-sitter-rust = "0.24.2"
 tree-sitter-python = "0.25.0"

@@ -336,7 +336,7 @@ fn suppressed_record_ids(versions: &[StoredVersion]) -> std::collections::BTreeS
                 source_handle: Some(handle),
                 ..
             } => {
-                suppressed.insert(handle.clone());
+                suppressed.insert(handle.to_string());
             }
             GraphRecord::Tombstone { id, deleted_id, .. }
                 if *id == crate::forget::retraction_tombstone_id(deleted_id).0

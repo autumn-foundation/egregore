@@ -322,12 +322,12 @@ pub fn task_ready_report(records: &[GraphRecord]) -> TaskReadyOutcome {
         {
             match (system_native_id, url) {
                 (Some(native), Some(u)) => return Some(format!("{native} <{u}>")),
-                (Some(native), None) => return Some(native.clone()),
-                (None, Some(u)) => return Some(u.clone()),
+                (Some(native), None) => return Some(native.clone().into()),
+                (None, Some(u)) => return Some(u.clone().into()),
                 (None, None) => {}
             }
         }
-        source_handle.clone()
+        source_handle.clone().map(Into::into)
     };
 
     // ── Importer unresolved-dependency diagnostics, attributed to tasks ───
@@ -453,7 +453,7 @@ pub fn task_ready_report(records: &[GraphRecord]) -> TaskReadyOutcome {
         let status = status.as_deref().unwrap_or("unknown");
         let row = TaskIdentityRow {
             record_id: (*id).to_owned(),
-            title: title.clone(),
+            title: title.clone().map(Into::into),
             status: status.to_owned(),
             source_handle: resolve_handle(node),
         };
@@ -490,7 +490,7 @@ pub fn task_ready_report(records: &[GraphRecord]) -> TaskReadyOutcome {
                         unmet.push(UnmetDependency {
                             record_id: Some((*target).to_owned()),
                             declared_local_id: None,
-                            title: dep_title.clone(),
+                            title: dep_title.clone().map(Into::into),
                             status: Some(dep_status.to_owned()),
                             source_handle: resolve_handle(target_node),
                             resolution: UnmetResolution::Resolved,

@@ -57,9 +57,9 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = ext_link
     {
-        *url = Some("https://github.com/madmax983/egregore/issues/48".to_owned());
-        *system_native_id = Some("issue:48".to_owned());
-        *repository_remote = Some("https://github.com/madmax983/egregore".to_owned());
+        *url = Some("https://github.com/madmax983/egregore/issues/48".into());
+        *system_native_id = Some("issue:48".into());
+        *repository_remote = Some("https://github.com/madmax983/egregore".into());
     }
 
     let mut task = GraphRecord::node(
@@ -77,9 +77,9 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = task
     {
-        *title = Some("Implement task evidence query".to_owned());
+        *title = Some("Implement task evidence query".into());
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *source_external_link_id = Some(ext_link_id);
+        *source_external_link_id = Some(ext_link_id.into());
     }
 
     // Acceptance Criterion 1: verified
@@ -99,8 +99,8 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = ac_1
     {
-        *status = Some("verified".to_owned());
-        *parent_task_id = Some(task_id.clone());
+        *status = Some("verified".into());
+        *parent_task_id = Some(task_id.clone().into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
 
@@ -121,8 +121,8 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = ac_2
     {
-        *status = Some("pending".to_owned());
-        *parent_task_id = Some(task_id.clone());
+        *status = Some("pending".into());
+        *parent_task_id = Some(task_id.clone().into());
         *schema_version = PROJECT_SCHEMA_VERSION;
     }
 
@@ -144,8 +144,8 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
     } = ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("command_run".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("command_run".into());
     }
 
     // Verification record 2 (secondary evidence accessed via observation)
@@ -166,8 +166,8 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
     } = ver_2
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("ci_status".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("ci_status".into());
     }
 
     // Edge connecting AC 1 to Verification (CLOSES_ACCEPTANCE_CRITERION)
@@ -221,11 +221,11 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = obs
     {
-        *text = Some("Implemented resolving logic".to_owned());
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-03T12:00:00Z".to_owned());
-        *confidence = Some("1.0".to_owned());
+        *text = Some("Implemented resolving logic".into());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("sess_1".into());
+        *observed_at = Some("2026-06-03T12:00:00Z".into());
+        *confidence = Some("1.0".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![
             EvidenceLink {
@@ -273,14 +273,14 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = dec
     {
-        *decision_text = Some("Ship the resolver behind a feature flag".to_owned());
+        *decision_text = Some("Ship the resolver behind a feature flag".into());
         *rationale_summary = Some(
             "the resolver changes query semantics; a flag lets us roll back without a revert"
-                .to_owned(),
+                .into(),
         );
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("sess_1".to_owned());
-        *confidence = Some("0.85".to_owned());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("sess_1".into());
+        *confidence = Some("0.85".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(task_id.clone()),
@@ -342,9 +342,9 @@ fn fixture_task_query_seeded() -> (tempfile::TempDir, PathBuf, String) {
     } = review
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *review_kind = Some("issue_comment".to_owned());
-        *author = Some("charlie".to_owned());
-        *parent_task_id = Some(task_id.clone());
+        *review_kind = Some("issue_comment".into());
+        *author = Some("charlie".into());
+        *parent_task_id = Some(task_id.clone().into());
     }
 
     // Edge from Review to Task (ReferencesTask)
@@ -580,9 +580,9 @@ fn query_task_ambiguous_handle_exits_1_with_json_error() {
         ..
     } = task2
     {
-        *title = Some("Second task for same issue".to_owned());
+        *title = Some("Second task for same issue".into());
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *source_external_link_id = Some(ext_link_id);
+        *source_external_link_id = Some(ext_link_id.into());
     }
 
     let content = fs::read_to_string(&graph).expect("read");

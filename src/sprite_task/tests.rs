@@ -252,6 +252,12 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
         4,
         "a connection takes a soon guard, the write worker one per write, each ingest job a busy guard",
     ),
+    (
+        "run_log.rs",
+        "thread::spawn(",
+        1,
+        "it only waits for a stop signal, so a hold would keep an idle Sprite up for good",
+    ),
 ];
 
 fn production(source: &str) -> &str {
@@ -268,6 +274,7 @@ fn every_detached_start_on_the_index_sprite_holds_it() {
         ("serve_data.rs", include_str!("../serve_data.rs")),
         ("daemon.rs", include_str!("../daemon.rs")),
         ("mcp.rs", include_str!("../mcp.rs")),
+        ("run_log.rs", include_str!("../run_log.rs")),
     ];
     for (file, source) in sources {
         let code = production(source);

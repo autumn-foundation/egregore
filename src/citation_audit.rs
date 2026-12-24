@@ -740,7 +740,7 @@ fn agent_external_handle(record: &GraphRecord) -> Option<String> {
         .flatten()
         .find(|h| !h.is_empty() && h.as_str() != id.as_str())
     {
-        return Some(handle.clone());
+        return Some(handle.clone().into());
     }
     if let Some(links) = evidence_links
         && let Some(target) = links.iter().find_map(|link| {
@@ -785,6 +785,7 @@ fn project_handle(record: &GraphRecord) -> Option<String> {
     .flatten()
     .find(|h| !h.is_empty())
     .cloned()
+    .map(Into::into)
 }
 
 /// Returns the first source/provenance handle an artifact-class record carries.
@@ -817,6 +818,7 @@ fn artifact_handle(record: &GraphRecord) -> Option<String> {
     .flatten()
     .find(|h| !h.is_empty())
     .cloned()
+    .map(Into::into)
 }
 
 /// Returns the first policy-audit handle a user-context record carries.
@@ -1381,7 +1383,7 @@ fn failure_source_handles(records: &[GraphRecord]) -> BTreeSet<String> {
         .flatten()
         {
             if !handle.is_empty() {
-                handles.insert(handle.clone());
+                handles.insert(handle.to_string());
             }
         }
     }

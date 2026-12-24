@@ -799,7 +799,7 @@ fn route_to_current_observation<S: GraphSink>(
         return;
     };
     if let Some(current) = current_observation_commit(target, batch, sink) {
-        *edge_temporal = Some(evidence_edges::routing_temporal(current));
+        *edge_temporal = Some(evidence_edges::routing_temporal(current).into());
     }
 }
 
@@ -1108,7 +1108,7 @@ mod tests {
         } = &mut record
         {
             *evidence_links = Some(vec![link]);
-            *text = Some(body.to_owned());
+            *text = Some(body.to_owned().into());
             // Agent-memory observations validate against
             // AGENT_MEMORY_SCHEMA_VERSION, not the codegraph SCHEMA_VERSION
             // that GraphRecord::node stamps.
@@ -1319,7 +1319,10 @@ mod tests {
         let GraphRecord::Edge { temporal, .. } = edge else {
             panic!("expected an edge");
         };
-        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("newer"));
+        assert_eq!(
+            temporal.map(|t| t.git_commit.clone()).as_deref(),
+            Some("newer")
+        );
     }
 
     // Issue #550 review: two links to one edge that disagree are refused, not

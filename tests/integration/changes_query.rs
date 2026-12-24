@@ -241,10 +241,10 @@ fn test_happy_path() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *text = Some("Obs text".to_owned());
-        *agent_id = Some("agent:1".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-        *confidence = Some("1.0".to_owned());
+        *text = Some("Obs text".into());
+        *agent_id = Some("agent:1".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
+        *confidence = Some("1.0".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(s1.id().to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -329,9 +329,9 @@ fn test_changes_query_redaction() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *text = Some("Sensitive observation text".to_owned());
-        *agent_id = Some("my_agent".to_owned());
-        *session_id = Some("my_session".to_owned());
+        *text = Some("Sensitive observation text".into());
+        *agent_id = Some("my_agent".into());
+        *session_id = Some("my_session".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(s1.id().to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -364,9 +364,9 @@ fn test_changes_query_redaction() {
     } = task
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *title = Some("Sensitive task title".to_owned());
-        *text = Some("Sensitive task text".to_owned());
-        *author = Some("my_author".to_owned());
+        *title = Some("Sensitive task title".into());
+        *text = Some("Sensitive task text".into());
+        *author = Some("my_author".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(s1.id().to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -398,8 +398,8 @@ fn test_changes_query_redaction() {
     } = ver
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *validation_summary = Some("Sensitive validation output".to_owned());
-        *author = Some("ver_author".to_owned());
+        *validation_summary = Some("Sensitive validation output".into());
+        *author = Some("ver_author".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(s1.id().to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -2005,9 +2005,9 @@ fn changes_labels_every_record_shaped_section_with_a_trust_class() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:1".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-        *confidence = Some("1.0".to_owned());
+        *agent_id = Some("agent:1".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
+        *confidence = Some("1.0".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(s1_id),
             target_domain: "codegraph".to_owned(),

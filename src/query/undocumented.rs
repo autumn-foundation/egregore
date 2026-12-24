@@ -214,7 +214,7 @@ pub fn undocumented_public_api<'a>(
         if language.as_deref() != Some("rust")
             || liveness.deleted(id.as_str())
             || !is_owned(id)
-            || !owned_record_is_current(id, temporal.as_ref())
+            || !owned_record_is_current(id, temporal.as_deref())
             || !repo_relative_path
                 .as_deref()
                 .is_some_and(is_library_crate_path)

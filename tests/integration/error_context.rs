@@ -393,8 +393,8 @@ fn agent_run(id: &str, start: &str, end: &str) -> (String, GraphRecord) {
         ..
     } = &mut node
     {
-        *started_at = Some(start.to_owned());
-        *finished_at = Some(end.to_owned());
+        *started_at = Some(start.to_owned().into());
+        *finished_at = Some(end.to_owned().into());
     }
     (rid, node.with_domain("agent_memory", 1))
 }

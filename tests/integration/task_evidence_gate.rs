@@ -43,8 +43,8 @@ fn task_node(id: &str, title: &str, status: &str) -> GraphRecord {
     {
         // The project domain accepts its own schema version (issue #166).
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *t = Some(title.to_owned());
-        *s = Some(status.to_owned());
+        *t = Some(title.to_owned().into());
+        *s = Some(status.to_owned().into());
     }
     rec
 }
@@ -68,9 +68,9 @@ fn ac_node(id: &str, task_id: &str, ordinal: u32, text: &str) -> GraphRecord {
     {
         // The project domain accepts its own schema version (issue #166).
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *p = Some(task_id.to_owned());
+        *p = Some(task_id.to_owned().into());
         *o = Some(ordinal);
-        *t = Some(text.to_owned());
+        *t = Some(text.to_owned().into());
     }
     rec
 }
@@ -94,9 +94,9 @@ fn ver_run(slug: &str, status: &str, executed_at: Option<&str>) -> (String, Grap
     } = &mut rec
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
-        *st = Some(status.to_owned());
-        *ea = executed_at.map(str::to_owned);
+        *domain = Some("verification".into());
+        *st = Some(status.to_owned().into());
+        *ea = executed_at.map(str::to_owned).map(Into::into);
     }
     (id, rec)
 }

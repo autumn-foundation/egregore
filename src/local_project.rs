@@ -382,14 +382,14 @@ fn set_project_base_fields(
     } = record
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *domain = Some(DOMAIN.to_owned());
-        *entity_id = entity_id_val.map(str::to_owned);
+        *domain = Some(DOMAIN.to_owned().into());
+        *entity_id = entity_id_val.map(str::to_owned).map(Into::into);
         *valid_time = valid_time_val.map(str::to_owned);
         *valid_time_source = valid_time_val.map(|_| "local_jsonl_updated_at".to_owned());
-        *tt = Some(transaction_time.to_owned());
-        *source_handle = source_handle_val.map(str::to_owned);
-        *importer_id = Some(IMPORTER_ID.to_owned());
-        *importer_version = Some(IMPORTER_VERSION.to_owned());
+        *tt = Some(transaction_time.to_owned().into());
+        *source_handle = source_handle_val.map(str::to_owned).map(Into::into);
+        *importer_id = Some(IMPORTER_ID.to_owned().into());
+        *importer_version = Some(IMPORTER_VERSION.to_owned().into());
     }
 }
 
@@ -2103,14 +2103,14 @@ fn emit_task_records(
         ..
     } = &mut task_node
     {
-        *t = Some(title);
+        *t = Some(title.into());
         *body_handle = Some(Box::new(body_h));
-        *source_kind = Some(SOURCE_KIND.to_owned());
-        *source_external_link_id = Some(src_link_id.clone());
+        *source_kind = Some(SOURCE_KIND.to_owned().into());
+        *source_external_link_id = Some(src_link_id.clone().into());
         *a = Some(assignees);
         *l = Some(labels);
-        *priority = Some(task.priority.clone());
-        *status = Some(task.status.clone());
+        *priority = Some(task.priority.clone().into());
+        *status = Some(task.status.clone().into());
     }
     graph.push(task_node);
 
@@ -2159,11 +2159,11 @@ fn emit_task_records(
             ..
         } = &mut src_link_node
         {
-            *source_kind = Some(SOURCE_KIND.to_owned());
-            *system = Some("local_file".to_owned());
-            *url = Some(src_link_url);
-            *system_native_id = Some(src_link_native_id);
-            *discovered_at = Some(src_link_discovered_at);
+            *source_kind = Some(SOURCE_KIND.to_owned().into());
+            *system = Some("local_file".into());
+            *url = Some(src_link_url.into());
+            *system_native_id = Some(src_link_native_id.into());
+            *discovered_at = Some(src_link_discovered_at.into());
         }
         graph.push(src_link_node);
 
@@ -2254,11 +2254,11 @@ fn emit_ac_record(
         ..
     } = &mut ac_node
     {
-        *t = Some(text);
-        *source_kind = Some(SOURCE_KIND.to_owned());
-        *ptid = Some(parent_task_id.to_owned());
+        *t = Some(text.into());
+        *source_kind = Some(SOURCE_KIND.to_owned().into());
+        *ptid = Some(parent_task_id.to_owned().into());
         *ordinal = Some(ac.ordinal);
-        *status = Some(status_override.unwrap_or(&ac.status).to_owned());
+        *status = Some(status_override.unwrap_or(&ac.status).to_owned().into());
     }
     graph.push(ac_node);
 
@@ -2342,11 +2342,11 @@ fn emit_external_link_record(
         ..
     } = &mut link_node
     {
-        *source_kind = Some(SOURCE_KIND.to_owned());
-        *system = Some(link.system.clone());
-        *u = Some(url);
-        *system_native_id = Some(link.system_native_id.clone());
-        *discovered_at = Some(link.discovered_at.clone());
+        *source_kind = Some(SOURCE_KIND.to_owned().into());
+        *system = Some(link.system.clone().into());
+        *u = Some(url.into());
+        *system_native_id = Some(link.system_native_id.clone().into());
+        *discovered_at = Some(link.discovered_at.clone().into());
     }
     graph.push(link_node);
 

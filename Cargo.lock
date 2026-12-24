@@ -116,6 +116,7 @@ dependencies = [
  "unicode-ident",
  "ureq",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

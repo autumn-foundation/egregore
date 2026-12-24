@@ -383,7 +383,7 @@ fn record_domain(record: &GraphRecord) -> String {
         ..
     } = record
     {
-        return domain.clone();
+        return domain.clone().into();
     }
     crate::schema_version::domain_from_record_id(record.id())
         .unwrap_or_else(|| "unknown".to_owned())

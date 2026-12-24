@@ -27,8 +27,8 @@ fn observation(id: &str, source_handle: Option<&str>, links: Vec<EvidenceLink>) 
         ..
     } = rec
     {
-        *sh = source_handle.map(str::to_owned);
-        *aid = Some("agent_1".to_owned());
+        *sh = source_handle.map(str::to_owned).map(Into::into);
+        *aid = Some("agent_1".into());
         if !links.is_empty() {
             *el = Some(links);
         }
@@ -186,7 +186,7 @@ fn project_task_requires_task_handle() {
     );
     let mut task = node("project:v1:task2", NodeKind::Task);
     if let GraphRecord::Node { entity_id, .. } = &mut task {
-        entity_id.replace("task-2".to_owned());
+        entity_id.replace("task-2".into());
     }
     let result = classify_record(&task);
     assert_eq!(result.row.status, CitationStatus::Cited);
@@ -227,7 +227,7 @@ fn protected_payload_row_excluded_not_counted() {
     );
     let mut artifact = node("artifact:v1:patch1", NodeKind::PatchArtifact);
     if let GraphRecord::Node { source_handle, .. } = &mut artifact {
-        source_handle.replace(handle);
+        source_handle.replace(handle.into());
     }
     let result = classify_record(&artifact);
     assert_eq!(result.row.status, CitationStatus::ExcludedProtected);
@@ -521,7 +521,7 @@ fn pathless_commit_is_documented_spanless() {
 fn empty_handle_is_missing_not_cited() {
     let mut task = node("project:v1:task_e", NodeKind::Task);
     if let GraphRecord::Node { entity_id, .. } = &mut task {
-        entity_id.replace(String::new());
+        entity_id.replace(String::new().into());
     }
     assert_eq!(
         classify_record(&task).row.status,
@@ -570,7 +570,7 @@ fn artifact_without_source_handle_is_missing() {
         ..
     } = &mut with_source
     {
-        source_artifact_hash.replace("blake3:abc".to_owned());
+        source_artifact_hash.replace("blake3:abc".into());
     }
     assert_eq!(
         classify_record(&with_source).row.status,
@@ -608,7 +608,7 @@ fn agent_provenance_handles_are_accepted() {
         ..
     } = &mut by_artifact
     {
-        source_artifact_path.replace("trajectories/run.traj".to_owned());
+        source_artifact_path.replace("trajectories/run.traj".into());
     }
     assert_eq!(
         classify_record(&by_artifact).row.status,
@@ -623,8 +623,8 @@ fn agent_provenance_handles_are_accepted() {
         ..
     } = &mut by_session
     {
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("sess_1".to_owned());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("sess_1".into());
     }
     let result = classify_record(&by_session);
     assert_eq!(result.row.status, CitationStatus::Cited);

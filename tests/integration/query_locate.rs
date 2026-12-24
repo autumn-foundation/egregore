@@ -219,11 +219,11 @@ fn observation_bundle_graph() -> (tempfile::TempDir, PathBuf, String) {
         ..
     } = obs
     {
-        *text_field = Some("target_fn panics on empty input".to_owned());
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence_field = Some("0.9".to_owned());
+        *text_field = Some("target_fn panics on empty input".into());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence_field = Some("0.9".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id.clone()),

@@ -397,8 +397,9 @@ pub fn task_evidence_gate_report(
                 record_id: verification_id.to_owned(),
                 verification_kind: verification_kind
                     .clone()
-                    .unwrap_or_else(|| verification_kind_name(*kind).to_owned()),
-                status: record_status.clone(),
+                    .unwrap_or_else(|| verification_kind_name(*kind).into())
+                    .into(),
+                status: record_status.clone().map(Into::into),
                 pass,
                 freshness,
                 freshness_lead,
@@ -423,7 +424,7 @@ pub fn task_evidence_gate_report(
         criteria.push(CriterionGateRow {
             record_id: (*ac_id).to_owned(),
             ordinal: *ordinal,
-            text: text.clone(),
+            text: text.clone().map(Into::into),
             satisfied,
             not_ready_reason,
             evidence,
@@ -439,8 +440,8 @@ pub fn task_evidence_gate_report(
     let report = TaskEvidenceGateReport {
         task: GateTaskRow {
             record_id: task_id.to_owned(),
-            title: title.clone(),
-            status: status.clone(),
+            title: title.clone().map(Into::into),
+            status: status.clone().map(Into::into),
         },
         ready: criteria.iter().all(|row| row.satisfied),
         counts: TaskEvidenceGateCounts {
@@ -494,8 +495,8 @@ mod tests {
             ..
         } = &mut rec
         {
-            *t = Some(title.to_owned());
-            *s = Some(status.to_owned());
+            *t = Some(title.to_owned().into());
+            *s = Some(status.to_owned().into());
         }
         rec
     }
@@ -516,9 +517,9 @@ mod tests {
             ..
         } = &mut rec
         {
-            *p = Some(task_id.to_owned());
+            *p = Some(task_id.to_owned().into());
             *o = Some(ordinal);
-            *t = Some(text.to_owned());
+            *t = Some(text.to_owned().into());
         }
         rec
     }
@@ -542,9 +543,9 @@ mod tests {
         } = &mut rec
         {
             *schema_version = VERIFICATION_SCHEMA_VERSION;
-            *domain = Some("verification".to_owned());
-            *st = Some(status.to_owned());
-            *ea = executed_at.map(str::to_owned);
+            *domain = Some("verification".into());
+            *st = Some(status.to_owned().into());
+            *ea = executed_at.map(str::to_owned).map(Into::into);
         }
         (id, rec)
     }
@@ -954,7 +955,7 @@ mod tests {
             ..
         } = &mut ac
         {
-            *v = Some(ver_id);
+            *v = Some(ver_id.into());
         }
         let records = vec![task_node(&task_id, "Gate the thing", "open"), ac, ver];
 

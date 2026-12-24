@@ -272,8 +272,8 @@ pub fn cost_rollup(records: &[GraphRecord], filters: &CostFilters, limit: usize)
         rows.push(CostRow {
             record_id: id.clone(),
             run_id,
-            session_id: session_id.clone(),
-            source_handle: source_handle.clone(),
+            session_id: session_id.clone().map(Into::into),
+            source_handle: source_handle.clone().map(Into::into),
             model_name: payload.model_name,
             task_handle: payload.task_handle,
             verification_outcome: payload.verification_outcome,
@@ -399,9 +399,10 @@ mod tests {
                     "derivation": COST_USAGE_DERIVATION_TRANSCRIPT,
                     "prompt_tokens": tokens,
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             );
-            *session_id = Some("sess".to_owned());
+            *session_id = Some("sess".into());
         }
         node
     }

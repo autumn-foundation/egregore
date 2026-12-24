@@ -837,7 +837,7 @@ pub fn memory_audit_context<'a>(
                 diagnostics.push(MemoryAuditDiagnostic {
                     code: code.to_owned(),
                     source_record_id: memory_id.to_owned(),
-                    target_handle: sup_id.clone(),
+                    target_handle: sup_id.clone().into(),
                     relation: "SUPERSEDED_BY".to_owned(),
                     target_domain: "agent_memory".to_owned(),
                 });

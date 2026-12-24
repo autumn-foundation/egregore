@@ -890,7 +890,7 @@ mod tests {
             "test observation".to_owned(),
         );
         if let crate::ir::GraphRecord::Node { text, .. } = &mut record {
-            *text = Some("saw a live sk-eg54testsecret123456789".to_owned());
+            *text = Some("saw a live sk-eg54testsecret123456789".into());
         }
         let error = crate::redaction::validate_record(&record)
             .expect_err("unredacted secret must fail the gate");

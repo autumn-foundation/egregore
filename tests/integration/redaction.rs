@@ -293,7 +293,7 @@ fn validate_record_ok_for_all_code_graph_kinds() {
     for kind in kinds {
         let mut r = GraphRecord::node("id".to_owned(), kind, None, None, None, "s".to_owned());
         if let GraphRecord::Node { text: t, .. } = &mut r {
-            *t = Some(SECRET_API_TOKEN_SK.to_owned());
+            *t = Some(SECRET_API_TOKEN_SK.to_owned().into());
         }
         validate_record(&r)
             .unwrap_or_else(|_| panic!("{kind:?} must be exempt from the redaction gate"));
@@ -318,7 +318,7 @@ fn validate_record_ok_for_edge_record() {
 fn validate_record_err_text_field() {
     let mut r = base_agent_node();
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some(SECRET_API_TOKEN_SK.to_owned());
+        *text = Some(SECRET_API_TOKEN_SK.to_owned().into());
     }
     let err = validate_record(&r).unwrap_err();
     match err {
@@ -336,7 +336,7 @@ fn validate_record_err_validation_summary_field() {
         validation_summary, ..
     } = &mut r
     {
-        *validation_summary = Some(SECRET_DATABASE_URL.to_owned());
+        *validation_summary = Some(SECRET_DATABASE_URL.to_owned().into());
     }
     let err = validate_record(&r).unwrap_err();
     match err {
@@ -354,7 +354,7 @@ fn validate_record_err_arguments_summary_field() {
         arguments_summary, ..
     } = &mut r
     {
-        *arguments_summary = Some(SECRET_API_TOKEN_SK.to_owned());
+        *arguments_summary = Some(SECRET_API_TOKEN_SK.to_owned().into());
     }
     let err = validate_record(&r).unwrap_err();
     match err {
@@ -466,7 +466,7 @@ fn validate_record_err_stderr_handle_inline_field() {
 fn validate_record_err_title_field() {
     let mut r = base_agent_node();
     if let GraphRecord::Node { title, .. } = &mut r {
-        *title = Some(SECRET_API_TOKEN_SK.to_owned());
+        *title = Some(SECRET_API_TOKEN_SK.to_owned().into());
     }
     let err = validate_record(&r).unwrap_err();
     match err {
@@ -500,7 +500,7 @@ fn validate_record_err_body_handle_inline_field() {
 fn validate_record_err_url_field() {
     let mut r = base_agent_node();
     if let GraphRecord::Node { url, .. } = &mut r {
-        *url = Some(SECRET_DATABASE_URL.to_owned());
+        *url = Some(SECRET_DATABASE_URL.to_owned().into());
     }
     let err = validate_record(&r).unwrap_err();
     match err {
@@ -611,7 +611,7 @@ fn validate_record_ok_when_text_field_carries_redaction_marker() {
         ..
     } = &mut r
     {
-        *text = Some("<REDACTED:api_token:abc123def456>".to_owned());
+        *text = Some("<REDACTED:api_token:abc123def456>".into());
         *redaction_policy_version = Some("v1".to_owned());
     }
     validate_record(&r)
@@ -624,7 +624,7 @@ fn validate_record_ok_when_text_field_carries_redaction_marker() {
 fn validate_record_error_does_not_echo_raw_secret_value() {
     let mut r = base_agent_node();
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some(SECRET_API_TOKEN_SK.to_owned());
+        *text = Some(SECRET_API_TOKEN_SK.to_owned().into());
     }
     let err = validate_record(&r).unwrap_err();
     let err_display = err.to_string();
@@ -720,8 +720,8 @@ fn validate_record_err_agent_memory_diagnostic_with_raw_secret() {
         "diagnostic summary".to_owned(),
     );
     if let GraphRecord::Node { text, domain, .. } = &mut r {
-        *text = Some(SECRET_API_TOKEN_SK.to_owned());
-        *domain = Some("agent_memory".to_owned());
+        *text = Some(SECRET_API_TOKEN_SK.to_owned().into());
+        *domain = Some("agent_memory".into());
     }
     let err = validate_record(&r).unwrap_err();
     match err {
@@ -744,7 +744,7 @@ fn validate_record_ok_for_code_graph_diagnostic_no_domain() {
         "parse error".to_owned(),
     );
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some(SECRET_API_TOKEN_SK.to_owned());
+        *text = Some(SECRET_API_TOKEN_SK.to_owned().into());
     }
     // domain is None (code-graph diagnostic) — must be exempt
     validate_record(&r).expect("code-graph Diagnostic with no domain must be exempt");
@@ -807,7 +807,7 @@ fn detect_api_token_bearer_uppercase() {
 fn validate_record_err_marker_field_without_policy_version() {
     let mut r = base_agent_node();
     if let GraphRecord::Node { text, .. } = &mut r {
-        *text = Some("<REDACTED:api_token:abc123def456>".to_owned());
+        *text = Some("<REDACTED:api_token:abc123def456>".into());
     }
     // redaction_policy_version is None (not set) — must be rejected
     let err = validate_record(&r).unwrap_err();
@@ -829,7 +829,7 @@ fn validate_record_ok_marker_field_with_policy_version_set() {
         ..
     } = &mut r
     {
-        *text = Some("<REDACTED:api_token:abc123def456>".to_owned());
+        *text = Some("<REDACTED:api_token:abc123def456>".into());
         *redaction_policy_version = Some("v1".to_owned());
     }
     validate_record(&r)

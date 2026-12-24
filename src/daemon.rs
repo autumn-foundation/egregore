@@ -5,11 +5,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt::Write as _,
     fs::{self, File, OpenOptions, TryLockError as FileTryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -43,15 +43,18 @@ use crate::{
         VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, user_context_stable_id,
     },
     query as graph_query,
+    run_log::{DAEMON_RUN_FILE, RunRecord, StopReason, on_stop_signal},
     schema_version::{
         RecordVersion, UNKNOWN_SCHEMA_VERSION_CODE, UnknownSchemaVersion, accepted_record_tuples,
         validate_record_version,
     },
 };
 
+mod packed_records;
 mod snapshots;
 mod start;
 
+use packed_records::PackedRecords;
 use snapshots::{CurrentState, StoreSnapshots, StoredRecords};
 pub use start::{DaemonStartError, run_background_child, start_background};
 
@@ -1754,13 +1757,37 @@ struct HttpRequest {
 struct HttpResponse {
     status: u16,
     body: serde_json::Value,
+    /// The records of a `GET /v1/records` answer, written in place of
+    /// `body`, which is then null.
+    records: Option<RecordsAnswer>,
+}
+
+/// The records of the store and when they were asked for.
+#[derive(Debug)]
+struct RecordsAnswer {
+    packed: Arc<PackedRecords>,
+    snapshot_timestamp: String,
 }
 
 impl HttpResponse {
     /// Raw response: body is emitted as-is. Use for observability endpoints
     /// (health, status) that return flat JSON rather than the standard envelope.
     const fn json(status: u16, body: serde_json::Value) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body,
+            records: None,
+        }
+    }
+
+    /// The success envelope of `GET /v1/records`, which is too large to
+    /// build in memory.
+    const fn records(answer: RecordsAnswer) -> Self {
+        Self {
+            status: 200,
+            body: serde_json::Value::Null,
+            records: Some(answer),
+        }
     }
 
     /// Standard success envelope: `{ ok: true, request_id, result }`.
@@ -1774,6 +1801,7 @@ impl HttpResponse {
                 "request_id": request_id,
                 "result": result,
             }),
+            records: None,
         }
     }
 
@@ -1783,6 +1811,7 @@ impl HttpResponse {
         Self {
             status,
             body: build_error_envelope(None, error),
+            records: None,
         }
     }
 
@@ -1792,6 +1821,7 @@ impl HttpResponse {
         Self {
             status,
             body: build_error_envelope(Some(request_id), error),
+            records: None,
         }
     }
 }
@@ -2087,8 +2117,20 @@ fn daemon_storage_mode(data_dir: &Path) -> (String, Option<String>) {
 ///
 /// Returns an error if the store cannot be opened, the data-dir lease cannot be
 /// acquired, or the HTTP listener fails.
-#[allow(clippy::too_many_lines)] // Startup sequence; was already at the lint threshold on trunk.
 pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
+    let mut record = None;
+    let result = serve_until_stopped(config, &mut record);
+    if let (Err(_), Some(record)) = (&result, &record) {
+        record.stop(StopReason::Failed);
+    }
+    result
+}
+
+/// Runs the daemon until a stop request or a stop signal. It fills `record`
+/// once it holds the store lease, so a start that another live daemon refuses
+/// never touches the record of that daemon.
+#[allow(clippy::too_many_lines)] // Startup sequence; was already at the lint threshold on trunk.
+fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) -> Result<()> {
     if config.token_ttl_ms.is_some_and(|ttl_ms| ttl_ms == 0) {
         anyhow::bail!("--token-ttl-ms must be positive when token rotation is enabled");
     }
@@ -2114,6 +2156,10 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
             |metadata| already_running_error(&config.data_dir, &metadata),
         ));
     };
+    let record = record.insert(RunRecord::start(
+        "egd",
+        &runtime_dir(&config.data_dir).join(DAEMON_RUN_FILE),
+    ));
     let sink = EmbeddedAletheiaSink::open_unleased(&config.data_dir).with_context(|| {
         format!(
             "failed to open embedded store {}",
@@ -2157,6 +2203,18 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     let sink = Arc::new(RwLock::new(sink));
     let (write_tx, write_rx) = mpsc::sync_channel(config.write_queue_capacity);
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
+    // Not before the store is open: a signal during the restore must end the
+    // process at once, since nothing checks the flag until the accept loop.
+    let signalled = Arc::new(OnceLock::new());
+    // It lives to the end of the drain, where a second signal still counts.
+    let _waiter = on_stop_signal({
+        let shutdown = Arc::clone(&shared.shutdown);
+        let signalled = Arc::clone(&signalled);
+        move |reason| {
+            let _ = signalled.set(reason);
+            shutdown.store(true, Ordering::SeqCst);
+        }
+    });
     // Published only once the receipts are loaded: a client that reads
     // `running` must not find a daemon that then fails to start.
     write_metadata(&config.data_dir, &metadata)?;
@@ -2184,6 +2242,7 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
             .write_queue_capacity
             .saturating_add(CONNECTION_HEADROOM),
     );
+    record.serving();
     while !shutdown.load(Ordering::SeqCst) {
         maybe_rotate_token(
             config,
@@ -2214,6 +2273,11 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
         }
     }
 
+    let reason = signalled
+        .get()
+        .copied()
+        .unwrap_or(StopReason::ShutdownRequest);
+    record.stopping(reason);
     drop(state);
     let _ = worker.join();
     // A daemon that stops leaves every committed receipt in one file.
@@ -2231,6 +2295,7 @@ pub fn run_foreground(config: &DaemonConfig) -> Result<()> {
     };
     let _ = write_metadata(&config.data_dir, &stopped_metadata);
     let _ = lease.write_metadata(&stopped_metadata);
+    record.stop(reason);
     Ok(())
 }
 
@@ -2384,17 +2449,29 @@ struct AllRecordsResult {
     snapshot_timestamp: Option<serde_json::Value>,
 }
 
+/// What the store holds: its records, the tally of records of an unknown
+/// schema version, and the snapshot time.
+type AllRecords = (Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String);
+
+/// How the daemon answered `GET /v1/records`.
+enum RecordsRead {
+    Records(AllRecords),
+    Refused { status: u16, body: String },
+}
+
+/// The bytes of a `GET /v1/records` answer read from the socket at a time.
+const RECORDS_READ_BUFFER_BYTES: usize = 256 * 1024;
+
 /// Reads the records, the unknown schema versions and the snapshot time out
 /// of a `GET /v1/records` body.
 ///
-/// It parses the body straight into records. A parse into a JSON tree, then
-/// a clone of the records out of it, held three copies of the whole store
-/// at once: over a store of 140,000 records, more than a gigabyte.
-fn parse_all_records_response(
-    body: &str,
-) -> Result<(Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String)> {
+/// It parses the body straight into records, as it arrives. A parse into a
+/// JSON tree, then a clone of the records out of it, held three copies of
+/// the whole store at once: over a store of 140,000 records, more than a
+/// gigabyte. Even the text alone is over half a gigabyte at 760,000.
+fn parse_all_records_response(body: impl Read) -> Result<AllRecords> {
     let envelope: AllRecordsEnvelope =
-        serde_json::from_str(body).context("failed to parse daemon records response")?;
+        serde_json::from_reader(body).context("failed to parse daemon records response")?;
     let result = envelope.result;
     let snapshot_timestamp = result
         .snapshot_timestamp
@@ -3372,19 +3449,41 @@ impl DaemonClient {
     /// Returns an error if the daemon does not respond successfully or the
     /// response cannot be parsed.
     pub fn get_all_records(&self) -> Result<(Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String)> {
-        let (status, body) = self.request_with_rotation_retry(
-            "GET",
-            "/v1/records",
-            None,
-            CLIENT_OPERATION_TIMEOUT,
-            true,
-        )?;
-        if status != 200 {
-            return Err(anyhow!(
-                "daemon get_all_records failed with HTTP {status}: {body}"
-            ));
+        let answer = self.request_records()?;
+        let refused = match answer {
+            RecordsRead::Records(records) => return Ok(records),
+            RecordsRead::Refused { status, body } => (status, body),
+        };
+        let (status, body) = if response_is_token_rotated(refused.0, &refused.1) {
+            let fresh = self.refreshed().context(
+                "daemon rotated its access token but runtime metadata could not be re-read",
+            )?;
+            match fresh.request_records()? {
+                RecordsRead::Records(records) => return Ok(records),
+                RecordsRead::Refused { status, body } => (status, body),
+            }
+        } else {
+            refused
+        };
+        Err(anyhow!(
+            "daemon get_all_records failed with HTTP {status}: {body}"
+        ))
+    }
+
+    /// Asks for every record once, and decodes them as they arrive: the text
+    /// of the answer is never in memory as a whole.
+    fn request_records(&self) -> Result<RecordsRead> {
+        let stream = self.send("GET", "/v1/records", None, CLIENT_OPERATION_TIMEOUT, true)?;
+        let mut answer = BufReader::with_capacity(RECORDS_READ_BUFFER_BYTES, stream);
+        let status = read_response_head(&mut answer)?;
+        if status == 200 {
+            return parse_all_records_response(answer).map(RecordsRead::Records);
         }
-        parse_all_records_response(&body)
+        let mut body = String::new();
+        answer
+            .read_to_string(&mut body)
+            .context("failed to read daemon response")?;
+        Ok(RecordsRead::Refused { status, body })
     }
 
     /// Sends a verb query to the daemon and returns the `result.records` array.
@@ -3588,6 +3687,23 @@ impl DaemonClient {
         timeout: Duration,
         include_auth: bool,
     ) -> Result<(u16, String)> {
+        let mut stream = self.send(method, path, body, timeout, include_auth)?;
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .context("failed to read daemon response")?;
+        parse_http_response(&response)
+    }
+
+    /// Sends one request, and returns the stream its answer comes on.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+        include_auth: bool,
+    ) -> Result<TcpStream> {
         let body = body
             .map(|value| serde_json::to_string(&value))
             .transpose()?;
@@ -3620,11 +3736,7 @@ impl DaemonClient {
         stream
             .shutdown(Shutdown::Write)
             .context("failed to finish daemon request")?;
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .context("failed to read daemon response")?;
-        parse_http_response(&response)
+        Ok(stream)
     }
 }
 
@@ -6442,7 +6554,7 @@ pub fn validate_agent_memory_record_for_cli(
                 anyhow::bail!("{ts_field} '{ts}' is not a valid RFC 3339 timestamp");
             }
         }
-        if *kind == NodeKind::Observation && confidence.as_ref().is_none_or(String::is_empty) {
+        if *kind == NodeKind::Observation && confidence.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!("confidence (required for Observation nodes)");
         }
         if matches!(kind, NodeKind::ToolCall | NodeKind::FileEdit)
@@ -6458,7 +6570,7 @@ pub fn validate_agent_memory_record_for_cli(
                 anyhow::bail!("confidence '{conf_str}' must be in the range [0.0, 1.0]");
             }
         }
-        if *kind == NodeKind::Observation && text.as_ref().is_none_or(String::is_empty) {
+        if *kind == NodeKind::Observation && text.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!("text (required for Observation nodes)");
         }
         if matches!(kind, NodeKind::Agent | NodeKind::AgentSession)
@@ -8173,8 +8285,14 @@ fn resolve_evidence_target(
             ));
         }
         validate_evidence_target_domain(id, &link.target_domain)?;
-        // Every observation of the target, one per commit it is live at.
-        let store_records = store.get()?.at_every_commit(|record| record.id() == id);
+        // Every observation of the target, one per commit it is live at. A
+        // target that the store never saw at a commit has none, and the
+        // store is not read for it.
+        let store_records = if sink.has_commit_observation(id) {
+            store.get()?.at_every_commit(|record| record.id() == id)
+        } else {
+            Vec::new()
+        };
         if let Some(commit) = &link.as_of_commit {
             let commit_found = store_records.iter().chain(batch.iter()).any(|record| {
                 if let GraphRecord::Node {
@@ -8305,7 +8423,7 @@ fn current_temporal_commit<'a>(
                 id: node_id,
                 temporal: Some(t),
                 ..
-            } if node_id == id => Some(t),
+            } if node_id == id => Some(&**t),
             _ => None,
         })
         .collect();
@@ -8372,7 +8490,7 @@ fn lookup_node_source_kind(
         return Ok(in_batch.map(str::to_owned));
     }
     match sink.read_back(id) {
-        Ok(Some(GraphRecord::Node { source_kind, .. })) => Ok(source_kind),
+        Ok(Some(GraphRecord::Node { source_kind, .. })) => Ok(source_kind.map(Into::into)),
         Ok(_) => Ok(None),
         Err(e) => Err(ApiError::internal(e.to_string())),
     }
@@ -8634,13 +8752,13 @@ fn validate_retraction_node(
         return Ok(());
     };
 
-    if text.as_ref().is_none_or(String::is_empty) {
+    if text.as_deref().is_none_or(str::is_empty) {
         return Err("text (required for Retraction nodes)".to_owned());
     }
     if summary.is_empty() {
         return Err("summary (required for Retraction nodes)".to_owned());
     }
-    if agent_id.as_ref().is_none_or(String::is_empty) {
+    if agent_id.as_deref().is_none_or(str::is_empty) {
         return Err("agent_id (required for Retraction nodes)".to_owned());
     }
 
@@ -8863,9 +8981,13 @@ fn validate_and_synthesize_evidence_edges(
     // The store records that evidence links and retractions check against,
     // read once for the whole batch, before the read lock below: a snapshot
     // takes its own lock first (see `StoreSnapshots`).
-    let prefetched = records
-        .iter()
-        .any(needs_store_records)
+    let reads_store = {
+        let sink = sink_read(sink)?;
+        records
+            .iter()
+            .any(|record| needs_store_records(record, &sink))
+    };
+    let prefetched = reads_store
         .then(|| {
             snapshots.stored(
                 Deadline::none(),
@@ -9165,7 +9287,7 @@ fn validate_and_synthesize_evidence_edges(
                     }
                     // confidence is required only for Observation nodes; optional for others.
                     if *kind == NodeKind::Observation
-                        && confidence.as_ref().is_none_or(String::is_empty)
+                        && confidence.as_deref().is_none_or(str::is_empty)
                     {
                         return Err(ApiError::missing_field(
                             "confidence (required for Observation nodes)",
@@ -9193,8 +9315,7 @@ fn validate_and_synthesize_evidence_edges(
                         }
                     }
                     // text is additionally required for Observation nodes.
-                    if *kind == NodeKind::Observation && text.as_ref().is_none_or(String::is_empty)
-                    {
+                    if *kind == NodeKind::Observation && text.as_deref().is_none_or(str::is_empty) {
                         return Err(ApiError::missing_field(
                             "text (required for Observation nodes)",
                         ));
@@ -10470,19 +10591,31 @@ fn read_stored_records_for_query(
     StoredRecords::read(sink).map_err(adapter_read_error_to_api)
 }
 
-/// Whether validating `record` reads the store records: a node that cites
-/// evidence, or a retraction.
-const fn needs_store_records(record: &GraphRecord) -> bool {
-    matches!(
-        record,
-        GraphRecord::Node { evidence_links: Some(links), .. } if !links.is_empty()
-    ) || matches!(
-        record,
+/// Whether validating `record` reads the store records: a retraction, or a
+/// node that cites evidence at a commit.
+///
+/// The records are a full read of the store, so a citation that needs none
+/// must not ask for one. The posts and runs that a fleet feeds every few
+/// minutes cite artifacts, which have no commit, and each batch read the
+/// whole store for them.
+fn needs_store_records(record: &GraphRecord, sink: &EmbeddedAletheiaSink) -> bool {
+    match record {
         GraphRecord::Node {
             kind: NodeKind::Retraction,
             ..
+        } => true,
+        GraphRecord::Node {
+            evidence_links: Some(links),
+            ..
+        } => links.iter().any(|link| {
+            link.target_record_id
+                .as_deref()
+                .is_none_or(|id| sink.has_commit_observation(id))
+        }),
+        GraphRecord::Node { .. } | GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => {
+            false
         }
-    )
+    }
 }
 
 /// The store records one validation pass checks against, read at most once.
@@ -10566,26 +10699,17 @@ fn handle_get_all_records(state: &ServerState) -> HttpResponse {
     // stay in the response, so the retraction itself remains auditable.
     // The snapshot of the last read when no write landed since, so the
     // store lock is held for this read at most once per write.
-    let report = match state.snapshots.current_records(
+    match state.snapshots.current_records(
         Deadline::none(),
         || sink_read(&state.sink),
-        |sink| {
-            sink.inspect_current_records()
-                .map_err(adapter_read_error_to_api)
-        },
+        |sink| PackedRecords::read(sink).map_err(adapter_read_error_to_api),
     ) {
-        Ok(report) => report,
-        Err(error) => return HttpResponse::error(error),
-    };
-    HttpResponse::success(
-        None,
-        200,
-        json!({
-            "records": report.records,
-            "unknown_schema_versions": report.unknown_schema_versions,
-            "snapshot_timestamp": snapshot_timestamp,
+        Ok(packed) => HttpResponse::records(RecordsAnswer {
+            packed,
+            snapshot_timestamp,
         }),
-    )
+        Err(error) => HttpResponse::error(error),
+    }
 }
 
 /// Parses the optional `dangling_citation_policy` ingest payload field
@@ -15962,12 +16086,12 @@ fn agent_registration_records(registration: &AgentRegisterFull) -> Vec<GraphReco
     } = &mut agent_node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(registration.agent_id.clone());
-        *agent_kind = Some(registration.agent_kind.clone());
+        *agent_id = Some(registration.agent_id.clone().into());
+        *agent_kind = Some(registration.agent_kind.clone().into());
         // The Agent node represents a stable identity, so no session-specific or
         // time-varying fields are stored here; the payload must be identical on
         // every registration that shares the same agent_id.
-        *confidence = Some("1.0".to_owned());
+        *confidence = Some("1.0".into());
     }
     let mut session_node = GraphRecord::node(
         session_node_id.clone(),
@@ -15992,12 +16116,12 @@ fn agent_registration_records(registration: &AgentRegisterFull) -> Vec<GraphReco
     } = &mut session_node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(registration.agent_id.clone());
-        *agent_kind = Some(registration.agent_kind.clone());
-        *session_id = Some(registration.session_id.clone());
-        *confidence = Some("1.0".to_owned());
-        *observed_at = Some(now.clone());
-        *ingested_at = Some(now);
+        *agent_id = Some(registration.agent_id.clone().into());
+        *agent_kind = Some(registration.agent_kind.clone().into());
+        *session_id = Some(registration.session_id.clone().into());
+        *confidence = Some("1.0".into());
+        *observed_at = Some(now.clone().into());
+        *ingested_at = Some(now.into());
     }
     vec![
         agent_node,
@@ -16149,18 +16273,29 @@ fn request_read_timed_out() -> io::Error {
 }
 
 fn write_http_response(stream: &mut TcpStream, response: &HttpResponse) -> io::Result<()> {
-    let body = serde_json::to_string(&response.body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let status_text = status_text(response.status);
-    let response_text = format!(
-        "HTTP/1.1 {} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        response.status,
-        body.len()
-    );
-    stream.write_all(response_text.as_bytes())?;
+    if let Some(answer) = &response.records {
+        let envelope = answer.packed.envelope(&answer.snapshot_timestamp)?;
+        stream.write_all(response_head(response.status, envelope.len()).as_bytes())?;
+        envelope.write_to(stream)?;
+    } else {
+        let body = serde_json::to_string(&response.body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let length = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let mut response_text = response_head(response.status, length);
+        response_text.push_str(&body);
+        stream.write_all(response_text.as_bytes())?;
+    }
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
+}
+
+/// The status line and headers of a response, up to its body.
+fn response_head(status: u16, body_len: u64) -> String {
+    let status_text = status_text(status);
+    format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+    )
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -16185,17 +16320,43 @@ const fn status_text(status: u16) -> &'static str {
     }
 }
 
+/// Reads the status line and headers of a response, and returns its status.
+/// The body is next on `response`.
+fn read_response_head(response: &mut impl BufRead) -> Result<u16> {
+    let mut status_line = String::new();
+    response
+        .read_line(&mut status_line)
+        .context("failed to read daemon response")?;
+    let status = response_status(&status_line)?;
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let read = response
+            .read_line(&mut header)
+            .context("failed to read daemon response")?;
+        match (read, header.trim_end_matches(['\r', '\n'])) {
+            (0, _) => return Err(anyhow!("invalid HTTP response")),
+            (_, "") => return Ok(status),
+            _ => {}
+        }
+    }
+}
+
+/// The status code in the status line of a response.
+fn response_status(status_line: &str) -> Result<u16> {
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow!("missing HTTP status"))?
+        .parse()
+        .context("invalid HTTP status")
+}
+
 fn parse_http_response(response: &str) -> Result<(u16, String)> {
     let (head, body) = response
         .split_once("\r\n\r\n")
         .ok_or_else(|| anyhow!("invalid HTTP response"))?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .ok_or_else(|| anyhow!("missing HTTP status"))?
-        .parse::<u16>()
-        .context("invalid HTTP status")?;
+    let status = response_status(head.lines().next().unwrap_or_default())?;
     Ok((status, body.to_owned()))
 }
 
@@ -16912,7 +17073,7 @@ fn unix_ms() -> u128 {
 
 #[cfg(test)]
 mod records_response_tests {
-    use super::parse_all_records_response;
+    use super::{parse_all_records_response, read_response_head};
     use crate::GraphRecord;
 
     const EDGE: &str = r#"{"record_type":"edge","id":"codegraph:v12:0000d6ee5a12100cace615dacb8729b21c272a4593d0d6ee286e74b00889feee","schema_version":12,"label":"CALLS","source":"codegraph:v12:46eda1c7a9b0c107584e7e60332d861ced409ef5ce0dbd804a19e74f6ee7a561","target":"codegraph:v12:57d1d78b6da3b83b67692866a859a1dd0062b3e8afadcff6713bf91738f567b1","resolution":"ambiguous","summary":"a calls b"}"#;
@@ -16923,7 +17084,8 @@ mod records_response_tests {
         let body = format!(
             r#"{{"ok":true,"result":{{"records":[{EDGE}],"unknown_schema_versions":[],"snapshot_timestamp":"2026-12-18T17:00:00Z"}}}}"#
         );
-        let (records, unknown, at) = parse_all_records_response(&body).expect("the body parses");
+        let (records, unknown, at) =
+            parse_all_records_response(body.as_bytes()).expect("the body parses");
         let tree: serde_json::Value = serde_json::from_str(&body).expect("JSON");
         let through_tree: Vec<GraphRecord> =
             serde_json::from_value(tree["result"]["records"].clone()).expect("records");
@@ -16946,10 +17108,34 @@ mod records_response_tests {
             r#"{"records":[],"snapshot_timestamp":7}"#,
         ] {
             let body = format!(r#"{{"ok":true,"result":{result}}}"#);
-            let (records, unknown, at) = parse_all_records_response(&body).expect("parses");
+            let (records, unknown, at) =
+                parse_all_records_response(body.as_bytes()).expect("parses");
             assert!(records.is_empty(), "{result}");
             assert!(unknown.is_empty(), "{result}");
             assert_eq!(at, "", "{result}");
+        }
+    }
+
+    /// An answer cut off in the middle is an error, never a smaller store.
+    #[test]
+    fn a_body_cut_off_is_an_error() {
+        let body = format!(r#"{{"ok":true,"result":{{"records":[{EDGE},{EDGE}]}}}}"#);
+        for end in [body.len() - 1, body.len() - 3, body.len() / 2] {
+            assert!(
+                parse_all_records_response(&body.as_bytes()[..end]).is_err(),
+                "cut at {end}"
+            );
+        }
+    }
+
+    /// The head is read up to the blank line, and no further.
+    #[test]
+    fn the_response_head_ends_at_the_blank_line() {
+        let mut answer: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(read_response_head(&mut answer).expect("reads"), 401);
+        assert_eq!(answer, b"body");
+        for cut in ["", "HTTP/1.1 200 OK\r\nContent-", "nonsense\r\n\r\n"] {
+            assert!(read_response_head(&mut cut.as_bytes()).is_err(), "{cut:?}");
         }
     }
 
@@ -16957,7 +17143,10 @@ mod records_response_tests {
     #[test]
     fn a_body_without_records_is_an_error() {
         for body in ["{}", r#"{"ok":true,"result":{}}"#, "not json"] {
-            assert!(parse_all_records_response(body).is_err(), "{body}");
+            assert!(
+                parse_all_records_response(body.as_bytes()).is_err(),
+                "{body}"
+            );
         }
     }
 }
@@ -17248,7 +17437,7 @@ mod tests {
                     ..
                 } = record
                 {
-                    *source_kind = attribution.map(str::to_owned);
+                    *source_kind = attribution.map(str::to_owned).map(Into::into);
                 }
                 record
             })
@@ -17467,7 +17656,7 @@ mod tests {
                 source_kind: sk, ..
             } = &mut record
             {
-                *sk = source_kind.map(str::to_owned);
+                *sk = source_kind.map(str::to_owned).map(Into::into);
             }
             record
         }
@@ -17941,10 +18130,10 @@ mod tests {
         } = record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("the parser silently skips empty input".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-forget".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *text = Some("the parser silently skips empty input".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-forget".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
         }
         let mut raw_sink =
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
@@ -18069,10 +18258,10 @@ mod tests {
         } = record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("leaked-customer-name-acme-corp".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-forget-all".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *text = Some("leaked-customer-name-acme-corp".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-forget-all".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
         }
         let mut raw_sink =
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
@@ -18125,7 +18314,8 @@ mod tests {
 
         let response = handle_get_all_records(&state);
         assert_eq!(response.status, 200);
-        let records = response.body["result"]["records"]
+        let body = records_body(&response)?;
+        let records = body["result"]["records"]
             .as_array()
             .context("records array")?;
         let returned_ids: Vec<&str> = records
@@ -18134,10 +18324,9 @@ mod tests {
             .collect();
         assert!(
             !returned_ids.contains(&obs_id.as_str()),
-            "retracted record must not appear in GET /v1/records: {}",
-            response.body
+            "retracted record must not appear in GET /v1/records: {body}"
         );
-        let serialized = response.body.to_string();
+        let serialized = body.to_string();
         assert!(
             !serialized.contains("leaked-customer-name-acme-corp"),
             "retracted record text must not be serialized to /v1/records callers: {serialized}"
@@ -18147,13 +18336,11 @@ mod tests {
         // tombstone are part of the transaction-time-current view.
         assert!(
             returned_ids.contains(&event.retraction_id.as_str()),
-            "retraction event must stay visible in GET /v1/records: {}",
-            response.body
+            "retraction event must stay visible in GET /v1/records: {body}"
         );
         assert!(
             returned_ids.contains(&event.tombstone_id.as_str()),
-            "retraction tombstone must stay visible in GET /v1/records: {}",
-            response.body
+            "retraction tombstone must stay visible in GET /v1/records: {body}"
         );
         Ok(())
     }
@@ -18190,10 +18377,10 @@ mod tests {
             } = record
             {
                 *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-                *record_text = Some(text.to_owned());
-                *agent_id = Some("agent-1".to_owned());
-                *session_id = Some("sess-forget-revive".to_owned());
-                *record_observed_at = Some(observed_at.to_owned());
+                *record_text = Some(text.to_owned().into());
+                *agent_id = Some("agent-1".into());
+                *session_id = Some("sess-forget-revive".into());
+                *record_observed_at = Some(observed_at.to_owned().into());
             }
             record
         };
@@ -18255,7 +18442,8 @@ mod tests {
 
         let response = handle_get_all_records(&state);
         assert_eq!(response.status, 200);
-        let records = response.body["result"]["records"]
+        let body = records_body(&response)?;
+        let records = body["result"]["records"]
             .as_array()
             .context("records array")?;
         let returned_ids: Vec<&str> = records
@@ -18268,10 +18456,9 @@ mod tests {
                 .filter(|id| **id == obs_id.as_str())
                 .count(),
             1,
-            "revived record must appear exactly once in GET /v1/records: {}",
-            response.body
+            "revived record must appear exactly once in GET /v1/records: {body}"
         );
-        let serialized = response.body.to_string();
+        let serialized = body.to_string();
         assert!(
             !serialized.contains("pre-retraction-secret-zeta"),
             "pre-retraction content must never be serialized after a revive: {serialized}"
@@ -18282,14 +18469,12 @@ mod tests {
         );
         assert!(
             returned_ids.contains(&event.retraction_id.as_str()),
-            "retraction event must stay visible in GET /v1/records: {}",
-            response.body
+            "retraction event must stay visible in GET /v1/records: {body}"
         );
         assert!(
             !returned_ids.contains(&event.tombstone_id.as_str()),
             "stale retraction tombstone must not be re-served (consumers would \
-             re-suppress the revived record): {}",
-            response.body
+             re-suppress the revived record): {body}"
         );
         Ok(())
     }
@@ -19341,10 +19526,10 @@ mod tests {
         } = observation
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some("the parser silently skips empty input".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-331".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *text = Some("the parser silently skips empty input".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-331".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
         }
         let mut raw_sink =
             EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
@@ -19392,6 +19577,16 @@ mod tests {
             obs_id,
             event.retraction_id,
         ))
+    }
+
+    /// The body that a `GET /v1/records` answer puts on the wire.
+    fn records_body(response: &HttpResponse) -> Result<serde_json::Value> {
+        let answer = response.records.as_ref().context("a records answer")?;
+        let envelope = answer.packed.envelope(&answer.snapshot_timestamp)?;
+        let mut body = Vec::new();
+        envelope.write_to(&mut body)?;
+        assert_eq!(envelope.len(), u64::try_from(body.len())?);
+        Ok(serde_json::from_slice(&body)?)
     }
 
     fn empty_daemon_sink() -> Result<(tempfile::TempDir, Arc<RwLock<EmbeddedAletheiaSink>>)> {
@@ -19497,6 +19692,45 @@ mod tests {
         assert_eq!(reads.get(), 2, "a write in between: a fresh read");
         assert_eq!(snapshots.kept_stored_at(), Some(1));
         Ok(())
+    }
+
+    /// A write frees what was kept: it is out of date, and it can be
+    /// gigabytes.
+    #[test]
+    fn a_write_frees_the_kept_snapshots() -> Result<()> {
+        let (_temp, sink) = empty_daemon_sink()?;
+        let snapshots = StoreSnapshots::default();
+        let head = snapshots
+            .head(
+                Deadline::none(),
+                || sink_read(&sink),
+                read_stored_records_for_query,
+            )
+            .map_err(|error| anyhow!(error.message))?;
+        let records = snapshots
+            .current_records(
+                Deadline::none(),
+                || sink_read(&sink),
+                |sink| PackedRecords::read(sink).map_err(adapter_read_error_to_api),
+            )
+            .map_err(|error| anyhow!(error.message))?;
+        assert!(snapshots.keeps_head());
+        snapshots.wrote();
+        assert!(!snapshots.keeps_head());
+        assert_eq!(snapshots.kept_stored_at(), None);
+        assert_eq!(Arc::strong_count(&head), 1, "only this reader holds it");
+        assert_eq!(Arc::strong_count(&records), 1, "only this reader holds it");
+        Ok(())
+    }
+
+    /// The write worker does not wait for a reader that holds a slot.
+    #[test]
+    fn a_write_leaves_a_held_snapshot_slot_alone() {
+        let snapshots = StoreSnapshots::default();
+        let held = snapshots.hold_stored();
+        snapshots.wrote();
+        drop(held);
+        assert_eq!(snapshots.generation(), 1);
     }
 
     /// The head view is built with the store lock free, so the write worker
@@ -19681,7 +19915,7 @@ mod tests {
                     name: Some(name),
                     temporal: Some(temporal),
                     ..
-                } if name == "keep" => Some((id.as_str(), temporal)),
+                } if name == "keep" => Some((id.as_str(), &**temporal)),
                 _ => None,
             })
             .collect();
@@ -19788,8 +20022,15 @@ mod tests {
     fn evidence_links_of_a_batch_share_one_store_read() -> Result<()> {
         let (obs, _event, _tombstone, _obs_id, _rid) =
             forget_retraction_fixture("a linked observation", "2026-07-01T00:00:00Z")?;
+        // A target named by place and commit is looked up in the records.
         let link: EvidenceLink = serde_json::from_value(json!({
-            "target_record_id": "codegraph:v12:0000d6ee5a12100cace615dacb8729b21c272a4593d0d6ee286e74b00889feee",
+            "target_repo_relative_path": "src/lib.rs",
+            "target_git_commit": "feedface",
+            "target_span": {
+                "start_byte": 0, "end_byte": 1,
+                "start_line": 1, "start_column": 0,
+                "end_line": 1, "end_column": 1,
+            },
             "target_domain": "codegraph",
             "relation": "supports",
             "confidence": "medium",
@@ -19812,6 +20053,37 @@ mod tests {
         );
         assert!(reused.is_ok(), "a reader at the same generation reuses it");
         assert!(!snapshots.keeps_head(), "a write builds no head view");
+        Ok(())
+    }
+
+    /// A citation of a record that the store never saw at a commit reads no
+    /// store: such a target has no observation to route to. Every batch of
+    /// posts and runs is made of these, and each one read the whole store.
+    #[test]
+    fn a_citation_of_a_record_without_a_commit_reads_no_store() -> Result<()> {
+        let (target, _event, _tombstone, target_id, _rid) =
+            forget_retraction_fixture("the cited observation", "2026-07-01T00:00:00Z")?;
+        let link: EvidenceLink = serde_json::from_value(json!({
+            "target_record_id": target_id,
+            "target_domain": "agent-memory",
+            "relation": "RELATES_TO",
+            "confidence": "0.5",
+        }))?;
+        let citing = mutate_event(&target, |record| {
+            if let GraphRecord::Node { evidence_links, .. } = record {
+                *evidence_links = Some(vec![link.clone()]);
+            }
+        });
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let mut sink =
+            EmbeddedAletheiaSink::open(temp.path()).map_err(|error| anyhow!(error.to_string()))?;
+        assert!(ingest_records(&[target], &mut sink).is_success());
+        assert!(!needs_store_records(&citing, &sink));
+        let store = StoreRecordsOnce::new(&sink, None);
+        let (cited, commit) = resolve_evidence_target(&link, &sink, &[], &store)
+            .map_err(|error| anyhow!(error.message))?;
+        assert_eq!((cited, commit), (target_id, None));
+        assert!(store.read.get().is_none(), "no store read");
         Ok(())
     }
 
@@ -20179,7 +20451,7 @@ mod tests {
             }),
             ("agent_id", |node| {
                 if let GraphRecord::Node { agent_id, .. } = node {
-                    *agent_id = Some(String::new());
+                    *agent_id = Some(String::new().into());
                 }
             }),
             ("transaction_time", |node| {
@@ -20195,7 +20467,7 @@ mod tests {
                     transaction_time, ..
                 } = node
                 {
-                    *transaction_time = Some("not-a-timestamp".to_owned());
+                    *transaction_time = Some("not-a-timestamp".into());
                 }
             }),
             ("valid_time", |node| {

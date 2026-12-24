@@ -763,9 +763,9 @@ mod tests {
             ..
         } = &mut node
         {
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-1".to_owned());
-            *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-1".into());
+            *observed_at = Some("2026-01-01T00:00:00Z".into());
             *evidence_links = Some(vec![evidence_link(target_file_id, "OBSERVES")]);
         }
         node
@@ -789,7 +789,7 @@ mod tests {
             "task text".to_owned(),
         );
         if let GraphRecord::Node { status: s, .. } = &mut node {
-            *s = Some(status.to_owned());
+            *s = Some(status.to_owned().into());
         }
         node
     }
@@ -812,10 +812,10 @@ mod tests {
             ..
         } = &mut node
         {
-            *failure_kind = Some("command_failure".to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-1".to_owned());
-            *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
+            *failure_kind = Some("command_failure".into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-1".into());
+            *observed_at = Some("2026-01-01T00:00:00Z".into());
             *evidence_links = Some(vec![evidence_link(target_file_id, "FAILED_ON")]);
         }
         node

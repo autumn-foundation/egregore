@@ -81,9 +81,9 @@ fn seed(verification_status: Option<&str>) -> Fixture {
     } = &mut session
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some(session_id.clone());
-        *sh = Some(source_handle.clone());
-        *agent_kind = Some("test-harness".to_owned());
+        *sid = Some(session_id.clone().into());
+        *sh = Some(source_handle.clone().into());
+        *agent_kind = Some("test-harness".into());
     }
     records.push(session);
 
@@ -104,7 +104,7 @@ fn seed(verification_status: Option<&str>) -> Fixture {
     } = &mut run
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some(session_id.clone());
+        *sid = Some(session_id.clone().into());
     }
     records.push(run);
     records.push(GraphRecord::edge(
@@ -132,7 +132,7 @@ fn seed(verification_status: Option<&str>) -> Fixture {
     } = &mut turn
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some(session_id.clone());
+        *sid = Some(session_id.clone().into());
     }
     records.push(turn);
     records.push(GraphRecord::edge(
@@ -204,8 +204,8 @@ fn seed(verification_status: Option<&str>) -> Fixture {
     } = &mut observation
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some(session_id.clone());
-        *text = Some("foo looks correct".to_owned());
+        *sid = Some(session_id.clone().into());
+        *text = Some("foo looks correct".into());
     }
     records.push(observation);
     records.push(GraphRecord::edge(
@@ -234,8 +234,8 @@ fn seed(verification_status: Option<&str>) -> Fixture {
     } = &mut failure
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *sid = Some(session_id.clone());
-        *failure_kind = Some("test_failure".to_owned());
+        *sid = Some(session_id.clone().into());
+        *failure_kind = Some("test_failure".into());
     }
     records.push(failure);
     records.push(GraphRecord::edge(
@@ -271,7 +271,7 @@ fn seed(verification_status: Option<&str>) -> Fixture {
     } = &mut patch_record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *patch_status = Some("validated".to_owned());
+        *patch_status = Some("validated".into());
         *target_files = Some(vec![file_path.clone()]);
     }
     records.push(patch_record);
@@ -306,10 +306,10 @@ fn seed(verification_status: Option<&str>) -> Fixture {
         } = &mut verification
         {
             *schema_version = VERIFICATION_SCHEMA_VERSION;
-            *sid = Some(session_id.clone());
-            *st = Some(status.to_owned());
-            *verification_kind = Some("test_run".to_owned());
-            *executed_at = Some("2026-09-15T09:00:00Z".to_owned());
+            *sid = Some(session_id.clone().into());
+            *st = Some(status.to_owned().into());
+            *verification_kind = Some("test_run".into());
+            *executed_at = Some("2026-09-15T09:00:00Z".into());
         }
         records.push(verification);
     }
@@ -514,8 +514,8 @@ fn ambiguous_source_handle_exits_1() {
             // (`<artifact path>:<artifact hash>`); two sessions imported from
             // the same artifact *name* only collide when they carry the same
             // handle.
-            *source_handle = Some("same.traj".to_owned());
-            *sid = Some(format!("sess_{n}"));
+            *source_handle = Some("same.traj".into());
+            *sid = Some(format!("sess_{n}").into());
         }
         graph.push(s);
     }

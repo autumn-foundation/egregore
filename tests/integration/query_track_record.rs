@@ -34,7 +34,7 @@ use aletheia_egregore::{
     EdgeLabel, EvidenceLink, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload,
     SourceSpan,
     ir::{
-        AGENT_MEMORY_SCHEMA_VERSION, USER_CONTEXT_SCHEMA_VERSION, UserContextFields,
+        AGENT_MEMORY_SCHEMA_VERSION, USER_CONTEXT_SCHEMA_VERSION, UserContextPayload,
         UserContextScope, VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, stable_id,
         user_context_stable_id, verification_stable_id,
     },
@@ -214,8 +214,8 @@ fn agent(builder: &mut Builder, label: &str, agent_id_value: &str, agent_kind: &
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(agent_id_value.to_owned());
-        *kind_field = Some(agent_kind.to_owned());
+        *agent_id = Some(agent_id_value.to_owned().into());
+        *kind_field = Some(agent_kind.to_owned().into());
     }
     builder.push(record);
     builder.label(label, &id);
@@ -248,10 +248,10 @@ fn session(
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(agent_id_value.to_owned());
-        *agent_kind = Some("codex".to_owned());
-        *session_id = Some(key.to_owned());
-        *observed_at = Some("2026-06-01T08:00:00Z".to_owned());
+        *agent_id = Some(agent_id_value.to_owned().into());
+        *agent_kind = Some("codex".into());
+        *session_id = Some(key.to_owned().into());
+        *observed_at = Some("2026-06-01T08:00:00Z".into());
     }
     builder.push(record);
     builder.label(label, &id);
@@ -283,8 +283,8 @@ fn run(builder: &mut Builder, label: &str, key: &str, session_id: &str) -> Strin
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *session_field = Some(session_id.to_owned());
-        *observed_at = Some("2026-06-01T08:05:00Z".to_owned());
+        *session_field = Some(session_id.to_owned().into());
+        *observed_at = Some("2026-06-01T08:05:00Z".into());
     }
     builder.push(record);
     builder.label(label, &id);
@@ -328,11 +328,13 @@ fn observation(
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = agent_id_value.map(str::to_owned);
-        *kind_field = agent_id_value.map(|_| agent_kind.to_owned());
-        *session_id = session.map(str::to_owned);
-        *observed_at = Some("2026-06-01T09:00:00Z".to_owned());
-        *text = Some(format!("observation body {key}"));
+        *agent_id = agent_id_value.map(str::to_owned).map(Into::into);
+        *kind_field = agent_id_value
+            .map(|_| agent_kind.to_owned())
+            .map(Into::into);
+        *session_id = session.map(str::to_owned).map(Into::into);
+        *observed_at = Some("2026-06-01T09:00:00Z".into());
+        *text = Some(format!("observation body {key}").into());
     }
     if let Some(target) = superseded_by {
         record = record.with_superseded_by(target);
@@ -394,16 +396,16 @@ fn candidate(builder: &mut Builder, label: &str, key: &str, supporting: &[String
     } = &mut record
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
         *valid_time = Some("2026-06-01T09:30:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(format!("candidate rule {key}")),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             supporting_evidence: Some(supporting.iter().map(|t| support_link(t)).collect()),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     builder.push(record);
@@ -447,13 +449,13 @@ fn decision(
     } = &mut record
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(candidate_id.to_owned()),
             outcome: outcome.map(str::to_owned),
             decided_at: Some(decided_at.to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     builder.push(record);
@@ -494,9 +496,9 @@ fn verification(
     } = &mut record
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status_field = status.map(str::to_owned);
-        *verification_kind = Some("command_run".to_owned());
-        *executed_at = Some("2026-06-01T08:06:00Z".to_owned());
+        *status_field = status.map(str::to_owned).map(Into::into);
+        *verification_kind = Some("command_run".into());
+        *executed_at = Some("2026-06-01T08:06:00Z".into());
     }
     builder.push(record);
     builder.label(label, &id);

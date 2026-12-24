@@ -167,11 +167,11 @@ fn ctx_observation(
     } = record
     {
         *record_id = agent_memory_stable_id(&["obs", id]);
-        *text_field = Some(text.to_owned());
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence_field = Some(confidence.to_owned());
+        *text_field = Some(text.to_owned().into());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence_field = Some(confidence.to_owned().into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(target_id.to_owned()),
@@ -209,7 +209,7 @@ fn ctx_task(id: &str, title: &str, symbol_id: &str) -> GraphRecord {
         ..
     } = record
     {
-        *title_field = Some(title.to_owned());
+        *title_field = Some(title.to_owned().into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(symbol_id.to_owned()),
@@ -244,8 +244,8 @@ fn ctx_verification(id: &str, symbol_id: &str) -> GraphRecord {
     } = record
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("passed".to_owned());
-        *verification_kind = Some("test_run".to_owned());
+        *status = Some("passed".into());
+        *verification_kind = Some("test_run".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(symbol_id.to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -789,7 +789,7 @@ fn symbol_context_two_hop_bfs_discovers_acceptance_criteria_via_task() {
         ..
     } = task
     {
-        *title = Some("Two-hop BFS task".to_owned());
+        *title = Some("Two-hop BFS task".into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id.to_owned()),
@@ -868,11 +868,11 @@ fn symbol_context_finds_observations_linked_via_edges() {
         ..
     } = obs
     {
-        *text = Some("edge_linked_fn analysis".to_owned());
-        *agent_id = Some("agent:edge".to_owned());
-        *session_id = Some("session:edge".to_owned());
-        *observed_at = Some("2026-02-01T00:00:00Z".to_owned());
-        *confidence = Some("0.95".to_owned());
+        *text = Some("edge_linked_fn analysis".into());
+        *agent_id = Some("agent:edge".into());
+        *session_id = Some("session:edge".into());
+        *observed_at = Some("2026-02-01T00:00:00Z".into());
+        *confidence = Some("0.95".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
     }
     // Link via MENTIONS_SYMBOL edge: obs → sym
@@ -966,10 +966,10 @@ fn symbol_context_sibling_symbol_not_pulled_via_observation() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
         *evidence_links = Some(vec![
             EvidenceLink {
                 target_record_id: Some(foo_id.to_owned()),
@@ -1073,7 +1073,7 @@ fn symbol_context_three_hop_bfs_discovers_verification_via_ac() {
         ..
     } = task
     {
-        *title = Some("Three-hop task".to_owned());
+        *title = Some("Three-hop task".into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id.to_owned()),
@@ -1175,10 +1175,10 @@ fn symbol_context_shared_validation_run_does_not_pull_sibling_observations() {
     } = linked_obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     let sibling_obs_id = agent_memory_stable_id(&["obs", "sharedrun_obs_b"]);
@@ -1200,10 +1200,10 @@ fn symbol_context_shared_validation_run_does_not_pull_sibling_observations() {
     } = sibling_obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.8".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.8".into());
     }
 
     let run_id = verification_stable_id(&["run", "sharedrun_run"]);
@@ -1301,10 +1301,10 @@ fn symbol_context_failed_on_edge_traverses_from_symbol_seed() {
     } = fail
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     // Failure --FAILED_ON--> Symbol (failure is the SOURCE, symbol is the TARGET)
@@ -1355,10 +1355,10 @@ fn symbol_context_tombstoned_context_node_does_not_expand_frontier() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     let ver_id = verification_stable_id(&["ver", "tomb_expand_ver"]);
@@ -1496,10 +1496,10 @@ fn symbol_context_missing_edge_endpoint_does_not_expand_frontier() {
     } = unrelated_obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     let ghost_id = "ghost:missing:record";
@@ -1644,10 +1644,10 @@ fn symbol_context_closes_ac_is_forward_only() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     let run_id = verification_stable_id(&["run", "closes_ac_fwd_run"]);
@@ -1749,7 +1749,7 @@ fn symbol_context_backfill_task_expands_to_ac() {
         ..
     } = task
     {
-        *title = Some("Backfill expand task".to_owned());
+        *title = Some("Backfill expand task".into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
     }
 
@@ -1785,10 +1785,10 @@ fn symbol_context_backfill_task_expands_to_ac() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
         // evidence_link to Task T (this is what backfill should discover)
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(task_id.clone()),
@@ -2008,10 +2008,10 @@ fn symbol_context_evidence_link_to_shared_run_not_pulled_in_via_evidence_link_ar
     } = linked_obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     let run_id = aletheia_egregore::ir::verification_stable_id(&["run", "ev_link_fwd_run"]);
@@ -2045,10 +2045,10 @@ fn symbol_context_evidence_link_to_shared_run_not_pulled_in_via_evidence_link_ar
     } = sibling_obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.8".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.8".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(run_id.clone()),
             target_domain: "verification".to_owned(),
@@ -2365,7 +2365,7 @@ fn symbol_context_backfill_ac_closes_verification_via_extra_hop() {
         ..
     } = task
     {
-        *title = Some("Backfill close task".to_owned());
+        *title = Some("Backfill close task".into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
     }
 
@@ -2410,10 +2410,10 @@ fn symbol_context_backfill_ac_closes_verification_via_extra_hop() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(task_id.clone()),
             target_domain: "project".to_owned(),
@@ -2513,10 +2513,10 @@ fn symbol_context_explains_change_edge_traverses_backward_from_symbol() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     // Obs --EXPLAINS_CHANGE--> Symbol (Obs is source, Symbol is target)
@@ -3134,10 +3134,10 @@ fn symbol_context_triple_only_evidence_link_surfaced_as_unresolved() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.8".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.8".into());
         // Triple-form only: no target_record_id, only path (and optionally span/commit)
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: None,
@@ -3305,10 +3305,10 @@ fn symbol_context_temporal_cross_domain_edge_survives_tombstone() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
     }
 
     // Temporal MENTIONS_SYMBOL edge: O → S (historical link, commit A)
@@ -3466,10 +3466,10 @@ fn symbol_context_unrelated_triple_evidence_link_not_in_unresolved() {
     } = unrelated_obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.8".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.8".into());
         // Triple-form only, targeting a DIFFERENT file than the queried symbol
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: None,
@@ -3605,10 +3605,10 @@ fn symbol_context_triple_only_node_not_consumed_before_edge_traversal() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
         // Triple-form only: no target_record_id, path matches the symbol's file
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: None,
@@ -3787,10 +3787,10 @@ fn symbol_context_temporal_observation_evidence_links_scanned_per_version() {
         } = obs
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *agent_id = Some("agent:test".to_owned());
-            *session_id = Some("session:test".to_owned());
-            *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-            *confidence = Some("0.9".to_owned());
+            *agent_id = Some("agent:test".into());
+            *session_id = Some("session:test".into());
+            *observed_at = Some("2026-01-15T10:00:00Z".into());
+            *confidence = Some("0.9".into());
             *evidence_links = Some(vec![
                 EvidenceLink {
                     target_record_id: Some(sym_id.to_owned()),
@@ -3915,10 +3915,10 @@ fn symbol_context_backfill_evidence_links_scanned_recursively() {
     } = obs_b
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.8".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.8".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(run_id.clone()),
             target_domain: "verification".to_owned(),
@@ -3950,10 +3950,10 @@ fn symbol_context_backfill_evidence_links_scanned_recursively() {
     } = obs_a
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-01-15T10:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-01-15T10:00:00Z".into());
+        *confidence = Some("0.9".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(obs_b_id.clone()),
             target_domain: "agent_memory".to_owned(),
@@ -6325,7 +6325,7 @@ fn symbol_context_temporal_versions_of_one_identity_are_not_ambiguous() {
         ..
     } = historical
     {
-        *temporal_field = Some(temporal("aaaaaaaa", "2026-01-01T00:00:00Z"));
+        *temporal_field = Some(temporal("aaaaaaaa", "2026-01-01T00:00:00Z").into());
     }
     let records = vec![current, historical];
 

@@ -54,7 +54,7 @@ fn codegraph(mut record: GraphRecord) -> GraphRecord {
         domain: ref mut d, ..
     } = record
     {
-        *d = Some("codegraph".to_owned());
+        *d = Some("codegraph".into());
     }
     record
 }
@@ -67,7 +67,7 @@ fn agent_memory(mut record: GraphRecord) -> GraphRecord {
         ..
     } = record
     {
-        *d = Some("agent_memory".to_owned());
+        *d = Some("agent_memory".into());
         *v = AGENT_MEMORY_SCHEMA_VERSION;
     }
     record

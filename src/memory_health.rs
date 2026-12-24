@@ -286,7 +286,7 @@ pub fn run_memory_health_audit(
 
         // Concentration
         if let Some(sh) = source_handle {
-            *concentration.entry(sh.clone()).or_insert(0) += 1;
+            *concentration.entry(sh.to_string()).or_insert(0) += 1;
         }
 
         // Age distribution with robust UTC normalization

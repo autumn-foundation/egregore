@@ -404,7 +404,7 @@ pub fn resolve_failure_handle(
                         parent_task_id: Some(parent),
                         ..
                     } = r
-                        && live.contains(parent)
+                        && live.contains(parent.as_str())
                         && !tombstoned.contains(id.as_str())
                     {
                         anchor_ids.insert(id.clone());
@@ -583,7 +583,7 @@ pub fn resolve_failure_handle(
                 session_id,
                 name,
                 ..
-            } if id == handle => Some(session_id.clone().or_else(|| name.clone())),
+            } if id == handle => Some(session_id.clone().or_else(|| name.clone().map(Into::into))),
             _ => None,
         });
         if let Some(key) = session_key {
@@ -1434,7 +1434,7 @@ mod liveness_parity_tests {
         )
         .with_domain("verification", 1);
         if let GraphRecord::Node { status, .. } = &mut rec {
-            *status = Some("fail".to_owned());
+            *status = Some("fail".into());
         }
         rec
     }

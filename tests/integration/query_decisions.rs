@@ -65,11 +65,11 @@ fn stamp_memory(node: &mut GraphRecord, links: Vec<EvidenceLink>) {
         ..
     } = node
     {
-        *agent_id = Some("agent-1".to_owned());
-        *session_id = Some("sess-1".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *source_handle = Some("traj-abc123".to_owned());
+        *agent_id = Some("agent-1".into());
+        *session_id = Some("sess-1".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
+        *confidence = Some("0.9".into());
+        *source_handle = Some("traj-abc123".into());
         *evidence_links = Some(links);
     }
 }

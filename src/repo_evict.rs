@@ -555,9 +555,9 @@ fn event_meta(event_node: &GraphRecord) -> (String, String, String) {
             transaction_time,
             ..
         } => (
-            agent_id.clone().unwrap_or_default(),
-            text.clone().unwrap_or_default(),
-            transaction_time.clone().unwrap_or_default(),
+            agent_id.clone().unwrap_or_default().into(),
+            text.clone().unwrap_or_default().into(),
+            transaction_time.clone().unwrap_or_default().into(),
         ),
         _ => (String::new(), String::new(), String::new()),
     }
@@ -1052,11 +1052,11 @@ fn build_event_node(event: &RepoEvictionEvent) -> GraphRecord {
     } = node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *text = Some(event.reason.clone());
-        *agent_id = Some(event.evicted_by.clone());
-        *transaction_time = Some(event.transaction_time.clone());
-        *source_handle = Some(event.repository_id.clone());
+        *domain = Some("agent_memory".into());
+        *text = Some(event.reason.clone().into());
+        *agent_id = Some(event.evicted_by.clone().into());
+        *transaction_time = Some(event.transaction_time.clone().into());
+        *source_handle = Some(event.repository_id.clone().into());
         *valid_time = Some(event.transaction_time.clone());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         if is_redacted(&event.reason) || is_redacted(&event.evicted_by) {

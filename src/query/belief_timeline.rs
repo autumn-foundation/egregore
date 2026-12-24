@@ -539,13 +539,13 @@ pub fn belief_timeline(records: &[GraphRecord], target: &ResolvedBeliefTarget) -
             relation,
             forward_record_id,
             forward_handle,
-            agent_id: agent_id.clone(),
-            agent_kind: agent_kind.clone(),
-            session_id: session_id.clone(),
-            observed_at: observed_at.clone(),
-            ingested_at: ingested_at.clone(),
+            agent_id: agent_id.clone().map(Into::into),
+            agent_kind: agent_kind.clone().map(Into::into),
+            session_id: session_id.clone().map(Into::into),
+            observed_at: observed_at.clone().map(Into::into),
+            ingested_at: ingested_at.clone().map(Into::into),
             ordering_basis: basis,
-            confidence: confidence.clone(),
+            confidence: confidence.clone().map(Into::into),
             evidence_handles: vec![target.target_handle.clone()],
         });
     }
@@ -870,20 +870,20 @@ mod tests {
         else {
             panic!("expected node record");
         };
-        *agent_id = agent.map(str::to_owned);
-        *ak = agent_kind.map(str::to_owned);
-        *session_id = session.map(str::to_owned);
-        *oa = observed_at.map(str::to_owned);
-        *ia = ingested_at.map(str::to_owned);
-        *conf = confidence.map(str::to_owned);
-        *sb = superseded_by.map(str::to_owned);
+        *agent_id = agent.map(str::to_owned).map(Into::into);
+        *ak = agent_kind.map(str::to_owned).map(Into::into);
+        *session_id = session.map(str::to_owned).map(Into::into);
+        *oa = observed_at.map(str::to_owned).map(Into::into);
+        *ia = ingested_at.map(str::to_owned).map(Into::into);
+        *conf = confidence.map(str::to_owned).map(Into::into);
+        *sb = superseded_by.map(str::to_owned).map(Into::into);
         *evidence_links = target_id.map(|t| {
             vec![evidence_link(
                 t,
                 evidence_relation.unwrap_or("MENTIONS_SYMBOL"),
             )]
         });
-        *text = Some(format!("SENTINEL_BODY_MUST_NOT_LEAK {id}"));
+        *text = Some(format!("SENTINEL_BODY_MUST_NOT_LEAK {id}").into());
         record
     }
 
