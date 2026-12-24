@@ -26,7 +26,7 @@ use crate::{
     },
     languages::{
         common::{
-            SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges,
+            InheritedGate, SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges,
             next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger,
             repeatable_node_id, span,
         },
@@ -128,28 +128,33 @@ pub fn extract_file_source(
             path: file.path.clone(),
         });
     }
-    super::common::walk_within_stack_budget(root, &file.path, || {
-        let root = tree.root_node();
-        let mut extractor = RustExtractor::new(
-            file,
-            file_id,
-            repository_id,
-            graph,
-            source,
-            file_level_cfg_gates(root, source),
-        );
-        extractor.pattern_attributes = pattern_attributes.into();
-        extractor.walk(root);
-        extractor.resolve_pending_impl_edges();
-        extractor.finalize_use_imports();
-        extractor.bind_paths();
-        extractor.emit_reference_edges();
-        // File-level `#![cfg(...)]` gates (issue #190): the scan funnel stamps
-        // them on the `File` node it emitted before extraction, so the file's own
-        // record carries the same gate every symbol in it inherits.
-        extractor.facts.file_cfg_gates = extractor.file_cfg_gates.clone();
-        Ok(extractor.facts)
-    })
+    super::common::walk_within_budget(
+        root,
+        &file.path,
+        |node| inherited_gate(node, source),
+        || {
+            let root = tree.root_node();
+            let mut extractor = RustExtractor::new(
+                file,
+                file_id,
+                repository_id,
+                graph,
+                source,
+                file_level_cfg_gates(root, source),
+            );
+            extractor.pattern_attributes = pattern_attributes.into();
+            extractor.walk(root);
+            extractor.resolve_pending_impl_edges();
+            extractor.finalize_use_imports();
+            extractor.bind_paths();
+            extractor.emit_reference_edges();
+            // File-level `#![cfg(...)]` gates (issue #190): the scan funnel stamps
+            // them on the `File` node it emitted before extraction, so the file's own
+            // record carries the same gate every symbol in it inherits.
+            extractor.facts.file_cfg_gates = extractor.file_cfg_gates.clone();
+            Ok(extractor.facts)
+        },
+    )
 }
 
 /// Tree-sitter node kinds whose text never yields reference edges (issue #134):
@@ -5018,6 +5023,21 @@ fn cfg_predicate_from_attribute(attribute_item: Node<'_>, source: &str) -> Optio
     cfg_predicate_from_attribute_node(attribute, source)
 }
 
+/// The cfg condition that the attribute item `node` puts on other code, for
+/// the length limit on inherited conditions ([`super::common::MAX_CFG_BYTES`]).
+fn inherited_gate(node: Node<'_>, source: &str) -> Option<InheritedGate> {
+    let gate = match node.kind() {
+        "attribute_item" => InheritedGate::NextItem,
+        "inner_attribute_item" => InheritedGate::EnclosingScope,
+        _ => return None,
+    };
+    let mut cursor = node.walk();
+    let attribute = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "attribute")?;
+    cfg_predicate_from_attribute_node(attribute, source).map(|predicate| gate(predicate.len()))
+}
+
 /// `true` for the sibling kinds a leading-attribute walk steps over: outer
 /// attribute items and comments (doc comments included).
 fn is_leading_attribute_kind(kind: &str) -> bool {
@@ -6305,6 +6325,7 @@ fn qualify_in(module: &[String], name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::common::{InheritedTextLimits, inherited_text_exceeds};
 
     fn resolve_target(display: &str) -> Option<String> {
         match impl_trait_target(display) {
@@ -8430,6 +8451,47 @@ fn file_scoped_fn() {}
             Some(vec![r#"feature = "embedded-aletheiadb""#.to_owned()]),
             "a #[cfg(...)] gate is recorded verbatim on the symbol"
         );
+    }
+
+    #[test]
+    fn inherited_cfg_conditions_add_up_to_the_cfg_limit() {
+        // Each condition is 300 bytes with its `feature = ""`.
+        let cfg = |mark: &str| format!("{mark}[cfg(feature = \"{}\")]\n", "a".repeat(288));
+        let (outer, inner) = (cfg("#"), cfg("#!"));
+        let cases = [
+            (
+                format!("{outer}{outer}#[inline]\n// c\n{outer}fn a() {{}}"),
+                900,
+            ),
+            (
+                format!("{outer}mod m {{ {inner} {outer} fn a() {{}} }}"),
+                900,
+            ),
+            // An inner attribute applies wherever it stands in the file.
+            (format!("fn a() {{}}\n{inner}{inner}{inner}"), 900),
+            // An outer one applies to one item only.
+            (format!("{outer}fn a() {{}}\n{outer}fn b() {{}}"), 300),
+            // Other attributes are not inherited.
+            (format!("#[doc = \"{}\"]\nfn a() {{}}", "a".repeat(900)), 0),
+        ];
+        for (source, longest) in cases {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .expect("grammar");
+            let tree = parser.parse(&source, None).expect("tree");
+            let exceeds = |gates| {
+                let limits = InheritedTextLimits { name: 100, gates };
+                inherited_text_exceeds(tree.root_node(), limits, |node| {
+                    inherited_gate(node, &source)
+                })
+            };
+            assert!(!exceeds(longest), "over {longest}: {source}");
+            assert!(
+                longest == 0 || exceeds(longest - 1),
+                "under {longest}: {source}"
+            );
+        }
     }
 
     #[test]

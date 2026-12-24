@@ -192,6 +192,7 @@ skip class. `eg scan-history` records the same class per commit, and
 | `non_utf8_source` | the bytes are not valid UTF-8 |
 | `unparseable_source` | Tree-sitter's parse root is not the language's file root |
 | `syntax_too_deep` | the file parses, but its syntax tree nests deeper than `MAX_SYNTAX_DEPTH` (512) levels |
+| `name_too_long` | the file parses, but a name in it is longer than `MAX_NAME_BYTES` (2048 bytes), counted with the names of the scopes around it, or an item inherits `cfg` conditions longer than `MAX_CFG_BYTES` (8192 bytes) in total |
 
 `syntax_too_deep` exists because the extractors walk the tree recursively: a
 generated file with, say, a 10 000-term `1 + 1 + …` expression or thousands of
@@ -199,6 +200,13 @@ nested scopes used to overflow the stack and abort the whole process. Trees
 deeper than 96 levels (`INLINE_SYNTAX_DEPTH`; hand-written code stays well
 below) are walked on a dedicated large-stack thread and extract normally up to
 the 512 cap.
+
+`name_too_long` exists because records repeat the names around them: a method's
+qualified name holds its type and modules, and an imported name's path holds the
+whole group prefix. One long name with many short members costs the product of
+the two, so a file of 200 KB used to exhaust memory and abort the scan. A name
+here is an identifier, a path, or the trait and type of an `impl`. A `cfg`
+condition on a scope is repeated by each item in it in the same way.
 
 Valid Rust can still hit `unparseable_source`, because the Tree-sitter grammar
 does not know every form `rustc` accepts. One such form is handled: an attribute

@@ -93,6 +93,183 @@ pub fn syntax_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
     }
 }
 
+/// Longest name the extractors accept, in bytes, counted with the names of the
+/// scopes around it.
+///
+/// Records repeat the names around them: a method's qualified name holds its
+/// type and its modules, an imported name's path holds the whole group prefix,
+/// and an edge summary holds both of its ends. So one long name and many short
+/// members cost the product of the two, and a file of a few hundred kilobytes
+/// could ask for more memory than the host has. With this limit the cost stays
+/// proportional to the size of the file.
+///
+/// Real code stays well below it: of 48,128 Rust, Python and TypeScript files
+/// from published packages, 5 held a name longer than 512 bytes and none held
+/// one longer than 768.
+pub const MAX_NAME_BYTES: usize = 2048;
+
+/// Longest `cfg` conditions one item may inherit, in bytes, added up.
+///
+/// Each item in a scope records the conditions of the scope, so they multiply
+/// like names do ([`MAX_NAME_BYTES`]). The limit is higher because real crates
+/// list many targets: the longest in 17,272 published Rust files is 2,064
+/// bytes (`portable-atomic` 1.13).
+pub const MAX_CFG_BYTES: usize = 8192;
+
+/// The limits every extractor applies.
+pub const INHERITED_TEXT_LIMITS: InheritedTextLimits = InheritedTextLimits {
+    name: MAX_NAME_BYTES,
+    gates: MAX_CFG_BYTES,
+};
+
+/// The fields that name a scope, for a node that opens one. Nothing for any
+/// other node.
+fn scope_name_fields(node: Node<'_>) -> &'static [&'static str] {
+    match node.kind() {
+        "impl_item" => &["trait", "type"],
+        "scoped_use_list" => &["path"],
+        _ if node.child_by_field_name("body").is_some() => &["name"],
+        _ => &[],
+    }
+}
+
+/// `true` for a node that is a name or a path of names in any of the grammars.
+fn is_name(node: Node<'_>) -> bool {
+    let kind = node.kind();
+    kind.ends_with("identifier") || kind == "dotted_name"
+}
+
+/// A build condition that records inherit from the code around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InheritedGate {
+    /// Applies to the next item: `#[cfg(…)]`. Holds the condition's length.
+    NextItem(usize),
+    /// Applies to the scope it stands in: `#![cfg(…)]`. Holds the condition's
+    /// length.
+    EnclosingScope(usize),
+}
+
+/// The [`InheritedGate`] of a language that has none.
+#[must_use]
+pub const fn no_gates(_: Node<'_>) -> Option<InheritedGate> {
+    None
+}
+
+/// The most text a record may inherit from the code around it, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct InheritedTextLimits {
+    /// See [`MAX_NAME_BYTES`].
+    pub name: usize,
+    /// See [`MAX_CFG_BYTES`].
+    pub gates: usize,
+}
+
+/// One level of the tree above the cursor of [`inherited_text_exceeds`].
+struct TextLevel {
+    /// Bytes of the names of the scopes around the level.
+    names: usize,
+    /// Bytes of the conditions that apply to the whole level.
+    gates: usize,
+    /// Bytes of the conditions that wait for the next item of the level.
+    pending: usize,
+    /// The fields of the level's parent already counted in `names`.
+    counted: &'static [&'static str],
+}
+
+/// Returns `true` when a name or an inherited condition exceeds `limits`.
+///
+/// A name counts with the names of the scopes around it, and the conditions one
+/// item inherits, which `gate_of` reads, are added up.
+///
+/// Iterative, so it is safe on input of any depth. The pieces counted for one
+/// node are separate parts of the text around and inside it, so a subtree
+/// whose own text plus what it inherits fits both limits cannot exceed one and
+/// is skipped. A file of ordinary items is therefore probed by visiting little
+/// more than the items longer than the limits.
+#[must_use]
+pub fn inherited_text_exceeds(
+    root: Node<'_>,
+    limits: InheritedTextLimits,
+    gate_of: impl Fn(Node<'_>) -> Option<InheritedGate>,
+) -> bool {
+    let mut cursor = root.walk();
+    let mut levels = vec![TextLevel {
+        names: 0,
+        gates: 0,
+        pending: 0,
+        counted: &[],
+    }];
+    while let Some(level) = levels.last_mut() {
+        let node = cursor.node();
+        let gate = gate_of(node);
+        match gate {
+            Some(InheritedGate::NextItem(length)) => {
+                level.pending = level.pending.saturating_add(length);
+            }
+            Some(InheritedGate::EnclosingScope(length)) => {
+                level.gates = level.gates.saturating_add(length);
+            }
+            None => {}
+        }
+        let names = level.names;
+        let gates = level.gates.saturating_add(level.pending);
+        if gates > limits.gates {
+            return true;
+        }
+        if gate.is_none() && !is_between_gate_and_item(node) {
+            level.pending = 0;
+        }
+        // A condition is counted whole above, and a scope's name with the scope.
+        let is_counted = gate.is_some()
+            || (!level.counted.is_empty()
+                && cursor
+                    .field_name()
+                    .is_some_and(|field| level.counted.contains(&field)));
+        let length = node.byte_range().len();
+        let long_name = names.saturating_add(length) > limits.name;
+        if !is_counted && (long_name || gates.saturating_add(length) > limits.gates) {
+            if long_name && is_name(node) {
+                return true;
+            }
+            let counted = scope_name_fields(node);
+            let names = counted
+                .iter()
+                .filter_map(|field| node.child_by_field_name(field))
+                .fold(names, |sum, name| {
+                    sum.saturating_add(name.byte_range().len())
+                });
+            if names > limits.name {
+                return true;
+            }
+            if cursor.goto_first_child() {
+                levels.push(TextLevel {
+                    names,
+                    gates,
+                    pending: 0,
+                    counted,
+                });
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            levels.pop();
+        }
+    }
+    false
+}
+
+/// `true` for a sibling that may stand between a condition and its item:
+/// another attribute or a comment.
+fn is_between_gate_and_item(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "attribute_item" | "line_comment" | "block_comment"
+    )
+}
+
 /// Runs an extractor's recursive `walk` over the tree rooted at `root` on a
 /// stack that can hold it.
 ///
@@ -102,26 +279,37 @@ pub fn syntax_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
 /// exactly as if the walk had run inline). Anything deeper — or a deep tree
 /// whose walker thread cannot be spawned — is refused with
 /// [`CodegraphError::SyntaxTooDeep`] BEFORE any recursion, so no input can
-/// overflow the stack.
+/// overflow the stack. A tree with a name longer than [`MAX_NAME_BYTES`] is
+/// refused before the walk too, and so is one with inherited conditions longer
+/// than [`MAX_CFG_BYTES`].
 ///
 /// # Errors
 ///
 /// Returns [`CodegraphError::SyntaxTooDeep`] for a tree that cannot be walked
-/// safely, or whatever `walk` returns.
-pub fn walk_within_stack_budget<R: Send>(
+/// safely, [`CodegraphError::NameTooLong`] for one that holds a name longer
+/// than [`MAX_NAME_BYTES`] or conditions longer than [`MAX_CFG_BYTES`], or
+/// whatever `walk` returns.
+pub fn walk_within_budget<R: Send>(
     root: Node<'_>,
     path: &Path,
+    gate_of: impl Fn(Node<'_>) -> Option<InheritedGate>,
     walk: impl FnOnce() -> Result<R> + Send,
 ) -> Result<R> {
-    if !syntax_depth_exceeds(root, INLINE_SYNTAX_DEPTH) {
-        return walk();
-    }
     let too_deep = || CodegraphError::SyntaxTooDeep {
         path: path.to_path_buf(),
         limit: MAX_SYNTAX_DEPTH,
     };
-    if syntax_depth_exceeds(root, MAX_SYNTAX_DEPTH) {
+    let fits_inline = !syntax_depth_exceeds(root, INLINE_SYNTAX_DEPTH);
+    if !fits_inline && syntax_depth_exceeds(root, MAX_SYNTAX_DEPTH) {
         return Err(too_deep());
+    }
+    if inherited_text_exceeds(root, INHERITED_TEXT_LIMITS, gate_of) {
+        return Err(CodegraphError::NameTooLong {
+            path: path.to_path_buf(),
+        });
+    }
+    if fits_inline {
+        return walk();
     }
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
@@ -1188,6 +1376,129 @@ mod tests {
                 "shape {index}: {refused}"
             );
         }
+    }
+
+    /// The longest name under the definition [`inherited_text_exceeds`] documents,
+    /// computed without skipping anything.
+    fn longest_name(node: Node<'_>, outer: usize, longest: &mut usize) {
+        if is_name(node) {
+            *longest = (*longest).max(outer + node.byte_range().len());
+        }
+        let fields = scope_name_fields(node);
+        let scope = fields
+            .iter()
+            .filter_map(|field| node.child_by_field_name(field))
+            .fold(outer, |sum, name| sum + name.byte_range().len());
+        *longest = (*longest).max(scope);
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                if !cursor.field_name().is_some_and(|f| fields.contains(&f)) {
+                    longest_name(cursor.node(), scope, longest);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The skipping probe agrees with the definition at every limit around the
+    /// true maximum, in every grammar.
+    #[test]
+    fn name_length_probe_finds_exactly_the_longest_name() {
+        let rust = || tree_sitter_rust::LANGUAGE.into();
+        let sources: Vec<(tree_sitter::Language, &str, usize)> = vec![
+            (rust(), "fn abc() {}", 3),
+            (rust(), "mod ab { mod cd { fn efg() {} } fn h() {} }", 7),
+            (rust(), "impl Trait for Type<Arg> { fn abc(&self) {} }", 17),
+            (rust(), "use aa::bb::{cc::{dd, e}, ffffffffff};", 16),
+            (rust(), "use aaaa::bbbb as c;", 10),
+            (rust(), "fn f(x: Looooong) {}", 9),
+            (
+                rust(),
+                "fn f() { x::yyyyyy(\"a long string is not a name\"); }",
+                10,
+            ),
+            (
+                tree_sitter_python::LANGUAGE.into(),
+                "from aaa.bbb import c\nclass Dd:\n  def eeeeee(self): pass\n",
+                12,
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "namespace Aa { class Bbb { ccc() { return dd; } } }",
+                10,
+            ),
+            (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                "const { aaa, bbb, ccc, ddd } = require('eeeeeeeeeeeeeee');",
+                7,
+            ),
+            (
+                tree_sitter_go::LANGUAGE.into(),
+                "package m\nfunc (r *Receiver) Close() { abc() }\n",
+                13,
+            ),
+            // Real files: only the agreement is pinned, not the value.
+            (
+                rust(),
+                include_str!("../../tests/fixtures/coverage_mixed/src/lib.rs"),
+                0,
+            ),
+            (
+                tree_sitter_python::LANGUAGE.into(),
+                include_str!("../../tests/fixtures/coverage_mixed/app.py"),
+                0,
+            ),
+            (rust(), include_str!("common.rs"), 0),
+        ];
+        for (language, source, expected) in sources {
+            let tree = parse_with(&language, source);
+            let mut longest = 0;
+            longest_name(tree.root_node(), 0, &mut longest);
+            let shown = &source[..source.len().min(60)];
+            if expected > 0 {
+                assert_eq!(longest, expected, "definition for {shown:?}");
+            }
+            for limit in 0..longest + 3 {
+                assert_eq!(
+                    inherited_text_exceeds(
+                        tree.root_node(),
+                        InheritedTextLimits {
+                            name: limit,
+                            gates: 0
+                        },
+                        no_gates
+                    ),
+                    longest > limit,
+                    "limit {limit} for {shown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn name_length_probe_survives_pathological_nesting() {
+        let source = format!("fn f() {{ {} }}", vec!["1"; 200_000].join(" + "));
+        let tree = parse_with(&tree_sitter_rust::LANGUAGE.into(), &source);
+        assert!(!inherited_text_exceeds(
+            tree.root_node(),
+            INHERITED_TEXT_LIMITS,
+            no_gates
+        ));
+    }
+
+    #[test]
+    fn a_name_at_the_limit_is_extracted_and_one_byte_more_is_refused() {
+        let source = |bytes: usize| format!("mod aa {{ fn {}() {{}} }}", "b".repeat(bytes - 2));
+        assert_eq!(
+            extract_on_small_stack("a.rs", source(MAX_NAME_BYTES)),
+            Ok(())
+        );
+        let refused = extract_on_small_stack("a.rs", source(MAX_NAME_BYTES + 1))
+            .expect_err("one byte past the limit must be refused");
+        assert!(refused.contains("is too long"), "{refused}");
     }
 
     #[test]

@@ -427,6 +427,18 @@ impl NativeReplay {
                     skip_paths.insert(path.clone());
                     continue;
                 }
+                BlobExtraction::NameTooLong => {
+                    replay_skip_diagnostic(
+                        &repository_id,
+                        commit,
+                        path,
+                        &mut commit_graph,
+                        "name_too_long",
+                        crate::NAME_TOO_LONG_SUMMARY,
+                    );
+                    skip_paths.insert(path.clone());
+                    continue;
+                }
             };
             if let Some(change_id) = change_ids_by_path.get(path) {
                 for record in records
