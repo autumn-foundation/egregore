@@ -11777,7 +11777,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            let mut records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            query::put_head_records_first(&mut records);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let (payload, code) = blast_radius::blast_radius_payload(

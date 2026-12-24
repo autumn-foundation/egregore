@@ -16,15 +16,17 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, OnceLock, RwLockReadGuard, TryLockError,
+        Arc, Mutex, OnceLock, PoisonError, RwLockReadGuard, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use super::{ApiError, Deadline, packed_records::PackedRecords};
 use crate::{
     adapters::{AdapterResult, EmbeddedAletheiaSink},
     history_delta::{CommitFilter, HistoryView, HistoryWindow, StoreHistory},
+    idle_release::ReleaseIdle,
     ir::GraphRecord,
     query::{self as graph_query, CorpusMode, RepositoryIndex},
 };
@@ -216,6 +218,31 @@ pub(super) struct StoreSnapshots {
     head: Mutex<Kept<CurrentState>>,
     /// The answer of `GET /v1/records`.
     current: Mutex<Kept<PackedRecords>>,
+    /// When a reader last took a snapshot, of any kind.
+    used: Mutex<Option<Instant>>,
+}
+
+/// Empties `slot` unless a reader holds it or a snapshot from it.
+fn release_unused<T>(slot: &Mutex<Kept<T>>) {
+    let kept = slot
+        .try_lock()
+        .ok()
+        .and_then(|mut slot| slot.take_if(|(_, snapshot)| Arc::strong_count(snapshot) == 1));
+    // Dropped with the slot free.
+    drop(kept);
+}
+
+impl ReleaseIdle for StoreSnapshots {
+    fn release_idle(&self, cutoff: Instant) {
+        let used = *self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.is_none_or(|used| used >= cutoff) {
+            return;
+        }
+        // The head view holds the stored records, so it goes first.
+        release_unused(&self.head);
+        release_unused(&self.stored);
+        release_unused(&self.current);
+    }
 }
 
 /// Empties `slot` unless a reader holds it.
@@ -230,6 +257,11 @@ fn release<T>(slot: &Mutex<Kept<T>>) {
 }
 
 impl StoreSnapshots {
+    /// Notes that a reader takes a snapshot now.
+    fn note_use(&self) {
+        *self.used.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
     /// The writes the write worker has finished since the daemon started.
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -307,6 +339,7 @@ impl StoreSnapshots {
         build: impl FnOnce(Arc<StoredRecords>) -> CurrentState,
     ) -> Result<Arc<CurrentState>, ApiError> {
         let mut kept = deadline.lock(&self.head)?;
+        self.note_use();
         if let Some((at, state)) = kept.as_ref()
             && *at == self.generation()
         {
@@ -318,6 +351,7 @@ impl StoreSnapshots {
         let (at, stored) = self.stored(deadline, lock, read)?;
         let state = Arc::new(build(stored));
         *kept = Some((at, Arc::clone(&state)));
+        self.note_use();
         drop(kept);
         Ok(state)
     }
@@ -345,6 +379,7 @@ impl StoreSnapshots {
         read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<T, ApiError>,
     ) -> Result<(u64, Arc<T>), ApiError> {
         let mut kept = deadline.lock(slot)?;
+        self.note_use();
         if let Some((at, snapshot)) = kept.as_ref()
             && *at == self.generation()
         {
@@ -358,6 +393,7 @@ impl StoreSnapshots {
         let snapshot = Arc::new(read(&sink)?);
         drop(sink);
         *kept = Some((at, Arc::clone(&snapshot)));
+        self.note_use();
         // The slot is held through the read on purpose: a caller that comes
         // meanwhile waits for this read instead of making its own.
         drop(kept);

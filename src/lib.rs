@@ -75,6 +75,9 @@ pub mod history;
 pub mod history_delta;
 /// Repository identity computation.
 pub mod identity;
+/// Drops the store copies a server keeps between calls once they are idle.
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod idle_release;
 /// Incremental scan cache.
 pub mod incremental;
 /// Stable graph intermediate representation.

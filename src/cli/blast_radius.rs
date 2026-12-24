@@ -81,16 +81,12 @@ fn handle_payload(
             Ok((mode, source)) => (super::history_window::windowed_corpus(mode), source),
             Err(message) => return (error("unsupported_combination", message, &json!({})), 1),
         };
-    let filtered: Option<Vec<GraphRecord>> = matches!(corpus_mode, query::CorpusMode::HeadAnchored)
-        .then(|| {
-            let non_current = query::non_head_current_record_ids(records, index);
-            records
-                .iter()
-                .filter(|r| !non_current.contains(r.id()))
-                .cloned()
-                .collect()
-        });
-    let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
+    let view = if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
+        query::head_view(records, index)
+    } else {
+        records.into()
+    };
+    let records: &[GraphRecord] = &view;
 
     let target = match query::resolve_failure_handle(records, handle, index, options.repo_scope) {
         Ok(target) => target,

@@ -138,6 +138,12 @@ tempfile = "3.27.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The allocator of the `eg` binaries (ADR 0022). It gives freed memory back to
+# the system while the process is idle; glibc keeps it. Not on every target: it
+# is built for one page size, and only glibc hosts run its purge thread.
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]
+tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
 [dev-dependencies]
 assert_cmd = "2.1.2"
 predicates = "3.1.4"
