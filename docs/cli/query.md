@@ -90,6 +90,8 @@ eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] 
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
+eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query test-hazards     --data-dir <DIR>  [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
@@ -207,7 +209,7 @@ Evidence-backed audit subcommands have their own pages:
   count** over a window of hourly span rollups, or compare two releases
   symbol by symbol to see what got slower; percentiles come from merged
   histograms ([hot-paths.md](hot-paths.md), ADR spans-in-the-index).
-- `eg query drift-reach` — **rank drifted symbols by how many callers their
+- `eg query drift-reach` (needs drift records from an external producer) — **rank drifted symbols by how many callers their
   drift reaches**: `max_drift_score × transitive_caller_count` over a
   HEAD-anchored caller walk, with the nearest callers to re-test first; rows
   are re-test prioritization leads, never proof of breakage
@@ -315,6 +317,12 @@ Evidence-backed audit subcommands have their own pages:
   files, uses the environment, reads a clock or exits, proven through the
   file's imports; `--from` keeps what one function can reach, with a witness
   call chain ([effects.md](effects.md)).
+- `eg query test-hazards` — **which tests can reach a source of flakiness?**
+  Every Rust test from which the call graph reaches a clock, a sleep, a random
+  value, a socket, the process environment or a child process, with a witness
+  call chain; `sources` ranks those calls by the tests that share them, and
+  `--test` explains one test by the name CI prints
+  ([test-hazards.md](test-hazards.md)).
 - `eg query unsafe-reach` — rank **public entry points by the `unsafe` code
   they can reach, safe wrappers first**: joins the unsafe-site inventory
   (#222) with the public API surface (#213) through the same walk as
@@ -818,6 +826,9 @@ row, after any live rows, marked `"status": "deleted"` and carrying a
 | `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed), and no recorded commit removes it. Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. Once a refresh catches history up past the removing commit (ADR 0012), the row answers `commit` instead, exactly as a fresh `eg init` of the same history would. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
 | `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
 
+When a `scan-history` window leaves the stamped HEAD out, "HEAD" here is the
+newest indexed commit ([corpus modes](corpus-modes.md#a-window-that-leaves-head-out)).
+
 The rest of the row is the symbol's LAST recorded version (path, span,
 signature, `git_commit` of that version), so the old code can be located.
 A live row carries neither `status` nor `deletion`, so its shape is unchanged.
@@ -863,8 +874,9 @@ The lanes that carry the derived `trust` class described here:
 The CLI, daemon, and MCP transports all call the same derivation over the same
 kind of slice, so the *rule* cannot drift between them. One caveat: the CLI
 lanes derive over their corpus-filtered slice (`--at-head` / `--all-history`,
-see [Corpus scope](#corpus-scope-issue-427)) while the daemon has no corpus
-selector — same rule, potentially a different snapshot.
+see [Corpus scope](#corpus-scope-issue-427)) while the daemon's cross-domain
+verbs have no corpus selector: `observations_for_symbol` answers from the
+HEAD-anchored corpus, the CLI default (ADR 0020).
 
 ### Domain is not trust
 
@@ -1162,7 +1174,8 @@ field prints nothing.
 
 A scoped query that matches nothing exits **2** (`no match found`); the filter
 is order-preserving, so a scoped answer is always a subsequence of the
-unscoped one. On `--daemon` the filter applies client-side. Full contract,
+unscoped one. On `--daemon` the filter applies client-side, to the `role` that
+the daemon returns on each row. Full contract,
 including the closed signal set and the out-of-line propagation rule, in
 [`test-production-roles.md`](test-production-roles.md).
 
@@ -2031,15 +2044,25 @@ eg query who scan_repository --graph history.graph.jsonl --as-of 2026-01-02T00:0
 
 Find `SemanticDrift` nodes ranked by cosine-distance score descending.
 
+> **No `eg` command writes `SemanticDrift` records** (issue #675). `eg
+> scan-history`, `eg init` and `eg ingest --embed` do not compute drift, and
+> `eg eval-drift` scores its calibration corpus without storing records. This
+> lane answers only over records an external producer wrote in the
+> [semantic drift schema](../schema/semantic-drift.md). On any other graph or
+> store it exits 2 and says so. For structural changes between two commits, use
+> [`eg query deltas`](deltas.md).
+
 ```text
 eg query drift --graph <PATH> [--limit N] [--format json|text]
+eg query drift --data-dir <DIR> [--limit N] [--format json|text]
 ```
 
 ### Arguments
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `--graph <PATH>` | yes | Graph JSONL produced by `eg scan-history` after semantic drift computation. |
+| `--graph <PATH>` | one of | Graph JSONL that holds `SemanticDrift` records from an external producer. |
+| `--data-dir <DIR>` | one of | Embedded store into which such a graph was ingested. |
 | `--limit N` | no | Maximum results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict results to drift records whose target belongs to one repository. |
 | `--format` | no | `json` (default) or `text`. |
@@ -3114,7 +3137,9 @@ The lane reads two AST-derived relations only: `CALLS` edges whose
 `resolution` is `unresolved`, and each file's `IMPORTS` edges. Every written
 callee is resolved against the file's `use` declarations, so the lane is
 **alias-aware**: `use a::b::c as d; d(...)` reports under `a::b::c`, and a bare
-`spawn` imported via `use tokio::spawn;` reports under `tokio::spawn`.
+`spawn` imported via `use tokio::spawn;` reports under `tokio::spawn`. Nested
+groups and `self` leaves bind too: `use std::{fs::{self, File}, process::Command};`
+binds `fs`, `File` and `Command` to their full paths (issue #681).
 Matching is **segment-aware**: `aletheiadb` matches `aletheiadb::Store::open`
 but `tokio::spaw` never matches `tokio::spawn`. An ambiguous alias (two
 imports binding the same name in one file) resolves to nothing — resolution

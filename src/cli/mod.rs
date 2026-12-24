@@ -48,6 +48,8 @@ mod cost;
 mod coupling;
 mod cycles;
 mod daemon;
+#[cfg(feature = "embedded-aletheiadb")]
+mod daemon_corpus;
 mod dead_code;
 mod debt_markers;
 mod decide;
@@ -146,6 +148,7 @@ mod task_evidence_gate;
 // Appended (issue #119); kept at the end of the module list to minimize
 // cross-lane merge conflicts.
 mod task_list;
+mod test_hazards;
 mod transaction_time;
 mod transitive_callees;
 mod transitive_callers;
@@ -211,6 +214,8 @@ pub(crate) use coupling::*;
 pub(crate) use cycles::*;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use daemon::*;
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) use daemon_corpus::*;
 pub(crate) use dead_code::*;
 pub(crate) use debt_markers::*;
 pub(crate) use decide::*;
@@ -297,6 +302,7 @@ pub(crate) use covering_tests::*;
 pub(crate) use task_evidence_gate::*;
 // Appended (issue #119).
 pub(crate) use task_list::*;
+pub(crate) use test_hazards::*;
 pub(crate) use transaction_time::*;
 pub(crate) use transitive_callees::*;
 pub(crate) use transitive_callers::*;
@@ -2509,6 +2515,9 @@ pub(crate) enum QuerySubcommand {
     /// prioritization LEADS, never proof of breakage. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
     ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
+    ///
     /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
     /// flags; 2 no `SemanticDrift` record in scope.
     DriftReach {
@@ -2637,6 +2646,62 @@ pub(crate) enum QuerySubcommand {
         include_tests: bool,
         /// Maximum rows returned (default 200, max 5000).
         #[arg(long, default_value_t = query::EFFECTS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List the Rust tests that can reach a source of flakiness: a clock, a
+    /// sleep, a random value, a socket, the process environment or a child
+    /// process, in the test itself or any number of calls below it. Each test
+    /// comes with the nearest such call and a witness call chain; `sources`
+    /// turns the answer around and ranks those calls by the tests that reach
+    /// them, so one injected clock can settle many.
+    ///
+    /// `--test <name>` explains one test, by record ID, qualified name or the
+    /// name the test harness prints. HEAD-anchored over a scan-history store.
+    /// Rows are leads, never proof that a test is flaky. Read-only and
+    /// byte-identical across runs. Documented in `docs/cli/test-hazards.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, malformed `--also`, or a
+    /// `--test` name that several tests share; 2 typed absence: no Rust test
+    /// in scope (`no_tests`), `--under` matches none (`scope_not_found`),
+    /// `--test` names none (`no_match`), or no test in scope reaches a
+    /// matching hazard (`no_hazards`).
+    TestHazards {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict tests to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Hazards to report, comma-separated (default: all).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        hazard: Vec<TestHazardArg>,
+        /// Treat every call at or below PATH as HAZARD, for a dependency the
+        /// catalog does not know: `--also random=fastrand`. Repeatable.
+        #[arg(long, value_name = "HAZARD=PATH")]
+        also: Vec<String>,
+        /// Keep only tests under this repo-relative path prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Explain one test: a record ID, a qualified name, or the end of one
+        /// as the test harness prints it (`store::tests::expires`).
+        #[arg(long)]
+        test: Option<String>,
+        /// Hop bound of the walk from each test (default 12, max 32); 0 reads
+        /// only the test's own body.
+        #[arg(long, default_value_t = query::TEST_HAZARDS_DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+        /// Let the walk follow `ambiguous` call edges (every same-named
+        /// candidate). Wider reach, weaker witnesses: rows say `path_resolution`.
+        #[arg(long)]
+        include_ambiguous: bool,
+        /// Maximum tests, and maximum sources, returned (default 50, max 5000).
+        #[arg(long, default_value_t = query::TEST_HAZARDS_DEFAULT_LIMIT)]
         limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
@@ -2838,6 +2903,9 @@ pub(crate) enum QuerySubcommand {
         format: OutputFormat,
     },
     /// Find semantic drift nodes ranked by score descending.
+    ///
+    /// No `eg` command writes `SemanticDrift` records: the lane answers only
+    /// over records an external producer supplied (issue #675).
     Drift {
         /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
         #[arg(long)]
@@ -6690,7 +6758,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6713,7 +6782,8 @@ pub(crate) enum DaemonAction {
         /// Loopback host to bind.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// TCP port. Use 0 to ask the OS to choose one.
+        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
+        /// Linux's ephemeral port range, so an unrelated connection can hold it.
         #[arg(long, default_value_t = 37_383)]
         port: u16,
         /// Bounded write queue capacity.
@@ -6722,6 +6792,10 @@ pub(crate) enum DaemonAction {
         /// Access-token lifetime in milliseconds (issue #70). See `Start`.
         #[arg(long)]
         token_ttl_ms: Option<u64>,
+        /// Existing file that receives the error if the daemon fails.
+        /// `eg daemon start` passes it to learn why its child exited.
+        #[arg(long, hide = true)]
+        startup_error_file: Option<PathBuf>,
     },
     /// Report daemon status.
     Status {
@@ -8706,10 +8780,13 @@ pub(crate) fn exit_with_inventory_scope_error(err: &query::InventoryScopeError) 
 /// observation per live id, the one current at its owning repository's stamped
 /// HEAD (issue #558), with every other version dropped BEFORE the
 /// lane's pure query fn runs (whose own #468 liveness gate then applies over the
-/// narrowed slice; the two filters are orthogonal). `None` means "traverse the
-/// full slice unchanged" — [`query::CorpusMode::Union`],
-/// [`query::CorpusMode::SingleSnapshot`], and [`query::CorpusMode::CommitPinned`]
-/// (a temporal pin is handled by the lane's own `--at`/`--as-of` machinery).
+/// narrowed slice; the two filters are orthogonal). Under
+/// [`query::CorpusMode::SingleSnapshot`] it is the slice without the versions a
+/// later write replaced ([`query::without_superseded_versions`], issue #713).
+/// `None` means "traverse the full slice unchanged": a single snapshot with no
+/// such version, [`query::CorpusMode::Union`], and
+/// [`query::CorpusMode::CommitPinned`] (a temporal pin is handled by the lane's
+/// own `--at`/`--as-of` machinery).
 ///
 /// On a conflicting flag combination, prints the machine-readable
 /// `unsupported_combination` envelope on stdout and exits 1 — never returns.
@@ -8737,22 +8814,23 @@ pub(crate) fn resolve_current_state_corpus(
                 std::process::exit(1);
             }
         };
-    let filtered: Option<Vec<GraphRecord>> =
-        if matches!(corpus_mode, query::CorpusMode::HeadAnchored) {
-            // One observation per live id, the HEAD one (issue #558): an
-            // id-level filter alone kept every historical version of each
-            // surviving id, so render-all lanes listed stale spans and
-            // pick-one lanes could cite one (issue #529).
-            Some(
-                query::head_anchored_view(records, index)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            None
-        };
-    Ok((corpus_mode, corpus_mode_source, filtered))
+    let filtered = match corpus_mode {
+        // One observation per live id, the HEAD one (issue #558): an id-level
+        // filter alone kept every historical version of each surviving id, so
+        // render-all lanes listed stale spans and pick-one lanes could cite
+        // one (issue #529).
+        query::CorpusMode::HeadAnchored => Some(query::head_anchored_view(records, index)),
+        query::CorpusMode::SingleSnapshot => query::without_superseded_versions(records),
+        query::CorpusMode::Union
+        | query::CorpusMode::WindowedUnion
+        | query::CorpusMode::CommitPinned => None,
+    }
+    .map(|view| view.into_iter().cloned().collect());
+    Ok((
+        history_window::windowed_corpus(corpus_mode),
+        corpus_mode_source,
+        filtered,
+    ))
 }
 
 /// The HEAD-anchored corpus of a `scan-history` store (one version per live
@@ -8961,6 +9039,11 @@ pub(crate) struct WhoResult<'a> {
     /// Optional store-freshness code.
     #[serde(skip_serializing_if = "Option::is_none")]
     freshness: Option<&'a str>,
+    /// `at_or_before_window_start` when the commit changed the file but its
+    /// parent is outside the indexed history, so the symbol itself may have
+    /// last changed earlier. Absent when the last change is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
     /// `--at`/`--as-of`, otherwise `head_anchored` over a scan-history store
     /// carrying a `source_snapshot`, `single_snapshot` over a plain scan.
@@ -9803,10 +9886,12 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::ManifestDeps { .. }
         | Q::Undocumented { .. }
         | Q::DeadCode { .. }
+        | Q::Clones { .. }
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
-        | Q::Effects { .. } => true,
+        | Q::Effects { .. }
+        | Q::TestHazards { .. } => true,
         _ => false,
     }
 }
@@ -9833,6 +9918,7 @@ fn run_query(
             std::process::exit(2);
         }
     };
+    history_window::note_requested(&read);
     select_history_read(read);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
@@ -10321,6 +10407,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 let dir = data_dir
                     .as_deref()
                     .expect("clap requires --data-dir with --daemon");
+                let pinned = at.is_some() || as_of.is_some();
+                let corpus = DaemonCorpus::from_flags(pinned, at_head, all_history)?;
                 return query_symbol_via_daemon(
                     &name,
                     dir,
@@ -10328,6 +10416,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     as_of.as_deref(),
                     candidate,
                     repo.as_deref(),
+                    corpus,
                     format,
                     role,
                 );
@@ -10584,7 +10673,11 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &index,
                 selected,
             ) {
-                Ok(Some((symbol_node, commit_node))) => {
+                Ok(Some(query::LastChange {
+                    symbol: symbol_node,
+                    commit: commit_node,
+                    at_window_start,
+                })) => {
                     let (author_name, author_email) = if let GraphRecord::Node {
                         author_name,
                         author_email,
@@ -10642,6 +10735,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
+                        last_change_basis: at_window_start
+                            .then_some(query::RECENCY_BASIS_WINDOW_START),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,
@@ -10651,6 +10746,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 }
                 Ok(None) => {
                     eprintln!("error: no match found for symbol `{name}`");
+                    history_window::eprint_text();
                     std::process::exit(2);
                 }
                 Err(e) => {
@@ -10763,7 +10859,9 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 let dir = data_dir
                     .as_deref()
                     .expect("clap requires --data-dir with --daemon");
-                return query_file_via_daemon(&path, dir, repo.as_deref(), format, role);
+                // `--at`/`--as-of` returned above.
+                let corpus = DaemonCorpus::from_flags(false, at_head, all_history)?;
+                return query_file_via_daemon(&path, dir, repo.as_deref(), corpus, format, role);
             }
             // Sidecar-index fast path (issue #447): a file's defined-symbol set
             // is a `ByPath` closure. `--repo` (scope) and `--repo-path`
@@ -10873,7 +10971,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             format,
         } => {
             let kinds: Vec<query::EffectKind> = kind.into_iter().map(Into::into).collect();
-            let also = parse_effect_rules(&also);
+            let also = parse_also(&also, query::EffectRule::parse);
             let max_depth = max_depth.unwrap_or(query::EFFECTS_DEFAULT_MAX_DEPTH);
             check_bound("--limit", limit, 1, query::EFFECTS_MAX_LIMIT);
             check_bound("--max-depth", max_depth, 0, query::EFFECTS_MAX_DEPTH);
@@ -10895,6 +10993,41 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_effects_cmd(&records, &index, &options, format)
+        }
+        QuerySubcommand::TestHazards {
+            graph,
+            data_dir,
+            repo,
+            hazard,
+            also,
+            under,
+            test,
+            max_depth,
+            include_ambiguous,
+            limit,
+            format,
+        } => {
+            let hazards: Vec<query::TestHazard> = hazard.into_iter().map(Into::into).collect();
+            let also = parse_also(&also, query::TestHazardRule::parse);
+            check_bound("--limit", limit, 1, query::TEST_HAZARDS_MAX_LIMIT);
+            check_bound("--max-depth", max_depth, 0, query::TEST_HAZARDS_MAX_DEPTH);
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::TestHazardsOptions {
+                repo: selected.as_deref(),
+                hazards: &hazards,
+                also: &also,
+                under: under.as_deref(),
+                test: test.as_deref(),
+                max_depth,
+                include_ambiguous,
+                limit,
+            };
+            query_test_hazards_cmd(&records, &index, &options, format)
         }
         QuerySubcommand::Stability {
             graph,
@@ -11091,7 +11224,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     .expect("clap requires --data-dir with --daemon");
                 return query_clones_via_daemon(dir, min_size, limit, repo.as_deref(), format);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Over a `scan-history` store a clone class holds the code at HEAD:
+            // a deleted or superseded body is not a live copy (issue #638).
+            let records = head_anchor_snapshot_store(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_clones_cmd(&records, selected.as_deref(), min_size, limit, format)
@@ -11612,7 +11750,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     all_history,
                 },
             );
-            println!("{payload}");
+            println!("{}", history_window::to_json(&payload)?);
             if code != 0 {
                 std::process::exit(code);
             }
@@ -11629,7 +11767,15 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             format: _format,
             max_records,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // Sidecar-index fast path (issue #447) for the unscoped query, as
+            // `query transitive-callers` takes it; `--repo` needs global
+            // topology and stays cold.
+            let records = match (graph.as_deref(), data_dir.as_deref()) {
+                (Some(graph_path), None) if repo.is_none() => {
+                    load_change_impact_records_from_jsonl(graph_path, &handle, depth)?
+                }
+                (graph, data_dir) => load_query_records(graph, data_dir)?,
+            };
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_change_impact_cmd(

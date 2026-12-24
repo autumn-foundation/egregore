@@ -10,7 +10,8 @@
 //!
 //! Exit codes: 0 on a traced origin; 1 on malformed input (ambiguous symbol,
 //! ambiguous commit prefix, malformed `--as-of`); 2 when nothing matched
-//! (`no_match`, `no_history`, `missing_commit`).
+//! (`no_match`, `no_history`, `introduced_before_history`,
+//! `missing_commit`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -107,9 +108,15 @@ fn fail_origin(
                 }
             }
             let envelope = serde_json::json!({ "ok": false, "error": error });
-            println!("{envelope}");
+            println!(
+                "{}",
+                history_window::to_json(&envelope).expect("error envelope must serialize")
+            );
         }
-        OutputFormat::Text => eprintln!("Error [{code}]: {message}"),
+        OutputFormat::Text => {
+            eprintln!("Error [{code}]: {message}");
+            history_window::eprint_text();
+        }
     }
     std::process::exit(exit_code);
 }
@@ -205,6 +212,18 @@ fn origin_error_envelope(
                  the store carries no commits introducing it"
             ),
             Some(serde_json::json!({ "symbol_name": query })),
+            2,
+        ),
+        OriginError::IntroducedBeforeHistory { query, commit } => (
+            "introduced_before_history",
+            format!(
+                "symbol '{query}' is already present at {commit}, whose parent commit is \
+                 outside the indexed history: it was introduced at or before that commit"
+            ),
+            Some(serde_json::json!({
+                "symbol_name": query,
+                "introduced_at_or_before_commit": commit,
+            })),
             2,
         ),
         OriginError::MissingCommit { commit_prefix } => (
@@ -330,10 +349,11 @@ pub(crate) fn query_origin_cmd(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&answer)?);
+            println!("{}", history_window::to_json_pretty(&answer)?);
         }
         OutputFormat::Text => {
             println!("{}", origin_text_line(&answer));
+            history_window::print_text();
         }
     }
     Ok(())

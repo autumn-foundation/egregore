@@ -13,6 +13,14 @@
 //!   H7 — a windowed `eg init` keeps no frontier
 //!   H8 — working-tree edits outrank caught-up history, in `eg refresh` and
 //!        in `eg init` on a dirty tree
+//!   H9 — a second `eg init` retires what the tree no longer has, for a full
+//!        and a bounded history, and outside Git (issue #676)
+//!   H10 — a refresh after a second `eg init` does not trust the file cache
+//!        an earlier refresh left (issue #676)
+//!   H11 — a bounded store behind `HEAD` reports `bounded_history` with the
+//!        remedy, and the remedy works (issue #676)
+//!   H12 — a deleted caller's `CALLS` edge stays retired across a later
+//!        `eg init`, which ingests the caller's commit again (issue #714)
 //!   W1 — `--watch` refreshes at start, on an edit and on a commit, one JSON
 //!        line each, and exits 0 at `--max-refreshes`
 //!   W2 — `--watch` outside a Git tree exits 2 `not_a_git_repository`
@@ -479,6 +487,242 @@ fn a_windowed_init_keeps_no_frontier() {
     let data_dir = temp.path().join("store");
     init_store(&repo, &data_dir, &["--max-commits", "1"]);
     assert!(!data_dir.join("history-frontier.jsonl").exists());
+}
+
+// ── H9 ────────────────────────────────────────────────────────────────────
+
+fn assert_live(repo: &Path, data_dir: &Path, name: &str) {
+    assert!(
+        !live_symbol_rows(repo, data_dir, name).is_empty(),
+        "{name} must be live: {:?}",
+        symbol_rows(repo, data_dir, name)
+    );
+}
+
+fn second_init_retires_renamed_and_deleted_code(window: &[&str]) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    commit_file(&repo, "gone.rs", "pub fn doomed() {}\n", "two");
+    commit_file(&repo, "lib.rs", "pub fn old_name() {}\n", "three");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, window);
+    assert_live(&repo, &data_dir, "old_name");
+    assert_live(&repo, &data_dir, "doomed");
+
+    std::fs::remove_file(repo.join("gone.rs")).expect("remove");
+    commit_file(&repo, "lib.rs", "pub fn new_name() {}\n", "rename");
+    init_store(&repo, &data_dir, window);
+
+    assert_live(&repo, &data_dir, "new_name");
+    assert_no_live_symbol(&repo, &data_dir, "old_name");
+    assert_no_live_symbol(&repo, &data_dir, "doomed");
+
+    // The first refresh finds nothing left to retire.
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["cold_cache_retired_records"], 0);
+    assert_no_live_symbol(&repo, &data_dir, "old_name");
+
+    // A name that comes back is live again.
+    commit_file(&repo, "lib.rs", "pub fn old_name() {}\n", "rename back");
+    init_store(&repo, &data_dir, window);
+    assert_live(&repo, &data_dir, "old_name");
+    assert_no_live_symbol(&repo, &data_dir, "new_name");
+}
+
+#[test]
+fn a_second_init_retires_renamed_code_with_full_history() {
+    second_init_retires_renamed_and_deleted_code(&[]);
+}
+
+#[test]
+fn a_second_init_retires_renamed_code_with_bounded_history() {
+    second_init_retires_renamed_and_deleted_code(&["--max-commits", "2"]);
+}
+
+#[test]
+fn a_second_init_outside_git_retires_renamed_code() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("plain");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    std::fs::write(repo.join("lib.rs"), "pub fn old_name() {}\n").expect("write");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    assert_live(&repo, &data_dir, "old_name");
+    std::fs::write(repo.join("lib.rs"), "pub fn new_name() {}\n").expect("write");
+    init_store(&repo, &data_dir, &[]);
+    assert_live(&repo, &data_dir, "new_name");
+    // There is no commit version to answer; the tombstone keeps the old name searchable as deleted.
+    assert_no_live_symbol(&repo, &data_dir, "old_name");
+}
+
+#[test]
+fn a_second_init_leaves_other_repositories_in_the_store_alone() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let other_root = temp.path().join("other");
+    let other = other_root.join("repo");
+    std::fs::create_dir_all(&other).expect("mkdir");
+    git(&other, &["init", "-q"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    // Another root commit, so another repository identity.
+    commit_file(&other, "lib.rs", "pub fn elsewhere() {}\n", "other root");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    init_store(&other, &data_dir, &[]);
+    commit_file(&repo, "lib.rs", "pub fn renamed() {}\n", "rename");
+    init_store(&repo, &data_dir, &[]);
+    assert_no_live_symbol(&repo, &data_dir, "alpha");
+    assert_live(&repo, &data_dir, "elsewhere");
+}
+
+// ── H10 ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_refresh_after_a_second_init_retires_what_that_init_wrote() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    // This refresh caches `lib.rs` with `alpha`.
+    refresh_json(&repo, &data_dir, &[]);
+    // The second init stores `beta`; then the file returns to its cached
+    // bytes, so a cache kept across the init would report nothing to retire.
+    commit_file(&repo, "lib.rs", "pub fn beta() {}\n", "beta");
+    init_store(&repo, &data_dir, &[]);
+    assert_live(&repo, &data_dir, "beta");
+    commit_file(&repo, "lib.rs", "pub fn alpha() {}\n", "alpha again");
+    refresh_json(&repo, &data_dir, &[]);
+    assert_live(&repo, &data_dir, "alpha");
+    assert_no_live_symbol(&repo, &data_dir, "beta");
+}
+
+// ── H11 ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn refresh_of_a_bounded_store_names_the_bound_and_the_remedy() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = repo_with_one_commit(temp.path());
+    commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
+    let window_tip = head(&repo);
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &["--max-commits", "2"]);
+
+    // The window reaches HEAD: the history the store holds is current.
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "current");
+    assert_eq!(report["history"]["tip"], window_tip);
+
+    commit_file(&repo, "c.rs", "pub fn gamma() {}\n", "three");
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "bounded_history");
+    assert_eq!(report["history"]["tip"], window_tip);
+    assert_eq!(report["history"]["processed_commits"], 0);
+    let message = report["history"]["message"].as_str().expect("message");
+    assert!(message.contains("eg init"), "{message}");
+    assert!(message.contains("--max-commits 2"), "{message}");
+
+    // Text output carries the remedy too.
+    let text = eg()
+        .arg("refresh")
+        .arg(&repo)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--format", "text"])
+        .output()
+        .expect("refresh runs");
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains("history: bounded_history"), "{text}");
+    assert!(text.contains("--max-commits 2"), "{text}");
+
+    // The remedy works: the new commit is in the history.
+    init_store(&repo, &data_dir, &["--max-commits", "2"]);
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "current");
+    assert_eq!(report["history"]["tip"], head(&repo));
+    eg().args(["query", "symbol", "gamma", "--at"])
+        .arg(head(&repo))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .assert()
+        .success();
+}
+
+// ── H12 ───────────────────────────────────────────────────────────────────
+
+/// Whether `eg query unreferenced` lists `callee`, the only-called-from-`b.rs`
+/// function of [`a_deleted_callers_edge_stays_retired`].
+fn callee_is_unreferenced(repo: &Path, data_dir: &Path) -> bool {
+    let output = eg()
+        .current_dir(repo)
+        .args(["query", "unreferenced", "--data-dir"])
+        .arg(data_dir)
+        .output()
+        .expect("query runs");
+    String::from_utf8_lossy(&output.stdout).contains("callee")
+}
+
+/// Deletes the only caller of `callee`, retires it with `retire`, then edits
+/// the callee's file and runs `eg init` again.
+fn a_deleted_callers_edge_stays_retired(retire: impl Fn(&Path, &Path)) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write");
+    std::fs::write(repo.join("src/a.rs"), "pub fn callee() {}\n").expect("write");
+    std::fs::write(
+        repo.join("src/b.rs"),
+        "pub fn caller() { crate::a::callee() }\n",
+    )
+    .expect("write");
+    commit_file(&repo, "src/lib.rs", "pub mod a;\npub mod b;\n", "one");
+    let data_dir = temp.path().join("store");
+    init_store(&repo, &data_dir, &[]);
+    assert!(!callee_is_unreferenced(&repo, &data_dir));
+
+    std::fs::remove_file(repo.join("src/b.rs")).expect("remove");
+    commit_file(&repo, "src/lib.rs", "pub mod a;\n", "two");
+    retire(&repo, &data_dir);
+    assert!(callee_is_unreferenced(&repo, &data_dir));
+
+    // This init ingests commit one, and its CALLS edge, again.
+    std::fs::write(
+        repo.join("src/a.rs"),
+        "pub fn callee() {}\npub fn other() {}\n",
+    )
+    .expect("write");
+    init_store(&repo, &data_dir, &[]);
+    assert!(
+        callee_is_unreferenced(&repo, &data_dir),
+        "the deleted caller must not count as a reference again"
+    );
+
+    // A caller that really comes back counts again.
+    std::fs::write(
+        repo.join("src/b.rs"),
+        "pub fn caller() { crate::a::callee() }\n",
+    )
+    .expect("write");
+    commit_file(&repo, "src/lib.rs", "pub mod a;\npub mod b;\n", "three");
+    init_store(&repo, &data_dir, &[]);
+    assert!(!callee_is_unreferenced(&repo, &data_dir));
+}
+
+#[test]
+fn a_deleted_callers_edge_stays_retired_after_init_then_init() {
+    a_deleted_callers_edge_stays_retired(|repo, data_dir| init_store(repo, data_dir, &[]));
+}
+
+#[test]
+fn a_deleted_callers_edge_stays_retired_after_refresh_then_init() {
+    a_deleted_callers_edge_stays_retired(|repo, data_dir| {
+        refresh_json(repo, data_dir, &[]);
+    });
 }
 
 // ── W1 ────────────────────────────────────────────────────────────────────

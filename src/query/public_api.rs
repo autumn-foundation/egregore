@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::RepositoryIndex;
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SourceSpan};
+use crate::languages::cross_file::strip_use_prefix;
 
 /// Symbol kinds that can appear on the externally-reachable public API
 /// surface. Methods, tests, and `impl` blocks are declaration details of
@@ -159,8 +160,34 @@ fn parse_pub_use(text: &str) -> Option<ParsedPubUse> {
     Some(parsed)
 }
 
+/// The names one import record binds, as written.
+pub(super) struct ImportBindings {
+    /// `(visible name, use-path)` per named leaf.
+    pub(super) named: Vec<(String, String)>,
+    /// Use-path stem per glob (`super` for `super::*`).
+    pub(super) globs: Vec<String>,
+}
+
+/// Parses an import record's stored text, whatever its visibility.
+pub(super) fn import_bindings(text: &str) -> ImportBindings {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parsed = ParsedPubUse {
+        leaves: Vec::new(),
+        globs: Vec::new(),
+    };
+    parse_use_tree("", strip_use_prefix(&normalized), &mut parsed);
+    ImportBindings {
+        named: parsed
+            .leaves
+            .into_iter()
+            .map(|leaf| (leaf.visible, leaf.target))
+            .collect(),
+        globs: parsed.globs,
+    }
+}
+
 /// Joins two `::`-separated path fragments, tolerating empty sides.
-fn join_use_path(prefix: &str, rest: &str) -> String {
+pub(super) fn join_use_path(prefix: &str, rest: &str) -> String {
     match (prefix.is_empty(), rest.is_empty()) {
         (true, _) => rest.to_owned(),
         (_, true) => prefix.to_owned(),
@@ -238,7 +265,7 @@ fn parse_use_tree(prefix: &str, tree: &str, out: &mut ParsedPubUse) {
 /// `crate::` anchors at the crate root, `self::` at the owning module, and
 /// each leading `super::` pops one module. Bare paths stay as written (a
 /// crate-root module or an external crate — resolved only if in-graph).
-fn resolve_use_target(target: &str, owner_chain: &[String]) -> String {
+pub(super) fn resolve_use_target(target: &str, owner_chain: &[String]) -> String {
     if let Some(rest) = target.strip_prefix("crate::") {
         return rest.to_owned();
     }

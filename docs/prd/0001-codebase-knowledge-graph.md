@@ -105,7 +105,7 @@ Initial edge labels:
 |-------|-----------|---------|
 | `CONTAINS` | Repository/Directory/File/Module -> child | Hierarchical ownership |
 | `DEFINES` | File/Module -> Symbol | Definition lives here |
-| `IMPORTS` | File/Module -> Import (containment: the declaration site); File -> Module/File (issue #444: the resolved import target) | Import declaration appears here; the module/file the import resolves to |
+| `IMPORTS` | File/Module -> Import (containment: the declaration site); File -> Module/File (issue #444: the resolved import target; its optional `import_scope` says whether production code, test code or both wrote the `use` lines, issue #659) | Import declaration appears here; the module/file the import resolves to |
 | `REFERENCES` | Symbol/Import -> Symbol | Best-effort syntactic reference (same-file); comment and string-literal text never matches (issue #134) |
 | `CALLS` | Symbol -> Symbol/Diagnostic | Function or method call; resolved repo-wide across files for Rust and labeled with a `resolution` status (see below) |
 | `IMPLEMENTS` | Symbol -> Symbol | Impl/trait relationship where syntactically resolvable |
@@ -137,22 +137,25 @@ Rust `CALLS` edges are produced by two deterministic passes:
 2. A repo-wide resolution pass links call sites to definitions in **other files of the
    same scanned repository**, using only facts the scan already extracts (Tree-sitter
    call expressions, module paths, qualified names, impl owners). Call sites come from
-   the AST, so names appearing only in comments, string literals, macro token trees, or
-   as substrings of longer identifiers never produce edges.
+   the AST, so names appearing only in comments, string literals, or as substrings of
+   longer identifiers never produce edges. A call inside a macro's arguments is read from
+   the macro's tokens and is a call site like any other (issue #709); the macro is not
+   expanded.
 
 Every edge emitted by the repo-wide pass carries a `resolution` field. Same-file
 `CALLS` edges backed by a Tree-sitter call site carry the same field, computed
 against the repo-wide definition index (issue #134): a same-file call whose simple
-name also matches definitions in other files is labeled `ambiguous`, and an
+name also matches definitions in other files is labeled `ambiguous`, unless it is a
+bare call of a function of the caller's own module (issue #716), and an
 `ambiguous` label clears the asserted `1.0` confidence. Per-file `CALLS` edges with
-no corresponding Tree-sitter call site (calls inside macro token trees,
-constructor-style textual matches) carry no `resolution` field — absence means
+no corresponding Tree-sitter call site (constructor-style textual matches,
+`<T as Trait>::name()` calls) carry no `resolution` field — absence means
 "outside the resolution contract", never "resolved".
 
 | `resolution` | Meaning |
 |--------------|---------|
-| `resolved` | The call's name (plus any path/receiver narrowing) matched exactly one in-repo definition, and the call site pins its callee to in-repo code: a bare or path call, a `self.method()` call, or a receiver whose type is provably a unique local type, or a trait whose own method is the match. |
-| `ambiguous` | The name matched two or more in-repo definitions, or one in-repo method behind a receiver of unproven type (issue #589); an edge is emitted to every candidate. |
+| `resolved` | The call's name (plus any path/receiver narrowing) matched exactly one in-repo definition, and the call site pins its callee to in-repo code: a bare or path call, a `self.method()` call, or a receiver whose type is provably a unique local type, or a trait whose own method is the match. A path or `self` call must also name the type that owns the match (issue #667). |
+| `ambiguous` | The name matched two or more in-repo definitions, or one in-repo definition that code outside the graph may outrank: a method behind a receiver of unproven type (issue #589), or a trait-impl method on an alias, an external type or a reference (issue #667); an edge is emitted to every candidate. |
 | `unresolved` | No in-repo definition matched; the edge targets a `Diagnostic` node naming the callee — the call is labeled, not dropped, and never bound to an invented symbol. |
 
 The resolution scope is a documented contract, not folklore:
@@ -165,6 +168,12 @@ The resolution scope is a documented contract, not folklore:
   the graph (`String`), so a single in-repo `as_bytes` is labeled `ambiguous`, not
   `resolved` (issue #589: measured against rust-analyzer, 97% of the false
   `resolved` edges on real crates had this shape).
+- A bare call of a parameter, `let`, closure or pattern binding calls a value, not
+  a graph symbol, so it is `unresolved` (issue #656).
+- A bare call that no enclosing block and no import binds means the function of
+  that name in the caller's own module, if the module defines one. The edge is
+  `resolved` and no other definition is a candidate (issue #716). `cfg`
+  alternatives of that function are `ambiguous` among themselves only.
 - **Out of scope:** cross-crate resolution into external dependency source, trait
   dynamic dispatch, macro-expanded call sites, generic monomorphization, and
   cross-language resolution. Method calls with no in-repo candidate and

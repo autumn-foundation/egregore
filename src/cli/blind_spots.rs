@@ -152,7 +152,7 @@ pub(crate) fn query_blind_spots_cmd(
                 corpus_mode_source,
                 corpus_disclaimer,
             };
-            serde_json::to_string_pretty(&response)
+            history_window::to_json_pretty(&response)
                 .context("failed to serialize blind-spot rows")?
         }
         OutputFormat::Text => render_blind_spots_text(&result, repo_scope),

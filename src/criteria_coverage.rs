@@ -502,9 +502,9 @@ struct ResolvedLink {
 ///
 /// 2. **Version ambiguity fails closed.** `versions` carries *every* live
 ///    physical write of the handle, not just one. Egregore writes graph JSONL
-///    with lexicographically SORTED lines (`Graph::to_jsonl`, `eg export`), so
-///    over `--graph` the order of two writes of one id carries no information
-///    about which is current — "latest write wins" is simply unavailable on that
+///    with lexicographically SORTED lines (`Graph::to_jsonl`; only `eg export`
+///    keeps the write order of one id), so over `--graph` the order of two
+///    writes of one id does not reliably say which is current — "latest write wins" is simply unavailable on that
 ///    transport. If a `TestRun` were rewritten from `passed` to `failed` under
 ///    one id, picking by position could report the stale PASSING version and
 ///    hand back `proven` / exit 0 for a criterion the store records as failed.

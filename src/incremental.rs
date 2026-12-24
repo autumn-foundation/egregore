@@ -170,10 +170,33 @@ use crate::{
 /// (`?password=Wd!rest`, `x-api-key: ab$cd…`). The value used to end at the
 /// first byte outside the URL-safe/base64 alphabet, so a cache written before
 /// the fix would replay the unmasked head or tail; caches must rebuild.
+/// 34 -> 35: a Rust struct pattern whose fields carry attributes now parses
+/// (issue #680). A cache written before the fix would replay the skip
+/// diagnostic, or the partial records, of a source file whose bytes did not
+/// change; caches must rebuild.
+/// 35 -> 36: #659 import scope. Rust `Import` records now carry a `role`, and
+/// the import-target pass reads it to stamp each `IMPORTS` edge's
+/// `import_scope`. A cache written before would replay `Import` records with
+/// no role and call every test-only import production; caches must rebuild.
+/// 36 -> 37: a repeated `Import` / `Module` node in one file gets its own ID
+/// (issue #623). A cache written before would replay two records under one ID
+/// for a source file whose bytes did not change; caches must rebuild.
+/// 37 -> 38: call facts carry what the callee's written path refers to, and
+/// mark calls of local bindings (issues #667, #656). A cache written before
+/// would resolve calls without them and keep the same-named wrong callees.
+/// 39 -> 40: module-import facts say whether the import is public, and hold
+/// `pub use super::*` and `pub use crate::*` (issue #719). A cache written
+/// before would miss both and follow star re-exports to the wrong function.
+/// 41 -> 42: a call inside a macro's arguments is a call fact like any other
+/// (issue #709). A cache written before would replay the facts without it and
+/// lose or leave unlabeled its edge; caches must rebuild.
+/// 42 -> 43: a bare call carries the functions it names in the caller's own
+/// module (issue #716). A cache written before would keep an `ambiguous` edge
+/// to every same-named function of other modules.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 34;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 43;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -868,6 +891,28 @@ impl CacheFile {
     }
 }
 
+/// The one field of a cache file that says which repository it describes.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Deserialize)]
+struct CacheIdentity {
+    #[serde(default)]
+    repository_id: Option<String>,
+}
+
+/// The `repository_id` recorded in the cache file text `raw`, or `None` when
+/// it is absent, empty or `raw` is not a readable cache.
+///
+/// Everything else in the cache is checked for JSON syntax and skipped, never
+/// built: a cache holds every extracted record of the repository, and
+/// [`CacheFile::load`] is about to parse them anyway.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn cached_repository_id(raw: &str) -> Option<String> {
+    serde_json::from_str::<CacheIdentity>(raw)
+        .ok()
+        .and_then(|cache| cache.repository_id)
+        .filter(|id| !id.is_empty())
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 struct CachedFile {
     hash: String,
@@ -968,14 +1013,33 @@ pub fn cold_refresh_stale_tombstones(
     repository_id: &str,
     transaction_time: &str,
 ) -> Vec<GraphRecord> {
+    stale_working_tree_tombstones(
+        &live_working_tree_ids(store_records, repository_id),
+        refreshed,
+        transaction_time,
+    )
+}
+
+/// The IDs of the live working-tree code records stored for `repository_id`.
+///
+/// A scan of the current tree must either re-produce or retire each of them.
+/// This is the store half of [`cold_refresh_stale_tombstones`], which
+/// documents what is left out.
+///
+/// `eg init` takes these from the read it already makes before the scan, so
+/// it can retire stale records without holding (or re-reading) the store.
+#[must_use]
+pub fn live_working_tree_ids(
+    store_records: &[GraphRecord],
+    repository_id: &str,
+) -> BTreeSet<String> {
     use crate::ir::NodeKind;
     use crate::query::{RepositoryIndex, liveness::Liveness};
 
-    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
     let index = RepositoryIndex::build(store_records);
     let liveness = Liveness::new(store_records);
     let owned = |id: &str| index.owner_of(id) == Some(repository_id);
-    let mut stale: BTreeSet<&str> = BTreeSet::new();
+    let mut live: BTreeSet<String> = BTreeSet::new();
     for record in store_records {
         let (id, producer, belongs) = match record {
             GraphRecord::Node {
@@ -1001,19 +1065,32 @@ pub fn cold_refresh_stale_tombstones(
                 ProducerKind::CodeGraphExtractor | ProducerKind::IncrementalCache
             )
         });
-        if belongs && from_working_tree_scan && !refreshed_ids.contains(id) && !liveness.deleted(id)
-        {
-            stale.insert(id);
+        if belongs && from_working_tree_scan && !liveness.deleted(id) {
+            live.insert(id.to_owned());
         }
     }
-    stale
-        .into_iter()
+    live
+}
+
+/// A tombstone for every ID of `live_ids` ([`live_working_tree_ids`]) that
+/// the scan `refreshed` no longer produces.
+#[must_use]
+pub fn stale_working_tree_tombstones(
+    live_ids: &BTreeSet<String>,
+    refreshed: &[GraphRecord],
+    transaction_time: &str,
+) -> Vec<GraphRecord> {
+    let refreshed_ids: BTreeSet<&str> = refreshed.iter().map(GraphRecord::id).collect();
+    live_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !refreshed_ids.contains(id))
         .map(|deleted_id| GraphRecord::Tombstone {
             id: stable_id(&["tombstone", "cold-refresh", deleted_id, transaction_time]),
             schema_version: SCHEMA_VERSION,
             deleted_id: deleted_id.to_owned(),
             summary: format!(
-                "Retired stale working-tree record {deleted_id}: not produced by a cold-cache refresh"
+                "Retired stale working-tree record {deleted_id}: not produced by a scan of the current tree"
             ),
             producer: None,
         })
@@ -1118,6 +1195,58 @@ mod tests {
     use super::{UNREADABLE_SOURCE_CACHE_HASH, file_hash, scan_repository_incremental_at};
     use crate::fs::SourceFile;
     use crate::ir::{GraphRecord, NodeKind, stable_id};
+
+    /// Reading only `repository_id` answers what a full parse of the cache
+    /// answers, for a cache this build wrote and for ones it cannot use.
+    #[cfg(feature = "embedded-aletheiadb")]
+    #[test]
+    fn cached_repository_id_matches_a_full_parse() {
+        let full_parse = |raw: &str| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()?
+                .get("repository_id")?
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        };
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        std::fs::write(repo.join("lib.rs"), "pub fn f() {}\n").expect("write");
+        let cache = temp.path().join("cache.json");
+        scan_repository_incremental_at(&repo, &cache, "2026-01-01T00:00:00Z").expect("scan");
+        let written = std::fs::read_to_string(&cache).expect("read cache");
+        assert!(super::cached_repository_id(&written).is_some());
+        assert_eq!(super::cached_repository_id(&written), full_parse(&written));
+
+        for (raw, expected) in [
+            // An older schema, with records this build could not decode.
+            (
+                r#"{"schema_version":4,"repository_id":"old","files":{"a.rs":{"records":[7]}}}"#,
+                Some("old"),
+            ),
+            // Only the top-level field counts, wherever it stands.
+            (
+                r#"{"files":{"repository_id":"nested"},"repository_id":"top"}"#,
+                Some("top"),
+            ),
+            (r#"{"repository_id":"a\u0062\n"}"#, Some("ab\n")),
+            (r#"{"files":{"repository_id":"nested"}}"#, None),
+            (r#"{"repository_id":""}"#, None),
+            (r#"{"repository_id":null}"#, None),
+            (r#"{"repository_id":7}"#, None),
+            (r#"{"repository_id":"cut","files":{"#, None),
+            ("", None),
+        ] {
+            assert_eq!(
+                super::cached_repository_id(raw).as_deref(),
+                expected,
+                "{raw}"
+            );
+            assert_eq!(super::cached_repository_id(raw), full_parse(raw), "{raw}");
+        }
+    }
 
     /// The HEAD-stale diff retires exactly the tree-shaped records of the
     /// HEAD replay that the working tree no longer has: never a history-only

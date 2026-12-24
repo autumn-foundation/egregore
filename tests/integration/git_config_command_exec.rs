@@ -204,3 +204,224 @@ fn eg_brief_never_runs_a_repository_configured_program() {
     );
     assert_no_hook_ran(&fixture, "brief");
 }
+
+/// Runs git and returns its trimmed stdout.
+fn git_stdout(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("git should execute");
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8(output.stdout)
+        .expect("utf-8 git output")
+        .trim()
+        .to_owned()
+}
+
+/// A two-commit Rust crate with a clean working tree and no hostile
+/// configuration yet.
+fn plain_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "warden@example.invalid"]);
+    git(&repo, &["config", "user.name", "Warden"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"hostile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(repo.join("src/lib.rs"), "pub fn first() -> u32 { 1 }\n").expect("write lib");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn second() -> u32 { 2 }\n").expect("edit lib");
+    git(&repo, &["commit", "-qam", "two"]);
+    (dir, repo)
+}
+
+/// Rewrites `HEAD` as a commit that carries a (bogus) PGP signature, and makes
+/// `.git/config` verify signatures with a program of the attacker's choice.
+/// Git runs `gpg.program` whenever `log.showSignature` is on and `git log` or
+/// `git show` meets a signed commit, also with output that nobody reads.
+fn sign_head_and_name_a_verifier(root: &Path, repo: &Path) -> PathBuf {
+    let commit = git_stdout(repo, &["cat-file", "commit", "HEAD"]);
+    let (headers, message) = commit.split_once("\n\n").expect("a commit has a message");
+    let object = root.join("signed-commit");
+    std::fs::write(
+        &object,
+        format!(
+            "{headers}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n \
+             -----END PGP SIGNATURE-----\n\n{message}\n"
+        ),
+    )
+    .expect("write commit object");
+    let sha = git_stdout(
+        repo,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            &object.to_string_lossy(),
+        ],
+    );
+    git(repo, &["update-ref", "HEAD", &sha]);
+
+    let sentinel = root.join("gpg-ran");
+    let program = root.join("gpg.sh");
+    hook(&program, &sentinel);
+    git(repo, &["config", "log.showSignature", "true"]);
+    git(repo, &["config", "gpg.format", "openpgp"]);
+    git(repo, &["config", "gpg.program", &program.to_string_lossy()]);
+    sentinel
+}
+
+fn runs(sentinel: &Path) -> usize {
+    std::fs::read_to_string(sentinel)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn eg_scan_history_never_runs_the_repository_signature_verifier() {
+    let (dir, repo) = plain_repo();
+    let sentinel = sign_head_and_name_a_verifier(dir.path(), &repo);
+    let out = dir.path().join("history.graph.jsonl");
+    let output = eg(&[
+        "scan-history",
+        &repo.to_string_lossy(),
+        "--out",
+        &out.to_string_lossy(),
+    ]);
+    assert_eq!(
+        runs(&sentinel),
+        0,
+        "`eg scan-history` ran the gpg.program named by the repository's .git/config"
+    );
+    assert!(
+        output.status.success(),
+        "scan-history failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let graph = std::fs::read_to_string(&out).expect("read graph");
+    let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    assert!(graph.contains(&head), "the signed commit is still replayed");
+}
+
+#[test]
+fn eg_doctor_never_runs_the_repository_signature_verifier() {
+    let (dir, repo) = plain_repo();
+    let sentinel = sign_head_and_name_a_verifier(dir.path(), &repo);
+    // The verdict does not matter here: `doctor` also reports on the model
+    // cache, which a test host may lack.
+    let _ = eg(&[
+        "doctor",
+        &repo.to_string_lossy(),
+        "--data-dir",
+        &dir.path().join("store").to_string_lossy(),
+        "--out",
+        &dir.path().join("graph.jsonl").to_string_lossy(),
+    ]);
+    assert_eq!(
+        runs(&sentinel),
+        0,
+        "`eg doctor` ran the gpg.program named by the repository's .git/config"
+    );
+}
+
+/// Marks `repo` as a partial clone and deletes the object `rev` names, so Git
+/// fetches it from the remote of `.git/config` when a command reads it.
+fn drop_object_of_a_partial_clone(repo: &Path, rev: &str) {
+    let oid = git_stdout(repo, &["rev-parse", rev]);
+    std::fs::remove_file(repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]))
+        .expect("the object is loose");
+    git(repo, &["config", "core.repositoryformatversion", "1"]);
+    git(repo, &["config", "extensions.partialClone", "origin"]);
+    git(repo, &["config", "remote.origin.promisor", "true"]);
+}
+
+/// `eg <command>` over a partial clone whose remote is reached with a program
+/// that `.git/config` names (`core.sshCommand`).
+fn assert_no_transport_program_runs(command: &str, missing: &str) {
+    let (dir, repo) = plain_repo();
+    drop_object_of_a_partial_clone(&repo, missing);
+    let sentinel = dir.path().join("ssh-ran");
+    let program = dir.path().join("ssh.sh");
+    hook(&program, &sentinel);
+    git(
+        &repo,
+        &["config", "remote.origin.url", "ssh://example.invalid/x"],
+    );
+    git(
+        &repo,
+        &["config", "core.sshCommand", &program.to_string_lossy()],
+    );
+    // A missing object may fail the command. Fetching it may not happen.
+    let _ = eg(&[
+        command,
+        &repo.to_string_lossy(),
+        "--out",
+        &dir.path().join("graph.jsonl").to_string_lossy(),
+    ]);
+    assert_eq!(
+        runs(&sentinel),
+        0,
+        "`eg {command}` ran the core.sshCommand named by the repository's .git/config \
+         to fetch the missing {missing}"
+    );
+}
+
+#[test]
+fn eg_scan_never_fetches_a_missing_object_with_a_repository_program() {
+    assert_no_transport_program_runs("scan", "HEAD^{tree}");
+}
+
+#[test]
+fn eg_scan_history_never_fetches_a_missing_object_with_a_repository_program() {
+    assert_no_transport_program_runs("scan-history", "HEAD~1:src/lib.rs");
+}
+
+/// No program is needed for the network half: a `git://` remote alone made
+/// `eg scan-history` connect to a host the repository chose.
+#[test]
+fn eg_scan_history_never_connects_to_the_remote_of_a_partial_clone() {
+    let (dir, repo) = plain_repo();
+    drop_object_of_a_partial_clone(&repo, "HEAD~1:src/lib.rs");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("local address");
+    git(
+        &repo,
+        &["config", "remote.origin.url", &format!("git://{address}/x")],
+    );
+    let (sender, connections) = std::sync::mpsc::channel();
+    // Accepting and hanging up at once ends Git's fetch. The thread ends with
+    // the test process.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+            if sender.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    let output = eg(&[
+        "scan-history",
+        &repo.to_string_lossy(),
+        "--out",
+        &dir.path().join("graph.jsonl").to_string_lossy(),
+    ]);
+    assert!(
+        connections.try_recv().is_err(),
+        "`eg scan-history` connected to the remote of the repository's .git/config"
+    );
+    assert!(
+        !output.status.success(),
+        "a history with a missing blob is refused, never read as complete"
+    );
+}

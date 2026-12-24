@@ -12,6 +12,7 @@ pub mod go;
 pub mod python;
 /// Rust source extraction.
 pub mod rust;
+pub(crate) mod rust_parse;
 /// TypeScript (and TSX) source extraction.
 pub mod typescript;
 

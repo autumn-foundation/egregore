@@ -91,6 +91,7 @@ fn edge(id: &str, label: EdgeLabel, source: &str, target: &str) -> GraphRecord {
         frame_resolution: None,
         frame_index: None,
         is_exhaustive: None,
+        import_scope: None,
         basis: None,
         call_site_spans: None,
         temporal: None,

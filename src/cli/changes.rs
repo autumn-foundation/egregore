@@ -20,7 +20,7 @@ pub(crate) fn query_changes_cmd(
                 ok: true,
                 context: ctx,
             };
-            let output = serde_json::to_string_pretty(&response)
+            let output = history_window::to_json_pretty(&response)
                 .context("failed to serialize changes context")?;
             println!("{output}");
             Ok(())
@@ -36,7 +36,7 @@ pub(crate) fn query_changes_cmd(
                 error: err.clone(),
             };
             let output =
-                serde_json::to_string(&response).context("failed to serialize changes error")?;
+                history_window::to_json(&response).context("failed to serialize changes error")?;
             println!("{output}");
             let exit_code = match err {
                 query::ChangesError::MissingCommit { .. } | query::ChangesError::EmptyHistory => 2,

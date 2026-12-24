@@ -25,7 +25,7 @@ pub(crate) fn query_deltas_cmd(
                 deltas: query::RangeDeltas<'a>,
             }
             let response = DeltasResponse { ok: true, deltas };
-            let output = serde_json::to_string_pretty(&response)
+            let output = history_window::to_json_pretty(&response)
                 .context("failed to serialize range deltas")?;
             println!("{output}");
             Ok(())
@@ -40,7 +40,7 @@ pub(crate) fn query_deltas_cmd(
                 ok: false,
                 error: err.clone(),
             };
-            let output = serde_json::to_string(&response)
+            let output = history_window::to_json(&response)
                 .context("failed to serialize range-deltas error")?;
             println!("{output}");
             let exit_code = match err {

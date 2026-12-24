@@ -5,6 +5,7 @@ pub(crate) fn query_file_via_daemon(
     path: &str,
     data_dir: &Path,
     repo: Option<&str>,
+    corpus: DaemonCorpus,
     format: OutputFormat,
     role: RoleFilter,
 ) -> Result<()> {
@@ -14,15 +15,19 @@ pub(crate) fn query_file_via_daemon(
     if let Some(repo) = repo {
         params["repo"] = serde_json::json!(repo);
     }
-    let result = client
+    if corpus == DaemonCorpus::AllHistory {
+        params["all_history"] = serde_json::json!(true);
+    }
+    let mut result = client
         .query_verb_raw("file_defines", &params, None)
         .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
+    corpus.check_and_stamp(&mut result, true)?;
     // Forward the daemon's repository-scope diagnostics (e.g.
     // `excluded_other_repositories`) to stderr so the daemon-routed CLI keeps
     // the same machine-readable contract as the local path (issue #67).
     if let Some(diagnostics) = result.get("diagnostics").and_then(|v| v.as_array()) {
         for diagnostic in diagnostics {
-            eprintln!("{}", serde_json::to_string(diagnostic)?);
+            eprintln!("{}", history_window::to_json(diagnostic)?);
         }
     }
     let records = result
@@ -393,7 +398,7 @@ pub(crate) fn query_file_at_point(
                         corpus_mode_source: query::CorpusModeSource::Selector.as_str(),
                         corpus_disclaimer: corpus_mode.disclaimer().to_owned(),
                     };
-                    let output = serde_json::to_string_pretty(&response)
+                    let output = history_window::to_json_pretty(&response)
                         .context("failed to serialize file-at-point result")?;
                     println!("{output}");
                 }
@@ -447,7 +452,7 @@ pub(crate) fn query_file_at_point(
             };
             println!(
                 "{}",
-                serde_json::to_string(&envelope)
+                history_window::to_json(&envelope)
                     .context("failed to serialize file-at-point error")?
             );
             let exit_code = match err {

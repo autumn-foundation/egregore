@@ -9,6 +9,7 @@ pub(crate) fn query_symbol_via_daemon(
     as_of: Option<&str>,
     candidate: Option<&str>,
     repo: Option<&str>,
+    corpus: DaemonCorpus,
     format: OutputFormat,
     role: RoleFilter,
 ) -> Result<()> {
@@ -26,17 +27,27 @@ pub(crate) fn query_symbol_via_daemon(
     if let Some(repo) = repo {
         params["repo"] = serde_json::json!(repo);
     }
-    let records = client
-        .query_verb(verb, &params, as_of)
+    if corpus == DaemonCorpus::AllHistory {
+        params["all_history"] = serde_json::json!(true);
+    }
+    let mut result = client
+        .query_verb_raw(verb, &params, as_of)
         .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
-    if repo.is_none() && (at.is_some() || as_of.is_some()) {
+    let pinned = at.is_some() || as_of.is_some();
+    if !pinned {
+        corpus.check_and_stamp(&mut result, false)?;
+    }
+    let records = match result["records"].take() {
+        serde_json::Value::Array(records) => records,
+        _ => Vec::new(),
+    };
+    if repo.is_none() && pinned {
         fail_on_unscoped_daemon_repo_collision(&records);
     }
-    // Role scope (issue #238) applies client-side: the daemon verbs predate
-    // the selector and return every matching record; the CLI narrows to the
-    // requested role. A record without a `role` field (store predates
+    // Role scope (issue #238) applies client-side: the daemon verbs return
+    // every matching record with its `role`, and the CLI narrows to the
+    // requested one. A record without a `role` field (store predates
     // issue #238) matches only `RoleFilter::All`.
-    let pinned = at.is_some() || as_of.is_some();
     let records: Vec<serde_json::Value> = if pinned {
         // `--at` / `--as-of` answer with ONE symbol: the daemon returns every
         // same-named identity's version in view, and the CLI applies the
@@ -98,7 +109,7 @@ pub(crate) fn print_daemon_symbol_record(
     format: OutputFormat,
 ) -> Result<()> {
     match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string(rec)?),
+        OutputFormat::Json => println!("{}", history_window::to_json(rec)?),
         OutputFormat::Text => {
             let name = rec["name"].as_str().unwrap_or("(unknown)");
             let kind = rec["kind"].as_str().unwrap_or("Symbol");
@@ -134,9 +145,37 @@ pub(crate) fn print_daemon_symbol_record(
                     });
             // Daemon-read values are store content: sanitize the line.
             text_line!("{name} ({kind}) @ {path}:{line}{commit}{role_suffix}{cfg_suffix}");
+            for line in daemon_deletion_lines(rec) {
+                text_line!("  {line}");
+            }
         }
     }
     Ok(())
+}
+
+/// The text marker of a `status: "deleted"` daemon row, in the wording of the
+/// local lane (`SymbolResult::as_text`); empty for a live row.
+#[cfg(feature = "embedded-aletheiadb")]
+fn daemon_deletion_lines(rec: &serde_json::Value) -> Vec<String> {
+    if rec["status"].as_str() != Some("deleted") {
+        return Vec::new();
+    }
+    let deletion = &rec["deletion"];
+    let basis = deletion["basis"].as_str().unwrap_or("unknown");
+    let mut lines = vec![format!("status: DELETED ({basis})")];
+    if let Some(sha) = deletion["deleted_in_commit"].as_str() {
+        let at = deletion["deleted_at"]
+            .as_str()
+            .map_or_else(String::new, |at| format!(" at {at}"));
+        lines.push(format!("deleted in commit: {sha}{at}"));
+    }
+    if let Some(sha) = deletion["scanned_head_commit"].as_str() {
+        lines.push(format!("retired by refresh of the tree on: {sha}"));
+    }
+    if let Some(tombstone) = deletion["tombstone_record_id"].as_str() {
+        lines.push(format!("tombstone: {tombstone}"));
+    }
+    lines
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +365,10 @@ fn push_deleted_symbol_rows_matching<'a>(
     index: &'a query::RepositoryIndex,
     corpus_mode: query::CorpusMode,
 ) {
-    if matches!(corpus_mode, query::CorpusMode::Union) {
+    if matches!(
+        corpus_mode,
+        query::CorpusMode::Union | query::CorpusMode::WindowedUnion
+    ) {
         return;
     }
     let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);

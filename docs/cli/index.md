@@ -160,6 +160,11 @@ the cold scan because they need global topology or the commit timeline):
   `transitive-callers` read. It hydrates the handle's whole outbound
   `CALLS`/`IMPLEMENTS`/`IMPORTS`/`REFERENCES` reach (the `Callees` closure),
   with the same fallbacks.
+- `eg query change-impact <symbol | path>`: it reads the `--depth`-hop
+  neighbourhood the lane reports (the `Impact` closure) and the containment
+  chain of each seed, with the same fallbacks. It also reads every `Import` node
+  once, because an importer is matched by name and no edge leads to it, so this
+  part of the read grows with the graph's imports.
 
 Every indexed load also hydrates every `Repository` node, because corpus-mode
 detection reads the `source_snapshot` they carry: without them a `ByKind`

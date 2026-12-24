@@ -54,6 +54,7 @@ mod log_deltas;
 mod memory_audit;
 mod memory_collapse;
 mod memory_decisions;
+mod method_owner;
 mod name_suggestions;
 mod near_clones;
 mod orientation;
@@ -86,6 +87,7 @@ mod task_overlap;
 mod task_evidence_gate;
 // Appended (issue #119); kept at the end to minimize cross-lane merge conflicts.
 mod task_list;
+mod test_hazards;
 mod transaction_time;
 mod transitive_callees;
 mod transitive_callers;
@@ -99,6 +101,7 @@ mod unsafe_sites;
 mod unwrap_expect;
 mod verification_coverage;
 mod who;
+pub(crate) mod window_anchor;
 // Appended (issue #225); kept at the end to minimize cross-lane merge conflicts.
 mod path;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
@@ -187,6 +190,7 @@ pub use stability::*;
 pub use subsystem::*;
 pub use symbols::*;
 pub use task_evidence::*;
+pub use test_hazards::*;
 pub use transaction_time::*;
 pub use transitive_callees::*;
 pub use transitive_callers::*;

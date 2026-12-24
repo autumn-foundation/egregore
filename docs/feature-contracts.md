@@ -540,10 +540,15 @@ read-only) and emits nodes, edges, valid-time tombstones, diagnostics,
 superseded versions, and unknown-version records across all domains in the exact
 shapes `scan`/`ingest` emit, so re-ingesting the export into a fresh `--data-dir`
 reproduces the `eg inspect` totals and per-domain/kind/schema-version counts
-(parity holds for stores without retractions). Lines are sorted and `\n`-joined
-as `Graph::to_jsonl` does, so repeated exports of an unchanged store are
-byte-identical. The one deliberate deviation from "every physical record": a
-record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
+(parity holds for stores ingested once, without retractions). Order (#713):
+edges, nodes, tombstones, each by record ID, and the versions of one ID in write
+order, so the last one is current for `--graph` reads and for a re-ingest; a
+tombstone that a later write superseded and an edge version that a later one
+repeats are left out; in a store with history the working-tree versions of an ID
+stand after its commit versions when newer, else before them, and ingest writes
+them after (or before) every commit version of the batch. Repeated exports of an
+unchanged store are byte-identical. The privacy deviation from "every physical
+record": a record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
 re-emitted (every physical version of the suppressed id is dropped, fail-closed
 on privacy, AND any surviving edge whose source/target endpoint is a suppressed
 id is dropped — the JSONL analog of the serving read's liveness, so no live edge
@@ -594,12 +599,23 @@ subcommand. Command-line configuration outranks every config file, so a
 checkout whose `.git/config` (attacker-chosen when the repository arrives as an
 archive with its `.git` directory) names a `core.fsmonitor` hook cannot make an
 index-reading command (`ls-files`, `check-ignore`, `diff`, `status`) execute it.
+The same constructor pins `-c log.showSignature=false`, so a signed commit
+never runs the configured `gpg.program` (`git log` and `git show` would run it
+in `scan-history`, `init`, `refresh` and `doctor`). It also keeps Git off the
+network (`GIT_NO_LAZY_FETCH=1`, and an empty `GIT_ALLOW_PROTOCOL` for a Git
+that does not know the first): a repository that calls itself a partial clone
+(`extensions.partialClone`) would otherwise make Git fetch a missing object
+from the remote in `.git/config`, with its `core.sshCommand`. A missing object
+is an error, so `scan-history` over a real partial clone (`git clone
+--filter=...`) needs the objects fetched first
+(`docs/cli/scan-history.md`). Only the served code feed fetches, through
+`network_git()`, from the remote its caller names.
 Patch-rendering `git diff` calls also pass `--no-ext-diff` and `--no-textconv`,
 so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history` and `brief` over a hostile fixture.
+`scan-history`, `doctor` and `brief` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`
@@ -644,6 +660,140 @@ this shape. The change is extractor precision, not a record-shape change, so
 `tests/integration/open_receiver_calls.rs` and the `open_receiver_*` unit tests
 in `src/languages/cross_file.rs`.
 
+### A `resolved` call names its callee's owner (#667, #656)
+
+A shared name is not a shared identity. The extractor records what the path that
+names a callee, or types its receiver, refers to where it is written (the module's own items, its
+imports, the enclosing blocks' imports), and the resolver compares that with the
+type whose `impl` block holds the candidate:
+
+- **Same-named types.** `Config::default()`, `self.m()` and `x.m()` on an `x:
+  Config` never bind a method of another module's `Config`. When the named type has no such method in the graph
+  (a `#[derive(Default)]`), the call is `unresolved`.
+- **Trait-impl methods.** `impl Trait for T` is a certain callee only when `T` is
+  a proven local type and the receiver reaches it without a dereference.
+  Otherwise the edge is `ambiguous`: on an external type (`impl Sealed for
+  String`) or an alias, the type's own method wins; behind a reference, an
+  `impl Trait for &mut T` is found first.
+- **Local bindings.** A bare call of a parameter, `let`, closure parameter or
+  pattern binding is `unresolved`, because its callee is a value and never a
+  graph symbol. The same holds inside a macro's arguments
+  (`assert_eq!(walk(), 2)`). Rust's lexical scopes apply, so a call
+  before or outside the binding keeps its edge.
+- **Imports.** An import names the callee of a bare call: `use a::f as g; g()`
+  binds `a::f`, also through a re-export (`pub use a::f as g`), a `std` import binds nothing in the graph, and a path into a
+  crate that the repository does not hold is at most `ambiguous`.
+- **Star re-exports.** When the imported module does not hold the name itself,
+  its `pub use m::*` items are followed, through any number of globs, to the
+  module that does (issue #719); a glob of an imported module (`use m as n;
+  pub use n::*`) opens the module it names. A private import does not pass through a glob
+  from outside its module. When no followed module holds the name (an outside
+  crate, a macro), a same-named function elsewhere is at most `ambiguous`.
+
+Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
+rust-analyzer judged its call site; before = trunk `481faa9`):
+
+| Repository | `resolved` correct / judged, before | after | true calls with any edge |
+| --- | --- | --- | --- |
+| regex `fde4946` | 2709 / 2731 | 3065 / 3065 | 81.3%, unchanged |
+| http `e8e7ef1` | 365 / 368 | 388 / 388 | 71.8%, unchanged |
+| bytes `67edc2b` | 284 / 286 | 285 / 285 | 64.9%, unchanged |
+| clap `275db34e` | 1289 / 1291 | 1296 / 1297 | 69.4%, unchanged |
+| ripgrep `3e85c6c` | 1456 / 1463 | 1458 / 1458 | 76.3%, unchanged |
+| serde_json `fb0e084` | 389 / 392 | 384 / 386 | 66.9%, unchanged |
+| semver `9e60e4c` | 131 / 131 | 131 / 131 | 87.8%, unchanged |
+| aho-corasick `6c0abf5` | 299 / 302 | 312 / 315 | 80.0%, unchanged |
+
+The first four are the issue's repositories; the fix was developed against
+their errors, and the errors in the other four drove two later rules, so none of
+the eight is an unseen sample. Of the 6 edges still judged wrong, 3 (clap,
+serde_json) sit in `#[cfg]` branches that rust-analyzer did not analyze, and 3
+(aho-corasick) are calls through a generic bound with one in-crate implementor,
+which #267 labels `resolved` by design.
+
+Honest limits: a type that only a glob import brings into scope is identified by
+its name when that name is unique in the crate, else not at all; an unknown crate
+name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
+own library, because the facts do not hold package names; macro-expanded bindings
+are invisible; the facts do not hold a function's visibility, so a private
+function behind a glob counts as re-exported, and an edition 2015 glob path that
+starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
+facts did, so `CACHE_SCHEMA_VERSION` went to 38, and to 40 for #719. A re-scan re-labels every edge.
+Tests: `tests/integration/call_callee_identity.rs`.
+
+### Calls inside macro arguments are call sites (#709)
+
+Tree-sitter leaves a macro's arguments as a token tree, so a call there used to
+reach the graph only through the same-file textual pass: no `resolution`, no
+callee in another file, and no edge at all when the same body also called a local
+binding of that name (`assert!(self.walk()); let walk = || false; walk();`).
+
+The extractor now reads each call from the tokens and records the same call fact as
+for a call outside a macro: `name(…)`, `path::name(…)`, `self.name(…)`,
+`receiver.name(…)`, each with an optional turbofish, at any nesting. The resolver
+therefore labels these edges `resolved`, `ambiguous` or `unresolved` by the rules
+above, across files, and a `resolved` edge cites the call's own span. Names that
+the macro's tokens bind (closure parameters, `let`, `if let`, `for`, match arms,
+`select!` branches, `matches!` guards, a declared `fn`) are local bindings in their
+own scope, so a call of one is `unresolved`. Attributes, macro names, constructors
+and mentions without an argument list are not calls.
+The body of an item that the macro's tokens declare is skipped: its calls are not the
+enclosing function's.
+
+Measured on eight crates from crates.io (2026-12-23; before = trunk `86fd0ac`),
+over calls whose caller and callee rust-analyzer 1.95.0 judged:
+
+| Crate | `resolved` edges, before → after | confirmed by rust-analyzer | true calls with any edge |
+| --- | --- | --- | --- |
+| regex-automata 0.4.19 | 1723 → 1839 | 1723 → 1825 | 3838 → 3913 of 4524 |
+| clap_builder 4.6.0 | 828 → 958 | 820 → 863 | 1613 → 1641 of 1817 |
+| h2 0.4.21 | 535 → 599 | 535 → 599 | 1585 → 1649 of 1780 |
+| indexmap 2.14.0 | 565 → 621 | 565 → 621 | 1033 → 1183 of 1240 |
+| http 1.4.0 | 347 → 385 | 347 → 385 | 580 → 626 of 793 |
+| aho-corasick 1.1.4 | 312 → 337 | 298 → 298 | 581 of 730, unchanged |
+| bytes 1.11.1 | 237 → 246 | 231 → 231 | 433 of 600, unchanged |
+| hyper 1.13.1 | 25 → 26 | 25 → 26 | 44 of 63, unchanged |
+
+The new `resolved` edges without confirmation are calls for which rust-analyzer's
+index holds no reference to that function on that line, right or wrong. Each was read
+by hand and none was wrong. No edge that was `resolved` before changed.
+
+Honest limits: a macro is not expanded, so calls in its body are invisible, and
+tokens that only look like a call (`name (…)` in a macro's own syntax) are read as
+one; a `use` or a typed `let` inside a macro's arguments is not read. A method call
+on a receiver of unproven type links every same-named method here too, so a
+repository whose tests assert on common method names gets more `ambiguous` edges:
+Egregore's own graph grew from 724k to 861k records, almost all of them. No record
+shape changed, so `SCHEMA_VERSION` is unchanged; the cached call facts did, so
+`CACHE_SCHEMA_VERSION` went to 42. Tests: `tests/integration/call_callee_identity.rs`.
+
+### A bare call means the caller's own module (#716)
+
+`now()` in module `a` is `a::now` when `a` defines that function, whatever other
+modules define. The extractor records the function's ID on the call
+(`own_functions`), the edge is `resolved`, and no other definition gets an edge.
+The name stays with the rules above when something nearer or a `cfg` can bind it:
+a local binding, an item or import of an enclosing block (also around a nested
+function), a glob import in a block, or a module-level import of the same name.
+A module-level glob import does not compete, because a module's own item shadows
+it. `#[cfg]` alternatives of the function are `ambiguous` among themselves.
+
+When one file defines the name in several places, the edge goes to the caller's
+own function, not to the last definition in the file.
+
+Measured against rust-analyzer 1.95.0 on ripgrep, serde_json, regex and clap
+(2026-12-24; before = trunk `e182526`, with #709): `resolved` edges between judged
+functions went from 7294 to 7952, and rust-analyzer confirms all 658 new ones. The
+14 it does not confirm are the same before and after. No true call lost its edge.
+On this repository `ambiguous` edges fell from 677,792 to 369,338, records from
+874,942 to 579,737 and the graph file from 710 MB to 494 MB.
+
+Honest limits: a function that a macro generates is not in the graph, so its
+callers keep the old fan-out. A function under a `#[cfg]` is `resolved` even when a
+glob import supplies the name in the other configuration. No record shape
+changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
+Tests: `tests/integration/call_callee_identity.rs`.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue
@@ -657,8 +807,8 @@ prev-sibling attribute walk with Tree-sitter node walking (never regex),
 route-registration macro in the closed set (`routes![handler_a, handler_b]`,
 the Rocket/autumn shape) emits one new `REGISTERS_ROUTE` edge from the Symbol
 owning the invocation to each registered handler `Symbol`: the bare handler
-identifiers are pulled from the macro's token tree (all other macro token trees
-stay unwalked) and resolved repo-wide through the CALLS `DefinitionIndex`
+identifiers are pulled from the macro's token tree (other macros'
+token trees are read for calls only, #709) and resolved repo-wide through the CALLS `DefinitionIndex`
 (free-function pool + #440 crate-root confinement), bound ONLY on a UNIQUE
 resolution — 0 or ≥2 candidates mint NOTHING (no edge, no diagnostic), the
 no-wrong-edge doctrine. `REGISTERS_ROUTE` is code-graph topology (excluded from
@@ -860,7 +1010,9 @@ over a `scan-history` store; the flipped lanes (`deps`, `transitive-callers`, `t
 `subsystem`, `symbol`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers`) expose
 `--all-history` (union) / `--at-head` (force head), mutually exclusive with each other and with
 `--at`/`--as-of` where offered (exit 1 `unsupported_combination`); `symbol` discloses the corpus
-per NDJSON row rather than on an envelope. History-analysis lanes are union by design. The full
+per NDJSON row rather than on an envelope. History-analysis lanes are union by design. When a
+`scan-history` window leaves the stamped HEAD out, HEAD-anchored lanes read the newest indexed
+commit instead, unless the store also holds working-tree records (issue #616). The full
 contract is documented once in `docs/cli/corpus-modes.md`.
 
 History windows (issue #627, ADR 0016): `--max-commits` / `--commits-since` never make a stored
@@ -1154,8 +1306,9 @@ reads `agent_observation` for any agent claim whatever its evidence), the daemon
 `observations_for_symbol` / `criteria_for_task` verbs, and the MCP
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
 All three transports call the SAME derivation, so the RULE cannot drift; the one
-caveat is that CLI lanes derive over their corpus-filtered slice while the daemon
-has no corpus selector — same rule, potentially a different snapshot. Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
+cross-domain verbs have no corpus selector (`observations_for_symbol` reads the
+HEAD-anchored corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1404,7 +1557,7 @@ bare `use`) keyword prefix the extractor leaves on a re-export node's `name`
 (`pub use crate::internal::Widget`) is stripped before matching, so `crate::…` re-export sites
 are found (issue #449). Liveness follows the shared
 latest-write-wins `Liveness` gate so `--graph` and `--data-dir` agree on tombstoned/revived
-imports. This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
+imports. An import repeated in one file gives one row per site (issue #623, ADR 0019). This slice has no `--at`/`--as-of`. BREAKING CHANGE (issue #427): over a
 `scan-history` graph the lane now defaults to the HEAD-anchored corpus (imports current at each
 repository's stamped HEAD), flipping the pre-#427 default that read the UNION of all commit
 snapshots (history replay never tombstones a later-removed import, so under the old default an
@@ -1756,6 +1909,30 @@ store snapshot as the records: one store copy and one engine open per answer
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
+### Daemon reads of a history store (#638)
+
+The daemon answers unpinned verbs from the head view of a `scan-history` store
+and never rebuilds every commit (ADR 0020). A plain `symbol_by_name` returns
+what `eg query symbol` returns: one row per live symbol at HEAD, then deleted
+symbols as `status: "deleted"` rows with the same `deletion` object.
+`params.all_history: true` returns one row per commit (the behavior before
+#638); it is refused with `as_of`. `file_defines` lists the file at HEAD (it
+answered nothing over a history store before), `observations_for_symbol` and
+`clone_classes` (and `eg query clones`, which used to count deleted bodies as
+live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
+`symbol_by_name` and `file_defines`. Verbs pinned to a commit or instant answer
+as before. `eg query symbol --daemon --format text` prints the deletion lines of
+the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
+
+`eg query symbol` and `eg query file` with `--daemon` pass `--all-history` on
+and refuse contradicting corpus flags with `unsupported_combination`, as without
+`--daemon` (#712; they used to drop the flags and answer at HEAD). For this,
+`file_defines` takes `params.all_history` too. Unpinned rows carry the local
+lane's `corpus_*` fields. Both verbs report `page.total_matches` and
+`page.applied_limit`, and an answer that the daemon's row limit cut says so
+(`result_complete: false` per row, `daemon_row_limit` on stderr). See
+`docs/cli/corpus-modes.md`.
+
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
 `eg query symbols <PATTERN>` used to list every commit version of every
@@ -1950,7 +2127,7 @@ with `--no-index`; a failed auto-build prints a one-line stderr warning and neve
 fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic `.idx.tmp`
 + rename, deterministic bytes) and refuses (exit 2) any graph a cold load would
 reject. A query path never writes it; `eg init`/`eg refresh` build none. Migrated lanes (`deps`, `context`/`symbol`, `at`/`locate`, `file`,
-`who-imports`, `transitive-callers`, `transitive-callees`, `tests`) take the fast path only for the plain current-state, unscoped
+`who-imports`, `transitive-callers`, `transitive-callees`, `tests`, `change-impact`) take the fast path only for the plain current-state, unscoped
 invocation; `--repo`/`--at`/`--as-of`/`--repo-path` and every other `--graph`
 lane stay on the cold full-file scan. Composing with #457 (which made
 `deps`/`who-imports` HEAD-anchor by default over a history store), the index
@@ -2200,6 +2377,12 @@ Works over `--graph` and `--data-dir`, honors `--repo` scoping with per-reposito
 cross-repo bleed), and rejects `--limit` outside 1..=500 (`invalid_limit`, exit 1). Read-only,
 deterministic, `--format text` view available. See `docs/cli/recency.md`.
 
+A window (`--max-commits` / `--commits-since`) is never silent (#628): every answer read
+through one carries `history_window` (a lane that reads only the commits it names ignores the flag), and one that left commits out reads `corpus_mode: windowed_union`. A
+commit whose parent is not indexed is a bound, not a change: `recency` and `who` say
+`last_change_basis: at_or_before_window_start`, `lifeline` says `in_window_at_start`, and
+`origin` exits 2 with `introduced_before_history`. See `docs/cli/corpus-modes.md`.
+
 ### `eg query hotspots`
 
 `eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at
@@ -2220,7 +2403,8 @@ runs, `--format text` view available. See `docs/cli/hotspots.md`.
 `eg query panic-reach` joins the panic inventories (`unwrap-expect` #223 production sites,
 `risk-markers` #210 `panic!`/stub macros outside test code) with the public API surface (#213)
 through the call graph. Entry points are public functions (declared or re-exported) and `pub`
-methods of public types. Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
+methods of public types; a method's owner is the type its `impl` block names, resolved across
+modules, imports and re-exports by record ID, never by leaf name (#619). Each walks outbound `CALLS` edges (resolved only; `--include-ambiguous`
 widens and rows disclose `path_resolution`) up to `--max-depth` (default 6, max 32, 0 = own body).
 Rows carry the reachable site count, per-category counts, the nearest site and one witness chain
 (smallest `(parent, edge)` pointer per hop), plus `depth_capped` when counts are lower bounds. The
@@ -2251,7 +2435,8 @@ matches the resulting path against a closed catalog of `std` entry points, plus 
 `async_std` twins in `fs`, `net` and `process`. Kinds, in answer order: `process`, `network`,
 `fs_write`, `fs_read`, `env`, `clock`, `exit`; `--also KIND=PATH` adds a dependency's entry points
 (`matched_by: also`). One row is one (function, written callee) pair with `path_basis`
-(`full_path` / `file_import` / `super_glob`). A call whose import is missing or conflicting is
+(`full_path` / `file_import` / `super_glob`). An import whose path starts with another imported name
+is followed to its end. A call whose import is missing, or conflicting at any step, is
 counted in `unproven_call_count`, never guessed; a test-code call is counted in `test_row_count`
 unless `--include-tests`. `call_span` is present only on the function that holds the file's first
 call with that spelling, else `call_span_absent_reason`. `--from <name | record ID>` keeps what one
@@ -2261,6 +2446,24 @@ function reaches over resolved `CALLS` (shared walk with `panic-reach`), with ho
 `scope_not_found` / `no_match` (`--from` names nothing) / `no_effects`. Leads, never proof
 (`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
 dependencies are out of scope. See `docs/cli/effects.md`.
+
+### `eg query test-hazards`
+
+`eg query test-hazards` lists the Rust tests (functions with an `entry_point` of `test`) from which
+outbound resolved `CALLS` reach a hazardous call: `env_write`, `network`, `sleep`, `random`, `clock`,
+`env_read`, `process`. Calls come from the `effects` lane, test code included, plus a closed list of
+`std` sleeps and `tokio`, `async_std`, `chrono`, `rand`, `uuid` and `assert_cmd` entry points;
+`--also HAZARD=PATH` adds more (`matched_by: also`). Files and process exit are no hazard. `tests` has
+one entry per hazard with the nearest call, `hop`, `witness` and `source_count`; `sources` has one row
+per (function, API) with `test_count`. `--test` takes a record ID, a qualified name, or the name the
+harness prints (matched against the file for `tests/**`); an exact name wins. Order: tests by
+distinct hazards descending, nearest hop, path, position, name, ID; sources by `test_count` descending,
+hazard, path, position, name, API, ID. `--limit` cuts each list and `tests_truncated` /
+`sources_truncated` say so. `--max-depth` cuts are counted in `depth_capped_test_count`. HEAD-anchored
+over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` /
+`ambiguous_symbol` / bad `--repo`; 2 `no_tests` / `scope_not_found` / `no_match` (`--test` names
+nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls that a macro's expansion adds and what a
+child process does are out of scope. See `docs/cli/test-hazards.md`.
 
 ### `eg query advisories`
 
@@ -2702,7 +2905,7 @@ FAIL-CLOSED (`failed_evidence` > `dangling_evidence` > `ambiguous_versions` >
 so a passing link can never mask a failing or dangling one; every handle rides on
 the row in `closing_links` with its own closed-set `resolution` so the derivation
 is auditable rather than asserted. ORDERING: Egregore writes graph JSONL with
-lexicographically SORTED lines (`Graph::to_jsonl`, `eg export`), so over `--graph`
+lexicographically SORTED lines (`Graph::to_jsonl`; only `eg export` keeps the write order of one id), so over `--graph`
 the relative order of two writes of one id says NOTHING about which is current —
 this lane therefore never decides an outcome by position: when live versions of a
 closing record DISAGREE the link resolves `ambiguous_versions` and the criterion is
@@ -2837,7 +3040,8 @@ pull-only, per-named-repo — no polling, no webhooks. See
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
 (kept by a full-history `eg init` and by each catch-up) and ingesting only the
 lines the frontier lacks. The report's `history.status` is a stable code:
-`advanced`, `bootstrapped`, `current`, `no_history`, `diverged`,
+`advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
+(a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
 `skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
 caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
 A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
@@ -2867,6 +3071,15 @@ tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;
 `incremental::head_stale_tombstones`). History-only records and the
 `Repository` node are never retired; commit-pinned reads are unchanged.
+A repeated `eg init` tombstones the live working-tree records its scan no
+longer produces (`incremental::live_working_tree_ids` /
+`stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
+directory's file cache, so renamed code is never answered as live (#676).
+In the embedded store only a later current-state write supersedes a tombstone;
+a commit observation of the same ID does not, so replaying history after a
+deletion never revives a deleted edge, and a stored observation of a retired
+ID is not written again (#714). An eviction tombstone (`eg forget-repo`) hides
+commit observations too, so a later one of those still supersedes it.
 Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
 `tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
 
@@ -2882,7 +3095,9 @@ different content. Before this it re-versioned every node: the store grew by one
 version per node per refresh. An unchanged node's current version keeps the
 `valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
 current-tree rows read "recorded since first seen". A committer-date or agent-set
-`valid_time` is compared exactly. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
+`valid_time` is compared exactly. A project node's `transaction_time`, the instant
+of its import, is cleared too (#639), so importing an unchanged project file again
+adds no row. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
 `reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
 `docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
 `docs/cli/refresh.md`.
@@ -2901,6 +3116,13 @@ store). `eg ingest --adapter embedded` additionally prints the machine-readable
 write lease; strictly read-only audits read a throwaway snapshot copy. See
 `docs/cli/embedded-concurrency.md`.
 
+### Daemon start failures (#668)
+
+`eg daemon start` watches the `daemon run` process it spawns. If that process exits, the
+start fails at once (exit 1) with `daemon_start_failed` and the daemon's own error; if it
+is still running after 10 s without answering, the start fails with
+`daemon_start_timed_out` and leaves the process alone. See `docs/cli/daemon-start.md`.
+
 ### Daemon operational status (#61)
 
 Daemon operational status (issue #61): `eg daemon status` / `GET /v1/status`
@@ -2914,7 +3136,15 @@ counted at the single write-admission reject site so background job-path
 rejections count too), `timeout` (`query_timeout`), `auth` (`unauthorized`), and
 `schema_validation` (`unknown_schema_version`). The existing `pressure` block
 (#45) and scalar fields are unchanged; a status read is strictly read-only and
-never mutates jobs or counters. Every field is a count/age/timestamp/code — safe
+never mutates jobs or counters. Issue #639 adds `pressure.oldest_pending` (the
+admission time and age of the oldest pending write) and `write_stages` (count and
+last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
+`index_persist`). A write request waits for its result at most `wait_ms` (default
+25 s, below the client's own timeout): a write the worker has not started by then is
+given up as `429 queue_full` with nothing written, and one that runs answers
+`504 write_pending` and may still commit. A receipt is appended to a
+journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2). The daemon serves at most
+`write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
 to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
 operational triage. See `docs/cli/daemon-status.md` and
 `docs/schema/daemon-api.md`.
@@ -3226,6 +3456,8 @@ is HEAD-anchored by default over a `scan-history` store (`--all-history` /
 listed under `absent_targets`, never ranked with a fabricated zero; non-finite
 or negative scores are skipped and listed; every caller is tallied under the
 weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
+No `eg` command writes `SemanticDrift` records (issue #675): this lane and `eg query
+drift` answer only over an external producer's records, and both exit-2 messages say so.
 Rows are re-test prioritization leads, never proof of breakage. Read-only,
 byte-identical across runs and across `--graph`/`--data-dir`. See
 `docs/cli/drift-reach.md`.
@@ -3260,9 +3492,8 @@ abstract / all type symbols by `symbol_kind` (`trait`, `interface` abstract;
 ratio is integer per-mille rounded half up: no float reaches the wire. SDP
 violations list each `from -> to` file pair with `I(to) > I(from)`, gap
 descending. Test-role files and test-role nodes are left out unless
-`--include-tests`, and so is a file-level `IMPORTS` edge that only
-test-scoped `use crate::…` lines explain (`test_only_import_edges`; Codex
-P2 on #657). `--by distance|instability|fan-in|fan-out|sdp-violations`
+`--include-tests`, and so is a file-level `IMPORTS` edge whose
+`import_scope` is `test` (`test_only_import_edges`; issue #659). `--by distance|instability|fan-in|fan-out|sdp-violations`
 (instability ascending, the rest descending; isolated files last; ties on
 fan-in, then path, then record ID). HEAD-anchored by default over a
 `scan-history` store (head-view eligible, ADR 0015). Exit 0 answer, 1
@@ -3275,7 +3506,10 @@ twins are the near-clone pairs among live Rust functions/methods at each
 repository's newest indexed commit (the `hotspots` anchor; the token after
 the first `fn`, the twin's own name, is masked), and every co-live commit
 (both twins present, at least one parent where both were present) sorts body
-changes by the `hotspots` edit rule into co-edits and lone edits. Lone edits
+changes, judged against those co-live parents only, into co-edits and lone
+edits. A fix merged in from a line without the other twin is a lone edit at
+the merge, with `merged_in` {`parent_commit`, `introduced_by_commit`} (#648).
+Lone edits
 carry similarity before/after and `twin_split` (parent bodies identical apart
 from the names). Only pairs with a lone edit are listed; identical pairs at
 HEAD are counted in `exact_pairs_excluded`, all-co-edit pairs in

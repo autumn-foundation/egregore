@@ -236,7 +236,7 @@ fn print_deprecated_symbols_json(
         corpus_mode_source,
         corpus_disclaimer,
     };
-    let output = serde_json::to_string(&response)
+    let output = history_window::to_json(&response)
         .context("failed to serialize deprecated-symbol inventory")?;
     println!("{output}");
     Ok(())

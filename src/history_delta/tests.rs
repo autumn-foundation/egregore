@@ -903,14 +903,18 @@ fn mixed_random_graph(next: &mut impl FnMut(usize) -> usize) -> Vec<GraphRecord>
     let t = temporal("other-sha", None, 59);
     records.push(symbol("spoof", &placeholder, &t));
     records.push(tombstone("sym:gone"));
-    records.push(GraphRecord::node(
+    let mut task = GraphRecord::node(
         "project:v1:task".to_owned(),
         NodeKind::Task,
         None,
         None,
         None,
         "task".to_owned(),
-    ));
+    );
+    if let GraphRecord::Node { schema_version, .. } = &mut task {
+        *schema_version = crate::ir::PROJECT_SCHEMA_VERSION;
+    }
+    records.push(task);
     records.push(repo_contains_commit(REPO, "unstamped"));
     // Shuffle so origins and copies interleave in every order.
     for index in (1..records.len()).rev() {
@@ -1778,4 +1782,196 @@ fn repositories_sharing_commit_shas_resume_in_memory() {
         planner.resume_state("repo:upstream", "shared-c2"),
         ResumeStatePlan::NeedsOwners
     ));
+}
+
+/// The stub read from `line` and the stub of the record it decodes to.
+fn both_stubs(line: &str) -> (Option<ChainStub>, ChainStub) {
+    let mut shas = SharedShas::default();
+    let record = GraphRecord::from_json_str(line).expect("a record line");
+    (
+        stub::stub_from_line(line, &mut shas),
+        ChainStub::of(&record, &mut shas),
+    )
+}
+
+/// One stamped record of every node kind and edge label, plus tombstones,
+/// domains spelled each way, and text that needs JSON escapes.
+fn one_record_of_each_kind() -> Vec<GraphRecord> {
+    let t = temporal("sha-\"1\"\\é\n", Some("parent\t0"), 1);
+    let mut records = vec![tombstone("sym:gone"), tombstone("codegraph:v9:\"x\"")];
+    for kind in NodeKind::ALL {
+        for domain in [None, Some("codegraph"), Some("code_graph")] {
+            let mut node = GraphRecord::node(
+                format!("codegraph:v1:{kind:?}\"\u{1f600}\\"),
+                kind,
+                Some("src/lib.rs".to_owned()),
+                None,
+                Some("name".to_owned()),
+                "say \"hi\"\n\"history_delta\":{}".to_owned(),
+            )
+            .with_temporal(t.clone());
+            if let GraphRecord::Node { domain: slot, .. } = &mut node {
+                *slot = domain.map(str::to_owned);
+            }
+            records.push(node.clone().with_history_delta(marker(None, &[])));
+            records.push(node.with_history_delta(marker(Some("b\"ase"), &["x", "y\\z"])));
+        }
+    }
+    for label in EdgeLabel::ALL {
+        let edge = GraphRecord::edge(
+            label,
+            "codegraph:v1:from\"".to_owned(),
+            "codegraph:v1:to\\".to_owned(),
+            Some("1.0".to_owned()),
+            "edge".to_owned(),
+        );
+        records.push(edge.clone());
+        records.push(edge.with_temporal(t.clone()));
+    }
+    records
+}
+
+#[test]
+fn a_stub_read_from_a_line_equals_the_stub_of_its_record() {
+    let mut records = one_record_of_each_kind();
+    let mut next = lcg(0x0652);
+    for _ in 0..50 {
+        records.extend(mixed_random_graph(&mut next));
+    }
+    for record in &records {
+        let line = serde_json::to_string(record).expect("serialize");
+        let (light, full) = both_stubs(&line);
+        assert_eq!(light, Some(full), "{line}");
+    }
+}
+
+#[test]
+fn a_planner_fed_lines_plans_what_a_planner_fed_records_plans() {
+    let mut next = lcg(0x0653);
+    for round in 0..100 {
+        let records = mixed_random_graph(&mut next);
+        let mut by_line = HistoryReadPlanner::default();
+        for (index, record) in records.iter().enumerate() {
+            let mut line = serde_json::to_string(record).expect("serialize");
+            if index % 5 == 0 {
+                // A foreign writer may put the tag last: that line takes the
+                // full decoding.
+                let rest = line.strip_prefix('{').expect("an object");
+                let (tag, rest) = rest.split_once(',').expect("fields");
+                line = format!("{{{},{tag}}}", rest.strip_suffix('}').expect("an object"));
+            }
+            by_line.push_line(&line, index + 1).expect("a record line");
+        }
+        let mut by_record = HistoryReadPlanner::default();
+        for record in &records {
+            by_record.push(record);
+        }
+        assert_eq!(by_line.stubs, by_record.stubs, "round {round}");
+    }
+}
+
+#[test]
+fn a_line_the_stub_cannot_vouch_for_gives_the_full_decodings_error() {
+    let t = temporal("c0", None, 0);
+    let node = serde_json::to_string(&symbol("a", "v1", &t)).expect("serialize");
+    let edge = serde_json::to_string(&calls("a", "b", &t)).expect("serialize");
+    let grave = serde_json::to_string(&tombstone("sym:a")).expect("serialize");
+    let version = format!("\"schema_version\":{}", crate::ir::SCHEMA_VERSION);
+    let bad = [
+        "{".to_owned(),
+        "[]".to_owned(),
+        "{}".to_owned(),
+        format!("{node}x"),
+        node[..node.len() - 1].to_owned(),
+        node.replace(&version, "\"schema_version\":4000000"),
+        edge.replace(&version, "\"schema_version\":4000000"),
+        grave.replace("\"schema_version\":1", "\"schema_version\":4000000"),
+        node.replace(&version, "\"schema_version\":\"1\""),
+        node.replace("\"kind\":\"Symbol\"", "\"kind\":\"Sigil\""),
+        node.replace("\"id\":", "\"ident\":"),
+        node.replace("\"git_commit\":\"c0\"", "\"git_commit\":7"),
+        node.replace("\"valid_time\":", "\"valid_tide\":"),
+        edge.replace("\"label\":\"CALLS\"", "\"label\":\"HUMS\""),
+        edge.replace("\"target\":", "\"tarmac\":"),
+        node.replace("{\"record_type\":\"node\"", "{\"record_type\":\"blob\""),
+        format!(
+            "{},\"record_type\":\"node\"}}",
+            node.strip_suffix('}').expect("an object")
+        ),
+        format!(
+            "{},\"id\":\"b\"}}",
+            node.strip_suffix('}').expect("an object")
+        ),
+    ];
+    for line in &bad {
+        assert!(line != &node && line != &edge && line != &grave, "{line}");
+        let expected = crate::adapters::record_from_jsonl_line(line, 7).expect_err(line);
+        let actual = HistoryReadPlanner::default()
+            .push_line(line, 7)
+            .expect_err(line);
+        assert_eq!(actual.to_string(), expected.to_string(), "{line}");
+    }
+}
+
+/// [`StoreHistory::rebuild`] of some records is the matching subsequence of
+/// the full rebuild, under every view, with a plain scan and an unrelated
+/// record written between two replays (issue #638).
+#[test]
+fn a_partial_store_rebuild_is_a_subsequence_of_the_full_one() {
+    let mut next = lcg(0x0638);
+    for round in 0..200 {
+        let commits = history(REPO, &random_trees(&mut next));
+        let mut encoder = DeltaEncoder::new();
+        let split = next(commits.len() + 1);
+        let mut stored = Vec::new();
+        for (index, commit) in commits.iter().enumerate() {
+            if index == split {
+                for id in ["sym:a", "project:v1:task"] {
+                    stored.push(GraphRecord::node(
+                        id.to_owned(),
+                        NodeKind::Symbol,
+                        None,
+                        None,
+                        Some("a".to_owned()),
+                        "unstamped".to_owned(),
+                    ));
+                }
+            }
+            stored.extend(encoder.encode_commit(&commit.sha, commit.records.clone()));
+        }
+        let (mut records, edges): (Vec<GraphRecord>, Vec<GraphRecord>) = stored
+            .into_iter()
+            .partition(|record| !matches!(record, GraphRecord::Edge { .. }));
+        records.extend(edges);
+
+        let plan = StoreHistory::of(&records).expect("a delta-encoded history");
+        let views = [
+            HistoryView::EveryCommit,
+            HistoryView::Head,
+            HistoryView::Window(HistoryWindow {
+                commits: CommitFilter::Pinned(vec![commits[next(commits.len())].sha.clone()]),
+                classes: None,
+            }),
+        ];
+        for view in &views {
+            let full = materialize_in_store_order_with(records.clone(), view);
+            assert_eq!(plan.rebuild(&records, view, |_| true), full);
+            let is_v1 = |record: &GraphRecord| matches!(record, GraphRecord::Node { summary, .. } if summary.contains("v1"));
+            let is_a = |record: &GraphRecord| record.id() == "sym:a";
+            let is_edge = |record: &GraphRecord| matches!(record, GraphRecord::Edge { .. });
+            let filters: [&dyn Fn(&GraphRecord) -> bool; 3] = [&is_v1, &is_a, &is_edge];
+            for (filter, wanted) in filters.iter().enumerate() {
+                let want: Vec<GraphRecord> = full
+                    .iter()
+                    .filter(|record| wanted(record))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    plan.rebuild(&records, view, wanted),
+                    want,
+                    "round {round}, filter {filter}, {view:?}"
+                );
+            }
+        }
+    }
 }

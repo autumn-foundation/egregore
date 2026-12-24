@@ -52,11 +52,10 @@ a pinned transaction time (`2026-01-01T00:00:00Z`).
   The ratio shows how lookup cost grows with store size, not answer size.
 - Setup also builds the sidecar index (`eg index`) for each store, untimed.
   Without an index a lookup is a linear scan of the whole store.
-- A plain deterministic scan produces no `SemanticDrift` nodes (drift is an
-  embeddings-over-history product), so the benchmark appends deterministic
-  synthetic drift nodes per copy (25 per repo; strictly descending scores, so
-  the ranked answer is byte-stable) to give `query drift` a stable answer to
-  time. They are fixture-only and clearly labeled as synthetic.
+- No `eg` command writes `SemanticDrift` nodes (issue #675), so the benchmark
+  appends deterministic synthetic drift nodes per copy (25 per repo; strictly
+  descending scores, so the ranked answer is byte-stable) to give `query drift`
+  a stable answer to time. They are fixture-only and clearly labeled as synthetic.
 - The benchmark records the actual 1x/10x `record_count` in every report
   (reference: ~10,344 1x), so corpus size stays auditable even as the
   extractor evolves. The gate does **not** assert on the count — only on

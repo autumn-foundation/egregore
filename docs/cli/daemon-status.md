@@ -26,7 +26,7 @@ daemon state, so it is safe to poll as often as you like.
 
 The status payload keeps every pre-existing field (`jobs`, `agents`,
 `idempotency_store_size`, `pressure`, plus `api_version`/`status`/`data_dir`) and
-adds three operational blocks. The full JSON shape is the contract in
+adds the operational blocks below. The full JSON shape is the contract in
 [`docs/schema/daemon-api.md`](../schema/daemon-api.md) § 8.
 
 ### `jobs_by_state`
@@ -80,10 +80,20 @@ daemon is shedding load — back off and retry using the pressure block's
 `retry_after_ms` guidance. Rising `auth` points at a misconfigured client token.
 Rising `schema_validation` points at a producer/daemon version skew.
 
+### `write_stages`
+
+Where the time of a write goes, since the daemon started (issue #639):
+`queue_wait`, `validate`, `receipt`, `ingest` and `index_persist`, each with
+`count`, `last_ms`, `max_ms` and `total_ms`. When writes are slow, the stage
+with the largest `total_ms` is the one to look at. A large `queue_wait` alone
+means that many writers share the queue, not that one write is slow.
+`eg daemon status` prints one line per stage that has run.
+
 ## Interpreting pressure + retry guidance
 
 The `pressure` block (issue #45) reports write-admission state
-(`idle`/`busy`/`saturated`), the bounded queue depth/capacity, rejection totals,
+(`idle`/`busy`/`saturated`), the bounded queue depth/capacity, the age of the
+oldest pending write (`oldest_pending`), rejection totals,
 and, while `saturated`, a `retry_after_ms`. A `queue_full` (429) error envelope
 always carries `retry_after_ms` regardless of the current state. Treat
 `retry_after_ms` as the minimum backoff before re-submitting a shed write. See

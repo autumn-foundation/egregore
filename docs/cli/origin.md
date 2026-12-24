@@ -76,7 +76,7 @@ history only: project records are store-level import state and match as-is.
 | ---- | ------- |
 | 0 | origin traced (possibly with empty project sections) |
 | 1 | ambiguous symbol name, ambiguous commit prefix, malformed `--as-of` |
-| 2 | `no_match` (unknown symbol, or not present as of the pin), `no_history` (symbol without commit-linked history), `missing_commit` |
+| 2 | `no_match` (unknown symbol, or not present as of the pin), `no_history` (symbol without commit-linked history), `introduced_before_history` (the symbol is already present at a commit whose parent is outside the indexed history, as at the start of a `--max-commits` window; `introduced_at_or_before_commit` names it), `missing_commit` |
 
 ## Boundaries
 

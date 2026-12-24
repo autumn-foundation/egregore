@@ -148,7 +148,7 @@ pub(crate) fn query_dep_usage_cmd(
             "ok": false,
             "error": { "code": "no_match", "handle": path },
         });
-        println!("{}", serde_json::to_string(&envelope)?);
+        println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);
     }
 
@@ -172,7 +172,7 @@ pub(crate) fn query_dep_usage_cmd(
         OutputFormat::Json => {
             println!(
                 "{}",
-                serde_json::to_string(&header).context("failed to serialize dep-usage header")?
+                history_window::to_json(&header).context("failed to serialize dep-usage header")?
             );
             for row in &rows_json {
                 println!(

@@ -9,7 +9,10 @@
 //! the served code feed do (ADR 0008 / ADR 0009):
 //!
 //! 1. Read the store's tip for this repository. No tip: the store was built
-//!    without history, and nothing is replayed (`no_history`).
+//!    without history, and nothing is replayed (`no_history`). Unless it
+//!    holds a bounded replay (a `HistoryReplayWindow`), which records no tip
+//!    and is never extended: `current` while a window reaches `HEAD`, else
+//!    `bounded_history` with the command that adds the new commits.
 //! 2. Tip equals `HEAD`: nothing to do (`current`).
 //! 3. Resume from the frontier kept beside the store
 //!    (`<data-dir>/history-frontier.jsonl`, written by `eg init` and by every
@@ -39,7 +42,7 @@ use serde::Serialize;
 
 use crate::adapters::EmbeddedAletheiaSink;
 use crate::history::{HistoryWalk, InMemoryResumeReason, StreamedResume};
-use crate::ir::{GraphRecord, SourceSnapshotPayload};
+use crate::ir::{GraphRecord, HistoryReplayWindowPayload, SourceSnapshotPayload};
 
 /// File name of the history frontier kept in the data directory.
 pub(crate) const HISTORY_FRONTIER_FILE: &str = "history-frontier.jsonl";
@@ -51,7 +54,10 @@ pub(crate) const HISTORY_NOT_REQUESTED: &str = "not_requested";
 pub(crate) const HISTORY_HEAD_UNCHANGED: &str = "head_unchanged";
 /// The store holds no history for this repository.
 pub(crate) const HISTORY_NONE: &str = "no_history";
-/// The store's history tip already is `HEAD`.
+/// The store holds only a bounded history (`--max-commits`, `--since`,
+/// `--from`/`--to`) that does not reach `HEAD`; nothing was replayed.
+pub(crate) const HISTORY_BOUNDED: &str = "bounded_history";
+/// The newest commit of the store's history already is `HEAD`.
 pub(crate) const HISTORY_CURRENT: &str = "current";
 /// New commits were replayed from the frontier and ingested.
 pub(crate) const HISTORY_ADVANCED: &str = "advanced";
@@ -166,6 +172,33 @@ fn replay_full_history(
     Ok(replay.commits)
 }
 
+/// The stored tip and the `HEAD` a catch-up replays between, or the report
+/// that answers without a replay.
+fn commits_to_replay(
+    stored_tip: Option<String>,
+    windows: &[HistoryReplayWindowPayload],
+    head: Option<String>,
+) -> std::result::Result<(String, String), HistoryCatchUpReport> {
+    let Some(stored_tip) = stored_tip else {
+        return Err(windowed_history_report(windows, head.as_deref()));
+    };
+    let Some(head) = head else {
+        return Err(HistoryCatchUpReport::status(
+            HISTORY_NONE,
+            Some(stored_tip),
+            Some("the repository has no HEAD commit".to_owned()),
+        ));
+    };
+    if head == stored_tip {
+        return Err(HistoryCatchUpReport::status(
+            HISTORY_CURRENT,
+            Some(stored_tip),
+            None,
+        ));
+    }
+    Ok((stored_tip, head))
+}
+
 fn try_catch_up(
     repo_path: &Path,
     data_dir: &Path,
@@ -186,23 +219,11 @@ fn try_catch_up(
     let identity = crate::identity::compute_repository_identity(repo_path, repo_id_override);
     let (repository_id, _) = crate::repository_record_from_identity(&identity);
 
-    let Some(stored_tip) = stored_tip_sha(data_dir, &repository_id)? else {
-        return Ok(HistoryCatchUpReport::status(HISTORY_NONE, None, None));
+    let (stored_tip, windows) = stored_history(data_dir, &repository_id)?;
+    let (stored_tip, head) = match commits_to_replay(stored_tip, &windows, head_sha(repo_path)) {
+        Ok(range) => range,
+        Err(report) => return Ok(report),
     };
-    let Some(head) = head_sha(repo_path) else {
-        return Ok(HistoryCatchUpReport::status(
-            HISTORY_NONE,
-            Some(stored_tip),
-            Some("the repository has no HEAD commit".to_owned()),
-        ));
-    };
-    if head == stored_tip {
-        return Ok(HistoryCatchUpReport::status(
-            HISTORY_CURRENT,
-            Some(stored_tip),
-            None,
-        ));
-    }
 
     let frontier = data_dir.join(HISTORY_FRONTIER_FILE);
     let next = tempfile::NamedTempFile::new_in(data_dir)
@@ -417,18 +438,69 @@ fn resume_in_memory(
     Ok(Ok(processed))
 }
 
-/// The tip SHA the store records for `repository_id`, read by stable ID.
-fn stored_tip_sha(data_dir: &Path, repository_id: &str) -> Result<Option<String>> {
+/// The report for a store with no full-history tip. `windows` are the bounded
+/// replays it holds, oldest write first.
+fn windowed_history_report(
+    windows: &[HistoryReplayWindowPayload],
+    head: Option<&str>,
+) -> HistoryCatchUpReport {
+    let Some(newest) = windows.last() else {
+        return HistoryCatchUpReport::status(HISTORY_NONE, None, None);
+    };
+    if let Some(head) = head
+        && windows
+            .iter()
+            .any(|window| window.newest_commit_sha == head)
+    {
+        return HistoryCatchUpReport::status(HISTORY_CURRENT, Some(head.to_owned()), None);
+    }
+    let flags = window_flags(newest);
+    HistoryCatchUpReport::status(
+        HISTORY_BOUNDED,
+        Some(newest.newest_commit_sha.clone()),
+        Some(format!(
+            "this store holds a bounded history, which a refresh does not extend; to add the new commits, run `eg init{flags}` again with this repository and data directory"
+        )),
+    )
+}
+
+/// The `eg init` flags that replay `window` again up to the current `HEAD`,
+/// each with a leading space. A range's `--to` is left out: repeating it
+/// would replay the same commits.
+fn window_flags(window: &HistoryReplayWindowPayload) -> String {
+    let max_commits = window.max_commits.map(|n| format!(" --max-commits {n}"));
+    let since = window.since_instant.as_ref();
+    let from = window.from_rev.as_ref();
+    max_commits
+        .or_else(|| since.map(|instant| format!(" --since {instant}")))
+        .or_else(|| from.map(|rev| format!(" --from {rev}")))
+        .unwrap_or_default()
+}
+
+/// What the store records of the history replayed for `repository_id`: the
+/// tip SHA of a full replay, read by stable ID, and only when there is none,
+/// the windows of the bounded ones.
+fn stored_history(
+    data_dir: &Path,
+    repository_id: &str,
+) -> Result<(Option<String>, Vec<HistoryReplayWindowPayload>)> {
     let sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
     let tip = sink
         .read_back(&crate::history::history_replay_tip_id(repository_id))
         .map_err(|error| anyhow::anyhow!("failed to read the history tip: {error}"))?;
-    Ok(tip
+    let tip = tip
         .as_ref()
         .and_then(GraphRecord::history_replay_tip)
         .filter(|tip| tip.repository_id == repository_id)
-        .map(|tip| tip.tip_sha.clone()))
+        .map(|tip| tip.tip_sha.clone());
+    let windows = if tip.is_some() {
+        Vec::new()
+    } else {
+        sink.history_replay_windows(repository_id)
+            .map_err(|error| anyhow::anyhow!("failed to read the history windows: {error}"))?
+    };
+    Ok((tip, windows))
 }
 
 /// The tip SHA and walk of the frontier file, streamed: only the tip line is
@@ -531,6 +603,7 @@ fn ingest_history_delta(delta: &Path, data_dir: &Path) -> Result<usize> {
     let report = if scan.eligibility == ChunkedEligibility::Eligible {
         ingest_jsonl_chunked(
             delta,
+            scan.phases,
             &mut sink,
             crate::adapters::DanglingCitationPolicy::Quarantine,
             DEFAULT_INGEST_CHUNK_RECORDS,
@@ -615,6 +688,64 @@ mod tests {
         let failed = HistoryCatchUpReport::status(HISTORY_FAILED, None, Some("a\nb".to_owned()));
         assert!(failed.failed());
         assert_eq!(failed.message.as_deref(), Some("a b"));
+    }
+
+    #[test]
+    fn a_store_without_a_tip_reports_its_window() {
+        let window = |newest: &str| HistoryReplayWindowPayload {
+            window: "count".to_owned(),
+            selected_commit_count: 2,
+            max_commits: Some(2),
+            since_instant: None,
+            from_rev: None,
+            to_rev: None,
+            from_sha: None,
+            to_sha: None,
+            oldest_commit_sha: "a".to_owned(),
+            newest_commit_sha: newest.to_owned(),
+            first_parent: false,
+        };
+        assert_eq!(windowed_history_report(&[], Some("h")).status, HISTORY_NONE);
+        let behind = windowed_history_report(&[window("b"), window("c")], Some("h"));
+        assert_eq!(behind.status, HISTORY_BOUNDED);
+        assert_eq!(behind.tip.as_deref(), Some("c"));
+        assert!(
+            behind
+                .message
+                .is_some_and(|m| m.contains("--max-commits 2"))
+        );
+        assert!(!windowed_history_report(&[window("b")], None).failed());
+        // Any window that reaches HEAD makes the history current.
+        let current = windowed_history_report(&[window("h"), window("c")], Some("h"));
+        assert_eq!(current.status, HISTORY_CURRENT);
+        assert_eq!(current.tip.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn the_remedy_repeats_the_window_up_to_head() {
+        let range = |from: Option<&str>| HistoryReplayWindowPayload {
+            window: "range".to_owned(),
+            selected_commit_count: 1,
+            max_commits: None,
+            since_instant: None,
+            from_rev: from.map(str::to_owned),
+            to_rev: Some("v2.0".to_owned()),
+            from_sha: None,
+            to_sha: Some("b".to_owned()),
+            oldest_commit_sha: "a".to_owned(),
+            newest_commit_sha: "b".to_owned(),
+            first_parent: false,
+        };
+        assert_eq!(window_flags(&range(Some("v1.0"))), " --from v1.0");
+        assert_eq!(window_flags(&range(None)), "");
+        let since = HistoryReplayWindowPayload {
+            window: "since".to_owned(),
+            since_instant: Some("2026-01-01T00:00:00Z".to_owned()),
+            to_rev: None,
+            to_sha: None,
+            ..range(None)
+        };
+        assert_eq!(window_flags(&since), " --since 2026-01-01T00:00:00Z");
     }
 
     #[test]

@@ -131,6 +131,16 @@ Egregore's own repository (1.08M records, 1.2 GB of JSONL, debug build, 15 GB
 container): the chunked ingest finished at an 8.8 GB peak, while the
 whole-batch ingest of the same records was OOM-killed at 13.6 GB.
 
+Within the nodes, and within the edges, records are written by ID, with the file
+order kept for one ID. One case differs (issue #713): when an ID has both
+commit-stamped versions and working-tree versions, as in the `eg export` of a
+store with Git history, a working-tree version that follows the commit versions
+in the file is written after every commit-stamped record of the graph, and one
+that precedes them before every one. A store reads its commits as blocks, so in
+plain ID order a restored store would take a commit for newer than the edit that
+replaced it. Such a graph takes up to one more pass per extra group, and goes to
+a daemon whole.
+
 The result is the same store and the same summary as a whole-batch ingest
 (pinned by `tests/integration/ingest_chunked.rs` and the unit tests in
 `src/adapters/chunked.rs`). Two kinds of graph keep the whole-batch path,
@@ -138,7 +148,8 @@ which stays correct for them:
 
 - a graph whose records are not in ID order within each record type (every
   `eg` writer emits canonical order, so this means a hand-edited or
-  concatenated file);
+  concatenated file), or one with a working-tree version between two commit
+  versions of one ID;
 - a graph that carries checked cross-domain evidence citations, because the
   dangling-citation check below resolves them against the entire batch.
 
@@ -158,9 +169,11 @@ records of its last ID.
 
 ### A graph that repeats a record ID
 
-A scan can hold two records under one ID: the same `use` in two functions of
-one file, or one module declared under two `cfg` gates. The scan of
-`autumn-foundation/littleguy` holds both. The daemon refuses a request that
+A graph scanned before issue #623 was fixed can hold two records under one ID:
+the same `use` in two functions of one file, or one module declared under two
+`cfg` gates. A current scan gives each its own ID ([ADR
+0019](../adr/0019-repeated-import-and-module-identity.md)); older graphs still
+ingest. The daemon refuses a request that
 holds one recovery key twice (HTTP 409 `idempotency_conflict`, "ingest
 payload has duplicate record IDs that are not idempotently recoverable").
 The recovery key is the ID of a node or a tombstone, the ID and commit of a
@@ -307,6 +320,11 @@ content really moves with each scan: the `Repository` node (source snapshot
 node keeps its stored version, and its `valid_time` stays the time it was
 first recorded. `eg refresh` takes the same path (see
 [`refresh.md`](refresh.md)).
+
+A project node's `transaction_time` is the instant of its import, so the
+convergence form clears it as well (issue #639). A file that holds several
+revisions of one task still writes them all again: each is compared with the
+current version, which is the last revision.
 
 Out of scope: incremental refresh from working-tree *edits* (issue #98) and
 daemon request-level idempotency keys (already in `src/daemon.rs`) are

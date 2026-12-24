@@ -62,25 +62,14 @@ test-role node (a `#[cfg(test)]` function or type inside a production file)
 is neither an edge source nor a counted type. A unit test that calls a module
 must not make that module look stable. `--include-tests` counts all of it.
 
-One edge needs recovery: the extractor mints a resolved file-level `IMPORTS`
-edge with the importing **File** as its source, so a `use` inside an inline
-`#[cfg(test)] mod tests` reaches the edge with the production file's role.
-The `Import` node keeps the scope: every scope that declares it (file,
-module, function) has an `IMPORTS` edge into it. A file-level `IMPORTS` edge
-from `F` into `G` is dropped, and counted in `test_only_import_edges`, when
-at least one test-scoped `use crate::…` line of `F` definitely names `G`'s
-module path (`src/a/b.rs` and `src/a/b/mod.rs` are `a::b`, `src/lib.rs` the
-root) and no production `use` line definitely **or possibly** does. Paths
-are reduced with the resolver's own `parse_import_segments` (visibility and
-`use` prefixes, group leaves, globs and ` as ` renames stripped). A
-production group or crate-root group that is a prefix of `G`'s module
-(`crate::{api::Store}`), or any production `super::` / `self::` path, may
-name `G` and keeps the edge. An import is test-scoped only when every scope
-that declares it is test code (one ID can stand for two `use` lines, issue
-#623). A test import that cannot be resolved this way, a target without a `src/`
-root, or a target under another crate root (`crate::` names the importer's
-own crate; two workspace crates can both hold `src/api.rs`) never drops an
-edge.
+A file-level `IMPORTS` edge has the importing **File** as its source, so it
+says itself which code wrote the `use` lines it stands for: `import_scope` is
+`production`, `test` or `both`
+([test-production-roles.md](test-production-roles.md#import-scope)). A `test`
+edge is dropped and counted in `test_only_import_edges`. An edge without the
+field always counts: either the graph predates issue #659 (re-scan to get the
+split), or a production `super::` / `self::` import in the file may name the
+same target.
 
 ## SDP violations
 
@@ -167,13 +156,9 @@ the terminal.
 - Abstractness reads `symbol_kind` only. Python abstract base classes and
   TypeScript `abstract class` are stored as `class` and count as concrete;
   a Rust file of generic functions over trait bounds counts as concrete.
-- The test-only `use` recovery matches `crate::` paths by module path only:
-  a test import written as `super::…` or as a crate-root group still counts,
-  and an out-of-line `#[cfg(test)] mod tests;` file counts unless the
-  extractor stamped it `test`.
-  It derives a target's module path from its filename, so a `#[path]`
-  override that renames a module can mislead it (issue #659 proposes
-  carrying the scope on the edge at extraction instead).
+- Test scope is `#[cfg(test)]` written exactly so: a `use` under
+  `#[cfg(all(test, …))]` counts as production. Relative `super::` / `self::`
+  imports mint no file-level `IMPORTS` edge at all.
 - Coupling sees only edges the extractors emit and resolve. Python,
   TypeScript and Go resolve fewer cross-file edges than Rust, so their files
   read more isolated. A wrongly resolved edge shows up as a coupling, and

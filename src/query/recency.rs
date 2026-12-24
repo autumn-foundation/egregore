@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::DateTime;
 
+use super::lifeline::{BodyStep, body_step};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
@@ -14,6 +15,10 @@ pub const RECENCY_DEFAULT_LIMIT: usize = 50;
 
 /// Maximum accepted `--limit` for `eg query recency`.
 pub const RECENCY_MAX_LIMIT: usize = 500;
+
+/// [`RecencyRow::last_change_basis`] of a symbol whose last change the
+/// indexed history cannot date.
+pub const RECENCY_BASIS_WINDOW_START: &str = "at_or_before_window_start";
 
 /// The newest indexed commit dormancy is measured against, for one repository
 /// scope.
@@ -54,11 +59,29 @@ pub struct RecencyRow {
     /// no span), rather than silently omitting it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub absent_span_reason: Option<String>,
-    /// The commit SHA at which the symbol last changed (introduced or modified).
-    pub last_change_commit: String,
-    /// The valid time of the last-change commit.
-    pub last_change_valid_time: String,
-    /// Dormancy in whole seconds: anchor valid time − last-change valid time.
+    /// The commit SHA at which the symbol last changed (introduced or
+    /// modified). Absent when the indexed history cannot tell (see
+    /// `last_change_basis`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_change_commit: Option<String>,
+    /// The valid time of the last-change commit. Absent with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_change_valid_time: Option<String>,
+    /// [`RECENCY_BASIS_WINDOW_START`] when the symbol was already present,
+    /// with no later change, at a commit whose parent is outside the indexed
+    /// history. Its last change is then only bounded, by the two
+    /// `last_change_at_or_before_*` fields, and its dormancy is a lower
+    /// bound. Absent when the last change is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_change_basis: Option<&'static str>,
+    /// The latest commit that can be the symbol's last change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_change_at_or_before_commit: Option<String>,
+    /// The valid time of `last_change_at_or_before_commit`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_change_at_or_before_valid_time: Option<String>,
+    /// Dormancy in whole seconds: anchor valid time − last-change valid time
+    /// (a lower bound when `last_change_basis` is present).
     pub dormancy_seconds: i64,
     /// Dormancy in whole days (`dormancy_seconds / 86_400`).
     pub dormancy_days: i64,
@@ -68,6 +91,18 @@ pub struct RecencyRow {
     /// Human-usable repository identity handle, when attributable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+}
+
+impl RecencyRow {
+    /// The commit the row's dormancy is measured from: the last change, or
+    /// the latest commit that can be it.
+    #[must_use]
+    pub fn dated_commit(&self) -> &str {
+        self.last_change_commit
+            .as_deref()
+            .or(self.last_change_at_or_before_commit.as_deref())
+            .unwrap_or_default()
+    }
 }
 
 /// Deterministic symbol-dormancy ranking over a `scan-history` temporal store.
@@ -142,7 +177,9 @@ struct SnapInfo<'a> {
 /// body differs from its parent snapshot, or at which it was introduced —
 /// reusing the `eg query lifeline` (#96/#215) change-detection mechanics. Every
 /// derivation is keyed on the symbol node's stable record ID (ADR-0004), never
-/// by name, so same-name symbols never collapse.
+/// by name, so same-name symbols never collapse. A change that may lie outside
+/// the indexed history is reported as a bound, never as a commit
+/// ([`RecencyRow::last_change_basis`]).
 ///
 /// Ordering is deterministic and byte-stable: `dormancy_seconds` descending
 /// (most dormant first), then the last-change commit's topological rank
@@ -272,26 +309,10 @@ pub fn symbol_recency(
         });
     }
 
-    // Did the symbol's body change at `commit` (differs from every present
-    // parent snapshot), or was it introduced (no parent snapshot)? Mirrors the
-    // lifeline `symbol_body_changed` helper.
-    let body_changed = |commit: &str, body: &str, bodies: &BTreeMap<&str, &str>| -> bool {
-        let Some(parents) = parent_map.get(commit) else {
-            return true;
-        };
-        if parents.is_empty() {
-            return true;
-        }
-        let mut saw_parent_snapshot = false;
-        for parent in *parents {
-            if let Some(parent_body) = bodies.get(parent.as_str()) {
-                saw_parent_snapshot = true;
-                if *parent_body != body {
-                    return true;
-                }
-            }
-        }
-        !saw_parent_snapshot
+    let valid_time = |sha: &str| {
+        commit_valid_times
+            .get(sha)
+            .and_then(|vt| DateTime::parse_from_rfc3339(vt).ok())
     };
 
     let mut rows: Vec<RecencyRow> = Vec::new();
@@ -304,32 +325,46 @@ pub fn symbol_recency(
         if replayed_history && !snaps.contains_key(anchor_sha) {
             continue;
         }
-        let Some(anchor_vt) = commit_valid_times
-            .get(anchor_sha)
-            .and_then(|vt| DateTime::parse_from_rfc3339(vt).ok())
-        else {
+        let Some(anchor_vt) = valid_time(anchor_sha) else {
             continue;
         };
 
-        let bodies: BTreeMap<&str, &str> = snaps
+        // The commits that changed the symbol, and those that may have: it is
+        // there at the commit, but the parent to compare with is not indexed.
+        let mut changes: Vec<(&str, BodyStep)> = snaps
             .iter()
-            .map(|(sha, snap)| (*sha, snap.summary))
+            .map(|(sha, snap)| {
+                let step = body_step(
+                    parent_map.get(sha).copied().unwrap_or_default(),
+                    snap.summary,
+                    |parent| snaps.get(parent).map(|snap| snap.summary),
+                    |parent| commit_valid_times.contains_key(parent),
+                );
+                (*sha, step)
+            })
+            .filter(|(_, step)| *step != BodyStep::Unchanged)
             .collect();
-
-        // Change commits, ordered by topological rank then SHA ascending; the
-        // last-change commit is the highest-rank change.
-        let mut change_commits: Vec<&str> = snaps
-            .iter()
-            .filter(|(sha, snap)| body_changed(sha, snap.summary, &bodies))
-            .map(|(sha, _)| *sha)
-            .collect();
-        change_commits.sort_by(|a, b| {
+        // Ordered by topological rank then SHA ascending; the last-change
+        // commit is the highest-rank change.
+        changes.sort_by(|(a, _), (b, _)| {
             commit_order
                 .rank(a)
                 .cmp(&commit_order.rank(b))
                 .then_with(|| a.cmp(b))
         });
-        let Some(&last_change_commit) = change_commits.last() else {
+        // With a possible change ranked above the last known one, the last
+        // change is any of these: only the latest of them bounds it.
+        let first_candidate = changes
+            .iter()
+            .rposition(|(_, step)| *step == BodyStep::Changed)
+            .unwrap_or(0);
+        let candidates = &changes[first_candidate..];
+        let known = matches!(candidates, [(_, BodyStep::Changed)]);
+        let Some((last_vt, last_change_commit)) = candidates
+            .iter()
+            .filter_map(|(sha, _)| Some((valid_time(sha)?, *sha)))
+            .max_by_key(|(time, _)| *time)
+        else {
             continue;
         };
 
@@ -341,12 +376,10 @@ pub fn symbol_recency(
             // rather than emit an uncitable row.
             continue;
         };
-        let Some(last_vt_str) = commit_valid_times.get(last_change_commit) else {
-            continue;
-        };
-        let Some(last_vt) = DateTime::parse_from_rfc3339(last_vt_str).ok() else {
-            continue;
-        };
+        let last_commit = Some(last_change_commit.to_owned());
+        let last_time = commit_valid_times
+            .get(last_change_commit)
+            .map(|vt| (*vt).to_owned());
 
         let dormancy_seconds = (anchor_vt - last_vt).num_seconds();
         let dormancy_days = dormancy_seconds / 86_400;
@@ -365,8 +398,11 @@ pub fn symbol_recency(
             repo_relative_path: path.to_owned(),
             span: snap.span,
             absent_span_reason,
-            last_change_commit: last_change_commit.to_owned(),
-            last_change_valid_time: (*last_vt_str).to_owned(),
+            last_change_commit: last_commit.clone().filter(|_| known),
+            last_change_valid_time: last_time.clone().filter(|_| known),
+            last_change_basis: (!known).then_some(RECENCY_BASIS_WINDOW_START),
+            last_change_at_or_before_commit: last_commit.filter(|_| !known),
+            last_change_at_or_before_valid_time: last_time.filter(|_| !known),
             dormancy_seconds,
             dormancy_days,
             repository_id: owner.map(ToOwned::to_owned),
@@ -385,8 +421,8 @@ pub fn symbol_recency(
             .cmp(&a.dormancy_seconds)
             .then_with(|| {
                 commit_order
-                    .rank(&a.last_change_commit)
-                    .cmp(&commit_order.rank(&b.last_change_commit))
+                    .rank(a.dated_commit())
+                    .cmp(&commit_order.rank(b.dated_commit()))
             })
             .then_with(|| a.repo_relative_path.cmp(&b.repo_relative_path))
             .then_with(|| a.record_id.cmp(&b.record_id))

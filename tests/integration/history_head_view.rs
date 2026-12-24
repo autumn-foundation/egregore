@@ -235,7 +235,7 @@ pub fn run_on(fx: &Fixture, args: &[&str], source: &[&str], every: bool) -> Stri
 
 /// Every lane on the head-view allow-list, each with arguments that reach
 /// live, edited, deleted and re-added code in the fixture.
-const LANES: &[&[&str]] = &[
+pub const LANES: &[&[&str]] = &[
     &["symbol", "user"],
     &["symbol", "gone"],
     &["symbol", "legacy"],
@@ -248,6 +248,7 @@ const LANES: &[&[&str]] = &[
     &["load-bearing"],
     &["stability"],
     &["effects"],
+    &["test-hazards"],
     &["context", "user"],
     &["context", "legacy"],
     &["subsystem", "src"],
@@ -277,6 +278,7 @@ const LANES: &[&[&str]] = &[
     &["manifest-deps"],
     &["undocumented"],
     &["dead-code"],
+    &["clones"],
     &["orient"],
     &["deprecated-symbols"],
     &["blind-spots"],
@@ -497,4 +499,85 @@ fn head_view_names_the_same_deleting_commit_across_a_merge() {
             lane.join(" ")
         );
     }
+}
+
+/// Every stored version of `leaf` in the fixture graph, as line indices, in
+/// the order its commits replayed.
+fn leaf_versions(lines: &[String]) -> Vec<usize> {
+    let mut versions: Vec<(String, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            (value["kind"] == "Symbol" && value["name"] == "leaf").then(|| {
+                let time = value["temporal"]["valid_time"].as_str().expect("stamped");
+                (time.to_owned(), index)
+            })
+        })
+        .collect();
+    versions.sort();
+    versions.into_iter().map(|(_, index)| index).collect()
+}
+
+/// The planning pass types only the fields a plan reads (ADR 0015, issue
+/// #652). A mistyped field elsewhere fails the read when the answer needs the
+/// line, and does not when a later version superseded it; `eg validate`
+/// reports both. Syntax and schema version are checked on every line.
+#[test]
+fn a_superseded_line_is_checked_for_syntax_and_version_only() {
+    let fx = fixture();
+    let lines: Vec<String> = fs::read_to_string(&fx.graph)
+        .expect("graph reads")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let versions = leaf_versions(&lines);
+    let (&superseded, &live) = (
+        versions.first().expect("leaf is stored"),
+        versions.last().expect("leaf is stored"),
+    );
+    assert_ne!(superseded, live, "leaf was edited");
+    let clean = run(&fx, &["symbol", "leaf"], false);
+    assert!(clean.starts_with("exit: Some(0)"), "{clean}");
+
+    let path = fx.root.join("damaged.graph.jsonl");
+    let source = ["--graph", path.to_str().expect("utf-8")];
+    let damaged = |index: usize, damage: &dyn Fn(&str) -> String| {
+        let mut lines = lines.clone();
+        let broken = damage(&lines[index]);
+        assert_ne!(broken, lines[index], "the line is damaged");
+        lines[index] = broken;
+        fs::write(&path, lines.join("\n") + "\n").expect("graph writes");
+        run_on(&fx, &["symbol", "leaf"], &source, false)
+    };
+    let validate_fails = || {
+        let output = CargoCommand::cargo_bin("egregore")
+            .expect("binary builds")
+            .arg("validate")
+            .arg(&path)
+            .output()
+            .expect("eg runs");
+        assert!(!output.status.success(), "eg validate reports the line");
+    };
+    let mistype = |line: &str| line.replacen("\"summary\":\"", "\"summary\":7,\"was\":\"", 1);
+    let truncate = |line: &str| line[..line.len() - 1].to_owned();
+    let future = |line: &str| {
+        let start = line.find("\"schema_version\":").expect("versioned") + 17;
+        let digits = line[start..].find([',', '}']).expect("a number");
+        format!("{}999999{}", &line[..start], &line[start + digits..])
+    };
+
+    assert_eq!(damaged(superseded, &mistype), clean);
+    validate_fails();
+
+    let fails_at = |index: usize, out: &str| {
+        assert!(!out.starts_with("exit: Some(0)"), "{out}");
+        assert!(out.contains(&format!("line {}", index + 1)), "{out}");
+    };
+    fails_at(live, &damaged(live, &mistype));
+    validate_fails();
+    fails_at(superseded, &damaged(superseded, &truncate));
+    let unknown = damaged(superseded, &future);
+    assert!(unknown.starts_with("exit: Some(1)"), "{unknown}");
+    assert!(unknown.contains("unknown_schema_version"), "{unknown}");
 }

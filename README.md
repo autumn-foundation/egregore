@@ -82,17 +82,21 @@ See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
 (0/1/2/3), the full report schema, and the partial-store guarantees.
 
 **Keep it current.** Leave this running while you work, and the store follows
-every edit and commit (new commits are appended to the history too):
+every edit and commit (with full history, new commits are appended to the history too):
 
 ```powershell
 egregore refresh . --data-dir .egregore --watch
 ```
 
+A store built with a history window (`--max-commits` and the like) follows every
+edit too, but its history is not extended: run the same `egregore init` again to
+add the new commits.
+
 See [docs/cli/refresh.md](docs/cli/refresh.md#auto-refresh---watch).
 
 ### 4. Query
 
-**Structural queries** (exact name, file, or drift — work with or without embeddings):
+**Structural queries** (exact name or file — work with or without embeddings):
 
 ```powershell
 # Find a symbol by fully-qualified name (substitute one from your own code)
@@ -100,9 +104,6 @@ egregore query symbol <module::function> --data-dir .egregore --format text
 
 # List all symbols defined in a file
 egregore query file <path/to/file.rs> --data-dir .egregore --format text
-
-# Show semantic drift records ranked by change score
-egregore query drift --data-dir .egregore --limit 10 --format text
 
 # Pin a symbol query to a specific commit
 egregore query symbol <module::function> --data-dir .egregore --at <commit-sha>
@@ -321,7 +322,6 @@ egregore ingest graph.jsonl --adapter embedded \
     --data-dir .egregore-semantic --embed                  # structural + semantic store
 egregore query symbol <name>  --data-dir .egregore
 egregore query file   <path>  --data-dir .egregore
-egregore query drift          --data-dir .egregore
 egregore query semantic <text> --data-dir .egregore-semantic
 egregore query lanes                                  # capability manifest: every query lane, JSON
 egregore query diagram <symbol> --graph graph.jsonl   # citable local call neighborhood (mermaid/dot/json/text; see docs/cli/diagram.md)
@@ -347,11 +347,11 @@ Implemented surfaces:
 - `inspect` — graph summary over a JSONL file, an embedded store (`--data-dir`, no daemon), or a running daemon
 - `ingest` — dry-run, embedded AletheiaDB, and daemon adapters
 - `import-codex` — Codex session/rollout JSONL → agent-memory graph records (M3)
-- `query symbol / file / drift / semantic` — structural and semantic agent queries
+- `query symbol / file / semantic` — structural and semantic agent queries
 - `mcp` — stdio MCP server exposing agent tools (`symbol_context`, `search_code`, `blast_radius`, … ; `tools/list` names them all) against a running daemon; see [docs/cli/mcp.md](docs/cli/mcp.md)
 - Incremental file-cache planning with tombstones
 - AletheiaDB embedding re-export through the optional `embeddings` feature
-- Semantic drift records and query helpers for symbol-at-commit and largest-drift workflows
+- Query helpers for symbol-at-commit workflows, and a semantic drift record schema with ranking lanes (`query drift`, `query drift-reach`). No `eg` command writes drift records yet; an external producer must supply them
 - HNSW vector index via `embeddings` feature (enabled by default)
 - `bundle` — export, verify, and inspect redaction-safe evidence bundles (Issue #68)
 
@@ -372,17 +372,15 @@ cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
 cargo run -- import-traj run.traj --out agent-memory.jsonl
 cargo run -- ingest agent-memory.jsonl --adapter embedded --data-dir .egregore
 
-# Query from a JSONL graph (where-is-this-symbol, what-does-this-file-define, when-did-this-drift)
+# Query from a JSONL graph (where-is-this-symbol, what-does-this-file-define)
 eg query symbol scan_repository --graph graph.jsonl
 eg query file src/lib.rs --graph graph.jsonl
-eg query drift --graph history.graph.jsonl --limit 5
 eg query symbol scan_repository --graph history.graph.jsonl --at <commit-sha>
 eg query symbol scan_repository --graph history.graph.jsonl --as-of 2026-05-01T00:00:00Z
 
 # Query directly from an ingested AletheiaDB store
 eg query symbol scan_repository --data-dir .egregore
 eg query file src/lib.rs --data-dir .egregore
-eg query drift --data-dir .egregore --limit 5
 
 # Flag agent notes whose cited code has drifted since recording (freshness lead, not a truth claim)
 eg query evidence-freshness --graph history.graph.jsonl --stale-only

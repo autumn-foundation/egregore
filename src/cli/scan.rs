@@ -669,17 +669,12 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     if cache_path.exists() {
         let cache_raw = fs::read_to_string(cache_path)
             .with_context(|| format!("failed to read cache {}", cache_path.display()))?;
-        if let Ok(cache_json) = serde_json::from_str::<serde_json::Value>(&cache_raw)
-            && let Some(cached_repo_id) = cache_json
-                .get("repository_id")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-        {
+        if let Some(cached_repo_id) = crate::incremental::cached_repository_id(&cache_raw) {
             let current_identity =
                 crate::identity::compute_repository_identity(repo_path, repo_id_override);
             if current_identity.id != cached_repo_id {
                 return Err(RefreshPrecondition::RepositoryIdentityMismatch {
-                    cached_id: cached_repo_id.to_owned(),
+                    cached_id: cached_repo_id,
                     current_id: current_identity.id,
                     cache_path: cache_path.to_path_buf(),
                 }
@@ -708,7 +703,7 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     )
     .with_context(|| format!("failed to scan repository {}", repo_path.display()))?;
 
-    let mut records = scan.graph.records().to_vec();
+    let mut records = scan.graph.into_records();
 
     // History catch-up (auto-refresh), BEFORE the tree ingest: replay only
     // the commits that landed since the store's history tip, and give their
@@ -955,6 +950,9 @@ pub(crate) fn print_refresh_report(
                 println!("tombstoned_file: {f}");
             }
             println!("history: {}", refresh_report.history.status);
+            if let Some(message) = &refresh_report.history.message {
+                println!("history_message: {message}");
+            }
         }
     }
 

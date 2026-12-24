@@ -41,7 +41,7 @@ pub(crate) fn query_drift_reach_cmd(
                         #[serde(flatten)]
                         answer: &'a query::DriftReach,
                     }
-                    let output = serde_json::to_string(&Resp {
+                    let output = history_window::to_json(&Resp {
                         ok: true,
                         corpus_mode: mode,
                         corpus_mode_source: source,
@@ -57,7 +57,7 @@ pub(crate) fn query_drift_reach_cmd(
         }
         Err(err) => {
             let envelope = serde_json::json!({ "ok": false, "error": err });
-            println!("{}", serde_json::to_string(&envelope)?);
+            println!("{}", history_window::to_json(&envelope)?);
             std::process::exit(err.exit_code());
         }
     }

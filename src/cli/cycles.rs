@@ -157,7 +157,7 @@ pub(crate) fn query_cycles_cmd(
                     err @ (query::FailureHandleError::Ambiguous { .. }
                     | query::FailureHandleError::Unsupported { .. }),
                 ) => {
-                    eprintln!("{}", serde_json::to_string(&err)?);
+                    eprintln!("{}", history_window::to_json(&err)?);
                     std::process::exit(1);
                 }
             };
@@ -172,7 +172,7 @@ pub(crate) fn query_cycles_cmd(
                         target.kind.as_str()
                     ),
                 };
-                eprintln!("{}", serde_json::to_string(&err)?);
+                eprintln!("{}", history_window::to_json(&err)?);
                 std::process::exit(1);
             }
             if let Some(kind) = query::change_impact_unsupported_anchor_kind(records, &target) {
@@ -182,7 +182,7 @@ pub(crate) fn query_cycles_cmd(
                         "handle resolved to a {kind:?} node; cycles accepts only code symbol or file handles"
                     ),
                 };
-                eprintln!("{}", serde_json::to_string(&err)?);
+                eprintln!("{}", history_window::to_json(&err)?);
                 std::process::exit(1);
             }
             if target.is_empty() {
@@ -195,7 +195,7 @@ pub(crate) fn query_cycles_cmd(
                     "ok": false,
                     "error": { "code": code, "handle": handle },
                 });
-                println!("{}", serde_json::to_string(&envelope)?);
+                println!("{}", history_window::to_json(&envelope)?);
                 std::process::exit(2);
             }
             Some(target)
@@ -283,7 +283,7 @@ pub(crate) fn query_cycles_cmd(
                 corpus_mode_source: corpus_mode_source.as_str(),
                 corpus_disclaimer,
             };
-            let output = serde_json::to_string_pretty(&response)
+            let output = history_window::to_json_pretty(&response)
                 .context("failed to serialize dependency cycles")?;
             println!("{output}");
         }

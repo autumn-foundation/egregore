@@ -21,7 +21,7 @@ pub(crate) fn query_recency_cmd(
                         "ok": true,
                         "result": report,
                     });
-                    println!("{}", serde_json::to_string(&envelope)?);
+                    println!("{}", history_window::to_json(&envelope)?);
                 }
                 OutputFormat::Text => {
                     println!(
@@ -50,16 +50,24 @@ pub(crate) fn query_recency_cmd(
                             },
                             |s| format!("{}-{}", s.start_line, s.end_line),
                         );
+                        // An undated last change is a bound, not a commit.
+                        let (dormant_is, changed_is) = if symbol.last_change_basis.is_some() {
+                            (">=", "<=")
+                        } else {
+                            ("=", "=")
+                        };
                         // Paths and module-qualified names carry repository
                         // content: neutralize control characters.
                         let line = format!(
-                            "{}. {}:{} {} dormant={}d last_change={} ({})",
+                            "{}. {}:{} {} dormant{}{}d last_change{}{} ({})",
                             symbol.rank,
                             symbol.repo_relative_path,
                             span,
                             symbol.symbol_name,
+                            dormant_is,
                             symbol.dormancy_days,
-                            symbol.last_change_commit,
+                            changed_is,
+                            symbol.dated_commit(),
                             symbol.record_id
                         );
                         println!("{}", crate::embeddings::sanitized_handle(&line));
@@ -72,7 +80,11 @@ pub(crate) fn query_recency_cmd(
                             query::RECENCY_MAX_LIMIT
                         );
                     }
-                    println!("corpus: {}", report.corpus_mode);
+                    println!(
+                        "corpus: {}",
+                        history_window::corpus_label(report.corpus_mode)
+                    );
+                    history_window::print_text();
                 }
             }
             Ok(())
@@ -93,10 +105,14 @@ pub(crate) fn recency_error_exit(err: &query::RecencyError, code: &str, format: 
                     "message": err.to_string(),
                 }
             });
-            println!("{envelope}");
+            println!(
+                "{}",
+                history_window::to_json(&envelope).expect("error envelope must serialize")
+            );
         }
         OutputFormat::Text => {
             eprintln!("Error: {err}");
+            history_window::eprint_text();
         }
     }
     std::process::exit(2);
