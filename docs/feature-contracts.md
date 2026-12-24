@@ -782,10 +782,11 @@ When one file defines the name in several places, the edge goes to the caller's
 own function, not to the last definition in the file.
 
 Measured against rust-analyzer 1.95.0 on ripgrep, serde_json, regex and clap
-(2026-12-23): 6819 of 6822 judged `resolved` edges are correct, before 6203 of
-6206; the 3 wrong ones are the same and none is a bare call. No true call lost
-its edge. On this repository `ambiguous` edges fell from 527,932 to 261,318 and
-the graph file from 593 MB to 407 MB.
+(2026-12-24; before = trunk `e182526`, with #709): `resolved` edges between judged
+functions went from 7294 to 7952, and rust-analyzer confirms all 658 new ones. The
+14 it does not confirm are the same before and after. No true call lost its edge.
+On this repository `ambiguous` edges fell from 677,792 to 369,338, records from
+874,942 to 579,737 and the graph file from 710 MB to 494 MB.
 
 Honest limits: a function that a macro generates is not in the graph, so its
 callers keep the old fan-out. A function under a `#[cfg]` is `resolved` even when a
