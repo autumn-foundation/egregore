@@ -32,6 +32,38 @@ pub enum PathBinding {
     External,
 }
 
+/// Where a module-level import or function can be named.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// `pub`: everywhere.
+    #[default]
+    Public,
+    /// Only in the module at this crate-root-relative path and in the modules
+    /// inside it. The path is empty for `pub(crate)`, the parent module for
+    /// `pub(super)`, and the item's own module without a modifier.
+    Within(String),
+}
+
+impl Visibility {
+    /// Whether this is [`Self::Public`].
+    #[must_use]
+    pub const fn is_public(&self) -> bool {
+        matches!(self, Self::Public)
+    }
+
+    /// The wider of two visibilities of one module's items. Both name that
+    /// module or an ancestor of it, so the shorter path is the wider one.
+    pub(crate) fn widest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Within(one), Self::Within(two)) => {
+                Self::Within(if one.len() <= two.len() { one } else { two })
+            }
+            _ => Self::Public,
+        }
+    }
+}
+
 /// A module-level import, which other modules can use as a path to its target.
 ///
 /// `pub use a::original as exported;` in `api` makes `api::exported`, and
@@ -42,9 +74,8 @@ pub struct ModuleImportFact {
     pub path: String,
     /// What the import names.
     pub target: PathBinding,
-    /// Whether the import has a visibility modifier. A glob elsewhere does not
-    /// bring in a private import.
-    pub is_public: bool,
+    /// Where the import can be named. A glob outside does not bring it in.
+    pub visibility: Visibility,
 }
 
 /// Bound name -> the module-level imports that bind it, each with the crate
@@ -85,18 +116,68 @@ struct GlobLookup {
     found: Vec<(String, PathBinding)>,
 }
 
+/// A module and the crate root it belongs to.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct ModuleSite {
+    crate_root: String,
+    module: String,
+}
+
+impl ModuleSite {
+    /// The module that `import` is written in.
+    fn of_import(crate_root: &str, import: &ModuleImportFact) -> Self {
+        Self {
+            crate_root: crate_root.to_owned(),
+            module: parent_module(&import.path).to_owned(),
+        }
+    }
+
+    /// The innermost module that holds both, or `None` for two crates. An item
+    /// is visible in both modules exactly when it is visible in that one.
+    fn common_ancestor(&self, other: &Self) -> Option<Self> {
+        if self.crate_root != other.crate_root {
+            return None;
+        }
+        let shared: Vec<&str> = self
+            .module
+            .split("::")
+            .zip(other.module.split("::"))
+            .take_while(|(one, two)| one == two)
+            .map(|(segment, _)| segment)
+            .collect();
+        Some(Self {
+            crate_root: self.crate_root.clone(),
+            module: shared.join("::"),
+        })
+    }
+}
+
 /// A module that a [`GlobLookup`] still has to open.
 struct OpenedModule {
-    /// The crate root and module of every glob on the way here. A private
-    /// import passes only when all of them can see it.
-    viewers: Vec<(String, String)>,
-    /// The crate root and module that `target` is written in.
-    written_in: (String, String),
+    /// The innermost module that holds every glob on the way here, `None` when
+    /// they are in different crates. A name passes only when it is visible
+    /// there.
+    viewer: Option<ModuleSite>,
+    /// The module that `target` is written in.
+    written_in: ModuleSite,
     /// The path of the module to open.
     target: PathBinding,
     /// How many more module aliases to follow. `mod foo; pub use foo::foo;`
     /// reads as an alias that makes the path longer each time.
     alias_hops: usize,
+}
+
+impl OpenedModule {
+    /// Whether the globs on the way here see an item of `crate_root` that has
+    /// `visibility`.
+    fn sees(&self, crate_root: &str, visibility: &Visibility) -> bool {
+        match visibility {
+            Visibility::Public => true,
+            Visibility::Within(module) => self.viewer.as_ref().is_some_and(|viewer| {
+                viewer.crate_root == crate_root && is_within(&viewer.module, module)
+            }),
+        }
+    }
 }
 
 /// How a method takes `self`, or how a caller holds it.
@@ -484,49 +565,56 @@ impl<'facts> DefinitionIndex<'facts> {
             has_globs: !globs.is_empty(),
             found: Vec::new(),
         };
-        let open = |(root, glob): (&str, &ModuleImportFact), seen: &[(String, String)]| {
-            let importer = (root.to_owned(), parent_module(&glob.path).to_owned());
-            let mut viewers = seen.to_vec();
-            viewers.push(importer.clone());
+        let open = |(root, glob): (&str, &ModuleImportFact), outer: Option<&OpenedModule>| {
+            let importer = ModuleSite::of_import(root, glob);
             OpenedModule {
-                viewers,
+                viewer: outer.map_or_else(
+                    || Some(importer.clone()),
+                    |outer| outer.viewer.as_ref()?.common_ancestor(&importer),
+                ),
                 written_in: importer,
                 target: glob.target.clone(),
                 alias_hops: MAX_REEXPORT_HOPS,
             }
         };
         let mut queue: VecDeque<OpenedModule> =
-            globs.into_iter().map(|glob| open(glob, &[])).collect();
+            globs.into_iter().map(|glob| open(glob, None)).collect();
         let mut visited = BTreeSet::new();
         while let Some(opened) = queue.pop_front() {
             let Some((target_root, module)) = self.module_opened(&opened) else {
                 continue;
             };
-            if !visited.insert((target_root.clone(), module.clone())) {
+            // Another way to the same module can see more of it.
+            if !visited.insert((target_root.clone(), module.clone(), opened.viewer.clone())) {
                 continue;
             }
             let at = join_path(&module, leaf);
             let defined = self.functions_defined_at(&at, Some(&target_root), &target_root);
             let imports = self.reexports_at(&at, Some(&target_root), &target_root);
             if !defined.is_empty() || !imports.is_empty() {
-                // A private import does not leave, but it still shadows the
-                // module's globs.
-                let sees_private = opened
-                    .viewers
+                // A name that the globs cannot see does not leave, but it still
+                // shadows the module's globs.
+                let mut visibilities = defined
                     .iter()
-                    .all(|(root, viewer)| *root == target_root && is_within(viewer, &module));
-                if !defined.is_empty()
-                    || sees_private
-                    || imports.iter().any(|(_, import)| import.is_public)
+                    .map(|function| &function.visibility)
+                    .chain(imports.iter().map(|(_, import)| &import.visibility));
+                let found = (target_root, PathBinding::InCrate(at));
+                if visibilities.any(|visibility| opened.sees(&found.0, visibility))
+                    && !lookup.found.contains(&found)
                 {
-                    lookup.found.push((target_root, PathBinding::InCrate(at)));
+                    lookup.found.push(found);
                 }
                 continue;
             }
             let inner =
                 self.reexports_at(&join_path(&module, "*"), Some(&target_root), &target_root);
             if !inner.is_empty() {
-                queue.extend(inner.into_iter().map(|glob| open(glob, &opened.viewers)));
+                queue.extend(
+                    inner
+                        .into_iter()
+                        .filter(|(_, glob)| opened.sees(&target_root, &glob.visibility))
+                        .map(|glob| open(glob, Some(&opened))),
+                );
                 continue;
             }
             let Some(alias_hops) = opened.alias_hops.checked_sub(1) else {
@@ -537,7 +625,7 @@ impl<'facts> DefinitionIndex<'facts> {
                 aliased
                     .into_iter()
                     .map(|(written_in, target)| OpenedModule {
-                        viewers: opened.viewers.clone(),
+                        viewer: opened.viewer.clone(),
                         written_in,
                         target,
                         alias_hops,
@@ -549,12 +637,12 @@ impl<'facts> DefinitionIndex<'facts> {
 
     /// What `module` names when an import binds it or a module it is in
     /// (`use crate::imp as alias;` makes `alias` and `alias::sub`), each with
-    /// the crate root and module that the target is written in.
+    /// the module that the target is written in.
     fn module_alias_targets(
         &self,
         module: &str,
         crate_root: &str,
-    ) -> Vec<((String, String), PathBinding)> {
+    ) -> Vec<(ModuleSite, PathBinding)> {
         let ends = module.match_indices("::").map(|(end, _)| end);
         for end in ends.chain([module.len()]) {
             let (alias, rest) = module.split_at(end);
@@ -565,7 +653,7 @@ impl<'facts> DefinitionIndex<'facts> {
             return imports
                 .into_iter()
                 .map(|(root, import)| {
-                    let written_in = (root.to_owned(), parent_module(&import.path).to_owned());
+                    let written_in = ModuleSite::of_import(root, import);
                     let target = match &import.target {
                         PathBinding::InCrate(path) => PathBinding::InCrate(format!("{path}{rest}")),
                         PathBinding::Named(path) => PathBinding::Named(format!("{path}{rest}")),
@@ -585,14 +673,14 @@ impl<'facts> DefinitionIndex<'facts> {
     /// reads it from the crate root; its calls then stay `ambiguous`, because
     /// the facts hold neither the edition nor which modules exist.
     fn module_opened(&self, opened: &OpenedModule) -> Option<(String, String)> {
-        let (crate_root, writer) = &opened.written_in;
+        let ModuleSite { crate_root, module } = &opened.written_in;
         match &opened.target {
             PathBinding::External => None,
             PathBinding::InCrate(path) => Some((crate_root.clone(), path.clone())),
             PathBinding::Named(path) => {
                 let (head, rest) = path.split_once("::").unwrap_or((path, ""));
                 Some(self.workspace_crate_root(head).map_or_else(
-                    || (crate_root.clone(), join_path(writer, path)),
+                    || (crate_root.clone(), join_path(module, path)),
                     |root| (root.to_owned(), rest.to_owned()),
                 ))
             }

@@ -686,8 +686,10 @@ type whose `impl` block holds the candidate:
 - **Star re-exports.** When the imported module does not hold the name itself,
   its `pub use m::*` items are followed, through any number of globs, to the
   module that does (issue #719); a glob of an imported module (`use m as n;
-  pub use n::*`) opens the module it names. A private import does not pass through a glob
-  from outside its module. When no followed module holds the name (an outside
+  pub use n::*`) opens the module it names. A private or
+  restricted (`pub(super)`, `pub(in path)`, `pub(crate)`) import, glob or
+  function does not pass through a glob outside the module it is visible in
+  (issue #728). When no followed module holds the name (an outside
   crate, a macro), a same-named function elsewhere is at most `ambiguous`.
 
 Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
@@ -715,10 +717,9 @@ Honest limits: a type that only a glob import brings into scope is identified by
 its name when that name is unique in the crate, else not at all; an unknown crate
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
-are invisible; the facts do not hold a function's visibility, so a private
-function behind a glob counts as re-exported, and an edition 2015 glob path that
+are invisible; and an edition 2015 glob path that
 starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` went to 38, and to 40 for #719. A re-scan re-labels every edge.
+facts did, so `CACHE_SCHEMA_VERSION` went to 38, to 40 for #719, and to 46 for #728. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Calls inside macro arguments are call sites (#709)
