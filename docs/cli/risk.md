@@ -53,14 +53,15 @@ score, and the level is then `unknown` unless a `high` rule matched.
 
 | Code | Meaning |
 | --- | --- |
-| `public_item_removed` | An item of the library's public API is gone or no longer public |
+| `public_item_removed` | An item of the library's public API is gone or can no longer be reached, because of its declaration, its re-export or a module above it |
 | `public_item_changed` | Its declaration changed |
 | `widely_called` | A changed function has 20 or more production callers |
 | `risk_rules_changed` | The change edits the `[risk]` rules |
 
 Each reason from code carries the record ID and the `path:line` of the item at the
 base. Public items are those of `eg query public-api`, so this covers Rust library
-crates only. Callers count resolved calls only: a call that could reach several
+crates only, and items behind a glob re-export (`pub use inner::*`) are not compared one
+by one. A removed module is one reason, without a row for each item in it. Callers count resolved calls only: a call that could reach several
 same-named methods is not counted, so the real number can be higher.
 
 `tests_to_run` lists tests that reach a changed function within three resolved

@@ -358,6 +358,72 @@ fn removing_or_changing_a_public_function_is_elevated() {
 }
 
 #[test]
+fn taking_away_the_way_to_a_public_item_is_a_removal() {
+    let fixture = Fixture::new(20, "");
+    fixture.edit(
+        "src/lib.rs",
+        "fn private",
+        "mod inner;\npub use inner::Item;\npub use inner::*;\npub mod open;\n\nfn private",
+    );
+    fixture.write("src/inner.rs", "pub struct Item;\npub struct Other;\n");
+    fixture.write("src/open.rs", "pub fn a() {}\npub fn b() {}\n");
+    fixture.commit("modules");
+
+    // The declarations stay as they are in files the change does not touch.
+    for (from, to, detail) in [
+        (
+            "pub use inner::Item;",
+            "use inner::Item;",
+            "removes public struct Item",
+        ),
+        ("pub use inner::*;", "", "removes pub use inner::*"),
+        ("pub mod open;", "mod open;", "removes public module open"),
+    ] {
+        fixture.edit("src/lib.rs", from, to);
+        let answer = fixture.assess(&[]);
+        assert_eq!(answer["level"], "elevated", "{answer:#}");
+        assert_eq!(answer["reasons"]["total"], 1, "{answer:#}");
+        let reason = &answer["reasons"]["rows"][0];
+        assert_eq!(
+            (&reason["detail"], &reason["path"]),
+            (&detail.into(), &"src/lib.rs".into())
+        );
+        assert!(reason["line"].is_u64() && reason["record_id"].is_string());
+        fixture.git(&["checkout", "-q", "."]);
+    }
+
+    // The declaration behind a re-export changes in its own file.
+    fixture.edit("src/inner.rs", "Item;", "Item(pub u8);");
+    let answer = fixture.assess(&[]);
+    assert_eq!(
+        codes(&answer, "reasons"),
+        ["public_item_changed"],
+        "{answer:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_name_that_git_quotes_can_be_reviewed() {
+    let fixture = Fixture::new(20, "");
+    let names = [
+        "src/q\"uo\\te.rs",
+        "src/t\tab.rs",
+        "src/n\newline.rs",
+        "src/\u{1}é x.rs",
+    ];
+    for name in names {
+        fixture.write(name, "// one\n");
+    }
+    fixture.commit("odd names");
+    for name in names {
+        fixture.write(name, "// one\n// two\n");
+    }
+    let answer = fixture.assess(&[]);
+    assert_eq!(answer["size"]["production_lines_added"], 4, "{answer:#}");
+}
+
+#[test]
 fn a_new_public_function_is_no_reason() {
     let fixture = Fixture::new(20, "");
     fixture.edit(

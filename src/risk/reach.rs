@@ -2,16 +2,16 @@
 //! the changed functions, which tests reach them, and which public items the
 //! change removes or alters.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use super::patch::{PatchFile, Target};
-use super::{Reason, after_text, is_scanned};
+use super::patch::PatchFile;
+use super::surface::{self, After};
+use super::{Reason, is_scanned};
 use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 use crate::query::liveness::Liveness;
-use crate::query::{RepositoryIndex, non_head_current_record_ids, public_api_surface};
+use crate::query::{RepositoryIndex, non_head_current_record_ids};
 use crate::scan_scope::ScanScope;
 
 /// Production callers at which changing a function is a reason by itself.
@@ -51,45 +51,6 @@ pub struct Reach {
     pub tests: Vec<TestToRun>,
 }
 
-/// The signatures each public item has after the change, by name and kind.
-pub type PublicAfter = BTreeMap<(String, String), BTreeSet<String>>;
-
-/// Reads the public items of the changed files as they stand after the change.
-/// A file that cannot be read as code goes to `unparsed`.
-pub fn read_after(
-    repo: &Path,
-    target: &Target,
-    code: &[&PatchFile],
-    scope: &ScanScope,
-    unparsed: &mut Vec<String>,
-) -> PublicAfter {
-    let mut after = PublicAfter::new();
-    for file in code {
-        if file.status == super::patch::FileStatus::Deleted || !is_scanned(&file.path, scope) {
-            continue;
-        }
-        let source = crate::fs::SourceFile {
-            path: repo.join(&file.path),
-            repo_relative_path: file.path.clone(),
-        };
-        let records = after_text(repo, target, &file.path)
-            .and_then(|text| crate::scan_source_text_records(&source, &text, "eg-risk").ok());
-        let Some((records, _)) = records else {
-            unparsed.push(file.path.clone());
-            continue;
-        };
-        for symbol in records.iter().filter_map(Symbol::read) {
-            if symbol.public {
-                after
-                    .entry((symbol.name.to_owned(), symbol.kind.to_owned()))
-                    .or_default()
-                    .insert(symbol.signature.to_owned());
-            }
-        }
-    }
-    after
-}
-
 /// The parts of a `Symbol` node this module reads.
 struct Symbol<'a> {
     id: &'a str,
@@ -97,8 +58,6 @@ struct Symbol<'a> {
     kind: &'a str,
     path: &'a str,
     span: SourceSpan,
-    signature: &'a str,
-    public: bool,
     test: bool,
 }
 
@@ -111,8 +70,6 @@ impl<'a> Symbol<'a> {
             span: Some(span),
             name: Some(name),
             symbol_kind,
-            visibility,
-            signature,
             role,
             ..
         } = record
@@ -126,8 +83,6 @@ impl<'a> Symbol<'a> {
             kind,
             path,
             span: *span,
-            signature: signature.as_deref().unwrap_or_default(),
-            public: visibility.as_deref() == Some("public"),
             test: *role == Some(SymbolRole::Test) || kind == "test",
         })
     }
@@ -137,7 +92,7 @@ impl<'a> Symbol<'a> {
 pub fn reach(
     records: &[GraphRecord],
     code: &[&PatchFile],
-    after: &PublicAfter,
+    after: &After,
     scope: &ScanScope,
     unparsed: &mut Vec<String>,
 ) -> Reach {
@@ -151,7 +106,8 @@ pub fn reach(
     let mut symbols: HashMap<&str, Symbol<'_>> = HashMap::new();
     let mut callers: HashMap<&str, BTreeSet<&str>> = HashMap::new();
     let mut indexed: BTreeSet<&str> = BTreeSet::new();
-    for record in current_records(records, &index) {
+    let current: Vec<&GraphRecord> = current_records(records, &index).collect();
+    for &record in &current {
         if let Some(symbol) = Symbol::read(record) {
             symbols.insert(symbol.id, symbol);
         } else if let GraphRecord::Edge {
@@ -213,13 +169,9 @@ pub fn reach(
     reach.functions.sort_by(|a, b| {
         (b.callers, &a.path, a.line, &a.record_id).cmp(&(a.callers, &b.path, b.line, &b.record_id))
     });
-    reach.reasons.extend(public_reasons(
-        records,
-        &index,
-        &symbols,
-        &by_old_path,
-        after,
-    ));
+    reach
+        .reasons
+        .extend(surface::public_reasons(&current, after));
     reach.reasons.sort_by(|a, b| {
         (a.code, &a.path, a.line, &a.record_id).cmp(&(b.code, &b.path, b.line, &b.record_id))
     });
@@ -279,50 +231,6 @@ fn touches(file: &PatchFile, span: SourceSpan) -> bool {
     file.hunks
         .iter()
         .any(|hunk| hunk.touches_old(line(span.start_line), line(span.end_line)))
-}
-
-/// Public items of the changed files that are gone or declared differently
-/// after the change. An item that moved between changed files is not gone.
-fn public_reasons(
-    records: &[GraphRecord],
-    index: &RepositoryIndex,
-    symbols: &HashMap<&str, Symbol<'_>>,
-    by_old_path: &HashMap<&str, &PatchFile>,
-    after: &PublicAfter,
-) -> Vec<Reason> {
-    let surface = public_api_surface(records, index, None);
-    let exported: BTreeSet<&str> = surface
-        .items
-        .iter()
-        .flat_map(|item| [Some(item.record_id), item.target_record_id])
-        .flatten()
-        .collect();
-    exported
-        .into_iter()
-        .filter_map(|id| symbols.get(id))
-        .filter(|symbol| symbol.public && by_old_path.contains_key(symbol.path))
-        .filter_map(|symbol| {
-            let now = after.get(&(symbol.name.to_owned(), symbol.kind.to_owned()));
-            let (code, verb) = match now {
-                None => ("public_item_removed", "removes"),
-                Some(signatures) if !signatures.contains(symbol.signature) => {
-                    ("public_item_changed", "changes the declaration of")
-                }
-                Some(_) => return None,
-            };
-            Some(Reason {
-                code,
-                detail: format!(
-                    "{verb} public {} {}",
-                    symbol.kind.replace('_', " "),
-                    symbol.name
-                ),
-                record_id: Some(symbol.id.to_owned()),
-                path: Some(symbol.path.to_owned()),
-                line: Some(symbol.span.start_line),
-            })
-        })
-        .collect()
 }
 
 /// Tests within [`MAX_TEST_HOPS`] resolved calls of a changed function,

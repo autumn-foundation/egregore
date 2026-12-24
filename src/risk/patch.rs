@@ -331,10 +331,46 @@ fn attach_hunks(files: &mut [PatchFile], text: &str) -> Option<()> {
 }
 
 /// The path in a `---`/`+++` header, or `None` for `/dev/null`. Git ends the
-/// name with a tab when it contains a space.
+/// name with a tab when it contains a space, and quotes it, prefix included,
+/// when it contains a quote, a backslash or a control character. `-z` does not
+/// change that for a patch.
 fn header_path(name: &str, prefix: &str) -> Option<String> {
     let name = name.strip_suffix('\t').unwrap_or(name);
+    if let Some(quoted) = name.strip_prefix('"') {
+        let path = unquote(quoted.strip_suffix('"')?)?;
+        return path.strip_prefix(prefix).map(str::to_owned);
+    }
     name.strip_prefix(prefix).map(str::to_owned)
+}
+
+/// Undoes Git's C-style quoting. `core.quotePath=false` keeps other bytes as
+/// they are, so an octal escape is always an ASCII control character.
+fn unquote(quoted: &str) -> Option<String> {
+    let mut path = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            path.push(c);
+            continue;
+        }
+        path.push(match chars.next()? {
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            't' => '\t',
+            'n' => '\n',
+            'v' => '\u{b}',
+            'f' => '\u{c}',
+            'r' => '\r',
+            c @ ('"' | '\\') => c,
+            first => {
+                let code = [Some(first), chars.next(), chars.next()]
+                    .into_iter()
+                    .try_fold(0, |code, digit| Some(code * 8 + digit?.to_digit(8)?))?;
+                char::from_u32(code)?
+            }
+        });
+    }
+    Some(path)
 }
 
 fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
@@ -369,36 +405,44 @@ pub fn past_changes(repo: &Path, base: &str) -> Result<Vec<PastChange>, PatchErr
 }
 
 /// Parses `git log -z --numstat` with each commit introduced by its parents
-/// between two `\x01` bytes. A rename record leaves the path of its first
-/// field empty and puts the old and new paths in the next two.
+/// between two `\x01` bytes. Only a record that starts with one is a commit: a
+/// file record starts with a count, and a path can hold any byte but NUL. A
+/// rename record leaves the path of its first field empty and puts the old and
+/// new paths in the next two.
 fn parse_past_changes(bytes: &[u8]) -> Option<Vec<PastChange>> {
     let text = String::from_utf8_lossy(bytes);
-    let mut sections = text.split('\u{1}');
-    sections.next()?;
+    let mut fields = text.split('\0');
     let mut changes = Vec::new();
-    while let Some(parents) = sections.next() {
-        let body = sections.next()?;
-        if parents.trim().is_empty() {
+    // Files of a commit with no parent are read into here and dropped.
+    let mut parentless = PastChange::default();
+    let mut has_parent = false;
+    while let Some(mut field) = fields.next() {
+        if let Some(commit) = field.strip_prefix('\u{1}') {
+            let (parents, rest) = commit.split_once('\u{1}')?;
+            has_parent = !parents.is_empty();
+            if has_parent {
+                changes.push(PastChange::default());
+            }
+            field = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+        if field.is_empty() {
             continue;
         }
-        let mut change = PastChange::default();
-        let mut fields = body.split('\0').map(|f| f.trim_start_matches('\n'));
-        while let Some(field) = fields.next() {
-            if field.is_empty() {
-                continue;
-            }
-            let mut columns = field.splitn(3, '\t');
-            // `-` is a binary file.
-            let added = columns.next()?.parse().unwrap_or(0);
-            columns.next()?;
-            let mut path = columns.next()?;
-            if path.is_empty() {
-                fields.next()?;
-                path = fields.next()?;
-            }
-            change.files.push((path.to_owned(), added));
+        let mut columns = field.splitn(3, '\t');
+        // `-` is a binary file.
+        let added = columns.next()?.parse().unwrap_or(0);
+        columns.next()?;
+        let mut path = columns.next()?;
+        if path.is_empty() {
+            fields.next()?;
+            path = fields.next()?;
         }
-        changes.push(change);
+        let change = if has_parent {
+            changes.last_mut()?
+        } else {
+            &mut parentless
+        };
+        change.files.push((path.to_owned(), added));
     }
     Some(changes)
 }
@@ -496,14 +540,14 @@ mod tests {
     #[test]
     fn past_changes_read_renames_binaries_and_empty_merges() {
         let log = b"\x01p1 p2\x01\n3\t1\tsrc/a.rs\0-\t-\tlogo.png\0\0\x01p3\x01\n\
-                    7\t0\t\0src/old.rs\0src/new.rs\0\0\x01p4\x01\0\x01\x01\n900\t0\tsrc/a.rs\0";
+                    7\t0\t\0src/old.rs\0\x01odd\nname.rs\0\0\x01p4\x01\0\x01\x01\n900\t0\tsrc/a.rs\0";
         let changes = parse_past_changes(log).expect("well-formed log");
         assert_eq!(changes.len(), 3, "the commit with no parent is left out");
         assert_eq!(
             changes[0].files,
             [("src/a.rs".to_owned(), 3), ("logo.png".to_owned(), 0)]
         );
-        assert_eq!(changes[1].files, [("src/new.rs".to_owned(), 7)]);
+        assert_eq!(changes[1].files, [("\u{1}odd\nname.rs".to_owned(), 7)]);
         assert!(changes[2].files.is_empty());
     }
 }
