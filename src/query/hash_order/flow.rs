@@ -545,7 +545,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             .iter()
             .filter(|(sorted, sort)| sorted == place && sort.start_byte() > at)
             .map(|(_, sort)| {
-                if may_be_skipped(*sort, at) || self.leaves_unsorted(place, at, *sort) {
+                if may_be_skipped(*sort, at) || self.is_read_before(place, at, *sort) {
                     MAYBE_SORTED
                 } else {
                     SETTLED
@@ -554,22 +554,70 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             .max_by_key(|judged| judged.0)
     }
 
-    /// Whether a `return` between `at` and `sort` hands `place` out.
-    fn leaves_unsorted(&self, place: &Place, at: usize, sort: Node<'t>) -> bool {
-        let mut leaves = false;
+    /// Whether something reads `place` between `at` and `sort`: a copy, a
+    /// `return`, a call. Growing or measuring a list does not show its order.
+    /// A loop around `at` alone runs its whole body again before the sort.
+    fn is_read_before(&self, place: &Place, at: usize, sort: Node<'t>) -> bool {
+        let sorted_at = sort.start_byte();
+        let mut from = at;
+        let mut mentions = Vec::new();
         each_node(self.function, &mut |node| {
-            if node.kind() == "return_expression"
-                && (at..sort.start_byte()).contains(&node.start_byte())
-                && enclosing_callable(node) == enclosing_callable(sort)
+            let range = node.byte_range();
+            if matches!(
+                node.kind(),
+                "for_expression" | "while_expression" | "loop_expression"
+            ) && range.contains(&at)
+                && !range.contains(&sorted_at)
             {
-                each_node(node, &mut |part| {
-                    leaves |= self.place(part).as_ref() == Some(place);
-                    true
-                });
+                from = from.min(range.start);
+            }
+            if range.start < sorted_at && self.place(node).as_ref() == Some(place) {
+                mentions.push(node);
             }
             true
         });
-        leaves
+        mentions.into_iter().any(|node| {
+            node.start_byte() >= from
+                && !call_on(node).and_then(method_call).is_some_and(|(_, m)| {
+                    matches!(
+                        self.text(m),
+                        "append"
+                            | "clear"
+                            | "contains"
+                            | "extend"
+                            | "extend_from_slice"
+                            | "insert"
+                            | "is_empty"
+                            | "len"
+                            | "push"
+                            | "push_back"
+                            | "push_front"
+                            | "push_str"
+                            | "reserve"
+                            | "retain"
+                    )
+                })
+        })
+    }
+
+    /// Whether every mention of `place` in the loop `body` writes `value` to
+    /// it, so that neither the last item nor an earlier one shows.
+    fn only_ever_set_to(&self, place: &Place, value: &str, body: Node<'t>) -> bool {
+        let mut only = true;
+        each_node(body, &mut |node| {
+            if self.place(node).as_ref() == Some(place) {
+                only &= node.parent().is_some_and(|write| {
+                    write.kind() == "assignment_expression"
+                        && write.child_by_field_name("left") == Some(node)
+                        && write
+                            .child_by_field_name("right")
+                            .is_some_and(|right| self.text(right) == value)
+                });
+                return false;
+            }
+            true
+        });
+        only
     }
 
     // ── types ───────────────────────────────────────────────────────────────
@@ -1067,7 +1115,10 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                         node.child_by_field_name("right"),
                     ) && !self.is_local_to(left, body)
                         && bare(left).kind() != "index_expression"
-                        && !right.kind().ends_with("_literal")
+                        && !(right.kind().ends_with("_literal")
+                            && self.place(left).is_some_and(|place| {
+                                self.only_ever_set_to(&place, self.text(right), body)
+                            }))
                     {
                         note(LOOP_EFFECT);
                     }

@@ -237,6 +237,11 @@ fn order_that_no_result_can_show_is_settled() {
             "pub fn f(m: &HashMap<u8, u8>) -> bool { m.keys().find(|k| **k > 1).is_some() }",
             "settled=1 unproven=0",
         ),
+        // Every write of the flag is the same.
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> bool { let mut hit = false; for (k, v) in m { if *k > 1 { hit = true; } if *v > 1 { hit = true; } } hit }",
+            "settled=1 unproven=0",
+        ),
         // This `return` leaves the closure, not the loop.
         (
             "pub fn f(s: &HashSet<u8>) -> u8 { let mut n = 0; for x in s { let add = |y: u8| { return y + *x; }; n += add(1); } n }",
@@ -282,6 +287,15 @@ fn a_use_the_lane_cannot_judge_is_unclear_not_guessed() {
             "pub fn f(m: &HashMap<u8, u8>) { let mut h = other::Heap::new(); for k in m.keys() { h.push(*k); } }",
             "unclear loop_effect keys m",
         ),
+        // The last item decides; the first item is treated apart.
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> bool { let mut hit = false; for k in m.keys() { if *k > 1 { hit = true; } else { hit = false; } } hit }",
+            "unclear loop_effect keys m",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> BTreeSet<u8> { let mut first = true; let mut out = BTreeSet::new(); for k in m.keys() { if first { first = false; } else { out.insert(*k); } } out }",
+            "unclear loop_effect keys m",
+        ),
         // Which items made it before the loop stopped?
         (
             "pub fn f(s: &HashSet<u8>, out: &mut BTreeSet<u8>) { for x in s { out.insert(*x); if out.len() > 3 { break; } } }",
@@ -313,6 +327,24 @@ fn a_sort_that_may_not_run_does_not_settle_the_order() {
         (
             "pub fn f(m: &HashMap<u8, u8>, raw: bool) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); if raw { return v; } v.sort(); v }",
             "unclear maybe_sorted keys m",
+        ),
+        // Sorted for certain, but copied, read or cut before that.
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); let raw = v.clone(); v.sort(); raw }",
+            "unclear maybe_sorted keys m",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); v.truncate(3); v.sort(); v }",
+            "unclear maybe_sorted keys m",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>, seen: &mut Vec<Vec<u8>>) -> Vec<u8> { let mut v = Vec::new(); for x in s { let now = v.clone(); v.push(*x); drop(now); } v.sort(); v }",
+            "unclear maybe_sorted for s",
+        ),
+        // Growing or measuring the list first shows nothing.
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); v.push(9); if v.len() < 2 { return vec![]; } v.sort(); v }",
+            "settled=1 unproven=0",
         ),
         // The branch that fills the list sorts it too.
         (

@@ -56,7 +56,7 @@ Every iteration over a random-order collection gets one:
 | `float_sum` | adds `f32` or `f64` values, whose sum depends on the order of its terms |
 | `passed_on` | (`unclear`) hands the iterator to a call, a `fold` or its caller |
 | `loop_effect` | (`unclear`) calls a method or assigns a variable that outlives the loop |
-| `maybe_sorted` | (`unclear`) sorts the list on some paths only: in a branch or a closure, or after a `return` that hands the list out |
+| `maybe_sorted` | (`unclear`) sorts the list on some paths only: in a branch or a closure, or after something read, copied or returned the list |
 
 `count`, `any`, `all`, `min`, `max`, an integer `sum`, collecting into a B-tree,
 a heap or another map, inserting into one, and `find(..).is_some()` are settled.
