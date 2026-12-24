@@ -26,9 +26,9 @@ fn make_node(
         ..
     } = rec
     {
-        *node_sub_by = superseded_by.map(String::from);
-        *node_agent_id = agent_id.map(String::from);
-        *node_session_id = session_id.map(String::from);
+        *node_sub_by = superseded_by.map(String::from).map(Into::into);
+        *node_agent_id = agent_id.map(String::from).map(Into::into);
+        *node_session_id = session_id.map(String::from).map(Into::into);
     }
     rec
 }
@@ -54,8 +54,8 @@ fn make_node_with_links(
         ..
     } = rec
     {
-        *node_agent_id = agent_id.map(String::from);
-        *node_session_id = session_id.map(String::from);
+        *node_agent_id = agent_id.map(String::from).map(Into::into);
+        *node_session_id = session_id.map(String::from).map(Into::into);
         *node_links = Some(links);
     }
     rec

@@ -736,8 +736,8 @@ fn generate_seed_and_corpus() {
             } = &mut ver
             {
                 *schema_version = VERIFICATION_SCHEMA_VERSION;
-                *status = Some("pass".to_owned());
-                *verification_kind = Some("command_run".to_owned());
+                *status = Some("pass".into());
+                *verification_kind = Some("command_run".into());
             }
             graph.push(ver);
             links.push(EvidenceLink {
@@ -775,17 +775,17 @@ fn generate_seed_and_corpus() {
             ..
         } = &mut node
         {
-            *text = Some(spec.text.to_owned());
+            *text = Some(spec.text.to_owned().into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
+            *domain = Some("agent_memory".into());
             if spec.provenance {
-                *agent_id = Some("agent_1".to_owned());
-                *agent_kind = Some("claude-code".to_owned());
-                *session_id = Some("sess_1".to_owned());
-                *observed_at = Some("2026-06-03T12:00:00Z".to_owned());
-                *ingested_at = Some("2026-06-03T12:00:01Z".to_owned());
-                *confidence = Some("0.8".to_owned());
-                *source_handle = Some("trajectories/run-1.traj".to_owned());
+                *agent_id = Some("agent_1".into());
+                *agent_kind = Some("claude-code".into());
+                *session_id = Some("sess_1".into());
+                *observed_at = Some("2026-06-03T12:00:00Z".into());
+                *ingested_at = Some("2026-06-03T12:00:01Z".into());
+                *confidence = Some("0.8".into());
+                *source_handle = Some("trajectories/run-1.traj".into());
             }
             if !links.is_empty() {
                 *evidence_links = Some(links);

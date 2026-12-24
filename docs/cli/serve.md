@@ -132,8 +132,74 @@ holds the Sprite and is listed there.
 
 ## Exit codes
 
-`eg serve` runs until it is stopped. It exits 1 when the token is missing
-or short, or the address cannot be bound.
+`eg serve` runs until it is stopped, and then exits 0. It exits 1 when the
+token is missing or short, or the address cannot be bound. A second stop
+signal during the drain exits 130.
+
+## Stops and starts in the log
+
+SIGTERM or Ctrl-C stops `eg serve` and `eg daemon run` cleanly. A Sprite
+sends SIGTERM and kills what still runs some seconds later.
+
+- `eg serve` takes no new connection and gives the requests in flight 5
+  seconds to end. A feed run that it cut off goes on from its last step at
+  the next feed.
+- The daemon does what `eg daemon stop` does: it drains the accepted
+  writes, persists the indexes, folds the receipts, and writes
+  `state: "stopped"`.
+
+Each one writes a JSON line to stderr when it starts, when it begins to
+stop, and when it stopped (`src/run_log.rs`). `service` is `eg-serve` or
+`egd`:
+
+```text
+{"egregore_event":"service_start","service":"egd","last_run":"clean","last_reason":"sigterm",...}
+{"egregore_event":"service_stopping","service":"egd","reason":"sigterm",...}
+{"egregore_event":"service_stop","service":"egd","reason":"sigterm",...}
+```
+
+`reason` is `sigterm`, `interrupt`, `shutdown_request` (`eg daemon stop`)
+or `failed`. `last_run` in the start line says how the run before it ended:
+
+| `last_run` | Meaning |
+|---|---|
+| `clean` | It stopped for `last_reason`. |
+| `failed` | It returned a failure, which its log names. |
+| `unclean` | It ended with no word. `last_phase` is `starting` or `serving`. |
+| `none` | No run left a record. |
+| `unknown` | The record cannot be read, or another live process holds it. |
+
+An unclean end is a lead, not proof of a crash. With `same_boot: true` the
+machine kept running and lost this process, as an out-of-memory kill, a
+crash or a restart of the container does. With `same_boot: false` the
+machine booted since, as when a host drops a suspended Sprite and wakes it
+later. `null` means that the host names no boot (only Linux does).
+
+A `service_stopping` line with no `service_stop` after it means that the
+drain took longer than the host allowed.
+
+The record is `eg-serve.run.json` in `--feeds-dir` for `eg serve`, and
+`egregored.run.json` in the runtime directory for the daemon. It is a
+diagnostic: a record that cannot be written never stops a service.
+
+## Memory of a large store
+
+The daemon holds the graph, and a read tool holds each record in `eg serve`.
+The daemon sends the records one at a time from a compressed copy, so an
+answer never exists as one text or one tree. A data feed reads the store
+only for a citation that a commit narrows.
+
+On a store of 762,000 records (408,000 nodes, 354,000 edges; Linux, 4
+cores), both processes together:
+
+| Step | Before | Now |
+|---|---|---|
+| Daemon after its start | 3.9 GiB | 3.8 GiB |
+| First `browse_nodes` | killed past 13 GiB | 21 s, peak 5.5 GiB |
+| 80 board posts, daemon only | peak 7.4 GiB | peak 4.1 GiB |
+| `browse_nodes` after two such feeds | not reached | 22 s, peak 6.7 GiB |
+
+A host for such a store needs 8 GiB.
 
 ## The code feed: `/feed/code` and `/feed/status`
 
@@ -239,7 +305,12 @@ tree at a time, so neither grows with the history (issue #651). On
 `littleguy` a resume of 3 trunk commits from a 1.29 GB frontier peaked at
 2,753 MiB in 147 s; a full replay of its 240 trunk commits peaked at
 2,527 MiB in 453 s (dev build). A resume that fails for any reason, a
-limit included, falls back to the full replay. The memory cap reads `VmRSS` from
+limit included, falls back to the full replay.
+
+The host also has to keep room for the daemon. A child is stopped with
+`feed_memory_exceeded` when the host has less than 512 MiB available and
+the child holds more than that remainder. `eg serve` drops the records of
+its last read before a child runs. The memory cap reads `VmRSS` from
 `/proc/<pid>/status`, so it applies on Linux only; elsewhere only the time
 limit applies. A child that grows past the cap and ends between two checks
 is not caught.

@@ -284,7 +284,7 @@ pub fn resolve_task_ids(
             source_external_link_id: Some(sel_id),
             ..
         } = r
-            && matched_links.contains(sel_id)
+            && matched_links.contains(sel_id.as_str())
         {
             matched_ids.insert(id.clone());
         }
@@ -874,7 +874,7 @@ mod liveness_tests {
         )
         .with_domain("project", PROJECT_SCHEMA_VERSION);
         if let GraphRecord::Node { url: u, .. } = &mut n {
-            *u = Some(url.to_owned());
+            *u = Some(url.to_owned().into());
         }
         n
     }
@@ -894,7 +894,7 @@ mod liveness_tests {
             ..
         } = &mut n
         {
-            *source_external_link_id = Some(link_id.to_owned());
+            *source_external_link_id = Some(link_id.to_owned().into());
         }
         n
     }
@@ -1349,8 +1349,8 @@ mod decision_section_tests {
             ..
         } = &mut via_link
         {
-            *agent_id = Some("agent-2".to_owned());
-            *session_id = Some("sess-2".to_owned());
+            *agent_id = Some("agent-2".into());
+            *session_id = Some("sess-2".into());
             *evidence_links = Some(vec![crate::ir::EvidenceLink {
                 target_record_id: Some(task_id.to_owned()),
                 target_domain: "project".to_owned(),
@@ -1379,8 +1379,8 @@ mod decision_section_tests {
             ..
         } = &mut via_edge
         {
-            *agent_id = Some("agent-2".to_owned());
-            *session_id = Some("sess-2".to_owned());
+            *agent_id = Some("agent-2".into());
+            *session_id = Some("sess-2".into());
         }
         let edge = GraphRecord::edge(
             EdgeLabel::ReferencesTask,

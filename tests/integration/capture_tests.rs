@@ -85,7 +85,7 @@ fn test_run_node(records: &[GraphRecord]) -> &GraphRecord {
 
 fn node_field_status(record: &GraphRecord) -> Option<String> {
     match record {
-        GraphRecord::Node { status, .. } => status.clone(),
+        GraphRecord::Node { status, .. } => status.clone().map(Into::into),
         _ => None,
     }
 }

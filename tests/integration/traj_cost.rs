@@ -510,7 +510,7 @@ fn query_cost_failed_filter_matches_synthetic_failed_run() {
     )
     .expect("payload is JSON");
     payload["verification_outcome"] = serde_json::Value::from("failed");
-    *text = Some(payload.to_string());
+    *text = Some(payload.to_string().into());
     id.push_str("-failed");
     records.push(failed_node);
 
@@ -573,7 +573,7 @@ fn query_cost_token_overflow_degrades_total_to_unknown() {
     )
     .expect("payload is JSON");
     payload["prompt_tokens"] = serde_json::Value::from(u64::MAX);
-    *text = Some(payload.to_string());
+    *text = Some(payload.to_string().into());
     id.push_str("-overflow");
     records.push(overflow_node);
 

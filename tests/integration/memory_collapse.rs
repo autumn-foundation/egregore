@@ -195,17 +195,17 @@ fn memory_node(claim: usize, rest: usize, target_id: &str, verified: bool) -> Gr
         ..
     } = node
     {
-        *t = Some(CLAIMS[claim][rest].to_owned());
+        *t = Some(CLAIMS[claim][rest].to_owned().into());
         *sv = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some(format!("agent_{}", (claim + rest) % 2 + 1));
-        *ak = Some("claude-code".to_owned());
-        *sid = Some(format!("sess_c{claim}_r{rest}"));
-        *oa = Some(observed_at);
-        *ia = Some("2026-06-01T00:00:01Z".to_owned());
-        *conf = Some(confidence);
-        *sh = Some(format!("trajectories/collapse-c{claim}-r{rest}.traj"));
+        *aid = Some(format!("agent_{}", (claim + rest) % 2 + 1).into());
+        *ak = Some("claude-code".into());
+        *sid = Some(format!("sess_c{claim}_r{rest}").into());
+        *oa = Some(observed_at.into());
+        *ia = Some("2026-06-01T00:00:01Z".into());
+        *conf = Some(confidence.into());
+        *sh = Some(format!("trajectories/collapse-c{claim}-r{rest}.traj").into());
         *el = Some(links);
-        *dom = Some("agent_memory".to_owned());
+        *dom = Some("agent_memory".into());
     }
     node
 }
@@ -227,8 +227,8 @@ fn verification_node() -> GraphRecord {
     } = node
     {
         *sv = aletheia_egregore::ir::VERIFICATION_SCHEMA_VERSION;
-        *st = Some("pass".to_owned());
-        *vk = Some("command_run".to_owned());
+        *st = Some("pass".into());
+        *vk = Some("command_run".into());
     }
     node
 }
@@ -373,15 +373,15 @@ fn candidates_from_store(seed: &Seed) -> Vec<CollapseCandidate> {
             agent_authored: true,
             primary_target,
             body_text: body,
-            confidence_raw: confidence.clone(),
+            confidence_raw: confidence.clone().map(Into::into),
             confidence: confidence.as_deref().and_then(|s| s.parse::<f32>().ok()),
-            observed_at: observed_at.clone(),
+            observed_at: observed_at.clone().map(Into::into),
             vector: sink.stored_embedding_vector(record),
             retrieval_score: None,
-            source_handle: source_handle.clone(),
-            agent_id: agent_id.clone(),
-            agent_kind: agent_kind.clone(),
-            session_id: session_id.clone(),
+            source_handle: source_handle.clone().map(Into::into),
+            agent_id: agent_id.clone().map(Into::into),
+            agent_kind: agent_kind.clone().map(Into::into),
+            session_id: session_id.clone().map(Into::into),
             evidence_links: evidence_links.clone(),
         });
     }
@@ -1249,7 +1249,7 @@ fn seed_store_degraded_text() -> Seed {
                 } else {
                     format!("  {}  ", claim_texts[0])
                 };
-                *t = Some(raw);
+                *t = Some(raw.into());
             }
             sink.write_record(&node).expect("record writes");
         }
@@ -1357,14 +1357,17 @@ fn cli_collapse_resolves_triple_only_evidence_links() {
         ..
     } = target
     {
-        *t = Some(TemporalMetadata {
-            git_commit: commit.to_owned(),
-            git_parent_commits: Vec::new(),
-            valid_time: "2026-06-01T00:00:00Z".to_owned(),
-            author_time: None,
-            observed_at: "2026-06-01T00:00:00Z".to_owned(),
-            valid_time_source: None,
-        });
+        *t = Some(
+            TemporalMetadata {
+                git_commit: commit.to_owned(),
+                git_parent_commits: Vec::new(),
+                valid_time: "2026-06-01T00:00:00Z".to_owned(),
+                author_time: None,
+                observed_at: "2026-06-01T00:00:00Z".to_owned(),
+                valid_time_source: None,
+            }
+            .into(),
+        );
     }
     let target_id = target.id().to_owned();
     let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store opens");
@@ -1376,7 +1379,7 @@ fn cli_collapse_resolves_triple_only_evidence_links() {
     let mut b = memory_node(0, 1, &target_id, false);
     for node in [&mut a, &mut b] {
         if let GraphRecord::Node { text: t, .. } = node {
-            *t = Some("the daemon holds a lease file".to_owned());
+            *t = Some("the daemon holds a lease file".into());
         }
     }
     if let GraphRecord::Node {

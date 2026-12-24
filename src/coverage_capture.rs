@@ -938,29 +938,32 @@ fn build_coverage_report_node(
     } = &mut node
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
-        *verification_kind = Some("coverage_report".to_owned());
-        *node_status = Some(status.to_owned());
+        *domain = Some("verification".into());
+        *verification_kind = Some("coverage_report".into());
+        *node_status = Some(status.to_owned().into());
         *exit_code = Some(req.exit_code);
-        *executed_at = Some(req.executed_at.to_owned());
-        *source_artifact_path = Some(req.source_artifact_path.to_owned());
-        *source_artifact_hash = Some(req.source_artifact_hash.to_owned());
-        *evidence_quality = Some("summarized".to_owned());
+        *executed_at = Some(req.executed_at.to_owned().into());
+        *source_artifact_path = Some(req.source_artifact_path.to_owned().into());
+        *source_artifact_hash = Some(req.source_artifact_hash.to_owned().into());
+        *evidence_quality = Some("summarized".into());
         *stdout_handle = Some(Box::new(handle));
         // A masked credential leaves a marker; the gate requires the policy
         // version that produced it (`redaction_metadata_missing`).
         if redact_secret_spans(req.command).1 > 0 {
             *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
         }
-        *temporal = Some(TemporalMetadata {
-            git_commit: req.commit.to_owned(),
-            git_parent_commits: Vec::new(),
-            valid_time: req.executed_at.to_owned(),
-            author_time: None,
-            observed_at: req.executed_at.to_owned(),
-            valid_time_source: Some("author_provided".to_owned()),
-        });
-        *producer = Some(coverage_capture_producer(req.executed_at));
+        *temporal = Some(
+            TemporalMetadata {
+                git_commit: req.commit.to_owned(),
+                git_parent_commits: Vec::new(),
+                valid_time: req.executed_at.to_owned(),
+                author_time: None,
+                observed_at: req.executed_at.to_owned(),
+                valid_time_source: Some("author_provided".to_owned()),
+            }
+            .into(),
+        );
+        *producer = Some(coverage_capture_producer(req.executed_at).into());
     }
     node
 }

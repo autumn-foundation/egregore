@@ -337,7 +337,7 @@ fn scoped_record_ids(
                 if let Some(stamped) = agent_id {
                     stamped_nodes.insert(id, stamped.as_str());
                     if *kind == NodeKind::AgentSession {
-                        session_agent.insert(id, stamped.clone());
+                        session_agent.insert(id, stamped.clone().into());
                     }
                 }
             }
@@ -571,10 +571,10 @@ pub fn agent_track_record(records: &[GraphRecord], repo_id: Option<&str>) -> Tra
         match kind {
             NodeKind::Observation => match agent_id {
                 Some(stamped) => {
-                    observation_agent.insert(id, stamped.clone());
-                    let accum = agents.entry(stamped.clone()).or_default();
+                    observation_agent.insert(id, stamped.clone().into());
+                    let accum = agents.entry(stamped.clone().into()).or_default();
                     if let Some(k) = agent_kind {
-                        accum.kinds.insert(k.clone());
+                        accum.kinds.insert(k.clone().into());
                     }
                     accum.observations_written.insert(id.to_owned());
                     if superseded_by.is_some() {
@@ -587,12 +587,12 @@ pub fn agent_track_record(records: &[GraphRecord], repo_id: Option<&str>) -> Tra
             },
             NodeKind::AgentSession => {
                 if let Some(stamped) = agent_id {
-                    session_agent.insert(id, stamped.clone());
+                    session_agent.insert(id, stamped.clone().into());
                     // A session that never authored anything still proves the
                     // agent exists; capture its kind.
-                    let accum = agents.entry(stamped.clone()).or_default();
+                    let accum = agents.entry(stamped.clone().into()).or_default();
                     if let Some(k) = agent_kind {
-                        accum.kinds.insert(k.clone());
+                        accum.kinds.insert(k.clone().into());
                     }
                 }
             }
@@ -603,9 +603,9 @@ pub fn agent_track_record(records: &[GraphRecord], repo_id: Option<&str>) -> Tra
                 // unrelated idle agents are not seeded.
                 if repo_id.is_none() => {
                     if let Some(stamped) = agent_id {
-                        let accum = agents.entry(stamped.clone()).or_default();
+                        let accum = agents.entry(stamped.clone().into()).or_default();
                         if let Some(k) = agent_kind {
-                            accum.kinds.insert(k.clone());
+                            accum.kinds.insert(k.clone().into());
                         }
                     }
                 }

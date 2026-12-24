@@ -16,14 +16,14 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, OnceLock, RwLockReadGuard,
+        Arc, Mutex, OnceLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use super::{ApiError, Deadline};
+use super::{ApiError, Deadline, packed_records::PackedRecords};
 use crate::{
-    adapters::{AdapterResult, EmbeddedAletheiaSink, InspectStoreReport},
+    adapters::{AdapterResult, EmbeddedAletheiaSink},
     history_delta::{CommitFilter, HistoryView, HistoryWindow, StoreHistory},
     ir::GraphRecord,
     query::{self as graph_query, CorpusMode, RepositoryIndex},
@@ -214,8 +214,19 @@ pub(super) struct StoreSnapshots {
     /// Built from `stored`; a write that only checks its evidence never
     /// builds it.
     head: Mutex<Kept<CurrentState>>,
-    /// [`EmbeddedAletheiaSink::inspect_current_records`].
-    current: Mutex<Kept<InspectStoreReport>>,
+    /// The answer of `GET /v1/records`.
+    current: Mutex<Kept<PackedRecords>>,
+}
+
+/// Empties `slot` unless a reader holds it.
+fn release<T>(slot: &Mutex<Kept<T>>) {
+    let kept = match slot.try_lock() {
+        Ok(mut slot) => slot.take(),
+        Err(TryLockError::Poisoned(slot)) => slot.into_inner().take(),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    // Dropped with the slot free.
+    drop(kept);
 }
 
 impl StoreSnapshots {
@@ -249,8 +260,16 @@ impl StoreSnapshots {
 
     /// Counts one finished write. The write worker calls it once the write
     /// is visible.
+    ///
+    /// Every kept snapshot is out of date from here on, so they all go. One
+    /// that stayed held gigabytes until the next read of its kind, if any
+    /// came. A slot that a reader holds is left to it: the write worker must
+    /// not wait for a reader.
     pub(super) fn wrote(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        release(&self.head);
+        release(&self.stored);
+        release(&self.current);
     }
 
     /// The stored records, read with `read` under the store lock from `lock`
@@ -303,13 +322,13 @@ impl StoreSnapshots {
         Ok(state)
     }
 
-    /// The current view of the store, as `inspect_current_records` reads it.
+    /// The current view of the store, packed for `GET /v1/records`.
     pub(super) fn current_records<'a>(
         &self,
         deadline: Deadline,
         lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
-        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<InspectStoreReport, ApiError>,
-    ) -> Result<Arc<InspectStoreReport>, ApiError> {
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<PackedRecords, ApiError>,
+    ) -> Result<Arc<PackedRecords>, ApiError> {
         self.snapshot(&self.current, deadline, lock, read)
             .map(|(_, report)| report)
     }

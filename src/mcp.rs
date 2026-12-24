@@ -547,6 +547,14 @@ impl EgregoreMcpServer {
         })
     }
 
+    /// Keeps the records of the last read in `records`, which the feeds of
+    /// `eg serve` share, so that a feed can free them.
+    #[must_use]
+    pub(crate) fn with_records_cache(mut self, records: Arc<RecordsCache>) -> Self {
+        self.records = records;
+        self
+    }
+
     /// Sets the working tree freshness verdicts read when a call names no
     /// `repo_path` (`eg mcp --repo-path`).
     ///
@@ -659,7 +667,7 @@ fn stamp_mcp_producer(outcome: &mut crate::evidence::EvidenceWriteOutcome, obser
         match record {
             GraphRecord::Node { producer: p, .. }
             | GraphRecord::Edge { producer: p, .. }
-            | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone()),
+            | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone().into()),
         }
     }
 }

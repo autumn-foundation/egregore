@@ -47,8 +47,8 @@ fn a_run_line_becomes_a_session_a_run_a_turn_and_its_tools() {
             _ => unreachable!(),
         })
         .collect();
-    assert!(statuses.contains(&("board__post".to_owned(), "failed".to_owned())));
-    assert!(statuses.contains(&("run_code".to_owned(), "succeeded".to_owned())));
+    assert!(statuses.contains(&("board__post".into(), "failed".into())));
+    assert!(statuses.contains(&("run_code".into(), "succeeded".into())));
     for record in graph.records() {
         if let GraphRecord::Node {
             agent_kind, domain, ..

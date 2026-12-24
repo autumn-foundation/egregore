@@ -200,7 +200,7 @@ pub fn link_evidence(
                 {
                     output.diagnostics.push(LinkDiagnostic {
                         source_record_id: id.clone(),
-                        source_handle: source_handle.clone(),
+                        source_handle: source_handle.clone().map(Into::into),
                         repo_relative_path: None,
                         symbol_name: None,
                         reason: DiagnosticReason::WrongRepo,

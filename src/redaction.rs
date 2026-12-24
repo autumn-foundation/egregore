@@ -2157,7 +2157,7 @@ fn redact_code_graph_inner(
                 None => redact_node_text_fields(summary, signature, doc, REDACTION_MARKER),
             };
             if !counts.is_empty() {
-                let t_key = temporal.clone();
+                let t_key = temporal.as_deref().cloned();
                 *group_masked_nodes.entry(t_key.clone()).or_insert(0) += 1;
                 let sub_map = group_counts.entry(t_key).or_default();
                 for (class, count) in counts {
@@ -2181,7 +2181,7 @@ fn redact_code_graph_inner(
             temporal,
             &tally,
             (&existing_valid_time, &existing_valid_time_source),
-            existing_producer.as_ref(),
+            existing_producer.as_deref(),
         ));
     }
 

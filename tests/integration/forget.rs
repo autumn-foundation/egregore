@@ -82,11 +82,11 @@ mod embedded {
         } = node
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *node_text = Some(text.to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-231".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
-            *source_handle = Some("session-sess-231.jsonl".to_owned());
+            *node_text = Some(text.to_owned().into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-231".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
+            *source_handle = Some("session-sess-231.jsonl".into());
             *evidence_links = Some(links);
         }
         node
@@ -104,14 +104,17 @@ mod embedded {
                 text: "symbol parse".to_owned(),
                 repo_relative_path: Some("src/lib.rs".to_owned()),
                 name: Some("parse".to_owned()),
-                temporal: Some(TemporalMetadata {
-                    git_commit: commit.to_owned(),
-                    git_parent_commits: Vec::new(),
-                    valid_time: valid_time.to_owned(),
-                    author_time: None,
-                    observed_at: valid_time.to_owned(),
-                    valid_time_source: Some("git_commit_committer_date".to_owned()),
-                }),
+                temporal: Some(
+                    TemporalMetadata {
+                        git_commit: commit.to_owned(),
+                        git_parent_commits: Vec::new(),
+                        valid_time: valid_time.to_owned(),
+                        author_time: None,
+                        observed_at: valid_time.to_owned(),
+                        valid_time_source: Some("git_commit_committer_date".to_owned()),
+                    }
+                    .into(),
+                ),
             },
             vector: values,
         };

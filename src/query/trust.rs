@@ -659,7 +659,7 @@ mod tests {
         } = &mut record
         {
             *schema_version = VERIFICATION_SCHEMA_VERSION;
-            *status = run_status.map(ToOwned::to_owned);
+            *status = run_status.map(ToOwned::to_owned).map(Into::into);
             *exit_code = code;
         }
         record
@@ -758,7 +758,7 @@ mod tests {
         } = &mut self_signed
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *status = Some("pass".to_owned());
+            *status = Some("pass".into());
             *exit_code = Some(0);
         }
         let mut claim = observation("self_certified");

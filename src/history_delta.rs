@@ -45,10 +45,10 @@ pub type Fingerprint = [u8; 32];
 pub type DeltaState = HashMap<String, Fingerprint>;
 
 /// The temporal metadata a record carries, if any.
-const fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
+fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
     match record {
         GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
-            temporal.as_ref()
+            temporal.as_deref()
         }
         GraphRecord::Tombstone { .. } => None,
     }
@@ -1717,7 +1717,7 @@ impl LineKeys {
             GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => temporal,
             GraphRecord::Tombstone { .. } => return LineSplit::Whole,
         };
-        let saved = slot.replace(splice_temporal());
+        let saved = slot.replace(splice_temporal().into());
         let line = serialized_line(record);
         if let GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } = record {
             *temporal = saved;

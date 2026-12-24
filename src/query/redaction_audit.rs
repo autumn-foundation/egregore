@@ -246,7 +246,7 @@ pub fn domain_label(record: &GraphRecord) -> String {
         return "unknown".to_owned();
     };
     if let Some(stamped) = domain {
-        return stamped.clone();
+        return stamped.clone().into();
     }
     if redaction::is_code_graph_kind(*kind) {
         return Domain::CodeGraph.as_str().to_owned();
@@ -449,7 +449,7 @@ mod tests {
             text: ref mut slot, ..
         } = record
         {
-            *slot = text.map(str::to_owned);
+            *slot = text.map(str::to_owned).map(Into::into);
         }
         record
     }
@@ -636,7 +636,7 @@ mod tests {
     fn domain_label_prefers_stamped_domain() {
         let mut record = node_with_text("t:8", NodeKind::Observation, None);
         if let GraphRecord::Node { domain, .. } = &mut record {
-            *domain = Some("agent_memory".to_owned());
+            *domain = Some("agent_memory".into());
         }
         assert_eq!(domain_label(&record), "agent_memory");
         let bare = node_with_text("t:9", NodeKind::Observation, None);

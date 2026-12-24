@@ -464,12 +464,12 @@ fn resolve_footprints<'a>(
         {
             match (system_native_id, url) {
                 (Some(native), Some(u)) => return Some(format!("{native} <{u}>")),
-                (Some(native), None) => return Some(native.clone()),
-                (None, Some(u)) => return Some(u.clone()),
+                (Some(native), None) => return Some(native.clone().into()),
+                (None, Some(u)) => return Some(u.clone().into()),
                 (None, None) => {}
             }
         }
-        source_handle.clone()
+        source_handle.clone().map(Into::into)
     };
 
     // ── Footprint resolution ──────────────────────────────────────────────
@@ -590,8 +590,8 @@ fn task_identity(resolved: &ResolvedFootprints<'_>, id: &str) -> TaskIdentityRow
     match resolved.live_tasks.get(id) {
         Some(GraphRecord::Node { title, status, .. }) => TaskIdentityRow {
             record_id: id.to_owned(),
-            title: title.clone(),
-            status: status.clone().unwrap_or_else(|| "unknown".to_owned()),
+            title: title.clone().map(Into::into),
+            status: status.clone().unwrap_or_else(|| "unknown".into()).into(),
             source_handle,
         },
         _ => TaskIdentityRow {

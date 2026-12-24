@@ -396,11 +396,11 @@ fn build_event_node(handle: &str, event: &RetractionEvent) -> GraphRecord {
     } = event_node
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *text = Some(event.reason.clone());
-        *agent_id = Some(event.retracted_by.clone());
-        *transaction_time = Some(event.retracted_at.clone());
-        *source_handle = Some(handle.to_owned());
+        *domain = Some("agent_memory".into());
+        *text = Some(event.reason.clone().into());
+        *agent_id = Some(event.retracted_by.clone().into());
+        *transaction_time = Some(event.retracted_at.clone().into());
+        *source_handle = Some(handle.to_owned().into());
         *valid_time = Some(event.retracted_at.clone());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         if is_redacted(&event.reason) || is_redacted(&event.retracted_by) {
@@ -446,9 +446,9 @@ pub fn retract_from_records(
             retraction_id,
             tombstone_id: tombstone_id.clone(),
             retracted_record_id: handle.to_owned(),
-            retracted_by: agent_id.clone().unwrap_or_default(),
-            retracted_at: transaction_time.clone().unwrap_or_default(),
-            reason: text.clone().unwrap_or_default(),
+            retracted_by: agent_id.clone().unwrap_or_default().into(),
+            retracted_at: transaction_time.clone().unwrap_or_default().into(),
+            reason: text.clone().unwrap_or_default().into(),
         };
         // The no-op is only safe when an active tombstone actually suppresses
         // the target. A crash between the event write and the tombstone write
@@ -543,10 +543,10 @@ mod tests {
         } = &mut node
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *node_text = Some(text.to_owned());
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-1".to_owned());
-            *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+            *node_text = Some(text.to_owned().into());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-1".into());
+            *observed_at = Some("2026-06-01T00:00:00Z".into());
             *evidence_links = Some(vec![EvidenceLink {
                 target_record_id: Some(symbol_id()),
                 target_domain: "codegraph".to_owned(),

@@ -153,6 +153,9 @@ pub mod repo_evict;
 /// Standing citable review-coverage gate over merged PRs (issue #339).
 pub mod review_coverage;
 pub(crate) mod risk;
+/// Start and stop lines of a long-running service, and how its last run ended.
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod run_log;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod runtime_bridge;
 /// Operator scan scope from `egregore.toml` `[scan] include`/`exclude`.
@@ -175,6 +178,8 @@ pub mod serve;
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_feed;
+/// A value that many records in a row carry unchanged.
+pub mod shared_value;
 /// A Sprite task that keeps the index Sprite running while it works.
 pub mod sprite_task;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).
@@ -187,6 +192,8 @@ pub mod temporal_status;
 pub mod test_capture;
 /// The test-command classifier every transcript importer shares.
 pub mod test_command;
+/// Text that takes one pointer in the record that holds it.
+pub mod thin_text;
 /// Query-answer token-cost measurement against the ripgrep baseline (issue #84).
 pub mod token_cost;
 /// `rust-swe-agent` `.traj` importer (M2 agent-memory source).
@@ -225,10 +232,10 @@ pub use ir::{
     PatchHandle, Producer, ProducerKind, RepositoryIdentityPayload, SCHEMA_VERSION,
     SEMANTIC_DRIFT_REPLAY_SCORE_TOLERANCE, SEMANTIC_SCHEMA_VERSION, ScanCoveragePayload,
     SelectionBasis, SemanticDriftMetadata, SnapshotHead, SourceSnapshotPayload, SourceSpan,
-    SymbolRole, TemporalMetadata, USER_CONTEXT_SCHEMA_VERSION, UserContextFields, UserContextScope,
-    VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id, artifact_stable_id, log_stable_id,
-    project_stable_id, semantic_stable_id, stable_id, user_context_stable_id,
-    verification_stable_id,
+    SymbolRole, TemporalMetadata, USER_CONTEXT_SCHEMA_VERSION, UserContextFields,
+    UserContextPayload, UserContextScope, VERIFICATION_SCHEMA_VERSION, agent_memory_stable_id,
+    artifact_stable_id, log_stable_id, project_stable_id, semantic_stable_id, stable_id,
+    user_context_stable_id, verification_stable_id,
 };
 pub use local_project::import_local_tasks;
 pub use query::{

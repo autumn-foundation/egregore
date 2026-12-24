@@ -132,8 +132,8 @@ fn ver_node(slug: &str, kind: NodeKind, vk: Option<&str>) -> (String, GraphRecor
     } = &mut rec
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *verification_kind = vk.map(str::to_owned);
-        *status = Some("passed".to_owned());
+        *verification_kind = vk.map(str::to_owned).map(Into::into);
+        *status = Some("passed".into());
     }
     (id, rec)
 }
@@ -186,7 +186,7 @@ fn observation(slug: &str, text: &str, links: Vec<EvidenceLink>) -> (String, Gra
     } = &mut rec
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *t = Some(text.to_owned());
+        *t = Some(text.to_owned().into());
         if !links.is_empty() {
             *evidence_links = Some(links);
         }
@@ -760,10 +760,10 @@ fn at_commit_pins_the_surface_snapshot() {
         valid_time_source: None,
     };
     if let GraphRecord::Node { temporal: t, .. } = &mut s_alpha {
-        *t = Some(temporal(&commit_a));
+        *t = Some(temporal(&commit_a).into());
     }
     if let GraphRecord::Node { temporal: t, .. } = &mut s_beta {
-        *t = Some(temporal(&commit_b));
+        *t = Some(temporal(&commit_b).into());
     }
     let (v1, ver1) = ver_node("v1", NodeKind::Verification, Some("test_run"));
     let records = vec![

@@ -125,3 +125,31 @@ fn a_failed_read_keeps_nothing() {
         .expect("reads again");
     assert_eq!(reads.0.get(), 2);
 }
+
+#[test]
+fn a_forgotten_read_is_freed_and_read_again() {
+    let cache = RecordsCache::new();
+    let reads = Reads(Cell::new(0));
+    let first = cache
+        .get_or_read(Some(generation(3)), reads.read(2))
+        .expect("reads");
+    cache.forget();
+    assert_eq!(Arc::strong_count(&first), 1, "only the call holds them");
+    cache
+        .get_or_read(Some(generation(3)), reads.read(2))
+        .expect("reads again");
+    assert_eq!(reads.0.get(), 2);
+}
+
+#[test]
+fn a_forget_does_not_wait_for_a_read_under_way() {
+    let cache = RecordsCache::new();
+    let records = cache
+        .get_or_read(Some(generation(3)), || {
+            // The read holds the lock here.
+            cache.forget();
+            Ok::<_, String>(store(1))
+        })
+        .expect("reads");
+    assert_eq!(records.len(), 1);
+}

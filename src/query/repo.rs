@@ -231,7 +231,7 @@ impl RepositoryIndex {
                 selectors,
                 identity: repository_identity.as_deref().cloned(),
                 source_snapshot: source_snapshot.as_deref().cloned(),
-                ingested_at: ingested_at.clone(),
+                ingested_at: ingested_at.clone().map(Into::into),
             });
         }
 
@@ -951,7 +951,7 @@ mod tests {
     fn with_ingested_at(record: GraphRecord, ts: &str) -> GraphRecord {
         let mut record = record;
         if let GraphRecord::Node { ingested_at, .. } = &mut record {
-            *ingested_at = Some(ts.to_owned());
+            *ingested_at = Some(ts.to_owned().into());
         }
         record
     }

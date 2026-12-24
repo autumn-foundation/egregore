@@ -281,7 +281,8 @@ fn revision_adds_one_task_record_and_preserves_source_handle() {
                 None
             }
         })
-        .expect("initial import must have a Task with source_handle");
+        .expect("initial import must have a Task with source_handle")
+        .into();
 
     // Append revision (same local_id t1)
     let revision_line = "{\"kind\":\"task\",\"local_id\":\"t1\",\"title\":\"Revised\",\"body\":\"updated body\",\"status\":\"in_progress\",\"priority\":\"high\",\"assignees\":[],\"labels\":[],\"created_at\":\"2026-05-18T00:00:00Z\",\"updated_at\":\"2026-05-18T01:00:00Z\"}\n";

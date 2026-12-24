@@ -1576,9 +1576,9 @@ mod tests {
         } = &mut record
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some(key.to_owned());
-            *observed_at = observed.map(str::to_owned);
+            *agent_id = Some("agent-1".into());
+            *session_id = Some(key.to_owned().into());
+            *observed_at = observed.map(str::to_owned).map(Into::into);
         }
         record
     }
@@ -1601,8 +1601,8 @@ mod tests {
         } = &mut record
         {
             *schema_version = PROJECT_SCHEMA_VERSION;
-            *domain = Some("project".to_owned());
-            *status = Some(status_value.to_owned());
+            *domain = Some("project".into());
+            *status = Some(status_value.to_owned().into());
         }
         record
     }
@@ -2336,7 +2336,7 @@ mod tests {
         );
         let obs_id = obs.id().to_owned();
         if let GraphRecord::Node { ingested_at, .. } = &mut obs {
-            *ingested_at = Some(String::new());
+            *ingested_at = Some(String::new().into());
         }
 
         let records = vec![
@@ -2706,7 +2706,7 @@ mod tests {
 
         let stamp = |mut record: GraphRecord| -> GraphRecord {
             if let GraphRecord::Node { session_id, .. } = &mut record {
-                *session_id = Some("shared-sess".to_owned());
+                *session_id = Some("shared-sess".into());
             }
             record
         };
@@ -2797,7 +2797,7 @@ mod tests {
 
         let stamp = |mut record: GraphRecord| -> GraphRecord {
             if let GraphRecord::Node { session_id, .. } = &mut record {
-                *session_id = Some("shared-sess".to_owned());
+                *session_id = Some("shared-sess".into());
             }
             record
         };

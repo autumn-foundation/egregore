@@ -112,8 +112,8 @@ fn forgettable_jsonl() -> String {
         "Observation by agent:sess",
     );
     if let GraphRecord::Node { text, agent_id, .. } = &mut secret {
-        *text = Some(SECRET_BODY.to_owned());
-        *agent_id = Some("agent-1".to_owned());
+        *text = Some(SECRET_BODY.to_owned().into());
+        *agent_id = Some("agent-1".into());
     }
     let keep = node_with_version(
         "agent_memory:v1:obs-keep-me",

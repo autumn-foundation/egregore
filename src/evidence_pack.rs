@@ -1553,7 +1553,10 @@ pub fn resolve_valid_time(record: &GraphRecord) -> Option<String> {
             {
                 return Some(vt.clone());
             }
-            executed_at.clone().filter(|s| !s.is_empty())
+            executed_at
+                .clone()
+                .filter(|s| !s.is_empty())
+                .map(Into::into)
         }
         GraphRecord::Edge { temporal, .. } => temporal
             .as_ref()
@@ -1754,14 +1757,17 @@ fn stamp_edge_valid_time(
     review_valid_time: &str,
 ) -> GraphRecord {
     if let GraphRecord::Edge { temporal, .. } = &mut edge {
-        *temporal = Some(TemporalMetadata {
-            git_commit: String::new(),
-            git_parent_commits: Vec::new(),
-            valid_time: merged_at.to_owned(),
-            author_time: Some(review_valid_time.to_owned()),
-            observed_at: merged_at.to_owned(),
-            valid_time_source: Some("pr_merged_at".to_owned()),
-        });
+        *temporal = Some(
+            TemporalMetadata {
+                git_commit: String::new(),
+                git_parent_commits: Vec::new(),
+                valid_time: merged_at.to_owned(),
+                author_time: Some(review_valid_time.to_owned()),
+                observed_at: merged_at.to_owned(),
+                valid_time_source: Some("pr_merged_at".to_owned()),
+            }
+            .into(),
+        );
     }
     edge
 }
@@ -1771,7 +1777,7 @@ const fn pr_head_sha(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
             head_sha: Some(h), ..
-        } if !h.is_empty() => Some(h.as_str()),
+        } if !h.as_str().is_empty() => Some(h.as_str()),
         _ => None,
     }
 }
@@ -1782,7 +1788,7 @@ fn pr_system_native_id(record: &GraphRecord) -> Option<String> {
         GraphRecord::Node {
             system_native_id: Some(s),
             ..
-        } if !s.is_empty() => Some(s.clone()),
+        } if !s.is_empty() => Some(s.clone().into()),
         _ => None,
     }
 }
@@ -1793,7 +1799,7 @@ fn pr_merge_commit_sha(record: &GraphRecord) -> Option<String> {
         GraphRecord::Node {
             merge_commit_sha: Some(m),
             ..
-        } if !m.is_empty() => Some(m.clone()),
+        } if !m.is_empty() => Some(m.clone().into()),
         _ => None,
     }
 }
@@ -1803,7 +1809,7 @@ const fn author_login(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
             author: Some(a), ..
-        } if !a.is_empty() => Some(a.as_str()),
+        } if !a.as_str().is_empty() => Some(a.as_str()),
         _ => None,
     }
 }
@@ -1815,7 +1821,7 @@ const fn review_commit_sha_of(record: &GraphRecord) -> Option<&str> {
         GraphRecord::Node {
             review_commit_sha: Some(s),
             ..
-        } if !s.is_empty() => Some(s.as_str()),
+        } if !s.as_str().is_empty() => Some(s.as_str()),
         _ => None,
     }
 }
@@ -2341,7 +2347,7 @@ fn classify_occurrence_bucket(
 const fn is_superseded_node(record: &GraphRecord) -> bool {
     matches!(
         record,
-        GraphRecord::Node { superseded_by: Some(s), .. } if !s.is_empty()
+        GraphRecord::Node { superseded_by: Some(s), .. } if !s.as_str().is_empty()
     )
 }
 
@@ -6614,14 +6620,17 @@ pub(crate) mod fixture {
     fn set_temporal_valid_time(mut r: GraphRecord, vt: &str) -> GraphRecord {
         let git_commit = format!("sha-{}", r.id());
         if let GraphRecord::Node { temporal, .. } = &mut r {
-            *temporal = Some(TemporalMetadata {
-                git_commit,
-                git_parent_commits: Vec::new(),
-                valid_time: vt.to_owned(),
-                author_time: Some(vt.to_owned()),
-                observed_at: vt.to_owned(),
-                valid_time_source: Some("git_committer".to_owned()),
-            });
+            *temporal = Some(
+                TemporalMetadata {
+                    git_commit,
+                    git_parent_commits: Vec::new(),
+                    valid_time: vt.to_owned(),
+                    author_time: Some(vt.to_owned()),
+                    observed_at: vt.to_owned(),
+                    valid_time_source: Some("git_committer".to_owned()),
+                }
+                .into(),
+            );
         }
         r
     }
@@ -6636,8 +6645,8 @@ pub(crate) mod fixture {
             ..
         } = &mut r
         {
-            *author_email = Some("dev@example.com".to_owned());
-            *author_name = Some("Dev Example".to_owned());
+            *author_email = Some("dev@example.com".into());
+            *author_name = Some("Dev Example".into());
         }
         r
     }
@@ -6668,7 +6677,7 @@ pub(crate) mod fixture {
     pub fn protected_change(id: &str, path: &str, vt: &str) -> GraphRecord {
         let mut r = change(id, path, vt);
         if let GraphRecord::Node { source_handle, .. } = &mut r {
-            *source_handle = Some(format!("protected:v1:{}", "0123456789abcdef".repeat(4)));
+            *source_handle = Some(format!("protected:v1:{}", "0123456789abcdef".repeat(4)).into());
         }
         r
     }
@@ -6687,14 +6696,14 @@ pub(crate) mod fixture {
             ..
         } = &mut r
         {
-            *source_kind = Some("github_pr".to_owned());
-            *entity_id = Some(format!("pr-entity-{id}"));
+            *source_kind = Some("github_pr".into());
+            *entity_id = Some(format!("pr-entity-{id}").into());
             *valid_time = Some(vt.to_owned());
-            *merged_at = Some(vt.to_owned());
-            *merge_commit_sha = Some(format!("sha-{merge_commit}"));
-            *head_sha = Some(format!("head-sha-{id}"));
-            *head_ref = Some(format!("feature/{id}"));
-            *base_ref = Some("trunk".to_owned());
+            *merged_at = Some(vt.to_owned().into());
+            *merge_commit_sha = Some(format!("sha-{merge_commit}").into());
+            *head_sha = Some(format!("head-sha-{id}").into());
+            *head_ref = Some(format!("feature/{id}").into());
+            *base_ref = Some("trunk".into());
         }
         r
     }
@@ -6713,7 +6722,7 @@ pub(crate) mod fixture {
     ) -> GraphRecord {
         let mut r = pr(id, updated_at, merge_commit);
         if let GraphRecord::Node { merged_at, .. } = &mut r {
-            *merged_at = Some(merged_at_ts.to_owned());
+            *merged_at = Some(merged_at_ts.to_owned().into());
         }
         r
     }
@@ -6728,10 +6737,10 @@ pub(crate) mod fixture {
             ..
         } = &mut r
         {
-            *entity_id = Some(format!("review-entity-{id}"));
+            *entity_id = Some(format!("review-entity-{id}").into());
             *valid_time = Some(vt.to_owned());
-            *review_kind = Some("pr_review".to_owned());
-            *review_state = Some(state.to_owned());
+            *review_kind = Some("pr_review".into());
+            *review_state = Some(state.to_owned().into());
         }
         r
     }
@@ -6749,10 +6758,10 @@ pub(crate) mod fixture {
             ..
         } = &mut r
         {
-            *entity_id = Some(format!("review-entity-{id}"));
+            *entity_id = Some(format!("review-entity-{id}").into());
             *valid_time = Some(vt.to_owned());
-            *review_kind = Some(kind.to_owned());
-            *review_state = state.map(str::to_owned);
+            *review_kind = Some(kind.to_owned().into());
+            *review_state = state.map(str::to_owned).map(Into::into);
         }
         r
     }
@@ -6766,9 +6775,9 @@ pub(crate) mod fixture {
             ..
         } = &mut r
         {
-            *executed_at = Some(executed.to_owned());
-            *verification_kind = Some("command_run".to_owned());
-            *status = Some("passed".to_owned());
+            *executed_at = Some(executed.to_owned().into());
+            *verification_kind = Some("command_run".into());
+            *status = Some("passed".into());
         }
         r
     }
@@ -7183,9 +7192,9 @@ pub(crate) mod fixture {
             ..
         } = &mut r
         {
-            *executed_at = Some(executed.to_owned());
-            *verification_kind = Some("command_run".to_owned());
-            *status = Some("passed".to_owned());
+            *executed_at = Some(executed.to_owned().into());
+            *verification_kind = Some("command_run".into());
+            *status = Some("passed".into());
         }
         r
     }
@@ -9214,7 +9223,7 @@ mod pack338_tests {
                 review_commit_sha, ..
             } = &mut r
             {
-                *review_commit_sha = Some(sha.to_owned());
+                *review_commit_sha = Some(sha.to_owned().into());
             }
             r
         };
@@ -9222,7 +9231,7 @@ mod pack338_tests {
             match p {
                 GraphRecord::Node {
                     head_sha: Some(h), ..
-                } => h.clone(),
+                } => h.clone().into(),
                 _ => panic!("no head_sha"),
             }
         };
@@ -9289,7 +9298,7 @@ mod pack338_tests {
                 review_commit_sha, ..
             } = &mut r
             {
-                *review_commit_sha = Some(sha.to_owned());
+                *review_commit_sha = Some(sha.to_owned().into());
             }
             r
         };
@@ -12239,7 +12248,7 @@ mod pack338_tests {
                 review_commit_sha, ..
             } = &mut r
             {
-                *review_commit_sha = Some(sha.to_owned());
+                *review_commit_sha = Some(sha.to_owned().into());
             }
             r
         };
@@ -12247,7 +12256,7 @@ mod pack338_tests {
             match p {
                 GraphRecord::Node {
                     head_sha: Some(h), ..
-                } => h.clone(),
+                } => h.clone().into(),
                 _ => panic!("no head_sha"),
             }
         };
@@ -12317,7 +12326,7 @@ mod pack338_tests {
                 review_commit_sha, ..
             } = &mut r
             {
-                *review_commit_sha = Some(sha.to_owned());
+                *review_commit_sha = Some(sha.to_owned().into());
             }
             r
         };
@@ -12390,7 +12399,7 @@ mod pack338_tests {
                 review_commit_sha, ..
             } = &mut r
             {
-                *review_commit_sha = Some(sha.to_owned());
+                *review_commit_sha = Some(sha.to_owned().into());
             }
             r
         };

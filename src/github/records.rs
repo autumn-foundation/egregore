@@ -155,13 +155,13 @@ fn set_common(record: &mut GraphRecord, id: &str, valid_time: &str, ctx: &Contex
     } = record
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *domain = Some(DOMAIN.to_owned());
-        *entity_id = Some(id.to_owned());
+        *domain = Some(DOMAIN.to_owned().into());
+        *entity_id = Some(id.to_owned().into());
         *vt = Some(valid_time.to_owned());
         *valid_time_source = Some("github_updated_at".to_owned());
-        *transaction_time = Some(ctx.transaction_time.to_owned());
-        *importer_id = Some(IMPORTER_ID.to_owned());
-        *importer_version = Some(IMPORTER_VERSION.to_owned());
+        *transaction_time = Some(ctx.transaction_time.to_owned().into());
+        *importer_id = Some(IMPORTER_ID.to_owned().into());
+        *importer_version = Some(IMPORTER_VERSION.to_owned().into());
         *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
     }
 }
@@ -643,23 +643,23 @@ fn task_and_link(
         ..
     } = &mut task
     {
-        *t = Some(redacted_title);
+        *t = Some(redacted_title.into());
         *bh = Some(body_handle);
-        *st = Some(status.to_owned());
-        *sk = Some(source_kind.to_owned());
-        *sel = Some(link_id.clone());
+        *st = Some(status.to_owned().into());
+        *sk = Some(source_kind.to_owned().into());
+        *sel = Some(link_id.clone().into());
         *asg = Some(assignees.iter().map(|u| (ctx.redact)(&u.login)).collect());
         *lbl = Some(labels.iter().map(|l| (ctx.redact)(&l.name)).collect());
-        *priority = Some("unknown".to_owned());
-        *au = author.map(str::to_owned);
+        *priority = Some("unknown".into());
+        *au = author.map(str::to_owned).map(Into::into);
         // PR-promoted plaintext fields (#333); absent on issue Tasks. Never
         // routed through redaction (see `docs/schema/import-github.md` §8).
         if let Some(pf) = pr_fields {
-            *hs = pf.head_sha;
-            *hr = pf.head_ref;
-            *br = pf.base_ref;
-            *mcs = pf.merge_commit_sha;
-            *ma = pf.merged_at;
+            *hs = pf.head_sha.map(Into::into);
+            *hr = pf.head_ref.map(Into::into);
+            *br = pf.base_ref.map(Into::into);
+            *mcs = pf.merge_commit_sha.map(Into::into);
+            *ma = pf.merged_at.map(Into::into);
             *dr = pf.draft;
         }
     }
@@ -683,11 +683,11 @@ fn task_and_link(
         ..
     } = &mut link
     {
-        *system = Some(SYSTEM.to_owned());
-        *u = Some((ctx.redact)(url));
-        *system_native_id = Some(native_id.to_owned());
-        *discovered_at = Some(ctx.transaction_time.to_owned());
-        *repository_remote = Some(format!("https://github.com/{}", ctx.source_repo));
+        *system = Some(SYSTEM.to_owned().into());
+        *u = Some((ctx.redact)(url).into());
+        *system_native_id = Some(native_id.to_owned().into());
+        *discovered_at = Some(ctx.transaction_time.to_owned().into());
+        *repository_remote = Some(format!("https://github.com/{}", ctx.source_repo).into());
     }
 
     // A project edge (#578): the daemon refuses an evidence label on a
@@ -976,15 +976,15 @@ fn review_node(
         ..
     } = &mut rec
     {
-        *rk = Some(review_kind.to_owned());
-        *au = author.map(str::to_owned);
+        *rk = Some(review_kind.to_owned().into());
+        *au = author.map(str::to_owned).map(Into::into);
         *bh = body.as_deref().map(handle_for);
-        *system_native_id = Some(native_id.to_owned());
-        *pt = Some(parent_task_id.to_owned());
+        *system_native_id = Some(native_id.to_owned().into());
+        *pt = Some(parent_task_id.to_owned().into());
         // Stamp the review source kind so the daemon `REVIEWS_COMMIT` validator
         // can enforce a Review origin (issue #334, mirroring the `MERGED_AS`
         // `github_pr` source-kind gate).
-        *sk = Some(SOURCE_KIND_REVIEW.to_owned());
+        *sk = Some(SOURCE_KIND_REVIEW.to_owned().into());
     }
     rec
 }
@@ -1012,8 +1012,8 @@ fn set_review_extra(
         ..
     } = rec
     {
-        *rs = review_state.map(str::to_owned);
-        *irt = in_reply_to_id.map(str::to_owned);
+        *rs = review_state.map(str::to_owned).map(Into::into);
+        *irt = in_reply_to_id.map(str::to_owned).map(Into::into);
         *repo_relative_path = path.map(str::to_owned);
         if let Some(l) = line {
             // GitHub provides 1-based line numbers, not byte offsets; record the
@@ -1029,13 +1029,13 @@ fn set_review_extra(
             });
         }
         *diff_hunk_handle = diff_hunk.map(handle_for);
-        *review_side = side.map(str::to_owned);
+        *review_side = side.map(str::to_owned).map(Into::into);
         // Anchor SHA (issue #334): the commit_id the reviewer looked at. Set
         // whenever the payload carries it, with no `merged_at`-style gate — a
         // review commit is a real observed commit, not a throwaway test-merge.
         // Plaintext query substrate (§8 carve-out); never routed through
         // redaction. `issue_comment` reviews pass `None` (commit-anchor exempt).
-        *rcs = review_commit_sha.map(str::to_owned);
+        *rcs = review_commit_sha.map(str::to_owned).map(Into::into);
     }
 }
 
@@ -1340,8 +1340,8 @@ fn external_identity_node(ctx: &Context<'_>, login: &str) -> GraphRecord {
         ..
     } = &mut rec
     {
-        *author = Some(login.to_owned());
-        *identity_system = Some(SYSTEM.to_owned());
+        *author = Some(login.to_owned().into());
+        *identity_system = Some(SYSTEM.to_owned().into());
     }
     rec
 }
@@ -1772,9 +1772,9 @@ fn review_state_transition_node(
         ..
     } = &mut rec
     {
-        *transition_kind = Some(ev.event.clone());
-        *author = ev.actor.as_ref().map(|u| u.login.clone());
-        *system_native_id = Some(native);
+        *transition_kind = Some(ev.event.clone().into());
+        *author = ev.actor.as_ref().map(|u| u.login.clone()).map(Into::into);
+        *system_native_id = Some(native.into());
         *body_handle = redacted_message.as_deref().map(handle_for);
     }
     rec

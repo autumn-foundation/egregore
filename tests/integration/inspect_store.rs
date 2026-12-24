@@ -161,10 +161,10 @@ fn review_state_transition_jsonl() -> String {
         ..
     } = &mut transition
     {
-        *domain = Some("project".to_owned());
-        *transition_kind = Some("review_dismissed".to_owned());
-        *author = Some("maintainer".to_owned());
-        *system_native_id = Some("timeline:5001".to_owned());
+        *domain = Some("project".into());
+        *transition_kind = Some("review_dismissed".into());
+        *author = Some("maintainer".into());
+        *system_native_id = Some("timeline:5001".into());
     }
     let task = node_with_version(
         "project:v1:task-1",

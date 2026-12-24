@@ -303,12 +303,12 @@ pub fn task_list_report(records: &[GraphRecord], filter: &BTreeSet<String>) -> T
         {
             match (system_native_id, url) {
                 (Some(native), Some(u)) => return Some(format!("{native} <{u}>")),
-                (Some(native), None) => return Some(native.clone()),
-                (None, Some(u)) => return Some(u.clone()),
+                (Some(native), None) => return Some(native.clone().into()),
+                (None, Some(u)) => return Some(u.clone().into()),
                 (None, None) => {}
             }
         }
-        source_handle.clone()
+        source_handle.clone().map(Into::into)
     };
 
     // ── Bi-temporal resolution, filtering, grouping ────────────────────────
@@ -349,9 +349,9 @@ pub fn task_list_report(records: &[GraphRecord], filter: &BTreeSet<String>) -> T
             record_id: id.clone(),
             schema_version: *schema_version,
             status: status.to_owned(),
-            source_kind: source_kind.clone(),
+            source_kind: source_kind.clone().map(Into::into),
             source_handle: resolve_handle(node),
-            title: title.clone(),
+            title: title.clone().map(Into::into),
             summary: summary.clone(),
         });
     }

@@ -9,7 +9,7 @@
 use std::{fs, path::PathBuf};
 
 use aletheia_egregore::{
-    EdgeLabel, EvidenceLink, GraphRecord, NodeKind, UserContextFields, UserContextScope,
+    EdgeLabel, EvidenceLink, GraphRecord, NodeKind, UserContextPayload, UserContextScope,
     ir::{
         AGENT_MEMORY_SCHEMA_VERSION, Graph, USER_CONTEXT_SCHEMA_VERSION, agent_memory_stable_id,
         stable_id, user_context_stable_id,
@@ -30,8 +30,8 @@ fn make_candidate_valid(candidate: &mut GraphRecord, records: &mut Vec<GraphReco
             user_context,
             ..
         } => {
-            *confidence = Some("0.9".to_owned());
-            *evidence_quality = Some("verbatim".to_owned());
+            *confidence = Some("0.9".into());
+            *evidence_quality = Some("verbatim".into());
             (id.clone(), user_context)
         }
         _ => panic!("Not a node"),
@@ -101,14 +101,14 @@ fn make_candidate_valid(candidate: &mut GraphRecord, records: &mut Vec<GraphReco
         } = &mut obs
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some(session.to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *agent_kind = Some("claude-code".to_owned());
-            *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
-            *text = Some("Target Observation Text".to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some(session.to_owned().into());
+            *agent_id = Some("agent_1".into());
+            *agent_kind = Some("claude-code".into());
+            *observed_at = Some("2026-06-01T12:00:00Z".into());
+            *ingested_at = Some("2026-06-01T12:00:00Z".into());
+            *confidence = Some("1.0".into());
+            *text = Some("Target Observation Text".into());
             *evidence_links = Some(vec![EvidenceLink {
                 target_record_id: Some("codegraph:v1:rust:symbol:1".to_owned()),
                 target_domain: "codegraph".to_owned(),
@@ -159,14 +159,14 @@ fn make_prompt_valid(prompt: &mut GraphRecord, candidate_id: &str) {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(candidate_id.to_owned()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("PromptText".to_owned()),
             prompted_at: Some("2026-06-01T12:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 }
@@ -185,15 +185,15 @@ fn make_decision_valid(
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(candidate_id.to_owned()),
             prompt_id: Some(prompt_id.to_owned()),
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some(materialized_id.to_owned()),
             decided_at: Some("2026-06-01T12:00:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 }
@@ -245,13 +245,13 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
             ..
         } = obs
         {
-            *text = Some(format!("Observed pattern {i}").to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *session_id_field = Some(session_id.to_owned());
-            *observed_at = Some("2026-06-03T12:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
+            *text = Some(format!("Observed pattern {i}").to_owned().into());
+            *agent_id = Some("agent_1".into());
+            *session_id_field = Some(session_id.to_owned().into());
+            *observed_at = Some("2026-06-03T12:00:00Z".into());
+            *confidence = Some("1.0".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
+            *domain = Some("agent_memory".into());
         }
         graph.push(obs);
     }
@@ -287,12 +287,12 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = cand_1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         *valid_time = Some("2026-06-03T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(cand_1_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(scope_1),
@@ -329,7 +329,7 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
                 },
             ]),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(cand_1.clone());
@@ -375,12 +375,12 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = cand_2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.85".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.85".into());
+        *evidence_quality = Some("verbatim".into());
         *valid_time = Some("2026-06-03T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(cand_2_text.to_owned()),
             proposed_rule_kind: Some("workflow_rule".to_owned()),
             scope: Some(scope_2),
@@ -419,7 +419,7 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
             contradicting_evidence: Some(vec![]),
             triggers: Some(vec!["pre_commit".to_owned()]),
             action_summary: Some("Run clippy validation".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(cand_2.clone());
@@ -464,12 +464,12 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = cand_3
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.95".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.95".into());
+        *evidence_quality = Some("verbatim".into());
         *valid_time = Some("2026-06-03T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(cand_3_text.to_owned()),
             proposed_rule_kind: Some("constraint".to_owned()),
             scope: Some(scope_3),
@@ -507,7 +507,7 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
             ]),
             contradicting_evidence: Some(vec![]),
             enforcement_level: Some("blocking".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(cand_3.clone());
@@ -547,10 +547,10 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = old_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -587,7 +587,7 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
                 },
             ]),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(old_cand);
@@ -609,14 +609,14 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = prompt_1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(old_cand_id.clone()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("Do you approve this prior preference?".to_owned()),
             prompted_at: Some("2026-06-01T10:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(prompt_1);
@@ -647,15 +647,15 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = decision_1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(old_cand_id.clone()),
             prompt_id: Some(prompt_1_id),
             outcome: Some("approved".to_owned()),
             decided_at: Some("2026-06-01T10:05:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
             materialized_record_id: Some(pref_1_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(decision_1);
@@ -683,14 +683,14 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = pref_1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(decision_1_id.clone()),
             active_from: Some("2026-06-01T10:05:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(pref_1);
@@ -726,10 +726,10 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = rejected_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(rejected_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -766,7 +766,7 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
                 },
             ]),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(rejected_cand);
@@ -788,14 +788,14 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = prompt_2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(rejected_cand_id.clone()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("Do you approve this prior rejected preference?".to_owned()),
             prompted_at: Some("2026-06-02T10:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(prompt_2);
@@ -824,14 +824,14 @@ fn fixture_preference_approval_seeded() -> (tempfile::TempDir, PathBuf, Vec<Stri
     } = decision_2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(rejected_cand_id.clone()),
             prompt_id: Some(prompt_2_id),
             outcome: Some("rejected".to_owned()),
             decided_at: Some("2026-06-02T10:05:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     graph.push(decision_2);
@@ -1151,19 +1151,22 @@ fn candidate_suppressed_if_compatible_with_recently_rejected_candidate() {
     } = new_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *superseded_by = Some(user_context_stable_id(&[
-            "candidate",
-            &blake3::hash("Prior rejected candidate preference".as_bytes()).to_hex(),
-        ]));
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        *superseded_by = Some(
+            user_context_stable_id(&[
+                "candidate",
+                &blake3::hash("Prior rejected candidate preference".as_bytes()).to_hex(),
+            ])
+            .into(),
+        );
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(new_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             supporting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1252,9 +1255,9 @@ fn candidate_debounce_requires_both_thresholds() {
     } = old_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -1268,7 +1271,7 @@ fn candidate_debounce_requires_both_thresholds() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1289,12 +1292,12 @@ fn candidate_debounce_requires_both_thresholds() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(old_cand_id.clone()),
             outcome: Some("rejected".to_owned()),
             decided_at: Some("2026-06-01T12:05:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1318,9 +1321,9 @@ fn candidate_debounce_requires_both_thresholds() {
     } = new_cand_1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-07-15T12:00:00Z".to_owned()); // Time is OK
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -1346,7 +1349,7 @@ fn candidate_debounce_requires_both_thresholds() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1370,9 +1373,9 @@ fn candidate_debounce_requires_both_thresholds() {
     } = new_cand_2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-05T12:00:00Z".to_owned()); // Time is not OK
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -1448,7 +1451,7 @@ fn candidate_debounce_requires_both_thresholds() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1471,9 +1474,9 @@ fn candidate_debounce_requires_both_thresholds() {
     } = new_cand_3
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-07-15T12:00:00Z".to_owned()); // Time is OK
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -1549,7 +1552,7 @@ fn candidate_debounce_requires_both_thresholds() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1612,12 +1615,12 @@ fn query_candidates_resolves_multiple_decisions_by_timestamp() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1639,12 +1642,12 @@ fn query_candidates_resolves_multiple_decisions_by_timestamp() {
     } = d1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
             outcome: Some("deferred".to_owned()),
             decided_at: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1666,12 +1669,12 @@ fn query_candidates_resolves_multiple_decisions_by_timestamp() {
     } = d2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
             outcome: Some("approved".to_owned()),
             decided_at: Some("2026-06-02T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1724,11 +1727,11 @@ fn active_policy_excludes_unapproved_durable_records() {
     } = pref_unapproved
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Unapproved rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1751,12 +1754,12 @@ fn active_policy_excludes_unapproved_durable_records() {
     } = pref_deferred
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Deferred rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             approval_decision_id: Some(dec_deferred_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     let mut dec_deferred = GraphRecord::node(
@@ -1775,10 +1778,10 @@ fn active_policy_excludes_unapproved_durable_records() {
     } = dec_deferred
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("deferred".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1828,15 +1831,15 @@ fn decide_naming_decision_and_constraint_preserves_proposed_rule_kind_and_applie
     } = name_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-05-20T12:00:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("OriginalName".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             entity_kind: Some("type".to_owned()),
             canonical_name: Some("OriginalName".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1859,14 +1862,14 @@ fn decide_naming_decision_and_constraint_preserves_proposed_rule_kind_and_applie
     } = const_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-05-20T12:00:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("OriginalConstraint".to_owned()),
             proposed_rule_kind: Some("constraint".to_owned()),
             enforcement_level: Some("blocking".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -1989,12 +1992,12 @@ fn active_policy_collapses_revoked_duplicate_records() {
     } = pref_active
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Collapse rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             approval_decision_id: Some(dec_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2015,13 +2018,13 @@ fn active_policy_collapses_revoked_duplicate_records() {
     } = pref_revoked
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Collapse rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             approval_decision_id: Some(dec_id.clone()),
             active_to: Some("2026-06-03T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2042,10 +2045,10 @@ fn active_policy_collapses_revoked_duplicate_records() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2096,8 +2099,8 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Broad scope rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             approval_decision_id: Some(dec_id.clone()),
@@ -2108,7 +2111,7 @@ fn query_policy_broad_scope_match_includes_specific_records() {
                 path_glob: Some("src/**/*.rs".to_owned()),
                 lifecycle_phase: None,
             }),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2133,10 +2136,10 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Broad scope rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope {
@@ -2178,7 +2181,7 @@ fn query_policy_broad_scope_match_includes_specific_records() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2198,14 +2201,14 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
             prompt_surface: Some("cli".to_owned()),
             prompted_to: Some("operator".to_owned()),
             prompt_text: Some("prompt".to_owned()),
             prompted_at: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2225,15 +2228,15 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some(pref_id.clone()),
             prompt_id: Some(prompt_id),
             candidate_id: Some(cand_id),
             decided_at: Some("2026-06-01T12:00:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2253,8 +2256,8 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = obs1
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *session_id = Some("session_1".to_owned());
+        *domain = Some("agent_memory".into());
+        *session_id = Some("session_1".into());
     }
 
     let mut obs2 = GraphRecord::node(
@@ -2273,8 +2276,8 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = obs2
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *session_id = Some("session_1".to_owned());
+        *domain = Some("agent_memory".into());
+        *session_id = Some("session_1".into());
     }
 
     let mut obs3 = GraphRecord::node(
@@ -2293,8 +2296,8 @@ fn query_policy_broad_scope_match_includes_specific_records() {
     } = obs3
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *session_id = Some("session_2".to_owned());
+        *domain = Some("agent_memory".into());
+        *session_id = Some("session_2".into());
     }
 
     let mut graph = Graph::new();
@@ -2352,9 +2355,9 @@ fn candidate_suppressed_based_on_latest_rejection_decision() {
     } = old_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -2368,7 +2371,7 @@ fn candidate_suppressed_based_on_latest_rejection_decision() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2390,12 +2393,12 @@ fn candidate_suppressed_based_on_latest_rejection_decision() {
     } = d1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(old_cand_id.clone()),
             outcome: Some("deferred".to_owned()),
             decided_at: Some("2026-06-01T12:05:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2417,12 +2420,12 @@ fn candidate_suppressed_based_on_latest_rejection_decision() {
     } = d2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(old_cand_id.clone()),
             outcome: Some("rejected".to_owned()),
             decided_at: Some("2026-06-02T12:05:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2445,9 +2448,9 @@ fn candidate_suppressed_based_on_latest_rejection_decision() {
     } = new_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-10T12:00:00Z".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(old_cand_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -2461,7 +2464,7 @@ fn candidate_suppressed_based_on_latest_rejection_decision() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2529,12 +2532,12 @@ fn decide_fails_if_workflow_rule_candidate_missing_triggers_or_action_summary() 
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Always run tests".to_owned()),
             proposed_rule_kind: Some("workflow_rule".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2597,7 +2600,7 @@ fn decide_fails_if_revocation_target_is_not_active_policy() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
+        *domain = Some("agent_memory".into());
     }
 
     let cand_id = user_context_stable_id(&["candidate", "revocation_cand"]);
@@ -2617,8 +2620,8 @@ fn decide_fails_if_revocation_target_is_not_active_policy() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_kind: Some("revocation".to_owned()),
             supporting_evidence: Some(vec![EvidenceLink {
                 target_record_id: Some(obs_id.clone()),
@@ -2630,7 +2633,7 @@ fn decide_fails_if_revocation_target_is_not_active_policy() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2671,14 +2674,14 @@ fn decide_naming_decision_preserves_edited_canonical_name_hash() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("old_name".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             entity_kind: Some("function".to_owned()),
             canonical_name: Some("old_name".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2794,13 +2797,13 @@ fn decide_fails_if_naming_decision_missing_required_fields() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("name".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             canonical_name: Some("name".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2841,12 +2844,12 @@ fn decide_fails_if_constraint_missing_enforcement_level() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("No unsafe code".to_owned()),
             proposed_rule_kind: Some("constraint".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2886,14 +2889,14 @@ fn decide_naming_decision_defaults_alternatives_rejected_to_empty_array() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("name".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             entity_kind: Some("function".to_owned()),
             canonical_name: Some("name".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2960,13 +2963,13 @@ fn active_policy_requires_decision_to_target_the_policy() {
     } = policy
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -2986,11 +2989,11 @@ fn active_policy_requires_decision_to_target_the_policy() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some("unrelated_policy_id".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3041,13 +3044,13 @@ fn audit_trail_validates_decision_nodes_properly() {
     } = policy
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3068,12 +3071,12 @@ fn audit_trail_validates_decision_nodes_properly() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some("unrelated_policy_id".to_owned()),
             prompt_id: Some(prompt_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3093,10 +3096,10 @@ fn audit_trail_validates_decision_nodes_properly() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3116,12 +3119,12 @@ fn audit_trail_validates_decision_nodes_properly() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3162,12 +3165,12 @@ fn decide_fails_if_edited_rule_text_is_empty_or_blank() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Prefer match".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3234,14 +3237,14 @@ fn decide_fails_if_workflow_rule_candidate_has_invalid_triggers() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Always run tests".to_owned()),
             proposed_rule_kind: Some("workflow_rule".to_owned()),
             triggers: Some(vec!["pre_push".to_owned()]),
             action_summary: Some("Run cargo test".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3281,12 +3284,12 @@ fn decide_fails_if_candidate_missing_scope() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Prefer match".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: None,
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3331,13 +3334,13 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
     } = policy
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3357,13 +3360,13 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             candidate_id: Some(cand_id.clone()),
             materialized_record_id: Some(policy_id.clone()),
             prompt_id: Some(prompt_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3383,10 +3386,10 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(unrelated_cand_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3406,7 +3409,7 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
+        *domain = Some("agent_memory".into());
     }
 
     let mut candidate = GraphRecord::node(
@@ -3425,8 +3428,8 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -3440,7 +3443,7 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3460,8 +3463,8 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
     } = unrelated_candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Unrelated Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -3475,7 +3478,7 @@ fn audit_trail_fails_if_prompt_candidate_mismatches_decision_candidate() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3519,12 +3522,12 @@ fn decide_preference_hashes_redacted_rule_text() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(rule_text.to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3626,12 +3629,12 @@ fn decide_fails_if_candidate_suppressed_by_debounce() {
     } = old_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3653,14 +3656,14 @@ fn decide_fails_if_candidate_suppressed_by_debounce() {
     } = new_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-05T12:00:00Z".to_owned());
-        *superseded_by = Some(old_cand_id.clone());
-        *user_context = UserContextFields {
+        *superseded_by = Some(old_cand_id.clone().into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3681,12 +3684,12 @@ fn decide_fails_if_candidate_suppressed_by_debounce() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(old_cand_id.clone()),
             outcome: Some("rejected".to_owned()),
             decided_at: Some("2026-06-05T10:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3729,12 +3732,12 @@ fn decide_fails_if_candidate_already_has_terminal_decision() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3755,12 +3758,12 @@ fn decide_fails_if_candidate_already_has_terminal_decision() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
             outcome: Some("approved".to_owned()),
             decided_at: Some("2026-06-05T10:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3806,13 +3809,13 @@ fn audit_trail_fails_if_prompt_hop_is_not_promotion_prompt() {
     } = policy
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3832,13 +3835,13 @@ fn audit_trail_fails_if_prompt_hop_is_not_promotion_prompt() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             candidate_id: Some(cand_id.clone()),
             materialized_record_id: Some(policy_id.clone()),
             prompt_id: Some(prompt_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3859,10 +3862,10 @@ fn audit_trail_fails_if_prompt_hop_is_not_promotion_prompt() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3882,7 +3885,7 @@ fn audit_trail_fails_if_prompt_hop_is_not_promotion_prompt() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
+        *domain = Some("agent_memory".into());
     }
 
     let mut candidate = GraphRecord::node(
@@ -3901,8 +3904,8 @@ fn audit_trail_fails_if_prompt_hop_is_not_promotion_prompt() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -3916,7 +3919,7 @@ fn audit_trail_fails_if_prompt_hop_is_not_promotion_prompt() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3961,13 +3964,13 @@ fn audit_trail_fails_if_candidate_hop_is_not_promote_candidate() {
     } = policy
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -3987,13 +3990,13 @@ fn audit_trail_fails_if_candidate_hop_is_not_promote_candidate() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             candidate_id: Some(cand_id.clone()),
             materialized_record_id: Some(policy_id.clone()),
             prompt_id: Some(prompt_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4013,10 +4016,10 @@ fn audit_trail_fails_if_candidate_hop_is_not_promote_candidate() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4036,7 +4039,7 @@ fn audit_trail_fails_if_candidate_hop_is_not_promote_candidate() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
+        *domain = Some("agent_memory".into());
     }
 
     // Injected candidate is NOT PromoteCandidate (e.g. Preference instead)
@@ -4056,8 +4059,8 @@ fn audit_trail_fails_if_candidate_hop_is_not_promote_candidate() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -4071,7 +4074,7 @@ fn audit_trail_fails_if_candidate_hop_is_not_promote_candidate() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4109,12 +4112,12 @@ fn test_latest_decision_compares_non_utc_timestamps_correctly() {
     } = dec_1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             outcome: Some("rejected".to_owned()),
             decided_at: Some("2026-06-02T00:30:00+02:00".to_owned()), // June 1, 22:30 UTC
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4134,12 +4137,12 @@ fn test_latest_decision_compares_non_utc_timestamps_correctly() {
     } = dec_2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             outcome: Some("approved".to_owned()),
             decided_at: Some("2026-06-01T23:00:00Z".to_owned()), // June 1, 23:00 UTC (newer)
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4173,12 +4176,12 @@ fn test_decide_collapses_same_id_revocation_targets() {
     } = policy_active
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Clean rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4199,13 +4202,13 @@ fn test_decide_collapses_same_id_revocation_targets() {
     } = policy_revoked
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("Clean rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             active_to: Some("2026-06-04T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4226,8 +4229,8 @@ fn test_decide_collapses_same_id_revocation_targets() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Clean rule text".to_owned()),
             proposed_rule_kind: Some("revocation".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -4241,7 +4244,7 @@ fn test_decide_collapses_same_id_revocation_targets() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4289,14 +4292,14 @@ fn test_decide_stamps_redacted_outputs_with_policy_version() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(
                 "Use API Key: sk-12345678901234567890123456789012 for tests".to_owned(),
             ),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4364,14 +4367,14 @@ fn test_decide_stamps_naming_edited_with_redaction() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MyName".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             entity_kind: Some("function".to_owned()),
             canonical_name: Some("MyName".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4435,12 +4438,12 @@ fn test_decide_synthesizes_edges_for_embedded_write() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MyPreferenceRule".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4526,10 +4529,10 @@ fn test_decide_rejects_non_agent_evidence_in_audit() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MyRule".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -4544,7 +4547,7 @@ fn test_decide_rejects_non_agent_evidence_in_audit() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4564,14 +4567,14 @@ fn test_decide_rejects_non_agent_evidence_in_audit() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("PromptText".to_owned()),
             prompted_at: Some("2026-06-05T12:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4591,15 +4594,15 @@ fn test_decide_rejects_non_agent_evidence_in_audit() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             prompt_id: Some(prompt_id.to_owned()),
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some("some_preference".to_owned()),
             decided_at: Some("2026-06-05T12:00:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4619,14 +4622,14 @@ fn test_decide_rejects_non_agent_evidence_in_audit() {
     } = preference
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             approval_decision_id: Some(decision_id.to_owned()),
             rule_text: Some("MyRule".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             active_from: Some("2026-06-05T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4696,12 +4699,12 @@ fn test_scoped_policy_query_excludes_missing_scopes() {
     } = preference
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             approval_decision_id: Some("dec_1".to_owned()),
             scope: None, // Missing scope!
             rule_text: Some("Clean text".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4721,11 +4724,11 @@ fn test_scoped_policy_query_excludes_missing_scopes() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some("pref_no_scope".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4766,16 +4769,16 @@ fn test_audit_trail_verifies_candidate_body_and_kind() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Secret: ghp_123456789012345678901234567890123456".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             contradicting_evidence: Some(vec![]),
             supporting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4795,14 +4798,14 @@ fn test_audit_trail_verifies_candidate_body_and_kind() {
     } = prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("PromptText".to_owned()),
             prompted_at: Some("2026-06-05T12:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4822,15 +4825,15 @@ fn test_audit_trail_verifies_candidate_body_and_kind() {
     } = decision
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             prompt_id: Some(prompt_id.to_owned()),
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some("pref_1".to_owned()),
             decided_at: Some("2026-06-05T12:00:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4850,14 +4853,14 @@ fn test_audit_trail_verifies_candidate_body_and_kind() {
     } = preference
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             approval_decision_id: Some(decision_id.to_owned()),
             rule_text: Some("MismatchedText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             active_from: Some("2026-06-05T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4922,12 +4925,12 @@ fn test_decide_normalizes_and_redacts_candidate_body() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Secret: ghp_123456789012345678901234567890123456".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -4988,14 +4991,14 @@ fn test_decide_naming_hash_uses_redacted_edited_name() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("OldName".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             entity_kind: Some("function".to_owned()),
             canonical_name: Some("OldName".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5069,8 +5072,8 @@ fn test_decide_naming_decision_plain_approved_requires_matching_fields() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MismatchText".to_owned()),
             proposed_rule_kind: Some("naming_decision".to_owned()),
             entity_kind: Some("function".to_owned()),
@@ -5081,7 +5084,7 @@ fn test_decide_naming_decision_plain_approved_requires_matching_fields() {
                 language: Some("rust".to_owned()),
                 lifecycle_phase: Some("pre_commit".to_owned()),
             }),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5136,15 +5139,15 @@ fn test_decide_cmd_fails_for_invalid_candidate() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             supporting_evidence: Some(vec![]), // Empty! Less than 5.
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5183,12 +5186,12 @@ fn test_decide_fails_for_empty_operator_fields() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5258,14 +5261,14 @@ fn test_decide_redacts_candidate_action_summary() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("workflow_rule".to_owned()),
             scope: Some(UserContextScope::default()),
             triggers: Some(vec!["pre_commit".to_owned()]),
             action_summary: Some("Execute task using key ghp_12345678901234567890".to_owned()), // Contains secret
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5351,8 +5354,8 @@ fn test_decide_revocation_rejects_if_any_copy_revoked() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("revocation".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -5366,7 +5369,7 @@ fn test_decide_revocation_rejects_if_any_copy_revoked() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5416,8 +5419,8 @@ fn test_decide_fails_for_empty_proposed_rule_body() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some(" \t\n ".to_owned()), // Whitespace only
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope {
@@ -5426,7 +5429,7 @@ fn test_decide_fails_for_empty_proposed_rule_body() {
                 language: Some("rust".to_owned()),
                 lifecycle_phase: Some("pre_commit".to_owned()),
             }),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5473,12 +5476,12 @@ fn test_active_policy_requires_valid_approval_chain() {
         ..
     } = policy
     {
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             rule_text: Some("PreferenceText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some("decision_invalid".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5495,10 +5498,10 @@ fn test_active_policy_requires_valid_approval_chain() {
         ..
     } = decision
     {
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             outcome: Some("rejected".to_owned()),
             materialized_record_id: Some(policy_id.to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5533,12 +5536,12 @@ fn test_copied_evidence_record_validation() {
     } = observation
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *agent_id = Some("agent_1".to_owned());
-        *agent_kind = Some("claude-code".to_owned());
-        *session_id = Some("session_1".to_owned());
-        *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-        *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
+        *domain = Some("agent_memory".into());
+        *agent_id = Some("agent_1".into());
+        *agent_kind = Some("claude-code".into());
+        *session_id = Some("session_1".into());
+        *observed_at = Some("2026-06-01T12:00:00Z".into());
+        *ingested_at = Some("2026-06-01T12:00:00Z".into());
     }
 
     let records = vec![observation.clone()];
@@ -5586,8 +5589,8 @@ fn test_decide_revocation_requires_approved_policy() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("revocation".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -5601,7 +5604,7 @@ fn test_decide_revocation_requires_approved_policy() {
                 target_span: None,
                 target_git_commit: None,
             }]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5648,13 +5651,13 @@ fn test_audit_trail_validates_active_from_match() {
         ..
     } = policy
     {
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some("decision_mismatch".to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5732,12 +5735,12 @@ fn test_decide_copies_superseded_rejection_lineage() {
     } = cand_a
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText A".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -5774,7 +5777,7 @@ fn test_decide_copies_superseded_rejection_lineage() {
                 },
             ]),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5797,16 +5800,16 @@ fn test_decide_copies_superseded_rejection_lineage() {
     } = prompt_a
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_a_id.clone()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("Do you approve?".to_owned()),
             prompted_at: Some("2026-06-01T12:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5829,16 +5832,16 @@ fn test_decide_copies_superseded_rejection_lineage() {
     } = dec_a
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             outcome: Some("rejected".to_owned()),
             candidate_id: Some(cand_a_id.clone()),
             prompt_id: Some(prompt_a_id.clone()),
             decided_at: Some("2026-06-01T12:00:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5863,13 +5866,13 @@ fn test_decide_copies_superseded_rejection_lineage() {
     } = cand_b
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *superseded_by = Some(cand_a_id.clone());
+        *domain = Some("user_context".into());
+        *superseded_by = Some(cand_a_id.clone().into());
         *valid_time = Some("2026-07-05T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText B".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -5956,7 +5959,7 @@ fn test_decide_copies_superseded_rejection_lineage() {
                 },
             ]),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -5986,18 +5989,18 @@ fn test_decide_copies_superseded_rejection_lineage() {
         } = o
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *text = Some(format!("Observed pattern {i}").to_owned());
-            *confidence = Some("1.0".to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *agent_kind = Some("claude-code".to_owned());
+            *domain = Some("agent_memory".into());
+            *text = Some(format!("Observed pattern {i}").to_owned().into());
+            *confidence = Some("1.0".into());
+            *agent_id = Some("agent_1".into());
+            *agent_kind = Some("claude-code".into());
             *session_id = Some(if i == 1 || i == 2 {
-                "session_1".to_owned()
+                "session_1".into()
             } else {
-                "session_2".to_owned()
+                "session_2".into()
             });
-            *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
+            *observed_at = Some("2026-06-01T12:00:00Z".into());
+            *ingested_at = Some("2026-06-01T12:00:00Z".into());
             *evidence_links = Some(vec![EvidenceLink {
                 target_record_id: Some("codegraph:v1:rust:symbol:1".to_owned()),
                 target_domain: "codegraph".to_owned(),
@@ -6078,13 +6081,13 @@ fn test_audit_trail_threshold_validation() {
         ..
     } = policy
     {
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some("decision_1".to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6125,8 +6128,8 @@ fn test_audit_trail_threshold_validation() {
         } = obs
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some(session.to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some(session.to_owned().into());
         }
         obs
     };
@@ -6154,10 +6157,10 @@ fn test_audit_trail_threshold_validation() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -6184,7 +6187,7 @@ fn test_audit_trail_threshold_validation() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6334,12 +6337,12 @@ fn test_decide_rejects_if_any_prior_decision_terminal() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6359,11 +6362,11 @@ fn test_decide_rejects_if_any_prior_decision_terminal() {
     } = d_non_terminal
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             outcome: Some("deferred".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6383,11 +6386,11 @@ fn test_decide_rejects_if_any_prior_decision_terminal() {
     } = d_terminal
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             outcome: Some("rejected".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6447,16 +6450,16 @@ fn test_decide_copies_revocation_target_approval_chain() {
     } = target_pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             rule_text: Some("TargetRuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             approval_decision_id: Some(target_dec_id.clone()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6478,17 +6481,17 @@ fn test_decide_copies_revocation_target_approval_chain() {
     } = target_dec
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             outcome: Some("approved".to_owned()),
             materialized_record_id: Some(target_pref_id.clone()),
             decided_at: Some("2026-06-01T12:00:00Z".to_owned()),
             decided_by: Some("operator".to_owned()),
             prompt_id: Some(target_prompt_id.clone()),
             candidate_id: Some(target_cand_id.clone()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6510,16 +6513,16 @@ fn test_decide_copies_revocation_target_approval_chain() {
     } = target_prompt
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             candidate_id: Some(target_cand_id.clone()),
             prompt_surface: Some("cli".to_owned()),
             prompt_text: Some("Target Prompt Text".to_owned()),
             prompted_at: Some("2026-06-01T12:00:00Z".to_owned()),
             prompted_to: Some("operator".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6543,12 +6546,12 @@ fn test_decide_copies_revocation_target_approval_chain() {
     } = target_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("TargetRuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -6585,7 +6588,7 @@ fn test_decide_copies_revocation_target_approval_chain() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6613,14 +6616,14 @@ fn test_decide_copies_revocation_target_approval_chain() {
         } = obs
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some(session.to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *agent_kind = Some("claude-code".to_owned());
-            *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
-            *text = Some("Target Observation Text".to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some(session.to_owned().into());
+            *agent_id = Some("agent_1".into());
+            *agent_kind = Some("claude-code".into());
+            *observed_at = Some("2026-06-01T12:00:00Z".into());
+            *ingested_at = Some("2026-06-01T12:00:00Z".into());
+            *confidence = Some("1.0".into());
+            *text = Some("Target Observation Text".into());
             *evidence_links = Some(vec![EvidenceLink {
                 target_record_id: Some("codegraph:v1:rust:symbol:1".to_owned()),
                 target_domain: "codegraph".to_owned(),
@@ -6659,12 +6662,12 @@ fn test_decide_copies_revocation_target_approval_chain() {
     } = revoke_cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("TargetRuleText".to_owned()),
             proposed_rule_kind: Some("revocation".to_owned()),
             scope: Some(UserContextScope::default()),
@@ -6710,7 +6713,7 @@ fn test_decide_copies_revocation_target_approval_chain() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6806,14 +6809,14 @@ fn test_decide_fails_if_superseded_candidate_has_no_rejection_decision() {
     } = cand_a
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText A".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6834,9 +6837,9 @@ fn test_decide_fails_if_superseded_candidate_has_no_rejection_decision() {
     } = cand_b
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *superseded_by = Some(cand_a_id.clone());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *superseded_by = Some(cand_a_id.clone().into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText B".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope {
@@ -6845,7 +6848,7 @@ fn test_decide_fails_if_superseded_candidate_has_no_rejection_decision() {
                 language: Some("rust".to_owned()),
                 lifecycle_phase: Some("pre_commit".to_owned()),
             }),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6893,10 +6896,10 @@ fn test_decide_fails_if_supporting_evidence_has_empty_session_id() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Prefer matches".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope {
@@ -6937,7 +6940,7 @@ fn test_decide_fails_if_supporting_evidence_has_empty_session_id() {
                     target_git_commit: None,
                 },
             ]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -6961,11 +6964,11 @@ fn test_decide_fails_if_supporting_evidence_has_empty_session_id() {
             ..
         } = &mut n
         {
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some("sess-1".to_owned());
-            *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some("sess-1".into());
+            *observed_at = Some("2026-06-01T12:00:00Z".into());
+            *ingested_at = Some("2026-06-01T12:00:00Z".into());
+            *confidence = Some("1.0".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         }
         n
@@ -6989,11 +6992,11 @@ fn test_decide_fails_if_supporting_evidence_has_empty_session_id() {
             ..
         } = &mut n
         {
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some(String::new()); // EMPTY SESSION ID
-            *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some(String::new().into()); // EMPTY SESSION ID
+            *observed_at = Some("2026-06-01T12:00:00Z".into());
+            *ingested_at = Some("2026-06-01T12:00:00Z".into());
+            *confidence = Some("1.0".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         }
         n
@@ -7017,11 +7020,11 @@ fn test_decide_fails_if_supporting_evidence_has_empty_session_id() {
             ..
         } = &mut n
         {
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some("sess-2".to_owned());
-            *observed_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *ingested_at = Some("2026-06-01T12:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some("sess-2".into());
+            *observed_at = Some("2026-06-01T12:00:00Z".into());
+            *ingested_at = Some("2026-06-01T12:00:00Z".into());
+            *confidence = Some("1.0".into());
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         }
         n
@@ -7068,10 +7071,10 @@ fn test_decide_fails_if_contradicting_evidence_is_missing() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Prefer matches".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope {
@@ -7081,7 +7084,7 @@ fn test_decide_fails_if_contradicting_evidence_is_missing() {
                 lifecycle_phase: Some("pre_commit".to_owned()),
             }),
             contradicting_evidence: None,
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7136,10 +7139,10 @@ fn test_decide_fails_if_edited_then_approved_lacks_proposed_rule_text() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: None,
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope {
@@ -7149,7 +7152,7 @@ fn test_decide_fails_if_edited_then_approved_lacks_proposed_rule_text() {
                 lifecycle_phase: Some("pre_commit".to_owned()),
             }),
             contradicting_evidence: Some(vec![]),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7202,12 +7205,12 @@ fn test_pending_candidates_excludes_any_terminal_decision() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("Rule text".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7228,12 +7231,12 @@ fn test_pending_candidates_excludes_any_terminal_decision() {
     } = dec1
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             outcome: Some("rejected".to_owned()),
             decided_at: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7254,12 +7257,12 @@ fn test_pending_candidates_excludes_any_terminal_decision() {
     } = dec2
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             candidate_id: Some(cand_id.to_owned()),
             outcome: Some("deferred".to_owned()),
             decided_at: Some("2026-06-02T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7294,14 +7297,14 @@ fn test_audit_trail_validates_candidate_metadata() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *confidence = None;
-        *evidence_quality = Some("verbatim".to_owned());
-        *user_context = UserContextFields {
+        *evidence_quality = Some("verbatim".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7345,14 +7348,14 @@ fn test_audit_trail_validates_candidate_metadata() {
     } = pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7426,12 +7429,12 @@ fn test_audit_trail_fails_for_empty_session_id() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7475,14 +7478,14 @@ fn test_audit_trail_fails_for_empty_session_id() {
     } = pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7494,7 +7497,7 @@ fn test_audit_trail_fails_for_empty_session_id() {
         .iter_mut()
         .find(|r| r.id().starts_with("agent_memory:v1:"))
     {
-        *session_id = Some(String::new());
+        *session_id = Some(String::new().into());
     }
     records.push(candidate);
 
@@ -7528,7 +7531,7 @@ fn test_decide_rightmost_resolution_prefers_redacted() {
     } = cand_raw
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         user_context.proposed_rule_text =
             Some("Secret: ghp_111111111111111111111111111111111111".to_owned());
         user_context.proposed_rule_kind = Some("preference".to_owned());
@@ -7553,7 +7556,7 @@ fn test_decide_rightmost_resolution_prefers_redacted() {
     } = cand_red
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         user_context.proposed_rule_text = Some("Secret: [API_TOKEN]".to_owned());
         user_context.proposed_rule_kind = Some("preference".to_owned());
         user_context.scope = Some(UserContextScope::default());
@@ -7627,7 +7630,7 @@ fn test_cli_decide_copies_references_for_redacted_candidate() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
         user_context.proposed_rule_text =
@@ -7730,14 +7733,14 @@ fn test_audit_trail_fails_for_missing_candidate_contradicting_evidence() {
     } = &mut pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7809,14 +7812,14 @@ fn test_audit_trail_fails_for_missing_durable_scope() {
     } = &mut pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: None, // Missing scope!
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7886,14 +7889,14 @@ fn test_audit_trail_fails_for_invalid_prompt_metadata() {
     } = &mut pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -7963,14 +7966,14 @@ fn test_audit_trail_fails_for_missing_decision_approver() {
     } = &mut pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -8037,15 +8040,15 @@ fn test_audit_trail_fails_for_missing_durable_kind_specific_fields() {
     } = &mut wf
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("workflow_rule".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
             // missing triggers and action_summary!
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 
@@ -8088,14 +8091,14 @@ fn test_cli_decide_copies_agent_memory_evidence_edges() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MyPreferenceRule".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     let mut records = Vec::new();
@@ -8227,14 +8230,14 @@ fn test_cli_decide_fails_on_conflicting_copied_evidence_edges() {
     } = cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MyPreferenceRule".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     let mut records = Vec::new();
@@ -8356,14 +8359,14 @@ fn test_audit_trail_fails_for_invalid_contradicting_evidence_links() {
     } = candidate
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
+        *domain = Some("user_context".into());
         *valid_time = Some("2026-06-01T12:00:00Z".to_owned());
         *valid_time_source = Some("inferred_from_transaction_time".to_owned());
-        *user_context = UserContextFields {
+        **user_context = UserContextPayload {
             proposed_rule_text: Some("MyPreferenceRule".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
     let dec_id = "dec_invalid_contra";
@@ -8406,14 +8409,14 @@ fn test_audit_trail_fails_for_invalid_contradicting_evidence_links() {
     } = &mut pref
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *domain = Some("user_context".to_owned());
-        *user_context = UserContextFields {
+        *domain = Some("user_context".into());
+        **user_context = UserContextPayload {
             rule_text: Some("RuleText".to_owned()),
             proposed_rule_kind: Some("preference".to_owned()),
             scope: Some(UserContextScope::default()),
             approval_decision_id: Some(dec_id.to_owned()),
             active_from: Some("2026-06-01T12:00:00Z".to_owned()),
-            ..UserContextFields::empty()
+            ..UserContextPayload::empty()
         };
     }
 

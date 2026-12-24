@@ -1341,7 +1341,7 @@ mod tests {
                 ..
             } = r
             {
-                *source_artifact_hash = Some("abc123hash".to_owned());
+                *source_artifact_hash = Some("abc123hash".into());
             }
         }
 

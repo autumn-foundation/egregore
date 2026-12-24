@@ -1666,10 +1666,10 @@ mod reviewer_identity_tests {
         } = &mut rec
         {
             *schema_version = PROJECT_SCHEMA_VERSION;
-            *domain = Some("project".to_owned());
+            *domain = Some("project".into());
             if kind == NodeKind::ExternalIdentity {
-                *author = login.map(str::to_owned);
-                *identity_system = Some("github".to_owned());
+                *author = login.map(str::to_owned).map(Into::into);
+                *identity_system = Some("github".into());
             }
         }
         rec
@@ -2242,9 +2242,9 @@ mod decision_section_tests {
             ..
         } = &mut node
         {
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-1".to_owned());
-            *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-1".into());
+            *observed_at = Some("2026-01-01T00:00:00Z".into());
             *evidence_links = Some(vec![evidence_link(symbol_id, relation)]);
         }
         node
@@ -2357,9 +2357,9 @@ mod decision_section_tests {
             ..
         } = &mut decision
         {
-            *agent_id = Some("agent-1".to_owned());
-            *session_id = Some("sess-1".to_owned());
-            *confidence = Some("0.9".to_owned());
+            *agent_id = Some("agent-1".into());
+            *session_id = Some("sess-1".into());
+            *confidence = Some("0.9".into());
             *evidence_links = Some(vec![EvidenceLink {
                 target_record_id: Some("codegraph:v5:sym-foo".to_owned()),
                 target_domain: "codegraph".to_owned(),
@@ -2409,7 +2409,7 @@ mod decision_section_tests {
         .with_domain("agent_memory", AGENT_MEMORY_SCHEMA_VERSION)
         .with_rationale_summary("some reason");
         if let GraphRecord::Node { agent_id, .. } = &mut decision {
-            *agent_id = Some("agent-9".to_owned());
+            *agent_id = Some("agent-9".into());
         }
         let records = vec![decision];
         let trust = TrustIndex::build(&records);
@@ -2433,7 +2433,7 @@ mod decision_section_tests {
         .with_decision_text("decide X")
         .with_rationale_summary("because Y");
         if let GraphRecord::Node { agent_id, .. } = &mut decision {
-            *agent_id = Some("agent-1".to_owned());
+            *agent_id = Some("agent-1".into());
         }
         let records = vec![decision];
         let trust = TrustIndex::build(&records);

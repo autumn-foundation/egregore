@@ -1041,7 +1041,7 @@ fn superseded_symbol(id: &str, name: &str, summary: &str, superseded_by_id: &str
     let GraphRecord::Node { superseded_by, .. } = &mut record else {
         unreachable!("current_symbol_record must create a node");
     };
-    *superseded_by = Some(superseded_by_id.to_owned());
+    *superseded_by = Some(superseded_by_id.to_owned().into());
     record
 }
 

@@ -226,15 +226,15 @@ pub fn read_patch(repo: &Path, base: &str, target: &Target) -> Result<Vec<PatchF
     Ok(files)
 }
 
-/// An untracked file as a new file: every line is added. One that is not UTF-8
-/// text inside the repository carries no lines, like a binary file in a diff.
+/// An untracked file as a new file: every line is added, decoded as the lines
+/// of a tracked file are, so staging it changes nothing. One that is not a
+/// regular file inside the repository carries no lines.
 fn untracked_file(repo: &Path, path: String) -> PatchFile {
     let full = repo.join(&path);
-    let text = std::fs::symlink_metadata(&full)
-        .is_ok_and(|meta| meta.is_file())
-        .then(|| crate::fs::read_repo_file(repo, &full).ok())
-        .flatten()
-        .unwrap_or_default();
+    let readable = std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file())
+        && crate::fs::resolves_within_repo(repo, &full).unwrap_or(false);
+    let bytes = readable.then(|| std::fs::read(&full).ok()).flatten();
+    let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default());
     let added: Vec<String> = text.lines().map(str::to_owned).collect();
     let hunks = if added.is_empty() {
         Vec::new()

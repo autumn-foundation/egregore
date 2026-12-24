@@ -116,14 +116,14 @@ fn test_record_scrubbing_and_hashing() {
         ..
     } = &mut obs_node
     {
-        *text = Some("This is a sensitive transcript text".to_owned());
+        *text = Some("This is a sensitive transcript text".into());
         *stdout_handle = Some(Box::new(OutputHandle {
             inline: Some("sensitive stdout output".to_owned()),
             hash: "blake3-stdout-hash-val".to_owned(),
             bytes: 24,
         }));
         // Provide a valid source handle so it doesn't fail citation checks yet
-        *source_handle = Some("src/observation.txt".to_owned());
+        *source_handle = Some("src/observation.txt".into());
     }
 
     let records = vec![repo_node, obs_node];
@@ -238,7 +238,7 @@ fn test_bundle_verification() {
     );
 
     if let GraphRecord::Node { source_handle, .. } = &mut obs_node {
-        *source_handle = Some("src/obs.txt".to_owned());
+        *source_handle = Some("src/obs.txt".into());
     }
 
     let edge = GraphRecord::edge(
@@ -281,7 +281,7 @@ fn test_bundle_verification() {
         .find(|r| r.record.id() == "obs-1")
         .unwrap();
     if let GraphRecord::Node { text, .. } = &mut obs_rec.record {
-        *text = Some("unredacted API token: sk_live_12345abcdef".to_owned());
+        *text = Some("unredacted API token: sk_live_12345abcdef".into());
     }
     let report = verify_bundle(&bundle);
     assert!(!report.ok);
@@ -353,8 +353,8 @@ fn test_bundle_cli_workflow() {
         ..
     } = &mut obs_node
     {
-        *source_handle = Some("src/obs.txt".to_owned());
-        *text = Some("This contains sensitive text".to_owned());
+        *source_handle = Some("src/obs.txt".into());
+        *text = Some("This contains sensitive text".into());
         *schema_version = 1;
     }
 
@@ -474,7 +474,7 @@ fn test_bundle_cli_workflow() {
         ..
     } = &mut uncited_obs
     {
-        *text = Some("Uncited text".to_owned());
+        *text = Some("Uncited text".into());
         *schema_version = 1;
     }
 
@@ -588,7 +588,7 @@ fn test_bundle_cli_workflow() {
         ..
     } = &mut obs_node_ok
     {
-        *source_handle = Some("src/obs.txt".to_owned());
+        *source_handle = Some("src/obs.txt".into());
         *schema_version = 1;
     }
     let records3 = vec![repo_node_with_secret, obs_node_ok];
@@ -658,8 +658,8 @@ fn test_author_email_scrubbing_on_export() {
         ..
     } = &mut commit_node
     {
-        *author_name = Some("Alice".to_owned());
-        *author_email = Some("alice@example.com".to_owned());
+        *author_name = Some("Alice".into());
+        *author_email = Some("alice@example.com".into());
     }
 
     let records = vec![repo_node, commit_node];
@@ -717,8 +717,8 @@ fn test_verify_bundle_fails_on_unredacted_email() {
         ..
     } = &mut commit_node
     {
-        *author_name = Some("Alice".to_owned());
-        *author_email = Some("alice@example.com".to_owned());
+        *author_name = Some("Alice".into());
+        *author_email = Some("alice@example.com".into());
     }
 
     // Directly put the unredacted node into a bundle record
