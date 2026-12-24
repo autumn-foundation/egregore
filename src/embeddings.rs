@@ -49,7 +49,7 @@ pub struct EmbeddingCandidate {
     /// Human-readable name when available.
     pub name: Option<String>,
     /// Git and bitemporal provenance when this candidate came from history replay.
-    pub temporal: Option<TemporalMetadata>,
+    pub temporal: Option<crate::shared_value::Shared<TemporalMetadata>>,
 }
 
 /// Embedding vector associated with one candidate.
@@ -87,13 +87,13 @@ impl EmbeddingVectorKey {
         let GraphRecord::Node { id, temporal, .. } = record else {
             return None;
         };
-        Some(Self::from_parts(id, temporal.as_ref()))
+        Some(Self::from_parts(id, temporal.as_deref()))
     }
 
     /// Builds a vector key from a selected embedding candidate.
     #[must_use]
     pub fn from_candidate(candidate: &EmbeddingCandidate) -> Self {
-        Self::from_parts(&candidate.record_id, candidate.temporal.as_ref())
+        Self::from_parts(&candidate.record_id, candidate.temporal.as_deref())
     }
 
     fn from_parts(record_id: &str, temporal: Option<&TemporalMetadata>) -> Self {

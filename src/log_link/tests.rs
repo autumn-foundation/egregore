@@ -113,8 +113,8 @@ fn agent_run(id: &str, start: &str, end: &str) -> GraphRecord {
         ..
     } = &mut n
     {
-        *started_at = Some(start.to_owned());
-        *finished_at = Some(end.to_owned());
+        *started_at = Some(start.to_owned().into());
+        *finished_at = Some(end.to_owned().into());
     }
     n
 }

@@ -253,7 +253,7 @@ pub fn unreferenced_symbols<'a>(
             }
             NodeKind::Diagnostic if domain.is_none() => {
                 if let Some(path) = repo_relative_path.as_deref() {
-                    diagnostic_rows.push((id.as_str(), path, name.as_deref(), temporal.as_ref()));
+                    diagnostic_rows.push((id.as_str(), path, name.as_deref(), temporal.as_deref()));
                 }
             }
             _ => {}

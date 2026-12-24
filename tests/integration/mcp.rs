@@ -67,13 +67,13 @@ fn make_observation(id: &str, text: &str, target_id: &str) -> GraphRecord {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("test-agent".to_owned());
-        *agent_kind = Some("other".to_owned());
-        *session_id = Some("sess-001".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
-        *source_handle = Some("src/lib.rs:sha256:abc".to_owned());
-        *text_field = Some(text.to_owned());
+        *agent_id = Some("test-agent".into());
+        *agent_kind = Some("other".into());
+        *session_id = Some("sess-001".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
+        *confidence = Some("0.9".into());
+        *source_handle = Some("src/lib.rs:sha256:abc".into());
+        *text_field = Some(text.to_owned().into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(target_id.to_owned()),
             target_domain: "codegraph".to_owned(),

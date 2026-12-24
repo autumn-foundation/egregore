@@ -1364,11 +1364,11 @@ fn fixture_context_seeded() -> (tempfile::TempDir, PathBuf) {
         ..
     } = obs
     {
-        *text = Some("my_function needs error handling".to_owned());
-        *agent_id = Some("agent:ctx_test".to_owned());
-        *session_id = Some("session:ctx_test".to_owned());
-        *observed_at = Some("2026-03-01T12:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *text = Some("my_function needs error handling".into());
+        *agent_id = Some("agent:ctx_test".into());
+        *session_id = Some("session:ctx_test".into());
+        *observed_at = Some("2026-03-01T12:00:00Z".into());
+        *confidence = Some("0.9".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id.clone()),
@@ -1399,7 +1399,7 @@ fn fixture_context_seeded() -> (tempfile::TempDir, PathBuf) {
         ..
     } = task
     {
-        *title = Some("Add error handling to my_function".to_owned());
+        *title = Some("Add error handling to my_function".into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id.clone()),
@@ -1432,8 +1432,8 @@ fn fixture_context_seeded() -> (tempfile::TempDir, PathBuf) {
     } = ver
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("passed".to_owned());
-        *verification_kind = Some("test_run".to_owned());
+        *status = Some("passed".into());
+        *verification_kind = Some("test_run".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
             target_domain: "codegraph".to_owned(),
@@ -2053,7 +2053,7 @@ fn query_context_task_body_handle_in_project_state() {
         ..
     } = task
     {
-        *title = Some("Implement body_handle_fn".to_owned());
+        *title = Some("Implement body_handle_fn".into());
         *schema_version = aletheia_egregore::ir::PROJECT_SCHEMA_VERSION;
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
@@ -2278,11 +2278,11 @@ fn query_context_failure_record_carries_failure_kind_and_exit_code() {
     } = fail
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-04-01T10:00:00Z".to_owned());
-        *confidence = Some("1.0".to_owned());
-        *failure_kind = Some("command_failure".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-04-01T10:00:00Z".into());
+        *confidence = Some("1.0".into());
+        *failure_kind = Some("command_failure".into());
         *exit_code = Some(1);
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
@@ -2382,10 +2382,10 @@ fn query_context_command_run_carries_execution_metadata() {
     } = run
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("passed".to_owned());
+        *status = Some("passed".into());
         *exit_code = Some(0);
-        *executed_at = Some("2026-04-01T11:00:00Z".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *executed_at = Some("2026-04-01T11:00:00Z".into());
+        *evidence_quality = Some("verbatim".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
             target_domain: "codegraph".to_owned(),
@@ -2488,10 +2488,10 @@ fn query_context_patch_artifact_carries_patch_metadata() {
     } = patch_record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *base_commit = Some("aabbccdd".to_owned());
+        *base_commit = Some("aabbccdd".into());
         *patch_bytes_size = Some(1234);
-        *producer_session_id = Some("session:patch_ctx_test".to_owned());
-        *patch_status = Some("valid".to_owned());
+        *producer_session_id = Some("session:patch_ctx_test".into());
+        *patch_status = Some("valid".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
             target_domain: "codegraph".to_owned(),
@@ -2686,10 +2686,10 @@ fn query_context_decision_carries_summary() {
     } = decision
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent:test".to_owned());
-        *session_id = Some("session:test".to_owned());
-        *observed_at = Some("2026-04-01T09:00:00Z".to_owned());
-        *confidence = Some("0.95".to_owned());
+        *agent_id = Some("agent:test".into());
+        *session_id = Some("session:test".into());
+        *observed_at = Some("2026-04-01T09:00:00Z".into());
+        *confidence = Some("0.95".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
             target_domain: "codegraph".to_owned(),
@@ -2793,10 +2793,10 @@ fn query_context_file_edit_carries_fileedit_metadata() {
     } = file_edit
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *edit_kind = Some("modify".to_owned());
+        *edit_kind = Some("modify".into());
         *hunk_count = Some(3);
-        *linked_turn_id = Some("agent_memory:v1:turn:fe_ctx_turn".to_owned());
-        *linked_patch_id = Some("agent_memory:v1:patch:fe_ctx_patch".to_owned());
+        *linked_turn_id = Some("agent_memory:v1:turn:fe_ctx_turn".into());
+        *linked_patch_id = Some("agent_memory:v1:patch:fe_ctx_patch".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(sym_id),
             target_domain: "codegraph".to_owned(),
@@ -3061,12 +3061,14 @@ fn fixture_context_with_supersession() -> (tempfile::TempDir, PathBuf) {
         } = obs
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *text = Some(format!("Observation text {id_str}"));
-            *agent_id = Some("agent:test".to_owned());
-            *session_id = Some(format!("session:{id_str}"));
-            *observed_at = Some("2026-03-01T12:00:00Z".to_owned());
-            *confidence = Some("0.9".to_owned());
-            *node_sub_by = superseded_by.map(|s| agent_memory_stable_id(&["obs", s]));
+            *text = Some(format!("Observation text {id_str}").into());
+            *agent_id = Some("agent:test".into());
+            *session_id = Some(format!("session:{id_str}").into());
+            *observed_at = Some("2026-03-01T12:00:00Z".into());
+            *confidence = Some("0.9".into());
+            *node_sub_by = superseded_by
+                .map(|s| agent_memory_stable_id(&["obs", s]))
+                .map(Into::into);
             *evidence_links = Some(vec![EvidenceLink {
                 target_record_id: Some(sym_id.clone()),
                 target_domain: "codegraph".to_owned(),

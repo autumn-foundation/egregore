@@ -85,9 +85,9 @@ fn memory_node(
         ..
     } = &mut node
     {
-        *aid = Some(agent_id.to_owned());
-        *oa = Some(observed_at.to_owned());
-        *conf = Some(confidence.to_owned());
+        *aid = Some(agent_id.to_owned().into());
+        *oa = Some(observed_at.to_owned().into());
+        *conf = Some(confidence.to_owned().into());
         *evidence_links = Some(links);
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
     }
@@ -194,7 +194,7 @@ fn seed() -> Fixture {
         vec![link(&sym_login_id, "codegraph", "OBSERVES")],
     );
     if let GraphRecord::Node { text, .. } = &mut obs_login_racy {
-        *text = Some(format!("{RAW_TEXT_SENTINEL}: login races under refresh"));
+        *text = Some(format!("{RAW_TEXT_SENTINEL}: login races under refresh").into());
     }
     graph.push(obs_login_racy);
 
@@ -244,12 +244,12 @@ fn seed() -> Fixture {
     } = &mut test_login_pass
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *executed_at = Some("2026-01-04T00:00:00Z".to_owned());
-        *agent_id = Some("agent_3".to_owned());
-        *observed_at = Some("2026-01-04T00:00:00Z".to_owned());
-        *confidence = Some("1.0".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("test_run".into());
+        *executed_at = Some("2026-01-04T00:00:00Z".into());
+        *agent_id = Some("agent_3".into());
+        *observed_at = Some("2026-01-04T00:00:00Z".into());
+        *confidence = Some("1.0".into());
         *evidence_links = Some(vec![link(&sym_login_id, "codegraph", "VALIDATED_BY")]);
     }
     graph.push(test_login_pass);
@@ -286,8 +286,8 @@ fn seed() -> Fixture {
     } = &mut pref
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *observed_at = Some("2026-01-06T00:00:00Z".to_owned());
-        *confidence = Some("0.95".to_owned());
+        *observed_at = Some("2026-01-06T00:00:00Z".into());
+        *confidence = Some("0.95".into());
         *evidence_links = Some(vec![link(&sym_refresh_id, "codegraph", "MENTIONS_SYMBOL")]);
         user_context.decided_by = Some("mark".to_owned());
         user_context.rule_text = Some(format!("{RAW_RULE_SENTINEL}: redacted rule body"));

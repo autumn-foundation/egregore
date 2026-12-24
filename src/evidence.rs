@@ -806,8 +806,8 @@ fn build_agent_node(agent_id: &str, agent_kind: &str) -> GraphRecord {
         source_snapshot: None,
         text: None,
         superseded_by: None,
-        agent_id: Some(agent_id.to_owned()),
-        agent_kind: Some(agent_kind.to_owned()),
+        agent_id: Some(agent_id.to_owned().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
         session_id: None,
         observed_at: None,
         ingested_at: None,
@@ -840,7 +840,7 @@ fn build_agent_node(agent_id: &str, agent_kind: &str) -> GraphRecord {
         discovered_at: None,
         transaction_time: None,
         summary: format!("Agent {agent_id}"),
-        domain: Some("agent_memory".to_owned()),
+        domain: Some("agent_memory".into()),
         importer_id: None,
         importer_version: None,
         source_artifact_path: None,
@@ -946,15 +946,15 @@ fn build_agent_session_node(prov: &EvidenceProvenance, agent_kind: &str) -> Grap
         source_snapshot: None,
         text: None,
         superseded_by: None,
-        agent_id: Some(prov.agent_id.clone()),
-        agent_kind: Some(agent_kind.to_owned()),
-        session_id: Some(prov.session_id.clone()),
+        agent_id: Some(prov.agent_id.clone().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
+        session_id: Some(prov.session_id.clone().into()),
         // observed_at is included in the stable ID so two writes with different observed_at
         // produce distinct session nodes. This makes each node payload-invariant for its ID
         // and satisfies the ingest validator's requirement for non-null timestamps on
         // agent-memory nodes other than Agent.
-        observed_at: Some(prov.observed_at.clone()),
-        ingested_at: Some(prov.observed_at.clone()),
+        observed_at: Some(prov.observed_at.clone().into()),
+        ingested_at: Some(prov.observed_at.clone().into()),
         confidence: None,
         source_handle: None,
         redaction_policy_version: None,
@@ -984,7 +984,7 @@ fn build_agent_session_node(prov: &EvidenceProvenance, agent_kind: &str) -> Grap
         discovered_at: None,
         transaction_time: None,
         summary: format!("AgentSession {}", prov.session_id),
-        domain: Some("agent_memory".to_owned()),
+        domain: Some("agent_memory".into()),
         importer_id: None,
         importer_version: None,
         source_artifact_path: None,
@@ -1303,15 +1303,15 @@ pub fn build_observation_records_with_producer(
         author_email: None,
         repository_identity: None,
         source_snapshot: None,
-        text: Some(redacted_text.clone()),
+        text: Some(redacted_text.clone().into()),
         superseded_by: None,
-        agent_id: Some(req.provenance.agent_id.clone()),
-        agent_kind: Some(agent_kind.to_owned()),
-        session_id: Some(req.provenance.session_id.clone()),
-        observed_at: Some(req.provenance.observed_at.clone()),
-        ingested_at: Some(req.provenance.observed_at.clone()),
-        confidence: Some(req.confidence.to_string()),
-        source_handle: req.provenance.source_handle.clone(),
+        agent_id: Some(req.provenance.agent_id.clone().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
+        session_id: Some(req.provenance.session_id.clone().into()),
+        observed_at: Some(req.provenance.observed_at.clone().into()),
+        ingested_at: Some(req.provenance.observed_at.clone().into()),
+        confidence: Some(req.confidence.to_string().into()),
+        source_handle: req.provenance.source_handle.clone().map(Into::into),
         redaction_policy_version,
         valid_time: None,
         valid_time_source: None,
@@ -1344,7 +1344,7 @@ pub fn build_observation_records_with_producer(
             req.provenance.session_id,
             redacted_text.chars().take(60).collect::<String>()
         ),
-        domain: Some("agent_memory".to_owned()),
+        domain: Some("agent_memory".into()),
         importer_id: None,
         importer_version: None,
         source_artifact_path: None,
@@ -1399,7 +1399,7 @@ pub fn build_observation_records_with_producer(
         history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
-        producer: Some(producer.clone()),
+        producer: Some(producer.clone().into()),
     };
 
     let agent_node = build_agent_node(&req.provenance.agent_id, agent_kind);
@@ -1439,7 +1439,7 @@ pub fn build_observation_records_with_producer(
                 crate::ir::GraphRecord::Node { producer: p, .. }
                 | crate::ir::GraphRecord::Edge { producer: p, .. }
                 | crate::ir::GraphRecord::Tombstone { producer: p, .. } => {
-                    *p = Some(producer.clone());
+                    *p = Some(producer.clone().into());
                 }
             }
             record
@@ -1479,9 +1479,9 @@ fn into_decision_node(mut node: GraphRecord, fields: &DecisionFields<'_>) -> Gra
     {
         fields.id.clone_into(id);
         *kind = NodeKind::Decision;
-        *decision_text = Some(fields.decision_text.to_owned());
-        *rationale_summary = Some(fields.rationale.to_owned());
-        *text = Some(fields.decision_text.to_owned());
+        *decision_text = Some(fields.decision_text.to_owned().into());
+        *rationale_summary = Some(fields.rationale.to_owned().into());
+        *text = Some(fields.decision_text.to_owned().into());
         *summary = format!(
             "Decision by {} on {}: {}",
             fields.agent_id,
@@ -1591,7 +1591,7 @@ pub fn build_decision_records_with_producer(
             } => {
                 let mut edge = build_authored_by_edge(&decision_id, &session_node_id);
                 if let GraphRecord::Edge { producer: p, .. } = &mut edge {
-                    *p = Some(producer.clone());
+                    *p = Some(producer.clone().into());
                 }
                 records.push(edge);
             }
@@ -1776,15 +1776,15 @@ pub fn build_failure_records(
         author_email: None,
         repository_identity: None,
         source_snapshot: None,
-        text: Some(excerpt.clone()),
+        text: Some(excerpt.clone().into()),
         superseded_by: None,
-        agent_id: Some(req.provenance.agent_id.clone()),
-        agent_kind: Some(agent_kind.to_owned()),
-        session_id: Some(req.provenance.session_id.clone()),
-        observed_at: Some(req.provenance.observed_at.clone()),
-        ingested_at: Some(req.provenance.observed_at.clone()),
+        agent_id: Some(req.provenance.agent_id.clone().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
+        session_id: Some(req.provenance.session_id.clone().into()),
+        observed_at: Some(req.provenance.observed_at.clone().into()),
+        ingested_at: Some(req.provenance.observed_at.clone().into()),
         confidence: None,
-        source_handle: req.provenance.source_handle.clone(),
+        source_handle: req.provenance.source_handle.clone().map(Into::into),
         redaction_policy_version,
         valid_time: None,
         valid_time_source: None,
@@ -1818,7 +1818,7 @@ pub fn build_failure_records(
             req.provenance.session_id,
             excerpt.chars().take(60).collect::<String>()
         ),
-        domain: Some("agent_memory".to_owned()),
+        domain: Some("agent_memory".into()),
         importer_id: None,
         importer_version: None,
         source_artifact_path: None,
@@ -1847,7 +1847,7 @@ pub fn build_failure_records(
         produced_evidence_id: None,
         started_at: None,
         finished_at: None,
-        failure_kind: Some(req.failure_kind.clone()),
+        failure_kind: Some(req.failure_kind.clone().into()),
         exit_code: req.exit_code,
         turn_index: None,
         stdout_handle: None,
@@ -1876,7 +1876,7 @@ pub fn build_failure_records(
         // Deterministic producer timestamp: identical failure inputs must
         // re-emit byte-identical records (issue #264 idempotency), so the
         // request's observed_at stands in for the wall clock here.
-        producer: Some(evidence_producer_at(&req.provenance.observed_at)),
+        producer: Some(evidence_producer_at(&req.provenance.observed_at).into()),
     };
 
     let agent_node = build_agent_node(&req.provenance.agent_id, agent_kind);
@@ -2063,13 +2063,13 @@ pub fn build_command_evidence_records(
         source_snapshot: None,
         text: None,
         superseded_by: None,
-        agent_id: Some(req.provenance.agent_id.clone()),
-        agent_kind: Some(agent_kind.to_owned()),
-        session_id: Some(req.provenance.session_id.clone()),
-        observed_at: Some(req.provenance.observed_at.clone()),
-        ingested_at: Some(req.provenance.observed_at.clone()),
+        agent_id: Some(req.provenance.agent_id.clone().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
+        session_id: Some(req.provenance.session_id.clone().into()),
+        observed_at: Some(req.provenance.observed_at.clone().into()),
+        ingested_at: Some(req.provenance.observed_at.clone().into()),
         confidence: None,
-        source_handle: req.provenance.source_handle.clone(),
+        source_handle: req.provenance.source_handle.clone().map(Into::into),
         redaction_policy_version,
         valid_time: None,
         valid_time_source: None,
@@ -2100,11 +2100,11 @@ pub fn build_command_evidence_records(
             "CommandEvidence by {} in {} at {} (exit {})",
             req.provenance.agent_id, req.provenance.session_id, req.executed_at, req.exit_code
         ),
-        domain: Some("agent_memory".to_owned()),
+        domain: Some("agent_memory".into()),
         importer_id: None,
         importer_version: None,
-        source_artifact_path: Some(req.source_artifact_path.clone()),
-        source_artifact_hash: Some(req.source_artifact_hash.clone()),
+        source_artifact_path: Some(req.source_artifact_path.clone().into()),
+        source_artifact_hash: Some(req.source_artifact_hash.clone().into()),
         patch_status: None,
         base_commit: None,
         unknown_base_reason: None,
@@ -2134,10 +2134,10 @@ pub fn build_command_evidence_records(
         turn_index: None,
         stdout_handle,
         stderr_handle,
-        evidence_quality: Some(req.evidence_quality.clone()),
-        executed_at: Some(req.executed_at.clone()),
+        evidence_quality: Some(req.evidence_quality.clone().into()),
+        executed_at: Some(req.executed_at.clone().into()),
         verification_kind: None,
-        status: Some(exit_status.to_owned()),
+        status: Some(exit_status.to_owned().into()),
         review_kind: None,
         review_state: None,
         in_reply_to_id: None,
@@ -2155,7 +2155,7 @@ pub fn build_command_evidence_records(
         history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
-        producer: Some(evidence_producer()),
+        producer: Some(evidence_producer().into()),
     };
 
     Ok(EvidenceWriteOutcome {
@@ -2345,13 +2345,13 @@ pub fn build_artifact_records(
         source_snapshot: None,
         text: None,
         superseded_by: None,
-        agent_id: Some(req.provenance.agent_id.clone()),
-        agent_kind: Some(agent_kind.to_owned()),
-        session_id: Some(req.provenance.session_id.clone()),
-        observed_at: Some(req.provenance.observed_at.clone()),
-        ingested_at: Some(req.provenance.observed_at.clone()),
+        agent_id: Some(req.provenance.agent_id.clone().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
+        session_id: Some(req.provenance.session_id.clone().into()),
+        observed_at: Some(req.provenance.observed_at.clone().into()),
+        ingested_at: Some(req.provenance.observed_at.clone().into()),
         confidence: None,
-        source_handle: req.provenance.source_handle.clone(),
+        source_handle: req.provenance.source_handle.clone().map(Into::into),
         redaction_policy_version,
         valid_time: Some(req.provenance.observed_at.clone()),
         valid_time_source: Some("produced_at".to_owned()),
@@ -2383,20 +2383,20 @@ pub fn build_artifact_records(
             req.provenance.agent_id,
             sorted_target_files.join(", ")
         ),
-        domain: Some("artifact".to_owned()),
+        domain: Some("artifact".into()),
         importer_id: None,
         importer_version: None,
-        source_artifact_path: Some(req.source_artifact_path.clone()),
-        source_artifact_hash: Some(req.source_artifact_hash.clone()),
-        patch_status: Some(req.patch_status.clone()),
-        base_commit: base_commit_field,
-        unknown_base_reason,
+        source_artifact_path: Some(req.source_artifact_path.clone().into()),
+        source_artifact_hash: Some(req.source_artifact_hash.clone().into()),
+        patch_status: Some(req.patch_status.clone().into()),
+        base_commit: base_commit_field.map(Into::into),
+        unknown_base_reason: unknown_base_reason.map(Into::into),
         target_files: Some(sorted_target_files),
-        patch_bytes_hash: Some(patch_hash),
+        patch_bytes_hash: Some(patch_hash.into()),
         patch_bytes_size: Some(raw_bytes_size),
         patch_handle: Some(patch_handle),
-        validation_summary: Some(redacted_validation_summary),
-        producer_session_id: Some(session_node_id.clone()),
+        validation_summary: Some(redacted_validation_summary.into()),
+        producer_session_id: Some(session_node_id.clone().into()),
         edit_kind: None,
         before_hash: None,
         after_hash: None,
@@ -2438,7 +2438,7 @@ pub fn build_artifact_records(
         history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
-        producer: Some(evidence_producer()),
+        producer: Some(evidence_producer().into()),
     };
 
     // The artifact references a specific AgentSession via producer_session_id; include
@@ -2596,17 +2596,18 @@ pub fn build_verification_records(
         source_snapshot: None,
         text: None,
         superseded_by: None,
-        agent_id: Some(req.provenance.agent_id.to_ascii_lowercase()),
-        agent_kind: Some(agent_kind.to_owned()),
-        session_id: Some(req.provenance.session_id.to_ascii_lowercase()),
-        observed_at: Some(req.provenance.observed_at.clone()),
-        ingested_at: Some(req.provenance.observed_at.clone()),
+        agent_id: Some(req.provenance.agent_id.to_ascii_lowercase().into()),
+        agent_kind: Some(agent_kind.to_owned().into()),
+        session_id: Some(req.provenance.session_id.to_ascii_lowercase().into()),
+        observed_at: Some(req.provenance.observed_at.clone().into()),
+        ingested_at: Some(req.provenance.observed_at.clone().into()),
         confidence: None,
         source_handle: req
             .provenance
             .source_handle
             .as_deref()
-            .map(str::to_ascii_lowercase),
+            .map(str::to_ascii_lowercase)
+            .map(Into::into),
         redaction_policy_version,
         valid_time: None,
         valid_time_source: None,
@@ -2640,11 +2641,11 @@ pub fn build_verification_records(
             req.provenance.session_id.to_ascii_lowercase(),
             req.executed_at
         ),
-        domain: Some("verification".to_owned()),
+        domain: Some("verification".into()),
         importer_id: None,
         importer_version: None,
-        source_artifact_path: Some(req.source_artifact_path.to_ascii_lowercase()),
-        source_artifact_hash: Some(req.source_artifact_hash.to_ascii_lowercase()),
+        source_artifact_path: Some(req.source_artifact_path.to_ascii_lowercase().into()),
+        source_artifact_hash: Some(req.source_artifact_hash.to_ascii_lowercase().into()),
         patch_status: None,
         base_commit: None,
         unknown_base_reason: None,
@@ -2666,7 +2667,7 @@ pub fn build_verification_records(
         arguments_summary: None,
         arguments_handle: None,
         result_handle: None,
-        produced_evidence_id: req.linked_command_evidence_id.clone(),
+        produced_evidence_id: req.linked_command_evidence_id.clone().map(Into::into),
         started_at: None,
         finished_at: None,
         failure_kind: None,
@@ -2674,10 +2675,10 @@ pub fn build_verification_records(
         turn_index: None,
         stdout_handle,
         stderr_handle: None,
-        evidence_quality: Some(req.evidence_quality.clone()),
-        executed_at: Some(req.executed_at.clone()),
-        verification_kind: Some(req.verification_kind.to_ascii_lowercase()),
-        status: Some(req.status.clone()),
+        evidence_quality: Some(req.evidence_quality.clone().into()),
+        executed_at: Some(req.executed_at.clone().into()),
+        verification_kind: Some(req.verification_kind.to_ascii_lowercase().into()),
+        status: Some(req.status.clone().into()),
         review_kind: None,
         review_state: None,
         in_reply_to_id: None,
@@ -2695,7 +2696,7 @@ pub fn build_verification_records(
         history_delta: None,
         embedding_model: None,
         user_context: crate::ir::UserContextFields::empty(),
-        producer: Some(evidence_producer()),
+        producer: Some(evidence_producer().into()),
     };
 
     let mut records = vec![ver_node];

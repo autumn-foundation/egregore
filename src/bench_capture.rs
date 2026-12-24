@@ -715,30 +715,33 @@ fn build_benchmark_run_node(
     } = &mut node
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
-        *verification_kind = Some("benchmark_run".to_owned());
+        *domain = Some("verification".into());
+        *verification_kind = Some("benchmark_run".into());
         // `status` records that the run was captured; the numeric outcome is
         // the verdict in the normalized summary, not a pass/fail boolean.
-        *status = Some("pass".to_owned());
-        *executed_at = Some(req.executed_at.to_owned());
-        *source_artifact_path = Some(bench.new_estimates_path.clone());
-        *source_artifact_hash = Some(bench.new_artifact_hash.clone());
-        *evidence_quality = Some("summarized".to_owned());
+        *status = Some("pass".into());
+        *executed_at = Some(req.executed_at.to_owned().into());
+        *source_artifact_path = Some(bench.new_estimates_path.clone().into());
+        *source_artifact_hash = Some(bench.new_artifact_hash.clone().into());
+        *evidence_quality = Some("summarized".into());
         *stdout_handle = Some(Box::new(handle));
         // A masked credential leaves a marker; the gate requires the policy
         // version that produced it (`redaction_metadata_missing`).
         if req.command.is_some_and(|c| redact_secret_spans(c).1 > 0) {
             *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
         }
-        *temporal = Some(TemporalMetadata {
-            git_commit: req.commit.to_owned(),
-            git_parent_commits: Vec::new(),
-            valid_time: req.executed_at.to_owned(),
-            author_time: None,
-            observed_at: req.executed_at.to_owned(),
-            valid_time_source: Some("author_provided".to_owned()),
-        });
-        *producer = Some(bench_capture_producer(req.executed_at));
+        *temporal = Some(
+            TemporalMetadata {
+                git_commit: req.commit.to_owned(),
+                git_parent_commits: Vec::new(),
+                valid_time: req.executed_at.to_owned(),
+                author_time: None,
+                observed_at: req.executed_at.to_owned(),
+                valid_time_source: Some("author_provided".to_owned()),
+            }
+            .into(),
+        );
+        *producer = Some(bench_capture_producer(req.executed_at).into());
     }
     Ok(node)
 }

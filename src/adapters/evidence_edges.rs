@@ -350,7 +350,10 @@ mod tests {
         let GraphRecord::Edge { temporal, .. } = routed else {
             panic!("expected an edge");
         };
-        assert_eq!(temporal.map(|t| t.git_commit).as_deref(), Some("abc"));
+        assert_eq!(
+            temporal.map(|t| t.git_commit.clone()).as_deref(),
+            Some("abc")
+        );
     }
 
     #[test]

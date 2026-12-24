@@ -42,6 +42,7 @@ The v1 runtime directory file set is closed:
 | `idempotency.json` | Daemon only | Daemon only | Internal JSON: the write receipts at the last fold | Created on startup; may change without a schema bump because it is not client contract | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
 | `idempotency.journal.jsonl` | Daemon only | Daemon only | Internal JSONL: the receipts committed since the last fold, one per line | Created by the first commit; folded into `idempotency.json` and removed when it grows as large as that file (at least 1 MiB), and at graceful stop | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
 | `idempotency.pending.json` | Daemon only | Daemon only | Internal JSON: the receipts of writes that have not committed, with their records | Written before each write; removed when no write is pending | POSIX `0600`; Windows: current-user + SYSTEM full control, no inheritance, no broad-group access (enforced via Windows ACL) |
+| `egregored.run.json` | Daemon only | Daemon only | Internal JSON: the phase, start time, boot ID and stop reason of the last run | Written at start, once the daemon serves, and at stop; left in place. The next start logs how that run ended (`docs/cli/serve.md`, "Stops and starts in the log") | POSIX `0600`; Windows: inherits the runtime directory. It holds no secret |
 
 Additive note (issue #639): the write receipts are three files, so that a
 receipt costs its own size and not the size of every receipt before it. A
@@ -176,7 +177,7 @@ Failing any step before serving rolls back partial metadata when possible.
 
 ## 7. Shutdown Lifecycle
 
-On `eg daemon stop` or `POST /v1/admin/shutdown`, the daemon:
+On `eg daemon stop`, `POST /v1/admin/shutdown`, SIGTERM or Ctrl-C, the daemon:
 
 1. stops accepting new work
 2. drains accepted writes
@@ -184,6 +185,9 @@ On `eg daemon stop` or `POST /v1/admin/shutdown`, the daemon:
 4. rewrites `egregored.json` with `state: "stopped"`
 5. releases the lock
 6. removes nothing
+
+A second signal ends the process at once. So does a signal while the daemon
+still opens its store.
 
 On crash, `egregored.json` remains as last written, usually
 `state: "running"`. Clients use the stale-file rule to distinguish a live

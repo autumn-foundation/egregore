@@ -126,7 +126,7 @@ fn command_node(records: &[GraphRecord]) -> &GraphRecord {
 
 fn node_status(record: &GraphRecord) -> Option<String> {
     match record {
-        GraphRecord::Node { status, .. } => status.clone(),
+        GraphRecord::Node { status, .. } => status.clone().map(Into::into),
         _ => None,
     }
 }
@@ -173,7 +173,7 @@ fn verification_link_id_of(record: &GraphRecord) -> Option<String> {
         GraphRecord::Node {
             verification_link_id,
             ..
-        } => verification_link_id.clone(),
+        } => verification_link_id.clone().map(Into::into),
         _ => None,
     }
 }
@@ -886,8 +886,8 @@ fn task_node_for_gate(task_id: &str) -> GraphRecord {
         "Task: close on verus proof".to_owned(),
     );
     if let GraphRecord::Node { title, status, .. } = &mut rec {
-        *title = Some("close on verus proof".to_owned());
-        *status = Some("open".to_owned());
+        *title = Some("close on verus proof".into());
+        *status = Some("open".into());
     }
     rec
 }
@@ -909,10 +909,10 @@ fn ac_node_for_gate(ac_id: &str, task_id: &str) -> GraphRecord {
         ..
     } = &mut rec
     {
-        *parent_task_id = Some(task_id.to_owned());
+        *parent_task_id = Some(task_id.to_owned().into());
         *ordinal = Some(1);
-        *text = Some("verus proves the target".to_owned());
-        *status = Some("in_progress".to_owned());
+        *text = Some("verus proves the target".into());
+        *status = Some("in_progress".into());
     }
     rec
 }
@@ -1108,7 +1108,7 @@ fn typed_node(
         ..
     } = &mut rec
     {
-        *d = Some(domain.to_owned());
+        *d = Some(domain.to_owned().into());
         *sv = schema_version;
     }
     mutate(&mut rec);
@@ -1148,10 +1148,10 @@ fn embedded_ingest_reads_back_proof_and_linked_criterion() {
                 ..
             } = rec
             {
-                *system = Some("manual".to_owned());
-                *url = Some("https://example.invalid/issue/69".to_owned());
-                *system_native_id = Some("69".to_owned());
-                *discovered_at = Some(EXECUTED_AT.to_owned());
+                *system = Some("manual".into());
+                *url = Some("https://example.invalid/issue/69".into());
+                *system_native_id = Some("69".into());
+                *discovered_at = Some(EXECUTED_AT.to_owned().into());
             }
         },
     ));
@@ -1172,13 +1172,13 @@ fn embedded_ingest_reads_back_proof_and_linked_criterion() {
                 ..
             } = rec
             {
-                *title = Some("Prove the lemma".to_owned());
-                *status = Some("open".to_owned());
-                *source_kind = Some("manual".to_owned());
-                *source_external_link_id = Some(ext_id.clone());
+                *title = Some("Prove the lemma".into());
+                *status = Some("open".into());
+                *source_kind = Some("manual".into());
+                *source_external_link_id = Some(ext_id.clone().into());
                 *assignees = Some(vec!["operator".to_owned()]);
                 *labels = Some(Vec::new());
-                *priority = Some("normal".to_owned());
+                *priority = Some("normal".into());
             }
         },
     ));
@@ -1197,11 +1197,11 @@ fn embedded_ingest_reads_back_proof_and_linked_criterion() {
                 ..
             } = rec
             {
-                *parent_task_id = Some(task_id.clone());
+                *parent_task_id = Some(task_id.clone().into());
                 *ordinal = Some(1);
-                *text = Some("verus proves the target with no errors".to_owned());
-                *status = Some("verified".to_owned());
-                *verification_link_id = Some(outcome.command_record_id.clone());
+                *text = Some("verus proves the target with no errors".into());
+                *status = Some("verified".into());
+                *verification_link_id = Some(outcome.command_record_id.clone().into());
             }
         },
     ));
@@ -1226,13 +1226,13 @@ fn embedded_ingest_reads_back_proof_and_linked_criterion() {
                 ..
             } = rec
             {
-                *agent_id = Some("test-agent".to_owned());
-                *agent_kind = Some("test".to_owned());
-                *session_id = Some(SESSION.to_owned());
-                *observed_at = Some(EXECUTED_AT.to_owned());
-                *ingested_at = Some(EXECUTED_AT.to_owned());
-                *confidence = Some("1.0".to_owned());
-                *text = Some("verus proved the target".to_owned());
+                *agent_id = Some("test-agent".into());
+                *agent_kind = Some("test".into());
+                *session_id = Some(SESSION.to_owned().into());
+                *observed_at = Some(EXECUTED_AT.to_owned().into());
+                *ingested_at = Some(EXECUTED_AT.to_owned().into());
+                *confidence = Some("1.0".into());
+                *text = Some("verus proved the target".into());
                 *summary = "Observation: verus proved the target".to_owned();
                 *evidence_links = Some(vec![aletheia_egregore::ir::EvidenceLink {
                     target_record_id: Some(outcome.proof_record_id.clone()),

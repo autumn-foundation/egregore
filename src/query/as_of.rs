@@ -362,10 +362,10 @@ pub(super) fn collect_repo_heads(records: &[GraphRecord]) -> HashMap<&str, &str>
 }
 
 /// Extracts the temporal provenance of a node or edge record, if any.
-const fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
+fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
     match record {
         GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } => {
-            temporal.as_ref()
+            temporal.as_deref()
         }
         GraphRecord::Tombstone { .. } => None,
     }

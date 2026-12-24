@@ -154,7 +154,7 @@ fn source_identity(records: &[GraphRecord]) -> (Option<String>, Option<String>) 
                 source_artifact_path: Some(path),
                 source_artifact_hash: Some(hash),
                 ..
-            } => Some((Some(path.clone()), Some(hash.clone()))),
+            } => Some((Some(path.to_string()), Some(hash.to_string()))),
             _ => None,
         })
         .unwrap_or((None, None))
@@ -175,7 +175,7 @@ mod unit_tests {
             "summary".to_owned(),
         );
         if let GraphRecord::Node { text: t, .. } = &mut record {
-            *t = Some(text.to_owned());
+            *t = Some(text.to_owned().into());
         }
         record
     }

@@ -26,6 +26,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -38,6 +39,8 @@ use rmcp::transport::streamable_http_server::{
 };
 
 use crate::mcp::{EgregoreMcpServer, ServedPins};
+use crate::records_cache::RecordsCache;
+use crate::run_log::{RunRecord, SERVE_RUN_FILE, StopReason, StopSignals, exit_now};
 use crate::serve_data::{DataError, DataFeed, DataFeeds};
 use crate::serve_feed::{
     CodeFeedRequest, FeedConfig, FeedLimits, Feeds, GithubFeedRequest, Started,
@@ -215,13 +218,15 @@ fn allowed_hosts(extra: &[String]) -> Vec<String> {
 /// Builds the rmcp service for one config.
 fn mcp_service(
     config: &ServeConfig,
+    records: Arc<RecordsCache>,
 ) -> StreamableHttpService<EgregoreMcpServer, NeverSessionManager> {
     let server = EgregoreMcpServer::served(
         config.data_dir.clone(),
         ServedPins {
             repo_path: config.repo_path.clone(),
         },
-    );
+    )
+    .with_records_cache(records);
     let rmcp_config = StreamableHttpServerConfig::default()
         .with_stateful_mode(false)
         .with_json_response(true);
@@ -393,10 +398,21 @@ async fn route(
     }
 }
 
+/// How long the requests in flight may take once `eg serve` stops. A Sprite
+/// kills a service ten seconds after its SIGTERM, so this leaves room.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// How long the threads of a tool or feed call may hold up the exit after
+/// the drain.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
 /// Runs `eg serve` until the process is stopped.
 ///
 /// Prints one JSON line `{"listening":"<addr>"}` to stdout once the
 /// listener is bound, so a caller that asked for port 0 learns the port.
+///
+/// SIGTERM or Ctrl-C stops it: it takes no new connection, and gives the
+/// requests in flight [`DRAIN`] to end. A second signal ends it at once.
 ///
 /// # Errors
 ///
@@ -407,30 +423,53 @@ pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
     // On a Sprite, served calls and feed runs hold the Sprite running.
     sprite_task::install(sprite_task::SERVE_TASK);
-    runtime.block_on(serve(config, token))
+    let record = RunRecord::start("eg-serve", &config.feeds_dir.join(SERVE_RUN_FILE));
+    let result = runtime.block_on(serve(config, token, &record));
+    // A drop of the runtime waits for every blocking call, and a tool call on
+    // a daemon that does not answer lasts minutes.
+    runtime.shutdown_timeout(EXIT_GRACE);
+    record.stop(*result.as_ref().unwrap_or(&StopReason::Failed));
+    result.map(drop)
 }
 
-async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
+async fn serve(
+    config: &ServeConfig,
+    token: String,
+    record: &RunRecord,
+) -> anyhow::Result<StopReason> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("failed to bind {}", config.listen))?;
     let bound = listener
         .local_addr()
         .context("failed to read the bound address")?;
+    // Before the address goes out, so a stop right after it is a clean one.
+    let mut signals = StopSignals::listen().context("failed to listen for stop signals")?;
     println!("{}", serde_json::json!({ "listening": bound.to_string() }));
     let token: Arc<str> = Arc::from(token);
-    let mcp = mcp_service(config);
+    let records = Arc::new(RecordsCache::new());
+    let mcp = mcp_service(config, Arc::clone(&records));
     let feed_config = FeedConfig {
         data_dir: config.data_dir.clone(),
         feeds_dir: config.feeds_dir.clone(),
         allow_local_remotes: config.allow_local_remotes,
         eg: std::env::current_exe().context("failed to find the eg binary")?,
         limits: config.feed_limits,
+        records,
     };
     let data = Arc::new(DataFeeds::new(feed_config.clone()));
     let feeds = Arc::new(Feeds::new(feed_config));
-    loop {
-        let (stream, _peer) = match listener.accept().await {
+    // `open` counts the live connections: each one holds a clone, and
+    // `closed` ends when the last one drops. `stop` tells each to finish.
+    let (open, mut closed) = tokio::sync::mpsc::channel::<()>(1);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    record.serving();
+    let reason = loop {
+        let accepted = tokio::select! {
+            reason = signals.next() => break reason,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, _peer) = match accepted {
             Ok(pair) => pair,
             Err(error) => {
                 eprintln!("eg serve: accept failed: {error}");
@@ -441,7 +480,10 @@ async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
         let mcp = mcp.clone();
         let feeds = Arc::clone(&feeds);
         let data = Arc::clone(&data);
+        let open = open.clone();
+        let mut stopped = stopped.clone();
         tokio::spawn(async move {
+            let _open = open;
             let service = hyper::service::service_fn(move |request| {
                 route(
                     request,
@@ -452,14 +494,30 @@ async fn serve(config: &ServeConfig, token: String) -> anyhow::Result<()> {
                 )
             });
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            if let Err(error) = builder
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
+            let connection = builder.serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(connection);
+            let served = tokio::select! {
+                served = connection.as_mut() => served,
+                // The one change is the stop. A dropped sender is one too.
+                _ = stopped.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(error) = served {
                 eprintln!("eg serve: connection error: {error}");
             }
         });
+    };
+    record.stopping(reason);
+    drop(listener);
+    drop(open);
+    let _ = stop.send(true);
+    tokio::select! {
+        _ = tokio::time::timeout(DRAIN, closed.recv()) => {}
+        _ = signals.next() => exit_now(),
     }
+    Ok(reason)
 }
 
 /// The feeds folder `eg serve` uses when the operator names none: a

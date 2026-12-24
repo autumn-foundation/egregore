@@ -204,9 +204,9 @@ fn seed() -> Fixture {
                 ..
             } = &mut node
             {
-                *failure_kind = Some("command_failure".to_owned());
-                *sid = run.map(str::to_owned);
-                *obs = observed_at.map(str::to_owned);
+                *failure_kind = Some("command_failure".into());
+                *sid = run.map(str::to_owned).map(Into::into);
+                *obs = observed_at.map(str::to_owned).map(Into::into);
                 *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
                 *evidence_links = Some(links);
             }

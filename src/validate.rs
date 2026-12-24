@@ -1348,7 +1348,7 @@ mod tests {
     fn node_with_source_kind(id: &str, kind: NodeKind, kind_str: &str) -> GraphRecord {
         let mut record = node(id, kind);
         if let GraphRecord::Node { source_kind, .. } = &mut record {
-            *source_kind = Some(kind_str.to_owned());
+            *source_kind = Some(kind_str.to_owned().into());
         }
         record
     }

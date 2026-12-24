@@ -217,7 +217,7 @@ mod tests {
             ..
         } = node
         {
-            *aid = Some("agent_7".to_owned());
+            *aid = Some("agent_7".into());
         }
         assert_eq!(record_agent_id(&node), Some("agent_7"));
     }

@@ -53,9 +53,9 @@ fn observation(id: &str, links: Vec<EvidenceLink>) -> GraphRecord {
     } = &mut rec
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("agent_1".to_owned());
-        *session_id = Some("session_1".to_owned());
-        *text = Some("SENTINEL_OBSERVATION_BODY".to_owned());
+        *agent_id = Some("agent_1".into());
+        *session_id = Some("session_1".into());
+        *text = Some("SENTINEL_OBSERVATION_BODY".into());
         if !links.is_empty() {
             *evidence_links = Some(links);
         }
@@ -73,7 +73,7 @@ fn project_node(id: &str, kind: NodeKind) -> GraphRecord {
     } = &mut rec
     {
         *schema_version = PROJECT_SCHEMA_VERSION;
-        *domain = Some("project".to_owned());
+        *domain = Some("project".into());
     }
     rec
 }

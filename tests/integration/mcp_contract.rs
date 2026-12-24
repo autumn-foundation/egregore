@@ -94,10 +94,10 @@ fn make_observation(id: &str, text: &str, target_id: &str) -> GraphRecord {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("test-agent".to_owned());
-        *session_id = Some("sess-001".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-        *confidence = Some("0.9".to_owned());
+        *agent_id = Some("test-agent".into());
+        *session_id = Some("sess-001".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
+        *confidence = Some("0.9".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(target_id.to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -148,9 +148,9 @@ fn failure_history_records() -> Vec<GraphRecord> {
     } = &mut failure
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some("test-agent".to_owned());
-        *session_id = Some("sess-001".to_owned());
-        *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
+        *agent_id = Some("test-agent".into());
+        *session_id = Some("sess-001".into());
+        *observed_at = Some("2026-01-01T00:00:00Z".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some("fh-sym-1".to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -182,9 +182,9 @@ fn failure_history_records() -> Vec<GraphRecord> {
     } = &mut pass
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *status = Some("pass".to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *executed_at = Some("2026-02-01T00:00:00Z".to_owned());
+        *status = Some("pass".into());
+        *verification_kind = Some("test_run".into());
+        *executed_at = Some("2026-02-01T00:00:00Z".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some("fh-sym-1".to_owned()),
             target_domain: "codegraph".to_owned(),
@@ -522,14 +522,14 @@ fn policy_schema_records() -> Vec<GraphRecord> {
         } = &mut rec
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *domain = Some("agent_memory".to_owned());
-            *session_id = Some(session.to_owned());
-            *agent_id = Some("agent_1".to_owned());
-            *agent_kind = Some("claude-code".to_owned());
-            *observed_at = Some("2026-09-01T00:00:00Z".to_owned());
-            *ingested_at = Some("2026-09-01T00:00:00Z".to_owned());
-            *confidence = Some("1.0".to_owned());
-            *text = Some("the fmt rule keeps diffs clean".to_owned());
+            *domain = Some("agent_memory".into());
+            *session_id = Some(session.to_owned().into());
+            *agent_id = Some("agent_1".into());
+            *agent_kind = Some("claude-code".into());
+            *observed_at = Some("2026-09-01T00:00:00Z".into());
+            *ingested_at = Some("2026-09-01T00:00:00Z".into());
+            *confidence = Some("1.0".into());
+            *text = Some("the fmt rule keeps diffs clean".into());
         }
         records.push(rec);
     }
@@ -551,8 +551,8 @@ fn policy_schema_records() -> Vec<GraphRecord> {
     } = &mut cand
     {
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         user_context.proposed_rule_kind = Some("workflow_rule".to_owned());
         user_context.proposed_rule_text =
             Some("Always run `cargo fmt` before committing".to_owned());

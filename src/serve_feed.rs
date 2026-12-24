@@ -50,6 +50,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::records_cache::RecordsCache;
 use crate::sprite_task::{self, Keeper};
 
 /// The path that starts a code feed run.
@@ -85,6 +86,11 @@ const GIT_TRIES: u32 = 3;
 
 /// The pause before the next try of a failed git step.
 const GIT_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// The memory a feed leaves to the rest of the host, in bytes. The daemon,
+/// `eg serve` and a feed share one Sprite. Past its memory the whole
+/// container dies, so a feed must fail first.
+const HOST_MEMORY_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// How often a watched child is checked.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -457,6 +463,9 @@ pub struct FeedConfig {
     pub eg: PathBuf,
     /// What one code feed run may spend.
     pub limits: FeedLimits,
+    /// The records the read tools keep between calls. A feed frees them:
+    /// they are gigabytes on a large store, and its write replaces them.
+    pub records: Arc<RecordsCache>,
 }
 
 /// The feed runs of one `eg serve`.
@@ -751,6 +760,16 @@ fn watch(
                     limits.max_rss_bytes / (1024 * 1024),
                 ),
             })
+        } else if let Some(available) = starved_host(rss, available_bytes()) {
+            Some(FeedFailure {
+                code: FEED_MEMORY_EXCEEDED,
+                message: format!(
+                    "{what} was stopped at {} MiB resident, because the host had only {} MiB \
+                     left; narrow the history with max_commits or give the host more memory",
+                    rss / (1024 * 1024),
+                    available / (1024 * 1024),
+                ),
+            })
         } else if started.elapsed() > limits.timeout {
             Some(FeedFailure {
                 code: FEED_TIMED_OUT,
@@ -774,11 +793,38 @@ fn watch(
     }
 }
 
+/// The memory left on the host when it is below
+/// [`HOST_MEMORY_RESERVE_BYTES`] and a child of `rss` bytes holds more than
+/// that. Stopping a smaller child would free too little to help.
+const fn starved_host(rss: u64, available: Option<u64>) -> Option<u64> {
+    match available {
+        Some(available) if available < HOST_MEMORY_RESERVE_BYTES && rss > available => {
+            Some(available)
+        }
+        Some(_) | None => None,
+    }
+}
+
+/// The memory the host can still give, in bytes, where the platform tells.
+#[cfg(target_os = "linux")]
+fn available_bytes() -> Option<u64> {
+    parse_kib_line(
+        &std::fs::read_to_string("/proc/meminfo").ok()?,
+        "MemAvailable:",
+    )
+}
+
+/// The memory the host can still give, in bytes, where the platform tells.
+#[cfg(not(target_os = "linux"))]
+const fn available_bytes() -> Option<u64> {
+    None
+}
+
 /// The resident memory of process `pid` in bytes, where the platform tells.
 #[cfg(target_os = "linux")]
 fn resident_bytes(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    parse_vm_rss(&status)
+    parse_kib_line(&status, "VmRSS:")
 }
 
 /// The resident memory of process `pid` in bytes, where the platform tells.
@@ -788,11 +834,13 @@ const fn resident_bytes(_pid: u32) -> Option<u64> {
     None
 }
 
-/// The `VmRSS` line of a `/proc/<pid>/status` text, in bytes.
+/// The value of the line of a `/proc` text that starts with `name`, in bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_vm_rss(status: &str) -> Option<u64> {
-    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
-    let mut fields = line["VmRSS:".len()..].split_whitespace();
+fn parse_kib_line(text: &str, name: &str) -> Option<u64> {
+    let mut fields = text
+        .lines()
+        .find_map(|line| line.strip_prefix(name))?
+        .split_whitespace();
     let value: u64 = fields.next()?.parse().ok()?;
     match fields.next() {
         Some("kB") => value.checked_mul(1024),
@@ -1056,6 +1104,7 @@ fn scan_history(
             command.arg("--max-commits").arg(max_commits.to_string());
         }
     }
+    config.records.forget();
     run_bounded(&mut command, "eg scan-history", &config.limits).map(|_| ())
 }
 
@@ -1379,6 +1428,7 @@ fn send_step(
         // back and returns makes the same delta again, and a key the
         // daemon has seen answers from its cache without a write.
         let key = format!("code-feed:{slug}:{run_id}:{digest}");
+        config.records.forget();
         run_bounded(
             Command::new(&config.eg)
                 .arg("ingest")
@@ -1499,6 +1549,7 @@ mod tests {
             allow_local_remotes: true,
             eg: PathBuf::from("eg"),
             limits: FeedLimits::default(),
+            records: Arc::new(RecordsCache::new()),
         };
         let feeds = Arc::new(Feeds::with_keeper(config, keeper.clone()));
         let (finish, wait) = std::sync::mpsc::channel::<()>();
@@ -1667,13 +1718,24 @@ mod tests {
         assert_eq!(limits.max_steps, None);
     }
 
+    /// A feed fails before the memory of the host runs out, and only a child
+    /// that holds more than what is left is stopped for it.
+    #[test]
+    fn a_large_child_on_a_starved_host_is_over_the_limit() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(starved_host(900 * MIB, Some(300 * MIB)), Some(300 * MIB));
+        assert_eq!(starved_host(200 * MIB, Some(300 * MIB)), None);
+        assert_eq!(starved_host(3000 * MIB, Some(600 * MIB)), None);
+        assert_eq!(starved_host(3000 * MIB, None), None);
+    }
+
     #[test]
     fn vm_rss_parses_kilobytes_only() {
         let status = "Name:\teg\nVmPeak:\t  999 kB\nVmRSS:\t    2048 kB\nThreads:\t3\n";
-        assert_eq!(parse_vm_rss(status), Some(2048 * 1024));
-        assert_eq!(parse_vm_rss("Name:\teg\n"), None);
-        assert_eq!(parse_vm_rss("VmRSS:\t12 MB\n"), None);
-        assert_eq!(parse_vm_rss("VmRSS:\tlots kB\n"), None);
+        assert_eq!(parse_kib_line(status, "VmRSS:"), Some(2048 * 1024));
+        assert_eq!(parse_kib_line("Name:\teg\n", "VmRSS:"), None);
+        assert_eq!(parse_kib_line("VmRSS:\t12 MB\n", "VmRSS:"), None);
+        assert_eq!(parse_kib_line("VmRSS:\tlots kB\n", "VmRSS:"), None);
     }
 
     #[test]

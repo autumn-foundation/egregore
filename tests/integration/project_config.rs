@@ -1157,7 +1157,8 @@ fn query_cost_reads_config_data_dir() {
                 "derivation": COST_USAGE_DERIVATION_TRANSCRIPT,
                 "prompt_tokens": 4242,
             })
-            .to_string(),
+            .to_string()
+            .into(),
         );
     }
     let graph_path = temp.path().join("cost.jsonl");

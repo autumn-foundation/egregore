@@ -320,7 +320,7 @@ fn store_text_is_sanitized_and_bounded() {
     let long = "x".repeat(FIELD_MAX_CHARS + 10);
     let mut obs = node(OBS, NodeKind::Observation, None, "evil\u{1b}[31mname");
     if let GraphRecord::Node { text, summary, .. } = &mut obs {
-        *text = Some(long);
+        *text = Some(long.into());
         *summary = "s".repeat(ROW_SUMMARY_MAX_CHARS + 10);
     }
     let records = vec![obs];

@@ -90,15 +90,15 @@ fn observation(
     } = &mut record
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *agent_id = Some(agent.to_owned());
-        *agent_kind = Some("claude-code".to_owned());
-        *session_id = Some(session.to_owned());
-        *observed = Some(observed_at.to_owned());
-        *ingested_at = Some(observed_at.to_owned());
-        *confidence = Some("0.8".to_owned());
+        *agent_id = Some(agent.to_owned().into());
+        *agent_kind = Some("claude-code".into());
+        *session_id = Some(session.to_owned().into());
+        *observed = Some(observed_at.to_owned().into());
+        *ingested_at = Some(observed_at.to_owned().into());
+        *confidence = Some("0.8".into());
         *evidence_links = Some(links);
-        *superseded = superseded_by.map(str::to_owned);
-        *text = Some(format!("{BODY_SENTINEL} {id}"));
+        *superseded = superseded_by.map(str::to_owned).map(Into::into);
+        *text = Some(format!("{BODY_SENTINEL} {id}").into());
     }
     record
 }

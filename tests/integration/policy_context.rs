@@ -71,14 +71,14 @@ fn observation(id: &str, session: &str) -> GraphRecord {
         // Stamp the agent-memory schema version + domain so the record is
         // loadable by the CLI graph reader (mirrors preference_approval.rs).
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".to_owned());
-        *session_id = Some(session.to_owned());
-        *agent_id = Some("agent_1".to_owned());
-        *agent_kind = Some("claude-code".to_owned());
-        *observed_at = Some("2026-09-01T12:00:00Z".to_owned());
-        *ingested_at = Some("2026-09-01T12:00:00Z".to_owned());
-        *confidence = Some("1.0".to_owned());
-        *text = Some("the fmt rule keeps diffs clean".to_owned());
+        *domain = Some("agent_memory".into());
+        *session_id = Some(session.to_owned().into());
+        *agent_id = Some("agent_1".into());
+        *agent_kind = Some("claude-code".into());
+        *observed_at = Some("2026-09-01T12:00:00Z".into());
+        *ingested_at = Some("2026-09-01T12:00:00Z".into());
+        *confidence = Some("1.0".into());
+        *text = Some("the fmt rule keeps diffs clean".into());
     }
     rec
 }
@@ -122,8 +122,8 @@ fn candidate(
         // Stamp the user-context schema version so the record is loadable by
         // the CLI graph reader (mirrors preference_approval.rs).
         *schema_version = USER_CONTEXT_SCHEMA_VERSION;
-        *confidence = Some("0.9".to_owned());
-        *evidence_quality = Some("verbatim".to_owned());
+        *confidence = Some("0.9".into());
+        *evidence_quality = Some("verbatim".into());
         user_context.proposed_rule_kind = Some(proposed_rule_kind.to_owned());
         user_context.proposed_rule_text = Some(proposed_rule_text.to_owned());
         user_context.scope = Some(scope);
@@ -368,7 +368,7 @@ fn fixture() -> Vec<GraphRecord> {
             && id == &r6
         {
             user_context.active_to = Some(T9.to_owned());
-            *superseded_by = Some(r1.clone());
+            *superseded_by = Some(r1.clone().into());
         }
     }
     records.push(candidate(

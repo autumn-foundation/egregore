@@ -488,16 +488,16 @@ fn build_test_run_node(
     } = &mut node
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
-        *verification_kind = Some("test_run".to_owned());
-        *status = Some(parse.suite_status().as_str().to_owned());
+        *domain = Some("verification".into());
+        *verification_kind = Some("test_run".into());
+        *status = Some(parse.suite_status().as_str().to_owned().into());
         *exit_code = Some(req.exit_code);
-        *executed_at = Some(req.executed_at.to_owned());
-        *source_artifact_path = Some(req.source_artifact_path.to_owned());
-        *source_artifact_hash = Some(req.source_artifact_hash.to_owned());
-        *evidence_quality = Some("summarized".to_owned());
+        *executed_at = Some(req.executed_at.to_owned().into());
+        *source_artifact_path = Some(req.source_artifact_path.to_owned().into());
+        *source_artifact_hash = Some(req.source_artifact_hash.to_owned().into());
+        *evidence_quality = Some("summarized".into());
         *stdout_handle = Some(Box::new(handle));
-        *producer = Some(test_capture_producer(req.executed_at));
+        *producer = Some(test_capture_producer(req.executed_at).into());
         // A masked credential leaves a marker; the gate requires the policy
         // version that produced it (`redaction_metadata_missing`).
         if redact_secret_spans(req.command).1 > 0 {

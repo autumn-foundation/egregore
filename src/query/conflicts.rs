@@ -800,9 +800,9 @@ mod tests {
         } = &mut node
         {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-            *agent_id = Some("agent_1".to_owned());
-            *observed_at = Some("2026-01-01T00:00:00Z".to_owned());
-            *confidence = Some("0.5".to_owned());
+            *agent_id = Some("agent_1".into());
+            *observed_at = Some("2026-01-01T00:00:00Z".into());
+            *confidence = Some("0.5".into());
         }
         node
     }
@@ -983,7 +983,7 @@ mod tests {
             if r.id() == obs_id
                 && let GraphRecord::Node { superseded_by, .. } = r
             {
-                *superseded_by = Some(new_id.clone());
+                *superseded_by = Some(new_id.clone().into());
             }
         }
         let index = repo_index(&records);

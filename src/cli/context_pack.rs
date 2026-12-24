@@ -737,10 +737,10 @@ mod tests {
             ..
         } = &mut rec
         {
-            *agent_id = Some(agent.to_owned());
-            *session_id = Some(session.to_owned());
-            *observed_at = Some("2026-09-29T12:00:00Z".to_owned());
-            *confidence = Some("0.7".to_owned());
+            *agent_id = Some(agent.to_owned().into());
+            *session_id = Some(session.to_owned().into());
+            *observed_at = Some("2026-09-29T12:00:00Z".into());
+            *confidence = Some("0.7".into());
         }
         rec
     }
@@ -763,11 +763,11 @@ mod tests {
             ..
         } = &mut rec
         {
-            *decision_text = Some("use the simple parser".to_owned());
-            *rationale_summary = Some("fewer moving parts".to_owned());
-            *agent_id = Some(agent.to_owned());
-            *observed_at = Some("2026-09-29T11:00:00Z".to_owned());
-            *confidence = Some("0.9".to_owned());
+            *decision_text = Some("use the simple parser".into());
+            *rationale_summary = Some("fewer moving parts".into());
+            *agent_id = Some(agent.to_owned().into());
+            *observed_at = Some("2026-09-29T11:00:00Z".into());
+            *confidence = Some("0.9".into());
         }
         rec
     }
@@ -1423,7 +1423,8 @@ mod tests {
                  env: SECRET_TOKEN=abc123\n\
                  issue body: the bug is in the parser\n\
                  protected payload: [REDACTED]"
-                    .to_owned(),
+                    .to_owned()
+                    .into(),
             );
         }
         let records = vec![rec];

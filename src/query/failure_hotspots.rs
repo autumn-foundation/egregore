@@ -464,9 +464,9 @@ mod tests {
             ..
         } = &mut node
         {
-            *session_id = run.map(str::to_owned);
-            *obs = observed_at.map(str::to_owned);
-            *failure_kind = Some("command_failure".to_owned());
+            *session_id = run.map(str::to_owned).map(Into::into);
+            *obs = observed_at.map(str::to_owned).map(Into::into);
+            *failure_kind = Some("command_failure".into());
         }
         node
     }

@@ -695,11 +695,11 @@ fn stamp_verification_node(node: &mut GraphRecord, config: &CaptureConfig) {
     } = node
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
-        *executed_at = Some(config.executed_at.clone());
+        *domain = Some("verification".into());
+        *executed_at = Some(config.executed_at.clone().into());
         *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
-        *producer = Some(proof_capture_producer(&config.executed_at));
-        *temporal = Some(proof_temporal(&config.commit, &config.executed_at));
+        *producer = Some(proof_capture_producer(&config.executed_at).into());
+        *temporal = Some(proof_temporal(&config.commit, &config.executed_at).into());
     }
 }
 
@@ -834,18 +834,18 @@ fn build_command_run(
         ..
     } = &mut node
     {
-        *verification_kind = Some("command_run".to_owned());
-        *status = Some(classification.status.as_str().to_owned());
+        *verification_kind = Some("command_run".into());
+        *status = Some(classification.status.as_str().to_owned().into());
         *exit_code = run.exit_code;
-        *source_artifact_path = Some(config.target_display.clone());
-        *source_artifact_hash = Some(target_hash.to_owned());
-        *evidence_quality = Some("captured".to_owned());
+        *source_artifact_path = Some(config.target_display.clone().into());
+        *source_artifact_hash = Some(target_hash.to_owned().into());
+        *evidence_quality = Some("captured".into());
         *stdout_handle = Some(Box::new(output_handle(stdout_redacted)));
         *stderr_handle = Some(Box::new(output_handle(stderr_redacted)));
         // Volatile wall-clock metadata: recorded, but documented as excluded
         // from canonical comparison (AC9).
-        *started_at = Some(run.started_at.clone());
-        *finished_at = Some(run.finished_at.clone());
+        *started_at = Some(run.started_at.clone().into());
+        *finished_at = Some(run.finished_at.clone().into());
     }
     node
 }
@@ -909,12 +909,12 @@ fn build_proof_result(params: &ProofResultParams<'_>) -> GraphRecord {
         ..
     } = &mut node
     {
-        *verification_kind = Some("proof_result".to_owned());
-        *status = Some(classification.status.as_str().to_owned());
+        *verification_kind = Some("proof_result".into());
+        *status = Some(classification.status.as_str().to_owned().into());
         *node_exit = exit_code;
-        *source_artifact_path = Some(config.target_display.clone());
-        *source_artifact_hash = Some(target_hash.to_owned());
-        *evidence_quality = Some("summarized".to_owned());
+        *source_artifact_path = Some(config.target_display.clone().into());
+        *source_artifact_hash = Some(target_hash.to_owned().into());
+        *evidence_quality = Some("summarized".into());
         *evidence_links = Some(vec![EvidenceLink {
             target_record_id: Some(command_id.to_owned()),
             target_domain: "verification".to_owned(),
@@ -967,12 +967,12 @@ fn build_verifier_error_diagnostic(
     } = &mut node
     {
         *symbol_kind = Some(code.to_owned());
-        *status = Some(ProofStatus::Error.as_str().to_owned());
-        *source_artifact_path = Some(config.target_display.clone());
-        *source_artifact_hash = Some(target_hash.to_owned());
+        *status = Some(ProofStatus::Error.as_str().to_owned().into());
+        *source_artifact_path = Some(config.target_display.clone().into());
+        *source_artifact_hash = Some(target_hash.to_owned().into());
         *note = Some(format!(
             "the verifier ran, but its output shape was not recognized; no proof claim was recorded (code {code})"
-        ));
+        ).into());
     }
     node
 }
@@ -1017,20 +1017,23 @@ pub fn pre_execution_diagnostic(
     } = &mut node
     {
         *schema_version = VERIFICATION_SCHEMA_VERSION;
-        *domain = Some("verification".to_owned());
+        *domain = Some("verification".into());
         *symbol_kind = Some(code.to_owned());
-        *status = Some(ProofStatus::Error.as_str().to_owned());
-        *source_artifact_path = Some(target_display.to_owned());
+        *status = Some(ProofStatus::Error.as_str().to_owned().into());
+        *source_artifact_path = Some(target_display.to_owned().into());
         *redaction_policy_version = Some(REDACTION_POLICY_VERSION.to_owned());
-        *producer = Some(Producer {
-            egregore_version: env!("CARGO_PKG_VERSION").to_owned(),
-            egregore_git: None,
-            producer_kind: ProducerKind::ObservationWriter,
-            producer_components: BTreeMap::new(),
-            // No execution happened; stamping the commit anchor keeps the
-            // diagnostic deterministic. (No wall clock anywhere.)
-            producer_started_at: commit.to_owned(),
-        });
+        *producer = Some(
+            Producer {
+                egregore_version: env!("CARGO_PKG_VERSION").to_owned(),
+                egregore_git: None,
+                producer_kind: ProducerKind::ObservationWriter,
+                producer_components: BTreeMap::new(),
+                // No execution happened; stamping the commit anchor keeps the
+                // diagnostic deterministic. (No wall clock anywhere.)
+                producer_started_at: commit.to_owned(),
+            }
+            .into(),
+        );
         let mut note_text = message.to_owned();
         if let Some(bin) = verifier_bin {
             use std::fmt::Write as _;
@@ -1040,7 +1043,7 @@ pub fn pre_execution_diagnostic(
             use std::fmt::Write as _;
             let _ = write!(note_text, " (repo: {repo})");
         }
-        *note = Some(note_text);
+        *note = Some(note_text.into());
     }
     node
 }

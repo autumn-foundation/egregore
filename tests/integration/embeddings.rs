@@ -248,11 +248,11 @@ fn embedding_candidates_include_agent_memory_observations() {
         ..
     } = obs
     {
-        *text = Some("prefer thiserror in libraries for structured errors".to_owned());
+        *text = Some("prefer thiserror in libraries for structured errors".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+        *aid = Some("agent_1".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-06-01T00:00:00Z".into());
     }
 
     let candidates = embedding_candidates(&[obs]);
@@ -291,12 +291,12 @@ fn embedding_candidates_include_agent_memory_decisions() {
         ..
     } = dec
     {
-        *text = Some("we decided to use a workspace layout with a single binary crate".to_owned());
+        *text = Some("we decided to use a workspace layout with a single binary crate".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
-        *confidence = Some("0.95".to_owned());
+        *aid = Some("agent_1".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-06-01T00:00:00Z".into());
+        *confidence = Some("0.95".into());
     }
 
     let candidates = embedding_candidates(&[dec]);
@@ -328,11 +328,11 @@ fn embedding_candidates_include_agent_memory_failures() {
         ..
     } = fail_node
     {
-        *text = Some("the JSON parser panics on empty input with index out of range".to_owned());
+        *text = Some("the JSON parser panics on empty input with index out of range".into());
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
-        *sid = Some("sess_1".to_owned());
-        *observed_at = Some("2026-06-01T00:00:00Z".to_owned());
+        *aid = Some("agent_1".into());
+        *sid = Some("sess_1".into());
+        *observed_at = Some("2026-06-01T00:00:00Z".into());
     }
 
     let candidates = embedding_candidates(&[fail_node]);
@@ -362,7 +362,7 @@ fn embedding_candidates_skip_memory_records_with_empty_text() {
     } = obs
     {
         *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *aid = Some("agent_1".to_owned());
+        *aid = Some("agent_1".into());
         // text intentionally left as None
     }
 

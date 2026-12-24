@@ -183,6 +183,7 @@ impl DataFeeds {
         };
         // A key names this batch at this time, not only its records. A
         // project that goes back to a state it had must be written again.
+        self.config.records.forget();
         let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
         let hash = blake3::hash(jsonl.as_bytes()).to_hex().to_string();
         send_jsonl(
