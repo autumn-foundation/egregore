@@ -17,8 +17,9 @@ use crate::{
     ir::{Graph, GraphRecord, ProducerKind, SCHEMA_VERSION, stable_id, versioned_stable_id},
     languages::cross_file::{
         FileFacts, apply_out_of_line_cfg_gates, apply_out_of_line_test_roles,
-        apply_out_of_line_test_scope, cross_file_call_records, cross_file_implements_records,
-        cross_file_macro_records, label_same_file_call_resolutions,
+        apply_out_of_line_test_scope, apply_same_file_call_resolutions,
+        cross_file_call_records_with_same_file, cross_file_implements_records,
+        cross_file_macro_records,
     },
     repository_record_from_identity, scan_source_file_records,
     schema_version::validate_record_version,
@@ -540,7 +541,8 @@ fn scan_repository_incremental_at_inner(
     // owning-package names. Harvesting is a pure function of the repo root.
     let manifest_facts = crate::manifest_deps::scan_manifest_package_facts(repo_root)?;
     let attribution = crate::crate_attribution::CrateAttributionIndex::from_facts(manifest_facts);
-    let mut cross_file_records = cross_file_call_records(&repository_id, &facts_by_file);
+    let (mut cross_file_records, same_file_resolutions) =
+        cross_file_call_records_with_same_file(&repository_id, &facts_by_file);
     // Repo-wide cross-file trait resolution (issue #344): recomputed from the
     // same `facts_by_file` as the CALLS pass, so a change on either side of an
     // out-of-line impl re-derives its IMPLEMENTS edge. Folded into the same
@@ -598,7 +600,7 @@ fn scan_repository_incremental_at_inner(
     // Same-file resolution labeling (issue #134): recomputed over the whole
     // assembled graph every scan — never cached — so a definition added or
     // removed in another file re-labels an unchanged file's edges correctly.
-    label_same_file_call_resolutions(graph.records_mut(), &facts_by_file);
+    apply_same_file_call_resolutions(graph.records_mut(), &same_file_resolutions);
     // Out-of-line `#[cfg(test)] mod x;` test-scope marking (issue #223):
     // recomputed over the whole assembled graph every scan — never cached —
     // so a gating change in a parent file re-contexts an unchanged module
@@ -667,7 +669,7 @@ fn scan_repository_incremental_at_inner(
     // source file byte-identical to its cached version (so the content-hash gate
     // reuses it wholesale) can still change owner when its `Cargo.toml` is
     // renamed, added, or deleted. Recomputing here — the same "never cached,
-    // always recomputed" class as `label_same_file_call_resolutions` — is what
+    // always recomputed" class as the same-file resolution labels — is what
     // keeps a refresh and a full scan of the same tree in exact agreement.
     // The index was built above for the import-target pass; only the stamping
     // runs here.

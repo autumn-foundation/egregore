@@ -669,3 +669,66 @@ once per tree-wide pass (`IncrementalCallResolver::resolve_with` and the
 IMPLEMENTS, macro, construct/route passes). serde_json has such helpers
 (`tests/`), ripgrep has none. Rewriting only the remapped files is the next
 candidate.
+
+## `eg scan`: baseline before sharing one call resolution per scan (2026-12-22)
+
+Trunk `dfff906`, same harness, release `eg` built with
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`.
+
+| Workload | Records | Ir | DHAT total allocs | DHAT total bytes | Peak heap | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep (Rust) | 47,427 | 6,968,682,939 | 3,019,972 | 1,666,682,811 | 445,522,893 | `eb2a7daf…b937` |
+| serde_json (Rust) | 11,864 | 2,572,179,042 | 1,190,261 | 484,387,477 | 116,380,774 | `48f5b000…bfbc2` |
+| caddy (Go) | 25,114 | 6,880,335,015 | 2,315,151 | 1,032,679,766 | 247,919,851 | `229754c0…6abf` |
+| zod (TypeScript) | 27,355 | 7,597,332,742 | 2,871,263 | 1,143,172,827 | 261,169,312 | `0e7351f8…ea5a` |
+
+A scan resolves every call site of the tree twice. `cross_file_call_records`
+builds the repo-wide `DefinitionIndex`, resolves each file and merges the
+per-file maps, then drops the merged same-file statuses;
+`label_same_file_call_resolutions` rebuilds the same index from the same facts
+and resolves and merges every file again to get exactly those statuses.
+Separately, `apply_crate_root_remap` clones every file's facts on each of the
+passes that need auxiliary-helper roots, including the CONSTRUCTS and route
+passes, which are handed facts the call pass has already remapped.
+
+| Share of the scan | ripgrep | serde_json |
+|---|---|---|
+| `label_same_file_call_resolutions`, Ir (inclusive) | 385,953,147 (5.54%) | 73,033,262 (2.84%) |
+| `label_same_file_call_resolutions`, allocs | 323,478 (10.71%) | 85,834 (7.21%) |
+| `apply_crate_root_remap`, Ir (inclusive) | 0 (no helper to remap) | 60,158,196 (2.34%) |
+| `apply_crate_root_remap`, allocs | 0 | 225,905 (18.98%) |
+
+caddy and zod record no Rust call facts, so neither pass runs there; they are
+the controls.
+
+## `eg scan`: after: one call resolution and one helper remap per scan
+
+Same harness, machine and session. `cross_file_call_records_with_same_file`
+returns the CALLS records and the same-file statuses of one walk, and the scan
+stamps those statuses instead of resolving the tree again.
+`apply_crate_root_remap` borrows the facts when they already carry the remap,
+so the CONSTRUCTS and route passes no longer re-clone what the call pass hands
+them.
+
+| Workload | Ir before | Ir after | Δ Ir | DHAT allocs before → after | Δ allocs | graph_sha256 |
+|---|---|---|---|---|---|---|
+| ripgrep | 6,968,682,939 | 6,572,433,943 | **−5.69%** | 3,019,972 → 2,707,283 | **−10.35%** | unchanged |
+| serde_json | 2,572,179,042 | 2,409,634,820 | **−6.32%** | 1,190,261 → 927,047 | **−22.11%** | unchanged |
+| caddy (control) | 6,880,335,015 | 6,879,648,149 | −0.01% | 2,315,151 → 2,315,144 | 0% | unchanged |
+| zod (control) | 7,597,332,742 | 7,598,741,752 | +0.02% | 2,871,263 → 2,871,263 | 0% | unchanged |
+
+Peak heap is unchanged on all four. `scan-history` already resolved calls once,
+but shares the helper remap, so a repository with a remapped helper gains there
+too:
+
+| Workload | Ir before | Ir after | Δ Ir | DHAT allocs before → after | Δ allocs | graph_sha256 |
+|---|---|---|---|---|---|---|
+| serde_json `--history 10` | 7,717,855,960 | 6,976,998,624 | −9.60% | 4,881,944 → 3,445,863 | −29.42% | unchanged (`9d743a48…2299`) |
+
+(A replay's Ir varies by about 0.4% between runs because it is multi-threaded.)
+A native `eg scan` of this repository (617,397 records, four languages) gives
+the same masked digest before and after. Tests:
+`incremental_matches_full_resolution_over_random_histories` compares the
+one-pass form with the two separate passes over random trees, and
+`single_includer_test_helper_is_reassigned_to_entry_crate_root` checks when the
+remap may borrow.
