@@ -5,6 +5,7 @@
 //! answer, never what the level is, because the command is advisory.
 
 use super::*;
+use crate::history_delta::HistoryView;
 use crate::risk::{Assessment, Request, RiskError, assess, short};
 use crate::worktree_diff::{DiffError, check_repo_root};
 
@@ -28,15 +29,26 @@ pub(crate) fn risk_cmd(
         Err(error @ DiffError::UnbornHead) => refuse(2, "unborn_head", &error.to_string()),
         Err(error @ DiffError::GitFailed { .. }) => return Err(error.into()),
     }
-    let records = graph
-        .map(|path| load_query_records(Some(path), None))
-        .transpose()?;
+    let records = graph.map(load_base_graph).transpose()?;
     match assess(repo_path, request, records.as_deref()) {
         Ok(assessment) => print_assessment(&assessment, format),
         Err(error @ RiskError::MissingCommit(_)) => refuse(2, "missing_commit", &error.to_string()),
         Err(error @ RiskError::NoMergeBase) => refuse(2, "no_merge_base", &error.to_string()),
         Err(error @ (RiskError::Patch(_) | RiskError::Scan(_))) => Err(error.into()),
     }
+}
+
+/// Reads the head view of a supplied graph. Unlike [`load_query_records`], it
+/// never looks for a config in the working tree, which the change may have
+/// edited.
+fn load_base_graph(path: &Path) -> Result<Vec<GraphRecord>> {
+    select_history_read(HistoryRead {
+        view: HistoryView::Head,
+        budget: usize::MAX,
+        window: None,
+        over_budget_advice: "",
+    });
+    load_records_from_jsonl(path)
 }
 
 /// Prints the refusal envelope and exits.

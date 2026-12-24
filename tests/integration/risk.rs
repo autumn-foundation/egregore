@@ -317,9 +317,12 @@ fn a_change_is_judged_by_the_rules_of_its_base() {
 #[test]
 fn a_broken_config_in_the_change_does_not_stop_the_review() {
     let fixture = Fixture::new(20, RULES);
+    let graph = fixture.scan("scan");
     fixture.edit("src/lib.rs", "    1\n", "    unsafe { 1 }\n");
     fixture.write("egregore.toml", "not toml [");
     let answer = fixture.assess(&[]);
+    let supplied = fixture.assess(&["--graph", graph.to_str().expect("utf8 path")]);
+    assert_eq!(answer, supplied);
     assert_eq!(answer["level"], "high");
     assert_eq!(codes(&answer, "reasons"), ["risk_rules_changed"]);
 }
