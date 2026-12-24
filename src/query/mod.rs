@@ -42,6 +42,7 @@ mod evidence_path;
 mod failure_history;
 mod failure_hotspots;
 mod file_at_point;
+mod hash_order;
 mod hidden_coupling;
 mod hotspots;
 mod implementors;
@@ -243,6 +244,7 @@ pub use memory_collapse::*;
 // Appended (issue #162); kept at the end to minimize cross-lane merge conflicts.
 pub use clone_divergence::*;
 pub use complexity::*;
+pub use hash_order::*;
 pub use hidden_coupling::*;
 pub use hotspots::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.

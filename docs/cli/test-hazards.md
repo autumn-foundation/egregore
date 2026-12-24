@@ -141,6 +141,6 @@ it. A test without a row is **not** proven deterministic. The lane does not see:
   generic dispatch, function values, FFI, and dependencies without an `--also`;
 - what a child process does. A test that drives a binary shows `process` and
   nothing behind it;
-- hash iteration order, shared files, thread scheduling and test order;
+- hash iteration order (see [hash-order.md](hash-order.md)), shared files, thread scheduling and test order;
 - `cfg`: a call compiled for another platform only still counts;
 - languages other than Rust.

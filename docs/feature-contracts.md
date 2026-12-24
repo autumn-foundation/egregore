@@ -2467,6 +2467,25 @@ over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / 
 nothing) / `no_hazards`. Leads, never proof (`disclaimer`): calls that a macro's expansion adds and what a
 child process does are out of scope. See `docs/cli/test-hazards.md`.
 
+### `eg query hash-order`
+
+`eg query hash-order` lists the iterations over a randomly seeded `HashMap` / `HashSet` (`std`,
+`hashbrown`, `ahash`) whose order can reach a result. Stored function bodies are parsed with
+Tree-sitter; a collection's type comes from an annotation, a constructor, a struct field or the
+return type behind a resolved `CALLS` edge (`type_basis`), read through the file's imports. Each
+iteration is `exposed` (`collected`, `appended`, `written`, `first_match`, `tie_break`, `position`,
+`float_sum`), `unclear` (`passed_on`, `loop_effect`, `tie_break`; a row only with
+`--include-unclear`) or settled (counted). A list the same function sorts later is settled. A
+collection with its own hasher argument is left out; one no import proves is counted in
+`unproven_site_count`; test code in `test_site_count` unless `--include-tests`. Rows cite the
+function's span and a `site_ordinal`, with `site_span_absent_reason`, because stored bodies keep no
+line breaks. `--from` keeps what one function reaches over resolved `CALLS`, with hop, witness and
+`depth_capped`. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `ambiguous_symbol` / bad `--repo`; 2 `no_rust_functions` / `scope_not_found` /
+`no_match` (`--from` names nothing) / `no_hash_order`. Leads, never proof (`disclaimer`): macro
+arguments, `{:?}` and serialization of a map, and types nothing states are out of scope. See
+`docs/cli/hash-order.md`.
+
 ### `eg query advisories`
 
 `eg query advisories` joins the locked versions of directly-declared Cargo dependencies
