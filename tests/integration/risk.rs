@@ -647,3 +647,146 @@ fn bad_input_is_refused_with_a_code() {
     bare.git(&["init", "-q"]);
     assert_eq!(bare.refused(&[]), (2, "unborn_head".into()));
 }
+
+const MEMBER_MANIFEST: &str = "version = \"0.1.0\"\nedition = \"2021\"\n";
+
+impl Fixture {
+    /// Adds the package `name` in `dir`, with `extra` at the end of its manifest.
+    fn package(&self, dir: &str, name: &str, extra: &str, files: &[(&str, &str)]) {
+        self.write(
+            &format!("{dir}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\n{MEMBER_MANIFEST}{extra}"),
+        );
+        for (file, text) in files {
+            self.write(&format!("{dir}/{file}"), text);
+        }
+    }
+}
+
+fn details(answer: &Value) -> Vec<&str> {
+    let rows = answer["reasons"]["rows"].as_array().expect("rows");
+    rows.iter()
+        .map(|row| row["detail"].as_str().expect("detail"))
+        .collect()
+}
+
+#[test]
+fn a_workspace_member_that_loses_a_public_item_is_elevated() {
+    // Issue #737: only the crate at the repository root was compared.
+    let fixture = Fixture::new(20, "");
+    let api = "pub mod api;\npub use api::*;\npub fn gone() {}\npub fn kept() {}\n";
+    for (dir, name) in [("a", "a"), ("crates/b", "b-pkg")] {
+        fixture.package(
+            dir,
+            name,
+            "",
+            &[
+                ("src/lib.rs", api),
+                ("src/api.rs", "pub struct S { pub x: u8 }\n"),
+            ],
+        );
+    }
+    fixture.commit("members");
+
+    // The other member still has an item of the same name.
+    fixture.edit("crates/b/src/lib.rs", "pub fn gone() {}\n", "");
+    let answer = fixture.assess(&[]);
+    assert_eq!(answer["level"], "elevated", "{answer:#}");
+    assert_eq!(details(&answer), ["removes public function gone in b-pkg"]);
+    let reason = &answer["reasons"]["rows"][0];
+    assert_eq!(
+        (&reason["path"], &reason["line"]),
+        (&"crates/b/src/lib.rs".into(), &3.into())
+    );
+    fixture.git(&["checkout", "-q", "."]);
+
+    for (file, from, to, detail) in [
+        (
+            "a/src/api.rs",
+            "pub x: u8",
+            "x: u8",
+            "removes or changes a member of public struct api::S in a",
+        ),
+        (
+            "a/src/lib.rs",
+            "pub mod api;",
+            "mod api;",
+            "removes public module api in a",
+        ),
+        (
+            "a/src/lib.rs",
+            "pub use api::*;\n",
+            "",
+            "removes pub use api::*",
+        ),
+    ] {
+        fixture.edit(file, from, to);
+        let answer = fixture.assess(&[]);
+        assert_eq!(details(&answer), [detail], "{answer:#}");
+        fixture.git(&["checkout", "-q", "."]);
+    }
+
+    fixture.edit("a/src/lib.rs", "kept() {}", "kept() { gone() }");
+    assert_eq!(fixture.assess(&[])["level"], "low");
+}
+
+#[test]
+fn a_member_that_builds_only_a_binary_has_no_public_api() {
+    let fixture = Fixture::new(20, "");
+    fixture.package(
+        "tool",
+        "tool",
+        "",
+        &[("src/main.rs", "pub fn gone() {}\nfn main() {}\n")],
+    );
+    fixture.commit("tool");
+    fixture.edit("tool/src/main.rs", "pub fn gone() {}\n", "");
+    let answer = fixture.assess(&[]);
+    assert_eq!(answer["level"], "low", "{answer:#}");
+}
+
+#[test]
+fn a_binary_beside_a_library_is_not_its_public_api() {
+    let fixture = Fixture::new(20, "");
+    fixture.package(
+        "m",
+        "m",
+        "",
+        &[
+            ("src/lib.rs", "mod api;\n"),
+            (
+                "src/main.rs",
+                "pub mod api;\npub fn gone() {}\nfn main() {}\n",
+            ),
+            ("src/api.rs", "pub fn also() {}\npub fn kept() {}\n"),
+        ],
+    );
+    fixture.commit("member");
+    fixture.edit("m/src/main.rs", "pub fn gone() {}\n", "");
+    // Only the binary makes `api` public.
+    fixture.edit("m/src/api.rs", "pub fn also() {}\n", "");
+    let answer = fixture.assess(&[]);
+    assert_eq!(answer["level"], "low", "{answer:#}");
+}
+
+#[test]
+fn a_library_at_an_unusual_place_gives_unknown() {
+    let fixture = Fixture::new(20, "");
+    let lib = "pub fn gone() {}\npub fn kept() {}\n";
+    fixture.package("m", "m", "[lib]\npath = \"m.rs\"\n", &[("m.rs", lib)]);
+    // The names in here are read as modules of the crate around it.
+    fixture.package("src/n", "n", "", &[("src/lib.rs", lib)]);
+    fixture.commit("members");
+    for path in ["m/m.rs", "src/n/src/lib.rs"] {
+        fixture.edit(path, "pub fn gone() {}\n", "");
+        let answer = fixture.assess(&[]);
+        assert_eq!(answer["level"], "unknown", "{answer:#}");
+        assert_eq!(codes(&answer, "unknowns"), ["public_api_not_checked"]);
+        assert_eq!(answer["unknowns"][0]["paths"]["rows"][0], path);
+        fixture.git(&["checkout", "-q", "."]);
+    }
+
+    // The crate at the root is still compared.
+    fixture.edit("src/lib.rs", "    one() + 1", "    one() + 2");
+    assert_eq!(fixture.assess(&[])["level"], "low");
+}

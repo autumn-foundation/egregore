@@ -13,7 +13,7 @@ mod local_scope;
 mod macro_calls;
 
 use self::local_scope::{
-    LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings, is_public_use,
+    LocalName, LocalScopes, collect_glob_paths, has_glob_import, import_bindings,
 };
 use self::macro_calls::Receiver;
 use crate::{
@@ -34,8 +34,8 @@ use crate::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
             DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, MacroDefinitionFact,
             MacroInvocationFact, ModuleImportFact, OutOfLineModFact, PathBinding, PendingImplFact,
-            RouteRegistrationFact, SelfForm, UseImportFact, bind_glob_path, bind_import_path,
-            crate_root_id, is_free_function,
+            RouteRegistrationFact, SelfForm, UseImportFact, Visibility, bind_glob_path,
+            bind_import_path, crate_root_id, is_free_function,
         },
         rust_parse::{RustSyntax, parse_rust, with_attribute_node},
     },
@@ -343,9 +343,9 @@ struct RustExtractor<'graph, 'source> {
     /// module -> bound name -> distinct paths. The IMPLEMENTS facts read the
     /// narrower [`Self::import_paths_by_scope`].
     module_imports: BTreeMap<Vec<String>, BTreeMap<String, BTreeSet<String>>>,
-    /// The `(module, bound name)` pairs in [`Self::module_imports`] that a
-    /// `use` item with a visibility modifier binds.
-    public_imports: BTreeSet<(Vec<String>, String)>,
+    /// Where each `(module, bound name)` pair in [`Self::module_imports`] can
+    /// be named; the widest of several `use` items.
+    import_visibilities: BTreeMap<(Vec<String>, String), Visibility>,
     /// Modules with a glob import, which can bind any name.
     glob_import_modules: BTreeSet<Vec<String>>,
     /// Qualified names of types with an inherent `impl` in this file. The
@@ -484,7 +484,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             enclosing_fn_names: Vec::new(),
             local_scopes: LocalScopes::default(),
             module_imports: BTreeMap::new(),
-            public_imports: BTreeSet::new(),
+            import_visibilities: BTreeMap::new(),
             glob_import_modules: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
@@ -726,12 +726,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 .module_imports
                 .entry(self.module_names.clone())
                 .or_default();
-            let is_public = is_public_use(node);
+            let visibility = item_visibility(node, self.source, &self.module_names);
             for (simple, path) in import_bindings(node, self.source) {
-                if is_public {
-                    self.public_imports
-                        .insert((self.module_names.clone(), simple.clone()));
-                }
+                self.import_visibilities
+                    .entry((self.module_names.clone(), simple.clone()))
+                    .and_modify(|known| *known = known.clone().widest(visibility.clone()))
+                    .or_insert_with(|| visibility.clone());
                 imports.entry(simple).or_default().insert(path);
             }
             if has_glob_import(node) {
@@ -999,6 +999,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 is_trait_impl,
                 owner_path: None,
                 self_form: self_form(node),
+                visibility: if is_trait_method || is_direct_impl_method {
+                    Visibility::Public
+                } else {
+                    item_visibility(node, self.source, &self.module_names)
+                },
                 repo_relative_path: self.file.repo_relative_path.clone(),
             });
         } else if let Some(enclosing_scope_id) = enclosing_scope_id {
@@ -1313,9 +1318,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// Records the modules that a `pub use …::*;` re-exports, as the `*` of the
     /// current module.
     fn record_glob_reexports(&mut self, node: Node<'_>) {
-        if !is_public_use(node) {
+        if visibility_modifier(node).is_none() {
             return;
         }
+        let visibility = item_visibility(node, self.source, &self.module_names);
         let mut opened = Vec::new();
         collect_glob_paths(node, self.source, "", &mut opened);
         let path = self.module_names.iter().map(String::as_str).chain(["*"]);
@@ -1325,7 +1331,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.facts.module_imports.push(ModuleImportFact {
                     path: path.clone(),
                     target,
-                    is_public: true,
+                    visibility: visibility.clone(),
                 });
             }
         }
@@ -1367,9 +1373,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.facts.module_imports.push(ModuleImportFact {
                     path: path.join("::"),
                     target,
-                    is_public: self
-                        .public_imports
-                        .contains(&(module.clone(), name.clone())),
+                    visibility: self
+                        .import_visibilities
+                        .get(&(module.clone(), name.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| Visibility::Within(module.join("::"))),
                 });
             }
         }
@@ -2682,6 +2690,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             is_trait_impl: false,
             owner_path: None,
             self_form: None,
+            visibility: Visibility::Public,
             is_trait_method,
             repo_relative_path: self.file.repo_relative_path.clone(),
         });
@@ -3583,6 +3592,32 @@ fn visibility_modifier(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .find(|child| child.kind() == "visibility_modifier")
+}
+
+/// Where the item `node` of the module `module_names` can be named.
+fn item_visibility(node: Node<'_>, source: &str, module_names: &[String]) -> Visibility {
+    let own_module = || Visibility::Within(module_names.join("::"));
+    let Some(modifier) = visibility_modifier(node) else {
+        return own_module();
+    };
+    // `crate`, `self`, `super`, or the path of `pub(in path)`.
+    let mut cursor = modifier.walk();
+    let Some(scope) = modifier
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+    else {
+        return Visibility::Public;
+    };
+    let scope: String = node_source(scope, source).split_whitespace().collect();
+    match bind_glob_path(&scope, module_names) {
+        // An edition 2015 path starts at the crate root.
+        Some(PathBinding::InCrate(module) | PathBinding::Named(module)) => {
+            Visibility::Within(module)
+        }
+        Some(PathBinding::External) => Visibility::Within(scope),
+        // `super` above the file's root module: at most the whole crate.
+        None => Visibility::Within(String::new()),
+    }
 }
 
 /// Extracts doc text from one comment node's source text.

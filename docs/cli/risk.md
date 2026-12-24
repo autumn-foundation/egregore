@@ -59,8 +59,9 @@ score, and the level is then `unknown` unless a `high` rule matched.
 | `risk_rules_changed` | The change edits the `[risk]` rules |
 
 Each reason from code carries the record ID and the `path:line` of the item at the
-base. Public items are those of `eg query public-api`, so this covers Rust library
-crates only, and items behind a glob re-export (`pub use inner::*`) are not compared one
+base. Public items are those of `eg query public-api`: the Rust library at the
+repository root and at `src/lib.rs` of each workspace member. A row for a member
+names its package, because item paths are relative to their crate. Items behind a glob re-export (`pub use inner::*`) are not compared one
 by one. A removed module is one reason, without a row for each item in it. Callers count resolved calls only: a call that could reach several
 same-named methods is not counted, so the real number can be higher.
 
@@ -99,6 +100,7 @@ catches it. A new rule takes effect once it is on the base branch.
 | --- | --- |
 | `history_too_short` | Fewer than 20 past changes; a shallow clone often causes this |
 | `changed_code_not_parsed` | A changed file may be code but could not be read as code, such as a shell script. Fixtures under a test directory do not count |
+| `public_api_not_checked` | A changed Rust file belongs to a package whose public API was not compared: its library is not at `src/lib.rs` (`[lib] path`), the package sits below another package's `src/`, or its `Cargo.toml` cannot be used |
 | `stale_graph` | The `--graph` file was not scanned from a clean checkout of the base |
 | `base_config_unreadable` | This `eg` cannot read `egregore.toml` at the base, so its rules were not applied |
 

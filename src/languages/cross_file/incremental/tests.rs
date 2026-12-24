@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use super::super::{
     BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, DefinitionFact, FileFacts,
     ImplTargetFact, ImplTraitRelationFact, ModuleImportFact, OutOfLineModFact, PathBinding,
-    SelfForm, cross_file_call_records, cross_file_call_records_with_same_file, is_free_function,
-    same_file_call_resolutions,
+    SelfForm, Visibility, cross_file_call_records, cross_file_call_records_with_same_file,
+    is_free_function, same_file_call_resolutions,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -82,6 +82,14 @@ fn random_self_form(rng: &mut Rng) -> Option<SelfForm> {
     ][rng.below(4)]
 }
 
+fn random_visibility(rng: &mut Rng) -> Visibility {
+    match rng.below(4) {
+        0 => Visibility::Within(rng.pick(&["a", "b"]).to_owned()),
+        1 => Visibility::Within(String::new()),
+        _ => Visibility::Public,
+    }
+}
+
 /// One random file's facts: one generator for every fact kind the call
 /// resolution reads, so the property test reaches each index dependency.
 #[allow(clippy::too_many_lines)]
@@ -110,6 +118,7 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
                 .filter(|_| kind == "method")
                 .and_then(|owner| random_binding(rng, owner)),
             self_form: random_self_form(rng),
+            visibility: random_visibility(rng),
             id,
             qualified_name: segments.join("::"),
             simple_name: name.to_owned(),
@@ -172,7 +181,7 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             facts.module_imports.push(ModuleImportFact {
                 path: bound.join("::"),
                 target,
-                is_public: rng.below(3) > 0,
+                visibility: random_visibility(rng),
             });
         }
     }
@@ -368,6 +377,7 @@ fn a_new_definition_elsewhere_invalidates_its_callers() {
             is_trait_impl: false,
             owner_path: None,
             self_form: None,
+            visibility: Visibility::Public,
             id: "src/b.rs::other".to_owned(),
             qualified_name: "b::other".to_owned(),
             simple_name: "other".to_owned(),
@@ -407,6 +417,7 @@ fn a_new_definition_elsewhere_invalidates_its_callers() {
             is_trait_impl: false,
             owner_path: None,
             self_form: None,
+            visibility: Visibility::Public,
             id: "src/b.rs::helper".to_owned(),
             qualified_name: "b::helper".to_owned(),
             simple_name: "helper".to_owned(),
@@ -445,6 +456,7 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
             is_trait_impl: false,
             owner_path: None,
             self_form: None,
+            visibility: Visibility::Public,
             id: "src/lib.rs::Widget::read".to_owned(),
             qualified_name: "Widget::read".to_owned(),
             simple_name: "read".to_owned(),
@@ -479,6 +491,7 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
             is_trait_impl: false,
             owner_path: None,
             self_form: None,
+            visibility: Visibility::Public,
             id: "src/b.rs::unrelated".to_owned(),
             qualified_name: "b::unrelated".to_owned(),
             simple_name: "unrelated".to_owned(),

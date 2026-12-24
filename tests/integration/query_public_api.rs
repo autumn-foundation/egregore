@@ -636,3 +636,68 @@ fn history_graph_excludes_head_deleted_public_symbols() {
         "corpus_disclaimer must be present"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #737: every library crate of a workspace has a surface of its own
+// ---------------------------------------------------------------------------
+
+/// Two members whose `api` modules differ only in visibility, and one member
+/// that builds only a binary.
+#[test]
+fn workspace_members_have_their_own_surfaces() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    for name in ["open", "shut", "tool"] {
+        write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        write(&format!("crates/{name}/src/api.rs"), "pub fn run() {}\n");
+    }
+    write("crates/open/src/lib.rs", "pub mod api;\n");
+    write(
+        "crates/shut/src/lib.rs",
+        "mod api;\npub use api::run;\npub mod ghost { pub use crate::missing::x; }\n",
+    );
+    write("crates/tool/src/main.rs", "pub mod api;\nfn main() {}\n");
+
+    let jsonl = scan_repository_at_with_override(temp.path(), FIXED_TIME, Some("workspace"))
+        .expect("scan")
+        .to_jsonl()
+        .expect("serialize");
+    let graph = temp.path().join("graph.jsonl");
+    fs::write(&graph, jsonl).expect("write graph");
+    let parsed = run_public_api(&graph);
+
+    let rows: Vec<(&str, &str, &str)> = parsed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().expect("text");
+            (text("package"), text("path"), text("kind"))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("open-pkg", "api", "module"),
+            ("open-pkg", "api::run", "function"),
+            ("shut-pkg", "ghost", "module"),
+            ("shut-pkg", "ghost::x", "reexport"),
+            ("shut-pkg", "run", "function"),
+        ]
+    );
+    let reexport = item(&parsed, "run");
+    let declared = item(&parsed, "api::run");
+    assert!(reexport["target_record_id"].is_string());
+    assert_ne!(
+        reexport["target_record_id"], declared["record_id"],
+        "a re-export resolves inside its own crate"
+    );
+}

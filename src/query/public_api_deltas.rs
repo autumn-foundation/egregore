@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::library_crates::LibraryCrates;
+use super::public_api::{ModuleVisibility, module_label, note_module};
 use super::{
     ChainReachability, PUBLIC_API_SYMBOL_KINDS, RangeDeltaClass, RangeDeltasError,
-    chain_reachability, is_library_crate_path, range_delta_node_summary, resolve_commit_range,
-    resolve_range_scope, temporal_snapshot_index,
+    chain_reachability, range_delta_node_summary, resolve_commit_range, resolve_range_scope,
+    temporal_snapshot_index,
 };
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SourceSpan};
 
@@ -232,8 +234,8 @@ struct SurfaceSnapView<'a> {
     /// but carrying no recorded visibility (pre-#124 scan) — unclassifiable.
     missing_visibility: bool,
     /// First module-chain prefix with no recorded visibility, when the item
-    /// is otherwise `pub` and surface-eligible.
-    unknown_module: Option<String>,
+    /// is otherwise `pub` and surface-eligible, with its crate's directory.
+    unknown_module: Option<(&'a str, String)>,
 }
 
 /// The recorded signature header of a node record (empty when absent).
@@ -254,12 +256,19 @@ fn visibility_surface_key(record: &GraphRecord) -> &str {
     }
 }
 
+/// What decides reachability at one endpoint of the range.
+#[derive(Default)]
+struct Endpoint<'a> {
+    crates: LibraryCrates<'a>,
+    modules: ModuleVisibility<'a>,
+}
+
 /// Builds the endpoint surface view of one symbol snapshot against that
-/// endpoint's module-visibility map. Returns `None` for non-node records and
+/// endpoint. Returns `None` for non-node records and
 /// records without a name (defensive; symbol snapshots always carry one).
 fn surface_snapshot_view<'a>(
     record: &'a GraphRecord,
-    module_visibility: &BTreeMap<String, &'a str>,
+    endpoint: &Endpoint<'a>,
 ) -> Option<SurfaceSnapView<'a>> {
     let GraphRecord::Node {
         id,
@@ -276,28 +285,31 @@ fn surface_snapshot_view<'a>(
     else {
         return None;
     };
+    let crate_dir = repo_relative_path
+        .as_deref()
+        .and_then(|path| endpoint.crates.dir_of(path));
     let eligible = language.as_deref() == Some("rust")
         && symbol_kind
             .as_deref()
             .is_some_and(|k| PUBLIC_API_SYMBOL_KINDS.contains(&k))
-        && repo_relative_path
-            .as_deref()
-            .is_some_and(is_library_crate_path);
+        && crate_dir.is_some();
     let missing_visibility = eligible && visibility.is_none();
     let own_public = visibility.as_deref() == Some("public");
     let mut unknown_module = None;
-    let exported = eligible && own_public && {
-        let segments: Vec<&str> = name.split("::").collect();
-        let chain = &segments[..segments.len().saturating_sub(1)];
-        match chain_reachability(chain, module_visibility) {
-            ChainReachability::Public => true,
-            ChainReachability::NotPublic => false,
-            ChainReachability::Unknown(prefix) => {
-                unknown_module = Some(prefix);
-                false
+    let exported = crate_dir
+        .filter(|_| eligible && own_public)
+        .is_some_and(|dir| {
+            let segments: Vec<&str> = name.split("::").collect();
+            let chain = &segments[..segments.len().saturating_sub(1)];
+            match chain_reachability(dir, chain, &endpoint.modules) {
+                ChainReachability::Public => true,
+                ChainReachability::NotPublic => false,
+                ChainReachability::Unknown(prefix) => {
+                    unknown_module = Some((dir, prefix));
+                    false
+                }
             }
-        }
-    };
+        });
     Some(SurfaceSnapView {
         record,
         record_id: id.as_str(),
@@ -315,8 +327,8 @@ fn surface_snapshot_view<'a>(
     })
 }
 
-/// Classifies changes to the Rust library crate's externally-reachable
-/// public API surface between two commit handles (issue #157).
+/// Classifies changes to the externally-reachable public API surface of the
+/// Rust library crates between two commit handles (issue #157).
 ///
 /// The slice composes the range-delta mechanics of issue #118 (endpoint
 /// resolution, introducing commits, error taxonomy) with the issue #124
@@ -357,34 +369,42 @@ pub fn public_api_deltas<'a>(
     let symbol_snaps = temporal_snapshot_index(records, NodeKind::Symbol, &in_scope);
     let module_snaps = temporal_snapshot_index(records, NodeKind::Module, &in_scope);
 
-    // Per-endpoint module-visibility maps. Colliding declarations (e.g.
-    // cfg-gated) resolve deterministically: `public` wins, as in
-    // `public_api_surface`.
-    let module_visibility_at = |sha: &str| -> BTreeMap<String, &'a str> {
-        let mut map: BTreeMap<String, &str> = BTreeMap::new();
-        for per_commit in module_snaps.values() {
-            let Some(GraphRecord::Node {
-                name: Some(name),
-                language,
-                visibility,
+    let endpoint_at = |sha: &str| -> Endpoint<'a> {
+        let mut endpoint = Endpoint::default();
+        let snapshots = || {
+            module_snaps
+                .values()
+                .chain(symbol_snaps.values())
+                .filter_map(|per_commit| per_commit.get(sha).copied())
+        };
+        for record in snapshots() {
+            if let GraphRecord::Node {
+                repo_relative_path: Some(path),
                 ..
-            }) = per_commit.get(sha).copied()
-            else {
-                continue;
-            };
-            if language.as_deref() != Some("rust") {
-                continue;
-            }
-            let vis = visibility.as_deref().unwrap_or("unknown");
-            let entry = map.entry(name.clone()).or_insert(vis);
-            if vis == "public" {
-                *entry = vis;
+            } = record
+            {
+                endpoint.crates.note(path);
             }
         }
-        map
+        for record in snapshots() {
+            if let GraphRecord::Node {
+                kind: NodeKind::Module,
+                name: Some(name),
+                language,
+                repo_relative_path: Some(path),
+                visibility,
+                ..
+            } = record
+                && language.as_deref() == Some("rust")
+                && let Some(dir) = endpoint.crates.dir_of(path)
+            {
+                note_module(&mut endpoint.modules, dir, name, visibility.as_deref());
+            }
+        }
+        endpoint
     };
-    let module_vis_base = module_visibility_at(base_sha);
-    let module_vis_head = module_visibility_at(head_sha);
+    let at_base = endpoint_at(base_sha);
+    let at_head = endpoint_at(head_sha);
 
     // Base-endpoint caller leads, keyed by callee record ID (opt-in join).
     let mut callers_by_target: BTreeMap<&str, BTreeMap<&str, PublicApiDeltaCaller<'a>>> =
@@ -441,15 +461,15 @@ pub fn public_api_deltas<'a>(
     let mut internal_rows = Vec::new();
     let mut counts = PublicApiDeltaCounts::default();
     let mut diagnostics: Vec<PublicApiDeltaDiagnostic> = Vec::new();
-    let mut unknown_modules: BTreeSet<String> = BTreeSet::new();
+    let mut unknown_modules: BTreeSet<(&str, String)> = BTreeSet::new();
 
     for per_commit in symbol_snaps.values() {
         let base_view = per_commit
             .get(base_sha)
-            .and_then(|r| surface_snapshot_view(r, &module_vis_base));
+            .and_then(|r| surface_snapshot_view(r, &at_base));
         let head_view = per_commit
             .get(head_sha)
-            .and_then(|r| surface_snapshot_view(r, &module_vis_head));
+            .and_then(|r| surface_snapshot_view(r, &at_head));
         let Some(any_view) = head_view.as_ref().or(base_view.as_ref()) else {
             // Present at neither endpoint: strictly-inside-the-range churn.
             continue;
@@ -667,12 +687,13 @@ pub fn public_api_deltas<'a>(
         }
     }
 
-    for module in unknown_modules {
+    for (dir, module) in unknown_modules {
+        let module = module_label(dir, &module);
         diagnostics.push(PublicApiDeltaDiagnostic {
             code: "module_visibility_unknown",
             record_id: None,
             detail: format!(
-                "module `{module}` has no recorded visibility at an endpoint; items \
+                "module {module} has no recorded visibility at an endpoint; items \
                  beneath it are treated as off-surface, not guessed"
             ),
         });

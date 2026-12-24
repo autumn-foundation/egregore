@@ -686,8 +686,10 @@ type whose `impl` block holds the candidate:
 - **Star re-exports.** When the imported module does not hold the name itself,
   its `pub use m::*` items are followed, through any number of globs, to the
   module that does (issue #719); a glob of an imported module (`use m as n;
-  pub use n::*`) opens the module it names. A private import does not pass through a glob
-  from outside its module. When no followed module holds the name (an outside
+  pub use n::*`) opens the module it names. A private or
+  restricted (`pub(super)`, `pub(in path)`, `pub(crate)`) import, glob or
+  function does not pass through a glob outside the module it is visible in
+  (issue #728). When no followed module holds the name (an outside
   crate, a macro), a same-named function elsewhere is at most `ambiguous`.
 
 Measured against rust-analyzer 1.95.0 (2026-12-22; an edge counts when
@@ -715,10 +717,9 @@ Honest limits: a type that only a glob import brings into scope is identified by
 its name when that name is unique in the crate, else not at all; an unknown crate
 name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
-are invisible; the facts do not hold a function's visibility, so a private
-function behind a glob counts as re-exported, and an edition 2015 glob path that
+are invisible; and an edition 2015 glob path that
 starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` went to 38, and to 40 for #719. A re-scan re-labels every edge.
+facts did, so `CACHE_SCHEMA_VERSION` went to 38, to 40 for #719, and to 46 for #728. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Calls inside macro arguments are call sites (#709)
@@ -1964,8 +1965,8 @@ See `docs/cli/lifeline.md`.
 
 ### `eg query public-api` (#213)
 
-`eg query public-api` enumerates the Rust library crate's externally-reachable public API
-surface from recorded per-symbol visibility (issue #124) and module containment — never a
+`eg query public-api` enumerates the externally-reachable public API surface of the Rust
+library at the repository root and of every workspace member with a `src/lib.rs` (#737), from recorded per-symbol visibility (issue #124) and module containment — never a
 `pub` token grep. `pub` items trapped in non-`pub` modules are excluded; `pub use` re-exports
 are included and attributed to the re-export site; `pub(crate)`/`pub(super)`/`pub(in path)`
 items are crate-internal and tallied, not listed. Every row carries a stable record ID plus a
@@ -3212,7 +3213,8 @@ evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
 review a change. The `score` is the share of past first-parent changes that added
 fewer production lines; under 20 past changes it is `null`. The graph of the base
 commit gives reasons (`public_item_removed`, `public_item_changed`,
-`widely_called`) and tests to run, and never feeds the score. `[[risk.rule]]`
+`widely_called`) and tests to run, and never feeds the score. A changed package
+whose library is not at `src/lib.rs` is the unknown `public_api_not_checked` (#737). `[[risk.rule]]`
 entries, the scan scope and the identity override come from `egregore.toml` at the
 base, so a change cannot relax its own rules; editing them is itself a reason
 (`risk_rules_changed`). Levels, first match wins: `high`, `unknown`, `elevated`,

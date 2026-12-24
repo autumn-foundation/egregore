@@ -197,14 +197,17 @@ use crate::{
 /// closure with several parameters stay bound inside a macro, and the body of
 /// a `macro_rules!` there holds no calls (issue #730). A cache written before
 /// would replay the false call facts; caches must rebuild.
-/// 45 -> 46: a file with a name longer than `MAX_NAME_BYTES`, or with `cfg`
-/// conditions longer than `MAX_CFG_BYTES`, is skipped. A
-/// cache written before would replay the records of such a file, which a fresh
-/// scan no longer makes; caches must rebuild.
+/// 45 -> 46: import and function facts say in which module each can be named
+/// (issue #728). A cache written before would follow star re-exports to
+/// `pub(super)` and private items.
+/// 46 -> 47: a file with a name longer than `MAX_NAME_BYTES`, or with `cfg`
+/// conditions longer than `MAX_CFG_BYTES`, is skipped. A cache written before
+/// would replay the records of such a file, which a fresh scan no longer
+/// makes; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 46;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 47;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

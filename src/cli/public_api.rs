@@ -11,6 +11,9 @@ pub(crate) struct PublicApiItemJson<'a> {
     kind: &'a str,
     /// Externally visible crate-relative fully-qualified path.
     path: &'a str,
+    /// The owning Cargo package. Two workspace members can share a `path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<&'a str>,
     visibility: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo_relative_path: Option<&'a str>,
@@ -87,6 +90,7 @@ pub(crate) fn query_public_api_cmd(
                 record_id: item.record_id,
                 kind: &item.kind,
                 path: &item.path,
+                package: item.package,
                 visibility: "public",
                 repo_relative_path: item.repo_relative_path,
                 span: item.span,

@@ -45,10 +45,12 @@ reach one, and here is the chain" is a review list. This lane is that join.
 | `public_method` | a `method` with visibility exactly `pub` whose owner is a `struct`, `enum` or `trait` on the public API surface |
 
 The surface is the one [`public-api`](public-api.md) computes: the library
-crate under `src/` (not `src/bin/**`, tests, examples or benches). Test-role
+crates of the repository root and of every workspace member with a `src/lib.rs`
+(not `src/bin/**`, tests, examples or benches). Test-role
 symbols (including helpers in a `#[cfg(test)] pub mod`) are never entry
-points, and methods are read from the library crate only, so a same-named type
-in `src/bin/**` never lends its methods to the library's API. Trait-impl methods (no `pub` keyword) are not
+points, and methods are read from library crates only, so a same-named type
+in `src/bin/**` or in another workspace member never lends its methods to a
+library's API. Trait-impl methods (no `pub` keyword) are not
 entry points in this slice.
 
 A method's owner is the type its `impl` block names, wherever that block sits

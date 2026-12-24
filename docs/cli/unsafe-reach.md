@@ -45,7 +45,8 @@ within 6 hops.
 ## Entry points
 
 The closed set `panic-reach` uses (`public_fn`, `reexported_fn`,
-`public_method`), over the library crate under `src/`. Test-role symbols are
+`public_method`), over the library crates that `public-api`
+reads. Test-role symbols are
 never entry points. See [panic-reach.md](panic-reach.md#entry-points-closed-set).
 
 ## Unsafe sites (closed set)

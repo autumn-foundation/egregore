@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::RepositoryIndex;
+use super::library_crates::LibraryCrates;
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SourceSpan};
 use crate::languages::cross_file::strip_use_prefix;
 
@@ -32,6 +33,11 @@ pub struct PublicApiItem<'a> {
     pub kind: String,
     /// Externally visible crate-relative fully-qualified path.
     pub path: String,
+    /// Directory of the declaring crate, `""` at the repository root. Paths
+    /// are unique only within it: two workspace members can share one.
+    pub crate_dir: &'a str,
+    /// The owning Cargo package's declared name (issue #117), when recorded.
+    pub package: Option<&'a str>,
     /// Repo-relative file of the declaration or re-export site.
     pub repo_relative_path: Option<&'a str>,
     /// Source span of the declaration or re-export site.
@@ -79,7 +85,8 @@ pub struct PublicApiDiagnostic {
 /// The enumerated public API surface plus exclusion tallies and diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct PublicApiSurface<'a> {
-    /// Externally-reachable items, sorted by (path, kind, record ID).
+    /// Externally-reachable items, sorted by (path, crate directory, kind, record
+    /// ID).
     pub items: Vec<PublicApiItem<'a>>,
     /// Exclusion-tier tallies.
     pub counts: PublicApiCounts,
@@ -87,16 +94,32 @@ pub struct PublicApiSurface<'a> {
     pub diagnostics: Vec<PublicApiDiagnostic>,
 }
 
-/// Returns `true` when `path` belongs to the library crate rooted at `src/`.
-///
-/// `src/bin/**` holds separate binary crates and non-`src/` paths (tests,
-/// examples, benches) are separate test/target crates; `pub` items there are
-/// never part of the library's external contract.
-pub(super) fn is_library_crate_path(path: &str) -> bool {
-    let mut segments = path.split(['/', '\\']).filter(|s| !s.is_empty());
-    segments.next() == Some("src") && {
-        let second = segments.next();
-        second.is_some() && second != Some("bin")
+/// Recorded visibility per module: `(crate directory, qualified name)`.
+pub(super) type ModuleVisibility<'a> = BTreeMap<(&'a str, String), &'a str>;
+
+/// Records one module declaration. Colliding declarations (e.g. cfg-gated)
+/// resolve deterministically: `public` wins over any other recorded class.
+pub(super) fn note_module<'a>(
+    modules: &mut ModuleVisibility<'a>,
+    crate_dir: &'a str,
+    name: &str,
+    visibility: Option<&'a str>,
+) {
+    let visibility = visibility.unwrap_or("unknown");
+    let entry = modules
+        .entry((crate_dir, name.to_owned()))
+        .or_insert(visibility);
+    if visibility == "public" {
+        *entry = visibility;
+    }
+}
+
+/// A module as a diagnostic names it: a workspace member's says where it is.
+pub(super) fn module_label(crate_dir: &str, module: &str) -> String {
+    if crate_dir.is_empty() {
+        format!("`{module}`")
+    } else {
+        format!("`{module}` in {crate_dir}")
     }
 }
 
@@ -111,17 +134,20 @@ pub(super) enum ChainReachability {
     Unknown(String),
 }
 
-/// Checks that every prefix of `chain` names a module recorded `public`.
-pub(super) fn chain_reachability(
+/// Checks that every prefix of `chain` names a module of the crate at
+/// `crate_dir` recorded `public`.
+pub(super) fn chain_reachability<'a>(
+    crate_dir: &'a str,
     chain: &[&str],
-    module_visibility: &BTreeMap<String, &str>,
+    module_visibility: &ModuleVisibility<'a>,
 ) -> ChainReachability {
     for depth in 1..=chain.len() {
         let prefix = chain[..depth].join("::");
-        match module_visibility.get(&prefix).copied() {
+        let key = (crate_dir, prefix);
+        match module_visibility.get(&key).copied() {
             Some("public") => {}
             Some(_) => return ChainReachability::NotPublic,
-            None => return ChainReachability::Unknown(prefix),
+            None => return ChainReachability::Unknown(key.1),
         }
     }
     ChainReachability::Public
@@ -288,8 +314,21 @@ pub(super) fn resolve_use_target(target: &str, owner_chain: &[String]) -> String
     join_use_path(&chain.join("::"), rest)
 }
 
-/// Enumerates the crate's externally-reachable public API surface from the
-/// recorded code graph (issue #213).
+/// The Cargo package that owns `record`, as its attribution proves it.
+fn owning_package(record: &GraphRecord) -> Option<&str> {
+    let GraphRecord::Node {
+        repo_relative_path: Some(path),
+        crate_attribution: Some(attribution),
+        ..
+    } = record
+    else {
+        return None;
+    };
+    Some(attribution.owning_package_for(path)?.0)
+}
+
+/// Enumerates the externally-reachable public API surface of each library crate
+/// from the recorded code graph (issue #213).
 ///
 /// An item is externally reachable when its own recorded visibility is
 /// `public` **and** every module on its containment chain is recorded
@@ -298,8 +337,10 @@ pub(super) fn resolve_use_target(target: &str, owner_chain: &[String]) -> String
 /// modules are excluded and tallied as `trapped_public`; `pub(crate)` /
 /// `pub(super)` / `pub(in path)` items are tallied as `crate_internal`.
 ///
-/// Scope: the Rust library crate rooted at `src/` (excluding `src/bin/**`,
-/// tests, examples, and benches) in the current graph state — tombstoned
+/// Scope: the Rust library crate at the repository root and the one of every
+/// workspace member with a `src/lib.rs` (issue #737), each excluding
+/// `src/bin/**`, tests, examples, and benches. Module chains and re-export
+/// targets resolve within their own crate only. Current graph state — tombstoned
 /// records are excluded. History replay re-emits the full graph at every
 /// commit with `temporal` provenance and mints no tombstone for a
 /// between-commit deletion, so the surface is anchored to each repository's
@@ -342,6 +383,7 @@ pub fn public_api_surface<'a>(
     // Current-state view: keep-last dedupe by stable ID so history graphs
     // resolve to their newest (HEAD) version deterministically.
     let mut nodes: BTreeMap<&str, &'a GraphRecord> = BTreeMap::new();
+    let mut crates = LibraryCrates::default();
     let mut saw_rust_code = false;
     for record in records {
         let GraphRecord::Node {
@@ -365,11 +407,8 @@ pub fn public_api_surface<'a>(
             continue;
         }
         saw_rust_code = true;
-        if !repo_relative_path
-            .as_deref()
-            .is_some_and(is_library_crate_path)
-        {
-            continue;
+        if let Some(path) = repo_relative_path {
+            crates.note(path);
         }
         // Keep-last dedupe by recency so a retained ID's HEAD (newest-valid-time)
         // version wins — the shared drop-set keeps every version of a
@@ -384,11 +423,20 @@ pub fn public_api_surface<'a>(
         }
     }
 
+    let crate_dir = |record: &'a GraphRecord| -> Option<&'a str> {
+        match record {
+            GraphRecord::Node {
+                repo_relative_path: Some(path),
+                ..
+            } => crates.dir_of(path),
+            _ => None,
+        }
+    };
+    nodes.retain(|_, record| crate_dir(record).is_some());
+
     let mut surface = PublicApiSurface::default();
 
-    // Module visibility map. Colliding declarations (e.g. cfg-gated) resolve
-    // deterministically: `public` wins over any other recorded class.
-    let mut module_visibility: BTreeMap<String, &str> = BTreeMap::new();
+    let mut module_visibility = ModuleVisibility::new();
     for record in nodes.values() {
         if let GraphRecord::Node {
             kind: NodeKind::Module,
@@ -396,18 +444,15 @@ pub fn public_api_surface<'a>(
             visibility,
             ..
         } = record
+            && let Some(dir) = crate_dir(record)
         {
-            let vis = visibility.as_deref().unwrap_or("unknown");
-            let entry = module_visibility.entry(name.clone()).or_insert(vis);
-            if vis == "public" {
-                *entry = vis;
-            }
+            note_module(&mut module_visibility, dir, name, visibility.as_deref());
         }
     }
 
-    // In-graph name map for re-export target resolution: qualified name →
-    // (record ID, kind), first record ID winning deterministically.
-    let mut names: BTreeMap<&str, (&'a str, String)> = BTreeMap::new();
+    // In-graph name map for re-export target resolution: crate and qualified
+    // name → (record ID, kind), first record ID winning deterministically.
+    let mut names: BTreeMap<(&str, &str), (&'a str, String)> = BTreeMap::new();
     for (id, record) in &nodes {
         let GraphRecord::Node {
             kind,
@@ -426,7 +471,9 @@ pub fn public_api_surface<'a>(
             },
             _ => continue,
         };
-        names.entry(name.as_str()).or_insert((id, item_kind));
+        if let Some(dir) = crate_dir(record) {
+            names.entry((dir, name.as_str())).or_insert((id, item_kind));
+        }
     }
 
     // Imports edge map: import record ID → owning module/file record ID. Only
@@ -461,7 +508,7 @@ pub fn public_api_surface<'a>(
         }
     }
 
-    let mut unknown_modules: BTreeSet<String> = BTreeSet::new();
+    let mut unknown_modules: BTreeSet<(&str, String)> = BTreeSet::new();
     let mut missing_visibility = 0usize;
 
     // Declared items: symbols of the enumerated kinds, plus modules.
@@ -478,6 +525,9 @@ pub fn public_api_surface<'a>(
             ..
         } = record
         else {
+            continue;
+        };
+        let Some(dir) = crate_dir(record) else {
             continue;
         };
         let item_kind = match kind {
@@ -505,7 +555,7 @@ pub fn public_api_surface<'a>(
         }
         let segments: Vec<&str> = name.split("::").collect();
         let chain = &segments[..segments.len().saturating_sub(1)];
-        match chain_reachability(chain, &module_visibility) {
+        match chain_reachability(dir, chain, &module_visibility) {
             ChainReachability::Public => {}
             ChainReachability::NotPublic => {
                 surface.counts.trapped_public += 1;
@@ -513,7 +563,7 @@ pub fn public_api_surface<'a>(
             }
             ChainReachability::Unknown(prefix) => {
                 surface.counts.trapped_public += 1;
-                unknown_modules.insert(prefix);
+                unknown_modules.insert((dir, prefix));
                 continue;
             }
         }
@@ -521,6 +571,8 @@ pub fn public_api_surface<'a>(
             record_id: id,
             kind: item_kind,
             path: name.clone(),
+            crate_dir: dir,
+            package: owning_package(record),
             repo_relative_path: repo_relative_path.as_deref(),
             span: *span,
             signature: signature.as_deref(),
@@ -541,6 +593,9 @@ pub fn public_api_surface<'a>(
             ..
         } = record
         else {
+            continue;
+        };
+        let Some(dir) = crate_dir(record) else {
             continue;
         };
         let Some(parsed) = parse_pub_use(name) else {
@@ -570,11 +625,11 @@ pub fn public_api_surface<'a>(
                     .unwrap_or_default()
             });
         let chain_refs: Vec<&str> = owner_chain.iter().map(String::as_str).collect();
-        let site_reachable = match chain_reachability(&chain_refs, &module_visibility) {
+        let site_reachable = match chain_reachability(dir, &chain_refs, &module_visibility) {
             ChainReachability::Public => true,
             ChainReachability::NotPublic => false,
             ChainReachability::Unknown(prefix) => {
-                unknown_modules.insert(prefix);
+                unknown_modules.insert((dir, prefix));
                 false
             }
         };
@@ -595,17 +650,21 @@ pub fn public_api_surface<'a>(
         }
         for leaf in &parsed.leaves {
             let target = resolve_use_target(&leaf.target, &owner_chain);
-            let resolved = names.get(target.as_str());
+            let resolved = names.get(&(dir, target.as_str())).cloned();
             surface.items.push(PublicApiItem {
                 record_id: id,
-                kind: resolved.map_or_else(|| "reexport".to_owned(), |(_, k)| k.clone()),
+                kind: resolved
+                    .as_ref()
+                    .map_or_else(|| "reexport".to_owned(), |(_, kind)| kind.clone()),
                 path: join_use_path(&owner_chain.join("::"), &leaf.visible),
+                crate_dir: dir,
+                package: owning_package(record),
                 repo_relative_path: repo_relative_path.as_deref(),
                 span: *span,
                 signature: None,
                 via_reexport: true,
                 target: Some(target),
-                target_record_id: resolved.map(|(target_id, _)| *target_id),
+                target_record_id: resolved.map(|(target_id, _)| target_id),
             });
         }
     }
@@ -613,12 +672,13 @@ pub fn public_api_surface<'a>(
     surface.counts.externally_reachable = surface.items.len();
     surface.counts.reexports = surface.items.iter().filter(|i| i.via_reexport).count();
 
-    for module in unknown_modules {
+    for (dir, module) in unknown_modules {
+        let module = module_label(dir, &module);
         surface.diagnostics.push(PublicApiDiagnostic {
             code: "module_visibility_unknown",
             record_id: None,
             detail: format!(
-                "module `{module}` has no recorded visibility; items beneath it \
+                "module {module} has no recorded visibility; items beneath it \
                  are excluded, not guessed"
             ),
         });
@@ -648,6 +708,7 @@ pub fn public_api_surface<'a>(
     surface.items.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
+            .then_with(|| a.crate_dir.cmp(b.crate_dir))
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.record_id.cmp(b.record_id))
     });
