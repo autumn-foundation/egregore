@@ -1,4 +1,5 @@
 use super::*;
+use crate::current_view::{SpanPins, join_snapshots};
 use crate::history_delta::{CommitFilter, CommitSelector, HistoryView, RecordKind, WindowGap};
 
 pub(crate) fn load_query_records(
@@ -33,12 +34,21 @@ pub(crate) fn load_head_view_records(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<Vec<GraphRecord>> {
+    load_records_with_view(graph, data_dir, HistoryView::Head)
+}
+
+/// Loads `view`, whatever read the command selected and without a budget.
+fn load_records_with_view(
+    graph: Option<&Path>,
+    data_dir: Option<&Path>,
+    view: HistoryView,
+) -> Result<Vec<GraphRecord>> {
     let previous = HISTORY_READ
         .lock()
         .ok()
         .and_then(|selected| selected.clone());
     select_history_read(HistoryRead {
-        view: HistoryView::Head,
+        view,
         budget: usize::MAX,
         window: None,
         over_budget_advice: "",
@@ -48,6 +58,35 @@ pub(crate) fn load_head_view_records(
         *selected = previous;
     }
     loaded
+}
+
+/// The records of `eg query blast-radius`: the head view, with the files and
+/// symbols of a `--range` and those that a span of an older build ran.
+/// `--all-history` reads every commit instead.
+///
+/// The served tool makes the same records from one read of the daemon
+/// ([`current_view`](crate::current_view)).
+pub(crate) fn load_blast_radius_records(
+    graph: Option<&Path>,
+    data_dir: Option<&Path>,
+    range: bool,
+    all_history: bool,
+) -> Result<Vec<GraphRecord>> {
+    let selected = load_query_records(graph, data_dir)?;
+    if (all_history && !range) || selected_history_read().is_none() {
+        return Ok(join_snapshots(selected, Vec::new()));
+    }
+    let (head, mut versions) = if range {
+        (load_head_view_records(graph, data_dir)?, selected)
+    } else {
+        (selected, Vec::new())
+    };
+    if let Some(pins) = SpanPins::of(&head) {
+        let mut pinned = load_records_with_view(graph, data_dir, pins.view())?;
+        pinned.retain(|record| pins.wants(record));
+        versions.extend(pinned);
+    }
+    Ok(join_snapshots(head, versions))
 }
 
 /// How this command reads a delta-encoded history graph: the view to

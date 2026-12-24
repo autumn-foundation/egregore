@@ -17,6 +17,7 @@ use std::{
 };
 
 use assert_cmd::Command as CargoCommand;
+use serde_json::Value;
 
 pub fn git(repo: &Path, args: &[&str], date: &str) {
     let output = Command::new("git")
@@ -381,6 +382,60 @@ fn head_view_lanes_answer_exactly_as_the_full_rebuild_over_a_store() {
         mismatches.len(),
         mismatches.join("\n\n")
     );
+}
+
+/// `blast-radius` names the same rows from the head view as from every
+/// commit. A full rebuild cites the commit and the lines of whichever copy of
+/// a record sorts last; the head view always cites `HEAD`.
+#[test]
+fn blast_radius_names_the_same_rows_and_cites_head() {
+    fn cited(value: &mut Value, commits: &mut Vec<String>) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(Value::String(commit)) = fields.remove("edge_git_commit") {
+                    commits.push(commit);
+                }
+                fields.remove("valid_time");
+                fields.remove("span");
+                fields.values_mut().for_each(|value| cited(value, commits));
+            }
+            Value::Array(rows) => rows.iter_mut().for_each(|value| cited(value, commits)),
+            _ => {}
+        }
+    }
+    let fx = fixture();
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(fx.root.join("repo"))
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git runs");
+    let head = String::from_utf8(head.stdout).expect("utf-8");
+    let answer = |args: &[&str], every: bool| {
+        let run = run(&fx, args, every);
+        let json = run.lines().find(|line| line.starts_with('{'));
+        let mut answer: Value =
+            serde_json::from_str(json.unwrap_or_else(|| panic!("{args:?}: {run}"))).expect("JSON");
+        let mut commits = Vec::new();
+        cited(&mut answer, &mut commits);
+        (answer, commits)
+    };
+    for args in [
+        &["blast-radius", "leaf"][..],
+        &["blast-radius", "shapes::total"],
+        &["blast-radius", "src/lib.rs"],
+        &["blast-radius", "src/shapes.rs", "--depth", "5"],
+        &["blast-radius", "src/old.rs"],
+        &["blast-radius", "gone"],
+        &["blast-radius", "old::legacy"],
+    ] {
+        let (view, commits) = answer(args, false);
+        let (every, _) = answer(args, true);
+        assert_eq!(view, every, "{args:?}");
+        for commit in commits {
+            assert_eq!(commit, head.trim(), "{args:?}");
+        }
+    }
 }
 
 /// Valid JSON spellings of the `history_delta` key that a byte scan for the

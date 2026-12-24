@@ -431,6 +431,7 @@ const fn is_targeted(subcommand: &QuerySubcommand) -> bool {
         subcommand,
         Q::Deltas { .. }
             | Q::PublicApiDeltas { .. }
+            | Q::BlastRadius { range: Some(_), .. }
             | Q::Symbol { .. }
             | Q::File { .. }
             | Q::TransitiveCallers { .. }
@@ -470,6 +471,9 @@ fn commit_selector(subcommand: &QuerySubcommand) -> Option<CommitSelector> {
         _ => None,
     };
     match subcommand {
+        Q::BlastRadius {
+            range: Some(ends), ..
+        } => super::blast_radius::parse_range(ends).and_then(|(base, head)| range(base, head)),
         Q::Deltas { base, head, .. }
         | Q::PublicApiDeltas { base, head, .. }
         | Q::Changes { base, head, .. }
@@ -684,6 +688,8 @@ const fn lane_classes(subcommand: &QuerySubcommand) -> Option<RecordClasses> {
             nodes: API_NODES,
             edges: API_EDGES,
         }),
+        // The commits of the range; the rest comes from the head view.
+        Q::BlastRadius { range: Some(_), .. } => Some(crate::current_view::SNAPSHOT_CLASSES),
         _ => None,
     }
 }

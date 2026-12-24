@@ -32,6 +32,8 @@ pub mod coverage_capture;
 pub mod crate_attribution;
 /// Acceptance-criterion verification-coverage census (issue #115).
 pub mod criteria_coverage;
+/// The records of a history store that a question about the current code reads.
+pub mod current_view;
 /// Local daemon for shared multi-agent store access.
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod daemon;

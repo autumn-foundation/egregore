@@ -52,9 +52,21 @@ symbols that the range added, modified or removed. When the range changed
 no symbol, the anchors are the files it added or modified. The envelope
 adds a `range` object with the commit count and the changed record IDs.
 
+The radius of a range is the one of now: the rows come from the state at
+`HEAD`, and only the files and symbols come from the commits of the range. A
+caller that `HEAD` no longer has is not a row.
+
 Over a history store a handle reads the HEAD-anchored corpus by default.
 `--all-history` reads the union of all snapshots, and `--at-head` makes the
 default explicit. Neither flag applies to `--range`.
+
+Without `--all-history` the command reads the head view (ADR 0015), so its
+cost does not grow with the number of commits, and each row cites its version
+at `HEAD`. Two things add records of older commits: a `--range`, which counts
+against `--history-budget`, and a span signature with the `revision` of an
+older build, which adds only the files and symbols that the spans name. The
+window flags (`--max-commits`, `--commits-since`) do not apply to a handle
+without `--all-history` (`history_window_not_applicable`).
 
 ## Exit codes
 
@@ -62,7 +74,7 @@ default explicit. Neither flag applies to `--range`.
 |---|---|
 | 0 | The radius is returned. |
 | 1 | `malformed_range`, `unsupported_combination` (both or neither of HANDLE and `--range`, or a corpus flag with `--range`), `ambiguous_handle`, `unsupported_handle` (a task, source or non-code handle), or a range error such as `identical_endpoints`. |
-| 2 | `no_match`, `stale_handle`, `missing_commit` or `empty_history`. |
+| 2 | `no_match`, `stale_handle`, `missing_commit` or `empty_history`, or a refused history read (`docs/cli/corpus-modes.md`). |
 
 The output is one JSON object on stdout, deterministic and byte-identical
 across runs. The MCP tool `blast_radius` returns the same object plus the
