@@ -990,6 +990,10 @@ fn requirement_is_parseable(requirement: &str) -> bool {
 /// three the same way. Rejection-level rules only; crates.io publish-time
 /// restrictions and Cargo warnings are out of scope.
 ///
+/// A name longer than [`crate::languages::common::MAX_NAME_BYTES`] is refused
+/// too: every record of the package repeats it. Cargo names build directories
+/// after the package, so no file system could build one that long.
+///
 /// Crate-visible so the attribution READER
 /// ([`crate::ir::CrateAttribution::owning_package`]) gates a package name read
 /// back from a store against the same rule that gated it at production —
@@ -999,7 +1003,8 @@ pub(crate) fn package_name_is_valid(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    (unicode_ident::is_xid_start(first) || first == '_')
+    name.len() <= crate::languages::common::MAX_NAME_BYTES
+        && (unicode_ident::is_xid_start(first) || first == '_')
         && chars.all(|c| unicode_ident::is_xid_continue(c) || c == '-')
 }
 

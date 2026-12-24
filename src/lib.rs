@@ -883,6 +883,11 @@ pub(crate) enum SourceFileScanOutcome {
 pub(crate) const SYNTAX_TOO_DEEP_SUMMARY: &str =
     "skipped source file: syntax nests deeper than the extraction depth limit";
 
+/// Fixed summary of the `name_too_long` skip diagnostic, shared by the scan
+/// funnel and history replay so both name the class identically.
+pub(crate) const NAME_TOO_LONG_SUMMARY: &str =
+    "skipped source file: a name or cfg condition in it is longer than the extraction length limit";
+
 /// Builds the `Diagnostic` node for a source file skipped during scanning
 /// (issue #438).
 ///
@@ -999,6 +1004,20 @@ pub(crate) fn scan_source_file_records(
                     &repo_relative_path,
                     "syntax_too_deep",
                     SYNTAX_TOO_DEEP_SUMMARY,
+                )),
+                repo_relative_path,
+                extension,
+            });
+        }
+        // The fifth skip class: records repeat the names around them, so a
+        // very long one would multiply into more memory than the host has.
+        Err(CodegraphError::NameTooLong { .. }) => {
+            return Ok(SourceFileScanOutcome::Skipped {
+                diagnostic: Box::new(skipped_source_diagnostic(
+                    repository_id,
+                    &repo_relative_path,
+                    "name_too_long",
+                    NAME_TOO_LONG_SUMMARY,
                 )),
                 repo_relative_path,
                 extension,
