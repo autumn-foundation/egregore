@@ -7,3 +7,30 @@
 # unaffected: these globs match paths relative to the scanned root.
 [scan]
 exclude = ["tests/fixtures/**", "corpus/**"]
+
+# Changes `eg risk` always asks a person to read (docs/cli/risk.md). Each one
+# matched 3% to 10% of the pull requests before #725. Keep them that narrow: a
+# rule over whole directories such as src/adapters/** matched 39%.
+[[risk.rule]]
+name = "stored format or record identity version"
+paths = ["src/**"]
+contains = ["const SCHEMA_VERSION", "const CACHE_SCHEMA_VERSION", "const CODEGRAPH_ID_EPOCH"]
+level = "high"
+
+[[risk.rule]]
+name = "unsafe code"
+paths = ["src/**", "xtask/**"]
+contains = ["unsafe {", "unsafe fn", "unsafe impl", "allow(unsafe_code)"]
+level = "high"
+
+# A version bump alone leaves the `source` line of Cargo.lock unchanged.
+[[risk.rule]]
+name = "third-party crate added or removed"
+paths = ["Cargo.lock"]
+contains = ["source = \""]
+level = "elevated"
+
+[[risk.rule]]
+name = "CI workflow or toolchain"
+paths = [".github/workflows/**", "rust-toolchain.toml"]
+level = "elevated"

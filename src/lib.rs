@@ -152,6 +152,7 @@ pub mod repair;
 pub mod repo_evict;
 /// Standing citable review-coverage gate over merged PRs (issue #339).
 pub mod review_coverage;
+pub(crate) mod risk;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod runtime_bridge;
 /// Operator scan scope from `egregore.toml` `[scan] include`/`exclude`.
@@ -402,13 +403,40 @@ fn scan_repository_at_with_override_inner(
     validate_repository(repo_root)?;
 
     let repo_identity = identity::compute_repository_identity(repo_root, repo_id_override);
+    let snapshot = identity::working_tree_snapshot_excluding(repo_root, snapshot_exclusions);
+    scan_tree(
+        repo_root,
+        &repo_identity,
+        snapshot,
+        transaction_time,
+        coverage_generation,
+        producer_started_at,
+    )
+}
+
+/// Scans the source files under `repo_root` as the repository `repo_identity`
+/// at the source snapshot `(head, dirty)`.
+///
+/// The files, the identity and the snapshot are separate inputs because they
+/// need not come from one directory: `eg risk` scans the tree of a commit that
+/// is not checked out, so the files are a private copy while the identity is
+/// the repository's own. For the same files the records are the same, IDs
+/// included, whichever directory holds them.
+pub(crate) fn scan_tree(
+    repo_root: &Path,
+    repo_identity: &identity::RepositoryIdentity,
+    (head, dirty): (ir::SnapshotHead, bool),
+    transaction_time: &str,
+    coverage_generation: Option<&str>,
+    producer_started_at: Option<&str>,
+) -> Result<Graph> {
+    LazyLock::force(&PROCESS_STARTED_AT);
     let mut graph = Graph::new();
-    let (repository_id, repo_record) = repository_record_from_identity(&repo_identity);
+    let (repository_id, repo_record) = repository_record_from_identity(repo_identity);
     // Stamp the store-level source-snapshot identity (issue #82) on the Repository
     // node. `head` + `dirty` are deterministic for an unchanged clean tree at a
     // fixed commit; `scanned_at` reuses the transaction-time override so the JSONL
     // stays byte-for-byte stable.
-    let (head, dirty) = identity::working_tree_snapshot_excluding(repo_root, snapshot_exclusions);
     let snapshot = ir::SourceSnapshotPayload {
         head,
         dirty,

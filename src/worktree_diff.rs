@@ -156,8 +156,7 @@ pub fn working_tree_diff(
     repo_root: &Path,
     staged_only: bool,
 ) -> Result<WorkingTreeDiff, DiffError> {
-    validate_repo_root(repo_root)?;
-    check_head_exists(repo_root)?;
+    check_repo_root(repo_root)?;
 
     let mut paths = tracked_changes(repo_root, staged_only)?;
     if !staged_only {
@@ -167,6 +166,17 @@ pub fn working_tree_diff(
     // Deterministic canonical ordering.
     paths.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(WorkingTreeDiff { paths })
+}
+
+/// Verifies `repo_root` is a Git repository root that has a commit.
+///
+/// # Errors
+///
+/// Returns [`DiffError::NotAGitRepo`], [`DiffError::UnbornHead`], or
+/// [`DiffError::GitFailed`] when `git` could not run.
+pub fn check_repo_root(repo_root: &Path) -> Result<(), DiffError> {
+    validate_repo_root(repo_root)?;
+    check_head_exists(repo_root)
 }
 
 /// Verifies `repo_root` is itself a Git repository root (not a subdirectory

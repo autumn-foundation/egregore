@@ -615,12 +615,12 @@ so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history`, `doctor` and `brief` over hostile fixtures.
+`scan-history`, `doctor`, `brief` and `risk` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
-`.gitattributes` assigns and `.git/config` defines can still run when `eg brief`
-or `eg freshness` makes Git hash a modified working-tree file, because Git
-offers no switch that disables clean filters by key. Do not run those two
+`.gitattributes` assigns and `.git/config` defines can still run when `eg brief`,
+`eg risk` without `--range`, or `eg freshness` makes Git hash a modified working-tree file, because Git
+offers no switch that disables clean filters by key. Do not run those
 commands on a working tree whose `.git/config` you have not read.
 
 ### A repository's symlinks never make a read leave it (Warden)
@@ -3203,6 +3203,22 @@ it. Two operator-visible effects:
 replication, multi-tenancy) are INERT — none is enabled. SCHEMA CONSTRAINTS are the one
 exception: still OFF by default and never declared by any write path, but an operator can now
 evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
+
+## Change risk (ADR 0021)
+
+`eg risk [repo] [--range BASE..HEAD] [--graph base.jsonl]` says how closely to
+review a change. The `score` is the share of past first-parent changes that added
+fewer production lines; under 20 past changes it is `null`. The graph of the base
+commit gives reasons (`public_item_removed`, `public_item_changed`,
+`widely_called`) and tests to run, and never feeds the score. `[[risk.rule]]`
+entries, the scan scope and the identity override come from `egregore.toml` at the
+base, so a change cannot relax its own rules; editing them is itself a reason
+(`risk_rules_changed`). Levels, first match wins: `high`, `unknown`, `elevated`,
+`low`. A missing input never lowers the level. Exit 0 for every level; refusals
+are `malformed_range` (1) and `not_a_git_repo`, `unborn_head`, `missing_commit`,
+`no_merge_base` (2). The base is scanned from Git objects in a private directory;
+nothing in the repository is written. Rule matches cite places, never line text.
+See `docs/cli/risk.md`.
 
 ## Served index and its lanes (ADR 0008)
 

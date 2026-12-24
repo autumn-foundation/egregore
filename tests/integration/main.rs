@@ -207,6 +207,7 @@ mod query_undocumented;
 mod query_unreferenced;
 mod query_unsafe_sites;
 mod rename_slips;
+mod risk;
 mod scan_scope;
 mod stability;
 mod unsafe_reach;

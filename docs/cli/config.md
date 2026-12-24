@@ -69,7 +69,22 @@ policy = "v1"
 # Mirror of --raw-literals: keep source-embedded secrets in raw form instead
 # of redacting them. Default false.
 raw_literals = false
+
+# A kind of change that `eg risk` always asks a person to read. Repeat the
+# table for each rule. See docs/cli/risk.md, "Rules".
+[[risk.rule]]
+name = "unsafe code"                     # required, unique
+paths = ["src/**"]                       # required, globs as in [scan]
+contains = ["unsafe {", "unsafe fn"]     # optional: texts in changed lines
+level = "high"                           # required: "high" or "elevated"
 ```
+
+`eg risk` is the one command that does not use the file it finds by walking up
+from the working directory. It reads `egregore.toml` from the commit it compares
+against, so a change cannot edit the rules that judge it.
+
+An `eg` older than the `[risk]` table refuses a file that has one, as it does
+any unknown key. Update installed copies before you add rules.
 
 Every key is optional; an empty file means "all built-in defaults". Unknown
 keys or tables, wrong value types, an unknown `redaction.policy`, and an
