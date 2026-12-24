@@ -189,7 +189,7 @@ The daemon sends the records one at a time from a compressed copy, so an
 answer never exists as one text or one tree. A data feed reads the store
 only for a citation that a commit narrows.
 
-On a store of 762,000 records (408,000 nodes, 354,000 edges; Linux, 4
+On a store of 765,000 records (173,000 nodes, 592,000 edges; Linux, 4
 cores), both processes together:
 
 | Step | Before | Now |
@@ -199,7 +199,10 @@ cores), both processes together:
 | 80 board posts, daemon only | peak 7.4 GiB | peak 4.1 GiB |
 | `browse_nodes` after two such feeds | not reached | 22 s, peak 6.7 GiB |
 
-A host for such a store needs 8 GiB.
+A host for such a store needs 8 GiB. The mix matters more than the count: a
+node takes the daemon about 7.5 KiB and an edge about 4.5 KiB. The same
+number of records with 408,000 nodes comes to about 4.4 GiB after the start
+and an estimated peak of 7.7 GiB, which leaves an 8 GiB host no room.
 
 ## The code feed: `/feed/code` and `/feed/status`
 
