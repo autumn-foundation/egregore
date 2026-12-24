@@ -75,3 +75,22 @@ sink rebuilds the stored record, then calls `GraphRecord::convergence_form` on
 both sides, and each call clones the whole record to clear one or two
 timestamps. Those clones are 12.6% of ripgrep's heap blocks and 11.5% of
 serde_json's.
+
+## Compare in place
+
+`GraphRecord::converges_with` answers the same question on the record the sink
+has just rebuilt and already owns: it copies the ignored stamps over from the
+incoming record, then uses the ordinary `==`. Neither record is cloned.
+`convergence_form` stays as the definition, and
+`converges_with_agrees_with_the_convergence_form_on_every_pair` checks the two
+against each other.
+
+| Counter | serde_json | | ripgrep | |
+| --- | ---: | ---: | ---: | ---: |
+| instructions | 5,196,019,830 | −3.0% | 17,411,091,542 | −3.3% |
+| heap blocks | 3,132,993 | −11.5% | 10,424,517 | −12.6% |
+| heap bytes | 1,206,758,441 | −2.2% | 4,357,906,754 | −2.4% |
+| peak heap bytes | 219,802,954 | 0% | 824,098,180 | 0% |
+
+Bytes written do not change, and the exported store and the cache hash the
+same before and after on both repositories.
