@@ -58,3 +58,20 @@ the graph instead of copying them.
 Bytes read and written do not change. The exported store and the cache hash
 the same before and after on both repositories. Skipping over the cache text
 still costs 1.6% of instructions on ripgrep (280M).
+
+## Baseline (trunk 4a034ca)
+
+| Counter | serde_json | ripgrep |
+| --- | ---: | ---: |
+| instructions | 5,356,859,239 | 18,007,496,134 |
+| heap blocks | 3,540,466 | 11,933,626 |
+| heap bytes | 1,234,283,792 | 4,463,150,656 |
+| peak heap bytes | 219,802,954 | 824,064,976 |
+| bytes read | 37,825,127 | 116,966,915 |
+| bytes written | 47,829,347 | 167,016,519 |
+
+A one-file edit still proves every other record unchanged. For each one the
+sink rebuilds the stored record, then calls `GraphRecord::convergence_form` on
+both sides, and each call clones the whole record to clear one or two
+timestamps. Those clones are 12.6% of ripgrep's heap blocks and 11.5% of
+serde_json's.
