@@ -202,7 +202,7 @@ cores), both processes together:
 A host for such a store needs 8 GiB. The mix matters more than the count: a
 node takes the daemon about 7.5 KiB and an edge about 4.5 KiB. The same
 number of records with 408,000 nodes comes to about 4.4 GiB after the start
-and an estimated peak of 7.7 GiB, which leaves an 8 GiB host no room.
+and an estimated peak of 7.5 GiB, which leaves an 8 GiB host little room.
 
 ## The code feed: `/feed/code` and `/feed/status`
 
