@@ -515,6 +515,141 @@ fn private_import_does_not_escape_through_a_child_modules_glob() {
 }
 
 #[test]
+fn restricted_item_does_not_leave_its_scope_through_a_glob() {
+    let inners = [
+        // Issue #728 as reported.
+        "pub(super) use crate::a::original as exported;\n",
+        "pub(in crate::bridge) use crate::a::original as exported;\n",
+        "pub(self) use crate::a::original as exported;\n",
+        // A restricted glob of a public item.
+        "pub(super) use crate::a::renamed::*;\n",
+        "fn exported() {}\n",
+        "pub(self) fn exported() {}\n",
+        "pub(super) fn exported() {}\n",
+        "pub(in crate::bridge) fn exported() {}\n",
+        // A private function shadows the globs of its module.
+        "pub use crate::a::renamed::*;\n\nfn exported() {}\n",
+    ];
+    for inner in inners {
+        let from_api = |other_glob: &str| {
+            let api = format!("pub use crate::bridge::inner::*;\n{other_glob}");
+            scan_call_through_api(&[
+                ("src/bridge.rs", "pub mod inner;\n"),
+                ("src/bridge/inner.rs", inner),
+                (
+                    "src/a.rs",
+                    "pub fn original() {}\n\npub mod renamed {\n    pub use super::original as exported;\n}\n",
+                ),
+                ("src/api.rs", &api),
+            ])
+        };
+        let scan = from_api("pub use crate::other::*;\n");
+        assert_eq!(
+            scan.call("user::go", "other::exported"),
+            Some("resolved"),
+            "{inner}"
+        );
+        assert_eq!(scan.call("user::go", "a::original"), None, "{inner}");
+        if inner.contains("fn exported") {
+            assert_eq!(
+                scan.call("user::go", "bridge::inner::exported"),
+                None,
+                "{inner}"
+            );
+        }
+        // The callee is in the other crate, so nothing here is a certain one.
+        let scan = from_api("pub use vendor::*;\n");
+        assert_eq!(scan.call("user::go", "a::original"), None, "{inner}");
+        assert_eq!(
+            scan.call("user::go", "other::exported"),
+            Some("ambiguous"),
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn restricted_item_passes_a_glob_inside_its_scope() {
+    let cases = [
+        ("pub(super)", "crate::bridge::hub"),
+        ("pub(in crate::bridge)", "crate::bridge::hub"),
+        ("pub(crate)", "crate::front"),
+        ("pub(in crate)", "crate::front"),
+        ("pub", "crate::front"),
+    ];
+    for (visibility, module) in cases {
+        for item in ["fn exported() {}", "use crate::a::original as exported;"] {
+            let inner = format!("{visibility} {item}\n");
+            let peer =
+                format!("use {module}::exported as invoke;\n\npub fn go() {{\n    invoke();\n}}\n");
+            let scan = scan(&[
+                (
+                    "src/lib.rs",
+                    "pub mod a;\npub mod bridge;\npub mod front;\npub mod other;\n",
+                ),
+                ("src/a.rs", "pub fn original() {}\n"),
+                (
+                    "src/bridge.rs",
+                    "pub mod hub;\npub mod inner;\npub mod mid;\npub mod peer;\n",
+                ),
+                // `front` opens `inner` first, from outside its scope.
+                (
+                    "src/bridge/hub.rs",
+                    "pub use crate::front::*;\npub use super::mid::*;\n",
+                ),
+                ("src/bridge/mid.rs", "pub use super::inner::*;\n"),
+                ("src/bridge/inner.rs", &inner),
+                ("src/bridge/peer.rs", &peer),
+                ("src/front.rs", "pub use crate::bridge::inner::*;\n"),
+                ("src/other.rs", "pub fn exported() {}\n"),
+            ]);
+            let callee = if item.starts_with("fn") {
+                "bridge::inner::exported"
+            } else {
+                "a::original"
+            };
+            assert_eq!(
+                scan.call("bridge::peer::go", callee),
+                Some("resolved"),
+                "{inner}"
+            );
+            assert_eq!(
+                scan.call("bridge::peer::go", "other::exported"),
+                None,
+                "{inner}"
+            );
+        }
+    }
+}
+
+#[test]
+fn crate_visible_item_does_not_leave_its_crate_through_a_glob() {
+    let scan = scan(&[
+        (
+            "crates/app/src/lib.rs",
+            "pub mod api;\npub mod other;\npub mod user;\n",
+        ),
+        (
+            "crates/app/src/api.rs",
+            "pub use dep::inner::*;\npub use crate::other::*;\n",
+        ),
+        ("crates/app/src/other.rs", "pub fn exported() {}\n"),
+        (
+            "crates/app/src/user.rs",
+            "use crate::api::exported as invoke;\nuse crate::api::shown;\n\npub fn go() {\n    invoke();\n    shown();\n}\n",
+        ),
+        ("crates/dep/src/lib.rs", "pub mod inner;\n"),
+        (
+            "crates/dep/src/inner.rs",
+            "pub(crate) fn exported() {}\n\npub fn shown() {}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::go", "other::exported"), Some("resolved"));
+    assert_eq!(scan.call("user::go", "inner::exported"), None);
+    assert_eq!(scan.call("user::go", "inner::shown"), Some("resolved"));
+}
+
+#[test]
 fn glob_ignores_a_root_module_that_a_child_module_shadows() {
     let scan = scan_call_through_api(&[
         ("src/bridge.rs", RENAMED),

@@ -55,7 +55,7 @@ use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 mod callee_owner;
 pub mod incremental;
 
-pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm};
+pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm, Visibility};
 
 /// A callable definition exported by a per-file extractor for repo-wide
 /// resolution.
@@ -93,6 +93,10 @@ pub struct DefinitionFact {
     /// a typed receiver (`self: Box<Self>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_form: Option<SelfForm>,
+    /// Where a free function can be named (issue #728). `Public` for a method,
+    /// which no glob import brings into scope.
+    #[serde(default, skip_serializing_if = "Visibility::is_public")]
+    pub visibility: Visibility,
     /// Repo-relative path of the defining file.
     pub repo_relative_path: String,
 }
@@ -4736,6 +4740,7 @@ mod tests {
             is_trait_impl: false,
             owner_path: None,
             self_form: None,
+            visibility: Visibility::Public,
             id: id.to_owned(),
             qualified_name: segments.join("::"),
             simple_name: segments.last().expect("segments").to_owned().to_owned(),
