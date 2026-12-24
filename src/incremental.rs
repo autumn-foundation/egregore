@@ -192,10 +192,14 @@ use crate::{
 /// 42 -> 43: a bare call carries the functions it names in the caller's own
 /// module (issue #716). A cache written before would keep an `ambiguous` edge
 /// to every same-named function of other modules.
+/// 44 -> 45: names bound in a `select!` branch with a precondition or around a
+/// closure with several parameters stay bound inside a macro, and the body of
+/// a `macro_rules!` there holds no calls (issue #730). A cache written before
+/// would replay the false call facts; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 43;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 45;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
