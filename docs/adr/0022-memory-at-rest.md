@@ -37,8 +37,10 @@ records that are not at HEAD, once for each call that ran.
    dropped, and the next call reads the store again. Two minutes is longer than
    the pauses inside a burst.
 4. **The HEAD view is a slice.** `eg serve` puts the records that are not at HEAD
-   at the end of its kept copy. The view is then a prefix that concurrent calls
-   share.
+   at the front of its kept copy. The view is then the rest, which concurrent
+   calls share. A tombstone stays behind the records it deletes. If a record off
+   HEAD was written again after its tombstone, the order stays and the view is a
+   copy, as before.
 
 ## Consequences
 

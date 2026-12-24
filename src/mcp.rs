@@ -548,7 +548,7 @@ impl EgregoreMcpServer {
                 .get_all_records()
                 .map(|(mut records, _unknown, _ts)| {
                     // Concurrent calls over HEAD then share these records.
-                    crate::query::put_head_records_first(&mut records);
+                    crate::query::put_head_records_last(&mut records);
                     records
                 })
         })
