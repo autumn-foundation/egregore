@@ -370,14 +370,35 @@ impl StopSignals {
     }
 }
 
+/// The thread that waits for the stop signals of one service. A drop ends
+/// it, so a waiter never outlives its service: a later signal must not end a
+/// process that still runs another one.
+#[derive(Debug)]
+#[must_use = "the wait ends as soon as the guard drops"]
+pub struct StopWaiter {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StopWaiter {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Runs `stop` on the first stop signal, on a thread of its own, for a
-/// service with no runtime. A second signal ends the process at once.
+/// service with no runtime. A second signal ends the process at once. Both
+/// hold until the answered guard drops.
 ///
 /// It returns once the signals are taken over, so a stop right after the
 /// service says that it runs is a clean one.
-pub fn on_stop_signal(stop: impl FnOnce(StopReason) + Send + 'static) {
+pub fn on_stop_signal(stop: impl FnOnce(StopReason) + Send + 'static) -> StopWaiter {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -389,13 +410,24 @@ pub fn on_stop_signal(stop: impl FnOnce(StopReason) + Send + 'static) {
                 return;
             };
             drop(ready_tx);
-            stop(signals.next().await);
-            signals.next().await;
-            exit_now();
+            let wait = async move {
+                stop(signals.next().await);
+                signals.next().await;
+                exit_now();
+            };
+            tokio::select! {
+                // The guard sends nothing: its drop closes the channel.
+                _ = cancel_rx => {}
+                () = wait => {}
+            }
         });
     });
     // Every way out of the thread drops the sender, so this never hangs.
     let _ = ready_rx.recv();
+    StopWaiter {
+        cancel: Some(cancel_tx),
+        thread: Some(thread),
+    }
 }
 
 /// Ends the process on a second stop signal: whoever sends two does not want
@@ -510,6 +542,16 @@ mod tests {
                 reason: StopReason::Sigterm
             }
         );
+    }
+
+    #[test]
+    fn a_waiter_ends_with_its_service() {
+        let held = std::sync::Arc::new(());
+        let inside = std::sync::Arc::clone(&held);
+        let waiter = on_stop_signal(move |_| drop(inside));
+        assert_eq!(std::sync::Arc::strong_count(&held), 2, "the thread waits");
+        drop(waiter);
+        assert_eq!(std::sync::Arc::strong_count(&held), 1, "the thread ended");
     }
 
     #[cfg(unix)]

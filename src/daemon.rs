@@ -2177,7 +2177,8 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
     // Not before the store is open: a signal during the restore must end the
     // process at once, since nothing checks the flag until the accept loop.
     let signalled = Arc::new(OnceLock::new());
-    on_stop_signal({
+    // It lives to the end of the drain, where a second signal still counts.
+    let _waiter = on_stop_signal({
         let shutdown = Arc::clone(&shared.shutdown);
         let signalled = Arc::clone(&signalled);
         move |reason| {
