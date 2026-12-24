@@ -480,7 +480,13 @@ pub(crate) fn scan_tree(
     // Repo-wide cross-file call resolution (issue #152): per-file extraction
     // only links calls to same-file definitions, so resolve the collected
     // call sites against every file's definitions before sealing the graph.
-    for record in languages::cross_file::cross_file_call_records(&repository_id, &facts_by_file) {
+    // The same walk yields the same-file statuses stamped further down.
+    let (call_records, same_file_resolutions) =
+        languages::cross_file::cross_file_call_records_with_same_file(
+            &repository_id,
+            &facts_by_file,
+        );
+    for record in call_records {
         graph.push(record.with_valid_time_inferred(transaction_time));
     }
     // Repo-wide cross-file trait resolution (issue #344): an out-of-line impl
@@ -521,7 +527,10 @@ pub(crate) fn scan_tree(
     }
     // Same-file resolution labeling (issue #134): stamp per-file CALLS edges
     // backed by Tree-sitter call sites with the shared resolution status.
-    languages::cross_file::label_same_file_call_resolutions(graph.records_mut(), &facts_by_file);
+    languages::cross_file::apply_same_file_call_resolutions(
+        graph.records_mut(),
+        &same_file_resolutions,
+    );
     // Out-of-line `#[cfg(test)] mod x;` test-scope marking (issue #223): the
     // module file is extracted with no view of the gating attribute, so the
     // repo-wide pass rewrites its panic-risk sites to test context.

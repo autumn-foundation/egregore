@@ -26,6 +26,7 @@
 //! `tests::incremental_matches_full_resolution_over_random_histories` checks
 //! this against full resolution over random fact histories.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -178,7 +179,7 @@ pub struct IncrementalCallResolver {
     /// The previous tree's merged maps.
     merged: FileCallMaps,
     /// The previous tree's facts with the remap applied (what the CONSTRUCTS
-    /// and route passes read).
+    /// and route passes read), when the remap changed any.
     remapped: Option<BTreeMap<String, FileFacts>>,
     /// Paths resolved from scratch (not reused) by the last call.
     recomputed: BTreeSet<String>,
@@ -209,7 +210,10 @@ impl IncrementalCallResolver {
             // no per-key digest captures: start over.
             self.files.clear();
         }
-        let remapped = (!remap.is_empty()).then(|| apply_crate_root_remap(facts_by_file, &remap));
+        let remapped = match apply_crate_root_remap(facts_by_file, &remap) {
+            Cow::Owned(facts) => Some(facts),
+            Cow::Borrowed(_) => None,
+        };
         let resolved_facts = remapped.as_ref().unwrap_or(facts_by_file);
         let mut index = DefinitionIndex::build(resolved_facts, remap.clone());
         index.track_reads = true;
