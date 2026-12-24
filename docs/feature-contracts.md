@@ -719,7 +719,7 @@ name in `tests/`, `examples/`, `benches/` or `src/bin/` is read as the package's
 own library, because the facts do not hold package names; macro-expanded bindings
 are invisible; and an edition 2015 glob path that
 starts at the crate root is not followed. No record shape changed, so `SCHEMA_VERSION` is unchanged; the cached call
-facts did, so `CACHE_SCHEMA_VERSION` went to 38, to 40 for #719, and to 44 for #728. A re-scan re-labels every edge.
+facts did, so `CACHE_SCHEMA_VERSION` went to 38, to 40 for #719, and to 46 for #728. A re-scan re-labels every edge.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Calls inside macro arguments are call sites (#709)
@@ -738,8 +738,10 @@ the macro's tokens bind (closure parameters, `let`, `if let`, `for`, match arms,
 `select!` branches, `matches!` guards, a declared `fn`) are local bindings in their
 own scope, so a call of one is `unresolved`. Attributes, macro names, constructors
 and mentions without an argument list are not calls.
-The body of an item that the macro's tokens declare is skipped: its calls are not the
-enclosing function's.
+The body of an item that the macro's tokens declare, a nested `macro_rules!` included,
+is skipped: its calls are not the enclosing function's. A comma inside a closure's
+`|…|`, and the one before the `if` of a `select!` precondition, ends no scope, so the
+names bound around it stay bound (#730; `CACHE_SCHEMA_VERSION` 45).
 
 Measured on eight crates from crates.io (2026-12-23; before = trunk `86fd0ac`),
 over calls whose caller and callee rust-analyzer 1.95.0 judged:
