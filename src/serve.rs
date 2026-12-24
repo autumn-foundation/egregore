@@ -445,6 +445,8 @@ async fn serve(
         .context("failed to read the bound address")?;
     // Before the address goes out, so a stop right after it is a clean one.
     let mut signals = StopSignals::listen().context("failed to listen for stop signals")?;
+    // A process killed after its `listening` line was serving.
+    record.serving();
     println!("{}", serde_json::json!({ "listening": bound.to_string() }));
     let token: Arc<str> = Arc::from(token);
     let records = Arc::new(RecordsCache::new());
@@ -463,7 +465,6 @@ async fn serve(
     // `closed` ends when the last one drops. `stop` tells each to finish.
     let (open, mut closed) = tokio::sync::mpsc::channel::<()>(1);
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    record.serving();
     let reason = loop {
         let accepted = tokio::select! {
             reason = signals.next() => break reason,

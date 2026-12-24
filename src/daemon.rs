@@ -2216,7 +2216,9 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
         }
     });
     // Published only once the receipts are loaded: a client that reads
-    // `running` must not find a daemon that then fails to start.
+    // `running` must not find a daemon that then fails to start. The run
+    // record goes first: a daemon killed once it reads `running` was serving.
+    record.serving();
     write_metadata(&config.data_dir, &metadata)?;
     lease.write_metadata(&metadata)?;
     let state = shared.state;
@@ -2242,7 +2244,6 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
             .write_queue_capacity
             .saturating_add(CONNECTION_HEADROOM),
     );
-    record.serving();
     while !shutdown.load(Ordering::SeqCst) {
         maybe_rotate_token(
             config,
