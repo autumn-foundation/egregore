@@ -252,6 +252,21 @@ fn untracked_files_count_as_uncommitted_work() {
 }
 
 #[test]
+fn an_untracked_file_that_is_not_utf8_is_read_like_a_staged_one() {
+    let rule = "[[risk.rule]]\nname = \"key\"\npaths = [\"conf/**\"]\ncontains = [\"secret\"]\nlevel = \"high\"\n";
+    let fixture = Fixture::new(20, rule);
+    fixture.write("conf/a.txt", "");
+    // `é` in Latin-1, which is not UTF-8.
+    fs::write(fixture.repo.join("conf/a.txt"), b"caf\xe9\nsecret\n").expect("write");
+    let untracked = fixture.assess(&[]);
+    assert_eq!(rules(&untracked), ["key"]);
+    assert_eq!(untracked["rules_matched"][0]["sites"]["rows"][0]["line"], 2);
+    assert_eq!(untracked["level"], "high");
+    fixture.git(&["add", "-A"]);
+    assert_eq!(untracked, fixture.assess(&[]), "staging changes nothing");
+}
+
+#[test]
 fn a_change_cannot_hide_its_lines_by_calling_them_binary() {
     let fixture = Fixture::new(20, RULES);
     fixture.write(".gitattributes", "*.rs binary\n");
