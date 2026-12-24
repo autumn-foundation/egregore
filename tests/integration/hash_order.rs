@@ -296,6 +296,74 @@ fn a_use_the_lane_cannot_judge_is_unclear_not_guessed() {
 }
 
 #[test]
+fn a_sort_that_may_not_run_does_not_settle_the_order() {
+    check(&[
+        (
+            "pub fn f(m: &HashMap<u8, u8>, canonical: bool) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); if canonical { v.sort(); } v }",
+            "unclear maybe_sorted keys m",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>, canonical: bool) -> Vec<u8> { let mut v = Vec::new(); for x in s { v.push(*x); } match canonical { true => v.sort(), false => {} } v }",
+            "unclear maybe_sorted for s",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>, out: &mut Vec<u8>) { out.extend(s.iter().copied()); let _later = |out: &mut Vec<u8>| out.len(); let _sort = || out.sort(); }",
+            "unclear maybe_sorted iter s",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>, raw: bool) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); if raw { return v; } v.sort(); v }",
+            "unclear maybe_sorted keys m",
+        ),
+        // The branch that fills the list sorts it too.
+        (
+            "pub fn f(m: &HashMap<u8, u8>, on: bool) -> Vec<u8> { let mut v = Vec::new(); if on { v.extend(m.keys().copied()); v.sort(); } v }",
+            "settled=1 unproven=0",
+        ),
+        // An early exit that does not hand the list out.
+        (
+            "pub fn f(m: &HashMap<u8, u8>, no: bool) -> Vec<u8> { let mut v: Vec<u8> = m.keys().copied().collect(); if no { return vec![]; } v.sort(); v }",
+            "settled=1 unproven=0",
+        ),
+    ]);
+}
+
+#[test]
+fn what_an_adapter_closure_does_counts_too() {
+    check(&[
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> usize { m.keys().inspect(|k| println!(\"{k}\")).count() }",
+            "exposed written keys m",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>, log: &mut Vec<u8>) -> BTreeSet<u8> { m.keys().map(|k| { log.push(*k); *k }).collect() }",
+            "exposed appended keys m",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>, log: &mut Vec<u8>) -> bool { m.keys().any(|k| { log.push(*k); *k > 3 }) }",
+            "exposed appended keys m",
+        ),
+        (
+            "fn id(ids: &mut Vec<u8>, k: u8) -> usize { ids.push(k); ids.len() }\npub fn f(m: &HashMap<u8, u8>, ids: &mut Vec<u8>) -> BTreeMap<u8, usize> { m.keys().map(|k| (*k, id(&mut *ids, *k))).collect() }",
+            "unclear loop_effect keys m",
+        ),
+        // A value handed on, a `return` that only ends the closure, and a
+        // set filled on the way show nothing.
+        (
+            "fn twice(k: &u8) -> u8 { k * 2 }\npub fn f(m: &HashMap<u8, u8>) -> BTreeSet<u8> { m.keys().map(|k| twice(k)).collect() }",
+            "settled=1 unproven=0",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>) -> BTreeSet<u8> { m.keys().filter_map(|k| { if *k > 1 { return Some(*k); } None }).collect() }",
+            "settled=1 unproven=0",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>, seen: &mut BTreeSet<u8>) -> usize { m.keys().filter(|k| seen.insert(**k)).count() }",
+            "settled=1 unproven=0",
+        ),
+    ]);
+}
+
+#[test]
 fn a_type_is_proven_through_every_place_that_states_it() {
     check(&[
         // Constructor, no annotation.

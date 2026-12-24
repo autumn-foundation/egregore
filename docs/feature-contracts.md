@@ -2474,8 +2474,8 @@ child process does are out of scope. See `docs/cli/test-hazards.md`.
 Tree-sitter; a collection's type comes from an annotation, a constructor, a struct field or the
 return type behind a resolved `CALLS` edge (`type_basis`), read through the file's imports. Each
 iteration is `exposed` (`collected`, `appended`, `written`, `first_match`, `tie_break`, `position`,
-`float_sum`), `unclear` (`passed_on`, `loop_effect`, `tie_break`; a row only with
-`--include-unclear`) or settled (counted). A list the same function sorts later is settled. A
+`float_sum`), `unclear` (`passed_on`, `loop_effect`, `maybe_sorted`, `tie_break`; a row only with
+`--include-unclear`) or settled (counted). A list the same function sorts later on every path is settled. A
 collection with its own hasher argument is left out; one no import proves is counted in
 `unproven_site_count`; test code in `test_site_count` unless `--include-tests`. Rows cite the
 function's span and a `site_ordinal`, with `site_span_absent_reason`, because stored bodies keep no

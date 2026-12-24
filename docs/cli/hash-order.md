@@ -56,11 +56,13 @@ Every iteration over a random-order collection gets one:
 | `float_sum` | adds `f32` or `f64` values, whose sum depends on the order of its terms |
 | `passed_on` | (`unclear`) hands the iterator to a call, a `fold` or its caller |
 | `loop_effect` | (`unclear`) calls a method or assigns a variable that outlives the loop |
+| `maybe_sorted` | (`unclear`) sorts the list on some paths only: in a branch or a closure, or after a `return` that hands the list out |
 
 `count`, `any`, `all`, `min`, `max`, an integer `sum`, collecting into a B-tree,
 a heap or another map, inserting into one, and `find(..).is_some()` are settled.
-So is a list that the same function sorts later, by a `sort*` method or by a call
-whose name contains `sort`.
+So is a list that the same function always sorts later, by a `sort*` method or by
+a call whose name contains `sort`. What a closure in the chain does counts too:
+`keys().inspect(|k| println!("{k}")).count()` is `written`.
 
 ## What counts as proven
 

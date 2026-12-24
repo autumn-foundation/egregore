@@ -31,7 +31,14 @@ type Judged = (Verdict, &'static str);
 const SETTLED: Judged = (Verdict::Settled, "settled");
 const PASSED_ON: Judged = (Verdict::Unclear, "passed_on");
 const LOOP_EFFECT: Judged = (Verdict::Unclear, "loop_effect");
+/// The function sorts the list on some paths only.
+const MAYBE_SORTED: Judged = (Verdict::Unclear, "maybe_sorted");
 const APPENDED: Judged = (Verdict::Exposed, "appended");
+
+/// The worse of two verdicts, the first one on a tie.
+fn worse(a: Judged, b: Judged) -> Judged {
+    if b.0 < a.0 { b } else { a }
+}
 
 /// One iteration over a random-order collection.
 pub(super) struct Site {
@@ -155,8 +162,8 @@ pub(super) struct Body<'t, 'a, 'g> {
     /// segment of the callee.
     pub(super) returned: &'t dyn Fn(&str) -> Option<Ty<'a>>,
     bindings: Vec<Binding<'t>>,
-    /// Every place that is sorted, and where.
-    sorts: Vec<(Place, usize)>,
+    /// Every place that is sorted, and the call that sorts it.
+    sorts: Vec<(Place, Node<'t>)>,
 }
 
 /// Calls `visit` on every node of `root` in source order, children only where
@@ -256,6 +263,33 @@ fn root_name(node: Node<'_>) -> Option<Node<'_>> {
             _ => return None,
         });
     }
+}
+
+/// Whether control can pass `at` and go on without reaching `node`: it sits in
+/// a branch, a closure, or a loop body that does not hold `at`.
+fn may_be_skipped(node: Node<'_>, at: usize) -> bool {
+    let mut node = node;
+    while let Some(parent) = node.parent() {
+        let is = |name| parent.child_by_field_name(name) == Some(node);
+        let optional = match parent.kind() {
+            "if_expression" => is("consequence") || is("alternative"),
+            "match_arm" => is("value"),
+            "for_expression" | "while_expression" | "closure_expression" => is("body"),
+            "let_declaration" => is("alternative"),
+            "binary_expression" => {
+                is("right")
+                    && parent
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| matches!(op.kind(), "&&" | "||"))
+            }
+            _ => false,
+        };
+        if optional && !node.byte_range().contains(&at) {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }
 
 /// Whether `node` is the value its block yields.
@@ -483,7 +517,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             if node.kind() == "call_expression" {
                 if let Some((receiver, method)) = method_call(node) {
                     if self.text(method).starts_with("sort") {
-                        sorts.extend(self.place(receiver).map(|p| (p, node.start_byte())));
+                        sorts.extend(self.place(receiver).map(|p| (p, node)));
                     }
                 } else if let (Some(callee), Some(arguments)) = (
                     node.child_by_field_name("function"),
@@ -495,7 +529,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                         arguments
                             .named_children(&mut cursor)
                             .filter_map(|argument| self.place(argument))
-                            .map(|p| (p, node.start_byte())),
+                            .map(|p| (p, node)),
                     );
                 }
             }
@@ -504,10 +538,38 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
         self.sorts = sorts;
     }
 
-    fn sorted_after(&self, place: &Place, at: usize) -> bool {
+    /// What sorting `place` after `at` settles: everything when each path from
+    /// `at` runs the sort, less when only some do, `None` without a sort.
+    fn sorted_after(&self, place: &Place, at: usize) -> Option<Judged> {
         self.sorts
             .iter()
-            .any(|(sorted, sorted_at)| sorted == place && *sorted_at > at)
+            .filter(|(sorted, sort)| sorted == place && sort.start_byte() > at)
+            .map(|(_, sort)| {
+                if may_be_skipped(*sort, at) || self.leaves_unsorted(place, at, *sort) {
+                    MAYBE_SORTED
+                } else {
+                    SETTLED
+                }
+            })
+            .max_by_key(|judged| judged.0)
+    }
+
+    /// Whether a `return` between `at` and `sort` hands `place` out.
+    fn leaves_unsorted(&self, place: &Place, at: usize, sort: Node<'t>) -> bool {
+        let mut leaves = false;
+        each_node(self.function, &mut |node| {
+            if node.kind() == "return_expression"
+                && (at..sort.start_byte()).contains(&node.start_byte())
+                && enclosing_callable(node) == enclosing_callable(sort)
+            {
+                each_node(node, &mut |part| {
+                    leaves |= self.place(part).as_ref() == Some(place);
+                    true
+                });
+            }
+            true
+        });
+        leaves
     }
 
     // ── types ───────────────────────────────────────────────────────────────
@@ -746,14 +808,22 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             .map(|known| (receiver, known))
     }
 
-    /// Follows the items from the iterator `node` to what consumes them.
+    /// Follows the items from the iterator `node` to what consumes them. What
+    /// the closures on the way do counts as well.
     fn judge_chain(&self, node: Node<'t>) -> Judged {
+        let mut effects = SETTLED;
+        let consumed = self.judge_consumer(node, &mut effects);
+        worse(consumed, effects)
+    }
+
+    fn judge_consumer(&self, node: Node<'t>, effects: &mut Judged) -> Judged {
         let mut node = node;
         loop {
             if let Some(call) = call_on(node) {
                 let Some((_, method)) = method_call(call) else {
                     return PASSED_ON;
                 };
+                *effects = worse(*effects, self.judge_closures(call));
                 match iterator_method(self.text(method)) {
                     Step::Keeps => {
                         node = call;
@@ -768,8 +838,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                             .child_by_field_name("arguments")
                             .and_then(|arguments| arguments.named_child(0))
                             .filter(|closure| closure.kind() == "closure_expression")
-                            .and_then(|closure| closure.child_by_field_name("body"))
-                            .map_or(PASSED_ON, |body| self.judge_body(body));
+                            .map_or(PASSED_ON, |_| SETTLED);
                     }
                     Step::Collects => match self.judge_collect(call) {
                         Ok(judged) => return judged,
@@ -819,6 +888,20 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
         }
     }
 
+    /// What the closures given to an iterator method do for each item.
+    fn judge_closures(&self, call: Node<'t>) -> Judged {
+        let Some(arguments) = call.child_by_field_name("arguments") else {
+            return SETTLED;
+        };
+        let mut cursor = arguments.walk();
+        arguments
+            .named_children(&mut cursor)
+            .filter(|argument| argument.kind() == "closure_expression")
+            .filter_map(|closure| closure.child_by_field_name("body"))
+            .map(|body| self.judge_body(body))
+            .fold(SETTLED, worse)
+    }
+
     /// `BTreeSet::from_iter(items)`.
     fn judge_built(&self, call: Node<'t>) -> Judged {
         match self.type_of(call).map(|ty| ty.class) {
@@ -831,11 +914,9 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
     /// A list that holds the items in iteration order.
     fn judge_list(&self, list: Node<'t>) -> Judged {
         let (_, place) = self.destination(list);
-        if place.is_some_and(|place| self.sorted_after(&place, list.start_byte())) {
-            SETTLED
-        } else {
-            (Verdict::Exposed, "collected")
-        }
+        place
+            .and_then(|place| self.sorted_after(&place, list.start_byte()))
+            .unwrap_or((Verdict::Exposed, "collected"))
     }
 
     /// `Err` when the built list is iterated or measured on the spot.
@@ -845,10 +926,11 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             .map(|ty| self.types.read(ty, self.source, self.file))
             .or(stated);
         let class = built.map(|ty| ty.unwrapped().class);
-        match class {
-            Some(Class::Sorted | Class::Hash) => Ok(SETTLED),
-            _ if place.is_some_and(|p| self.sorted_after(&p, call.start_byte())) => Ok(SETTLED),
-            Some(Class::Sequence) => {
+        let sorted = place.and_then(|p| self.sorted_after(&p, call.start_byte()));
+        match (class, sorted) {
+            (Some(Class::Sorted | Class::Hash), _) => Ok(SETTLED),
+            (_, Some(judged)) => Ok(judged),
+            (Some(Class::Sequence), None) => {
                 let read_on = call_on(call)
                     .and_then(method_call)
                     .is_some_and(|(_, method)| {
@@ -920,11 +1002,14 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
     /// a target of unknown type is taken for a list.
     fn judge_append(&self, target: Node<'t>, at: usize, is_list: bool) -> Judged {
         let place = self.place(target);
-        if place.as_ref().is_some_and(|p| self.sorted_after(p, at)) {
+        let class = self.type_of(target).map(|ty| ty.class);
+        if matches!(class, Some(Class::Sorted | Class::Hash)) {
             return SETTLED;
         }
-        match self.type_of(target).map(|ty| ty.class) {
-            Some(Class::Sorted | Class::Hash) => SETTLED,
+        if let Some(judged) = place.as_ref().and_then(|p| self.sorted_after(p, at)) {
+            return judged;
+        }
+        match class {
             Some(Class::Sequence) => APPENDED,
             // `groups.entry(k).or_default().push(x)`: the list may be sorted
             // under another name.
@@ -949,6 +1034,8 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                 worst = judged;
             }
         };
+        // A `return` in a closure ends one step, not the iteration.
+        let in_closure = body.parent().map(|p| p.kind()) == Some("closure_expression");
         let mut accumulates = false;
         let mut stops_early = false;
         each_node(body, &mut |node| {
@@ -956,7 +1043,8 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                 "function_item" => return false,
                 "macro_invocation" => note(self.judge_macro(node, body)),
                 "return_expression" => {
-                    let leaves_loop = enclosing_callable(node) == enclosing_callable(body);
+                    let leaves_loop =
+                        !in_closure && enclosing_callable(node) == enclosing_callable(body);
                     if leaves_loop && self.mentions_local(node, body) {
                         note((Verdict::Exposed, "first_match"));
                     }
@@ -1012,6 +1100,16 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
         worst
     }
 
+    /// Whether `body` is the closure of `for_each` or `inspect`, whose value
+    /// goes nowhere.
+    fn is_run_for_effect(&self, body: Node<'t>) -> bool {
+        body.parent()
+            .and_then(|closure| closure.parent())
+            .and_then(|arguments| arguments.parent())
+            .and_then(method_call)
+            .is_some_and(|(_, method)| matches!(self.text(method), "for_each" | "inspect"))
+    }
+
     /// A call made in one step of a loop. `None` when it adds to something
     /// that outlives the step without keeping the order.
     fn judge_step_call(&self, call: Node<'t>, body: Node<'t>) -> Option<Judged> {
@@ -1035,7 +1133,8 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             while above.is_some_and(|a| a.kind() == "try_expression") {
                 above = above.and_then(|a| a.parent());
             }
-            above.is_some_and(|a| a.kind() == "expression_statement") || call == body
+            above.is_some_and(|a| a.kind() == "expression_statement")
+                || (call == body && self.is_run_for_effect(body))
         };
         let Some((receiver, method)) = method_call(call) else {
             let callee = call.child_by_field_name("function")?;
