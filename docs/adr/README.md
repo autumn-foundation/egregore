@@ -23,3 +23,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0020: The Daemon Keeps the Head View and Rebuilds Only What a Verb Names](0020-daemon-reads-keep-the-head-view.md)
 - [0021: A Change's Risk Score Is Its Size, Ranked Against Past Changes](0021-size-ranked-change-risk.md)
 - [0022: The Servers Give Memory Back](0022-memory-at-rest.md)
+- [0023: A Committed Write Receipt Lasts 24 Hours](0023-write-receipts-expire.md)

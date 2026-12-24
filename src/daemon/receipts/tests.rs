@@ -16,6 +16,10 @@ fn pending(hash: &str) -> IdempotencyEntry {
 }
 
 fn committed(hash: &str) -> IdempotencyEntry {
+    committed_at(hash, None)
+}
+
+fn committed_at(hash: &str, at: Option<u64>) -> IdempotencyEntry {
     IdempotencyEntry::Committed {
         payload_hash: hash.to_owned(),
         response: DaemonIngestResponse {
@@ -28,6 +32,7 @@ fn committed(hash: &str) -> IdempotencyEntry {
             inserted: 1,
             unchanged: 0,
         },
+        committed_at_unix_ms: at,
     }
 }
 
@@ -229,4 +234,131 @@ fn receipt_files_are_private() {
         files += 1;
     }
     assert_eq!(files, 3);
+}
+
+const NOW: u64 = 1_800_000_000_000;
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn keys(store: &IdempotencyStore) -> Vec<&str> {
+    store.entries.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn a_receipt_expires_after_a_day_and_not_before() {
+    let (_dir, path, mut store) = store();
+    for (key, at) in [
+        ("day-and-1ms", NOW - DAY - 1),
+        ("day", NOW - DAY),
+        ("new", NOW),
+    ] {
+        store
+            .set_entry_durably(key.to_owned(), committed_at("1", Some(at)))
+            .expect("set");
+    }
+    assert_eq!(store.drop_expired(NOW).expect("sweeps"), 1);
+    assert_eq!(keys(&store), ["day", "new"]);
+    assert_eq!(on_disk(&path), seen(&store.entries));
+    assert!(!path.with_file_name(JOURNAL_FILE).exists());
+
+    let before = fs::read(&path).expect("the snapshot");
+    assert_eq!(store.drop_expired(NOW).expect("sweeps"), 0);
+    assert_eq!(fs::read(&path).expect("the snapshot"), before);
+}
+
+#[test]
+fn a_pending_receipt_never_expires() {
+    let (_dir, path, mut store) = store();
+    store
+        .set_entry_durably("open".to_owned(), pending("1"))
+        .expect("set");
+    store
+        .set_entry_durably("old".to_owned(), committed_at("2", Some(1)))
+        .expect("set");
+    assert_eq!(store.drop_expired(u64::MAX).expect("sweeps"), 1);
+    assert_eq!(keys(&store), ["open"]);
+    let again = IdempotencyStore::load(path).expect("loads");
+    assert_eq!(seen(&again.entries), [("open".into(), true, "1".into())]);
+}
+
+/// Receipts of an older daemon carry no time, and a clock that was set back
+/// leaves times in the future. Both get a full day, and the date survives a
+/// restart: a daemon restarted daily must still drop them.
+#[test]
+fn a_receipt_without_a_usable_time_is_dated_once() {
+    let (_dir, path, mut store) = store();
+    for (key, at) in [("undated", None), ("future", Some(NOW + 400 * DAY))] {
+        store
+            .set_entry_durably(key.to_owned(), committed_at("1", at))
+            .expect("set");
+    }
+    assert_eq!(store.drop_expired(NOW).expect("sweeps"), 0);
+    let mut store = IdempotencyStore::load(path.clone()).expect("loads");
+    assert_eq!(store.drop_expired(NOW + DAY).expect("sweeps"), 0);
+    assert_eq!(store.drop_expired(NOW + DAY + 1).expect("sweeps"), 2);
+    assert_eq!(on_disk(&path), []);
+}
+
+#[test]
+fn a_receipt_file_of_an_older_daemon_still_loads() {
+    let (_dir, path, _store) = store();
+    let json = serde_json::json!({ "entries": { "a": {
+        "state": "committed",
+        "payload_hash": "1",
+        "response": {
+            "attempted": 1, "succeeded": 1, "failed": 0, "failures": [],
+            "record_ids": ["codegraph:v3:id"], "idempotent": false,
+        },
+    }}});
+    fs::write(&path, json.to_string()).expect("an older file");
+    assert_eq!(on_disk(&path), [("a".into(), false, "1".into())]);
+}
+
+/// A receipt that a file still holds must stay in memory, or its key could
+/// be used again and a crash would restore the old receipt over the new one.
+#[test]
+fn a_sweep_that_cannot_write_keeps_the_receipts() {
+    let (_dir, path, mut store) = store();
+    store
+        .set_entry_durably("old".to_owned(), committed_at("1", Some(1)))
+        .expect("set");
+    fs::remove_file(&path).expect("the snapshot");
+    fs::create_dir(&path).expect("a blocked snapshot");
+    assert!(store.drop_expired(NOW).is_err());
+    assert_eq!(keys(&store), ["old"]);
+}
+
+#[test]
+fn an_expired_key_can_be_used_again_and_survives_a_crash() {
+    let (_dir, path, mut store) = store();
+    store
+        .set_entry_durably("a".to_owned(), committed_at("1", Some(1)))
+        .expect("set");
+    store.fold().expect("folds");
+    store.drop_expired(NOW).expect("sweeps");
+    store
+        .set_entry_durably("a".to_owned(), pending("2"))
+        .expect("set");
+    assert_eq!(on_disk(&path), [("a".into(), true, "2".into())]);
+}
+
+#[test]
+fn the_sweep_runs_when_due_and_then_hourly() {
+    let (_dir, _path, mut store) = store();
+    let start = Instant::now();
+    let add = |store: &mut IdempotencyStore| {
+        store
+            .set_entry_durably("old".to_owned(), committed_at("1", Some(1)))
+            .expect("set");
+    };
+    add(&mut store);
+    let store = Mutex::new(store);
+    let len = || store.lock().expect("the store").len();
+    let mut sweep = ReceiptSweep::due_at(start);
+    sweep.run_if_due(&store, start, NOW);
+    assert_eq!(len(), 0, "due at once");
+    add(&mut store.lock().expect("the store"));
+    sweep.run_if_due(&store, start + SWEEP_EVERY / 2, NOW);
+    assert_eq!(len(), 1, "not due yet");
+    sweep.run_if_due(&store, start + SWEEP_EVERY, NOW);
+    assert_eq!(len(), 0, "due again");
 }

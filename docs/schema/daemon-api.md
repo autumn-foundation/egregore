@@ -192,7 +192,14 @@ Coordination: issue #45 freezes the write-admission pressure contract carried by
 
 Scope: `(agent_id, route, idempotency_key)`.
 
-- **Retention**: at least 24 hours after first commit.
+- **Retention**: at least 24 hours after first commit. The daemon drops older
+  receipts at startup and then once an hour. A write that has not committed
+  keeps its receipt, however old.
+- **Replay after retention**: is a new write, under any payload. Records the
+  store already holds count as `unchanged`. If a record has changed since, the
+  replay writes the submitted version again as the newest one, so do not retry
+  a write that is more than 24 hours old without checking the store first. A
+  background job from before a restart can no longer be recovered by its key.
 - **Replay, same payload**: returns the original `result` with HTTP 200.
 - **Replay, different payload**: returns `idempotency_conflict` (HTTP 409).
 - **Persistence**: state survives daemon restart via the `idempotency.*` files

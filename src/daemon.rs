@@ -25,7 +25,7 @@ use serde_json::json;
 
 mod receipts;
 
-use receipts::{IdempotencyEntry, IdempotencyFile, IdempotencyStore};
+use receipts::{IdempotencyEntry, IdempotencyFile, IdempotencyStore, ReceiptSweep};
 
 use crate::{
     adapters::{
@@ -2206,6 +2206,10 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
     let sink = Arc::new(RwLock::new(sink));
     let (write_tx, write_rx) = mpsc::sync_channel(config.write_queue_capacity);
     let shared = build_server_state(config, &tokens, &sink, write_tx, storage_mode, key_source)?;
+    // Swept once before the first request, so no request meets a receipt
+    // that expired while the daemon was down.
+    let mut receipt_sweep = ReceiptSweep::due_at(Instant::now());
+    receipt_sweep.run_if_due(&shared.idempotency, Instant::now(), unix_ms_u64());
     // Not before the store is open: a signal during the restore must end the
     // process at once, since nothing checks the flag until the accept loop.
     let signalled = Arc::new(OnceLock::new());
@@ -2256,6 +2260,7 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
             &mut next_rotation_at_unix_ms,
             &mut unpublished_rotation,
         );
+        receipt_sweep.run_if_due(&shared.idempotency, Instant::now(), unix_ms_u64());
         let Some(slot) = slots.take() else {
             thread::sleep(Duration::from_millis(20));
             continue;
@@ -9764,6 +9769,7 @@ fn complete_idempotency_entry(
                 IdempotencyEntry::Committed {
                     payload_hash: payload_hash.to_owned(),
                     response: response.clone(),
+                    committed_at_unix_ms: Some(unix_ms_u64()),
                 },
             )
             .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -10181,6 +10187,9 @@ fn finalized_entry(payload_hash: &str, record_ids: &[String]) -> IdempotencyEntr
             inserted: 0,
             unchanged: record_ids.len(),
         },
+        // The daemon dates it at its next start. A time here would make the
+        // `after_hash` of a repair differ between two runs.
+        committed_at_unix_ms: None,
     }
 }
 
@@ -18025,6 +18034,7 @@ mod tests {
                 IdempotencyEntry::Committed {
                     payload_hash: payload_hash.clone(),
                     response: cached_response,
+                    committed_at_unix_ms: None,
                 },
             )]),
         )));
@@ -20830,6 +20840,7 @@ mod tests {
                     inserted: 1,
                     unchanged: 0,
                 },
+                committed_at_unix_ms: None,
             },
         );
         write_receipt_file(&data_dir, entries);

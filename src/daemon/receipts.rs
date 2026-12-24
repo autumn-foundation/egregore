@@ -1,10 +1,9 @@
 //! The write receipts of the daemon: the state behind idempotency keys.
 //!
 //! Every write leaves two receipts: `Pending` before the store changes, and
-//! `Committed` after. A receipt must be on disk before the write moves on,
-//! and a store keeps the receipts of every write it ever took. Rewriting
-//! them all for each receipt made a write cost more the more the store had
-//! learned (issue #639), so each receipt costs only its own size:
+//! `Committed` after. A receipt must be on disk before the write moves on.
+//! Rewriting every receipt for each new one made a write cost more the more
+//! receipts there were (issue #639), so each receipt costs only its own size:
 //!
 //! | File | Holds |
 //! |---|---|
@@ -19,12 +18,18 @@
 //! Pending receipts hold the submitted records. They stay out of the
 //! journal, so the text of a record leaves the runtime directory as soon as
 //! its write commits.
+//!
+//! A committed receipt is dropped once it is older than [`RETENTION`]
+//! (ADR 0023). A pending receipt is never dropped, however old: it holds the
+//! only copy of a write that has not reached the store.
 
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write as _},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -42,6 +47,13 @@ const PENDING_FILE: &str = "idempotency.pending.json";
 /// The journal is not folded below this size, however small the snapshot.
 const MIN_FOLD_BYTES: u64 = 1024 * 1024;
 
+/// How long a committed receipt is kept, which is how long a retry is still
+/// recognized. `docs/schema/daemon-api.md` promises clients at least 24 hours.
+const RETENTION: Duration = Duration::from_hours(24);
+
+/// The pause between two sweeps for expired receipts.
+const SWEEP_EVERY: Duration = Duration::from_hours(1);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum IdempotencyEntry {
@@ -53,6 +65,10 @@ pub(super) enum IdempotencyEntry {
     Committed {
         payload_hash: String,
         response: DaemonIngestResponse,
+        /// `None` when an older daemon or `eg repair` wrote the receipt. The
+        /// first sweep then sets it, so the receipt gets a full retention.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committed_at_unix_ms: Option<u64>,
     },
 }
 
@@ -67,6 +83,35 @@ impl IdempotencyEntry {
 
     const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending { .. })
+    }
+
+    /// Whether this is a receipt committed before `oldest`.
+    const fn committed_before(&self, oldest: u64) -> bool {
+        matches!(
+            self,
+            Self::Committed {
+                committed_at_unix_ms: Some(at),
+                ..
+            } if *at < oldest
+        )
+    }
+
+    /// Dates a committed receipt `now` if it has no date, or one in the
+    /// future (the clock was set back), which would keep it too long.
+    /// Returns whether it changed.
+    fn date(&mut self, now: u64) -> bool {
+        let Self::Committed {
+            committed_at_unix_ms,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if committed_at_unix_ms.is_some_and(|at| at <= now) {
+            return false;
+        }
+        *committed_at_unix_ms = Some(now);
+        true
     }
 }
 
@@ -267,10 +312,16 @@ impl IdempotencyStore {
     /// A crash after the first step leaves a journal whose every line
     /// `idempotency.json` already holds, and reading it again changes nothing.
     pub(super) fn fold(&mut self) -> Result<()> {
+        self.fold_since(0)
+    }
+
+    /// Folds, and leaves the receipts committed before `oldest` out of the
+    /// files. They stay in memory.
+    fn fold_since(&mut self, oldest: u64) -> Result<()> {
         let committed = self
             .entries
             .iter()
-            .filter(|(_, entry)| !entry.is_pending())
+            .filter(|(_, entry)| !entry.is_pending() && !entry.committed_before(oldest))
             .map(|(key, entry)| (key.as_str(), entry))
             .collect();
         // Pending receipts read from an older `idempotency.json` must be in
@@ -292,6 +343,32 @@ impl IdempotencyStore {
             return Ok(());
         }
         self.fold()
+    }
+
+    /// Drops the committed receipts older than [`RETENTION`] at `now`, and
+    /// returns how many.
+    ///
+    /// They leave the files before they leave memory. The other way round, a
+    /// key could be used again while a file still holds its old receipt, and
+    /// a crash would then restore that receipt over the new pending one.
+    pub(super) fn drop_expired(&mut self, now: u64) -> Result<usize> {
+        let mut dated = false;
+        for entry in self.entries.values_mut() {
+            dated |= entry.date(now);
+        }
+        let retention = u64::try_from(RETENTION.as_millis()).unwrap_or(u64::MAX);
+        let oldest = now.saturating_sub(retention);
+        let expired = self
+            .entries
+            .values()
+            .filter(|entry| entry.committed_before(oldest))
+            .count();
+        if dated || expired > 0 {
+            self.fold_since(oldest)?;
+            self.entries
+                .retain(|_, entry| !entry.committed_before(oldest));
+        }
+        Ok(expired)
     }
 
     fn pending(&self) -> BTreeMap<&str, &IdempotencyEntry> {
@@ -338,6 +415,39 @@ impl IdempotencyStore {
             .with_context(|| format!("failed to append to {}", path.display()))?;
         self.journal_bytes += line.len() as u64;
         Ok(())
+    }
+}
+
+/// Runs [`IdempotencyStore::drop_expired`] at startup and then hourly.
+pub(super) struct ReceiptSweep {
+    next: Instant,
+}
+
+impl ReceiptSweep {
+    /// A sweep that is due at `now`.
+    pub(super) const fn due_at(now: Instant) -> Self {
+        Self { next: now }
+    }
+
+    /// Sweeps if a sweep is due. A failure is logged and never stops the
+    /// daemon: the receipts stay as they were until the next sweep.
+    pub(super) fn run_if_due(
+        &mut self,
+        store: &Mutex<IdempotencyStore>,
+        now: Instant,
+        now_unix_ms: u64,
+    ) {
+        if now < self.next {
+            return;
+        }
+        self.next = now + SWEEP_EVERY;
+        // A poisoned store already refuses every write.
+        let Ok(mut store) = store.lock() else {
+            return;
+        };
+        if let Err(error) = store.drop_expired(now_unix_ms) {
+            log_tidy_failure("receipt_expiry", &error);
+        }
     }
 }
 

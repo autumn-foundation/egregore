@@ -53,6 +53,15 @@ without its newline is a torn append and is dropped. `eg repair run
 stop the daemon cleanly before a downgrade, and every committed receipt is in
 that file.
 
+Additive note (ADR 0023): a committed receipt carries `committed_at_unix_ms`.
+At startup, and then once an hour, the daemon rewrites `idempotency.json`
+without the receipts committed more than 24 hours ago, if there are any. A
+receipt without a time (from an older daemon, or finalized by `eg repair run
+--receipts`) or with a time in the future is dated at that sweep, so it is kept
+for 24 more hours. Pending receipts are never dropped. A sweep that fails logs
+`receipt_tidy_failed` with step `receipt_expiry`, drops nothing, and is tried
+again an hour later.
+
 Any future file, such as structured logs, is an additive contract update in
 this document.
 
