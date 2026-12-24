@@ -259,6 +259,48 @@ fn brief_never_reads_an_untracked_symlink_out_of_the_repository() {
 }
 
 #[test]
+fn risk_never_reads_a_symlink_out_of_the_repository() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join("lib.rs"), "pub fn inside() {}\n").expect("write lib");
+    std::os::unix::fs::symlink("/dev/zero", repo.join("committed.rs")).expect("symlink");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "one"]);
+    // A tracked file turned into a link, and an untracked link.
+    std::fs::remove_file(repo.join("lib.rs")).expect("remove");
+    std::os::unix::fs::symlink("/dev/zero", repo.join("lib.rs")).expect("symlink");
+    std::os::unix::fs::symlink("/dev/zero", repo.join("new.rs")).expect("symlink");
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -v 3000000; exec \"$0\" risk \"$1\" --format json")
+        .arg(env!("CARGO_BIN_EXE_egregore"))
+        .arg(&repo)
+        .stdin(Stdio::null())
+        .output()
+        .expect("sh should execute");
+    assert!(
+        output.status.success(),
+        "status {:?}, stderr {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["result"]["level"], "unknown");
+    let unread = answer["result"]["unknowns"]
+        .as_array()
+        .expect("unknowns")
+        .iter()
+        .find(|unknown| unknown["code"] == "changed_code_not_parsed")
+        .expect("the links could not be read as code");
+    assert_eq!(
+        unread["paths"]["rows"],
+        serde_json::json!(["lib.rs", "new.rs"])
+    );
+}
+
+#[test]
 fn a_committed_doc_root_symlink_never_imports_docs_from_outside() {
     // `eg import docs` already skips a symlinked entry INSIDE a doc root, but
     // the root itself (`docs/adr`) was followed: a committed

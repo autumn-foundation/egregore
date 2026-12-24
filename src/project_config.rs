@@ -151,6 +151,49 @@ pub struct RedactionConfig {
     pub raw_literals: Option<bool>,
 }
 
+/// The level a matching [`RiskRule`] sets in `eg risk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskRuleLevel {
+    /// The change is always reviewed as high.
+    High,
+    /// The change is reviewed as elevated at least.
+    Elevated,
+}
+
+impl RiskRuleLevel {
+    /// The name used in the config file and in output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Elevated => "elevated",
+        }
+    }
+}
+
+/// One `[[risk.rule]]`: a kind of change that always needs a closer look.
+///
+/// It matches a changed file under `paths`. With `contains`, it matches only
+/// when a line that was added or removed there holds one of those texts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskRule {
+    /// What the rule is called in the output. Unique in the file.
+    pub name: String,
+    /// Globs over repo-relative paths, with the syntax of `[scan]`.
+    pub paths: Vec<String>,
+    /// Texts to look for in changed lines, or `None` for any change.
+    pub contains: Option<Vec<String>>,
+    /// The level a match sets.
+    pub level: RiskRuleLevel,
+}
+
+/// `[risk]` table: this repository's own rules for `eg risk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RiskConfig {
+    /// The `[[risk.rule]]` entries, in file order.
+    pub rules: Vec<RiskRule>,
+}
+
 /// A parsed `egregore.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectConfig {
@@ -167,6 +210,8 @@ pub struct ProjectConfig {
     pub scan: ScanConfig,
     /// Redaction policy pinning.
     pub redaction: RedactionConfig,
+    /// Rules for `eg risk`.
+    pub risk: RiskConfig,
 }
 
 /// A discovered and parsed config file: its path plus the parsed values.
@@ -238,6 +283,19 @@ pub fn discover_and_load(start: &Path) -> Result<Option<LoadedConfig>, ConfigLoa
 /// TOML, or fails validation.
 pub fn load_config_file(path: &Path) -> Result<ProjectConfig, ConfigLoadError> {
     let text = fs::read_to_string(path).map_err(|error| ConfigLoadError::io(path, &error))?;
+    parse_config(&text, path)
+}
+
+/// Parses and validates config `text` as if it had been read from `path`.
+///
+/// `eg risk` reads the file as it stands in a commit, so the text does not
+/// always come from the filesystem.
+///
+/// # Errors
+///
+/// Returns [`ConfigLoadError`] when the text is not valid TOML or fails
+/// validation.
+pub fn parse_config(text: &str, path: &Path) -> Result<ProjectConfig, ConfigLoadError> {
     let document: toml_edit::DocumentMut = text
         .parse()
         .map_err(|error| ConfigLoadError::parse(path, &error))?;
@@ -251,6 +309,7 @@ pub fn load_config_file(path: &Path) -> Result<ProjectConfig, ConfigLoadError> {
             "embeddings",
             "scan",
             "redaction",
+            "risk",
         ],
         "",
         path,
@@ -340,7 +399,74 @@ pub fn load_config_file(path: &Path) -> Result<ProjectConfig, ConfigLoadError> {
         embeddings,
         scan,
         redaction,
+        risk: parse_risk(table, path)?,
     })
+}
+
+/// Parses the `[[risk.rule]]` entries. A rule that could never match (no
+/// paths, an empty `contains` text) is refused, not kept as a silent no-op.
+fn parse_risk(document: &toml_edit::Table, path: &Path) -> Result<RiskConfig, ConfigLoadError> {
+    const PREFIX: &str = "risk.rule.";
+    let Some(table) = get_table(document, "risk", "", path)? else {
+        return Ok(RiskConfig::default());
+    };
+    check_keys(table, &["rule"], "risk.", path)?;
+    let Some(item) = table.get("rule") else {
+        return Ok(RiskConfig::default());
+    };
+    let fail = |message: String| ConfigLoadError::schema(path, message);
+    let entries = item.as_array_of_tables().ok_or_else(|| {
+        fail("config key `risk.rule` must be written as [[risk.rule]]".to_owned())
+    })?;
+
+    let mut rules: Vec<RiskRule> = Vec::new();
+    for entry in entries {
+        check_keys(entry, &["name", "paths", "contains", "level"], PREFIX, path)?;
+        let name = get_string(entry, "name", PREFIX, path)?
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| fail("every [[risk.rule]] needs a `name`".to_owned()))?
+            .to_owned();
+        if rules.iter().any(|rule| rule.name == name) {
+            return Err(fail(format!(
+                "two [[risk.rule]] entries are named {name:?}"
+            )));
+        }
+        let paths = get_string_array(entry, "paths", PREFIX, path)?
+            .filter(|paths| !paths.is_empty())
+            .ok_or_else(|| {
+                fail(format!(
+                    "risk rule {name:?} needs at least one path in `paths`"
+                ))
+            })?;
+        crate::scan_scope::validate_patterns(&paths)
+            .map_err(|error| fail(format!("risk rule {name:?}: {error}")))?;
+        let contains = get_string_array(entry, "contains", PREFIX, path)?;
+        if contains
+            .as_ref()
+            .is_some_and(|texts| texts.is_empty() || texts.iter().any(String::is_empty))
+        {
+            return Err(fail(format!(
+                "risk rule {name:?}: `contains` must list non-empty texts; leave it out to match any change"
+            )));
+        }
+        let level = match get_string(entry, "level", PREFIX, path)? {
+            Some("high") => RiskRuleLevel::High,
+            Some("elevated") => RiskRuleLevel::Elevated,
+            _ => {
+                return Err(fail(format!(
+                    "risk rule {name:?} needs `level = \"high\"` or `level = \"elevated\"`"
+                )));
+            }
+        };
+        rules.push(RiskRule {
+            name,
+            paths,
+            contains,
+            level,
+        });
+    }
+    Ok(RiskConfig { rules })
 }
 
 /// Reject any key outside `allowed`, naming the offending key (with its table
@@ -555,6 +681,62 @@ mod tests {
                 .unwrap_or_default()
                 .contains("bogus")
         );
+    }
+
+    #[test]
+    fn risk_rules_parse_in_file_order() {
+        let (_dir, path) = write_temp_config(
+            "[[risk.rule]]\nname = \"schema\"\npaths = [\"src/**\"]\n\
+             contains = [\"VERSION\"]\nlevel = \"high\"\n\
+             [[risk.rule]]\nname = \"ci\"\npaths = [\".github/**\"]\nlevel = \"elevated\"\n",
+        );
+        let rules = load_config_file(&path).expect("valid").risk.rules;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].contains.as_deref(),
+            Some(&["VERSION".to_owned()][..])
+        );
+        assert_eq!(rules[0].level, RiskRuleLevel::High);
+        assert_eq!((rules[1].name.as_str(), &rules[1].contains), ("ci", &None));
+    }
+
+    #[test]
+    fn a_risk_rule_that_could_not_work_is_refused() {
+        let rule = |body: &str| format!("[[risk.rule]]\n{body}");
+        for (body, named) in [
+            ("[risk]\nrules = []\n".to_owned(), "risk.rules"),
+            ("[risk]\nrule = \"x\"\n".to_owned(), "risk.rule"),
+            (rule("paths = [\"a\"]\nlevel = \"high\"\n"), "name"),
+            (rule("name = \"x\"\nlevel = \"high\"\n"), "paths"),
+            (
+                rule("name = \"x\"\npaths = []\nlevel = \"high\"\n"),
+                "paths",
+            ),
+            (
+                rule("name = \"x\"\npaths = [\"a[\"]\nlevel = \"high\"\n"),
+                "a[",
+            ),
+            (rule("name = \"x\"\npaths = [\"a\"]\n"), "level"),
+            (
+                rule("name = \"x\"\npaths = [\"a\"]\nlevel = \"low\"\n"),
+                "level",
+            ),
+            (
+                rule("name = \"x\"\npaths = [\"a\"]\ncontains = [\"\"]\nlevel = \"high\"\n"),
+                "contains",
+            ),
+            (
+                rule("name = \"x\"\npaths = [\"a\"]\nlevel = \"high\"\npath = \"b\"\n"),
+                "risk.rule.path",
+            ),
+        ] {
+            let (_dir, path) = write_temp_config(&body);
+            let error = load_config_file(&path).expect_err(&body);
+            assert!(error.message.contains(named), "{body}: {}", error.message);
+        }
+        let twice = rule("name = \"x\"\npaths = [\"a\"]\nlevel = \"high\"\n").repeat(2);
+        let (_dir, path) = write_temp_config(&twice);
+        load_config_file(&path).expect_err("two rules with one name");
     }
 
     #[test]

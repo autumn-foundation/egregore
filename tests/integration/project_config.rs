@@ -299,6 +299,26 @@ fn config_show_reports_defaults_when_no_file() {
     assert_eq!(value["redaction"]["policy"]["value"], "v1");
     assert_eq!(value["redaction"]["policy"]["source"], "default");
     assert_eq!(value["redaction"]["raw_literals"]["value"], false);
+    assert_eq!(
+        value["risk"]["rules"],
+        serde_json::json!({"value": [], "source": "default"})
+    );
+}
+
+#[test]
+fn config_show_reports_risk_rules() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    write_config(
+        temp.path(),
+        "[[risk.rule]]\nname = \"ci\"\npaths = [\"ci/**\"]\nlevel = \"elevated\"\n",
+    );
+    assert_eq!(
+        config_show_json(temp.path())["risk"]["rules"],
+        serde_json::json!({
+            "value": [{"name": "ci", "paths": ["ci/**"], "contains": null, "level": "elevated"}],
+            "source": "config",
+        })
+    );
 }
 
 #[test]

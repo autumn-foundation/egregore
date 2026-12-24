@@ -205,6 +205,23 @@ fn eg_brief_never_runs_a_repository_configured_program() {
     assert_no_hook_ran(&fixture, "brief");
 }
 
+#[test]
+fn eg_risk_never_runs_a_repository_configured_program() {
+    let fixture = hostile_repo();
+    let output = eg(&["risk", &fixture.repo.to_string_lossy(), "--format", "json"]);
+    assert!(
+        output.status.success(),
+        "risk failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"files_changed\":1"),
+        "risk should still see the working-tree edit: {stdout}"
+    );
+    assert_no_hook_ran(&fixture, "risk");
+}
+
 /// Runs git and returns its trimmed stdout.
 fn git_stdout(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

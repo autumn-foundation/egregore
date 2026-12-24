@@ -275,6 +275,24 @@ pub(crate) fn config_show() -> Result<()> {
         false,
     );
 
+    let rules = config.map_or(&[][..], |c| &c.risk.rules);
+    let risk_rules_source = if rules.is_empty() {
+        ValueSource::Default
+    } else {
+        ValueSource::Config
+    };
+    let risk_rules: Vec<serde_json::Value> = rules
+        .iter()
+        .map(|rule| {
+            serde_json::json!({
+                "name": rule.name,
+                "paths": rule.paths,
+                "contains": rule.contains,
+                "level": rule.level.as_str(),
+            })
+        })
+        .collect();
+
     let report = serde_json::json!({
         "config_file": loaded.as_ref().map(|l| l.path.to_string_lossy()),
         "data_dir": valued(data_dir.to_string_lossy(), data_dir_source),
@@ -297,6 +315,7 @@ pub(crate) fn config_show() -> Result<()> {
             "policy": valued(policy, policy_source),
             "raw_literals": valued(raw_literals, raw_literals_source),
         },
+        "risk": { "rules": valued(risk_rules, risk_rules_source) },
     });
     println!(
         "{}",

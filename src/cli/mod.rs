@@ -126,6 +126,7 @@ mod repos;
 mod resolve;
 mod resolve_frames;
 mod retire;
+mod risk;
 mod risk_markers;
 mod scan;
 mod scan_logs;
@@ -282,6 +283,7 @@ pub(crate) use repos::*;
 pub(crate) use resolve::*;
 pub(crate) use resolve_frames::*;
 pub(crate) use retire::*;
+pub(crate) use risk::*;
 pub(crate) use risk_markers::*;
 pub(crate) use scan::*;
 pub(crate) use scan_logs::*;
@@ -1139,6 +1141,34 @@ pub(crate) enum Commands {
         staged_only: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// Say how closely to review a change, why, and what to check (ADR 0021).
+    ///
+    /// Reads uncommitted work by default, or what a branch adds with
+    /// `--range BASE..HEAD`, compared with the commit both sides share, as a
+    /// pull request shows it. The score (0 to 100) is the share of past
+    /// changes on the base branch that added fewer production lines. The code
+    /// graph of the base commit gives reasons and tests to run; it never feeds
+    /// the score. The repository's own `[[risk.rule]]` entries are read from
+    /// `egregore.toml` at the base, so a change cannot relax its own rules.
+    ///
+    /// The level is `high`, `unknown`, `elevated` or `low`, and the exit code
+    /// is 0 for all of them: the answer is advice. A missing input gives
+    /// `unknown`, never a lower level. Nothing in the repository is written,
+    /// and the base is scanned without checking it out. See `docs/cli/risk.md`.
+    Risk {
+        /// Repository root (defaults to the current directory).
+        #[arg(default_value = ".")]
+        repo_path: PathBuf,
+        /// Review what HEAD adds since it left BASE, instead of uncommitted work.
+        #[arg(long, value_name = "BASE..HEAD")]
+        range: Option<String>,
+        /// Graph JSONL already scanned from the base commit, to skip that scan.
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
     /// Report whether a store still matches the current working tree (issue #82).
@@ -7880,7 +7910,11 @@ pub fn run() -> Result<()> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
-    apply_scan_scope()?;
+    // `eg risk` takes its scope and rules from the base commit, never from the
+    // config in the working tree, which the reviewed change may have edited.
+    if !matches!(cli.command, Commands::Risk { .. }) {
+        apply_scan_scope()?;
+    }
     match cli.command {
         Commands::Scan {
             repo_path,
@@ -8148,6 +8182,12 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             staged_only,
             format,
         ),
+        Commands::Risk {
+            repo_path,
+            range,
+            graph,
+            format,
+        } => risk_cmd(&repo_path, range.as_deref(), graph.as_deref(), format),
         Commands::Freshness {
             repo_path,
             graph,

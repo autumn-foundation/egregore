@@ -24,6 +24,10 @@ The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
 Egregore links `AletheiaDB` 0.4.0. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
 
+## Check your own patch
+
+Before you open a pull request, run `cargo run --release -- risk .` for uncommitted work or `cargo run --release -- risk . --range trunk..HEAD` for a branch. It ranks the size of the change against past changes, names the rules in `egregore.toml` that it matched, and lists tests to run. See `docs/cli/risk.md`.
+
 ## Orient with eg first
 
 Use Egregore on itself before grepping (dogfooding, follow-up to #532). One command builds the release `eg`, scans this repository (about 30 s; `egregore.toml` keeps `tests/fixtures/` and `corpus/` out) and prints a two-level map with the most-referenced symbols:

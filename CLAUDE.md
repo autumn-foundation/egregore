@@ -33,6 +33,7 @@ cargo run -- ingest graph.jsonl --adapter dry-run
 cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
 cargo run -- inspect --data-dir .egregore
 cargo run -- refresh . --data-dir .egregore --watch
+cargo run -- risk . --range trunk..HEAD
 cargo run -- query context <symbol> --graph graph.jsonl
 cargo run -- query deps <symbol> --graph graph.jsonl
 cargo run -- query semantic "request timeout handling" --data-dir .egregore --under src/daemon
@@ -55,6 +56,7 @@ Example invocations with exit codes for every query lane are in `docs/feature-co
 | Agent memory / project | `query sessions`, `query task`, `import github`, `import littleguy-runs`, `import board`, `write …` (incl. `write decision`) | `docs/cli/agent-sessions.md`, `task-queries.md`, `github-import.md`, `write-decision.md`, `docs/schema/agent-memory.md`, `littleguy-run.md`, `board-post.md` |
 | Served index | `serve` (`/mcp`, `/feed/code`, `/feed/github`, `/feed/runs`, `/feed/board`, `/feed/project`, `/feed/logs`, `/feed/status`) | `docs/cli/serve.md`, `docs/adr/0008-a-served-index.md` |
 | Verification | `query verification-coverage`, `query verification-freshness`, `capture-tests` | `docs/cli/verification-coverage.md`, `verification-freshness.md`, `capture-tests.md` |
+| Change review | `risk`, `brief` | `docs/cli/risk.md` |
 | Audits | `audit citations`, `token-cost`, `schema-constraints`, `control-catalog`, `evidence-pack`, `review-coverage`, `criteria-coverage` | `docs/cli/citation-audit.md`, `token-cost.md`, `schema-constraints.md`, `control-catalog.md`, `evidence-pack.md`, `review-coverage.md`, `criteria-coverage.md` |
 | Protected artifacts | `protected capture/get/list` | `docs/cli/protected-artifacts.md` |
 
