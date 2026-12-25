@@ -104,7 +104,7 @@ Ten tools are read-only. Three are write tools: `record_observation`
 Structured store-inspection summary: record counts by domain, schema
 versions, and repository identities. Requires a running local daemon when
 called over the wire (the `tool_inspect_store_from_records` helper used in
-tests takes records directly).
+tests takes records directly). `repositories` are in the order of their IDs.
 
 **Inputs**
 

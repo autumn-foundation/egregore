@@ -1248,15 +1248,30 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the embedded store cannot read a node or edge.
     pub fn read_all_records_physical(&self) -> AdapterResult<Vec<GraphRecord>> {
-        self.read_physical(None)
+        self.read_physical(None, false)
     }
 
     /// [`Self::read_all_records_physical`], or only its nodes and edges with a
     /// selected ID, in the same order. Every tombstone is read either way.
+    ///
+    /// `served` reads what a client may see, as
+    /// [`Self::visit_current_records`] does: no commit observation of a record
+    /// of a repository that `eg forget-repo` evicted, and no record of a
+    /// schema version that this build does not know.
+    #[allow(clippy::too_many_lines)]
     fn read_physical(
         &self,
         only: Option<&neighborhood::Selection>,
+        served: bool,
     ) -> AdapterResult<Vec<GraphRecord>> {
+        let evicted = if served {
+            self.active_eviction_tombstoned_ids()?
+        } else {
+            BTreeSet::new()
+        };
+        let left_out = |id: &str, node: ::aletheiadb::NodeId| -> AdapterResult<bool> {
+            Ok(served && !self.is_known_node(id, node)?)
+        };
         let wanted_node = |id: &str| only.is_none_or(|only| only.nodes.contains(id));
         // active_deleted_ids uses egregore_seq to correctly detect whether a tombstone has
         // been superseded by a later node or edge write (seq comparison beats a simple count).
@@ -1313,6 +1328,7 @@ impl EmbeddedAletheiaSink {
                 )?
                 .as_deref()
                     != Some("node")
+                || left_out(&record_id, node_id)?
             {
                 continue;
             }
@@ -1331,7 +1347,11 @@ impl EmbeddedAletheiaSink {
         // Temporal observations: include ALL commit snapshots even for tombstoned records so
         // that `--at <commit>` queries can resolve past state after a deletion.
         for (record_id, node_id) in self.node_lookup.commit_nodes() {
-            if !wanted_node(record_id) || emitted_project_node_ids.contains(&node_id) {
+            if !wanted_node(record_id)
+                || emitted_project_node_ids.contains(&node_id)
+                || evicted.contains(record_id)
+                || left_out(record_id, node_id)?
+            {
                 continue;
             }
             let seq = self.node_write_seq("read_all_records", node_id)?;
@@ -1343,7 +1363,7 @@ impl EmbeddedAletheiaSink {
             if !wanted_node(record_id) || active_tombstoned.contains(record_id) {
                 continue;
             }
-            if emitted_project_node_ids.contains(&node_id) {
+            if emitted_project_node_ids.contains(&node_id) || left_out(record_id, node_id)? {
                 continue;
             }
             let seq = self.node_write_seq("read_all_records", node_id)?;
@@ -1364,17 +1384,42 @@ impl EmbeddedAletheiaSink {
 
         // Tombstones: skip stale ones so the CLI deleted_id filter doesn't re-suppress restored records.
         for (record_id, &node_id) in &self.tombstone_ids {
-            if stale_tombstone_record_ids.contains(record_id.as_str()) {
+            if stale_tombstone_record_ids.contains(record_id.as_str())
+                || left_out(record_id, node_id)?
+            {
                 continue;
             }
             records.push(self.read_tombstone_record(record_id, node_id)?);
         }
 
         for (codegraph_id, edge_id) in edges {
+            if served && !self.is_known_edge(&codegraph_id, edge_id)? {
+                continue;
+            }
             records.push(self.read_edge_record(&codegraph_id, edge_id)?);
         }
 
         Ok(records)
+    }
+
+    /// Whether this build knows the schema version of a stored node.
+    fn is_known_node(&self, record_id: &str, node: ::aletheiadb::NodeId) -> AdapterResult<bool> {
+        let node = self
+            .view_node(node)
+            .map_err(|error| read_back_error(record_id, error.to_string()))?;
+        let record_type =
+            optional_str_property(record_id, "record_type", node.get_property("record_type"))?;
+        Self::node_record_version_from_properties(&node, record_id, record_type.as_deref())
+            .map(|version| crate::schema_version::is_known_record_version(&version))
+    }
+
+    /// Whether this build knows the schema version of a stored edge.
+    fn is_known_edge(&self, record_id: &str, edge: ::aletheiadb::EdgeId) -> AdapterResult<bool> {
+        let edge = self
+            .view_edge(edge)
+            .map_err(|error| read_back_error(record_id, error.to_string()))?;
+        Self::edge_record_version_from_properties(&edge, record_id)
+            .map(|version| crate::schema_version::is_known_record_version(&version))
     }
 
     /// Reads the last current-state version of every code-graph node an
@@ -11778,6 +11823,12 @@ mod tests {
         assert_eq!(unknown.version.domain, "codegraph");
         assert_eq!(unknown.version.kind, "NewFutureKind");
         assert_eq!(unknown.version.version, future);
+        // A partial read, which picks every repository, leaves it out too.
+        let served = sink
+            .reach(Question::Freshness)
+            .and_then(|reach| sink.read_reach(&reach))
+            .expect("a partial read should succeed");
+        assert_eq!(served, Vec::new());
     }
 
     /// Regression test: re-ingesting the tree batch after a history ingest

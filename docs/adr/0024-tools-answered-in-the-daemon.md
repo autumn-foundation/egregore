@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-12-25. Takes the next step that ADR 0022 names.
+Accepted, 2026-12-25. Takes the next step that ADR 0022 names. Extended the
+same day to every read tool but the explorer (points 6 to 8).
 
 ## Context
 
@@ -41,9 +42,24 @@ directions, and by label.
    and permutes them in one, and works the order out on indexes. Every reader
    of a history store gains from this.
 
-Still over a full read: `inspect_store`, which counts every record; `symbol_at`
-and the `range` of `blast_radius`, which need other commits; and the explorer,
-which keeps its slim copy.
+6. **Tools about other commits read delta chains.** The state of a commit is
+   what its chain stores. `symbol_at` reads every version of the symbols with
+   its name. A `range` of `blast_radius` reads twice: first the files and
+   symbols that the two chains store or retire differently, which gives the
+   records that the range changed, then the code around those. If a write
+   between the two reads changes that set, it reads again.
+7. **`inspect_store` counts, and keeps no record.** It visits the records one at
+   a time. The daemon keeps the counts until the next write.
+8. **The records come in write order.** The full read of a client,
+   `GET /v1/records`, gives nodes in no fixed order, so an answer about a
+   history store could cite another commit than the CLI did. A partial read
+   gives the order of the store, as the CLI reads it. Like the full read, it
+   leaves out evicted repositories and unknown schema versions.
+
+Still over a full read: the explorer, which keeps its slim copy, and
+`symbol_at` with `tx_as_of`, for which the daemon rebuilds every commit. On the
+store below that ran a machine with 16 GB out of memory. It needs its own
+change.
 
 ## Consequences
 
@@ -61,6 +77,20 @@ identical.
 | Four files at once | 28.1 s, 6,727 MB | 29.0 s, 6,167 MB |
 
 - In the last three rows, `eg serve` also held the explorer's copy (250 MB).
+
+The tools of points 6 and 7, on the same store and measured the same way:
+
+| Step | Before | Now |
+|---|---|---|
+| `inspect_store` | 22.4 s, 6,416 MB | 11.7 s, 4,654 MB |
+| `inspect_store` again, with no write between | 8.1 s, 6,412 MB | 0.1 s, 4,558 MB |
+| `symbol_at` a commit or an instant | 18.6 s, 6,494 MB | 0.2 s, 4,562 MB |
+| `hot_paths`, on a store without spans | 17.4 s, 7,347 MB | 0.1 s, 4,562 MB |
+| `blast_radius` of a small range | 38.0 s, 8,131 MB | 30.8 s, 5,875 MB |
+| Of a wide range | 74.3 s, 9,437 MB | 73.6 s, 7,600 MB |
+| Held by `eg serve` after those calls | 1,761 MB | 41 MB |
+
+- A range reads as much as it changed. The wide one has an answer of 85 MB.
 - A store with many tasks and agent records reads all of them for each answer.
 - Several large radii at once wait for each other. The client allows 60 s, then
   the tool answers `query_timeout`.

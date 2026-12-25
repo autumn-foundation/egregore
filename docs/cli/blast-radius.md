@@ -78,9 +78,9 @@ without `--all-history` (`history_window_not_applicable`).
 
 The output is one JSON object on stdout, deterministic and byte-identical
 across runs. The MCP tool `blast_radius` returns the same object plus the
-`freshness` stamp (see `docs/schema/mcp.md` §4.9). For a handle, the tool gets
-its answer from the daemon, which reads only the part of the store that the
-radius reaches (ADR 0024). The command reads the whole graph or store.
+`freshness` stamp (see `docs/schema/mcp.md` §4.9). The tool gets its
+answer from the daemon, which reads only the part of the store that the radius
+reaches (ADR 0024). The command reads the whole graph or store.
 
 ## Not in this slice
 

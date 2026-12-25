@@ -4,11 +4,19 @@ use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::{adapters::ingest_records, current_view::current_view};
+use crate::{
+    adapters::ingest_records,
+    cli::blast_radius::{parse_range, range_anchors},
+    current_view::current_view,
+    feed_formats::import_span_rollups,
+    history_delta::DeltaEncoder,
+    mcp,
+    repo_evict::eviction_tombstone_id,
+};
 
 const FILES: usize = 6;
 const SYMBOLS: usize = 26;
-const COMMITS: usize = 3;
+const COMMITS: usize = 5;
 
 fn code_id(kind: &str, number: usize) -> String {
     let kind = kind
@@ -155,17 +163,63 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
     if stamped {
         // The commits are of one repository, or of both.
         let owners = rng.gen_range(1..=2);
+        if rng.gen_bool(0.6) {
+            records[0]["source_snapshot"] = json!({
+                "head": { "state": "commit", "sha": sha(COMMITS - 1) }, "dirty": false,
+                "repository_id": repos[0], "scanned_at": "2026-01-09T00:00:00Z",
+            });
+        }
+        let mut chain = (owners == 1 && rng.gen_bool(0.75)).then(DeltaEncoder::new);
+        let mut bodies: BTreeMap<String, usize> = BTreeMap::new();
         for commit in 0..COMMITS {
+            let mut batch = Vec::new();
             for (number, repo) in repos.iter().take(owners).enumerate() {
                 let id = code_id("commit", commit * 2 + number);
-                records.push(at_commit(node(&id, "Commit", &json!({})), commit));
-                records.push(at_commit(edge("CONTAINS", repo, &id), commit));
-            }
-            for record in &code {
-                // An edge needs both of its ends, so nodes are always there.
-                if record["record_type"] == "node" || rng.gen_bool(0.8) {
-                    records.push(at_commit(record.clone(), commit));
+                let named = json!({ "name": sha(commit) });
+                batch.push(at_commit(node(&id, "Commit", &named), commit));
+                batch.push(at_commit(edge("CONTAINS", repo, &id), commit));
+                if commit > 0 {
+                    let parent = code_id("commit", (commit - 1) * 2 + number);
+                    batch.push(at_commit(edge("PARENT_OF", &parent, &id), commit));
                 }
+            }
+            let gone: BTreeSet<&String> = symbols.iter().filter(|_| rng.gen_bool(0.1)).collect();
+            for record in &code {
+                let mut record = record.clone();
+                // An edge needs both of its ends.
+                let is_gone = |key: &str| {
+                    gone.iter()
+                        .any(|gone| record[key].as_str() == Some(gone.as_str()))
+                };
+                if is_gone("id") || is_gone("source") || is_gone("target") {
+                    continue;
+                }
+                if record["record_type"] == "node" {
+                    let id = record["id"].as_str().expect("an id").to_owned();
+                    if rng.gen_bool(0.15) {
+                        bodies.insert(id.clone(), commit);
+                    }
+                    if let Some(body) = bodies.get(&id) {
+                        record["summary"] = json!(format!("{id} body {body}"));
+                    }
+                } else if rng.gen_bool(0.2) {
+                    continue;
+                }
+                batch.push(at_commit(record, commit));
+            }
+            if let Some(chain) = &mut chain {
+                let batch = batch
+                    .into_iter()
+                    .map(|record| serde_json::from_value(record).expect("a record"))
+                    .collect();
+                records.extend(
+                    chain
+                        .encode_commit(&sha(commit), batch)
+                        .iter()
+                        .map(|record| json!(record)),
+                );
+            } else {
+                records.extend(batch);
             }
         }
     }
@@ -233,16 +287,25 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
             records.push(link);
         }
     }
+    records.extend(random_spans(rng, &repos));
     // An embedded store has a vector node for each symbol.
     for number in 0..SYMBOLS {
         let id = other_id("semantic:v1", number);
         records.push(node(&id, "EmbeddingVector", &json!({})));
     }
     // Deletions, and some records that come back.
+    let commits: BTreeSet<String> = (0..COMMITS * 2).map(|c| code_id("commit", c)).collect();
     for number in 0..rng.gen_range(0..6) {
         let victim = records
             .iter()
-            .filter(|record| record["kind"] != "Repository" && record["record_type"] != "tombstone")
+            .filter(|record| {
+                // Only an evicted repository loses its commits.
+                let commit = record["kind"] == "Commit"
+                    || record["target"]
+                        .as_str()
+                        .is_some_and(|id| commits.contains(id));
+                !commit && record["kind"] != "Repository" && record["record_type"] != "tombstone"
+            })
             .collect::<Vec<_>>()
             .choose(rng)
             .copied()
@@ -256,56 +319,236 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
             records.push(victim);
         }
     }
+    // Records of a repository that `eg forget-repo` evicted.
+    if rng.gen_bool(0.5) {
+        for victim in symbols.choose_multiple(rng, 3) {
+            let (id, schema_version) = eviction_tombstone_id(victim);
+            records.push(json!({
+                "record_type": "tombstone", "id": id, "schema_version": schema_version,
+                "deleted_id": victim, "summary": "evicted",
+            }));
+        }
+    }
     records
         .into_iter()
         .map(|record| serde_json::from_value(record).expect("a record"))
         .collect()
 }
 
-/// The questions that the tools ask about a handle, and their answers.
-const TOOLS: [&str; 5] = [
+/// Span signatures of both repositories, some at a commit, with buckets.
+fn random_spans(rng: &mut StdRng, repos: &[String; 2]) -> Vec<Value> {
+    let mut spans = Vec::new();
+    for repo in repos {
+        let mut lines = String::new();
+        for number in 0..5 {
+            let mut line = json!({
+                "format": "span-rollup/1", "service": "app", "name": format!("work {number}"),
+                "hour": format!("2026-12-13T{:02}:00:00Z", rng.gen_range(0..24)),
+                "count": number + 1, "p50_us": 10, "p95_us": 10, "max_us": 10,
+                "histogram": { "base_us": 1, "counts": [[3, number + 1]] },
+            });
+            if rng.gen_bool(0.6) {
+                line["revision"] = json!(sha(rng.gen_range(0..COMMITS)));
+            }
+            line["code"] = if rng.gen_bool(0.6) {
+                let file = rng.gen_range(0..FILES);
+                json!({ "path": format!("src/f{file}.rs"), "line": rng.gen_range(1..SYMBOLS) })
+            } else {
+                // A span finds a symbol by a whole name without a module.
+                json!({ "function": symbol_name(rng.gen_range(0..SYMBOLS / 5) * 5 + 1) })
+            };
+            lines.push_str(&line.to_string());
+            lines.push('\n');
+        }
+        let graph = import_span_rollups(&lines, repo).expect("spans");
+        spans.extend(graph.records().iter().map(|record| json!(record)));
+    }
+    spans
+}
+
+/// One call of a tool.
+#[derive(Debug, Clone)]
+struct Call {
+    tool: &'static str,
+    handle: String,
+    depth: usize,
+    repo: Option<String>,
+}
+
+const TOOLS: [&str; 9] = [
     "blast_radius",
+    "range",
     "symbol_context",
     "candidate",
     "task_evidence",
     "failure_history",
+    "commit",
+    "instant",
+    "hot_paths",
 ];
 
-fn question<'q>(tool: &str, handle: &'q str, depth: usize) -> Question<'q> {
-    match tool {
-        "blast_radius" => Question::BlastRadius { handle, depth },
-        _ => Question::Evidence { handle },
+fn read(sink: &EmbeddedAletheiaSink, question: Question<'_>) -> Vec<GraphRecord> {
+    sink.reach(question)
+        .and_then(|reach| sink.read_reach(&reach))
+        .expect("a partial read")
+}
+
+impl Call {
+    /// The part of the store that the daemon reads for the call.
+    fn part(&self, sink: &EmbeddedAletheiaSink) -> Vec<GraphRecord> {
+        let (handle, depth) = (self.handle.as_str(), self.depth);
+        match self.tool {
+            "blast_radius" => read(sink, Question::BlastRadius { handle, depth }),
+            "range" => {
+                let (base, head) = parse_range(handle).expect("a range");
+                let changes = read(sink, Question::Changes { base, head });
+                let changes = mcp::range_records(changes, base, head).expect("in the budget");
+                let anchors = &range_anchors(&changes, base, head, self.repo.as_deref());
+                read(
+                    sink,
+                    Question::RangeRadius {
+                        base,
+                        head,
+                        anchors,
+                        depth,
+                    },
+                )
+            }
+            "commit" | "instant" => {
+                let name = handle.split_once(' ').expect("a name and a time").0;
+                read(sink, Question::SymbolAt { name })
+            }
+            "hot_paths" => read(sink, Question::HotPaths),
+            _ => read(sink, Question::Evidence { handle }),
+        }
+    }
+
+    /// The answer of the tool over `stored`.
+    fn answer(&self, stored: Vec<GraphRecord>) -> Value {
+        let handle = self.handle.as_str();
+        let depth = Some(u64::try_from(self.depth).expect("small"));
+        let repo = self.repo.as_deref();
+        match self.tool {
+            "range" => {
+                let (base, head) = parse_range(handle).expect("a range");
+                let records = mcp::range_records(stored, base, head).expect("in the budget");
+                mcp::tool_blast_radius_from_records(&records, None, Some(handle), depth, repo)
+            }
+            "commit" | "instant" => {
+                let (name, time) = handle.split_once(' ').expect("a name and a time");
+                let selector = if self.tool == "commit" {
+                    mcp::SymbolAtSelector::Commit(time)
+                } else {
+                    mcp::SymbolAtSelector::AsOf(time)
+                };
+                mcp::tool_symbol_at_from_stored(stored, name, selector, None).0
+            }
+            tool => {
+                let records = &current_view(stored);
+                match tool {
+                    "blast_radius" => mcp::tool_blast_radius_from_records(
+                        records,
+                        Some(handle),
+                        None,
+                        depth,
+                        repo,
+                    ),
+                    "symbol_context" => {
+                        mcp::tool_symbol_context_from_records_with_candidate(records, handle, None)
+                    }
+                    "candidate" => mcp::tool_symbol_context_from_records_with_candidate(
+                        records,
+                        "",
+                        Some(handle),
+                    ),
+                    "task_evidence" => mcp::tool_task_evidence_from_records(records, handle),
+                    "failure_history" => mcp::tool_failure_history_from_records(records, handle),
+                    "hot_paths" => mcp::tool_hot_paths_from_records(
+                        records,
+                        &mcp::HotPathsArgs {
+                            repo: self.repo.clone(),
+                            range: (!handle.is_empty()).then(|| handle.to_owned()),
+                            ..Default::default()
+                        },
+                    ),
+                    other => panic!("{other} is not a tool"),
+                }
+            }
+        }
     }
 }
 
-fn answer(
-    tool: &str,
-    records: Vec<GraphRecord>,
-    handle: &str,
-    depth: usize,
-    repo: Option<&str>,
-) -> String {
-    use crate::mcp;
-    let records = current_view(records);
-    match tool {
-        "blast_radius" => mcp::tool_blast_radius_from_records(
-            &records,
-            Some(handle),
-            None,
-            Some(u64::try_from(depth).expect("small")),
-            repo,
-        ),
-        "symbol_context" => {
-            mcp::tool_symbol_context_from_records_with_candidate(&records, handle, None)
+/// Calls of every tool, about handles that the store has and one that it
+/// lacks.
+fn random_calls(rng: &mut StdRng) -> Vec<Call> {
+    let mut handles: Vec<String> = (0..FILES).map(|f| format!("src/f{f}.rs")).collect();
+    handles.extend((0..SYMBOLS).map(symbol_name));
+    handles.extend((0..SYMBOLS).step_by(4).map(|s| code_id("symbol", s)));
+    handles.extend(["shared", "f7", "nothing"].map(str::to_owned));
+    handles.push(code_id("module", 2));
+    handles.push(code_id("repo", 0));
+    let mut asked: Vec<(&'static str, String)> = Vec::new();
+    for tool in [
+        "blast_radius",
+        "symbol_context",
+        "candidate",
+        "task_evidence",
+        "failure_history",
+    ] {
+        for handle in handles.choose_multiple(rng, 10) {
+            asked.push((tool, handle.clone()));
         }
-        "candidate" => {
-            mcp::tool_symbol_context_from_records_with_candidate(&records, "", Some(handle))
-        }
-        "task_evidence" => mcp::tool_task_evidence_from_records(&records, handle),
-        "failure_history" => mcp::tool_failure_history_from_records(&records, handle),
-        other => panic!("{other} is not a tool"),
+        asked.push((tool, symbol_name(1)));
     }
-    .to_string()
+    for number in 0..14 {
+        asked.push(("task_evidence", other_id("project:v1", number)));
+        asked.push(("failure_history", other_id("project:v1", number)));
+    }
+    for number in (0..SYMBOLS).step_by(2) {
+        let line = format!("src/f{}.rs:{number}-{number}", rng.gen_range(0..FILES));
+        asked.push(("candidate", line));
+        asked.push(("candidate", code_id("symbol", number)));
+        let commit = rng.gen_range(0..COMMITS);
+        let name = symbol_name(number);
+        asked.push(("commit", format!("{name} {}", sha(commit))));
+        asked.push((
+            "instant",
+            format!("{name} 2026-01-0{}T12:00:00Z", commit + 1),
+        ));
+    }
+    // A prefix that every commit has, and a commit that none is.
+    asked.push(("commit", format!("{} 000", symbol_name(1))));
+    asked.push(("commit", format!("{} fff", symbol_name(1))));
+    asked.push(("range", "000..000".to_owned()));
+    asked.push(("range", format!("fff..{}", sha(1))));
+    for base in 0..COMMITS {
+        for head in 0..COMMITS {
+            // Ranges that go back or stand still are one refusal each.
+            if base < head || rng.gen_bool(0.1) {
+                asked.push(("range", format!("{}..{}", sha(base), sha(head))));
+            }
+        }
+        asked.push(("hot_paths", format!("{}..{}", sha(base), sha(COMMITS - 1))));
+    }
+    asked.extend([("hot_paths", String::new()), ("hot_paths", String::new())]);
+    asked
+        .into_iter()
+        .map(|(tool, handle)| Call {
+            tool,
+            handle,
+            depth: rng.gen_range(1..=5),
+            repo: rng
+                .gen_bool(0.2)
+                .then(|| code_id("repo", rng.gen_range(0..2))),
+        })
+        .collect()
+}
+
+fn lines(records: &[GraphRecord]) -> BTreeSet<String> {
+    records
+        .iter()
+        .map(|record| json!(record).to_string())
+        .collect()
 }
 
 const fn is_vector(record: &GraphRecord) -> bool {
@@ -318,72 +561,113 @@ const fn is_vector(record: &GraphRecord) -> bool {
     )
 }
 
+/// The first value at which two answers differ.
+fn difference(at: &str, got: &Value, expected: &Value) -> Option<String> {
+    match (got, expected) {
+        (Value::Object(got), Value::Object(expected)) => {
+            let keys: BTreeSet<&String> = got.keys().chain(expected.keys()).collect();
+            keys.into_iter().find_map(|key| {
+                let value = |map: &serde_json::Map<String, Value>| {
+                    map.get(key).cloned().unwrap_or(Value::Null)
+                };
+                difference(&format!("{at}/{key}"), &value(got), &value(expected))
+            })
+        }
+        (Value::Array(got), Value::Array(expected)) if got.len() == expected.len() => got
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .find_map(|(n, (got, expected))| difference(&format!("{at}/{n}"), got, expected)),
+        _ => (got != expected).then(|| format!("{at}: {got} instead of {expected}")),
+    }
+}
+
+/// Compares the calls over the store of `seed`. Returns the tools that had an
+/// answer, once for each, and the number of reads that were partial.
+fn compare(seed: u64) -> (Vec<&'static str>, usize) {
+    let mut answered = Vec::new();
+    let mut smaller = 0;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let written = random_records(&mut rng);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut sink = EmbeddedAletheiaSink::open_unleased(dir.path()).expect("the store opens");
+    let report = ingest_records(&written, &mut sink);
+    // The store refuses a link that names no commit when its target has
+    // versions at several. Everything else is written.
+    assert!(
+        report.failed < written.len() / 10,
+        "seed {seed}: {report:?}"
+    );
+    // What a client may see, in the order that it was written.
+    let full = sink.read_reach(&Reach(None)).expect("a full read");
+    let served = sink.inspect_current_records().expect("a full read").records;
+    assert_eq!(lines(&full), lines(&served), "seed {seed}");
+    for call in random_calls(&mut rng) {
+        let part = call.part(&sink);
+        if part.len() < full.len() {
+            smaller += 1;
+            assert!(!part.iter().any(is_vector), "a vector node is read");
+        }
+        let expected = call.answer(full.clone());
+        if let Some(difference) = difference("", &call.answer(part), &expected) {
+            panic!("seed {seed}, {call:?}: {difference}");
+        }
+        if expected["ok"] == true {
+            answered.push(call.tool);
+        }
+    }
+    (answered, smaller)
+}
+
 #[test]
 fn a_partial_read_answers_as_a_full_read_does() {
     let mut answered: BTreeMap<&str, usize> = BTreeMap::new();
     let mut smaller = 0;
-    let rounds = 8;
-    for seed in 0..rounds {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let written = random_records(&mut rng);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut sink = EmbeddedAletheiaSink::open_unleased(dir.path()).expect("the store opens");
-        let report = ingest_records(&written, &mut sink);
-        // The store refuses a link that names no commit when its target has
-        // versions at several. Everything else is written.
-        assert!(
-            report.failed < written.len() / 10,
-            "seed {seed}: {report:?}"
-        );
-        let full = sink.read_all_records_physical().expect("a full read");
-
-        let mut handles: Vec<String> = (0..FILES).map(|f| format!("src/f{f}.rs")).collect();
-        handles.extend((0..SYMBOLS).map(symbol_name));
-        handles.extend((0..SYMBOLS).step_by(4).map(|s| code_id("symbol", s)));
-        handles.extend(["shared", "f7", "nothing"].map(str::to_owned));
-        handles.push(code_id("module", 2));
-        handles.push(code_id("repo", 0));
-        let mut asked: Vec<(&str, String)> = Vec::new();
-        for tool in TOOLS {
-            for handle in handles.choose_multiple(&mut rng, 10) {
-                asked.push((tool, handle.clone()));
-            }
-            asked.push((tool, symbol_name(1)));
-        }
-        for number in 0..14 {
-            asked.push(("task_evidence", other_id("project:v1", number)));
-            asked.push(("failure_history", other_id("project:v1", number)));
-        }
-        for number in 0..SYMBOLS {
-            let line = format!("src/f{}.rs:{number}-{number}", rng.gen_range(0..FILES));
-            asked.push(("candidate", line));
-            asked.push(("candidate", code_id("symbol", number)));
-        }
-        for (tool, handle) in &asked {
-            let depth = rng.gen_range(1..=5);
-            let part = sink
-                .reach(question(tool, handle, depth))
-                .and_then(|reach| sink.read_reach(&reach))
-                .expect("a partial read");
-            if part.len() < full.len() {
-                smaller += 1;
-                assert!(!part.iter().any(is_vector), "a vector node is read");
-            }
-            let repo = rng.gen_bool(0.2).then(|| code_id("repo", 1));
-            let expected = answer(tool, full.clone(), handle, depth, repo.as_deref());
-            assert_eq!(
-                answer(tool, part, handle, depth, repo.as_deref()),
-                expected,
-                "seed {seed}, {tool} of {handle}, depth {depth}"
-            );
-            if expected.contains("\"ok\":true") {
-                *answered.entry(*tool).or_insert(0) += 1;
-            }
+    let results: Vec<_> = std::thread::scope(|scope| {
+        // Every thread starts before the first is joined.
+        #[allow(clippy::needless_collect)]
+        let seeds: Vec<_> = (0..8)
+            .map(|seed| scope.spawn(move || compare(seed)))
+            .collect();
+        seeds
+            .into_iter()
+            .map(|seed| seed.join().expect("no difference"))
+            .collect()
+    });
+    for (tools, partial) in results {
+        smaller += partial;
+        for tool in tools {
+            *answered.entry(tool).or_insert(0) += 1;
         }
     }
     for tool in TOOLS {
         let count = answered.get(tool).copied().unwrap_or(0);
-        assert!(count > 20, "only {count} handles of {tool} had an answer");
+        assert!(count > 15, "only {count} calls of {tool} had an answer");
     }
-    assert!(smaller > 200, "only {smaller} reads were partial");
+    assert!(smaller > 300, "only {smaller} reads were partial");
+}
+
+#[test]
+fn a_stamp_without_its_commit_makes_symbol_at_read_the_whole_store() {
+    let stamped = at_commit(
+        node(&code_id("symbol", 1), "Symbol", &json!({ "name": "f1" })),
+        0,
+    );
+    let records: Vec<GraphRecord> = [node(&code_id("repo", 0), "Repository", &json!({})), stamped]
+        .into_iter()
+        .map(|record| serde_json::from_value(record).expect("a record"))
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut sink = EmbeddedAletheiaSink::open_unleased(dir.path()).expect("the store opens");
+    assert_eq!(ingest_records(&records, &mut sink).failed, 0);
+    let whole = |sink: &EmbeddedAletheiaSink| {
+        let reach = sink.reach(Question::SymbolAt { name: "f1" });
+        reach.expect("a reach").record_ids().is_none()
+    };
+    assert!(whole(&sink));
+
+    let commit = at_commit(node(&code_id("commit", 0), "Commit", &json!({})), 0);
+    let commit = serde_json::from_value(commit).expect("a record");
+    assert_eq!(ingest_records(&[commit], &mut sink).failed, 0);
+    assert!(!whole(&sink));
 }
