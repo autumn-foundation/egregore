@@ -238,8 +238,8 @@ read are the same.
 What it costs: most queries copy more index bytes, up to 6.2 times as many
 (`change-impact` r4, 0.86 MB), because a block carries neighbours the search
 skips. The blocks stay in memory for the query, never more than the index file.
-Peak resident memory over r4 goes from 25.6 to 27.0 MB (`callers`), 25.9 to
-27.0 MB (`symbol`) and 80.1 to 84.6 MB (`hub-impact`), one run each.
+Peak resident memory over r4 goes from 26.2 to 27.6 MB (`callers`), 26.5 to
+27.6 MB (`symbol`) and 82.0 to 86.7 MB (`hub-impact`), one run each.
 
 ### Block size
 
