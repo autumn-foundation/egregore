@@ -6,6 +6,8 @@
 //! order (`count`, a `BTreeMap`, a list that is sorted afterwards), or shows
 //! it, or is one this module does not judge.
 
+use std::cell::OnceCell;
+
 use tree_sitter::{Node, Tree};
 
 use super::super::effects::FileKey;
@@ -161,22 +163,30 @@ pub(super) struct Body<'t, 'a, 'g> {
     /// The return type of a repository function this one calls, by the last
     /// segment of the callee.
     pub(super) returned: &'t dyn Fn(&str) -> Option<Ty<'a>>,
-    bindings: Vec<Binding<'t>>,
-    /// Every place that is sorted, and the call that sorts it.
-    sorts: Vec<(Place, Node<'t>)>,
+    /// Every name the function binds. Read on the first lookup: most
+    /// functions iterate over nothing and never ask.
+    bindings: OnceCell<Vec<Binding<'t>>>,
+    /// Every place that is sorted, and the call that sorts it. Read when the
+    /// first list in random order needs it.
+    sorts: OnceCell<Vec<(Place, Node<'t>)>>,
 }
 
 /// Calls `visit` on every node of `root` in source order, children only where
 /// it answers `true`.
 fn each_node<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>) -> bool) {
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if visit(node) {
-            let mut cursor = node.walk();
-            let first = pending.len();
-            pending.extend(node.named_children(&mut cursor));
-            pending[first..].reverse();
+    // One cursor for the whole walk; it cannot leave `root`.
+    let mut cursor = root.walk();
+    let mut descend = visit(root);
+    loop {
+        if !(descend && cursor.goto_first_child()) {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+            }
         }
+        let node = cursor.node();
+        descend = node.is_named() && visit(node);
     }
 }
 
@@ -311,19 +321,16 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
         types: &'t TypeReader<'a, 'g>,
         returned: &'t dyn Fn(&str) -> Option<Ty<'a>>,
     ) -> Option<Self> {
-        let mut body = Self {
+        Some(Self {
             source,
             function: function_node(tree)?,
             file,
             name,
             types,
             returned,
-            bindings: Vec::new(),
-            sorts: Vec::new(),
-        };
-        body.bind_names();
-        body.find_sorts();
-        Some(body)
+            bindings: OnceCell::new(),
+            sorts: OnceCell::new(),
+        })
     }
 
     fn text(&self, node: Node<'_>) -> &'t str {
@@ -332,7 +339,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
 
     // ── names ───────────────────────────────────────────────────────────────
 
-    fn bind_names(&mut self) {
+    fn find_bindings(&self) -> Vec<Binding<'t>> {
         let mut found: Vec<Binding<'t>> = Vec::new();
         each_node(self.function, &mut |node| {
             let field = |name| node.child_by_field_name(name);
@@ -417,7 +424,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             }
             true
         });
-        self.bindings = found;
+        found
     }
 
     /// What states the type of the name `part`, bound by `pattern`, when
@@ -471,6 +478,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
     /// The innermost binding of `name` visible at `at`.
     fn lookup(&self, name: &str, at: usize) -> Option<&Binding<'t>> {
         self.bindings
+            .get_or_init(|| self.find_bindings())
             .iter()
             .filter(|b| b.name == name && b.from <= at && at < b.to)
             .max_by_key(|b| b.from)
@@ -511,7 +519,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
         })
     }
 
-    fn find_sorts(&mut self) {
+    fn find_sorts(&self) -> Vec<(Place, Node<'t>)> {
         let mut sorts = Vec::new();
         each_node(self.function, &mut |node| {
             if node.kind() == "call_expression" {
@@ -535,13 +543,14 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             }
             true
         });
-        self.sorts = sorts;
+        sorts
     }
 
     /// What sorting `place` after `at` settles: everything when each path from
     /// `at` runs the sort, less when only some do, `None` without a sort.
     fn sorted_after(&self, place: &Place, at: usize) -> Option<Judged> {
         self.sorts
+            .get_or_init(|| self.find_sorts())
             .iter()
             .filter(|(sorted, sort)| sorted == place && sort.start_byte() > at)
             .map(|(_, sort)| {
@@ -1299,4 +1308,96 @@ fn commuting_family(operator: &str) -> Option<&str> {
 fn last_segment(path: &str) -> &str {
     let path = path.split("::<").next().unwrap_or(path);
     path.rsplit("::").next().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::effects::Imports;
+    use super::super::super::near_clones::rust_parser;
+    use super::super::types::TypeDecls;
+    use super::*;
+
+    /// The walk [`each_node`] must reproduce, through `named_children`.
+    fn reference_walk<'t>(node: Node<'t>, visit: &mut impl FnMut(Node<'t>) -> bool) {
+        if visit(node) {
+            let mut cursor = node.walk();
+            let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
+            for child in children {
+                reference_walk(child, visit);
+            }
+        }
+    }
+
+    #[test]
+    fn each_node_visits_named_nodes_in_source_order_and_stays_inside_its_root() {
+        let tree = rust_parser()
+            .expect("the Rust grammar loads")
+            .parse(include_str!("flow.rs"), None)
+            .expect("a tree");
+        let mut roots = Vec::new();
+        reference_walk(tree.root_node(), &mut |node| {
+            if matches!(node.kind(), "function_item" | "match_arm" | "identifier") {
+                roots.push(node);
+            }
+            true
+        });
+        roots.push(tree.root_node());
+        assert!(roots.len() > 100, "the source holds roots of every shape");
+        for root in roots {
+            for skipped in ["", "function_item", "arguments", "closure_expression"] {
+                let (mut walked, mut expected) = (Vec::new(), Vec::new());
+                each_node(root, &mut |node| {
+                    walked.push(node);
+                    node.kind() != skipped
+                });
+                reference_walk(root, &mut |node| {
+                    expected.push(node);
+                    node.kind() != skipped
+                });
+                assert_eq!(walked, expected, "{root:?} without {skipped:?}");
+            }
+        }
+    }
+
+    /// Whether finding the sites of `source` read its bindings and its sorts.
+    fn reads(source: &str) -> (usize, bool, bool) {
+        let imports = Imports::new();
+        let types = TypeReader::new(
+            &imports,
+            TypeDecls::new(),
+            rust_parser().expect("the Rust grammar loads"),
+        );
+        let tree = types.parse(source).expect("clean source");
+        let returned = |_: &str| None;
+        let body =
+            Body::new(&tree, source, (None, "a.rs"), "f", &types, &returned).expect("a function");
+        let sites = body.sites().sites.len();
+        (
+            sites,
+            body.bindings.get().is_some(),
+            body.sorts.get().is_some(),
+        )
+    }
+
+    #[test]
+    fn a_body_pays_only_for_what_its_iterations_ask() {
+        assert_eq!(
+            reads("fn f(a: Vec<u8>) { let mut b = a.len(); b += 1; g(b); }"),
+            (0, false, false),
+            "no iteration: nothing asks for a type"
+        );
+        assert_eq!(
+            reads("fn f(a: Vec<u8>) { for x in a { g(x); } }"),
+            (0, true, false),
+            "an iteration in a known order needs no sort"
+        );
+        assert_eq!(
+            reads(
+                "fn f(a: &std::collections::HashSet<u8>) -> Vec<u8> {\n\
+                 let mut b: Vec<u8> = a.iter().copied().collect(); b.sort(); b }"
+            ),
+            (1, true, true),
+            "a list in random order is looked up among the sorts"
+        );
+    }
 }
