@@ -192,3 +192,71 @@ Equivalence: 420 answers, 226 of them rc 0, sha256
 `fbf81d32af5d5b2cedca8137a8d505dff3c1cc457260aba9577ad08db0492726`, indexed
 equal to cold. It differs from the sha above, which an older trunk produced: compare
 shas only between two binaries run over the same graphs.
+
+## After: each index block is read once
+
+`IndexFile` reads the index in 1 KiB blocks and keeps them for as long as the
+index is open, which is one query over one file handle. A key is compared in
+place instead of being copied out. A posting list longer than a block still
+takes one read of its own and is not kept.
+
+| run | graph | idx preads | Δ | idx bytes | Δ | allocs | Δ | Ir | Δ | graph preads |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| symbol | r1 | 202 | −97.3% | 206,010 | −41.8% | 15,718 | −17.0% | 24,180,371 | −1.4% | 448 (=) |
+| deps | r1 | 193 | −95.1% | 196,794 | +3.2% | 17,321 | −9.0% | 25,549,961 | −0.6% | 500 (=) |
+| at | r1 | 186 | −95.1% | 188,694 | +3.2% | 10,406 | −13.6% | 18,060,487 | −0.7% | 275 (=) |
+| file | r1 | 186 | −95.1% | 188,694 | +3.2% | 11,549 | −12.5% | 18,700,796 | −0.7% | 275 (=) |
+| who-imports | r1 | 128 | −90.9% | 130,234 | +104.2% | 8,498 | −6.6% | 13,927,045 | −0.5% | 126 (=) |
+| callers | r1 | 221 | −97.6% | 224,534 | −47.1% | 22,949 | −14.6% | 34,523,994 | −1.2% | 669 (=) |
+| callees | r1 | 213 | −95.9% | 217,274 | −12.3% | 19,653 | −10.3% | 29,175,717 | −0.7% | 553 (=) |
+| tests | r1 | 221 | −97.6% | 224,534 | −47.1% | 23,175 | −14.5% | 33,940,060 | −1.1% | 669 (=) |
+| change-impact | r1 | 178 | −90.2% | 181,434 | +118.6% | 9,137 | −8.0% | 16,418,772 | −0.2% | 207 (=) |
+| symbol | r2 | 935 | −93.2% | 956,682 | +42.2% | 22,843 | −21.4% | 34,949,771 | −1.4% | 732 (=) |
+| deps | r2 | 641 | −87.6% | 655,546 | +159.4% | 17,389 | −11.8% | 25,983,241 | −0.3% | 501 (=) |
+| at | r2 | 633 | −87.2% | 647,354 | +168.0% | 10,464 | −17.5% | 18,507,343 | −0.2% | 276 (=) |
+| file | r2 | 633 | −87.2% | 647,354 | +168.0% | 11,619 | −16.0% | 19,143,101 | −0.3% | 276 (=) |
+| who-imports | r2 | 1,055 | −88.9% | 1,081,114 | +142.7% | 22,357 | −16.0% | 29,797,735 | −0.7% | 399 (=) |
+| callers | r2 | 1,211 | −89.8% | 1,238,270 | +118.1% | 23,046 | −18.8% | 35,483,742 | −0.7% | 670 (=) |
+| callees | r2 | 899 | −86.8% | 919,738 | +179.9% | 19,746 | −13.4% | 29,770,779 | −0.2% | 554 (=) |
+| tests | r2 | 1,211 | −89.8% | 1,238,270 | +118.1% | 23,272 | −18.6% | 34,869,404 | −0.8% | 670 (=) |
+| change-impact | r2 | 572 | −76.1% | 586,522 | +415.9% | 15,176 | −6.6% | 26,550,948 | +0.2% | 480 (=) |
+| symbol | r4 | 2,123 | −90.4% | 2,173,202 | +99.1% | 27,857 | −26.6% | 43,122,803 | −1.1% | 883 (=) |
+| deps | r4 | 977 | −82.9% | 999,610 | +257.3% | 17,524 | −12.8% | 26,465,817 | +0.4% | 503 (=) |
+| at | r4 | 986 | −83.1% | 1,008,310 | +253.2% | 10,577 | −20.0% | 19,007,216 | +0.7% | 278 (=) |
+| file | r4 | 986 | −83.1% | 1,008,310 | +253.2% | 11,755 | −18.3% | 19,634,763 | +0.5% | 278 (=) |
+| who-imports | r4 | 3,733 | −85.0% | 3,826,746 | +224.5% | 46,783 | −19.4% | 57,560,992 | −0.2% | 821 (=) |
+| callers | r4 | 2,266 | −83.0% | 2,319,030 | +261.6% | 23,236 | −20.6% | 36,440,207 | +0.4% | 672 (=) |
+| callees | r4 | 1,441 | −81.0% | 1,474,746 | +301.5% | 19,927 | −14.7% | 30,396,100 | +0.7% | 556 (=) |
+| tests | r4 | 2,266 | −83.0% | 2,319,030 | +261.6% | 23,462 | −20.5% | 35,871,317 | +0.4% | 672 (=) |
+| change-impact | r4 | 835 | −70.2% | 859,194 | +524.3% | 24,625 | −4.9% | 43,447,148 | +0.5% | 902 (=) |
+| hub-impact | r4 | 8,107 | −99.3% | 8,337,870 | −84.1% | 363,257 | −58.2% | 700,678,774 | −9.2% | 12,035 (=) |
+
+Index reads fall 70.2–99.3% and allocator calls 4.9–58.2%. Instructions stay
+within 1.4% either way, except the widest read, which falls 9.2%. The graph lines
+read are the same.
+
+What it costs: most queries copy more index bytes, up to 6.2 times as many
+(`change-impact` r4, 0.86 MB), because a block carries neighbours the search
+skips. The blocks stay in memory for the query, never more than the index file.
+Peak resident memory over r4 goes from 25.6 to 27.0 MB (`callers`), 25.9 to
+27.0 MB (`symbol`) and 80.1 to 84.6 MB (`hub-impact`), one run each.
+
+### Block size
+
+Measured with a prototype that allocated each block on its own, over r4:
+
+| block | callers preads | callers bytes | callers Ir | hub-impact preads | hub-impact bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 3,506 | 898,446 | 38,081,120 | 25,978 | 6,721,202 |
+| 512 | 2,842 | 1,454,870 | 38,448,988 | 14,986 | 7,731,534 |
+| 1,024 | 2,266 | 2,319,030 | 38,741,571 | 8,107 | 8,337,870 |
+| 2,048 | 1,713 | 3,504,822 | 39,733,700 | 4,230 | 8,680,478 |
+| 4,096 | 1,221 | 4,993,718 | 45,413,766 | 2,167 | 8,874,078 |
+
+One allocation a block made every narrow r4 query 2 to 7% dearer than the
+baseline at 1,024 bytes. Holding the blocks side by side in 64 KiB slabs takes
+that back.
+
+Equivalence: the same 420 answers, sha256
+`fbf81d32af5d5b2cedca8137a8d505dff3c1cc457260aba9577ad08db0492726`, identical to
+the baseline and to the cold scan.

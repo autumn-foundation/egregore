@@ -23,6 +23,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::Write,
@@ -69,6 +70,15 @@ const ENTRY_LEN: usize = 24;
 
 /// Bytes hashed per sampled block of the graph file.
 const SAMPLE_BLOCK: u64 = 4096;
+
+/// Bytes of one block of the index file as [`IndexFile`] keeps it.
+///
+/// Larger blocks save reads and copy more bytes the search never looks at;
+/// `docs/perf/indexed-read-baselines.md` has the counts for 256 to 4,096.
+const INDEX_BLOCK: usize = 1024;
+
+/// Blocks [`IndexFile`] allocates room for at once.
+const BLOCKS_PER_SLAB: usize = 64;
 
 /// Number of evenly spaced blocks in the sample fingerprint.
 const SAMPLE_BLOCKS: u64 = 64;
@@ -414,9 +424,17 @@ fn stat_stamp(meta: &fs::Metadata) -> u64 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Positional reads this thread has made (see [`read_exact_at`]).
+    static POSITIONAL_READS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Reads exactly `buf.len()` bytes at `offset` without moving a cursor.
 #[cfg(unix)]
 fn read_exact_at(file: &fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    POSITIONAL_READS.set(POSITIONAL_READS.get() + 1);
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 
@@ -543,9 +561,147 @@ fn decode_entry(raw: &[u8; ENTRY_LEN]) -> Entry {
     }
 }
 
+/// An index file read in blocks, each at most once.
+///
+/// Every binary search of a table starts at the same middle entries, so one
+/// answer reads the same few blocks over and over. The blocks live as long as
+/// the open index, which answers one query from one file handle.
+struct IndexFile {
+    file: fs::File,
+    len: u64,
+    blocks: RefCell<BlockCache>,
+}
+
+/// The blocks of an index file read so far.
+///
+/// They sit side by side in slabs, because one allocation a block costs more
+/// than the search it saves.
+#[derive(Default)]
+struct BlockCache {
+    /// By block number: one more than the block's place in `slabs`, or `0`
+    /// for a block not read yet.
+    places: Vec<u32>,
+    /// Up to [`BLOCKS_PER_SLAB`] blocks each, in the order they were read. No
+    /// slab ever grows past its first allocation.
+    slabs: Vec<Vec<u8>>,
+    /// Blocks held in `slabs`.
+    held: u32,
+}
+
+impl BlockCache {
+    /// The bytes of block `number`, read from `file` the first time. The last
+    /// block of a file is zero past `file_len`.
+    fn block(&mut self, file: &fs::File, file_len: u64, number: usize) -> std::io::Result<&[u8]> {
+        if self.places.len() <= number {
+            self.places.resize(number + 1, 0);
+        }
+        if self.places[number] == 0 {
+            self.read(file, file_len, number)?;
+            self.held += 1;
+            self.places[number] = self.held;
+        }
+        let place = self.places[number] as usize - 1;
+        let from = place % BLOCKS_PER_SLAB * INDEX_BLOCK;
+        Ok(&self.slabs[place / BLOCKS_PER_SLAB][from..from + INDEX_BLOCK])
+    }
+
+    /// Reads block `number` into the next free place.
+    fn read(&mut self, file: &fs::File, file_len: u64, number: usize) -> std::io::Result<()> {
+        let (slab, taken) = (
+            self.held as usize / BLOCKS_PER_SLAB,
+            self.held as usize % BLOCKS_PER_SLAB * INDEX_BLOCK,
+        );
+        if self.slabs.len() <= slab {
+            self.slabs
+                .push(Vec::with_capacity(BLOCKS_PER_SLAB * INDEX_BLOCK));
+        }
+        let start = (number * INDEX_BLOCK) as u64;
+        let size = usize::try_from(file_len.saturating_sub(start))
+            .map_or(INDEX_BLOCK, |left| left.min(INDEX_BLOCK));
+        let slab = &mut self.slabs[slab];
+        // A read that failed here before may have left its bytes behind.
+        slab.truncate(taken);
+        slab.resize(taken + INDEX_BLOCK, 0);
+        read_exact_at(file, &mut slab[taken..taken + size], start)
+    }
+}
+
+impl IndexFile {
+    fn new(file: fs::File, len: u64) -> Self {
+        Self {
+            file,
+            len,
+            blocks: RefCell::default(),
+        }
+    }
+
+    /// Reads exactly `buf.len()` bytes at `offset`.
+    ///
+    /// A read longer than a block is a long posting list: one positional read
+    /// fetches it, and no block keeps it.
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        if buf.len() > INDEX_BLOCK {
+            return read_exact_at(&self.file, buf, offset);
+        }
+        let mut filled = 0;
+        self.chunks_at(offset, buf.len(), |chunk| {
+            buf[filled..filled + chunk.len()].copy_from_slice(chunk);
+            filled += chunk.len();
+            true
+        })
+    }
+
+    /// Compares the `len` bytes at `offset` with `other`, as slices compare.
+    fn cmp_at(&self, offset: u64, len: usize, other: &[u8]) -> std::io::Result<Ordering> {
+        let mut rest = other;
+        let mut order = Ordering::Equal;
+        self.chunks_at(offset, len, |chunk| {
+            let (head, tail) = rest.split_at(chunk.len().min(rest.len()));
+            order = chunk.cmp(head);
+            rest = tail;
+            order == Ordering::Equal
+        })?;
+        // The stored bytes ran out first: they are a prefix of `other`.
+        if order == Ordering::Equal && !rest.is_empty() {
+            order = Ordering::Less;
+        }
+        Ok(order)
+    }
+
+    /// Passes the `len` bytes at `offset` to `visit` in order, split where a
+    /// block ends, until it returns `false`.
+    fn chunks_at(
+        &self,
+        offset: u64,
+        len: usize,
+        mut visit: impl FnMut(&[u8]) -> bool,
+    ) -> std::io::Result<()> {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut blocks = self.blocks.borrow_mut();
+        let mut at = usize::try_from(offset).map_err(|_| corrupt("index offset overflows"))?;
+        let mut left = len;
+        while left > 0 {
+            let (number, from) = (at / INDEX_BLOCK, at % INDEX_BLOCK);
+            let take = left.min(INDEX_BLOCK - from);
+            let block = blocks.block(&self.file, self.len, number)?;
+            if !visit(&block[from..from + take]) {
+                break;
+            }
+            at += take;
+            left -= take;
+        }
+        Ok(())
+    }
+}
+
 /// Reads one table of an index file in place.
 struct FileTable<'a> {
-    file: &'a fs::File,
+    file: &'a IndexFile,
     start: u64,
     len: u64,
 }
@@ -556,7 +712,7 @@ impl FileTable<'_> {
         if self.len < 8 {
             return Err(corrupt("table shorter than its count"));
         }
-        read_exact_at(self.file, &mut raw, self.start)?;
+        self.file.read_exact_at(&mut raw, self.start)?;
         let count = u64::from_le_bytes(raw);
         let entries = count
             .checked_mul(ENTRY_LEN as u64)
@@ -570,11 +726,8 @@ impl FileTable<'_> {
 
     fn entry(&self, index: u64) -> std::io::Result<Entry> {
         let mut raw = [0u8; ENTRY_LEN];
-        read_exact_at(
-            self.file,
-            &mut raw,
-            self.start + 8 + index * ENTRY_LEN as u64,
-        )?;
+        self.file
+            .read_exact_at(&mut raw, self.start + 8 + index * ENTRY_LEN as u64)?;
         let entry = decode_entry(&raw);
         let key_end = entry.key_off.checked_add(u64::from(entry.key_len));
         let post_end = u64::from(entry.post_cnt)
@@ -588,13 +741,15 @@ impl FileTable<'_> {
 
     fn key(&self, entry: &Entry) -> std::io::Result<Vec<u8>> {
         let mut key = vec![0u8; entry.key_len as usize];
-        read_exact_at(self.file, &mut key, self.start + entry.key_off)?;
+        self.file
+            .read_exact_at(&mut key, self.start + entry.key_off)?;
         Ok(key)
     }
 
     fn postings(&self, entry: &Entry) -> std::io::Result<Vec<u64>> {
         let mut raw = vec![0u8; entry.post_cnt as usize * 8];
-        read_exact_at(self.file, &mut raw, self.start + entry.post_off)?;
+        self.file
+            .read_exact_at(&mut raw, self.start + entry.post_off)?;
         Ok(raw.chunks_exact(8).map(|c| u64_at(c, 0)).collect())
     }
 
@@ -604,10 +759,15 @@ impl FileTable<'_> {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let entry = self.entry(mid)?;
-            match self.key(&entry)?.as_slice().cmp(key.as_bytes()) {
-                std::cmp::Ordering::Equal => return self.postings(&entry),
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
+            let order = self.file.cmp_at(
+                self.start + entry.key_off,
+                entry.key_len as usize,
+                key.as_bytes(),
+            )?;
+            match order {
+                Ordering::Equal => return self.postings(&entry),
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
             }
         }
         Ok(Vec::new())
@@ -648,7 +808,7 @@ impl IndexView for MemView<'_> {
 /// An index file and graph file read in place. A failed read sets `failed`
 /// so the caller falls back to the cold scan instead of using a partial answer.
 struct FileView {
-    idx: fs::File,
+    idx: IndexFile,
     graph: fs::File,
     tables: [(u64, u64); TABLE_COUNT],
     failed: Cell<bool>,
@@ -998,8 +1158,8 @@ fn decode_table(raw: &[u8]) -> std::io::Result<BTreeMap<String, Vec<u64>>> {
 /// A validated sidecar index read in place.
 ///
 /// There is no whole-file read and no parse of the tables. A lookup costs
-/// `O(log n)` positional reads, so a targeted query's index cost does not grow
-/// with the graph (issue #120).
+/// `O(log n)` steps over blocks that are read at most once, so a targeted
+/// query's index cost does not grow with the graph (issue #120).
 pub struct LazyGraphIndex {
     view: FileView,
     has_temporal_history: bool,
@@ -1055,7 +1215,7 @@ impl LazyGraphIndex {
         }
         Ok(Self {
             view: FileView {
-                idx,
+                idx: IndexFile::new(idx, idx_len),
                 graph: graph_file,
                 tables: header.tables,
                 failed: Cell::new(false),
@@ -2763,6 +2923,95 @@ mod tests {
         index.hydrate(&selector).expect("read").expect("targeted");
         assert_eq!(buffer(&index), first);
         drop(dir);
+    }
+
+    /// However many lookups an answer makes, it reads each block of the index
+    /// at most once, and every lookup answers like the in-memory tables.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_reads_each_of_its_blocks_once() {
+        let graph = large_graph();
+        let (_dir, path) = write_indexed(&graph);
+        let body = GraphIndex::build(&path).expect("build").body;
+        let index = LazyGraphIndex::open(&path).expect("open");
+        let blocks = fs::metadata(index_path_for(&path))
+            .expect("index metadata")
+            .len()
+            .div_ceil(INDEX_BLOCK as u64);
+        let blocks = usize::try_from(blocks).expect("block count");
+
+        let before = POSITIONAL_READS.get();
+        let mut lookups = 0;
+        for table in TABLES {
+            for (key, want) in body.map(table) {
+                // Longer posting lists take one read of their own.
+                if want.len() * 8 <= INDEX_BLOCK {
+                    assert_eq!(index.view.postings(table, key), *want, "{key}");
+                    lookups += 1;
+                }
+                for absent in [format!("{key}\u{1}"), key[..key.len() - 1].to_owned()] {
+                    let want = body.map(table).get(&absent).cloned().unwrap_or_default();
+                    if want.len() * 8 <= INDEX_BLOCK {
+                        assert_eq!(index.view.postings(table, &absent), want, "{absent}");
+                        lookups += 1;
+                    }
+                }
+            }
+        }
+        assert!(!index.view.failed.get());
+        let reads = POSITIONAL_READS.get() - before;
+        assert!(
+            lookups > 10 * blocks,
+            "{lookups} lookups of {blocks} blocks"
+        );
+        assert!(reads <= blocks, "{reads} reads of {blocks} blocks");
+    }
+
+    /// Every read and comparison answers as the file's bytes in memory do, on
+    /// either side of a block boundary, over several blocks and at the end.
+    #[test]
+    fn index_blocks_read_like_the_bytes_in_memory() {
+        let len = 2 * INDEX_BLOCK + 100;
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| u8::try_from(rng.below(256)).expect("byte"))
+            .collect();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("blocks");
+        fs::write(&path, &bytes).expect("write");
+        let open = || IndexFile::new(fs::File::open(&path).expect("open"), len as u64);
+        let shared = open();
+
+        let edges = [0, INDEX_BLOCK, 2 * INDEX_BLOCK, len];
+        let near = |edge: usize| edge.saturating_sub(2)..=edge + 2;
+        for start in edges.into_iter().flat_map(near) {
+            for end in edges.into_iter().flat_map(near).filter(|end| *end >= start) {
+                let size = end - start;
+                for file in [&shared, &open()] {
+                    let mut buf = vec![0u8; size];
+                    let read = file.read_exact_at(&mut buf, start as u64);
+                    let Some(want) = bytes.get(start..end) else {
+                        assert!(read.is_err(), "{start}..{end} is outside the file");
+                        assert!(file.cmp_at(start as u64, size, b"").is_err());
+                        continue;
+                    };
+                    read.expect("read");
+                    assert!(buf == want, "{start}..{end}");
+
+                    let mut others = vec![want.to_vec(), [want, &[0]].concat(), Vec::new()];
+                    if let Some((last, head)) = want.split_last() {
+                        others.push(head.to_vec());
+                        others.push([head, &[last.wrapping_add(1)]].concat());
+                        others.push([&[want[0].wrapping_add(1)], &want[1..]].concat());
+                    }
+                    for other in others {
+                        let order = file.cmp_at(start as u64, size, &other).expect("compare");
+                        assert_eq!(order, want.cmp(&other), "{start}..{end}");
+                    }
+                }
+            }
+        }
+        assert!(shared.read_exact_at(&mut [0], u64::MAX).is_err());
     }
 
     /// Adds what an outbound walk can meet beyond [`random_call_graph`]:
