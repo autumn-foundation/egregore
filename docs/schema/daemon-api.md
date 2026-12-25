@@ -487,6 +487,12 @@ Success result:
 Top-level fields: `request_id`, `agent_id`, `session_id`.
 Success result: `{ "status": "ok" }`
 
+`agents` in `GET /v1/status` counts the sessions that registered with this
+daemon run. The hourly sweep (section 6) drops a session from that count once it
+has sent no registration or heartbeat for 24 hours. A later heartbeat does not
+bring it back; a new registration does. The `Agent` and `AgentSession` records in
+the store stay.
+
 ### `POST /v1/jobs/ingest` — async write (returns 202)
 
 Same envelope as `/v1/records/ingest`. Success result (202 Accepted):
