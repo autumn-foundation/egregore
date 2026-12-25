@@ -283,8 +283,10 @@ impl<'a> Function<'a> {
         }
     }
 
+    /// The last word of the qualified name, whatever joins the segments:
+    /// `::` in Rust, `.` in Python, TypeScript and Go.
     fn leaf(&self) -> &'a str {
-        self.name.rsplit("::").next().unwrap_or(self.name)
+        words(self.name).next_back().unwrap_or(self.name)
     }
 
     /// Whether the body holds the companion's last name segment as a word.
@@ -293,13 +295,15 @@ impl<'a> Function<'a> {
     fn names(&self, companion: &Self) -> bool {
         let word = companion.leaf();
         let own = usize::from(self.leaf() == word);
-        self.body.is_some_and(|body| {
-            body.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .filter(|found| *found == word)
-                .count()
-                > own
-        })
+        self.body
+            .is_some_and(|body| words(body).filter(|found| *found == word).count() > own)
     }
+}
+
+/// The identifier-like words of `text`, in order.
+fn words(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
 }
 
 type Functions<'a> = BTreeMap<&'a str, Function<'a>>;

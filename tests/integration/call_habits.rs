@@ -408,6 +408,38 @@ fn other_languages_are_read_too() {
 }
 
 #[test]
+fn a_function_passed_by_value_explains_a_break_in_every_language() {
+    let mut python = "def run(step):\n    step()\n\n\ndef open_store():\n    pass\n\n\ndef check_store():\n    pass\n\n\n".to_owned();
+    let mut script = "function run(step: () => void) { step(); }\nfunction openStore() {}\nfunction checkStore() {}\n".to_owned();
+    let mut go = "package app\n\nfunc run(step func()) { step() }\nfunc openStore() {}\nfunc checkStore() {}\n".to_owned();
+    for n in 0..5 {
+        write!(
+            python,
+            "def peer_{n}():\n    check_store()\n    open_store()\n\n\n"
+        )
+        .unwrap();
+        writeln!(
+            script,
+            "function peer{n}() {{ checkStore(); openStore(); }}"
+        )
+        .unwrap();
+        writeln!(go, "func peer{n}() {{ checkStore(); openStore() }}").unwrap();
+    }
+    python.push_str("def odd():\n    run(check_store)\n    open_store()\n");
+    script.push_str("function odd() { run(checkStore); openStore(); }\n");
+    go.push_str("func odd() { run(checkStore); openStore() }\n");
+    for (path, source) in [("app.py", &python), ("app.ts", &script), ("app.go", &go)] {
+        let dir = fixture_repo(&[(path, source)]);
+        match ask(&scan(&dir), &CallHabitsOptions::default()) {
+            Err(CallHabitsError::NoBrokenHabits { explained, .. }) => {
+                assert_eq!(explained.named, 1, "{path}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn the_answer_does_not_depend_on_record_order() {
     let dir = with_odd("use crate::store::open_store;\npub fn odd() { open_store(); }\n");
     let mut records = scan(&dir);
