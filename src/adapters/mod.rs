@@ -32,8 +32,8 @@ pub use aletheiadb::compare_semantic_matches;
 pub(crate) use aletheiadb::read_snapshot_opens_for_test;
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{
-    EmbeddedAletheiaSink, SharedStoreFacts, StoreReadSnapshot, StoredVersion, StoredVersionBody,
-    StoredVersionClass,
+    EmbeddedAletheiaSink, Question, Reach, SharedStoreFacts, StoreReadSnapshot, StoredVersion,
+    StoredVersionBody, StoredVersionClass,
 };
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{

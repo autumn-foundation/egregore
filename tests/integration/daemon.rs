@@ -10931,6 +10931,111 @@ fn local_path_repository_identity_rejected_in_shared_store() {
     daemon.stop();
 }
 
+/// Asks the verbs that answer the tools: what they refuse, and that a handle
+/// that names nothing is an answer.
+fn assert_tool_verbs(metadata: &DaemonMetadata) {
+    let ask = |verb: &str, params: &serde_json::Value, as_of: &serde_json::Value| {
+        response_json(&http_json(
+            metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": format!("tool-{verb}"), "agent_id": "verb-test-agent",
+                "verb": verb, "params": params, "as_of": as_of,
+            }),
+        ))
+    };
+    let now = serde_json::Value::Null;
+    for (verb, params, code) in [
+        ("blast_radius", serde_json::json!({}), "missing_field"),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": ""}),
+            "missing_field",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": 7}),
+            "bad_request",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "x", "depth": -1}),
+            "bad_request",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "x", "repo": 7}),
+            "bad_request",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"name": ""}),
+            "missing_field",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"candidate": 7}),
+            "bad_request",
+        ),
+        ("task_evidence", serde_json::json!({}), "missing_field"),
+        (
+            "failure_history",
+            serde_json::json!({"handle": null}),
+            "missing_field",
+        ),
+    ] {
+        let body = ask(verb, &params, &now);
+        assert_eq!(body["error"]["code"], code, "{verb} {params}: {body}");
+    }
+    let past = serde_json::json!({"valid_time": "2026-01-01T00:00:00Z"});
+    let body = ask("freshness_basis", &serde_json::json!({}), &past);
+    assert_eq!(body["error"]["code"], "not_implemented", "{body}");
+
+    for (verb, params, code) in [
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "no_such_symbol"}),
+            "no_match",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"name": "no_such_symbol"}),
+            "no_match",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"candidate": "src/none.rs:1-2"}),
+            "no_match",
+        ),
+        (
+            "task_evidence",
+            serde_json::json!({"handle": "acme/widget#1"}),
+            "no_match",
+        ),
+        (
+            "task_evidence",
+            serde_json::json!({"handle": ""}),
+            "unsupported_handle",
+        ),
+        (
+            "failure_history",
+            serde_json::json!({"handle": "no_such_symbol"}),
+            "no_match",
+        ),
+    ] {
+        let body = ask(verb, &params, &now);
+        assert_eq!(body["ok"], true, "{verb} {params}: {body}");
+        assert_eq!(body["result"]["verb"], verb);
+        let payload = &body["result"]["payload"];
+        assert_eq!(payload["ok"], false, "{verb} {params}: {payload}");
+        assert_eq!(payload["error"]["code"], code, "{verb} {params}: {payload}");
+    }
+    let body = ask("freshness_basis", &serde_json::json!({}), &now);
+    assert!(body["result"]["repositories"].is_array(), "{body}");
+    assert!(body["result"]["cited_files"].is_object(), "{body}");
+}
+
 // ── RED: query verb conformance ───────────────────────────────────────────────
 
 #[test]
@@ -11001,7 +11106,13 @@ fn query_verb_conformance() {
             body["error"]["field"], "verb",
             "unknown verb error must name field:verb, got {body}"
         );
+        // A newer client reads this as "the daemon is an older build".
+        let refusal = aletheia_egregore::daemon::DaemonQueryRejection::from_body(&body.to_string());
+        assert!(refusal.is_unknown_verb(), "{refusal:?}");
     }
+
+    // ── the answers of the tools (ADR 0024) ───────────────────────────────────
+    assert_tool_verbs(&metadata);
 
     // ── (b) implemented: observations_for_symbol → 404 for unknown symbol ───────
     {

@@ -36,6 +36,8 @@ use crate::{
 use ::aletheiadb::api::transaction::WriteOps;
 
 mod lookup;
+mod neighborhood;
+pub use neighborhood::{Question, Reach};
 mod physical;
 mod string_table;
 mod undecodable;
@@ -1246,6 +1248,16 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the embedded store cannot read a node or edge.
     pub fn read_all_records_physical(&self) -> AdapterResult<Vec<GraphRecord>> {
+        self.read_physical(None)
+    }
+
+    /// [`Self::read_all_records_physical`], or only its nodes and edges with a
+    /// selected ID, in the same order. Every tombstone is read either way.
+    fn read_physical(
+        &self,
+        only: Option<&neighborhood::Selection>,
+    ) -> AdapterResult<Vec<GraphRecord>> {
+        let wanted_node = |id: &str| only.is_none_or(|only| only.nodes.contains(id));
         // active_deleted_ids uses egregore_seq to correctly detect whether a tombstone has
         // been superseded by a later node or edge write (seq comparison beats a simple count).
         let active_tombstoned = self.active_deleted_ids()?;
@@ -1267,7 +1279,20 @@ impl EmbeddedAletheiaSink {
         // Project records are mutable and append-with-same-entity-id. Include every
         // physical project node so status/body mutations remain visible through
         // transaction-time queries once that selector is wired up.
-        for node_id in self.view_node_ids() {
+        let project_candidates = only.map_or_else(
+            || self.view_node_ids(),
+            |only| {
+                let mut nodes: Vec<_> = only
+                    .nodes
+                    .iter()
+                    .filter(|id| id.starts_with("project:v1:"))
+                    .flat_map(|id| self.node_lookup.nodes_of(id))
+                    .collect();
+                nodes.sort_unstable();
+                nodes
+            },
+        );
+        for node_id in project_candidates {
             let node = self
                 .view_node(node_id)
                 .map_err(|error| read_back_error("read_all_records", error.to_string()))?;
@@ -1306,7 +1331,7 @@ impl EmbeddedAletheiaSink {
         // Temporal observations: include ALL commit snapshots even for tombstoned records so
         // that `--at <commit>` queries can resolve past state after a deletion.
         for (record_id, node_id) in self.node_lookup.commit_nodes() {
-            if emitted_project_node_ids.contains(&node_id) {
+            if !wanted_node(record_id) || emitted_project_node_ids.contains(&node_id) {
                 continue;
             }
             let seq = self.node_write_seq("read_all_records", node_id)?;
@@ -1315,7 +1340,7 @@ impl EmbeddedAletheiaSink {
 
         // Non-temporal (current-state) nodes: skip records that have been tombstoned.
         for (record_id, node_id) in self.node_lookup.non_temporal_nodes() {
-            if active_tombstoned.contains(record_id) {
+            if !wanted_node(record_id) || active_tombstoned.contains(record_id) {
                 continue;
             }
             if emitted_project_node_ids.contains(&node_id) {
@@ -1329,6 +1354,10 @@ impl EmbeddedAletheiaSink {
         // write order, so the tie-break is deterministic and still a write
         // order.
         code_nodes.sort_by_key(|&(seq, node_id, _)| (seq, node_id));
+        let edges = self.latest_edge_versions(&active_tombstoned, only)?;
+        // Records are large, so a vector that doubles as it grows holds
+        // hundreds of megabytes that it does not need.
+        records.reserve_exact(code_nodes.len() + self.tombstone_ids.len() + edges.len());
         for (_, node_id, record_id) in code_nodes {
             records.push(self.read_node_record(record_id, node_id)?);
         }
@@ -1341,7 +1370,7 @@ impl EmbeddedAletheiaSink {
             records.push(self.read_tombstone_record(record_id, node_id)?);
         }
 
-        for (codegraph_id, edge_id) in self.latest_edge_versions(&active_tombstoned)? {
+        for (codegraph_id, edge_id) in edges {
             records.push(self.read_edge_record(&codegraph_id, edge_id)?);
         }
 
@@ -1394,61 +1423,75 @@ impl EmbeddedAletheiaSink {
     fn latest_edge_versions(
         &self,
         active_tombstoned: &BTreeSet<String>,
+        only: Option<&neighborhood::Selection>,
     ) -> AdapterResult<Vec<(String, ::aletheiadb::EdgeId)>> {
         type EdgeKey = (String, Option<String>);
         let mut latest_edges: BTreeMap<EdgeKey, (Option<u64>, ::aletheiadb::EdgeId)> =
             BTreeMap::new();
         let mut edge_emit_order: Vec<EdgeKey> = Vec::new();
-        for node_id in self.view_node_ids() {
-            for edge_id in self.view_outgoing_edges(node_id) {
-                let edge = self
-                    .view_edge(edge_id)
-                    .map_err(|error| read_back_error("latest_edge_versions", error.to_string()))?;
-                let Some(codegraph_id) = optional_str_property(
-                    "latest_edge_versions",
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                else {
-                    continue;
-                };
-                let commit = optional_str_property(
-                    "latest_edge_versions",
-                    "git_commit",
-                    edge.get_property("git_commit"),
-                )?;
-                // A tombstone retires the current-state edge only. Its commit
-                // observations stay, as the per-commit node snapshots do, so
-                // the history of a symbol that `eg refresh` deleted still
-                // links to its file and repository (`eg query lifeline`).
-                if commit.is_none() && active_tombstoned.contains(codegraph_id.as_str()) {
-                    continue;
+        // The winner of each key does not depend on the order of the visit.
+        let candidates: Box<dyn Iterator<Item = ::aletheiadb::EdgeId> + '_> = match only {
+            Some(only) => Box::new(
+                only.edges
+                    .iter()
+                    .filter_map(|id| self.edge_ids_by_record.get(id))
+                    .flatten()
+                    .copied(),
+            ),
+            None => Box::new(
+                self.view_node_ids()
+                    .into_iter()
+                    .flat_map(|node_id| self.view_outgoing_edges(node_id)),
+            ),
+        };
+        for edge_id in candidates {
+            let edge = self
+                .view_edge(edge_id)
+                .map_err(|error| read_back_error("latest_edge_versions", error.to_string()))?;
+            let Some(codegraph_id) = optional_str_property(
+                "latest_edge_versions",
+                "codegraph_id",
+                edge.get_property("codegraph_id"),
+            )?
+            else {
+                continue;
+            };
+            let commit = optional_str_property(
+                "latest_edge_versions",
+                "git_commit",
+                edge.get_property("git_commit"),
+            )?;
+            // A tombstone retires the current-state edge only. Its commit
+            // observations stay, as the per-commit node snapshots do, so
+            // the history of a symbol that `eg refresh` deleted still
+            // links to its file and repository (`eg query lifeline`).
+            if commit.is_none() && active_tombstoned.contains(codegraph_id.as_str()) {
+                continue;
+            }
+            let seq = optional_str_property(
+                "latest_edge_versions",
+                "egregore_seq",
+                edge.get_property("egregore_seq"),
+            )?
+            .and_then(|s| s.parse::<u64>().ok());
+            let key = (codegraph_id, commit);
+            match latest_edges.entry(key.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((seq, edge_id));
+                    edge_emit_order.push(key);
                 }
-                let seq = optional_str_property(
-                    "latest_edge_versions",
-                    "egregore_seq",
-                    edge.get_property("egregore_seq"),
-                )?
-                .and_then(|s| s.parse::<u64>().ok());
-                let key = (codegraph_id, commit);
-                match latest_edges.entry(key.clone()) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert((seq, edge_id));
-                        edge_emit_order.push(key);
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let (current_seq, current_edge_id) = *entry.get();
-                        let candidate_is_later = match (seq, current_seq) {
-                            (Some(new), Some(current)) => {
-                                new > current || (new == current && edge_id > current_edge_id)
-                            }
-                            (Some(_), None) => true,
-                            (None, Some(_)) => false,
-                            (None, None) => edge_id > current_edge_id,
-                        };
-                        if candidate_is_later {
-                            *entry.get_mut() = (seq, edge_id);
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (current_seq, current_edge_id) = *entry.get();
+                    let candidate_is_later = match (seq, current_seq) {
+                        (Some(new), Some(current)) => {
+                            new > current || (new == current && edge_id > current_edge_id)
                         }
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => edge_id > current_edge_id,
+                    };
+                    if candidate_is_later {
+                        *entry.get_mut() = (seq, edge_id);
                     }
                 }
             }
@@ -2539,7 +2582,7 @@ impl EmbeddedAletheiaSink {
                 }
             }
         }
-        for (codegraph_id, edge_id) in self.latest_edge_versions(&active_tombstoned)? {
+        for (codegraph_id, edge_id) in self.latest_edge_versions(&active_tombstoned, None)? {
             let edge = self
                 .view_edge(edge_id)
                 .map_err(|error| read_back_error("inspect_current_records", error.to_string()))?;

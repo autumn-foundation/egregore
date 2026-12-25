@@ -80,6 +80,82 @@ pub(crate) fn assess_freshness<R: RecordShape>(
     data_dir: Option<&Path>,
     repo_id_override: Option<&str>,
 ) -> FreshnessReport {
+    assess_freshness_citing(
+        repo_path,
+        records,
+        graph,
+        data_dir,
+        repo_id_override,
+        |owner, removed| {
+            let index = query::RepositoryIndex::build_from(records);
+            cited_source_stale_on_disk(records, &index, owner, repo_path, removed)
+        },
+    )
+}
+
+/// The files that a store cites, by the repository that owns them: with the
+/// `Repository` nodes, all that a freshness verdict reads.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) type CitedFiles = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// The files that `records` cite.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn cited_files(records: &[GraphRecord], index: &query::RepositoryIndex) -> CitedFiles {
+    let mut files = CitedFiles::new();
+    for record in records {
+        if let GraphRecord::Node {
+            kind: NodeKind::File,
+            id,
+            repo_relative_path: Some(path),
+            ..
+        } = record
+            && let Some(owner) = index.owner_of(id)
+        {
+            files
+                .entry(owner.to_owned())
+                .or_default()
+                .insert(path.clone());
+        }
+    }
+    files
+}
+
+/// [`assess_freshness`] for a caller that has the `Repository` nodes and the
+/// cited files, and not the other records.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn assess_freshness_of_files(
+    repo_path: &Path,
+    repositories: &[GraphRecord],
+    files: &CitedFiles,
+    data_dir: Option<&Path>,
+) -> FreshnessReport {
+    assess_freshness_citing(
+        repo_path,
+        repositories,
+        None,
+        data_dir,
+        None,
+        |owner, removed| {
+            files.get(owner).is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| removed.contains(path) || path_behind_nested_git(repo_path, path))
+            })
+        },
+    )
+}
+
+/// The verdict, where `cites_stale` answers whether the store cites a file of
+/// the given repository that the working tree no longer offers, given the
+/// removed paths.
+fn assess_freshness_citing<R: RecordShape>(
+    repo_path: &Path,
+    records: &[R],
+    graph: Option<&Path>,
+    data_dir: Option<&Path>,
+    repo_id_override: Option<&str>,
+    cites_stale: impl FnOnce(&str, &[String]) -> bool,
+) -> FreshnessReport {
     let store_kind = if graph.is_some() { "graph" } else { "data_dir" };
     let identity = identity::compute_repository_identity(repo_path, repo_id_override);
     // Exclude both known store artifacts plus any in-tree `.egregore` store from
@@ -137,8 +213,7 @@ pub(crate) fn assess_freshness<R: RecordShape>(
     // store already requires a re-scan.
     if verdict.is_fresh() {
         let removed = identity::index_hidden_absent_source_inputs(repo_path);
-        let index = query::RepositoryIndex::build_from(records);
-        if cited_source_stale_on_disk(records, &index, &report_repository_id, repo_path, &removed) {
+        if cites_stale(&report_repository_id, &removed) {
             verdict = Freshness::StaleDirty;
         }
     }

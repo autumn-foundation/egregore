@@ -37,7 +37,11 @@ caller goes away holds its slot until the tool ends.
 
 ## Reads between writes
 
-Every read tool needs the whole store, and the daemon sends it whole: over
+Most read tools are answered in the daemon, from the part of the store that
+the question reaches, and `eg serve` keeps nothing for them (ADR 0024). Those
+are `symbol_context`, `task_evidence`, `failure_history`, `store_freshness`,
+`search_code`, and `blast_radius` for a handle. The other read tools need the
+whole store, and the daemon sends it whole: over
 a store of 185,000 records on a Sprite, one read took 18 seconds. So
 `eg serve` keeps the records of its last read under the `store_generation`
 that the daemon reported just before it (`GET /v1/status`). The daemon
@@ -209,8 +213,8 @@ cores), the peak of both processes together:
 | `browse_nodes` after two board feeds | 6.7 GiB | 5.6 GiB |
 | Held by `eg serve` between calls | 1.5 GiB | 0.3 GiB |
 
-A tool that needs the whole records, such as `blast_radius`, still costs what
-the first column says. A host for such a store needs 8 GiB. The mix matters
+A tool that needs the whole records (`inspect_store`, `symbol_at`, and
+`blast_radius` for a `range`) still costs what the first column says. A host for such a store needs 8 GiB. The mix matters
 more than the count: a node takes the daemon about 7.5 KiB and an edge about
 4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
 after the start. With the whole records that is an estimated peak of 7.5 GiB,
@@ -231,6 +235,24 @@ cores, AletheiaDB 0.5.0), both processes together, in MB:
 | Peak of one `blast_radius` | 4,941 | 3,463 |
 | Peak of four `blast_radius` calls at once | 8,449 | 3,929 |
 | At rest after those calls | 5,268, until the next write | 2,233 |
+
+## Memory of a tool call
+
+The daemon reads what a question reaches, and `eg serve` holds no copy for it
+(ADR 0024). On a `scan-history` store of 840,000 records, the peaks of both
+processes together:
+
+| Step | Whole copy | From the store |
+|---|---|---|
+| First call (`store_freshness`) | 25.2 s, 7,223 MB | 0.2 s, 4,482 MB |
+| `symbol_context`, `failure_history` | 0.3 to 1.3 s, 6,065 MB | 0.1 to 0.3 s, 4,510 MB |
+| Held by `eg serve` after those calls | 1,550 MB | 31 MB |
+| `blast_radius` of a file with few callers | 5.8 s, 6,108 MB | 0.4 s, 4,863 MB |
+| Of a file with 400,000 call edges in reach | 37.1 s, 6,195 MB | 13.7 s, 6,056 MB |
+| Four files at once | 28.1 s, 6,727 MB | 29.0 s, 6,167 MB |
+
+A read of more than 50,000 records waits for the one before it, so the peaks do
+not add up. A call that waits past 60 seconds answers `query_timeout`.
 
 ## The code feed: `/feed/code` and `/feed/status`
 

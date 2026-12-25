@@ -1,0 +1,311 @@
+//! The verbs that answer the tools of `eg serve` and `eg mcp`: each from the
+//! part of the store that the question reaches, so neither the daemon nor its
+//! client holds a full copy (ADR 0024).
+
+use std::{
+    sync::{Condvar, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    ApiError, ErrorCode, HttpResponse, QueryVerbArgs, ServerState, check_query_budget,
+    query_sink_read,
+};
+use crate::{
+    adapters::{AdapterError, Question},
+    cli::CitedFiles,
+    current_view::current_view,
+    ir::{GraphRecord, NodeKind},
+    mcp,
+    query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, RepositoryIndex},
+};
+
+/// A read of more record IDs than this is large.
+///
+/// A decoded record takes about 3 KB with its strings, so a read under it
+/// stays near 150 MB. A widely called file reaches 400,000.
+const LARGE_READ: usize = 50_000;
+
+/// The one large read that this process has in memory at a time.
+///
+/// Each takes a gigabyte or more for some seconds. Several at once would add
+/// up to a peak that no one of them needs.
+static LARGE_READS: Turn = Turn::new();
+
+/// Lets one holder in at a time. A holder that waits gives up at its budget.
+struct Turn {
+    taken: Mutex<bool>,
+    freed: Condvar,
+}
+
+/// The turn, until it is dropped.
+struct Held<'t>(&'t Turn);
+
+impl Turn {
+    const fn new() -> Self {
+        Self {
+            taken: Mutex::new(false),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// The turn, if nobody has it.
+    fn try_take(&self) -> Option<Held<'_>> {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        // Built only when it is taken: a `Held` that drops frees the turn.
+        (!std::mem::replace(&mut *taken, true)).then(|| Held(self))
+    }
+
+    /// Waits for the turn, up to the budget of a query that began at
+    /// `started`.
+    fn take(&self, started: Instant, budget: Option<Duration>) -> Result<Held<'_>, ApiError> {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        while *taken {
+            check_query_budget(started, budget)?;
+            let wait = budget.map_or(Duration::from_secs(1), |budget| {
+                budget.saturating_sub(started.elapsed())
+            });
+            (taken, _) = self
+                .freed
+                .wait_timeout(taken, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *taken = true;
+        drop(taken);
+        Ok(Held(self))
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The `result` of a verb that answers a tool.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolAnswer {
+    /// The payload of the tool without its freshness stamp, an error envelope
+    /// included.
+    pub payload: Value,
+    /// The `Repository` nodes of the store. With `cited_files`, they let the
+    /// client judge whether the store is fresh, against its own checkout.
+    pub repositories: Vec<GraphRecord>,
+    /// The paths of the store's files, by owning repository.
+    pub cited_files: CitedFiles,
+}
+
+/// The blast radius of `handle`.
+pub(super) fn blast_radius(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("blast_radius", args, || {
+        let handle = required(args, "handle")?;
+        let depth = match args.params.get("depth") {
+            None | Some(Value::Null) => None,
+            Some(depth) => Some(depth.as_u64().ok_or_else(|| {
+                ApiError::bad_request("params.depth must be a non-negative integer")
+            })?),
+        };
+        let repo = optional(args, "repo")?;
+        let hops = depth.map_or(BLAST_RADIUS_DEFAULT_DEPTH, |depth| {
+            usize::try_from(depth)
+                .unwrap_or(BLAST_RADIUS_MAX_DEPTH)
+                .min(BLAST_RADIUS_MAX_DEPTH)
+        });
+        let question = Question::BlastRadius {
+            handle,
+            depth: hops.max(1),
+        };
+        answer(question, args, state, |records| {
+            mcp::tool_blast_radius_from_records(records, Some(handle), None, depth, repo)
+        })
+    })
+}
+
+/// What the store knows about the symbol `name`, or about the one `candidate`.
+pub(super) fn symbol_context(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("symbol_context", args, || {
+        let candidate = optional(args, "candidate")?;
+        let name = match candidate {
+            Some(_) => optional(args, "name")?.unwrap_or_default(),
+            None => required(args, "name")?,
+        };
+        let question = Question::Evidence {
+            handle: candidate.unwrap_or(name),
+        };
+        answer(question, args, state, |records| {
+            mcp::tool_symbol_context_from_records_with_candidate(records, name, candidate)
+        })
+    })
+}
+
+/// The evidence of the task that `handle` names.
+pub(super) fn task_evidence(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("task_evidence", args, || {
+        // An empty handle has an answer of its own in the tool.
+        let handle =
+            optional(args, "handle")?.ok_or_else(|| ApiError::missing_field("params.handle"))?;
+        answer(Question::Evidence { handle }, args, state, |records| {
+            mcp::tool_task_evidence_from_records(records, handle)
+        })
+    })
+}
+
+/// The failed attempts at the symbol, file, task or source `handle`.
+pub(super) fn failure_history(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("failure_history", args, || {
+        let handle = required(args, "handle")?;
+        answer(Question::Evidence { handle }, args, state, |records| {
+            mcp::tool_failure_history_from_records(records, handle)
+        })
+    })
+}
+
+/// What a client needs to judge whether the store is fresh.
+pub(super) fn freshness_basis(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("freshness_basis", args, || {
+        answer(Question::Freshness, args, state, |_| json!({ "ok": true }))
+    })
+}
+
+fn respond(
+    verb: &str,
+    args: &QueryVerbArgs<'_>,
+    answer: impl FnOnce() -> Result<ToolAnswer, ApiError>,
+) -> HttpResponse {
+    match answer() {
+        Ok(answer) => {
+            let mut result = json!(answer);
+            result["verb"] = json!(verb);
+            HttpResponse::success(Some(args.request_id), 200, result)
+        }
+        Err(error) => HttpResponse::error_with_id(args.request_id, error),
+    }
+}
+
+/// The string parameter `key`; `None` when it is absent or null.
+fn optional<'a>(args: &QueryVerbArgs<'a>, key: &str) -> Result<Option<&'a str>, ApiError> {
+    match args.params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "params.{key} must be a string"
+        ))),
+    }
+}
+
+/// The string parameter `key`, which must not be empty.
+fn required<'a>(args: &QueryVerbArgs<'a>, key: &str) -> Result<&'a str, ApiError> {
+    optional(args, key)?
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| ApiError::missing_field(format!("params.{key}")))
+}
+
+/// Answers `question` with `payload` over the state at `HEAD` of the records
+/// that it reaches.
+fn answer(
+    question: Question<'_>,
+    args: &QueryVerbArgs<'_>,
+    state: &ServerState,
+    payload: impl FnOnce(&[GraphRecord]) -> Value,
+) -> Result<ToolAnswer, ApiError> {
+    // An answer for another instant than the one asked would mislead.
+    if args.as_of_valid_time.is_some() || args.as_of_transaction_time.is_some() {
+        return Err(ApiError::new(
+            ErrorCode::NotImplemented,
+            "as_of is not supported for this verb; it answers at HEAD",
+        ));
+    }
+    // The turn, if the read is large, lasts until the records are gone.
+    let (stored, _turn) = read(question, args, state)?;
+    let records = current_view(stored);
+    check_query_budget(args.started, args.budget)?;
+    let payload = payload(&records);
+    let cited_files = crate::cli::cited_files(&records, &RepositoryIndex::build(&records));
+    let repositories = records
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::Repository,
+                    ..
+                }
+            )
+        })
+        .collect();
+    Ok(ToolAnswer {
+        payload,
+        repositories,
+        cited_files,
+    })
+}
+
+/// The stored records that `question` reads, and the turn that a large read
+/// holds.
+fn read(
+    question: Question<'_>,
+    args: &QueryVerbArgs<'_>,
+    state: &ServerState,
+) -> Result<(Vec<GraphRecord>, Option<Held<'static>>), ApiError> {
+    let failed =
+        |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
+    let sink = query_sink_read(state, args.started, args.budget)?;
+    let reach = sink.reach(question).map_err(failed)?;
+    if reach.record_ids().is_some_and(|ids| ids <= LARGE_READ) {
+        return Ok((sink.read_reach(&reach).map_err(failed)?, None));
+    }
+    if let Some(turn) = LARGE_READS.try_take() {
+        return Ok((sink.read_reach(&reach).map_err(failed)?, Some(turn)));
+    }
+    // Wait without the store, so that writes go on, then look again: the
+    // store can have changed.
+    drop((reach, sink));
+    let turn = LARGE_READS.take(args.started, args.budget)?;
+    let sink = query_sink_read(state, args.started, args.budget)?;
+    let reach = sink.reach(question).map_err(failed)?;
+    Ok((sink.read_reach(&reach).map_err(failed)?, Some(turn)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn one_holder_has_the_turn_and_the_next_gets_it_after() {
+        let turn = Turn::new();
+        let inside = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let held = turn.take(Instant::now(), Some(Duration::from_mins(1)));
+                    assert!(held.is_ok(), "the turn comes");
+                    assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
+                    std::thread::yield_now();
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(turn.try_take().is_some(), "the last holder gave it back");
+    }
+
+    #[test]
+    fn a_wait_for_the_turn_ends_at_the_budget() {
+        let turn = Turn::new();
+        let held = turn.try_take();
+        assert!(held.is_some());
+        assert!(turn.try_take().is_none());
+        let refused = turn.take(Instant::now(), Some(Duration::from_millis(20)));
+        assert_eq!(
+            refused.err().map(|error| error.code),
+            Some(ErrorCode::QueryTimeout)
+        );
+        drop(held);
+        assert!(turn.try_take().is_some());
+    }
+}
