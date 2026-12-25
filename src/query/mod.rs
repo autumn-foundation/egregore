@@ -15,6 +15,7 @@ mod advisory_paths;
 mod as_of;
 mod author_scope;
 mod belief_timeline;
+mod call_habits;
 mod change_impact;
 mod changes;
 mod churn;
@@ -244,6 +245,7 @@ pub use neighborhood::*;
 // Appended (issue #163); kept at the end to minimize cross-lane merge conflicts.
 pub use memory_collapse::*;
 // Appended (issue #162); kept at the end to minimize cross-lane merge conflicts.
+pub use call_habits::*;
 pub use clone_divergence::*;
 pub use complexity::*;
 pub use hash_order::*;
