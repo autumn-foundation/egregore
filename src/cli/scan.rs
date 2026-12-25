@@ -666,7 +666,7 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     // AC9: If the cache already has a repository_id, it must match the current
     // repository — otherwise the cache was built for a different repo and a full
     // rebuild is required.
-    if cache_path.exists() {
+    if crate::fs::exists_unlinked(cache_path) {
         let cache_raw = fs::read_to_string(cache_path)
             .with_context(|| format!("failed to read cache {}", cache_path.display()))?;
         if let Some(cached_repo_id) = crate::incremental::cached_repository_id(&cache_raw) {
@@ -686,7 +686,7 @@ pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
     // A refresh with no cache has no previous per-file record sets to diff
     // against, so it cannot retire what the working tree no longer produces;
     // the store itself supplies that diff below (`cold_refresh_stale_tombstones`).
-    let cold_cache = !cache_path.exists();
+    let cold_cache = !crate::fs::exists_unlinked(cache_path);
 
     // Perform the incremental scan (reads cache, hashes files, rebuilds changed ones).
     // Exclude the data-dir, the cache file, and any in-tree `.egregore*` companion

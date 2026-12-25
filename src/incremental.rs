@@ -861,7 +861,7 @@ impl Default for CacheFile {
 
 impl CacheFile {
     fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        if !crate::fs::exists_unlinked(path) {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path).map_err(|source| CodegraphError::ReadFile {
@@ -879,7 +879,7 @@ impl CacheFile {
             })?;
         }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(path, raw).map_err(|source| CodegraphError::WriteFile {
+        crate::fs::replace_file(path, raw.as_bytes()).map_err(|source| CodegraphError::WriteFile {
             path: path.to_path_buf(),
             source,
         })

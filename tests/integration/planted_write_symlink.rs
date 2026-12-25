@@ -138,3 +138,81 @@ mod refresh_cache {
         assert_regular_file(&cache);
     }
 }
+
+/// The GitHub importer keeps its state at a default name beside `--out`.
+#[test]
+fn github_state_replaces_a_symlink_and_leaves_its_target() {
+    use aletheia_egregore::github::state::State;
+
+    let fixture = fixture();
+    let path = fixture.repo.join(".github-import-state.json");
+    symlink(&fixture.outside, &path).expect("plant link");
+
+    State::fresh("acme/alpha", "https://api.github.com")
+        .save(&path)
+        .expect("save state");
+
+    let after = std::fs::read_to_string(&fixture.outside).expect("outside file");
+    assert_eq!(after, OUTSIDE);
+    assert_regular_file(&path);
+}
+
+mod replace_file {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+
+    use aletheia_egregore::fs::replace_file;
+
+    #[test]
+    fn it_replaces_the_content_and_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        std::fs::write(&path, "a longer old content").expect("write");
+
+        replace_file(&path, b"new").expect("replace");
+
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 1);
+    }
+
+    #[test]
+    fn a_new_file_has_the_mode_of_an_ordinary_new_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ordinary, replaced) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&ordinary, "x").expect("write");
+        replace_file(&replaced, b"x").expect("replace");
+        let mode = |path| std::fs::metadata(path).expect("stat").permissions().mode();
+        assert_eq!(mode(&ordinary), mode(&replaced));
+    }
+
+    #[test]
+    fn it_fails_on_a_directory_and_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).expect("mkdir");
+        replace_file(&path, b"x").expect_err("a directory is not replaced");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 1);
+    }
+
+    /// A pipe stands in for `/dev/null`, so a failure cannot damage the host.
+    #[test]
+    fn it_writes_to_a_pipe_and_does_not_replace_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo should execute");
+        assert!(made.success());
+        let reader = std::thread::spawn({
+            let path = path.clone();
+            move || std::fs::read(path).expect("read pipe")
+        });
+
+        replace_file(&path, b"state").expect("write to the pipe");
+
+        assert_eq!(reader.join().expect("reader"), b"state");
+        let kind = std::fs::symlink_metadata(&path).expect("stat").file_type();
+        assert!(kind.is_fifo());
+    }
+}

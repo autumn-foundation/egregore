@@ -643,6 +643,23 @@ Honest limit: the check resolves a path, then reads it. A local process that
 swaps a directory for a symlink between the two can still race it; the threat
 model here is repository content, not a concurrent local attacker.
 
+### A planted symlink never makes a write leave the directory (Warden)
+
+A clone can hold a symlink at a name `eg` writes by itself. The sidecar index
+(`<graph>.idx`), the refresh cache (`codegraph-cache.json`), the GitHub import
+state, the encrypted store's marker and `encryption.state`, and the `eg repair`
+reports are written by `crate::fs::replace_file`: a staging file with a random
+name, then a rename that replaces a symlink and never follows it. `eg refresh`
+counts a symlink at the cache path as no cache, so it never reads the target
+and rebuilds every file. `tests/integration/planted_write_symlink.rs` drives
+the scan and refresh cases through the binary.
+
+Honest limits: a path the operator types (`--out graph.jsonl`) is still
+followed when it is a symlink, as a shell redirect would (`--out /dev/stdout`
+needs it), and so is a data directory that is itself a symlink. Do not reuse a
+data directory that came with a repository: its records are whatever the author
+put there.
+
 ### Receiver method calls with an unproven type are `ambiguous` (#589)
 
 A `CALLS` edge is labeled `resolved` (confidence `1.0`, with call-site spans)
@@ -2127,7 +2144,7 @@ at 10x records ≤ 2x latency (measured 0.95x).
 The producer commands write it: `eg scan`, `eg scan-history`, and `eg ingest`
 build `<graph>.idx` automatically after writing/validating the graph (opt out
 with `--no-index`; a failed auto-build prints a one-line stderr warning and never
-fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic `.idx.tmp`
+fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic temporary file
 + rename, deterministic bytes) and refuses (exit 2) any graph a cold load would
 reject. A query path never writes it; `eg init`/`eg refresh` build none. Migrated lanes (`deps`, `context`/`symbol`, `at`/`locate`, `file`,
 `who-imports`, `transitive-callers`, `transitive-callees`, `tests`, `change-impact`) take the fast path only for the plain current-state, unscoped
