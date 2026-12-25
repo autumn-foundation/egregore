@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-use super::{ApiError, Deadline, packed_records::PackedRecords};
+use super::{ApiError, Deadline, ToolAnswer, packed_records::PackedRecords};
 use crate::{
     adapters::{AdapterResult, EmbeddedAletheiaSink},
     history_delta::{CommitFilter, HistoryView, HistoryWindow, StoreHistory},
@@ -218,6 +218,8 @@ pub(super) struct StoreSnapshots {
     head: Mutex<Kept<CurrentState>>,
     /// The answer of `GET /v1/records`.
     current: Mutex<Kept<PackedRecords>>,
+    /// The answer of the `inspect_store` verb.
+    summary: Mutex<Kept<ToolAnswer>>,
     /// When a reader last took a snapshot, of any kind.
     used: Mutex<Option<Instant>>,
 }
@@ -242,6 +244,7 @@ impl ReleaseIdle for StoreSnapshots {
         release_unused(&self.head);
         release_unused(&self.stored);
         release_unused(&self.current);
+        release_unused(&self.summary);
     }
 }
 
@@ -302,6 +305,7 @@ impl StoreSnapshots {
         release(&self.head);
         release(&self.stored);
         release(&self.current);
+        release(&self.summary);
     }
 
     /// The stored records, read with `read` under the store lock from `lock`
@@ -365,6 +369,17 @@ impl StoreSnapshots {
     ) -> Result<Arc<PackedRecords>, ApiError> {
         self.snapshot(&self.current, deadline, lock, read)
             .map(|(_, report)| report)
+    }
+
+    /// The counts of the store, for the `inspect_store` verb.
+    pub(super) fn summary<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<ToolAnswer, ApiError>,
+    ) -> Result<Arc<ToolAnswer>, ApiError> {
+        self.snapshot(&self.summary, deadline, lock, read)
+            .map(|(_, answer)| answer)
     }
 
     /// The kept snapshot of `slot` when no write landed since it was read,

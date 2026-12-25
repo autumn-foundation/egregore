@@ -3257,10 +3257,9 @@ Range mode anchors on the symbols the range changed (else its added/modified
 files). The CLI and the MCP `blast_radius` tool share one renderer, so their
 answers agree byte for byte. Over a delta-encoded history store both read the
 head view (`src/current_view.rs`), with the files and symbols of a `--range`
-and of the builds that spans name in front of it. The daemon sends such a
-store as it is stored, so every served tool that reads whole records rebuilds
-that view first, and `symbol_at` rebuilds the versions of its symbol at the
-commit or instant it names. Rows are leads, never proof of breakage. See
+and of the builds that spans name in front of it. The daemon rebuilds that
+view from the part of the store that a tool reads, and `symbol_at` rebuilds the
+versions of its symbol at the commit or instant it names. Rows are leads, never proof of breakage. See
 `docs/cli/blast-radius.md`.
 
 `eg mcp --repo-path <dir>` names the working tree a tool's freshness verdict
@@ -3376,8 +3375,9 @@ binaries return freed memory to the system while idle (ADR 0022). An answer
 does not change; the first call after such a pause reads the store again. See
 "Memory at rest" in `docs/cli/serve.md`.
 The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
-`store_freshness`, the stamp of `search_code`, and `blast_radius` for a handle
-itself (ADR 0024): it walks the stored edges from the handle, reads only the
+`store_freshness`, the stamp of `search_code`, `inspect_store`, `symbol_at`
+(but not `tx_as_of`), `hot_paths` and `blast_radius` itself (ADR
+0024): it walks the stored edges from what the call names, reads only the
 records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
 commit is read whole. One read of more than 50,000 records runs at a time.

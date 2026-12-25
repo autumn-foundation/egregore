@@ -3741,8 +3741,8 @@ impl DaemonClient {
 
     /// The answer of a tool, worked out by the daemon from the part of the
     /// store that the question reaches (ADR 0024). `verb` is `blast_radius`,
-    /// `symbol_context`, `task_evidence`, `failure_history` or
-    /// `freshness_basis`.
+    /// `symbol_context`, `task_evidence`, `failure_history`, `symbol_at`,
+    /// `hot_paths`, `inspect_store` or `freshness_basis`.
     ///
     /// # Errors
     ///
@@ -15285,6 +15285,20 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(verb_get_records),
     },
     QueryVerbSpec {
+        // The `hot_paths` tool (ADR 0024).
+        name: "hot_paths",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::hot_paths),
+    },
+    QueryVerbSpec {
+        // The `inspect_store` tool (ADR 0024).
+        name: "inspect_store",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::inspect_store),
+    },
+    QueryVerbSpec {
         name: "locate",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
@@ -15309,6 +15323,13 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(verb_semantic_search),
         #[cfg(not(feature = "embeddings"))]
         handler: None,
+    },
+    QueryVerbSpec {
+        // The `symbol_at` tool at a commit or an instant (ADR 0024).
+        name: "symbol_at",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::symbol_at),
     },
     QueryVerbSpec {
         name: "symbol_at_commit",
@@ -21297,7 +21318,7 @@ mod tests {
             "symbol_by_name" | "symbol_context" | "observations_for_symbol" => {
                 json!({ "name": "capability-probe-missing-symbol" })
             }
-            "symbol_at_commit" => json!({
+            "symbol_at" | "symbol_at_commit" => json!({
                 "name": "capability-probe-missing-symbol",
                 "commit": "deadbee",
             }),
@@ -21306,9 +21327,8 @@ mod tests {
                 "repo_relative_path": "capability-probe-missing.rs",
                 "line": 1,
             }),
-            "drift_top_n" | "clone_classes" | "semantic_search" | "drift" | "freshness_basis" => {
-                json!({})
-            }
+            "drift_top_n" | "clone_classes" | "semantic_search" | "drift" | "freshness_basis"
+            | "hot_paths" | "inspect_store" => json!({}),
             "criteria_for_task" => json!({ "task_id": "capability-probe-missing-task" }),
             "agent_sessions_for_repo" => json!({ "repo": "capability-probe-missing-repo" }),
             "blast_radius" | "failure_history" | "task_evidence" | "tests_for_symbol" => {

@@ -217,6 +217,32 @@ impl NodeLookupIndex {
             .is_some_and(|version| version.stamp.is_some())
     }
 
+    /// The commits that some version of a record is stamped with.
+    pub(super) fn commit_names(&self) -> impl Iterator<Item = &str> {
+        self.commits.names.iter().map(AsRef::as_ref)
+    }
+
+    /// The IDs of the records that have a version at one of `commits`.
+    pub(super) fn ids_at<'a>(
+        &'a self,
+        commits: &std::collections::BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a str> {
+        let commits: std::collections::BTreeSet<NonZeroU32> = commits
+            .iter()
+            .filter_map(|commit| self.commits.number(commit))
+            .collect();
+        self.versions
+            .iter()
+            .filter(move |(_, versions)| {
+                versions
+                    .as_slice()
+                    .iter()
+                    .filter_map(|version| version.stamp)
+                    .any(|stamp| commits.contains(&stamp.commit))
+            })
+            .map(|(record_id, _)| record_id.as_ref())
+    }
+
     /// The preferred version at each commit, for each record ID.
     pub(super) fn commit_nodes(&self) -> impl Iterator<Item = (&str, NodeId)> {
         self.versions.iter().flat_map(|(record_id, versions)| {

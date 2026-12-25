@@ -187,10 +187,13 @@ wins and this document needs a fix.
 | `drift`                 | reserved    | same as `drift_top_n`         | Reserved for issue #10; returns `not_implemented` until wired. |
 | `observations_for_symbol` | implemented | `name: string`, `supersession?: string` | Cross-domain symbol context (issue #86); parity with `eg query context`. |
 | `agent_sessions_for_repo` | implemented | `repo: string` (alias `repository_id`), `limit?: u64` (default 20, max 200) | Repo-scoped recency digest of recent agent sessions (issue #112); daemon face of `eg query sessions`. |
-| `blast_radius`          | implemented | `handle: string`, `depth?: u64` (default 2, clamped to 1..=5), `repo?: string` | Blast radius of a symbol or file at HEAD (ADR 0024); the daemon face of `eg query blast-radius <HANDLE>` |
+| `blast_radius`          | implemented | `handle: string` or `range: string` (`BASE..HEAD`), `depth?: u64` (default 2, clamped to 1..=5), `repo?: string` | Blast radius of a symbol or file at HEAD, or of the commits of a range (ADR 0024); the daemon face of `eg query blast-radius <HANDLE>` |
 | `symbol_context`        | implemented | `name: string` or `candidate: string` | The answer of the MCP `symbol_context` tool (ADR 0024) |
 | `task_evidence`         | implemented | `handle: string` | The answer of the MCP `task_evidence` tool (ADR 0024) |
 | `failure_history`       | implemented | `handle: string` | The answer of the MCP `failure_history` tool (ADR 0024) |
+| `inspect_store`         | implemented | none | The answer of the MCP `inspect_store` tool (ADR 0024) |
+| `symbol_at`             | implemented | `name: string`, `commit: string` or `instant: string` (RFC 3339), `candidate?: string` | The answer of the MCP `symbol_at` tool at a commit or an instant (ADR 0024) |
+| `hot_paths`             | implemented | those of the MCP `hot_paths` tool, all optional | The answer of the MCP `hot_paths` tool (ADR 0024) |
 | `freshness_basis`       | implemented | none | What a client needs to judge how fresh the store is (ADR 0024) |
 | `criteria_for_task`      | implemented | `task_id: string`            | Task acceptance-criteria/evidence context over [`docs/schema/project-graph.md`](project-graph.md); daemon face of `eg query task`. |
 | `tests_for_symbol`       | implemented | `handle: string`, `max_depth?: u64` (default 5, min 1), `repo?: string`, `at?: string`, `as_of?: string` | Tests that exercise a symbol over inbound `CALLS` edges (issue #126); daemon face of `eg query tests`. |
@@ -616,7 +619,7 @@ Coordination: issue #15 updates this response shape. Issue #10's future
 
 ---
 
-### `blast_radius`, `symbol_context`, `task_evidence`, `failure_history`, `freshness_basis`
+### `blast_radius`, `symbol_context`, `task_evidence`, `failure_history`, `inspect_store`, `symbol_at`, `hot_paths`, `freshness_basis`
 
 The answers of the MCP tools, each worked out from the part of the store that
 the question reaches (ADR 0024).
@@ -637,9 +640,13 @@ the question reaches (ADR 0024).
 `symbol_context` takes `name`, or a `candidate` (a record ID or a
 `file:start-end` handle) with or without a `name`. A missing or empty required
 parameter is `missing_field`, and one of the wrong type is `bad_request`. An
-`as_of` is refused with `not_implemented`: the answers are at `HEAD`. One read
-of more than 50,000 records runs at a time. A request that waits for it past
-`budget.timeout_ms` is `query_timeout`, so ask for more than the 5 s default:
+`as_of` is refused with `not_implemented`: the answers are at `HEAD`, or for
+`symbol_at` at its own `commit` or `instant`. `blast_radius` with both `handle`
+and `range`, and `symbol_at` without exactly one of `commit` and `instant`, are
+`bad_request`. A build without `range` answers it with `missing_field` for
+`params.handle`. The daemon keeps the counts of `inspect_store` until the next
+write. One read of more than 50,000 records runs at a time. A request that waits
+for it past `budget.timeout_ms` is `query_timeout`, so ask for more than the 5 s default:
 `eg serve` asks for 60 s.
 
 ### `clone_classes`
@@ -1010,9 +1017,12 @@ observability endpoints in `daemon-api.md` §8):
     { "name": "file_defines",            "status": "implemented" },
     { "name": "freshness_basis",         "status": "implemented" },
     { "name": "get_records",             "status": "implemented" },
+    { "name": "hot_paths",               "status": "implemented" },
+    { "name": "inspect_store",           "status": "implemented" },
     { "name": "locate",                  "status": "implemented" },
     { "name": "observations_for_symbol", "status": "implemented" },
     { "name": "semantic_search",         "status": "implemented" },
+    { "name": "symbol_at",               "status": "implemented" },
     { "name": "symbol_at_commit",        "status": "implemented" },
     { "name": "symbol_by_name",          "status": "implemented" },
     { "name": "symbol_context",          "status": "implemented" },

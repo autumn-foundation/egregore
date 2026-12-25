@@ -11,15 +11,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, ErrorCode, HttpResponse, QueryVerbArgs, ServerState, check_query_budget,
+    ApiError, Deadline, ErrorCode, HttpResponse, QueryVerbArgs, ServerState, check_query_budget,
     query_sink_read,
 };
 use crate::{
-    adapters::{AdapterError, Question},
-    cli::CitedFiles,
+    adapters::{AdapterError, EmbeddedAletheiaSink, Question},
+    cli::{
+        CitedFiles,
+        blast_radius::{parse_range, range_anchors},
+    },
     current_view::current_view,
     ir::{GraphRecord, NodeKind},
-    mcp,
+    mcp::{self, SymbolAtSelector},
     query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, RepositoryIndex},
 };
 
@@ -87,7 +90,7 @@ impl Drop for Held<'_> {
 }
 
 /// The `result` of a verb that answers a tool.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolAnswer {
     /// The payload of the tool without its freshness stamp, an error envelope
     /// included.
@@ -102,7 +105,6 @@ pub struct ToolAnswer {
 /// The blast radius of `handle`.
 pub(super) fn blast_radius(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
     respond("blast_radius", args, || {
-        let handle = required(args, "handle")?;
         let depth = match args.params.get("depth") {
             None | Some(Value::Null) => None,
             Some(depth) => Some(depth.as_u64().ok_or_else(|| {
@@ -115,12 +117,164 @@ pub(super) fn blast_radius(args: &QueryVerbArgs<'_>, state: &ServerState) -> Htt
                 .unwrap_or(BLAST_RADIUS_MAX_DEPTH)
                 .min(BLAST_RADIUS_MAX_DEPTH)
         });
+        let hops = hops.max(1);
+        if let Some(range) = optional(args, "range")? {
+            if args
+                .params
+                .get("handle")
+                .is_some_and(|handle| !handle.is_null())
+            {
+                return Err(ApiError::bad_request("give params.handle or params.range"));
+            }
+            return radius_of_range(range, depth, hops, repo, args, state);
+        }
+        let handle = required(args, "handle")?;
         let question = Question::BlastRadius {
             handle,
-            depth: hops.max(1),
+            depth: hops,
         };
         answer(question, args, state, |records| {
             mcp::tool_blast_radius_from_records(records, Some(handle), None, depth, repo)
+        })
+    })
+}
+
+/// The blast radius of the commits of `range`.
+///
+/// Two reads: the first finds what the range changed, and the second reads
+/// around that.
+fn radius_of_range(
+    range: &str,
+    depth: Option<u64>,
+    hops: usize,
+    repo: Option<&str>,
+    args: &QueryVerbArgs<'_>,
+    state: &ServerState,
+) -> Result<ToolAnswer, ApiError> {
+    let (base, head) = parse_range(range)
+        .ok_or_else(|| ApiError::bad_request("params.range must be BASE..HEAD"))?;
+    // A range that is over the budget is over it in the second read too.
+    let changes = Question::Changes { base, head };
+    let (mut anchors, mut found_at) = over(changes, args, state, |stored, writes| {
+        let anchors = mcp::range_records(stored, base, head).map_or_else(
+            |_| Vec::new(),
+            |records| range_anchors(&records, base, head, repo),
+        );
+        (anchors, writes)
+    })?;
+    loop {
+        let question = Question::RangeRadius {
+            base,
+            head,
+            anchors: &anchors,
+            depth: hops,
+        };
+        let answered = over(question, args, state, |stored, writes| {
+            let records = match mcp::range_records(stored, base, head) {
+                Ok(records) => records,
+                Err(payload) => return Ok(tool_answer(payload, Vec::new())),
+            };
+            // A write between the two reads can change what the range names.
+            if writes != found_at {
+                let now = range_anchors(&records, base, head, repo);
+                if now != anchors {
+                    return Err((now, writes));
+                }
+            }
+            let payload =
+                mcp::tool_blast_radius_from_records(&records, None, Some(range), depth, repo);
+            Ok(tool_answer(payload, records))
+        })?;
+        match answered {
+            Ok(answer) => return Ok(answer),
+            Err(moved) => (anchors, found_at) = moved,
+        }
+    }
+}
+
+/// The counts of the whole store.
+///
+/// Every record is read, one at a time, and none is kept. The counts are kept
+/// until the next write.
+pub(super) fn inspect_store(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("inspect_store", args, || {
+        refuse_as_of(args)?;
+        let deadline = Deadline::of_query(args.started, args.budget);
+        let kept = state.snapshots.summary(
+            deadline,
+            || query_sink_read(state, args.started, args.budget),
+            |sink| count_records(sink, args.started, args.budget),
+        )?;
+        check_query_budget(args.started, args.budget)?;
+        let mut answer = ToolAnswer::clone(&kept);
+        answer.payload["snapshot_timestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        Ok(answer)
+    })
+}
+
+/// The counts of `sink`. Stops at the budget of a query that began at
+/// `started`, so that a write does not wait for an answer that nobody gets.
+fn count_records(
+    sink: &EmbeddedAletheiaSink,
+    started: Instant,
+    budget: Option<Duration>,
+) -> Result<ToolAnswer, ApiError> {
+    let failed =
+        |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
+    let mut summary = mcp::StoreSummary::default();
+    let unknown = sink
+        .visit_current_records(|record| {
+            check_query_budget(started, budget).map_err(|late| AdapterError::Rejected {
+                record_id: record.id().to_owned(),
+                message: late.message,
+            })?;
+            summary.add(&record);
+            Ok(())
+        })
+        .map_err(|error| {
+            check_query_budget(started, budget)
+                .err()
+                .unwrap_or_else(|| failed(error))
+        })?;
+    let basis = sink
+        .reach(Question::Freshness)
+        .and_then(|reach| sink.read_reach(&reach))
+        .map_err(failed)?;
+    Ok(tool_answer(
+        summary.finish(&unknown, ""),
+        current_view(basis),
+    ))
+}
+
+/// The symbol `name` at a `commit` or at an `instant`.
+pub(super) fn symbol_at(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("symbol_at", args, || {
+        let name = required(args, "name")?;
+        let candidate = optional(args, "candidate")?;
+        let selector = match (optional(args, "commit")?, optional(args, "instant")?) {
+            (Some(commit), None) if !commit.trim().is_empty() => SymbolAtSelector::Commit(commit),
+            (None, Some(instant)) if !instant.trim().is_empty() => SymbolAtSelector::AsOf(instant),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "give exactly one of params.commit and params.instant",
+                ));
+            }
+        };
+        over(Question::SymbolAt { name }, args, state, |stored, _| {
+            let (payload, records) =
+                mcp::tool_symbol_at_from_stored(stored, name, selector, candidate);
+            tool_answer(payload, records)
+        })
+    })
+}
+
+/// The span signatures by p95, error rate or count.
+pub(super) fn hot_paths(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("hot_paths", args, || {
+        let tool: mcp::HotPathsArgs = serde_json::from_value(args.params.clone())
+            .map_err(|error| ApiError::bad_request(format!("params: {error}")))?;
+        answer(Question::HotPaths, args, state, |records| {
+            mcp::tool_hot_paths_from_records(records, &tool)
         })
     })
 }
@@ -212,18 +366,41 @@ fn answer(
     state: &ServerState,
     payload: impl FnOnce(&[GraphRecord]) -> Value,
 ) -> Result<ToolAnswer, ApiError> {
-    // An answer for another instant than the one asked would mislead.
+    over(question, args, state, |stored, _| {
+        let records = current_view(stored);
+        let payload = payload(&records);
+        tool_answer(payload, records)
+    })
+}
+
+/// An answer for another instant than the one asked would mislead.
+fn refuse_as_of(args: &QueryVerbArgs<'_>) -> Result<(), ApiError> {
     if args.as_of_valid_time.is_some() || args.as_of_transaction_time.is_some() {
         return Err(ApiError::new(
             ErrorCode::NotImplemented,
             "as_of is not supported for this verb; it answers at HEAD",
         ));
     }
+    Ok(())
+}
+
+/// `work` over the stored records that `question` reads, and the write count
+/// of the store that they are from.
+fn over<T>(
+    question: Question<'_>,
+    args: &QueryVerbArgs<'_>,
+    state: &ServerState,
+    work: impl FnOnce(Vec<GraphRecord>, u64) -> T,
+) -> Result<T, ApiError> {
+    refuse_as_of(args)?;
     // The turn, if the read is large, lasts until the records are gone.
-    let (stored, _turn) = read(question, args, state)?;
-    let records = current_view(stored);
+    let (stored, writes, _turn) = read(question, args, state)?;
     check_query_budget(args.started, args.budget)?;
-    let payload = payload(&records);
+    Ok(work(stored, writes))
+}
+
+/// `payload`, with what the freshness stamp reads of `records`.
+fn tool_answer(payload: Value, records: Vec<GraphRecord>) -> ToolAnswer {
     let cited_files = crate::cli::cited_files(&records, &RepositoryIndex::build(&records));
     let repositories = records
         .into_iter()
@@ -237,29 +414,40 @@ fn answer(
             )
         })
         .collect();
-    Ok(ToolAnswer {
+    ToolAnswer {
         payload,
         repositories,
         cited_files,
-    })
+    }
 }
 
-/// The stored records that `question` reads, and the turn that a large read
-/// holds.
+/// What a question read.
+type Read = (Vec<GraphRecord>, u64, Option<Held<'static>>);
+
+/// The stored records that `question` reads, the write count of the store, and
+/// the turn that a large read holds.
 fn read(
     question: Question<'_>,
     args: &QueryVerbArgs<'_>,
     state: &ServerState,
-) -> Result<(Vec<GraphRecord>, Option<Held<'static>>), ApiError> {
+) -> Result<Read, ApiError> {
     let failed =
         |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
     let sink = query_sink_read(state, args.started, args.budget)?;
     let reach = sink.reach(question).map_err(failed)?;
     if reach.record_ids().is_some_and(|ids| ids <= LARGE_READ) {
-        return Ok((sink.read_reach(&reach).map_err(failed)?, None));
+        return Ok((
+            sink.read_reach(&reach).map_err(failed)?,
+            sink.writes(),
+            None,
+        ));
     }
     if let Some(turn) = LARGE_READS.try_take() {
-        return Ok((sink.read_reach(&reach).map_err(failed)?, Some(turn)));
+        return Ok((
+            sink.read_reach(&reach).map_err(failed)?,
+            sink.writes(),
+            Some(turn),
+        ));
     }
     // Wait without the store, so that writes go on, then look again: the
     // store can have changed.
@@ -267,7 +455,11 @@ fn read(
     let turn = LARGE_READS.take(args.started, args.budget)?;
     let sink = query_sink_read(state, args.started, args.budget)?;
     let reach = sink.reach(question).map_err(failed)?;
-    Ok((sink.read_reach(&reach).map_err(failed)?, Some(turn)))
+    Ok((
+        sink.read_reach(&reach).map_err(failed)?,
+        sink.writes(),
+        Some(turn),
+    ))
 }
 
 #[cfg(test)]
@@ -275,6 +467,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::adapters::ingest_records;
 
     #[test]
     fn one_holder_has_the_turn_and_the_next_gets_it_after() {
@@ -307,5 +500,25 @@ mod tests {
         );
         drop(held);
         assert!(turn.try_take().is_some());
+    }
+
+    #[test]
+    fn a_count_ends_at_the_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut sink = EmbeddedAletheiaSink::open_unleased(dir.path()).expect("the store opens");
+        let file: GraphRecord = serde_json::from_value(json!({
+            "record_type": "node", "id": "codegraph:v1:a", "kind": "File",
+            "schema_version": 1, "summary": "a file", "repo_relative_path": "src/a.rs",
+        }))
+        .expect("a record");
+        assert_eq!(ingest_records(&[file], &mut sink).failed, 0);
+
+        let counted = count_records(&sink, Instant::now(), Some(Duration::from_mins(1)));
+        assert_eq!(counted.expect("in the budget").payload["records"], 1);
+        let late = count_records(&sink, Instant::now(), Some(Duration::ZERO));
+        assert_eq!(
+            late.err().map(|error| error.code),
+            Some(ErrorCode::QueryTimeout)
+        );
     }
 }

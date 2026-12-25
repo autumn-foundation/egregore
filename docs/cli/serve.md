@@ -40,8 +40,8 @@ caller goes away holds its slot until the tool ends.
 Most read tools are answered in the daemon, from the part of the store that
 the question reaches, and `eg serve` keeps nothing for them (ADR 0024). Those
 are `symbol_context`, `task_evidence`, `failure_history`, `store_freshness`,
-`search_code`, and `blast_radius` for a handle. The other read tools need the
-whole store, and the daemon sends it whole: over
+`search_code`, `inspect_store`, `symbol_at`, `hot_paths` and `blast_radius`.
+The explorer tools need the whole store, and the daemon sends it whole: over
 a store of 185,000 records on a Sprite, one read took 18 seconds. So
 `eg serve` keeps the records of its last read under the `store_generation`
 that the daemon reported just before it (`GET /v1/status`). The daemon
@@ -213,10 +213,10 @@ cores), the peak of both processes together:
 | `browse_nodes` after two board feeds | 6.7 GiB | 5.6 GiB |
 | Held by `eg serve` between calls | 1.5 GiB | 0.3 GiB |
 
-A tool that needs the whole records (`inspect_store`, `symbol_at`, and
-`blast_radius` for a `range`) still costs what the first column says. A host for such a store needs 8 GiB. The mix matters
-more than the count: a node takes the daemon about 7.5 KiB and an edge about
-4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
+`symbol_at` with `tx_as_of` makes the daemon rebuild every commit. It can need
+more memory than such a host has, so keep it off a large history store. A host
+for such a store needs 8 GiB. The mix matters more than the count: a node takes
+the daemon about 7.5 KiB and an edge about 4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
 after the start. With the whole records that is an estimated peak of 7.5 GiB,
 which leaves an 8 GiB host little room.
 
@@ -250,6 +250,13 @@ processes together:
 | `blast_radius` of a file with few callers | 5.8 s, 6,108 MB | 0.4 s, 4,863 MB |
 | Of a file with 400,000 call edges in reach | 37.1 s, 6,195 MB | 13.7 s, 6,056 MB |
 | Four files at once | 28.1 s, 6,727 MB | 29.0 s, 6,167 MB |
+| `inspect_store` | 22.4 s, 6,416 MB | 11.7 s, 4,654 MB |
+| `inspect_store` again, with no write between | 8.1 s, 6,412 MB | 0.1 s, 4,558 MB |
+| `symbol_at` a commit or an instant | 18.6 s, 6,494 MB | 0.2 s, 4,562 MB |
+| `hot_paths`, on a store without spans | 17.4 s, 7,347 MB | 0.1 s, 4,562 MB |
+| `blast_radius` of a small range | 38.0 s, 8,131 MB | 30.8 s, 5,875 MB |
+| Of a wide range | 74.3 s, 9,437 MB | 73.6 s, 7,600 MB |
+| Held by `eg serve` after those calls | 1,761 MB | 41 MB |
 
 A read of more than 50,000 records waits for the one before it, so the peaks do
 not add up. A call that waits past 60 seconds answers `query_timeout`.

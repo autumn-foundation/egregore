@@ -568,6 +568,27 @@ impl EgregoreMcpServer {
         params: &Value,
         over_records: impl FnOnce(&[GraphRecord]) -> Value,
     ) -> String {
+        Self::answer_or(data_dir, repo_path, verb, params, || {
+            match self.read_records(data_dir) {
+                Ok(records) => {
+                    let mut payload = over_records(&records);
+                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
+                    payload
+                }
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// [`Self::answer`], with the whole answer of an older daemon from
+    /// `without_verb`, its freshness stamp included.
+    fn answer_or(
+        data_dir: &Path,
+        repo_path: &Path,
+        verb: &str,
+        params: &Value,
+        without_verb: impl FnOnce() -> Value,
+    ) -> String {
         let answered = DaemonClient::from_data_dir(data_dir)
             .and_then(|client| client.tool_answer(verb, params));
         let payload = match answered {
@@ -582,47 +603,33 @@ impl EgregoreMcpServer {
                 );
                 payload
             }
-            Err(error) if lacks_verb(&error) => match self.read_records(data_dir) {
-                Ok(records) => {
-                    let mut payload = over_records(&records);
-                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
-                    payload
-                }
-                Err(error) => error,
-            },
+            Err(error) if lacks_verb(&error) => without_verb(),
             Err(error) => daemon_query_error(&error),
         };
         serde_json::to_string(&payload).unwrap_or_default()
     }
 
-    /// The records that a `symbol_at` call reads. A commit or an instant
-    /// needs the versions of the symbol then, so it takes a read of its own
-    /// that is not kept.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of the daemon read.
-    fn symbol_at_records(
-        &self,
-        client: &DaemonClient,
-        symbol_name: &str,
-        selector: SymbolAtSelector<'_>,
-    ) -> anyhow::Result<Arc<Vec<GraphRecord>>> {
-        let commits = match selector {
-            SymbolAtSelector::Commit(prefix) => {
-                Some(CommitFilter::Pinned(vec![prefix.to_ascii_lowercase()]))
-            }
-            // The tool itself reports an instant that does not parse.
-            SymbolAtSelector::AsOf(instant) => {
-                crate::history_delta::unix_seconds(instant).map(CommitFilter::AsOf)
-            }
-            SymbolAtSelector::TxAsOf { .. } => None,
-        };
-        let Some(commits) = commits else {
-            return self.current_records(client);
-        };
-        let (stored, _unknown, _ts) = client.get_all_records()?;
-        Ok(Arc::new(symbol_view(stored, symbol_name, commits)))
+    /// `payload` with the freshness stamp of the store.
+    fn stamped(&self, data_dir: &Path, repo_path: &Path, mut payload: Value) -> String {
+        let basis = DaemonClient::from_data_dir(data_dir)
+            .and_then(|client| client.tool_answer("freshness_basis", &json!({})));
+        match basis {
+            Ok(basis) => stamp_freshness_of_files(
+                &mut payload,
+                &basis.repositories,
+                &basis.cited_files,
+                repo_path,
+                data_dir,
+            ),
+            Err(error) if lacks_verb(&error) => match self.read_records(data_dir) {
+                Ok(records) => {
+                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
+                }
+                Err(error) => payload = error,
+            },
+            Err(error) => payload = daemon_query_error(&error),
+        }
+        serde_json::to_string(&payload).unwrap_or_default()
     }
 
     /// Answers a call of the explorer, which reads a few fields of each
@@ -990,8 +997,9 @@ impl EgregoreMcpServer {
     pub fn inspect_store(&self, Parameters(args): Parameters<InspectStoreArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let payload = run_inspect_store(&data_dir, &repo_path);
-        serde_json::to_string(&payload).unwrap_or_default()
+        Self::answer_or(&data_dir, &repo_path, "inspect_store", &json!({}), || {
+            run_inspect_store(&data_dir, &repo_path)
+        })
     }
 
     /// Returns evidence-backed context for a named code symbol, trust-separated
@@ -1419,50 +1427,53 @@ impl EgregoreMcpServer {
         };
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(client) => client,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
+        let name = args.symbol_name.as_str();
+        let candidate = args.candidate.as_deref();
+        // The daemon gets the selector as resolved: a blank one is absent.
+        let (tx_as_of, valid_time) = match selector {
+            SymbolAtSelector::TxAsOf {
+                tx_as_of,
+                valid_time,
+            } => (tx_as_of, valid_time),
+            SymbolAtSelector::Commit(at) | SymbolAtSelector::AsOf(at) => {
+                let mut params = json!({ "name": name, "candidate": candidate });
+                let key = match selector {
+                    SymbolAtSelector::Commit(_) => "commit",
+                    _ => "instant",
+                };
+                params[key] = json!(at);
+                return Self::answer_or(&data_dir, &repo_path, "symbol_at", &params, || {
+                    match DaemonClient::from_data_dir(&data_dir)
+                        .and_then(|client| client.get_all_records())
+                    {
+                        Ok((stored, _unknown, _ts)) => {
+                            let (mut payload, records) =
+                                tool_symbol_at_from_stored(stored, name, selector, candidate);
+                            stamp_freshness_on_payload(
+                                &mut payload,
+                                &records,
+                                &repo_path,
+                                Some(&data_dir),
+                            );
+                            payload
+                        }
+                        Err(error) => daemon_error(&error.to_string()),
+                    }
+                });
             }
         };
         // The transaction-time view needs superseded versions the daemon's
         // `get_records` collapses away, so it runs on the daemon's own
         // `symbol_by_name` + `as_of.transaction_time` verb (the lane behind
         // `eg query symbol --tx-as-of --daemon`).
-        let tx_payload = match selector {
-            SymbolAtSelector::TxAsOf {
-                tx_as_of,
-                valid_time,
-            } => Some(symbol_at_tx_via_daemon(
-                &client,
-                &args.symbol_name,
-                tx_as_of,
-                valid_time,
-                args.candidate.as_deref(),
-            )),
-            SymbolAtSelector::Commit(_) | SymbolAtSelector::AsOf(_) => None,
+        let payload = match DaemonClient::from_data_dir(&data_dir) {
+            Ok(client) => symbol_at_tx_via_daemon(&client, name, tx_as_of, valid_time, candidate),
+            Err(error) => daemon_error(&error.to_string()),
         };
-        if let Some(payload) = tx_payload.as_ref()
-            && payload.get("ok") != Some(&Value::Bool(true))
-        {
-            return serde_json::to_string(payload).unwrap_or_default();
+        if payload.get("ok") != Some(&Value::Bool(true)) {
+            return serde_json::to_string(&payload).unwrap_or_default();
         }
-        let records = match self.symbol_at_records(&client, &args.symbol_name, selector) {
-            Ok(records) => records,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let mut payload = tx_payload.unwrap_or_else(|| {
-            tool_symbol_at_from_records(
-                &records,
-                &args.symbol_name,
-                selector,
-                args.candidate.as_deref(),
-            )
-        });
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        self.stamped(&data_dir, &repo_path, payload)
     }
 
     /// Returns the blast radius of a change to a code handle or commit range
@@ -1500,33 +1511,33 @@ impl EgregoreMcpServer {
                 )
             });
         }
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
+        let over = |records: &[GraphRecord]| {
+            let repo = args.repo.as_deref();
+            tool_blast_radius_from_records(records, handle, range, args.depth, repo)
         };
         // A call with both arguments or neither, or a malformed range,
         // is answered without a read.
-        let records = match range
+        let Some((base, head)) = range
             .filter(|_| handle.is_none())
             .and_then(crate::cli::blast_radius::parse_range)
-        {
-            Some((base, head)) => match range_records(&client, base, head) {
-                Ok(records) => records,
-                Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
-            },
-            None => Vec::new(),
+        else {
+            return serde_json::to_string(&over(&[])).unwrap_or_default();
         };
-        let mut payload = tool_blast_radius_from_records(
-            &records,
-            handle,
-            range,
-            args.depth,
-            args.repo.as_deref(),
-        );
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        let params = json!({ "range": range, "depth": args.depth, "repo": args.repo });
+        Self::answer_or(&data_dir, &repo_path, "blast_radius", &params, || {
+            let records = DaemonClient::from_data_dir(&data_dir)
+                .and_then(|client| client.get_all_records())
+                .map_err(|error| daemon_error(&error.to_string()))
+                .and_then(|(stored, _unknown, _ts)| range_records(stored, base, head));
+            match records {
+                Ok(records) => {
+                    let mut payload = over(&records);
+                    stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
+                    payload
+                }
+                Err(error) => error,
+            }
+        })
     }
 
     /// Lists the live nodes of the store that match a text, a kind, a
@@ -1633,15 +1644,13 @@ impl EgregoreMcpServer {
     pub fn hot_paths(&self, Parameters(args): Parameters<HotPathsArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let records = match self.read_records(&data_dir) {
-            Ok(records) => records,
-            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
-        };
-        let mut payload = tool_hot_paths_from_records(&records, &args);
-        if payload.get("ok") == Some(&Value::Bool(true)) {
-            stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        }
-        serde_json::to_string(&payload).unwrap_or_default()
+        self.answer(
+            &data_dir,
+            &repo_path,
+            "hot_paths",
+            &hot_paths_params(&args),
+            |records| tool_hot_paths_from_records(records, &args),
+        )
     }
 
     /// Records a live-authored failure into the `agent_memory` domain
@@ -1788,10 +1797,11 @@ impl ServerHandler for EgregoreMcpServer {
 ///
 /// Returns the `daemon_not_running`, `daemon_stale` or
 /// `history_read_over_budget` envelope.
-fn range_records(client: &DaemonClient, base: &str, head: &str) -> Result<Vec<GraphRecord>, Value> {
-    let (stored, _unknown, _ts) = client
-        .get_all_records()
-        .map_err(|error| daemon_error(&error.to_string()))?;
+pub(crate) fn range_records(
+    stored: Vec<GraphRecord>,
+    base: &str,
+    head: &str,
+) -> Result<Vec<GraphRecord>, Value> {
     let budget = crate::cli::history_window::DEFAULT_HISTORY_BUDGET;
     range_view(stored, base, head, budget).map_err(|emitted| {
         json!({
@@ -1937,44 +1947,51 @@ pub fn tool_inspect_store_from_records(
     unknown_versions: &[UnknownSchemaVersion],
     snapshot_timestamp: &str,
 ) -> Value {
-    let mut total = 0_usize;
-    let mut nodes = 0_usize;
-    let mut edges = 0_usize;
-    let mut tombstones = 0_usize;
-    let mut diagnostics = 0_usize;
-    let mut schema_versions: BTreeMap<String, usize> = BTreeMap::new();
-    let mut unknown_schema_map: BTreeMap<String, usize> = BTreeMap::new();
-    let mut domain_counts: BTreeMap<&'static str, BTreeMap<String, usize>> = BTreeMap::new();
-    let mut repositories: Vec<Value> = Vec::new();
+    let mut summary = StoreSummary::default();
+    for record in records {
+        summary.add(record);
+    }
+    summary.finish(unknown_versions, snapshot_timestamp)
+}
 
-    for uv in unknown_versions {
-        total += 1;
-        let key = format!(
-            "{}:{}:{}",
-            uv.version.domain, uv.version.kind, uv.version.version
-        );
-        *unknown_schema_map.entry(key).or_default() += 1;
+/// The counts of [`tool_inspect_store_from_records`], taken one record at a
+/// time, so the reader of a large store holds none of them.
+#[derive(Debug, Default)]
+pub(crate) struct StoreSummary {
+    total: usize,
+    nodes: usize,
+    edges: usize,
+    tombstones: usize,
+    diagnostics: usize,
+    schema_versions: BTreeMap<String, usize>,
+    unknown_schema_versions: BTreeMap<String, usize>,
+    domain_counts: BTreeMap<&'static str, BTreeMap<String, usize>>,
+    repositories: Vec<Value>,
+}
+
+impl StoreSummary {
+    fn add_unknown(&mut self, unknown: &UnknownSchemaVersion) {
+        self.total += 1;
+        let version = &unknown.version;
+        let key = format!("{}:{}:{}", version.domain, version.kind, version.version);
+        *self.unknown_schema_versions.entry(key).or_default() += 1;
     }
 
-    for record in records {
-        total += 1;
-
-        if let Err(uv) = validate_record_version(record) {
-            let key = format!(
-                "{}:{}:{}",
-                uv.version.domain, uv.version.kind, uv.version.version
-            );
-            *unknown_schema_map.entry(key).or_default() += 1;
-            continue;
+    pub(crate) fn add(&mut self, record: &GraphRecord) {
+        if let Err(unknown) = validate_record_version(record) {
+            self.add_unknown(&unknown);
+            return;
         }
+        self.total += 1;
 
         let rv = record_version(record);
         let sv_key = format!("{}:{}:{}", rv.domain, rv.kind, rv.version);
-        *schema_versions.entry(sv_key.clone()).or_default() += 1;
+        *self.schema_versions.entry(sv_key).or_default() += 1;
 
         let category = domain_category(&rv.domain);
         let kind_key = format!("{} v{}", rv.kind, rv.version);
-        *domain_counts
+        *self
+            .domain_counts
             .entry(category)
             .or_default()
             .entry(kind_key)
@@ -1987,9 +2004,9 @@ pub fn tool_inspect_store_from_records(
                 repository_identity,
                 ..
             } => {
-                nodes += 1;
+                self.nodes += 1;
                 if *kind == NodeKind::Diagnostic {
-                    diagnostics += 1;
+                    self.diagnostics += 1;
                 }
                 if *kind == NodeKind::Repository {
                     let identity_summary = repository_identity.as_deref().map_or_else(
@@ -2011,36 +2028,41 @@ pub fn tool_inspect_store_from_records(
                             format!("{source_str}: {canonical}")
                         },
                     );
-                    repositories.push(json!({ "id": id, "identity_summary": identity_summary }));
+                    self.repositories
+                        .push(json!({ "id": id, "identity_summary": identity_summary }));
                 }
             }
-            GraphRecord::Edge { .. } => edges += 1,
-            GraphRecord::Tombstone { .. } => tombstones += 1,
+            GraphRecord::Edge { .. } => self.edges += 1,
+            GraphRecord::Tombstone { .. } => self.tombstones += 1,
         }
     }
 
-    let mut domain_counts_val = serde_json::Map::new();
-    for (category, counts) in &domain_counts {
-        let mut cat_map = serde_json::Map::new();
-        for (kind_key, count) in counts {
-            cat_map.insert(kind_key.clone(), json!(*count));
+    /// The payload, with the records of `unknown_versions` counted too.
+    pub(crate) fn finish(
+        mut self,
+        unknown_versions: &[UnknownSchemaVersion],
+        snapshot_timestamp: &str,
+    ) -> Value {
+        for unknown in unknown_versions {
+            self.add_unknown(unknown);
         }
-        domain_counts_val.insert((*category).to_owned(), Value::Object(cat_map));
+        // The store gives its nodes in no fixed order.
+        self.repositories
+            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        json!({
+            "ok": true,
+            "snapshot_timestamp": snapshot_timestamp,
+            "records": self.total,
+            "nodes": self.nodes,
+            "edges": self.edges,
+            "tombstones": self.tombstones,
+            "diagnostics": self.diagnostics,
+            "domain_counts": self.domain_counts,
+            "schema_versions": self.schema_versions,
+            "unknown_schema_versions": self.unknown_schema_versions,
+            "repositories": self.repositories,
+        })
     }
-
-    json!({
-        "ok": true,
-        "snapshot_timestamp": snapshot_timestamp,
-        "records": total,
-        "nodes": nodes,
-        "edges": edges,
-        "tombstones": tombstones,
-        "diagnostics": diagnostics,
-        "domain_counts": Value::Object(domain_counts_val),
-        "schema_versions": schema_versions,
-        "unknown_schema_versions": unknown_schema_map,
-        "repositories": repositories,
-    })
 }
 
 /// Builds an evidence-backed symbol context for a record slice.
@@ -2775,6 +2797,33 @@ pub fn tool_symbol_at_from_records(
         "selector": { "kind": kind, "value": value },
         "symbol": row,
     })
+}
+
+/// [`tool_symbol_at_from_records`] over a store as it is stored, for a commit
+/// or an instant: the versions of the symbol at those commits are rebuilt
+/// first. Also returns the records of the view.
+pub(crate) fn tool_symbol_at_from_stored(
+    stored: Vec<GraphRecord>,
+    symbol_name: &str,
+    selector: SymbolAtSelector<'_>,
+    candidate: Option<&str>,
+) -> (Value, Vec<GraphRecord>) {
+    let commits = match selector {
+        SymbolAtSelector::Commit(prefix) => {
+            Some(CommitFilter::Pinned(vec![prefix.to_ascii_lowercase()]))
+        }
+        // The tool itself reports an instant that does not parse.
+        SymbolAtSelector::AsOf(instant) => {
+            crate::history_delta::unix_seconds(instant).map(CommitFilter::AsOf)
+        }
+        SymbolAtSelector::TxAsOf { .. } => None,
+    };
+    let records = match commits {
+        Some(commits) => symbol_view(stored, symbol_name, commits),
+        None => current_view(stored),
+    };
+    let payload = tool_symbol_at_from_records(&records, symbol_name, selector, candidate);
+    (payload, records)
 }
 
 /// The `symbol_at` transaction-time view over a record slice: the store as
@@ -3826,6 +3875,18 @@ pub fn tool_hot_paths_from_records(records: &[GraphRecord], args: &HotPathsArgs)
     }
 }
 
+/// The parameters of the `hot_paths` verb of the daemon.
+fn hot_paths_params(args: &HotPathsArgs) -> Value {
+    json!({
+        "repo": args.repo,
+        "under": args.under,
+        "hours": args.hours,
+        "sort": args.sort,
+        "range": args.range,
+        "limit": args.limit,
+    })
+}
+
 fn hot_paths_error(error: &query::HotPathsError) -> Value {
     let mut detail = serde_json::to_value(error).unwrap_or_else(|_| json!({}));
     if let Value::Object(map) = &mut detail {
@@ -3862,11 +3923,16 @@ fn daemon_error(msg: &str) -> Value {
     })
 }
 
-/// Whether a daemon refused a query because it does not have the verb.
+/// Whether a daemon refused a query because it is an older build, without the
+/// verb or with fewer parameters.
+///
+/// A tool sends each parameter that its verb needs. So a daemon that misses
+/// one does not know what it got: the first build with the `blast_radius` verb
+/// took no `range`, and asks for the `handle`.
 fn lacks_verb(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<DaemonQueryRejection>()
-        .is_some_and(DaemonQueryRejection::is_unknown_verb)
+        .is_some_and(|refusal| refusal.is_unknown_verb() || refusal.code == "missing_field")
 }
 
 /// The error envelope of a daemon query that failed: the daemon's own code
@@ -4276,6 +4342,19 @@ fn domain_category(domain: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_daemon_is_told_from_one_that_refuses() {
+        let lacks = |code: &str, message: &str| {
+            let body = json!({ "error": { "code": code, "message": message } });
+            lacks_verb(&DaemonQueryRejection::from_body(&body.to_string()).into())
+        };
+        assert!(lacks("bad_request", "unknown verb 'symbol_at'"));
+        // A build that takes no `range` misses the `handle`.
+        assert!(lacks("missing_field", "missing field params.handle"));
+        assert!(!lacks("bad_request", "params.range must be BASE..HEAD"));
+        assert!(!lacks("query_timeout", "over the budget"));
+    }
 
     #[test]
     fn a_refusal_of_the_daemon_is_not_a_daemon_that_is_down() {

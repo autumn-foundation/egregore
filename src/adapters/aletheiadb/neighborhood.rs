@@ -61,6 +61,31 @@ pub enum Question<'q> {
     },
     /// Which repositories the store holds, at which commit, with which files.
     Freshness,
+    /// The symbols named `name`, at every commit.
+    SymbolAt {
+        /// The exact name.
+        name: &'q str,
+    },
+    /// The span signatures with their buckets, and the code that they ran.
+    HotPaths,
+    /// The files and symbols that differ between two commits.
+    Changes {
+        /// The older commit, or a prefix of it.
+        base: &'q str,
+        /// The newer commit, or a prefix of it.
+        head: &'q str,
+    },
+    /// What the changes of [`Self::Changes`] reach in `depth` hops.
+    RangeRadius {
+        /// The older commit, or a prefix of it.
+        base: &'q str,
+        /// The newer commit, or a prefix of it.
+        head: &'q str,
+        /// The record IDs that the walk starts from.
+        anchors: &'q [String],
+        /// The hops of the code around them.
+        depth: usize,
+    },
 }
 
 /// What the answer to a [`Question`] reads, before any record is decoded.
@@ -118,20 +143,93 @@ impl EmbeddedAletheiaSink {
                 walk.anchors(handle)?;
             }
             Question::Freshness => {}
+            Question::SymbolAt { name } => {
+                if !walk.every_stamp_has_a_commit()? {
+                    return Ok(Reach(None));
+                }
+                for id in
+                    walk.named(|kind, _, symbol| kind == NodeKind::Symbol && symbol == Some(name))?
+                {
+                    walk.pick(&id)?;
+                }
+            }
+            Question::HotPaths => walk.spans()?,
+            Question::Changes { base, head } => {
+                if !walk.changes(base, head)? {
+                    return Ok(Reach(None));
+                }
+            }
+            Question::RangeRadius {
+                base,
+                head,
+                anchors,
+                depth,
+            } => {
+                if !walk.changes(base, head)? {
+                    return Ok(Reach(None));
+                }
+                walk.other_domains()?;
+                walk.radius_of(anchors.iter().cloned().collect(), depth)?;
+            }
         }
         Ok(Reach(Some(walk.picked)))
     }
 
-    /// The records of `reach`, in the order of
-    /// [`Self::read_all_records_physical`].
+    /// How many records the store has taken: two reads with the same count
+    /// read the same store.
+    #[must_use]
+    pub const fn writes(&self) -> u64 {
+        self.write_seq
+    }
+
+    /// The records of `reach` that a client may see, in the order of
+    /// [`Self::read_all_records_physical`]. As in
+    /// [`Self::visit_current_records`], a record of an evicted repository or
+    /// of an unknown schema version is left out.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot read a node or edge.
     pub fn read_reach(&self, reach: &Reach) -> AdapterResult<Vec<GraphRecord>> {
-        self.read_physical(reach.0.as_ref())
+        self.read_physical(reach.0.as_ref(), true)
     }
 }
+
+/// The code locations that span signatures name.
+#[derive(Default)]
+struct SpanCodes {
+    paths: BTreeSet<String>,
+    names: BTreeSet<String>,
+}
+
+impl SpanCodes {
+    fn add(&mut self, record: &GraphRecord) {
+        let Some(LogPayload::SpanSignature(span)) = record.log_payload() else {
+            return;
+        };
+        match &span.code {
+            Some(SpanCode::Line { path, .. }) => {
+                self.paths.insert(path.clone());
+            }
+            Some(SpanCode::Function { function }) => {
+                let simple = function.rsplit("::").next().unwrap_or(function);
+                self.names.insert(simple.to_owned());
+            }
+            None => {}
+        }
+    }
+}
+
+/// One stored commit, as the delta chains and Git see it.
+struct StoredCommit {
+    /// The commit whose state its delta applies to.
+    base: Option<String>,
+    /// The record IDs that its delta drops.
+    retired: Vec<String>,
+}
+
+/// The most pairs of commits that a range with short prefixes is tried for.
+const MOST_RANGES: usize = 16;
 
 struct Walk<'s> {
     sink: &'s EmbeddedAletheiaSink,
@@ -260,6 +358,127 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// The edges between commits.
+    fn topology(&mut self) -> AdapterResult<()> {
+        for node in self.of_kind(NodeKind::Commit) {
+            if let Some(id) = self.property(node, "codegraph_id")? {
+                for hop in self.hops(&id, &[EdgeLabel::ParentOf], Direction::Out)? {
+                    self.picked.edges.insert(hop.edge);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether each commit that a record is stamped with has a `Commit` node.
+    /// If not, the commits that the store knows show in no partial read.
+    fn every_stamp_has_a_commit(&self) -> AdapterResult<bool> {
+        let mut commits = BTreeSet::new();
+        for node in self.of_kind(NodeKind::Commit) {
+            commits.extend(self.property(node, "git_commit")?);
+        }
+        Ok(self
+            .sink
+            .node_lookup
+            .commit_names()
+            .all(|name| commits.contains(name)))
+    }
+
+    /// The stored commits, by SHA.
+    fn commits(&self) -> AdapterResult<BTreeMap<String, StoredCommit>> {
+        let ids: BTreeSet<String> = self
+            .of_kind(NodeKind::Commit)
+            .into_iter()
+            .filter_map(|node| self.property(node, "codegraph_id").transpose())
+            .collect::<AdapterResult<_>>()?;
+        let mut commits = BTreeMap::new();
+        for id in ids {
+            // The version that a read of the store gives.
+            let Some(node) = self.sink.node_lookup.latest_node(&id) else {
+                continue;
+            };
+            if !self.sink.is_known_node(&id, node)? {
+                continue;
+            }
+            let Some(sha) = self.property(node, "git_commit")? else {
+                continue;
+            };
+            let record = self.sink.read_node_record(&id, node)?;
+            let delta = record.history_delta();
+            commits.insert(
+                sha,
+                StoredCommit {
+                    base: delta.and_then(|delta| delta.base_commit.clone()),
+                    retired: delta.map_or_else(Vec::new, |delta| delta.retired.clone()),
+                },
+            );
+        }
+        Ok(commits)
+    }
+
+    /// Every file and symbol whose state can differ between `base` and `head`.
+    ///
+    /// A delta chain stores a record only at the commits that changed it. So
+    /// the two states differ in what is stored, or retired, on the chain
+    /// between them. A commit outside a chain has its whole state stored.
+    ///
+    /// `false` when the prefixes match too many commits to work that out.
+    fn changes(&mut self, base: &str, head: &str) -> AdapterResult<bool> {
+        self.topology()?;
+        let commits = self.commits()?;
+        let matching = |prefix: &str| -> Vec<&str> {
+            let prefix = prefix.to_lowercase();
+            commits
+                .keys()
+                .filter(|sha| sha.to_lowercase().starts_with(&prefix))
+                .map(String::as_str)
+                .collect()
+        };
+        let (bases, heads) = (matching(base), matching(head));
+        if bases.len() * heads.len() > MOST_RANGES {
+            return Ok(false);
+        }
+        let chain = |sha: &str| -> BTreeSet<String> {
+            let mut chain = BTreeSet::new();
+            let mut next = Some(sha.to_owned());
+            while let Some(sha) = next {
+                next = commits.get(&sha).and_then(|commit| commit.base.clone());
+                if !chain.insert(sha) {
+                    break;
+                }
+            }
+            chain
+        };
+        let mut between: BTreeSet<String> = BTreeSet::new();
+        for base in &bases {
+            let base_chain = chain(base);
+            for head in &heads {
+                between.extend(base_chain.symmetric_difference(&chain(head)).cloned());
+                between.extend([(*base).to_owned(), (*head).to_owned()]);
+            }
+        }
+        let mut ids: BTreeSet<String> = self
+            .sink
+            .node_lookup
+            .ids_at(&between)
+            .map(str::to_owned)
+            .collect();
+        for sha in &between {
+            ids.extend(
+                commits
+                    .get(sha)
+                    .into_iter()
+                    .flat_map(|commit| commit.retired.iter().cloned()),
+            );
+        }
+        for id in ids {
+            if self.is_kind(&id, &[NodeKind::File, NodeKind::Symbol])? {
+                self.pick(&id)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Every record outside the code graph, its edges, and the code that it
     /// names by an edge, by an evidence link or by a span location.
     ///
@@ -273,8 +492,7 @@ impl Walk<'_> {
             .filter(|id| !id.starts_with(CODE_PREFIX))
             .map(str::to_owned)
             .collect();
-        let mut paths = BTreeSet::new();
-        let mut names = BTreeSet::new();
+        let mut span_code = SpanCodes::default();
         for id in others {
             if self.is_kind(&id, &[NodeKind::EmbeddingVector])? {
                 continue;
@@ -282,6 +500,9 @@ impl Walk<'_> {
             self.picked.nodes.insert(id.clone());
             let nodes: Vec<NodeId> = self.sink.node_lookup.nodes_of(&id).collect();
             for node in nodes {
+                if !self.sink.is_known_node(&id, node)? {
+                    continue;
+                }
                 let record = self.sink.read_node_record(&id, node)?;
                 if let GraphRecord::Node { evidence_links, .. } = &record {
                     for link in evidence_links.iter().flatten() {
@@ -292,18 +513,7 @@ impl Walk<'_> {
                         }
                     }
                 }
-                if let Some(LogPayload::SpanSignature(span)) = record.log_payload() {
-                    match &span.code {
-                        Some(SpanCode::Line { path, .. }) => {
-                            paths.insert(path.clone());
-                        }
-                        Some(SpanCode::Function { function }) => {
-                            let simple = function.rsplit("::").next().unwrap_or(function);
-                            names.insert(simple.to_owned());
-                        }
-                        None => {}
-                    }
-                }
+                span_code.add(&record);
             }
             for direction in [Direction::In, Direction::Out] {
                 for hop in self.hops(&id, &EdgeLabel::ALL, direction)? {
@@ -311,12 +521,33 @@ impl Walk<'_> {
                 }
             }
         }
-        if paths.is_empty() && names.is_empty() {
+        self.code_of_spans(&span_code)
+    }
+
+    /// Every span signature and bucket, and the code that the signatures name.
+    fn spans(&mut self) -> AdapterResult<()> {
+        let mut span_code = SpanCodes::default();
+        for kind in [NodeKind::SpanSignature, NodeKind::SpanBucket] {
+            for node in self.of_kind(kind) {
+                let Some(id) = self.property(node, "codegraph_id")? else {
+                    continue;
+                };
+                if kind == NodeKind::SpanSignature && self.sink.is_known_node(&id, node)? {
+                    span_code.add(&self.sink.read_node_record(&id, node)?);
+                }
+                self.picked.nodes.insert(id);
+            }
+        }
+        self.code_of_spans(&span_code)
+    }
+
+    fn code_of_spans(&mut self, code: &SpanCodes) -> AdapterResult<()> {
+        if code.paths.is_empty() && code.names.is_empty() {
             return Ok(());
         }
         for id in self.named(|kind, path, name| {
-            path.is_some_and(|path| paths.contains(path))
-                || (kind == NodeKind::Symbol && name.is_some_and(|name| names.contains(name)))
+            path.is_some_and(|path| code.paths.contains(path))
+                || (kind == NodeKind::Symbol && name.is_some_and(|name| code.names.contains(name)))
         })? {
             self.pick(&id)?;
         }
@@ -389,6 +620,11 @@ impl Walk<'_> {
         if self.sink.node_lookup.contains(handle) {
             found.insert(handle.to_owned());
         }
+        self.radius_of(found, depth)
+    }
+
+    /// The code around the records `found` and all that they contain.
+    fn radius_of(&mut self, mut found: BTreeSet<String>, depth: usize) -> AdapterResult<()> {
         let mut seeds = BTreeSet::new();
         while let Some(id) = found.pop_first() {
             self.pick(&id)?;

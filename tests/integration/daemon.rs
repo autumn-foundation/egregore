@@ -10933,6 +10933,7 @@ fn local_path_repository_identity_rejected_in_shared_store() {
 
 /// Asks the verbs that answer the tools: what they refuse, and that a handle
 /// that names nothing is an answer.
+#[allow(clippy::too_many_lines)]
 fn assert_tool_verbs(metadata: &DaemonMetadata) {
     let ask = |verb: &str, params: &serde_json::Value, as_of: &serde_json::Value| {
         response_json(&http_json(
@@ -10984,13 +10985,55 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
             serde_json::json!({"handle": null}),
             "missing_field",
         ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "x", "range": "a..b"}),
+            "bad_request",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"range": "abc"}),
+            "bad_request",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"commit": "abc"}),
+            "missing_field",
+        ),
+        ("symbol_at", serde_json::json!({"name": "x"}), "bad_request"),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "commit": "abc", "instant": "2026-01-01T00:00:00Z"}),
+            "bad_request",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "commit": " "}),
+            "bad_request",
+        ),
+        (
+            "hot_paths",
+            serde_json::json!({"limit": "x"}),
+            "bad_request",
+        ),
     ] {
         let body = ask(verb, &params, &now);
         assert_eq!(body["error"]["code"], code, "{verb} {params}: {body}");
     }
     let past = serde_json::json!({"valid_time": "2026-01-01T00:00:00Z"});
-    let body = ask("freshness_basis", &serde_json::json!({}), &past);
-    assert_eq!(body["error"]["code"], "not_implemented", "{body}");
+    for (verb, params) in [
+        ("freshness_basis", serde_json::json!({})),
+        ("inspect_store", serde_json::json!({})),
+        ("hot_paths", serde_json::json!({})),
+        ("blast_radius", serde_json::json!({"range": "a..b"})),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "commit": "abc"}),
+        ),
+    ] {
+        let body = ask(verb, &params, &past);
+        assert_eq!(body["error"]["code"], "not_implemented", "{verb}: {body}");
+    }
 
     for (verb, params, code) in [
         (
@@ -11023,6 +11066,17 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
             serde_json::json!({"handle": "no_such_symbol"}),
             "no_match",
         ),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "no_such_symbol", "commit": "abc"}),
+            "no_match",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "instant": "yesterday"}),
+            "invalid_timestamp",
+        ),
+        ("hot_paths", serde_json::json!({}), "no_spans"),
     ] {
         let body = ask(verb, &params, &now);
         assert_eq!(body["ok"], true, "{verb} {params}: {body}");
@@ -11058,6 +11112,19 @@ fn query_verb_conformance() {
         .success();
 
     let metadata = read_metadata(&data_dir);
+    let stored = || {
+        let body = response_json(&http_json(
+            &metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": "vqc-inspect", "agent_id": "verb-test-agent",
+                "verb": "inspect_store", "params": {},
+            }),
+        ));
+        body["result"]["payload"]["records"].clone()
+    };
+    assert_eq!(stored(), 0);
 
     let records = graph_records_json(&graph_path);
     let ingest_res = http_json(
@@ -11078,6 +11145,12 @@ fn query_verb_conformance() {
         ingest_res.starts_with("HTTP/1.1 200"),
         "fixture ingest should succeed, got {ingest_res}"
     );
+    // The kept counts end at a write.
+    let ids: std::collections::BTreeSet<String> = graph_records_json(&graph_path)
+        .iter()
+        .map(|record| record["id"].to_string())
+        .collect();
+    assert_eq!(stored(), ids.len());
 
     // ── (e) unknown verb → bad_request with field: "verb" ─────────────────────
     {
