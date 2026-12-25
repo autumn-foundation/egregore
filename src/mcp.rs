@@ -1429,18 +1429,19 @@ impl EgregoreMcpServer {
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let name = args.symbol_name.as_str();
         let candidate = args.candidate.as_deref();
+        // The daemon gets the selector as resolved: a blank one is absent.
         let (tx_as_of, valid_time) = match selector {
             SymbolAtSelector::TxAsOf {
                 tx_as_of,
                 valid_time,
             } => (tx_as_of, valid_time),
-            SymbolAtSelector::Commit(_) | SymbolAtSelector::AsOf(_) => {
-                let params = json!({
-                    "name": name,
-                    "commit": args.commit,
-                    "instant": args.as_of,
-                    "candidate": candidate,
-                });
+            SymbolAtSelector::Commit(at) | SymbolAtSelector::AsOf(at) => {
+                let mut params = json!({ "name": name, "candidate": candidate });
+                let key = match selector {
+                    SymbolAtSelector::Commit(_) => "commit",
+                    _ => "instant",
+                };
+                params[key] = json!(at);
                 return Self::answer_or(&data_dir, &repo_path, "symbol_at", &params, || {
                     match DaemonClient::from_data_dir(&data_dir)
                         .and_then(|client| client.get_all_records())

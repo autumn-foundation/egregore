@@ -377,9 +377,15 @@ fn symbol_at_finds_a_symbol_at_a_commit_that_did_not_touch_it() {
         (2, "2026-03-03T12:00:00Z"),
         (3, "2026-03-04T12:00:00Z"),
     ] {
+        // A blank selector is absent, and spaces around one do not count.
         for (at, as_of) in [
             (Some(served.commits[commit].clone()), None),
             (None, Some(date.to_owned())),
+            (
+                Some(format!(" {} ", served.commits[commit])),
+                Some(" ".to_owned()),
+            ),
+            (Some(" ".to_owned()), Some(format!(" {date} "))),
         ] {
             let answer: Value = serde_json::from_str(&served.server.symbol_at(tool_args(json!({
                 "symbol_name": "shapes::total",

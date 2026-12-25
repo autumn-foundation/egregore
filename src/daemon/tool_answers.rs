@@ -15,7 +15,7 @@ use super::{
     query_sink_read,
 };
 use crate::{
-    adapters::{AdapterError, Question},
+    adapters::{AdapterError, EmbeddedAletheiaSink, Question},
     cli::{
         CitedFiles,
         blast_radius::{parse_range, range_anchors},
@@ -199,34 +199,51 @@ fn radius_of_range(
 pub(super) fn inspect_store(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
     respond("inspect_store", args, || {
         refuse_as_of(args)?;
-        let failed =
-            |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
         let deadline = Deadline::of_query(args.started, args.budget);
         let kept = state.snapshots.summary(
             deadline,
             || query_sink_read(state, args.started, args.budget),
-            |sink| {
-                let mut summary = mcp::StoreSummary::default();
-                let unknown = sink
-                    .visit_current_records(|record| {
-                        summary.add(&record);
-                        Ok(())
-                    })
-                    .map_err(failed)?;
-                let basis = sink
-                    .reach(Question::Freshness)
-                    .and_then(|reach| sink.read_reach(&reach))
-                    .map_err(failed)?;
-                Ok(tool_answer(
-                    summary.finish(&unknown, ""),
-                    current_view(basis),
-                ))
-            },
+            |sink| count_records(sink, args.started, args.budget),
         )?;
+        check_query_budget(args.started, args.budget)?;
         let mut answer = ToolAnswer::clone(&kept);
         answer.payload["snapshot_timestamp"] = json!(chrono::Utc::now().to_rfc3339());
         Ok(answer)
     })
+}
+
+/// The counts of `sink`. Stops at the budget of a query that began at
+/// `started`, so that a write does not wait for an answer that nobody gets.
+fn count_records(
+    sink: &EmbeddedAletheiaSink,
+    started: Instant,
+    budget: Option<Duration>,
+) -> Result<ToolAnswer, ApiError> {
+    let failed =
+        |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
+    let mut summary = mcp::StoreSummary::default();
+    let unknown = sink
+        .visit_current_records(|record| {
+            check_query_budget(started, budget).map_err(|late| AdapterError::Rejected {
+                record_id: record.id().to_owned(),
+                message: late.message,
+            })?;
+            summary.add(&record);
+            Ok(())
+        })
+        .map_err(|error| {
+            check_query_budget(started, budget)
+                .err()
+                .unwrap_or_else(|| failed(error))
+        })?;
+    let basis = sink
+        .reach(Question::Freshness)
+        .and_then(|reach| sink.read_reach(&reach))
+        .map_err(failed)?;
+    Ok(tool_answer(
+        summary.finish(&unknown, ""),
+        current_view(basis),
+    ))
 }
 
 /// The symbol `name` at a `commit` or at an `instant`.
@@ -450,6 +467,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::adapters::ingest_records;
 
     #[test]
     fn one_holder_has_the_turn_and_the_next_gets_it_after() {
@@ -482,5 +500,25 @@ mod tests {
         );
         drop(held);
         assert!(turn.try_take().is_some());
+    }
+
+    #[test]
+    fn a_count_ends_at_the_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut sink = EmbeddedAletheiaSink::open_unleased(dir.path()).expect("the store opens");
+        let file: GraphRecord = serde_json::from_value(json!({
+            "record_type": "node", "id": "codegraph:v1:a", "kind": "File",
+            "schema_version": 1, "summary": "a file", "repo_relative_path": "src/a.rs",
+        }))
+        .expect("a record");
+        assert_eq!(ingest_records(&[file], &mut sink).failed, 0);
+
+        let counted = count_records(&sink, Instant::now(), Some(Duration::from_mins(1)));
+        assert_eq!(counted.expect("in the budget").payload["records"], 1);
+        let late = count_records(&sink, Instant::now(), Some(Duration::ZERO));
+        assert_eq!(
+            late.err().map(|error| error.code),
+            Some(ErrorCode::QueryTimeout)
+        );
     }
 }
