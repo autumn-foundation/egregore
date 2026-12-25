@@ -146,14 +146,25 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let mut builder = tempfile::Builder::new();
     builder.prefix(".egregore-");
-    // The mode of an ordinary new file (the umask applies), not the private
-    // mode of a temporary file.
+    // The mode of the regular file it replaces, or of an ordinary new file (the
+    // umask applies), not the private mode of a temporary file.
+    #[cfg(unix)]
+    let kept = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|found| found.permissions());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let mode = kept.as_ref().map_or(0o666, |kept| kept.mode() & 0o777);
+        builder.permissions(std::fs::Permissions::from_mode(mode));
     }
     let mut staged = builder.tempfile_in(parent)?;
+    // The umask can only have narrowed the kept mode, so no content was exposed.
+    #[cfg(unix)]
+    if let Some(kept) = kept {
+        staged.as_file().set_permissions(kept)?;
+    }
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
     staged.persist(path)?;

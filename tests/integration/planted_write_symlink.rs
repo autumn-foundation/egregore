@@ -184,6 +184,21 @@ mod replace_file {
         assert_eq!(mode(&ordinary), mode(&replaced));
     }
 
+    /// The operator made the file private, so its replacement is private too.
+    #[test]
+    fn an_existing_file_keeps_its_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        for wanted in [0o600, 0o666] {
+            std::fs::write(&path, "old").expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(wanted))
+                .expect("chmod");
+            replace_file(&path, b"new").expect("replace");
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, wanted);
+        }
+    }
+
     #[test]
     fn it_fails_on_a_directory_and_leaves_no_staging_file() {
         let dir = tempfile::tempdir().expect("tempdir");
