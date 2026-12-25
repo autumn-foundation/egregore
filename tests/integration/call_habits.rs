@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use aletheia_egregore::{
-    GraphRecord,
+    CallResolution, EdgeLabel, GraphRecord,
     query::{
         CALL_HABITS_DISCLAIMER, CallHabitsError, CallHabitsOptions, CallHabitsReport,
         ExplainedBreaks, RepositoryIndex, call_habits,
@@ -144,9 +144,75 @@ fn another_way_to_the_companion_explains_the_break() {
         named,
         covered_by_callers,
     };
-    assert_eq!(explained(delegated), expect(1, 0, 0));
+    // `ready` checks without opening: the mirror habit's break, and its one
+    // caller opens.
+    assert_eq!(explained(delegated), expect(1, 0, 1));
     assert_eq!(explained(by_value), expect(0, 1, 0));
-    assert_eq!(explained(covered), expect(0, 0, 1));
+    // `entry` checks, and leaves the opening to `odd`.
+    assert_eq!(explained(covered), expect(1, 0, 1));
+}
+
+/// Six keepers, then the last one's call to `check_store` gets `resolution`
+/// and its stored body is dropped, so only the edge can speak for it.
+fn with_weakened_call(resolution: CallResolution) -> Vec<GraphRecord> {
+    let dir = with_odd(
+        "use crate::store::{check_store, open_store};\npub fn odd() { check_store(); open_store(); }\n",
+    );
+    let mut records = scan(&dir);
+    let id_of = |name: &str| {
+        records
+            .iter()
+            .find_map(|record| match record {
+                GraphRecord::Node {
+                    id, name: Some(n), ..
+                } if n == name => Some(id.clone()),
+                _ => None,
+            })
+            .expect("symbol")
+    };
+    let (odd, check) = (id_of("odd::odd"), id_of("store::check_store"));
+    let mut weakened = 0;
+    for record in &mut records {
+        match record {
+            GraphRecord::Edge {
+                label: EdgeLabel::Calls,
+                source,
+                target,
+                resolution: edge_resolution,
+                ..
+            } if *source == odd && *target == check => {
+                *edge_resolution = Some(resolution);
+                weakened += 1;
+            }
+            GraphRecord::Node { id, summary, .. } if *id == odd => {
+                "no body".clone_into(summary);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(weakened, 1);
+    records
+}
+
+#[test]
+fn an_ambiguous_call_explains_a_break_and_never_keeps_a_habit() {
+    match ask(
+        &with_weakened_call(CallResolution::Ambiguous),
+        &CallHabitsOptions::default(),
+    ) {
+        Err(CallHabitsError::NoBrokenHabits { explained, .. }) => assert_eq!(explained.named, 1),
+        other => panic!("{other:?}"),
+    }
+    let report = ask(
+        &with_weakened_call(CallResolution::Unresolved),
+        &CallHabitsOptions::default(),
+    )
+    .expect("answer");
+    assert_eq!(
+        rows(&report),
+        ["odd::odd !store::check_store via store::open_store 5/6"]
+    );
+    assert!(!report.rows[0].body_read);
 }
 
 #[test]
@@ -170,8 +236,12 @@ fn the_companion_is_never_told_to_call_itself() {
         ),
         ("src/peers.rs", &peers(5)),
     ]);
-    let error = ask(&scan(&dir), &CallHabitsOptions::default()).expect_err("nothing broken");
-    assert_eq!(error.code(), "no_broken_habits");
+    match ask(&scan(&dir), &CallHabitsOptions::default()) {
+        Err(CallHabitsError::NoBrokenHabits { explained, .. }) => {
+            assert_eq!(explained, ExplainedBreaks::default());
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -259,6 +329,19 @@ fn stronger_habits_come_first_and_the_limit_cuts_the_tail() {
     .expect("answer");
     assert_eq!(rows(&cut), expected[..1]);
     assert_eq!((cut.total_row_count, cut.truncated), (2, true));
+
+    let mixed = "use crate::store::{check_store, open_store};\npub fn odd() { open_store(); }\npub fn near() { check_store(); open_store(); }\n";
+    let report = ask(&scan(&with_odd(mixed)), &CallHabitsOptions::default()).expect("answer");
+    let examples: Vec<&str> = report.rows[0]
+        .keeper_examples
+        .iter()
+        .map(|keeper| keeper.symbol_name.as_str())
+        .collect();
+    assert_eq!(
+        examples,
+        ["odd::near", "peers::peer_0", "peers::peer_1"],
+        "same file first"
+    );
 
     // --under narrows the rows, never what the habits are learned from.
     let scoped = ask(
@@ -390,4 +473,56 @@ fn typed_absences_and_the_binary() {
         "{text}"
     );
     assert_eq!(run(&["--format", "text"]).1, text, "byte-identical");
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn history_is_read_at_head_only() {
+    // Six keepers at first. Then `odd` drops the check and a seventh keeper,
+    // `gone`, is deleted: neither old call nor deleted caller may count.
+    let dir = with_odd(
+        "use crate::store::{check_store, open_store};\npub fn odd() { check_store(); open_store(); }\npub fn gone() { check_store(); open_store(); }\n",
+    );
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "nova@example.invalid"]);
+    git(root, &["config", "user.name", "Nova"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "all check"]);
+    std::fs::write(
+        root.join("src/odd.rs"),
+        "use crate::store::open_store;\npub fn odd() { open_store(); }\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "odd stops checking"]);
+    let out = tempfile::tempdir().expect("tempdir");
+    let history = out.path().join("history.jsonl");
+    Command::cargo_bin("eg")
+        .unwrap()
+        .arg("scan-history")
+        .arg(root)
+        .arg("--out")
+        .arg(&history)
+        .assert()
+        .success();
+    let raw = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("record"))
+        .collect();
+    let records = aletheia_egregore::history_delta::materialize_in_file_order(raw);
+    let report = ask(&records, &CallHabitsOptions::default()).expect("answer");
+    assert_eq!(
+        rows(&report),
+        ["odd::odd !store::check_store via store::open_store 5/6"]
+    );
 }

@@ -86,6 +86,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub fn order(s: std::collections::HashSet<u8>) -> Vec<u8> { s.into_iter().collect() }\n\
          pub fn open() {}\npub fn check() {}\n\
          pub fn a() { open(); check(); }\npub fn b() { open(); check(); }\n\
+         pub fn d() { open(); check(); }\npub fn e() { open(); check(); }\n\
          pub fn c() { open(); }\n\
          #[test]\nfn ticks() { std::time::Instant::now(); }\n",
     )
@@ -107,6 +108,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub fn order(s: std::collections::HashSet<u8>) -> Vec<u8> { s.into_iter().collect() }\n\
          pub fn open() {}\npub fn check() {}\n\
          pub fn a() { open(); check(); }\npub fn b() { open(); check(); }\n\
+         pub fn d() { open(); check(); }\npub fn e() { open(); check(); }\n\
          pub fn c() { open(); }\n\
          #[test]\nfn ticks() { std::time::Instant::now(); }\n\
          pub fn added() {}\n",
@@ -213,15 +215,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["debt-markers", "--graph", graph_s],
         vec!["unsafe-sites", "--graph", graph_s],
         vec!["effects", "--graph", graph_s],
-        vec![
-            "call-habits",
-            "--min-support",
-            "2",
-            "--min-confidence",
-            "60",
-            "--graph",
-            graph_s,
-        ],
+        vec!["call-habits", "--min-support=2", "--graph", graph_s],
         vec!["hash-order", "--graph", graph_s],
         vec!["test-hazards", "--graph", graph_s],
         vec!["unwrap-expect", "--graph", graph_s],

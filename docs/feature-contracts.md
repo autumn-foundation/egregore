@@ -2487,6 +2487,22 @@ line breaks. `--from` keeps what one function reaches over resolved `CALLS`, wit
 arguments, `{:?}` and serialization of a map, and types nothing states are out of scope. See
 `docs/cli/hash-order.md`.
 
+### `eg query call-habits`
+
+`eg query call-habits` lists production functions that skip a call their peers make. A habit is an
+(anchor, companion) pair: at least `--min-support` (5) callers of the anchor, and at least
+`--min-confidence` (80) percent of them, also call the companion; an anchor that calls the companion
+itself makes none. Only `resolved` and unlabelled `CALLS` between non-test functions count. A break is
+counted in `explained`, never listed, when a callee makes the call (`delegated`), the body names the
+companion or holds an ambiguous call to it (`named`), or every known production caller makes the call
+(`covered_by_callers`). One row per (function, missing companion) under its strongest habit, ranked by
+`(keeper_count + 1) / (caller_count + 2)` compared exactly in integers, then path, position, name and
+record ID. `--under` narrows rows, never what habits are learned from. HEAD-anchored over history
+(head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / bad `--repo`; 2 `no_functions` /
+`scope_not_found` / `no_habits` / `no_broken_habits`. Leads, never proof (`disclaimer`): unresolved and
+external calls, and the order, arguments and conditions of calls, are out of scope. See
+`docs/cli/call-habits.md`.
+
 ### `eg query advisories`
 
 `eg query advisories` joins the locked versions of directly-declared Cargo dependencies

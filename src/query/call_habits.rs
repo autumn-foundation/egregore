@@ -242,15 +242,547 @@ impl CallHabitsError {
     }
 }
 
+/// A production function, read from its `Symbol`.
+struct Function<'a> {
+    name: &'a str,
+    path: &'a str,
+    span: Option<SourceSpan>,
+    body: Option<&'a str>,
+}
+
+impl<'a> Function<'a> {
+    fn read(record: &'a GraphRecord) -> Option<Self> {
+        let GraphRecord::Node {
+            kind: NodeKind::Symbol,
+            symbol_kind: Some(symbol_kind),
+            name: Some(name),
+            repo_relative_path: Some(path),
+            span,
+            summary,
+            ..
+        } = record
+        else {
+            return None;
+        };
+        (matches!(symbol_kind.as_str(), "function" | "method") && !is_test_symbol(record)).then(
+            || Self {
+                name,
+                path,
+                span: *span,
+                body: stored_body(summary),
+            },
+        )
+    }
+
+    fn cite(&self, id: &str) -> CallHabitFunction {
+        CallHabitFunction {
+            record_id: id.to_owned(),
+            symbol_name: self.name.to_owned(),
+            repo_relative_path: self.path.to_owned(),
+            span: self.span,
+        }
+    }
+
+    fn leaf(&self) -> &'a str {
+        self.name.rsplit("::").next().unwrap_or(self.name)
+    }
+
+    /// Whether the body holds the companion's last name segment as a word.
+    /// The stored body starts with the function's own signature, so its own
+    /// name does not count once.
+    fn names(&self, companion: &Self) -> bool {
+        let word = companion.leaf();
+        let own = usize::from(self.leaf() == word);
+        self.body.is_some_and(|body| {
+            body.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|found| *found == word)
+                .count()
+                > own
+        })
+    }
+}
+
+type Functions<'a> = BTreeMap<&'a str, Function<'a>>;
+
+/// Proven calls between functions: caller -> callee -> smallest edge ID.
+type Calls<'a> = BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>;
+
+/// Callers of each function.
+type Callers<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+/// The current calls between `functions`, proven and possible. A function
+/// that calls itself says nothing about a habit.
+fn read_calls<'a>(
+    records: &'a [GraphRecord],
+    graph: &ReachGraph<'a, '_>,
+    functions: &Functions<'a>,
+) -> (Calls<'a>, BTreeSet<(&'a str, &'a str)>) {
+    let mut calls: Calls<'a> = BTreeMap::new();
+    let mut possible = BTreeSet::new();
+    for (position, record) in records.iter().enumerate() {
+        let GraphRecord::Edge {
+            id,
+            label: EdgeLabel::Calls,
+            source,
+            target,
+            resolution,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let (id, source, target) = (id.as_str(), source.as_str(), target.as_str());
+        let proven = resolution_counts(*resolution);
+        if source == target
+            || !(proven || *resolution == Some(CallResolution::Ambiguous))
+            || !functions.contains_key(source)
+            || !functions.contains_key(target)
+            || !graph.current_edge(record, position)
+        {
+            continue;
+        }
+        if proven {
+            calls
+                .entry(source)
+                .or_default()
+                .entry(target)
+                .and_modify(|edge| *edge = id.min(edge))
+                .or_insert(id);
+        } else {
+            possible.insert((source, target));
+        }
+    }
+    (calls, possible)
+}
+
+fn read_callers<'a>(calls: &Calls<'a>) -> Callers<'a> {
+    let mut callers: Callers<'a> = BTreeMap::new();
+    for (caller, callees) in calls {
+        for callee in callees.keys() {
+            callers.entry(callee).or_default().insert(caller);
+        }
+    }
+    callers
+}
+
+fn makes_call(calls: &Calls<'_>, source: &str, target: &str) -> bool {
+    calls
+        .get(source)
+        .is_some_and(|targets| targets.contains_key(target))
+}
+
+/// `keepers` of the `callers` functions that call `anchor` call `companion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Habit<'a> {
+    anchor: &'a str,
+    companion: &'a str,
+    keepers: usize,
+    callers: usize,
+}
+
+impl Habit<'_> {
+    /// Compares `(keepers + 1) / (callers + 2)` exactly.
+    fn cmp_strength(&self, other: &Self) -> Ordering {
+        ((self.keepers + 1) * (other.callers + 2)).cmp(&((other.keepers + 1) * (self.callers + 2)))
+    }
+
+    const fn strength_permille(&self) -> usize {
+        (self.keepers + 1) * 1000 / (self.callers + 2)
+    }
+}
+
+/// Every habit in `calls`, in (anchor, companion) order.
+///
+/// An anchor that calls the companion itself makes no habit: its callers get
+/// the companion either way.
+fn learn_habits<'a>(
+    calls: &Calls<'a>,
+    callers: &Callers<'a>,
+    min_support: usize,
+    min_confidence_percent: usize,
+) -> Vec<Habit<'a>> {
+    let mut habits = Vec::new();
+    for (anchor, anchor_callers) in callers {
+        if anchor_callers.len() < min_support {
+            continue;
+        }
+        let mut together: BTreeMap<&str, usize> = BTreeMap::new();
+        for callee in anchor_callers
+            .iter()
+            .filter_map(|caller| calls.get(caller))
+            .flat_map(BTreeMap::keys)
+        {
+            *together.entry(callee).or_default() += 1;
+        }
+        for (companion, keepers) in together {
+            if companion != *anchor
+                && keepers >= min_support
+                && keepers * 100 >= min_confidence_percent * anchor_callers.len()
+                && !makes_call(calls, anchor, companion)
+            {
+                habits.push(Habit {
+                    anchor,
+                    companion,
+                    keepers,
+                    callers: anchor_callers.len(),
+                });
+            }
+        }
+    }
+    habits
+}
+
+/// The strongest habit behind one (function, missing companion) pair.
+struct Break<'a> {
+    habit: Habit<'a>,
+    others: usize,
+}
+
+/// One break per (function, missing companion), under its strongest habit; an
+/// equal one with a smaller anchor ID wins.
+fn find_breaks<'a>(
+    habits: &[Habit<'a>],
+    calls: &Calls<'a>,
+    callers: &Callers<'a>,
+) -> BTreeMap<(&'a str, &'a str), Break<'a>> {
+    let mut breaks: BTreeMap<(&str, &str), Break<'_>> = BTreeMap::new();
+    for habit in habits.iter().filter(|habit| habit.keepers < habit.callers) {
+        for function in callers.get(habit.anchor).into_iter().flatten() {
+            if *function == habit.companion || makes_call(calls, function, habit.companion) {
+                continue;
+            }
+            breaks
+                .entry((function, habit.companion))
+                .and_modify(|known| {
+                    known.others += 1;
+                    if habit.cmp_strength(&known.habit).is_gt() {
+                        known.habit = *habit;
+                    }
+                })
+                .or_insert(Break {
+                    habit: *habit,
+                    others: 0,
+                });
+        }
+    }
+    breaks
+}
+
+/// Up to [`EXAMPLE_LIMIT`] functions that keep `habit`, same file first.
+fn keeper_examples(
+    habit: &Habit<'_>,
+    near: &str,
+    functions: &Functions<'_>,
+    calls: &Calls<'_>,
+    callers: &Callers<'_>,
+) -> Vec<CallHabitFunction> {
+    let mut keepers: Vec<(&str, &Function<'_>)> = callers
+        .get(habit.anchor)
+        .into_iter()
+        .flatten()
+        .filter(|caller| makes_call(calls, caller, habit.companion))
+        .filter_map(|caller| Some((*caller, functions.get(caller)?)))
+        .collect();
+    keepers.sort_by_key(|(id, function)| {
+        let start = function.span.map(|span| span.start_byte);
+        (function.path != near, function.path, start, *id)
+    });
+    keepers
+        .into_iter()
+        .take(EXAMPLE_LIMIT)
+        .map(|(id, function)| function.cite(id))
+        .collect()
+}
+
 /// Lists the functions that break a call habit.
+///
+/// Strictly read-only and deterministic: the answer depends only on record
+/// content, never on record order or wall-clock time.
 ///
 /// # Errors
 ///
 /// [`CallHabitsError`] for each typed absence.
 pub fn call_habits(
-    _records: &[GraphRecord],
-    _index: &RepositoryIndex,
-    _options: &CallHabitsOptions<'_>,
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    options: &CallHabitsOptions<'_>,
 ) -> Result<CallHabitsReport, CallHabitsError> {
-    Err(CallHabitsError::NoFunctions)
+    let graph = ReachGraph::new(records, index);
+    let functions: Functions<'_> = graph
+        .nodes
+        .iter()
+        .filter(|(id, _)| {
+            options
+                .repo
+                .is_none_or(|repo| index.owner_of(id) == Some(repo))
+        })
+        .filter_map(|(id, record)| Function::read(record).map(|function| (*id, function)))
+        .collect();
+    if functions.is_empty() {
+        return Err(CallHabitsError::NoFunctions);
+    }
+    let in_scope = |path: &str| {
+        options
+            .under
+            .is_none_or(|prefix| path_is_under_prefix(path, prefix))
+    };
+    if let Some(prefix) = options.under
+        && !functions.values().any(|function| in_scope(function.path))
+    {
+        return Err(CallHabitsError::ScopeNotFound {
+            prefix: prefix.to_owned(),
+        });
+    }
+
+    let (calls, possible) = read_calls(records, &graph, &functions);
+    let callers = read_callers(&calls);
+    let habits = learn_habits(
+        &calls,
+        &callers,
+        options.min_support,
+        options.min_confidence_percent,
+    );
+    if habits.is_empty() {
+        return Err(CallHabitsError::NoHabits {
+            min_support: options.min_support,
+            min_confidence_percent: options.min_confidence_percent,
+        });
+    }
+    let unbroken_habit_count = habits
+        .iter()
+        .filter(|habit| habit.keepers == habit.callers)
+        .count();
+
+    let mut explained = ExplainedBreaks::default();
+    let mut found: Vec<(Habit<'_>, CallHabitRow)> = Vec::new();
+    for ((id, companion), broken) in find_breaks(&habits, &calls, &callers) {
+        let habit = broken.habit;
+        let (Some(function), Some(missing), Some(anchor), Some(own_calls)) = (
+            functions.get(id),
+            functions.get(companion),
+            functions.get(habit.anchor),
+            calls.get(id),
+        ) else {
+            continue;
+        };
+        if !in_scope(function.path) {
+            continue;
+        }
+        if own_calls
+            .keys()
+            .any(|callee| makes_call(&calls, callee, companion))
+        {
+            explained.delegated += 1;
+        } else if possible.contains(&(id, companion)) || function.names(missing) {
+            explained.named += 1;
+        } else if callers
+            .get(id)
+            .is_some_and(|known| known.iter().all(|c| makes_call(&calls, c, companion)))
+        {
+            explained.covered_by_callers += 1;
+        } else {
+            let row = CallHabitRow {
+                rank: 0,
+                function: function.cite(id),
+                missing: missing.cite(companion),
+                anchor: anchor.cite(habit.anchor),
+                anchor_edge_record_id: own_calls
+                    .get(habit.anchor)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned(),
+                keeper_count: habit.keepers,
+                caller_count: habit.callers,
+                confidence_permille: habit.keepers * 1000 / habit.callers,
+                strength_permille: habit.strength_permille(),
+                other_habit_count: broken.others,
+                keeper_examples: Vec::new(),
+                body_read: function.body.is_some(),
+                repository_id: index.owner_of(id).map(str::to_owned),
+            };
+            found.push((habit, row));
+        }
+    }
+    if found.is_empty() {
+        return Err(CallHabitsError::NoBrokenHabits {
+            habit_count: habits.len(),
+            unbroken_habit_count,
+            explained,
+        });
+    }
+
+    found.sort_by(|(a_habit, a), (b_habit, b)| {
+        b_habit
+            .cmp_strength(a_habit)
+            .then_with(|| order_key(a).cmp(&order_key(b)))
+    });
+    let total_row_count = found.len();
+    found.truncate(options.limit);
+    let rows: Vec<CallHabitRow> = found
+        .into_iter()
+        .enumerate()
+        .map(|(position, (habit, mut row))| {
+            row.rank = position + 1;
+            let near = &row.function.repo_relative_path;
+            row.keeper_examples = keeper_examples(&habit, near, &functions, &calls, &callers);
+            row
+        })
+        .collect();
+    Ok(CallHabitsReport {
+        ranking_basis: RANKING_BASIS,
+        tie_break: TIE_BREAK,
+        min_support: options.min_support,
+        min_confidence_percent: options.min_confidence_percent,
+        function_count: functions.len(),
+        habit_count: habits.len(),
+        unbroken_habit_count,
+        explained,
+        total_row_count,
+        limit: options.limit,
+        truncated: total_row_count > rows.len(),
+        rows,
+        corpus_mode: "head_anchored",
+        disclaimer: CALL_HABITS_DISCLAIMER,
+    })
+}
+
+/// [`TIE_BREAK`], as a key.
+fn order_key(row: &CallHabitRow) -> (&str, Option<usize>, &str, &str, &str, &str) {
+    (
+        &row.function.repo_relative_path,
+        row.function.span.map(|span| span.start_byte),
+        &row.function.symbol_name,
+        &row.function.record_id,
+        &row.missing.symbol_name,
+        &row.missing.record_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAMES: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+
+    /// Call graphs from a fixed xorshift stream, dense enough to form habits.
+    fn random_calls(seed: u64) -> Calls<'static> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut calls: Calls<'static> = BTreeMap::new();
+        for caller in NAMES {
+            for callee in NAMES {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if caller != callee && state % 10 < 6 {
+                    calls.entry(caller).or_default().insert(callee, "edge");
+                }
+            }
+        }
+        calls
+    }
+
+    /// The definition, read off directly: no early exit, no shared counting.
+    fn habits_by_definition(
+        calls: &Calls<'static>,
+        support: usize,
+        percent: usize,
+    ) -> Vec<Habit<'static>> {
+        let mut habits = Vec::new();
+        for anchor in NAMES {
+            for companion in NAMES {
+                let callers: Vec<_> = NAMES
+                    .into_iter()
+                    .filter(|f| makes_call(calls, f, anchor))
+                    .collect();
+                let keepers = callers
+                    .iter()
+                    .filter(|f| makes_call(calls, f, companion))
+                    .count();
+                if anchor != companion
+                    && !makes_call(calls, anchor, companion)
+                    && keepers >= support
+                    && keepers * 100 >= percent * callers.len()
+                {
+                    habits.push(Habit {
+                        anchor,
+                        companion,
+                        keepers,
+                        callers: callers.len(),
+                    });
+                }
+            }
+        }
+        habits
+    }
+
+    #[test]
+    fn habits_and_breaks_match_their_definition_on_random_graphs() {
+        let (mut habit_total, mut break_total) = (0, 0);
+        for seed in 1..400 {
+            let calls = random_calls(seed);
+            let callers = read_callers(&calls);
+            for (support, percent) in [(2, 50), (3, 60), (4, 80)] {
+                let habits = learn_habits(&calls, &callers, support, percent);
+                assert_eq!(habits, habits_by_definition(&calls, support, percent));
+                habit_total += habits.len();
+                let breaks = find_breaks(&habits, &calls, &callers);
+                break_total += breaks.len();
+                for function in NAMES {
+                    for companion in NAMES {
+                        let broken: Vec<_> = habits
+                            .iter()
+                            .filter(|h| {
+                                h.companion == companion
+                                    && function != companion
+                                    && makes_call(&calls, function, h.anchor)
+                                    && !makes_call(&calls, function, companion)
+                            })
+                            .collect();
+                        let found = breaks.get(&(function, companion));
+                        assert_eq!(
+                            found.map(|b| b.others + 1),
+                            (!broken.is_empty()).then_some(broken.len())
+                        );
+                        if let Some(found) = found {
+                            assert!(broken.contains(&&found.habit));
+                            assert!(broken.iter().all(|h| h.cmp_strength(&found.habit).is_le()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            habit_total > 1000 && break_total > 1000,
+            "{habit_total} {break_total}"
+        );
+    }
+
+    #[test]
+    fn more_evidence_is_stronger_at_an_equal_share() {
+        let habit = |keepers, callers| Habit {
+            anchor: "a",
+            companion: "b",
+            keepers,
+            callers,
+        };
+        assert!(habit(50, 60).cmp_strength(&habit(5, 6)).is_gt());
+        assert!(habit(19, 20).cmp_strength(&habit(5, 6)).is_gt());
+        assert!(habit(5, 6).cmp_strength(&habit(5, 6)).is_eq());
+        assert_eq!(habit(5, 6).strength_permille(), 750);
+    }
+
+    #[test]
+    fn a_name_counts_as_a_word_and_not_as_the_functions_own() {
+        let function = |name, body| Function {
+            name,
+            path: "src/lib.rs",
+            span: None,
+            body: Some(body),
+        };
+        let check = function("store::check", "");
+        assert!(function("odd", "fn odd(){run(check)}").names(&check));
+        assert!(!function("odd", "fn odd(){recheck();check_all()}").names(&check));
+        assert!(!function("odd::check", "fn check(){run()}").names(&check));
+        assert!(function("odd::check", "fn check(){run(super::check)}").names(&check));
+    }
 }
