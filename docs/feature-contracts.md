@@ -3165,7 +3165,9 @@ last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
 25 s, below the client's own timeout): a write the worker has not started by then is
 given up as `429 queue_full` with nothing written, and one that runs answers
 `504 write_pending` and may still commit. A receipt is appended to a
-journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2). The daemon serves at most
+journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2),
+and a committed receipt is dropped after 24 hours (ADR 0023): a later retry is a
+new write. The daemon serves at most
 `write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
 to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
 operational triage. See `docs/cli/daemon-status.md` and

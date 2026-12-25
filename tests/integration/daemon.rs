@@ -2389,6 +2389,72 @@ fn daemon_recovers_pending_idempotency_receipt_after_restart() {
     restarted.stop();
 }
 
+/// A committed receipt lasts 24 hours. A retry after that is a new write,
+/// and it adds nothing to a store that already holds its records.
+#[test]
+fn daemon_drops_write_receipts_older_than_a_day() {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let data_dir = temp.path().join("store");
+    let receipts_path = runtime_dir(&data_dir).join("idempotency.json");
+    let write = |key: &str| {
+        let record = GraphRecord::node(
+            "codegraph:v3:receipt-expiry".to_owned(),
+            NodeKind::Repository,
+            None,
+            None,
+            Some("repo".to_owned()),
+            "receipt expiry".to_owned(),
+        );
+        let response = http_json(
+            &read_metadata(&data_dir),
+            "POST",
+            "/v1/records/ingest",
+            &serde_json::json!({
+                "request_id": key,
+                "agent_id": "test-agent",
+                "session_id": "test-session",
+                "idempotency_key": key,
+                "domain": "codegraph",
+                "created_at": "2026-05-17T00:00:00Z",
+                "payload": { "records": [record] }
+            }),
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        response_json(&response)["result"].clone()
+    };
+
+    let mut daemon = start_daemon(&data_dir);
+    write("retry-old");
+    write("retry-recent");
+    daemon.stop();
+
+    let mut receipts: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipts_path).expect("receipts should read"))
+            .expect("receipts should parse");
+    let hour = 60 * 60 * 1000;
+    for (key, age) in [("retry-old", 25 * hour), ("retry-recent", 23 * hour)] {
+        let key = scoped_test_idempotency_key("test-agent", "records/ingest", key);
+        let at = &mut receipts["entries"][key.as_str()]["committed_at_unix_ms"];
+        *at = (at.as_u64().expect("a commit is dated") - age).into();
+    }
+    fs::write(&receipts_path, receipts.to_string()).expect("receipts should write");
+
+    let mut daemon = start_daemon(&data_dir);
+    let status = response_json(&http_get_authed(&read_metadata(&data_dir), "/v1/status"));
+    assert_eq!(status["idempotency_store_size"], 1, "{status}");
+    let on_disk = fs::read_to_string(&receipts_path).expect("receipts should read");
+    assert!(!on_disk.contains("retry-old"), "{on_disk}");
+    assert!(on_disk.contains("retry-recent"), "{on_disk}");
+
+    let recent = write("retry-recent");
+    assert_eq!(recent["idempotent"], true, "{recent}");
+    let old = write("retry-old");
+    assert_eq!(old["idempotent"], false, "{old}");
+    assert_eq!(old["inserted"], 0, "{old}");
+    assert_eq!(old["unchanged"], 1, "{old}");
+    daemon.stop();
+}
+
 #[test]
 fn daemon_pending_recovery_rejects_same_id_mismatch() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
