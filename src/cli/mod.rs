@@ -78,7 +78,7 @@ mod forget;
 mod freshness_cmd;
 mod hash_order;
 mod hidden_coupling;
-mod history_window;
+pub(crate) mod history_window;
 mod hot_paths;
 mod hotspots;
 mod implementors;
@@ -9969,6 +9969,9 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::Locate { at, as_of, .. }
         | Q::Resolve { at, as_of, .. } => at.is_none() && as_of.is_none(),
         Q::At { at, .. } => at.is_none(),
+        Q::BlastRadius {
+            range, all_history, ..
+        } => range.is_none() && !all_history,
         Q::Symbols { all_history, .. }
         | Q::LoadBearing { all_history, .. }
         | Q::Stability { all_history, .. }
@@ -11867,8 +11870,12 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            let mut records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
-            query::put_head_records_last(&mut records);
+            let records = load_blast_radius_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                range.is_some(),
+                all_history,
+            )?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let (payload, code) = blast_radius::blast_radius_payload(

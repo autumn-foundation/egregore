@@ -163,7 +163,8 @@ A read that is not the head view rebuilds only what it needs:
 
 - `--at <sha>` rebuilds that commit; `--as-of <instant>` the commits at or
   before it; `deltas` / `public-api-deltas` the `base..head` range and its
-  parents. Every commit's `Commit` node and `PARENT_OF` edges stay, so prefix
+  parents. `blast-radius --range` rebuilds the files and symbols of its range
+  the same way, beside the head view. Every commit's `Commit` node and `PARENT_OF` edges stay, so prefix
   resolution and ancestry answer as before, and each `File` version stays
   once, so a path deleted before the pinned commit is still absent there, not
   unknown. Answers are byte-identical to the

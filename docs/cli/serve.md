@@ -192,7 +192,9 @@ The daemon holds the graph, and a read tool holds each record in `eg serve`.
 The two tools of the explorer, `browse_nodes` and `node_neighbors`, need a
 few fields of each record. They hold a slim copy instead, with the whole
 nodes as compressed text, unless another tool read the records since the
-last write. The answers are the same.
+last write. The answers are the same. Over a `scan-history` store the explorer
+always takes its own copy: it counts every stored version of an ID, and the
+other tools keep only the state at `HEAD`.
 The daemon sends the records one at a time from a compressed copy, so an
 answer never exists as one text or one tree. A data feed reads the store
 only for a citation that a commit narrows.

@@ -260,6 +260,7 @@ mod semantic_relevance_gate;
 mod semantic_tx_as_of;
 mod serve;
 mod serve_feed;
+mod served_history;
 mod session_retrospective;
 mod similar_symbols;
 mod store_contention;

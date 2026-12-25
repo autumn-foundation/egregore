@@ -481,7 +481,8 @@ no version at the requested commit/instant, or `candidate` names none), plus the
 
 Blast radius of a change (ADR 0008), mirroring `eg query blast-radius`. The
 CLI and the tool share one renderer, so the two answers agree byte for byte
-before the `freshness` stamp.
+before the `freshness` stamp. Over a history store both read the state at
+`HEAD`.
 
 **Inputs**
 
@@ -520,8 +521,10 @@ before the `freshness` stamp.
 `unsupported_combination` (both), `malformed_range`, `no_match`,
 `stale_handle`, `ambiguous_handle`, `unsupported_handle` (a task, source or
 non-code handle), `unknown_repository_selector`,
-`ambiguous_repository_selector`, the range errors of `eg query deltas`, plus
-the daemon codes.
+`ambiguous_repository_selector`, the range errors of `eg query deltas`,
+`history_read_over_budget` (a `range` whose commits rebuild more records than
+the default `--history-budget`; carries `emitted` and `budget`), plus the
+daemon codes.
 
 ---
 

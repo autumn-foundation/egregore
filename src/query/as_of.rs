@@ -541,6 +541,60 @@ pub fn put_head_records_last(records: &mut Vec<GraphRecord>) {
     records.rotate_right(moved);
 }
 
+/// Moves the versions of an ID from other commits in front of the version at
+/// HEAD, so that a lane that keeps the last version of an ID reads HEAD.
+///
+/// A head view holds both when code was deleted and came back: the version
+/// that was deleted, and the one of now. An ID that a tombstone names keeps
+/// its order, which says whether the tombstone still holds.
+pub fn put_head_versions_last(records: &mut Vec<GraphRecord>) {
+    let index = RepositoryIndex::build(records);
+    let repo_heads = collect_anchor_heads(records, &index);
+    if repo_heads.is_empty() {
+        return;
+    }
+    let mut at_head: HashSet<&str> = HashSet::new();
+    let mut elsewhere: HashSet<&str> = HashSet::new();
+    let mut deleted: HashSet<&str> = HashSet::new();
+    for record in &*records {
+        if let GraphRecord::Tombstone { deleted_id, .. } = record {
+            deleted.insert(deleted_id);
+        } else if let Some(t) = record_temporal(record) {
+            if version_at_head(record.id(), t, &index, &repo_heads) {
+                at_head.insert(record.id());
+            } else {
+                elsewhere.insert(record.id());
+            }
+        }
+    }
+    let moved: HashSet<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            let id = record.id();
+            elsewhere.contains(id)
+                && at_head.contains(id)
+                && !deleted.contains(id)
+                && record_temporal(record)
+                    .is_some_and(|t| !version_at_head(id, t, &index, &repo_heads))
+        })
+        .map(|(position, _)| position)
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    let mut position = 0;
+    let mut front: Vec<GraphRecord> = records
+        .extract_if(.., |_| {
+            position += 1;
+            moved.contains(&(position - 1))
+        })
+        .collect();
+    let count = front.len();
+    records.append(&mut front);
+    records.rotate_right(count);
+}
+
 /// Whether a temporal version of `id` was recorded at its owning repository's
 /// stamped HEAD commit (any repository's HEAD when no owner resolves; a
 /// repository with no stamped HEAD counts every version as current).
@@ -1276,6 +1330,24 @@ mod corpus_tests {
             ));
         }
         assert!(borrowed > 2_000, "only {borrowed} of 4000 views are shared");
+    }
+
+    #[test]
+    fn the_version_at_head_speaks_for_code_that_came_back() {
+        let mut records = vec![
+            repo_node("repo", Some(C2)),
+            sym("codegraph:a", "a", C2, T2),
+            sym("codegraph:a", "a", C1, T1),
+            sym("codegraph:b", "b", C1, T1),
+            sym("codegraph:c", "c", C2, T2),
+            retire("codegraph:c"),
+            sym("codegraph:c", "c", C1, T1),
+        ];
+        let kept = records.clone();
+        put_head_versions_last(&mut records);
+        assert_eq!(records[0], kept[2], "the old version of `a` goes first");
+        assert_eq!(records[1..3], kept[..2]);
+        assert_eq!(records[3..], kept[3..], "a tombstoned ID keeps its order");
     }
 
     /// A store with no HEAD stamp keeps its order and is its own view.

@@ -20,7 +20,9 @@
 //! The explorer reads a few fields of each record, so it takes a
 //! [`SlimRecords`] copy instead. One slot holds the last read of either form,
 //! so the server never keeps both: with the full records at hand, the explorer
-//! reads those, and a full read replaces a slim copy.
+//! reads those, and a full read replaces a slim copy. Over a delta-encoded
+//! history the full records are the state at `HEAD`, and the explorer counts
+//! every stored version, so there it always takes its own copy.
 
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
@@ -90,7 +92,10 @@ impl RecordsCache {
     ) -> Result<ReadRecords, E> {
         self.reuse_or_read(
             generation,
-            |kept| Some(kept.clone()),
+            |kept| match kept {
+                ReadRecords::Full(records) if is_delta_encoded(records) => None,
+                ReadRecords::Full(_) | ReadRecords::Slim(_) => Some(kept.clone()),
+            },
             || {
                 let records = ReadRecords::Slim(Arc::new(read()?));
                 Ok((records.clone(), records))
@@ -137,6 +142,12 @@ impl RecordsCache {
         // Dropped with the lock free.
         drop(kept);
     }
+}
+
+fn is_delta_encoded(records: &[GraphRecord]) -> bool {
+    records
+        .iter()
+        .any(|record| record.history_delta().is_some())
 }
 
 #[cfg(test)]

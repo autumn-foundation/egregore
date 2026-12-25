@@ -85,12 +85,14 @@ use crate::{
     GraphRecord, NodeKind,
     adapters::DanglingCitationPolicy,
     cli::semantic,
+    current_view::{current_view, range_view, symbol_view},
     daemon::{DaemonClient, DaemonQueryRejection},
     evidence::{
         EvidenceProvenance, ObservationRequest, ProvenanceError,
         build_observation_records_with_producer, mcp_observation_producer, now_rfc3339,
         validate_observation_request,
     },
+    history_delta::CommitFilter,
     idle_release::{IdleRecords, KEEP_IDLE, release_when_idle},
     ir::{EdgeLabel, EvidenceLink},
     mcp_contract::MCP_CONTRACT_VERSION,
@@ -534,7 +536,8 @@ impl EgregoreMcpServer {
             .map_err(|error| daemon_error(&error.to_string()))
     }
 
-    /// Every current record of the store that `client` serves. Reuses the
+    /// Every current record of the store that `client` serves: over a
+    /// history store, the state at `HEAD` ([`current_view`]). Reuses the
     /// records of the last read while the store takes no write
     /// ([`RecordsCache`]).
     ///
@@ -548,12 +551,73 @@ impl EgregoreMcpServer {
         self.records.get_or_read(generation, || {
             client
                 .get_all_records()
-                .map(|(mut records, _unknown, _ts)| {
-                    // Concurrent calls over HEAD then share these records.
-                    crate::query::put_head_records_last(&mut records);
-                    records
-                })
+                .map(|(stored, _unknown, _ts)| current_view(stored))
         })
+    }
+
+    /// The records that a `blast_radius` call reads. A range also needs the
+    /// files and symbols of its commits, so it takes a read of its own that
+    /// is not kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `daemon_not_running`, `daemon_stale` or
+    /// `history_read_over_budget` envelope.
+    fn blast_radius_records(
+        &self,
+        client: &DaemonClient,
+        range: Option<(&str, &str)>,
+    ) -> Result<Arc<Vec<GraphRecord>>, Value> {
+        let failed = |error: anyhow::Error| daemon_error(&error.to_string());
+        let Some((base, head)) = range else {
+            return self.current_records(client).map_err(failed);
+        };
+        let (stored, _unknown, _ts) = client.get_all_records().map_err(failed)?;
+        let budget = crate::cli::history_window::DEFAULT_HISTORY_BUDGET;
+        range_view(stored, base, head, budget)
+            .map(Arc::new)
+            .map_err(|emitted| {
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": "history_read_over_budget",
+                        "emitted": emitted,
+                        "budget": budget,
+                        "message": "the range rebuilds more records than one read may hold; \
+                                    give a shorter range",
+                    },
+                })
+            })
+    }
+
+    /// The records that a `symbol_at` call reads. A commit or an instant
+    /// needs the versions of the symbol then, so it takes a read of its own
+    /// that is not kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the daemon read.
+    fn symbol_at_records(
+        &self,
+        client: &DaemonClient,
+        symbol_name: &str,
+        selector: SymbolAtSelector<'_>,
+    ) -> anyhow::Result<Arc<Vec<GraphRecord>>> {
+        let commits = match selector {
+            SymbolAtSelector::Commit(prefix) => {
+                Some(CommitFilter::Pinned(vec![prefix.to_ascii_lowercase()]))
+            }
+            // The tool itself reports an instant that does not parse.
+            SymbolAtSelector::AsOf(instant) => {
+                crate::history_delta::unix_seconds(instant).map(CommitFilter::AsOf)
+            }
+            SymbolAtSelector::TxAsOf { .. } => None,
+        };
+        let Some(commits) = commits else {
+            return self.current_records(client);
+        };
+        let (stored, _unknown, _ts) = client.get_all_records()?;
+        Ok(Arc::new(symbol_view(stored, symbol_name, commits)))
     }
 
     /// Answers a call of the explorer, which reads a few fields of each
@@ -1416,7 +1480,7 @@ impl EgregoreMcpServer {
         {
             return serde_json::to_string(payload).unwrap_or_default();
         }
-        let records = match self.current_records(&client) {
+        let records = match self.symbol_at_records(&client, &args.symbol_name, selector) {
             Ok(records) => records,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
@@ -1461,11 +1525,15 @@ impl EgregoreMcpServer {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        let records = match self.current_records(&client) {
-            Ok(r) => r,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
+        // The tool reports a call with both arguments, and a malformed range.
+        let range = args
+            .range
+            .as_deref()
+            .filter(|_| args.handle.as_deref().is_none_or(str::is_empty))
+            .and_then(crate::cli::blast_radius::parse_range);
+        let records = match self.blast_radius_records(&client, range) {
+            Ok(records) => records,
+            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
         };
         let mut payload = tool_blast_radius_from_records(
             &records,

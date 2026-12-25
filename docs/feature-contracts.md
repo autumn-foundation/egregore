@@ -3255,7 +3255,12 @@ the radius (`no_project_data` without tasks), prior failures, and
 `ErrorSignature` rows whose `resolved`/`path_only` frames land in the radius.
 Range mode anchors on the symbols the range changed (else its added/modified
 files). The CLI and the MCP `blast_radius` tool share one renderer, so their
-answers agree byte for byte. Rows are leads, never proof of breakage. See
+answers agree byte for byte. Over a delta-encoded history store both read the
+head view (`src/current_view.rs`), with the files and symbols of a `--range`
+and of the builds that spans name in front of it. The daemon sends such a
+store as it is stored, so every served tool that reads whole records rebuilds
+that view first, and `symbol_at` rebuilds the versions of its symbol at the
+commit or instant it names. Rows are leads, never proof of breakage. See
 `docs/cli/blast-radius.md`.
 
 `eg mcp --repo-path <dir>` names the working tree a tool's freshness verdict
