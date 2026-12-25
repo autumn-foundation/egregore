@@ -30,6 +30,9 @@ Memory at rest is what the servers must keep low (ADR 0022).
 
 6. **A finished background job expires with its receipt.** The daemon looks up
    a job by the same key, so a job that stayed would keep that key taken.
+7. **An agent session leaves the daemon's table after 24 silent hours.** The
+   table only feeds the `agents` count of `GET /v1/status`. The stored session
+   records stay.
 
 ## Consequences
 

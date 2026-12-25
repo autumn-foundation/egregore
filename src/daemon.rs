@@ -2060,11 +2060,13 @@ fn build_server_state(
     })
 }
 
-/// Drops the expired write receipts and finished jobs, if a sweep is due.
+/// Drops the expired write receipts, finished jobs and silent agent sessions,
+/// if a sweep is due.
 fn sweep_expired(sweep: &mut ReceiptSweep, state: &ServerState) {
     let now = unix_ms_u64();
     if sweep.run_if_due(&state.idempotency, Instant::now(), now) {
         drop_finished_jobs(state, oldest_kept(now));
+        drop_silent_agents(state, oldest_kept(now));
     }
 }
 
@@ -2074,6 +2076,15 @@ fn sweep_expired(sweep: &mut ReceiptSweep, state: &ServerState) {
 fn drop_finished_jobs(state: &ServerState, oldest: u64) {
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.retain(|_, job| job.finished_at_unix_ms.is_none_or(|at| at >= oldest));
+    }
+}
+
+/// Drops the agent sessions that last registered or sent a heartbeat before
+/// `oldest`. The table only counts sessions for `GET /v1/status`; what a
+/// session registered stays in the store.
+fn drop_silent_agents(state: &ServerState, oldest: u64) {
+    if let Ok(mut agents) = state.agents.lock() {
+        agents.retain(|_, agent| agent.last_seen_unix_ms >= u128::from(oldest));
     }
 }
 
@@ -19110,6 +19121,35 @@ mod tests {
         let jobs = state.jobs.lock().expect("jobs lock");
         assert_eq!(jobs.keys().collect::<Vec<_>>(), ["open"]);
         drop(jobs);
+        Ok(())
+    }
+
+    /// A session that went silent leaves the table, and a heartbeat keeps one.
+    #[test]
+    fn a_silent_agent_session_leaves_the_table() -> Result<()> {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let (state, _tx, _rx) = build_pressure_test_state(temp.path(), 2)?;
+        for session in ["silent", "alive"] {
+            assert!(insert_agent_status(&state, "r", "agent", session, "kind", "scope").is_ok());
+        }
+        for agent in state.agents.lock().expect("agents lock").values_mut() {
+            agent.last_seen_unix_ms = 1;
+        }
+        let before = unix_ms_u64();
+        let heartbeat = capability_request(
+            "POST",
+            "/v1/agents/heartbeat",
+            &json!({ "request_id": "r", "agent_id": "agent", "session_id": "alive" }),
+        );
+        assert_eq!(handle_agent_heartbeat(&heartbeat, &state).status, 200);
+
+        drop_silent_agents(&state, 1);
+        assert_eq!(state.agents.lock().expect("agents lock").len(), 2);
+        drop_silent_agents(&state, before);
+        let agents = state.agents.lock().expect("agents lock");
+        let left = agents.values().map(|agent| agent.session_id.as_str());
+        assert_eq!(left.collect::<Vec<_>>(), ["alive"]);
+        drop(agents);
         Ok(())
     }
 
