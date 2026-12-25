@@ -555,39 +555,44 @@ impl EgregoreMcpServer {
         })
     }
 
-    /// The records that a `blast_radius` call reads. A range also needs the
-    /// files and symbols of its commits, so it takes a read of its own that
-    /// is not kept.
+    /// The payload of a tool, with its freshness stamp.
     ///
-    /// # Errors
-    ///
-    /// Returns the `daemon_not_running`, `daemon_stale` or
-    /// `history_read_over_budget` envelope.
-    fn blast_radius_records(
+    /// The daemon answers `verb` from the part of the store that the question
+    /// reaches, so nothing is copied here (ADR 0024). A daemon from before the
+    /// verb still sends the records, and `over_records` answers from those.
+    fn answer(
         &self,
-        client: &DaemonClient,
-        range: Option<(&str, &str)>,
-    ) -> Result<Arc<Vec<GraphRecord>>, Value> {
-        let failed = |error: anyhow::Error| daemon_error(&error.to_string());
-        let Some((base, head)) = range else {
-            return self.current_records(client).map_err(failed);
+        data_dir: &Path,
+        repo_path: &Path,
+        verb: &str,
+        params: &Value,
+        over_records: impl FnOnce(&[GraphRecord]) -> Value,
+    ) -> String {
+        let answered = DaemonClient::from_data_dir(data_dir)
+            .and_then(|client| client.tool_answer(verb, params));
+        let payload = match answered {
+            Ok(answer) => {
+                let mut payload = answer.payload;
+                stamp_freshness_of_files(
+                    &mut payload,
+                    &answer.repositories,
+                    &answer.cited_files,
+                    repo_path,
+                    data_dir,
+                );
+                payload
+            }
+            Err(error) if lacks_verb(&error) => match self.read_records(data_dir) {
+                Ok(records) => {
+                    let mut payload = over_records(&records);
+                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
+                    payload
+                }
+                Err(error) => error,
+            },
+            Err(error) => daemon_query_error(&error),
         };
-        let (stored, _unknown, _ts) = client.get_all_records().map_err(failed)?;
-        let budget = crate::cli::history_window::DEFAULT_HISTORY_BUDGET;
-        range_view(stored, base, head, budget)
-            .map(Arc::new)
-            .map_err(|emitted| {
-                json!({
-                    "ok": false,
-                    "error": {
-                        "code": "history_read_over_budget",
-                        "emitted": emitted,
-                        "budget": budget,
-                        "message": "the range rebuilds more records than one read may hold; \
-                                    give a shorter range",
-                    },
-                })
-            })
+        serde_json::to_string(&payload).unwrap_or_default()
     }
 
     /// The records that a `symbol_at` call reads. A commit or an instant
@@ -1028,25 +1033,15 @@ impl EgregoreMcpServer {
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let records = match self.current_records(&client) {
-            Ok(r) => r,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let mut payload = tool_symbol_context_from_records_with_candidate(
-            &records,
-            &args.symbol_name,
-            args.candidate.as_deref(),
-        );
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        let (name, candidate) = (args.symbol_name.as_str(), args.candidate.as_deref());
+        let params = json!({ "name": name, "candidate": candidate });
+        self.answer(
+            &data_dir,
+            &repo_path,
+            "symbol_context",
+            &params,
+            |records| tool_symbol_context_from_records_with_candidate(records, name, candidate),
+        )
     }
 
     /// Returns evidence-backed context for a task, accepting a canonical
@@ -1064,21 +1059,10 @@ impl EgregoreMcpServer {
     pub fn task_evidence(&self, Parameters(args): Parameters<TaskEvidenceArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let records = match self.current_records(&client) {
-            Ok(r) => r,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let mut payload = tool_task_evidence_from_records(&records, &args.id_or_handle);
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        let params = json!({ "handle": args.id_or_handle });
+        self.answer(&data_dir, &repo_path, "task_evidence", &params, |records| {
+            tool_task_evidence_from_records(records, &args.id_or_handle)
+        })
     }
 
     /// Returns the store-freshness verdict for the whole store — the same
@@ -1094,23 +1078,13 @@ impl EgregoreMcpServer {
     pub fn store_freshness(&self, Parameters(args): Parameters<StoreFreshnessArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let records = match self.current_records(&client) {
-            Ok(r) => r,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let payload = json!({
-            "ok": true,
-            "freshness": tool_freshness_stamp(&records, &repo_path, Some(&data_dir)),
-        });
-        serde_json::to_string(&payload).unwrap_or_default()
+        self.answer(
+            &data_dir,
+            &repo_path,
+            "freshness_basis",
+            &json!({}),
+            |_| json!({ "ok": true }),
+        )
     }
 
     /// Returns prior failed attempts for a symbol, file, or task handle —
@@ -1156,21 +1130,14 @@ impl EgregoreMcpServer {
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let records = match self.current_records(&client) {
-            Ok(r) => r,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        let mut payload = tool_failure_history_from_records(&records, &args.handle);
-        stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-        serde_json::to_string(&payload).unwrap_or_default()
+        let params = json!({ "handle": args.handle });
+        self.answer(
+            &data_dir,
+            &repo_path,
+            "failure_history",
+            &params,
+            |records| tool_failure_history_from_records(records, &args.handle),
+        )
     }
 
     /// Records an evidence-backed agent observation into the `agent_memory`
@@ -1519,26 +1486,42 @@ impl EgregoreMcpServer {
     pub fn blast_radius(&self, Parameters(args): Parameters<BlastRadiusArgs>) -> String {
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
+        let handle = args.handle.as_deref().filter(|handle| !handle.is_empty());
+        let range = args.range.as_deref().filter(|range| !range.is_empty());
+        if let (Some(handle), None) = (handle, range) {
+            let params = json!({ "handle": handle, "depth": args.depth, "repo": args.repo });
+            return self.answer(&data_dir, &repo_path, "blast_radius", &params, |records| {
+                tool_blast_radius_from_records(
+                    records,
+                    Some(handle),
+                    None,
+                    args.depth,
+                    args.repo.as_deref(),
+                )
+            });
+        }
         let client = match DaemonClient::from_data_dir(&data_dir) {
             Ok(c) => c,
             Err(e) => {
                 return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
             }
         };
-        // The tool reports a call with both arguments, and a malformed range.
-        let range = args
-            .range
-            .as_deref()
-            .filter(|_| args.handle.as_deref().is_none_or(str::is_empty))
-            .and_then(crate::cli::blast_radius::parse_range);
-        let records = match self.blast_radius_records(&client, range) {
-            Ok(records) => records,
-            Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
+        // A call with both arguments or neither, or a malformed range,
+        // is answered without a read.
+        let records = match range
+            .filter(|_| handle.is_none())
+            .and_then(crate::cli::blast_radius::parse_range)
+        {
+            Some((base, head)) => match range_records(&client, base, head) {
+                Ok(records) => records,
+                Err(error) => return serde_json::to_string(&error).unwrap_or_default(),
+            },
+            None => Vec::new(),
         };
         let mut payload = tool_blast_radius_from_records(
             &records,
-            args.handle.as_deref(),
-            args.range.as_deref(),
+            handle,
+            range,
             args.depth,
             args.repo.as_deref(),
         );
@@ -1797,6 +1780,32 @@ impl ServerHandler for EgregoreMcpServer {
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/// The records that a `blast_radius` call over `base..head` reads: also the
+/// files and symbols of its commits, so it is a full read of its own.
+///
+/// # Errors
+///
+/// Returns the `daemon_not_running`, `daemon_stale` or
+/// `history_read_over_budget` envelope.
+fn range_records(client: &DaemonClient, base: &str, head: &str) -> Result<Vec<GraphRecord>, Value> {
+    let (stored, _unknown, _ts) = client
+        .get_all_records()
+        .map_err(|error| daemon_error(&error.to_string()))?;
+    let budget = crate::cli::history_window::DEFAULT_HISTORY_BUDGET;
+    range_view(stored, base, head, budget).map_err(|emitted| {
+        json!({
+            "ok": false,
+            "error": {
+                "code": "history_read_over_budget",
+                "emitted": emitted,
+                "budget": budget,
+                "message": "the range rebuilds more records than one read may hold; \
+                            give a shorter range",
+            },
+        })
+    })
+}
 
 /// Builds the `blast_radius` tool payload from an in-memory record set.
 ///
@@ -3218,7 +3227,13 @@ pub fn tool_freshness_stamp<R: RecordShape>(
     repo_path: &Path,
     data_dir: Option<&Path>,
 ) -> Value {
-    let report = crate::cli::assess_freshness(repo_path, records, None, data_dir, None);
+    freshness_stamp(
+        &crate::cli::assess_freshness(repo_path, records, None, data_dir, None),
+        repo_path,
+    )
+}
+
+fn freshness_stamp(report: &crate::cli::FreshnessReport, repo_path: &Path) -> Value {
     // Explicit marker — a pre-stamping store must never read as a silent
     // absence, and must never classify `fresh`.
     let stored_snapshot = report.stored_snapshot.as_ref().map_or_else(
@@ -3253,6 +3268,23 @@ pub fn stamp_freshness_on_payload<R: RecordShape>(
         return;
     }
     payload["freshness"] = tool_freshness_stamp(records, repo_path, data_dir);
+}
+
+/// [`stamp_freshness_on_payload`] for a caller that has the `Repository` nodes
+/// and the cited files, and not the other records.
+fn stamp_freshness_of_files(
+    payload: &mut Value,
+    repositories: &[GraphRecord],
+    files: &crate::cli::CitedFiles,
+    repo_path: &Path,
+    data_dir: &Path,
+) {
+    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let report =
+        crate::cli::assess_freshness_of_files(repo_path, repositories, files, Some(data_dir));
+    payload["freshness"] = freshness_stamp(&report, repo_path);
 }
 
 fn run_inspect_store(data_dir: &Path, repo_path: &Path) -> Value {
@@ -3375,16 +3407,25 @@ pub fn tool_search_code_with_vector_at(
         }
     };
     let mut payload = tool_search_code_from_verb_result(query, limit, &result);
-    let (records, _unknown, _ts) = match client.get_all_records() {
-        Ok(r) => r,
-        Err(e) => return daemon_error(&e.to_string()),
-    };
-    stamp_freshness_on_payload(
-        &mut payload,
-        &records,
-        target.repo_path,
-        Some(target.data_dir),
-    );
+    match client.tool_answer("freshness_basis", &json!({})) {
+        Ok(basis) => stamp_freshness_of_files(
+            &mut payload,
+            &basis.repositories,
+            &basis.cited_files,
+            target.repo_path,
+            target.data_dir,
+        ),
+        Err(error) if lacks_verb(&error) => match client.get_all_records() {
+            Ok((stored, _unknown, _ts)) => stamp_freshness_on_payload(
+                &mut payload,
+                &current_view(stored),
+                target.repo_path,
+                Some(target.data_dir),
+            ),
+            Err(error) => return daemon_error(&error.to_string()),
+        },
+        Err(error) => return daemon_query_error(&error),
+    }
     payload
 }
 
@@ -3821,6 +3862,27 @@ fn daemon_error(msg: &str) -> Value {
     })
 }
 
+/// Whether a daemon refused a query because it does not have the verb.
+fn lacks_verb(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DaemonQueryRejection>()
+        .is_some_and(DaemonQueryRejection::is_unknown_verb)
+}
+
+/// The error envelope of a daemon query that failed: the daemon's own code
+/// when it answered with a refusal, else [`daemon_error`].
+fn daemon_query_error(error: &anyhow::Error) -> Value {
+    error.downcast_ref::<DaemonQueryRejection>().map_or_else(
+        || daemon_error(&error.to_string()),
+        |refusal| {
+            json!({
+                "ok": false,
+                "error": { "code": refusal.code, "message": refusal.message }
+            })
+        },
+    )
+}
+
 /// The documented safe default for `search_code`'s `limit`: the same default
 /// `eg query semantic` uses.
 pub const SEARCH_CODE_DEFAULT_LIMIT: usize = 10;
@@ -4214,6 +4276,29 @@ fn domain_category(domain: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_of_the_daemon_is_not_a_daemon_that_is_down() {
+        let refused = |code: &str, message: &str| {
+            let body = json!({"ok": false, "error": {"code": code, "message": message}});
+            anyhow::Error::new(DaemonQueryRejection::from_body(&body.to_string()))
+        };
+        let slow = refused("query_timeout", "the query ran out of time");
+        assert_eq!(daemon_query_error(&slow)["error"]["code"], "query_timeout");
+        assert!(!lacks_verb(&slow));
+        assert!(lacks_verb(&refused(
+            "bad_request",
+            "unknown verb 'blast_radius'"
+        )));
+        assert!(!lacks_verb(&refused("bad_request", "params.depth")));
+
+        let down = anyhow::anyhow!("connection refused");
+        assert_eq!(
+            daemon_query_error(&down)["error"]["code"],
+            "daemon_not_running"
+        );
+        assert!(!lacks_verb(&down));
+    }
 
     #[test]
     fn repo_path_for_prefers_call_argument_then_server_flag_then_cwd() {

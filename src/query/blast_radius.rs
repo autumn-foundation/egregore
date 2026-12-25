@@ -5,7 +5,7 @@
 //! or trust class:
 //!
 //! - `code` — [`change_impact_context`] (#76) over the anchor set.
-//! - `tests` — [`covering_tests`] (#126) for every symbol in the anchor set,
+//! - `tests` — [`covering_tests`](super::covering_tests()) (#126) for every symbol in the anchor set,
 //!   plus the anchor symbols that no recorded test reaches.
 //! - `project` — in-flight tasks whose footprint (#150, the same
 //!   [`in_flight_task_footprints`] the overlap lane pairs over) meets the
@@ -27,10 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::liveness::Liveness;
 use super::span_stats::{SPAN_WINDOW_HOURS, SpanBuckets, SpanWindow};
 use super::{
-    ChangeImpactContext, CoveringTestRow, FailureHistoryContext, FailureTargetKind,
+    CallerIndex, ChangeImpactContext, CoveringTestRow, FailureHistoryContext, FailureTargetKind,
     InFlightTaskFootprint, RangeDeltas, RepositoryIndex, ResolvedFailureTarget,
-    TASK_OVERLAP_IN_FLIGHT_STATUSES, change_impact_context, covering_tests,
-    failure_history_context, in_flight_task_footprints,
+    TASK_OVERLAP_IN_FLIGHT_STATUSES, change_impact_context, failure_history_context,
+    in_flight_task_footprints,
 };
 use crate::ir::{EdgeLabel, FrameResolution, GraphRecord, NodeKind};
 use crate::log_resolve::{SpanBasis, SpanOutcome, resolve_spans};
@@ -211,10 +211,9 @@ pub fn blast_radius<'a>(
     let test_anchors = test_anchor_symbols(records, &liveness, &live_nodes, &anchor_ids);
     let mut tests: Vec<BlastTest<'a>> = Vec::new();
     let mut untested_symbols: Vec<&'a GraphRecord> = Vec::new();
+    let callers = CallerIndex::new(records);
     for anchor in &test_anchors {
-        let rows = covering_tests(records, anchor.id(), BLAST_RADIUS_TEST_DEPTH)
-            .map(|ctx| ctx.rows)
-            .unwrap_or_default();
+        let rows = callers.covering_rows(anchor.id(), BLAST_RADIUS_TEST_DEPTH);
         if rows.is_empty() {
             untested_symbols.push(anchor);
         }

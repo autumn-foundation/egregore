@@ -523,8 +523,12 @@ before the `freshness` stamp. Over a history store both read the state at
 non-code handle), `unknown_repository_selector`,
 `ambiguous_repository_selector`, the range errors of `eg query deltas`,
 `history_read_over_budget` (a `range` whose commits rebuild more records than
-the default `--history-budget`; carries `emitted` and `budget`), plus the
-daemon codes.
+the default `--history-budget`; carries `emitted` and `budget`),
+`query_timeout` (a `handle` whose radius took longer than 60 seconds, the wait
+for another large radius included), plus the daemon codes.
+
+A `handle` is answered from the part of the store that the radius reaches. A
+`range` reads the whole store.
 
 ---
 
@@ -791,6 +795,7 @@ Every error shares one stable envelope:
 | `missing_field` | Required provenance field or evidence target absent (`record_observation`, `record_decision`, `record_failure`) | `field`, `message` (`<field> is required`) | Caller bug — supply the field |
 | `invalid_field` | Field present but malformed (`record_observation`, `record_decision`, `record_failure`) | `field`, `expected` (the accepted shape, never the rejected value), `message` (`<field> is invalid: expected <shape>`) | Caller bug — correct the value to `expected` |
 | `daemon_not_running` | No live daemon for the data dir | `message` | **Store missing or unreadable** — retry after `eg daemon` |
+| `query_timeout` | The daemon gave up after 60 seconds (`symbol_context`, `task_evidence`, `failure_history`, `store_freshness`, `search_code`, `blast_radius`) | `message` | Retry when fewer large reads run |
 | `daemon_stale` | Daemon metadata stale | `message` | **Store missing or unreadable** — restart the daemon |
 | `stale_handle` | Handle named only tombstoned records | `handle` | The entity was deleted — never silently treat as `no_match` |
 | `bad_request` | Parameter combination invalid | `message` | Caller bug — e.g. both/neither `commit` and `as_of` on `symbol_at` |

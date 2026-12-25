@@ -187,6 +187,11 @@ wins and this document needs a fix.
 | `drift`                 | reserved    | same as `drift_top_n`         | Reserved for issue #10; returns `not_implemented` until wired. |
 | `observations_for_symbol` | implemented | `name: string`, `supersession?: string` | Cross-domain symbol context (issue #86); parity with `eg query context`. |
 | `agent_sessions_for_repo` | implemented | `repo: string` (alias `repository_id`), `limit?: u64` (default 20, max 200) | Repo-scoped recency digest of recent agent sessions (issue #112); daemon face of `eg query sessions`. |
+| `blast_radius`          | implemented | `handle: string`, `depth?: u64` (default 2, clamped to 1..=5), `repo?: string` | Blast radius of a symbol or file at HEAD (ADR 0024); the daemon face of `eg query blast-radius <HANDLE>` |
+| `symbol_context`        | implemented | `name: string` or `candidate: string` | The answer of the MCP `symbol_context` tool (ADR 0024) |
+| `task_evidence`         | implemented | `handle: string` | The answer of the MCP `task_evidence` tool (ADR 0024) |
+| `failure_history`       | implemented | `handle: string` | The answer of the MCP `failure_history` tool (ADR 0024) |
+| `freshness_basis`       | implemented | none | What a client needs to judge how fresh the store is (ADR 0024) |
 | `criteria_for_task`      | implemented | `task_id: string`            | Task acceptance-criteria/evidence context over [`docs/schema/project-graph.md`](project-graph.md); daemon face of `eg query task`. |
 | `tests_for_symbol`       | implemented | `handle: string`, `max_depth?: u64` (default 5, min 1), `repo?: string`, `at?: string`, `as_of?: string` | Tests that exercise a symbol over inbound `CALLS` edges (issue #126); daemon face of `eg query tests`. |
 
@@ -611,6 +616,32 @@ Coordination: issue #15 updates this response shape. Issue #10's future
 
 ---
 
+### `blast_radius`, `symbol_context`, `task_evidence`, `failure_history`, `freshness_basis`
+
+The answers of the MCP tools, each worked out from the part of the store that
+the question reaches (ADR 0024).
+
+`result` has:
+
+- `verb`: the verb.
+- `payload`: what the tool of that name answers, without its `freshness`. For
+  `blast_radius` that is also what `eg query blast-radius <HANDLE>` prints. A
+  handle that does not resolve is a payload with `ok: false` and its `error`
+  (`no_match`, `ambiguous_handle` and so on), under HTTP 200. For
+  `freshness_basis` it is `{"ok": true}`.
+- `repositories`: the `Repository` records of the store.
+- `cited_files`: the paths of the store's files, by owning repository. With
+  `repositories`, a client judges how fresh the store is against its own
+  checkout.
+
+`symbol_context` takes `name`, or a `candidate` (a record ID or a
+`file:start-end` handle) with or without a `name`. A missing or empty required
+parameter is `missing_field`, and one of the wrong type is `bad_request`. An
+`as_of` is refused with `not_implemented`: the answers are at `HEAD`. One read
+of more than 50,000 records runs at a time. A request that waits for it past
+`budget.timeout_ms` is `query_timeout`, so ask for more than the 5 s default:
+`eg serve` asks for 60 s.
+
 ### `clone_classes`
 
 Group exact-duplicate Rust symbol bodies into citable clone classes (issue
@@ -970,17 +1001,23 @@ observability endpoints in `daemon-api.md` §8):
   "daemon_query_schema_version": 1,
   "verbs": [
     { "name": "agent_sessions_for_repo", "status": "implemented" },
+    { "name": "blast_radius",            "status": "implemented" },
     { "name": "clone_classes",           "status": "implemented" },
     { "name": "criteria_for_task",       "status": "implemented" },
     { "name": "drift",                   "status": "reserved" },
     { "name": "drift_top_n",             "status": "implemented" },
+    { "name": "failure_history",         "status": "implemented" },
     { "name": "file_defines",            "status": "implemented" },
+    { "name": "freshness_basis",         "status": "implemented" },
     { "name": "get_records",             "status": "implemented" },
     { "name": "locate",                  "status": "implemented" },
     { "name": "observations_for_symbol", "status": "implemented" },
     { "name": "semantic_search",         "status": "implemented" },
     { "name": "symbol_at_commit",        "status": "implemented" },
-    { "name": "symbol_by_name",          "status": "implemented" }
+    { "name": "symbol_by_name",          "status": "implemented" },
+    { "name": "symbol_context",          "status": "implemented" },
+    { "name": "task_evidence",           "status": "implemented" },
+    { "name": "tests_for_symbol",        "status": "implemented" }
   ],
   "accepted_record_tuples": [
     { "domain": "agent_memory", "kind": "*", "schema_version": 1 },

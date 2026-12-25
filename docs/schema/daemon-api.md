@@ -431,7 +431,8 @@ Success result:
 
 Verb set: `get_records`, `symbol_by_name`, `symbol_at_commit`, `file_defines`,
 `drift_top_n`, `semantic_search`, `observations_for_symbol`,
-`criteria_for_task`, `agent_sessions_for_repo` (issue #112; see
+`criteria_for_task`, `blast_radius`, `symbol_context`, `task_evidence`,
+`failure_history`, `freshness_basis`, `agent_sessions_for_repo` (issue #112; see
 [`daemon-query.md`](daemon-query.md) for the full verb table); reserved:
 `drift`. Clients should derive the verb set at runtime from
 `GET /v1/capabilities` rather than hard-coding this list.

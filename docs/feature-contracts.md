@@ -3375,6 +3375,12 @@ copies of the store that they keep between calls, and on x86-64 Linux the
 binaries return freed memory to the system while idle (ADR 0022). An answer
 does not change; the first call after such a pause reads the store again. See
 "Memory at rest" in `docs/cli/serve.md`.
+The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
+`store_freshness`, the stamp of `search_code`, and `blast_radius` for a handle
+itself (ADR 0024): it walks the stored edges from the handle, reads only the
+records that the answer can need, and runs the same renderer over them, so the
+answer is the one a full read gives. A store in which two repositories share a
+commit is read whole. One read of more than 50,000 records runs at a time.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

@@ -178,6 +178,11 @@ impl NodeLookupIndex {
         self.versions.get(record_id).map_or(&[], Versions::as_slice)
     }
 
+    /// Every stored version of a record, from the least preferred one.
+    pub(super) fn nodes_of(&self, record_id: &str) -> impl Iterator<Item = NodeId> {
+        self.versions_of(record_id).iter().map(|v| v.node)
+    }
+
     /// The record IDs, in order.
     pub(super) fn record_ids(&self) -> impl Iterator<Item = &str> {
         self.versions.keys().map(AsRef::as_ref)
