@@ -2419,8 +2419,8 @@ impl EmbeddedAletheiaSink {
     }
 
     /// [`Self::inspect_current_records`], one record at a time: `visit` gets
-    /// each record in the order of the report, and the unknown-version tally
-    /// comes back.
+    /// each record in the order of the report (nodes and tombstones, then
+    /// edges, each in write order), and the unknown-version tally comes back.
     ///
     /// A reader that turns each record into something smaller never holds the
     /// store as records. On a store of 760,000 records that list alone is
@@ -2453,7 +2453,11 @@ impl EmbeddedAletheiaSink {
 
         let mut unknown_schema_versions = Vec::new();
 
-        for node_id in self.view_node_ids() {
+        // Node IDs grow with each write, but the database lists them in no
+        // order. A reader lets the last version of a record ID speak for it.
+        let mut node_ids = self.view_node_ids();
+        node_ids.sort_unstable();
+        for node_id in node_ids {
             let node = self
                 .view_node(node_id)
                 .map_err(|error| read_back_error("inspect_current_records", error.to_string()))?;
@@ -11644,6 +11648,47 @@ mod tests {
             "current view must serialize the latest version, got {:?}",
             versions[0]
         );
+    }
+
+    /// The daemon serves this view, and its clients let the last version of an
+    /// ID speak for it. The database lists node IDs in no order of its own.
+    #[test]
+    fn inspect_current_records_gives_nodes_in_write_order() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let data_dir = temp.path().join("write-order-current-view-store");
+        let committed = TemporalMetadata {
+            git_commit: "c1".to_owned(),
+            git_parent_commits: vec![],
+            valid_time: "2026-01-01T00:00:00Z".to_owned(),
+            author_time: None,
+            observed_at: "2026-01-01T00:00:00Z".to_owned(),
+            valid_time_source: Some("git_commit_committer_date".to_owned()),
+        };
+        let ids: Vec<String> = (0..32)
+            .map(|n| stable_id(&["node", "symbol", "src/lib.rs", &n.to_string()]))
+            .collect();
+        let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
+        for id in &ids {
+            sink.write_record(&symbol_record(id, "committed", committed.clone()))
+                .expect("the committed version should write");
+        }
+        for id in &ids {
+            sink.write_record(&current_symbol_record(id, "working tree", 42))
+                .expect("the working-tree version should write");
+        }
+
+        let served = sink
+            .inspect_current_records()
+            .expect("inspect_current_records should succeed");
+        let written = sink.read_all_records().expect("current read");
+        let versions = |records: &[GraphRecord]| -> Vec<(String, bool)> {
+            records
+                .iter()
+                .map(|record| (record.id().to_owned(), record.temporal().is_some()))
+                .collect()
+        };
+        assert_eq!(written.len(), 64);
+        assert_eq!(versions(&served.records), versions(&written));
     }
 
     /// Issue #231 (round 6): after a tombstoned record is revived by a later
