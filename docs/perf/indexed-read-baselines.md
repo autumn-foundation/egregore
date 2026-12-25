@@ -1,6 +1,6 @@
 # Indexed `--graph` read baselines (Ledger)
 
-Harness: `scripts/perf/indexed-read-callgrind.sh` (valgrind callgrind and dhat,
+Harness: `scripts/perf/indexed-read-callgrind.sh` (valgrind callgrind,
 strace; deterministic counts, wall-clock is not a counter here).
 
 ## Workload
@@ -27,7 +27,7 @@ than 8 KiB.
 | who-imports | `std::fmt` |
 | hub-impact | `change-impact convert::str --depth 3`, the widest read |
 
-Columns: `Ir` total instructions; `lines` calls into
+Columns of the first two tables: `Ir` total instructions; `lines` calls into
 `schema_version::read_record_line` (graph records decoded); `line read + decode`
 the inclusive Ir share of `graph_index::read_record_in_file`; `memset` its self
 Ir share; `heap bytes` and `heap blocks` dhat totals; `preads` and `pread bytes`
@@ -141,4 +141,54 @@ the reads of the graph itself:
 | hub-impact r4 | 12,035 | 1,101,116 | 52,411,672 |
 
 The index file of r4 is 9,589,244 bytes, so `hub-impact` reads it more than five
-times over. This change does not touch them.
+times over. That change does not touch them; the next one does.
+
+## Index lookup baseline (trunk 1d22df4)
+
+Since ADR 0022 the binary links jemalloc, which dhat cannot see, so the harness
+now counts allocator calls in callgrind instead: `allocs` is calls into
+`__rust_alloc` and `__rust_alloc_zeroed`. Heap bytes are not counted any more.
+`lookups` is posting-list lookups, `lookup Ir` their inclusive share of
+instructions, `idx preads` and `idx bytes` the positional reads of the index.
+Callgrind sees user code only, so the kernel's share of each read is not in `Ir`.
+
+| run | graph | Ir | lookup Ir | lookups | idx preads | idx bytes | allocs | graph preads |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| symbol | r1 | 24,533,975 | 7.9% | 620 | 7,466 | 353,939 | 18,948 | 448 |
+| deps | r1 | 25,696,229 | 4.1% | 325 | 3,967 | 190,649 | 19,040 | 500 |
+| at | r1 | 18,186,000 | 5.5% | 316 | 3,800 | 182,884 | 12,050 | 275 |
+| file | r1 | 18,830,293 | 5.3% | 316 | 3,800 | 182,884 | 13,193 | 275 |
+| who-imports | r1 | 13,991,683 | 2.6% | 124 | 1,406 | 63,785 | 9,103 | 126 |
+| callers | r1 | 34,936,311 | 6.8% | 756 | 9,079 | 424,666 | 26,886 | 669 |
+| callees | r1 | 29,382,681 | 4.7% | 427 | 5,227 | 247,846 | 21,920 | 553 |
+| tests | r1 | 34,325,328 | 6.9% | 756 | 9,079 | 424,666 | 27,112 | 669 |
+| change-impact | r1 | 16,446,340 | 2.9% | 139 | 1,819 | 83,007 | 9,928 | 207 |
+| symbol | r2 | 35,442,980 | 10.1% | 846 | 13,840 | 672,841 | 29,069 | 732 |
+| deps | r2 | 26,068,160 | 5.2% | 327 | 5,186 | 252,717 | 19,709 | 501 |
+| at | r2 | 18,553,544 | 6.9% | 318 | 4,957 | 241,581 | 12,678 | 276 |
+| file | r2 | 19,210,128 | 6.7% | 318 | 4,957 | 241,581 | 13,833 | 276 |
+| who-imports | r2 | 30,000,059 | 8.2% | 670 | 9,537 | 445,433 | 26,603 | 399 |
+| callers | r2 | 35,730,910 | 8.7% | 758 | 11,888 | 567,777 | 28,371 | 670 |
+| callees | r2 | 29,827,625 | 6.0% | 429 | 6,814 | 328,635 | 22,794 | 554 |
+| tests | r2 | 35,138,202 | 8.8% | 758 | 11,888 | 567,777 | 28,597 | 670 |
+| change-impact | r2 | 26,505,458 | 2.4% | 141 | 2,390 | 113,694 | 16,245 | 480 |
+| symbol | r4 | 43,603,270 | 13.2% | 1,217 | 22,211 | 1,091,348 | 37,957 | 883 |
+| deps | r4 | 26,354,706 | 5.7% | 331 | 5,724 | 279,761 | 20,104 | 503 |
+| at | r4 | 18,875,161 | 8.0% | 322 | 5,825 | 285,487 | 13,216 | 278 |
+| file | r4 | 19,545,700 | 7.7% | 322 | 5,825 | 285,487 | 14,394 | 278 |
+| who-imports | r4 | 57,656,702 | 11.1% | 1,514 | 24,925 | 1,179,159 | 58,048 | 821 |
+| callers | r4 | 36,305,474 | 9.6% | 762 | 13,344 | 641,372 | 29,269 | 672 |
+| callees | r4 | 30,189,084 | 6.6% | 433 | 7,586 | 367,346 | 23,350 | 556 |
+| tests | r4 | 35,737,249 | 9.8% | 762 | 13,344 | 641,372 | 29,495 | 672 |
+| change-impact | r4 | 43,213,543 | 1.7% | 145 | 2,800 | 137,627 | 25,891 | 902 |
+| hub-impact | r4 | 771,977,659 | 36.5% | 55,885 | 1,101,116 | 52,411,672 | 868,854 | 12,035 |
+
+One lookup makes 11 to 20 positional reads, more as the graph grows: the table's entry count, then an
+entry and its key a step, then the posting list. Each key is read into a fresh
+allocation, compared once and dropped. Every search of a table starts at the
+same middle entries, so the reads mostly repeat.
+
+Equivalence: 420 answers, 226 of them rc 0, sha256
+`fbf81d32af5d5b2cedca8137a8d505dff3c1cc457260aba9577ad08db0492726`, indexed
+equal to cold. It differs from the sha above, which an older trunk produced: compare
+shas only between two binaries run over the same graphs.
