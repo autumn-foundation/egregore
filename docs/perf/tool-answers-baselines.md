@@ -1,0 +1,56 @@
+# Tool answers of the daemon
+
+Harness: [`scripts/perf/tool-answers-callgrind.sh`](../../scripts/perf/tool-answers-callgrind.sh).
+It serves a store with `eg daemon run` under callgrind and asks the questions
+that `eg serve` and `eg mcp` ask for their read tools (ADR 0024). Counters are
+callgrind instructions, engine reads (calls to get one node or edge, or to list
+the edges of one node) and allocator calls. Wall-clock is not a counter here.
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
+scripts/perf/tool-answers-callgrind.sh <corpus-dir>
+```
+
+Each store holds a `scan-history` of semver (100, 200 or 400 commits), scans of
+itoa, serde_json and ripgrep, one log with 40 error signatures, and 60 failures
+and 60 observations about semver symbols. The pins are in the script. The graph
+files of the largest store hold 119,095 records.
+
+`freshness` and `again` are two `freshness_basis` calls with no write between.
+Every `search_code`, `store_freshness` and explorer call asks for one, to stamp
+its answer.
+
+## Baseline (trunk 9da9516)
+
+| Store | Question | Instructions | Walk | Read | Engine reads | Allocator calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| h100 | freshness | 76,589,142 | 4,072,797 | 50,647,189 | 4,334 | 48,891 |
+| h100 | again | 76,632,239 | 4,077,617 | 50,674,961 | 4,334 | 48,891 |
+| h100 | context | 366,417,265 | 127,192,275 | 154,226,333 | 112,930 | 203,817 |
+| h100 | failures | 349,308,369 | 127,203,509 | 154,079,596 | 112,930 | 199,743 |
+| h100 | radius | 396,197,778 | 132,044,634 | 166,516,077 | 116,331 | 230,127 |
+| h100 | at | 93,646,250 | 10,670,147 | 50,812,534 | 12,116 | 60,057 |
+| h200 | freshness | 107,174,511 | 5,644,047 | 67,654,618 | 6,054 | 72,785 |
+| h200 | again | 107,087,054 | 5,637,505 | 67,641,416 | 6,054 | 72,785 |
+| h200 | context | 421,687,721 | 128,510,318 | 186,098,890 | 116,733 | 243,537 |
+| h200 | failures | 403,013,900 | 128,609,737 | 186,096,704 | 116,733 | 239,204 |
+| h200 | radius | 456,553,978 | 133,887,806 | 199,842,430 | 120,640 | 273,342 |
+| h200 | at | 130,599,602 | 12,882,495 | 67,822,578 | 14,577 | 91,832 |
+| h400 | freshness | 216,751,965 | 9,697,314 | 132,782,031 | 10,415 | 152,906 |
+| h400 | again | 216,841,542 | 9,687,536 | 132,775,283 | 10,415 | 152,906 |
+| h400 | context | 617,617,130 | 139,289,957 | 316,732,605 | 132,660 | 366,362 |
+| h400 | failures | 596,944,333 | 139,300,411 | 316,731,052 | 132,660 | 361,713 |
+| h400 | radius | 722,427,961 | 149,666,874 | 383,055,072 | 143,862 | 444,570 |
+| h400 | at | 265,525,806 | 22,309,705 | 132,839,453 | 25,160 | 200,561 |
+
+Where a `freshness_basis` call spends its instructions on h400:
+
+| Step | Share |
+| --- | ---: |
+| read the picked records from the store | 61.2% |
+| of which decode 1,013 node versions | 39.3% |
+| rebuild the state at `HEAD` from them | 29.3% |
+| walk the store for their IDs | 4.5% |
+
+The second call costs what the first did, for the same answer, and both grow
+with the length of the history.
