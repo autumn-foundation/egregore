@@ -195,7 +195,12 @@ pub fn blast_radius<'a>(
         .collect();
 
     let code = change_impact_context(records, target, depth, repo_index, repo_scope);
+    // A change to a file changes the symbols that it holds, so they are in its
+    // radius too, also when nothing calls them.
+    let anchor_symbols = anchor_symbols(records, &liveness, &live_nodes, &anchor_ids);
     let mut radius_ids: BTreeSet<&'a str> = anchor_ids.iter().copied().collect();
+    radius_ids.extend(anchor_symbols.iter().map(|symbol| symbol.id()));
+    let changed_ids = radius_ids.clone();
     for lead in code
         .direct_callers
         .iter()
@@ -208,11 +213,10 @@ pub fn blast_radius<'a>(
         radius_ids.insert(lead.record.id());
     }
 
-    let test_anchors = test_anchor_symbols(records, &liveness, &live_nodes, &anchor_ids);
     let mut tests: Vec<BlastTest<'a>> = Vec::new();
     let mut untested_symbols: Vec<&'a GraphRecord> = Vec::new();
     let callers = CallerIndex::new(records);
-    for anchor in &test_anchors {
+    for anchor in &anchor_symbols {
         let rows = callers.covering_rows(anchor.id(), BLAST_RADIUS_TEST_DEPTH);
         if rows.is_empty() {
             untested_symbols.push(anchor);
@@ -255,7 +259,7 @@ pub fn blast_radius<'a>(
     let failure_target = ResolvedFailureTarget {
         handle: target.handle.clone(),
         kind: FailureTargetKind::WorkingSet,
-        anchor_ids: anchor_ids.iter().map(|id| (*id).to_owned()).collect(),
+        anchor_ids: changed_ids.iter().map(|id| (*id).to_owned()).collect(),
         seed_failures: BTreeSet::new(),
         stale: false,
     };
@@ -323,10 +327,10 @@ fn runtime_spans<'a>(
     rows
 }
 
-/// The symbols whose covering tests the `tests` section reports: every
-/// anchor symbol, plus every symbol that an anchor file holds, nested
-/// modules and methods included.
-fn test_anchor_symbols<'a>(
+/// The symbols that a change to the anchors changes: every anchor symbol, plus
+/// every symbol that an anchor file holds, nested modules and methods
+/// included. The `tests` section reports the covering tests of each.
+fn anchor_symbols<'a>(
     records: &'a [GraphRecord],
     liveness: &Liveness<'a>,
     live_nodes: &BTreeMap<&'a str, &'a GraphRecord>,
@@ -679,6 +683,58 @@ mod tests {
         let by_file = radius_of(&records, "src/lib.rs");
         let untested: Vec<&str> = by_file.untested_symbols.iter().map(|r| r.id()).collect();
         assert_eq!(untested, vec!["sym:lonely", "sym:method"]);
+    }
+
+    /// `sym:lonely` has no caller, so nothing but its file leads to it.
+    #[test]
+    fn a_file_anchor_keeps_what_is_recorded_on_its_own_symbols() {
+        let none = json!({});
+        let on_lonely = [
+            task("task:t-own", "open"),
+            edge(
+                "e:t-own",
+                "MENTIONS_SYMBOL",
+                "task:t-own",
+                "sym:lonely",
+                &none,
+            ),
+            node("sig:own", "ErrorSignature", &json!({})),
+            edge(
+                "e:f-own",
+                "FRAME_RESOLVES_TO",
+                "sig:own",
+                "sym:lonely",
+                &json!({"frame_resolution": "resolved", "frame_index": 0}),
+            ),
+            node("agent_memory:v1:fail", "Failure", &json!({})),
+            edge(
+                "e:fail-own",
+                "FAILED_ON",
+                "agent_memory:v1:fail",
+                "sym:lonely",
+                &none,
+            ),
+        ];
+        let mut records = fixture();
+        records.extend(
+            on_lonely
+                .iter()
+                .map(|l| serde_json::from_str::<GraphRecord>(l).expect("valid fixture line")),
+        );
+        for handle in ["lonely", "src/lib.rs"] {
+            let radius = radius_of(&records, handle);
+            assert!(radius.radius_ids.contains("sym:lonely"), "{handle}");
+            let runtime: Vec<&str> = radius.runtime.iter().map(|r| r.signature.id()).collect();
+            assert!(runtime.contains(&"sig:own"), "{handle}: {runtime:?}");
+            let tasks = radius.tasks.expect("store holds tasks");
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.footprint.task.record_id == "task:t-own"),
+                "{handle}"
+            );
+            assert_eq!(radius.failures.agent_failures.len(), 1, "{handle}");
+        }
     }
 
     #[test]
