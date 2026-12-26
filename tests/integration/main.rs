@@ -162,6 +162,7 @@ mod panic_reach;
 mod phantom_call_edges;
 mod policy_context;
 mod preference_approval;
+mod private_key_redaction;
 mod producer_drift;
 mod producer_version;
 mod project_config;
