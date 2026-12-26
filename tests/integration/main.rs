@@ -113,6 +113,7 @@ mod history_source_memo;
 mod history_streamed_resume;
 mod history_streaming;
 mod history_unit_cache;
+mod history_versions;
 mod history_window;
 mod history_window_anchor;
 mod hot_paths;

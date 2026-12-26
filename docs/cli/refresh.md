@@ -196,6 +196,9 @@ as `history:`, and its `message`, when there is one, as `history_message:`.
 History replay reads committed Git objects only; the working tree, the
 index and `HEAD` are never changed.
 
+A store built with `--history-versions` gets the new commits as versions too,
+without a flag ([ADR 0025](../adr/0025-history-as-versions.md)).
+
 ---
 
 ## Auto-refresh (`--watch`)

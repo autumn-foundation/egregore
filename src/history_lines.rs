@@ -120,13 +120,13 @@ pub struct HistoryLines {
 impl HistoryLines {
     /// The number of commits.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.commits.len()
     }
 
     /// Whether there is no commit.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.commits.is_empty()
     }
 
@@ -154,6 +154,7 @@ impl HistoryLines {
     }
 
     /// The commits that wrote a version of `record`, in write order.
+    #[must_use]
     pub fn versions_of(
         &self,
         record: RecordNo,

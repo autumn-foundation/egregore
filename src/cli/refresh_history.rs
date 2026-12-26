@@ -600,6 +600,8 @@ fn ingest_history_delta(delta: &Path, data_dir: &Path) -> Result<usize> {
     }
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+    sink.place_history_if(false, delta)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     let report = if scan.eligibility == ChunkedEligibility::Eligible {
         ingest_jsonl_chunked(
             delta,

@@ -11,10 +11,11 @@ use std::{
 use super::super::EmbeddedAletheiaSink;
 use super::*;
 use crate::{
-    adapters::{GraphSink as _, IngestReport, ingest_records, records_from_jsonl},
+    adapters::{AdapterResult, GraphSink as _, IngestReport, ingest_records, records_from_jsonl},
     history::{HistoryWalk, HistoryWindow, write_repository_history_jsonl},
     history_delta::HistoryView,
 };
+use ::aletheiadb::Timestamp;
 
 struct Repo {
     dir: tempfile::TempDir,

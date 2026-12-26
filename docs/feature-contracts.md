@@ -476,6 +476,24 @@ Honest limits: the rebuilt view is held in memory by readers (interval-based lan
 are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
 routing limit.
 
+### Code history as versions (ADR 0025)
+
+`eg ingest --history-versions` and `eg init --history-versions` store a `scan-history`
+replay as AletheiaDB versions: one node or edge per record and line of first parents,
+one version per change, valid from the commit. A line that rests on another commit is a
+namespace and stores only what differs. Deleted is a version with `deleted: true`.
+
+Contract: `read_all_records_physical` gives the records of the ingested delta stream, so
+every reader answers as over a store of copies. Pinned by
+`src/adapters/aletheiadb/versions/tests.rs` (branched and random repositories, growth,
+cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `init`,
+`refresh`, `export`, `repair`). The placement model is specified and tested against a
+whole-state model in `src/history_lines.rs`. A store has one layout for good; what the
+layout does not take is refused with `history_versions_refused` (exit 1), never stored in
+part as copies. Honest limits: readers still rebuild the delta stream; daemon tools read
+the whole of such a store; `eg re-embed` sees only the current tree's records; the daemon
+adds no commits; no conversion of an existing store yet.
+
 ### First-parent history replay (#651)
 
 `scan-history --first-parent` replays only the first-parent chain of `HEAD`, so each

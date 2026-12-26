@@ -3407,9 +3407,12 @@ impl GraphSink for EmbeddedAletheiaSink {
 
     fn write_record(&mut self, record: &GraphRecord) -> AdapterResult<WriteOutcome> {
         validate_adapter_record_version(record)?;
-        if let Some(outcome) = self.absorb_history_record(record) {
-            return outcome;
-        }
+        let stored = match self.take_history_record(record)? {
+            versions::Taken::Held(outcome) => return Ok(outcome),
+            versions::Taken::As(stored) => Some(stored),
+            versions::Taken::Ordinary => None,
+        };
+        let record = stored.as_deref().unwrap_or(record);
         match record {
             GraphRecord::Node { .. } => self.write_node(record),
             GraphRecord::Edge { .. } => self.write_edge(record),

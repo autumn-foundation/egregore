@@ -27,7 +27,7 @@ type Offset = u64;
 
 /// One commit of a graph file.
 #[derive(Debug)]
-pub(crate) struct FileCommit {
+pub struct FileCommit {
     /// The ID of its `Commit` node.
     pub(crate) record_id: String,
     /// The commit's delta marker.
@@ -40,7 +40,7 @@ pub(crate) struct FileCommit {
 
 /// Where the records of a graph file are.
 #[derive(Debug)]
-pub(crate) struct HistoryFile {
+pub struct HistoryFile {
     reader: BufReader<File>,
     position: Offset,
     /// The commits with a delta marker, each after the one its delta
@@ -167,7 +167,7 @@ fn in_replay_order(
     for (commit, (_, marker, _)) in &markers {
         match &marker.base_commit {
             Some(base) if markers.contains_key(base) => {
-                after.entry(base.clone()).or_default().push(commit.clone())
+                after.entry(base.clone()).or_default().push(commit.clone());
             }
             Some(_) | None => ready.push(commit.clone()),
         }

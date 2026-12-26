@@ -341,7 +341,7 @@ pub(crate) fn content_hash(record: &mut GraphRecord) -> u64 {
 /// Sorts records of a graph into the order of a canonical graph file: by
 /// type, by ID, then by line.
 #[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn sort_in_file_order(records: &mut Vec<GraphRecord>) {
+pub(crate) fn sort_in_file_order(records: &mut [GraphRecord]) {
     let origins: Vec<usize> = (0..records.len()).collect();
     let mut slots = origins.clone();
     sort_by_line(records, &origins, &mut slots);
