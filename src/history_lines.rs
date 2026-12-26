@@ -194,6 +194,25 @@ impl HistoryLines {
         None
     }
 
+    /// The version that `record` reads as on a line that rests on `base`,
+    /// before the commit at `place` writes anything.
+    #[must_use]
+    pub fn before(
+        &self,
+        place: Place,
+        base: Option<CommitNo>,
+        record: RecordNo,
+    ) -> Option<(CommitNo, Content)> {
+        let own = match place {
+            Place::After(previous) => self.own(previous, record),
+            Place::NewLine(_) => None,
+        };
+        match own {
+            Some(version) => version.1.is_present().then_some(version),
+            None => self.at(base?, record),
+        }
+    }
+
     fn content(&self, commit: Option<CommitNo>, record: RecordNo) -> Content {
         commit
             .and_then(|commit| self.at(commit, record))
@@ -308,8 +327,9 @@ impl HistoryLines {
             records
                 .into_iter()
                 .filter_map(|record| {
-                    let own = previous.and_then(|previous| self.own(previous, record));
-                    let reads = own.map_or_else(|| self.content(base, record), |(_, own)| own);
+                    let reads = self
+                        .before(place, base, record)
+                        .map_or(Content::GONE, |(_, content)| content);
                     let target = target(record);
                     (target != reads).then_some((record, target))
                 })

@@ -248,6 +248,9 @@ impl EmbeddedAletheiaSink {
             let node = self
                 .view_node(node_id)
                 .map_err(|error| read_back_error("embedded-store", error.to_string()))?;
+            if super::versions::is_bookkeeping(&node) {
+                continue;
+            }
             let is_tombstone = node.has_label_str(TOMBSTONE_LABEL)
                 || text(&node, "record_type") == Some("tombstone");
             let verdict = Verdict::of(

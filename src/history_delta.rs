@@ -69,7 +69,7 @@ fn record_commit(record: &GraphRecord) -> Option<&str> {
 /// describes that one commit and is never copied to later ones, even when
 /// its SHA is a delta-chain commit. The matches have no wildcard arm, so a
 /// new kind or label fails to compile until it is classified.
-fn is_replay_owned(record: &GraphRecord) -> bool {
+pub(crate) fn is_replay_owned(record: &GraphRecord) -> bool {
     match record {
         GraphRecord::Node { kind, domain, .. } => is_replay_owned_node(*kind, domain.as_deref()),
         GraphRecord::Edge { label, .. } => is_replay_edge_label(*label),
@@ -322,6 +322,30 @@ fn owned_group_fingerprint(records: &mut [GraphRecord], indices: &[usize]) -> Fi
         hasher.update(b"\n");
     }
     *hasher.finalize().as_bytes()
+}
+
+/// A short hash of what the delta encoding compares: the record without its
+/// `temporal` and `producer` fields. The hashes of the records that share an ID
+/// are added up, so their order does not count.
+///
+/// Only hashes of one ID are ever compared with each other, so 64 bits are
+/// plenty.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn content_hash(record: &mut GraphRecord) -> u64 {
+    let fingerprint = owned_group_fingerprint(std::slice::from_mut(record), &[0]);
+    let mut head = [0; 8];
+    head.copy_from_slice(&fingerprint[..8]);
+    u64::from_le_bytes(head)
+}
+
+/// Sorts records of a graph into the order of a canonical graph file: by
+/// type, by ID, then by line.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn sort_in_file_order(records: &mut Vec<GraphRecord>) {
+    let origins: Vec<usize> = (0..records.len()).collect();
+    let mut slots = origins.clone();
+    sort_by_line(records, &origins, &mut slots);
+    permute_in_place(records, &slots);
 }
 
 /// Fingerprint of a group of records that share one stable ID. Independent
@@ -2593,6 +2617,8 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
     by_commit
 }
 
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) mod file;
 mod stub;
 mod window;
 

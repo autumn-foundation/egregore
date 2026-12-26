@@ -217,7 +217,11 @@ fn branches_that_take_turns_write_each_change_once() {
 #[test]
 fn a_branch_that_merges_newer_code_moves_its_base() {
     let mut lines = HistoryLines::default();
-    let whole = |hash| (0..100).map(|record| (record, one(hash))).collect::<State>();
+    let whole = |hash| {
+        (0..100)
+            .map(|record| (record, one(hash)))
+            .collect::<State>()
+    };
     let step = |lines: &mut HistoryLines, place, merged: &[CommitNo], from, to: &State| {
         let delta = delta_between(from, to);
         let plan = lines.plan(place, merged, &delta);
@@ -284,7 +288,11 @@ fn a_later_batch_continues_a_stored_line_only_from_its_last_commit() {
         "older" => Some(false),
         _ => None,
     };
-    let batch = [("x", Some("older")), ("y", Some("tip")), ("z", Some("lost"))];
+    let batch = [
+        ("x", Some("older")),
+        ("y", Some("tip")),
+        ("z", Some("lost")),
+    ];
     let starts = assign_lines(&batch, tip);
     assert_eq!(starts["x"], LineStart::Branches("older"));
     assert_eq!(starts["y"], LineStart::Continues("tip"));
