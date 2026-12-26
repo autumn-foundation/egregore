@@ -3433,6 +3433,8 @@ The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
 records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
 commit is read whole. One read of more than 50,000 records runs at a time.
+What the freshness stamp reads is kept until the next write, so a burst of
+`search_code` calls reads it once.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

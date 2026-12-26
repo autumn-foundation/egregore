@@ -278,6 +278,10 @@ share of the store has changed (`persist_indexes` in
 A read of more than 50,000 records waits for the one before it, so the peaks do
 not add up. A call that waits past 60 seconds answers `query_timeout`.
 
+The daemon keeps the counts of `inspect_store` and what the freshness stamp
+reads until the next write, or until no call has used a kept copy for two
+minutes. A burst of `search_code` calls reads the files of the store once.
+
 ## The code feed: `/feed/code` and `/feed/status`
 
 zerg feeds the index of an owner (zerg ADR `a-shared-index`). It sends
