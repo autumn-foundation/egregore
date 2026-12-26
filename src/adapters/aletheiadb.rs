@@ -35,13 +35,16 @@ use crate::{
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
+mod index_saves;
 mod lookup;
 mod neighborhood;
 pub use neighborhood::{Question, Reach};
+mod overview;
 mod physical;
 mod string_table;
 mod undecodable;
 
+use index_saves::SavedIndexes;
 use lookup::{EdgeLookupIndex, NodeLookupIndex, shared_text};
 
 pub use physical::{StoredVersion, StoredVersionBody, StoredVersionClass};
@@ -218,6 +221,7 @@ pub struct EmbeddedAletheiaSink {
     /// existed. Read-only: never written through, never re-persisted.
     #[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
     data_dir: PathBuf,
+    saved_indexes: SavedIndexes,
     _lease: Option<StoreLease>,
     /// Transaction-time read pin (`AletheiaDB` 0.3.0 temporal vector
     /// index). `None` is the ordinary current-state view. `Some(t)` makes every
@@ -771,6 +775,7 @@ impl EmbeddedAletheiaSink {
             bulk_enabled: true,
             bulk_batch_size: DEFAULT_BULK_BATCH_SIZE,
             data_dir: data_dir.to_path_buf(),
+            saved_indexes: SavedIndexes::of(data_dir),
             _lease: lease,
             read_as_of,
             #[cfg(feature = "embeddings")]
@@ -1175,7 +1180,17 @@ impl EmbeddedAletheiaSink {
     pub fn persist_indexes(&self) -> AdapterResult<()> {
         self.db
             .persist_indexes()
-            .map_err(|error| classify_store_error("embedded-store", error.to_string()))
+            .map_err(|error| classify_store_error("embedded-store", error.to_string()))?;
+        self.saved_indexes.note(self.write_seq);
+        Ok(())
+    }
+
+    /// Whether enough was written since the last [`Self::persist_indexes`]
+    /// that another is worth its time. The write-ahead log keeps every write
+    /// either way.
+    #[must_use]
+    pub fn owes_an_index_persist(&self) -> bool {
+        self.saved_indexes.are_due(self.write_seq)
     }
 
     /// Configures the bulk (batched-transaction) write path that serves

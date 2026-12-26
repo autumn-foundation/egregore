@@ -3300,8 +3300,7 @@ impl DaemonClient {
     /// Every record of `records` must carry the ID prefix of `domain`; the
     /// daemon refuses the batch otherwise. A feed sends each domain of its
     /// batch in its own call, or in several when the domain does not fit one
-    /// request (issue #515). Such a call passes `persist_indexes: false` and
-    /// the feed checkpoints once after its last request.
+    /// request (issue #515).
     ///
     /// # Errors
     ///
@@ -3312,7 +3311,6 @@ impl DaemonClient {
         domain: FeedDomain,
         session_id: &str,
         idempotency_key: &str,
-        persist_indexes: bool,
     ) -> Result<DaemonIngestResponse> {
         self.ingest_records_in_domain(
             records,
@@ -3320,7 +3318,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             DanglingCitationPolicy::RejectBatch,
-            (domain.as_str(), persist_indexes),
+            (domain.as_str(), true),
         )
     }
 
@@ -3742,7 +3740,8 @@ impl DaemonClient {
     /// The answer of a tool, worked out by the daemon from the part of the
     /// store that the question reaches (ADR 0024). `verb` is `blast_radius`,
     /// `symbol_context`, `task_evidence`, `failure_history`, `symbol_at`,
-    /// `hot_paths`, `inspect_store` or `freshness_basis`.
+    /// `hot_paths`, `inspect_store`, `browse_nodes`, `node_neighbors` or
+    /// `freshness_basis`.
     ///
     /// # Errors
     ///
@@ -3907,7 +3906,10 @@ fn spawn_write_worker(
             // answer.
             snapshots.wrote();
             drop(busy);
-            if wants_persist && result.as_ref().is_ok_and(|response| response.succeeded > 0) {
+            if wants_persist
+                && result.as_ref().is_ok_and(|response| response.succeeded > 0)
+                && sink_read(&sink).is_ok_and(|sink| sink.owes_an_index_persist())
+            {
                 persist.mark(Instant::now());
             }
             // Drain one queue slot before replying so pressure recovery is
@@ -3942,6 +3944,11 @@ const INDEX_PERSIST_MAX_DEFER: Duration = Duration::from_secs(30);
 /// once the queue has been quiet for [`INDEX_PERSIST_QUIET`], at least every
 /// [`INDEX_PERSIST_MAX_DEFER`] while writes keep coming, and when the daemon
 /// stops, each time under the read lock, after the writer heard back.
+///
+/// None of that is due after each write. A persist took 23 seconds over
+/// 960,000 records, and the next write waited for it, so a feed of six log
+/// lines took as long. [`EmbeddedAletheiaSink::owes_an_index_persist`] says
+/// when enough is unsaved.
 #[derive(Debug, Default)]
 struct DeferredPersist {
     /// When the oldest write that the last persist does not cover landed.
@@ -15235,6 +15242,13 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(tool_answers::blast_radius),
     },
     QueryVerbSpec {
+        // The answer of the `browse_nodes` tool, for the index explorer.
+        name: "browse_nodes",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::browse_nodes),
+    },
+    QueryVerbSpec {
         name: "clone_classes",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
@@ -15303,6 +15317,13 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
         handler: Some(verb_locate),
+    },
+    QueryVerbSpec {
+        // The answer of the `node_neighbors` tool, for the index explorer.
+        name: "node_neighbors",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::node_neighbors),
     },
     QueryVerbSpec {
         name: "observations_for_symbol",
@@ -21327,14 +21348,15 @@ mod tests {
                 "repo_relative_path": "capability-probe-missing.rs",
                 "line": 1,
             }),
-            "drift_top_n" | "clone_classes" | "semantic_search" | "drift" | "freshness_basis"
-            | "hot_paths" | "inspect_store" => json!({}),
+            "browse_nodes" | "drift_top_n" | "clone_classes" | "semantic_search" | "drift"
+            | "freshness_basis" | "hot_paths" | "inspect_store" => json!({}),
             "criteria_for_task" => json!({ "task_id": "capability-probe-missing-task" }),
             "agent_sessions_for_repo" => json!({ "repo": "capability-probe-missing-repo" }),
             "blast_radius" | "failure_history" | "task_evidence" | "tests_for_symbol" => {
                 json!({ "handle": "capability-probe-missing-symbol" })
             }
             "resolve_record" => json!({ "record_id": "capability-probe-missing-record" }),
+            "node_neighbors" => json!({ "id": "capability-probe-missing-record" }),
             other => panic!(
                 "capability probe has no canned params for verb '{other}'; \
                  add them to capability_probe_params"

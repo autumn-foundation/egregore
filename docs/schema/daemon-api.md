@@ -348,9 +348,13 @@ Optional payload fields:
 - `persist_indexes`: `true` (default) asks for a persist of the store
   indexes. The write worker runs it after it answers the write: once the
   write queue has been quiet for 2 seconds, at least every 30 seconds while
-  writes keep coming, and when the daemon stops. `false` asks for none and
-  leaves it to a later write or `POST /v1/admin/checkpoint`, which persists
-  at once. The WAL keeps the write durable either way; a persist only
+  writes keep coming, and when the daemon stops. It runs none of these until
+  more than one write in 40, or 20,000 writes, came since the last persist:
+  over 960,000 records a persist takes 23 seconds, and the next write waits
+  for it. The count of persisted writes is in `saved-indexes.seq` in the data
+  directory, so a daemon that is killed often still persists in time. `false`
+  asks for none and leaves it to a later write or
+  `POST /v1/admin/checkpoint`, which persists at once. The WAL keeps the write durable either way; a persist only
   shortens the WAL replay of the next start. Before, the worker persisted
   inside every write that asked, under the store write lock: a persist
   rewrites every index, two seconds and more over 140,000 records, so every
@@ -433,6 +437,7 @@ Verb set: `get_records`, `symbol_by_name`, `symbol_at_commit`, `file_defines`,
 `drift_top_n`, `semantic_search`, `observations_for_symbol`,
 `criteria_for_task`, `blast_radius`, `symbol_context`, `task_evidence`,
 `failure_history`, `inspect_store`, `symbol_at`, `hot_paths`,
+`browse_nodes`, `node_neighbors`,
 `freshness_basis`, `agent_sessions_for_repo` (issue #112; see
 [`daemon-query.md`](daemon-query.md) for the full verb table); reserved:
 `drift`. Clients should derive the verb set at runtime from

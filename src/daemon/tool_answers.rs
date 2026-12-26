@@ -15,12 +15,13 @@ use super::{
     query_sink_read,
 };
 use crate::{
-    adapters::{AdapterError, EmbeddedAletheiaSink, Question},
+    adapters::{AdapterError, EmbeddedAletheiaSink, Question, Reach},
     cli::{
         CitedFiles,
         blast_radius::{parse_range, range_anchors},
     },
     current_view::current_view,
+    explore::{self, BrowseQuery, ListedPage},
     ir::{GraphRecord, NodeKind},
     mcp::{self, SymbolAtSelector},
     query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, RepositoryIndex},
@@ -105,12 +106,7 @@ pub struct ToolAnswer {
 /// The blast radius of `handle`.
 pub(super) fn blast_radius(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
     respond("blast_radius", args, || {
-        let depth = match args.params.get("depth") {
-            None | Some(Value::Null) => None,
-            Some(depth) => Some(depth.as_u64().ok_or_else(|| {
-                ApiError::bad_request("params.depth must be a non-negative integer")
-            })?),
-        };
+        let depth = count(args, "depth")?;
         let repo = optional(args, "repo")?;
         let hops = depth.map_or(BLAST_RADIUS_DEFAULT_DEPTH, |depth| {
             usize::try_from(depth)
@@ -219,27 +215,18 @@ fn count_records(
     started: Instant,
     budget: Option<Duration>,
 ) -> Result<ToolAnswer, ApiError> {
-    let failed =
-        |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
     let mut summary = mcp::StoreSummary::default();
     let unknown = sink
         .visit_current_records(|record| {
-            check_query_budget(started, budget).map_err(|late| AdapterError::Rejected {
-                record_id: record.id().to_owned(),
-                message: late.message,
-            })?;
+            in_budget(started, budget)?;
             summary.add(&record);
             Ok(())
         })
-        .map_err(|error| {
-            check_query_budget(started, budget)
-                .err()
-                .unwrap_or_else(|| failed(error))
-        })?;
+        .map_err(|error| late_or_failed(&error, started, budget))?;
     let basis = sink
         .reach(Question::Freshness)
         .and_then(|reach| sink.read_reach(&reach))
-        .map_err(failed)?;
+        .map_err(|error| unreadable(&error))?;
     Ok(tool_answer(
         summary.finish(&unknown, ""),
         current_view(basis),
@@ -325,6 +312,50 @@ pub(super) fn freshness_basis(args: &QueryVerbArgs<'_>, state: &ServerState) -> 
     })
 }
 
+/// One page of the nodes that match a text, a kind, a domain and a repository.
+///
+/// The counts take a pass over every node, which decodes no record. Only the
+/// nodes of the page are read.
+pub(super) fn browse_nodes(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("browse_nodes", args, || {
+        refuse_as_of(args)?;
+        let query = BrowseQuery {
+            text: optional(args, "text")?,
+            kind: optional(args, "kind")?,
+            domain: optional(args, "domain")?,
+            repo: optional(args, "repo")?,
+            after: optional(args, "after")?,
+            limit: count(args, "limit")?,
+        };
+        let (listed, stored, _, _turn) = read_found(args, state, |sink| {
+            let listed = ListedPage::of(sink, &query, || in_budget(args.started, args.budget))
+                .map_err(|error| late_or_failed(&error, args.started, args.budget))?;
+            let ids = listed.as_ref().map_or(&[][..], ListedPage::ids);
+            let reach = sink
+                .reach(Question::Nodes { ids })
+                .map_err(|error| unreadable(&error))?;
+            Ok((listed, reach))
+        })?;
+        check_query_budget(args.started, args.budget)?;
+        let payload = match listed {
+            Ok(listed) => listed.answer(&stored),
+            Err(refusal) => refusal,
+        };
+        Ok(tool_answer(payload, stored))
+    })
+}
+
+/// The node `id`, and the edges in and out of it.
+pub(super) fn node_neighbors(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
+    respond("node_neighbors", args, || {
+        let id = required(args, "id")?.trim();
+        let limit = count(args, "limit")?;
+        over(Question::Neighbors { id }, args, state, |stored, _| {
+            tool_answer(explore::node_neighbors(&stored, id, limit), stored)
+        })
+    })
+}
+
 fn respond(
     verb: &str,
     args: &QueryVerbArgs<'_>,
@@ -348,6 +379,16 @@ fn optional<'a>(args: &QueryVerbArgs<'a>, key: &str) -> Result<Option<&'a str>, 
         Some(_) => Err(ApiError::bad_request(format!(
             "params.{key} must be a string"
         ))),
+    }
+}
+
+/// The non-negative integer parameter `key`; `None` when it is absent or null.
+fn count(args: &QueryVerbArgs<'_>, key: &str) -> Result<Option<u64>, ApiError> {
+    match args.params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(number) => number.as_u64().map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("params.{key} must be a non-negative integer"))
+        }),
     }
 }
 
@@ -421,6 +462,26 @@ fn tool_answer(payload: Value, records: Vec<GraphRecord>) -> ToolAnswer {
     }
 }
 
+fn unreadable(error: &AdapterError) -> ApiError {
+    ApiError::internal(format!("cannot read the store: {error}"))
+}
+
+/// Ends a pass over the store at the budget of a query that began at
+/// `started`.
+fn in_budget(started: Instant, budget: Option<Duration>) -> Result<(), AdapterError> {
+    check_query_budget(started, budget).map_err(|late| AdapterError::Rejected {
+        record_id: "query".to_owned(),
+        message: late.message,
+    })
+}
+
+/// The timeout, when the budget is what ended the pass, else `error`.
+fn late_or_failed(error: &AdapterError, started: Instant, budget: Option<Duration>) -> ApiError {
+    check_query_budget(started, budget)
+        .err()
+        .unwrap_or_else(|| unreadable(error))
+}
+
 /// What a question read.
 type Read = (Vec<GraphRecord>, u64, Option<Held<'static>>);
 
@@ -431,35 +492,42 @@ fn read(
     args: &QueryVerbArgs<'_>,
     state: &ServerState,
 ) -> Result<Read, ApiError> {
-    let failed =
-        |error: AdapterError| ApiError::internal(format!("cannot read the store: {error}"));
+    read_found(args, state, |sink| {
+        Ok((
+            (),
+            sink.reach(question).map_err(|error| unreadable(&error))?,
+        ))
+    })
+    .map(|((), stored, writes, turn)| (stored, writes, turn))
+}
+
+/// [`read`] of the reach that `find` gives, with what it found on the way.
+/// `find` sees the store that the records are from, and can run twice.
+fn read_found<T>(
+    args: &QueryVerbArgs<'_>,
+    state: &ServerState,
+    find: impl Fn(&EmbeddedAletheiaSink) -> Result<(T, Reach), ApiError>,
+) -> Result<(T, Vec<GraphRecord>, u64, Option<Held<'static>>), ApiError> {
     let sink = query_sink_read(state, args.started, args.budget)?;
-    let reach = sink.reach(question).map_err(failed)?;
-    if reach.record_ids().is_some_and(|ids| ids <= LARGE_READ) {
-        return Ok((
-            sink.read_reach(&reach).map_err(failed)?,
-            sink.writes(),
-            None,
-        ));
-    }
-    if let Some(turn) = LARGE_READS.try_take() {
-        return Ok((
-            sink.read_reach(&reach).map_err(failed)?,
-            sink.writes(),
-            Some(turn),
-        ));
+    let (found, reach) = find(&sink)?;
+    let small = reach.record_ids().is_some_and(|ids| ids <= LARGE_READ);
+    let turn = if small { None } else { LARGE_READS.try_take() };
+    if small || turn.is_some() {
+        let stored = sink
+            .read_reach(&reach)
+            .map_err(|error| unreadable(&error))?;
+        return Ok((found, stored, sink.writes(), turn));
     }
     // Wait without the store, so that writes go on, then look again: the
     // store can have changed.
     drop((reach, sink));
     let turn = LARGE_READS.take(args.started, args.budget)?;
     let sink = query_sink_read(state, args.started, args.budget)?;
-    let reach = sink.reach(question).map_err(failed)?;
-    Ok((
-        sink.read_reach(&reach).map_err(failed)?,
-        sink.writes(),
-        Some(turn),
-    ))
+    let (found, reach) = find(&sink)?;
+    let stored = sink
+        .read_reach(&reach)
+        .map_err(|error| unreadable(&error))?;
+    Ok((found, stored, sink.writes(), Some(turn)))
 }
 
 #[cfg(test)]
