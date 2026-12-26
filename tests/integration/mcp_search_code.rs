@@ -88,6 +88,7 @@ fn empty_query_returns_missing_argument_envelope() {
             limit: None,
             repo_path: None,
             tx_as_of: None,
+            repo: None,
         }));
         let payload: Value =
             serde_json::from_str(&raw).expect("search_code must return a JSON payload");
@@ -148,6 +149,7 @@ fn missing_daemon_returns_stable_daemon_envelope() {
         limit: None,
         repo_path: None,
         tx_as_of: None,
+        repo: None,
     }));
     let payload: Value =
         serde_json::from_str(&raw).expect("search_code must return a JSON payload");
@@ -971,6 +973,7 @@ fn search_code_method_rejects_malformed_tx_as_of_first() {
         limit: None,
         repo_path: None,
         tx_as_of: Some("not-a-time".to_owned()),
+        repo: None,
     }));
     let payload: Value = serde_json::from_str(&raw).expect("valid JSON");
     assert_eq!(payload["error"]["code"], "invalid_timestamp", "{payload}");
@@ -1039,6 +1042,7 @@ fn live_tool_gates_identity_and_answers_as_of() {
                 data_dir: &data_dir,
                 repo_path: &repo_path,
                 tx_as_of: tx,
+                repo: None,
             },
             "q",
             5,

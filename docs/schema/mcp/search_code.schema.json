@@ -4,7 +4,7 @@
   "description": "Semantic code search over the embedded vector index: the same ranked matches as `eg query semantic`, with the embedding-provenance envelope and the confidence verdict (issue #182).",
   "properties": {
     "compatibility_note": {
-      "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does.",
+      "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does, or that it embedded the query itself.",
       "type": "string"
     },
     "confidence": {
@@ -13,6 +13,42 @@
         "object",
         "null"
       ]
+    },
+    "coverage": {
+      "additionalProperties": true,
+      "description": "Present when the daemon keeps the vectors (`eg daemon run --embed`): how much of the store the answer covers. `building` means that some code may be missing.",
+      "properties": {
+        "problem": {
+          "description": "Why the model does not work.",
+          "type": "string"
+        },
+        "ranked": {
+          "description": "The best matches that were checked against the store for this answer.",
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "building",
+            "ready",
+            "unavailable"
+          ]
+        },
+        "symbols": {
+          "description": "The symbols that have a vector.",
+          "type": "integer"
+        },
+        "waiting": {
+          "description": "The written symbols that still wait for a new vector.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "state",
+        "symbols",
+        "waiting",
+        "ranked"
+      ],
+      "type": "object"
     },
     "embedding_provenance": {
       "description": "The issue #243 provenance envelope: query/index model identity, metric, index fingerprint, and the model-match verdict (forwarded verbatim from the daemon).",

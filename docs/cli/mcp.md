@@ -267,12 +267,17 @@ with the default local model and ranks it through the daemon's
 (`confidence_band`, `selection_threshold`, `selection_basis`), the issue #243
 `embedding_provenance` envelope (query/index model identity, metric, index
 fingerprint, model-match verdict), and the issue #221 `confidence` verdict.
-Requires a running daemon and a store ingested with `--embed`. The daemon
+Requires a running daemon, and either a daemon started with `--embed` or a
+store ingested with `--embed`. With the first, the daemon embeds the question
+itself, and the answer covers functions and types, not tests or constants; the
+payload gains `coverage`. With the second, the daemon
 applies the same issue #104 vector-space gate as `eg query semantic` against the
 built-in model's identity (#59/#53): a store indexed by a different model is
 refused, never ranked.
 
-Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string, "tx_as_of"?: string }`
+Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string, "tx_as_of"?: string, "repo"?: string }`
+
+`repo` keeps the code of one repository, by name, remote or record ID.
 
 `tx_as_of` (#59/#53) is an RFC 3339 instant: the answer is the ranking as the
 store knew it then on its own commit clock, exactly like
@@ -295,7 +300,9 @@ clearing the relevance floor is a successful, explicitly-empty answer
 record.
 
 Stable error codes: `missing_semantic_index` (structural-only store, never
-`--embed`ed — re-ingest to enable search), `semantic_index_unreadable`
+`--embed`ed, and a daemon started without `--embed`),
+`semantic_index_building` and `embedding_model_unavailable` (from a daemon with
+`--embed`), `semantic_index_unreadable`
 (present but damaged index, refused as data loss, never misreported as
 "never embedded"), `embedding_dimension_mismatch` (the issue #104 refusal:
 query embedding width disagrees with the index), `embedding_identity_unrecorded`,

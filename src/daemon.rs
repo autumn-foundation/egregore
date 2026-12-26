@@ -52,6 +52,8 @@ use crate::{
     slim_records::SlimRecords,
 };
 
+#[cfg(feature = "embeddings")]
+mod code_search;
 mod tool_answers;
 pub use tool_answers::ToolAnswer;
 mod packed_records;
@@ -115,6 +117,10 @@ pub struct DaemonConfig {
     /// a cutover window of `ttl / 2`. `None` disables rotation (v1 behavior:
     /// one token for the daemon lifetime, `token_expires_at_unix_ms` is null).
     pub token_ttl_ms: Option<u64>,
+    /// Keep a vector for each symbol of the store, so that `code_search` finds
+    /// code by meaning (ADR `vectors-beside-the-store`). Off by default: the
+    /// first start with it downloads an 18 MB model.
+    pub embed: bool,
 }
 
 impl DaemonConfig {
@@ -127,6 +133,7 @@ impl DaemonConfig {
             port: DEFAULT_PORT,
             write_queue_capacity: 64,
             token_ttl_ms: None,
+            embed: false,
         }
     }
 }
@@ -454,6 +461,9 @@ struct ServerState {
     storage_mode: String,
     /// Non-secret key-source type token (`file`/`passphrase_file`), if encrypted.
     key_source: Option<String>,
+    /// The code vectors, when [`DaemonConfig::embed`] asks for them.
+    #[cfg(feature = "embeddings")]
+    code_search: Option<Arc<code_search::CodeSearch>>,
 }
 
 /// Verdict of bearer-token validation against the daemon's rotation state
@@ -1390,6 +1400,11 @@ enum ErrorCode {
     /// temporal vector index rebuilt from history cannot reach it. Never
     /// reported as "nothing matched".
     TemporalIndexCoverageExceeded,
+    /// The daemon still makes the first code vectors of the store, so
+    /// `code_search` has nothing to rank yet. Ask again soon.
+    SemanticIndexBuilding,
+    /// The daemon cannot load or run the model of `code_search`.
+    EmbeddingModelUnavailable,
     /// Added by #67 (repository-scoped queries): `params.repo` matches no
     /// repository identity in the store.
     UnknownRepositorySelector,
@@ -1456,6 +1471,8 @@ impl ErrorCode {
             Self::EmbeddingModelMismatch => "embedding_model_mismatch",
             Self::SemanticIndexAbsentAsOf => "semantic_index_absent_as_of",
             Self::TemporalIndexCoverageExceeded => "temporal_index_coverage_exceeded",
+            Self::SemanticIndexBuilding => "semantic_index_building",
+            Self::EmbeddingModelUnavailable => "embedding_model_unavailable",
             Self::UnknownRepositorySelector => "unknown_repository_selector",
             Self::AmbiguousRepositorySelector => "ambiguous_repository_selector",
             Self::InvalidLimit => "invalid_limit",
@@ -1485,7 +1502,9 @@ impl ErrorCode {
             Self::QueryTimeout => 408,
             Self::InternalError | Self::RuntimePermissionsUnsafe => 500,
             Self::NotImplemented => 501,
-            Self::ShutdownInProgress => 503,
+            Self::ShutdownInProgress
+            | Self::SemanticIndexBuilding
+            | Self::EmbeddingModelUnavailable => 503,
             Self::WritePending => 504,
             Self::RedactionRequired
             | Self::UnresolvedEvidenceTarget
@@ -2052,6 +2071,8 @@ fn build_server_state(
         snapshots: Arc::clone(&snapshots),
         storage_mode,
         key_source,
+        #[cfg(feature = "embeddings")]
+        code_search: config.embed.then(code_search_of_config),
     });
     Ok(ForegroundShared {
         state,
@@ -2060,6 +2081,16 @@ fn build_server_state(
         pressure,
         snapshots,
     })
+}
+
+/// The code vectors over the real model.
+#[cfg(feature = "embeddings")]
+fn code_search_of_config() -> Arc<code_search::CodeSearch> {
+    let search = Arc::new(code_search::CodeSearch::new(Box::new(|| {
+        Ok(Arc::new(crate::code_search::CodeModel::load()?))
+    })));
+    release_when_idle(&search, KEEP_IDLE);
+    search
 }
 
 /// Drops the expired write receipts, finished jobs and silent agent sessions,
@@ -2264,12 +2295,28 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
     lease.write_metadata(&metadata)?;
     let state = shared.state;
     let shutdown = shared.shutdown;
+    #[cfg(feature = "embeddings")]
+    let code_search = state.code_search.clone();
+    #[cfg(feature = "embeddings")]
+    let embedding = code_search
+        .as_ref()
+        .map(|search| code_search::Running::start(search, &sink))
+        .transpose()
+        .context("failed to start the code search")?;
     let worker = spawn_write_worker(
         write_rx,
         sink,
         Arc::clone(&shared.idempotency),
         shared.pressure,
         shared.snapshots,
+        #[cfg(feature = "embeddings")]
+        move |records| {
+            if let Some(search) = &code_search {
+                search.wrote(records);
+            }
+        },
+        #[cfg(not(feature = "embeddings"))]
+        |_| {},
     );
 
     // Token-rotation schedule (issue #70): when rotation is enabled, the next
@@ -2321,6 +2368,10 @@ fn serve_until_stopped(config: &DaemonConfig, record: &mut Option<RunRecord>) ->
         .copied()
         .unwrap_or(StopReason::ShutdownRequest);
     record.stopping(reason);
+    #[cfg(feature = "embeddings")]
+    if let Some(embedding) = embedding {
+        embedding.stop();
+    }
     drop(state);
     let _ = worker.join();
     // A daemon that stops leaves every committed receipt in one file.
@@ -3737,6 +3788,28 @@ impl DaemonClient {
         Ok(envelope["result"].clone())
     }
 
+    /// The code whose meaning comes closest to `query`, from the vectors that
+    /// the daemon keeps (`eg daemon run --embed`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon rejects the request (a
+    /// [`DaemonQueryRejection`]) or cannot be reached.
+    pub fn code_search(
+        &self,
+        query: &str,
+        limit: usize,
+        repo: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        self.query_verb_waiting(
+            "code_search",
+            &json!({ "query": query, "limit": limit, "repo": repo }),
+            None,
+            Some(TOOL_ANSWER_BUDGET_MS),
+            TOOL_ANSWER_CLIENT_TIMEOUT,
+        )
+    }
+
     /// The answer of a tool, worked out by the daemon from the part of the
     /// store that the question reaches (ADR 0024). `verb` is `blast_radius`,
     /// `symbol_context`, `task_evidence`, `failure_history`, `symbol_at`,
@@ -3856,12 +3929,15 @@ fn response_is_token_rotated(status: u16, body: &str) -> bool {
         .is_some_and(|code| code == ErrorCode::TokenRotated.as_str())
 }
 
+/// Starts the one thread that writes to the store. It calls `wrote` with the
+/// records of each write once they are visible.
 fn spawn_write_worker(
     write_rx: mpsc::Receiver<WriteCommand>,
     sink: Arc<RwLock<EmbeddedAletheiaSink>>,
     idempotency: Arc<Mutex<IdempotencyStore>>,
     pressure: Arc<PressureTracker>,
     snapshots: Arc<StoreSnapshots>,
+    wrote: impl Fn(&[GraphRecord]) + Send + 'static,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut persist = DeferredPersist::default();
@@ -3905,6 +3981,7 @@ fn spawn_write_worker(
             // write moves it too: that costs one fresh read, never a stale
             // answer.
             snapshots.wrote();
+            wrote(&command.records);
             drop(busy);
             if wants_persist
                 && result.as_ref().is_ok_and(|response| response.succeeded > 0)
@@ -10609,6 +10686,11 @@ fn handle_status(state: &ServerState) -> HttpResponse {
         Ok(store) => store.len(),
         Err(_) => return HttpResponse::error(ApiError::internal("idempotency lock poisoned")),
     };
+    // Null unless the daemon runs with `--embed`.
+    #[cfg(feature = "embeddings")]
+    let code_search = json!(state.code_search.as_ref().map(|search| search.progress()));
+    #[cfg(not(feature = "embeddings"))]
+    let code_search = serde_json::Value::Null;
     HttpResponse::json(
         200,
         json!({
@@ -10627,6 +10709,7 @@ fn handle_status(state: &ServerState) -> HttpResponse {
             "token_rotation": state.tokens.status_json(),
             "storage_mode": state.storage_mode.as_str(),
             "key_source": state.key_source.as_deref(),
+            "code_search": code_search,
         }),
     )
 }
@@ -15255,6 +15338,21 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(verb_clone_classes),
     },
     QueryVerbSpec {
+        // Search by meaning over the vectors of `eg daemon run --embed`.
+        name: "code_search",
+        #[cfg(feature = "embeddings")]
+        status: QueryVerbStatus::Implemented,
+        #[cfg(not(feature = "embeddings"))]
+        status: QueryVerbStatus::Reserved,
+        reserved_reason: Some(
+            "verb 'code_search' requires the daemon to be built with the 'embeddings' feature",
+        ),
+        #[cfg(feature = "embeddings")]
+        handler: Some(code_search::verb),
+        #[cfg(not(feature = "embeddings"))]
+        handler: None,
+    },
+    QueryVerbSpec {
         name: "criteria_for_task",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
@@ -18140,6 +18238,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
         let request = HttpRequest {
             method: "POST".to_owned(),
@@ -18269,6 +18369,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
 
         let read_response = handle_get_record(&record_id, &state);
@@ -18379,6 +18481,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
 
         // Direct lookup must not serve the retracted record's content.
@@ -18507,6 +18611,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
 
         let response = handle_get_all_records(&state);
@@ -18635,6 +18741,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
 
         let response = handle_get_all_records(&state);
@@ -18902,7 +19010,7 @@ mod tests {
     }
 
     #[allow(clippy::type_complexity)]
-    fn build_pressure_test_state(
+    pub(super) fn build_pressure_test_state(
         temp: &Path,
         capacity: usize,
     ) -> Result<(
@@ -18932,6 +19040,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
         // The caller keeps `write_rx` alive so the bounded channel reports
         // `Full` (not `Disconnected`) once its buffer fills.
@@ -19467,6 +19577,7 @@ mod tests {
         let expected = [
             "agents",
             "api_version",
+            "code_search",
             "data_dir",
             "error_counts",
             "idempotency_store_size",
@@ -19580,6 +19691,7 @@ mod tests {
             Arc::clone(&state.idempotency),
             Arc::clone(&state.pressure),
             Arc::clone(&state.snapshots),
+            |_| {},
         );
         // The same request sent again is the first that is written.
         let written = enqueue_write(
@@ -19615,6 +19727,7 @@ mod tests {
             Arc::clone(&state.idempotency),
             Arc::clone(&state.pressure),
             Arc::clone(&state.snapshots),
+            |_| {},
         );
         let records = vec![rotation_probe_record("codegraph:v3:pending")];
         let enqueue = |request_id: &str, wait| {
@@ -20495,6 +20608,8 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
 
         let response = handle_get_record(&obs_id, &state);
@@ -21310,12 +21425,18 @@ mod tests {
             snapshots: Arc::new(StoreSnapshots::default()),
             storage_mode: "plaintext".to_owned(),
             key_source: None,
+            #[cfg(feature = "embeddings")]
+            code_search: None,
         };
         Ok((state, temp))
     }
 
     /// Builds a Bearer <redacted> request for capability tests.
-    fn capability_request(method: &str, path: &str, body: &serde_json::Value) -> HttpRequest {
+    pub(super) fn capability_request(
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> HttpRequest {
         let mut headers = HashMap::new();
         headers.insert(
             "authorization".to_owned(),
@@ -21348,6 +21469,7 @@ mod tests {
                 "repo_relative_path": "capability-probe-missing.rs",
                 "line": 1,
             }),
+            "code_search" => json!({ "query": "capability probe" }),
             "browse_nodes" | "drift_top_n" | "clone_classes" | "semantic_search" | "drift"
             | "freshness_basis" | "hot_paths" | "inspect_store" => json!({}),
             "criteria_for_task" => json!({ "task_id": "capability-probe-missing-task" }),

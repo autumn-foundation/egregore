@@ -3404,8 +3404,10 @@ answer for 120 seconds. Read tools reuse the records of their last read
 while the daemon's `store_generation` (`GET /v1/status`, moved after each
 write is visible) stays the same, and read again after a write, so answers
 stay those of the current store. `search_code` asks `GET /v1/semantic-index`
-first and answers `missing_semantic_index` on a store with no vectors (a fed
-store) without loading or downloading an embedding model. See "Slow calls
+first. On a store with no vectors (a fed store) it asks the `code_search` verb,
+which a daemon started with `--embed` answers from vectors in its memory
+(`docs/adr/vectors-beside-the-store.md`); without that flag the answer is
+`missing_semantic_index`. The client loads no embedding model for either. See "Slow calls
 and `/health`" and "Reads between writes" in `docs/cli/serve.md`.
 The daemon holds its store lock for a full read at most once between two
 writes: `GET /v1/records` and the query verbs share a snapshot kept under

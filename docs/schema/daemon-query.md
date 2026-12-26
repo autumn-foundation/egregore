@@ -151,7 +151,9 @@ Error responses follow the standard envelope in
 | `unsupported_handle_domain` | 400 | `resolve_record`: well-formed handle from another id domain (issue #160) |
 | `unknown_repository_selector` | 400 | `params.repo` matches no repository identity in the store (issue #67) |
 | `ambiguous_repository_selector` | 400 | `params.repo` matches more than one repository identity; ambiguity is never resolved implicitly. The error object carries a `candidates` array with every matching repository record ID so callers can retry with an exact selector (issue #67) |
-| `missing_semantic_index` | 422 | `semantic_search` against a store with no embedding index (re-ingest with `--embed`) |
+| `missing_semantic_index` | 422 | `semantic_search` against a store with no embedding index (re-ingest with `--embed`), or `code_search` on a daemon started without `--embed` |
+| `semantic_index_building` | 503 | `code_search`: the daemon has no vector yet; retry after `retry_after_ms` |
+| `embedding_model_unavailable` | 503 | `code_search`: the daemon cannot load or run its model; the message says why |
 | `embedding_identity_unrecorded` | 422 | `semantic_search`: the index records no embedding-model identity, so compatibility is unverifiable (#59/#53, the #104 gate) |
 | `embedding_identity_ambiguous` | 422 | `semantic_search`: the index records more than one producing model |
 | `embedding_model_mismatch` | 422 | `semantic_search`: same dimension, different model than the one that built the index |
@@ -697,6 +699,34 @@ with no clone classes yields a well-formed empty `records` array with
 
 ---
 
+### `code_search`
+
+Code by meaning, from the vectors that a daemon started with `--embed` keeps in
+its memory ([ADR](../adr/vectors-beside-the-store.md)). The daemon embeds the
+question itself. It answers at `HEAD`; `as_of` is `not_implemented`.
+
+**Params:** `query` (string, required), `limit` (integer, optional; the default
+and the ceiling are those of `semantic_search`), `repo` (string, optional
+repository selector).
+
+**Result:** the row fields, `embedding_provenance` and `confidence` of
+`semantic_search`, with the bars of this model (`confident_threshold` 0.50,
+`weak_threshold` 0.37), and
+
+```json
+"coverage": {"state":"ready","symbols":14794,"waiting":0,"ranked":40}
+```
+
+`state` is `building` until every stored symbol was looked at once, then
+`ready`; `unavailable` with a `problem` while the model does not work. `symbols`
+counts the vectors, and `waiting` the written symbols that wait for a new one.
+`ranked` is how many of the best matches were read from the store.
+
+**Diagnostics:** `missing_field` (no `query`), `missing_semantic_index` (the
+daemon runs without `--embed`), `semantic_index_building` (no vector yet),
+`embedding_model_unavailable`, `unknown_repository_selector`,
+`ambiguous_repository_selector`, `query_timeout`.
+
 ### `semantic_search`
 
 Natural-language code search over the shared store's embedding index, routed
@@ -1013,6 +1043,7 @@ observability endpoints in `daemon-api.md` §8):
     { "name": "blast_radius",            "status": "implemented" },
     { "name": "browse_nodes",            "status": "implemented" },
     { "name": "clone_classes",           "status": "implemented" },
+    { "name": "code_search",             "status": "implemented" },
     { "name": "criteria_for_task",       "status": "implemented" },
     { "name": "drift",                   "status": "reserved" },
     { "name": "drift_top_n",             "status": "implemented" },

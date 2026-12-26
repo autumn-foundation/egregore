@@ -1321,7 +1321,20 @@ fn search_code_schema() -> Value {
             },
             "compatibility_note": {
                 "type": "string",
-                "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does."
+                "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does, or that it embedded the query itself."
+            },
+            "coverage": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Present when the daemon keeps the vectors (`eg daemon run --embed`): how much of the store the answer covers. `building` means that some code may be missing.",
+                "required": ["state", "symbols", "waiting", "ranked"],
+                "properties": {
+                    "state": { "enum": ["building", "ready", "unavailable"] },
+                    "symbols": { "type": "integer", "description": "The symbols that have a vector." },
+                    "waiting": { "type": "integer", "description": "The written symbols that still wait for a new vector." },
+                    "ranked": { "type": "integer", "description": "The best matches that were checked against the store for this answer." },
+                    "problem": { "type": "string", "description": "Why the model does not work." }
+                }
             },
             "tx_as_of": {
                 "type": "object",
