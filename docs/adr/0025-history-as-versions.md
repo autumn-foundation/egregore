@@ -66,9 +66,8 @@ path, and not every repository has a main branch.
 - Known commits are checked, not written. If another extractor reads them
   otherwise, the ingest is refused (`history_versions_refused`), because its
   later deltas would not apply. Such a history needs a new store.
-- `eg serve` tools that walk a part of the store (ADR 0024) read all of a
-  versioned store. The walk follows stored edges, and those now serve every
-  commit at once.
+- A question reads only the versions that its answer shows
+  ([ADR 0026](0026-reads-from-history-versions.md)).
 - The daemon refuses records of commits that it does not hold: only `eg ingest`,
   `eg init` and `eg refresh` place commits.
 - After `eg forget-repo` the store takes no further history.
@@ -77,5 +76,5 @@ path, and not every repository has a main branch.
 
 ## Later
 
-Answer from the versions without the rebuilt stream; keep tasks, notes and other
-records as versions; convert a store of copies, then make this the default.
+Keep tasks, notes and other records as versions; convert a store of copies, then
+make this the default.

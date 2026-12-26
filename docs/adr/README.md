@@ -26,3 +26,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0023: A Committed Write Receipt Lasts 24 Hours](0023-write-receipts-expire.md)
 - [0024: The Daemon Answers the Tools From the Store](0024-tools-answered-in-the-daemon.md)
 - [0025: Code History as AletheiaDB Versions](0025-history-as-versions.md)
+- [0026: Reads Take From the Versions Only What They Show](0026-reads-from-history-versions.md)

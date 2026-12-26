@@ -53,7 +53,7 @@ pub use undecodable::{
     RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
     UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
 };
-pub use versions::{HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory};
+pub use versions::{HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory, PlannedRead, PlannedView};
 
 #[cfg(feature = "embeddings")]
 const SEMANTIC_INITIAL_CANDIDATE_MULTIPLIER: usize = 8;
@@ -487,6 +487,47 @@ fn copy_store_for_read(data_dir: &Path) -> AdapterResult<(super::read_copy::Read
         ))
     })?;
     Ok((copy, root))
+}
+
+/// Takes the records of a store in the order of
+/// [`EmbeddedAletheiaSink::read_all_records_physical`].
+trait PhysicalRead {
+    /// Told once how many records come decoded, about.
+    fn expect(&mut self, records: usize);
+    /// The next record.
+    fn record(&mut self, record: GraphRecord);
+    /// The next records are those of `slots`, which come in no order.
+    fn history(&mut self, slots: Vec<versions::HistorySlot>) -> AdapterResult<()>;
+}
+
+/// Decodes every record.
+struct DecodedRead<'s> {
+    sink: &'s EmbeddedAletheiaSink,
+    /// Whether to leave a record of an unknown schema version out.
+    served: bool,
+    records: Vec<GraphRecord>,
+}
+
+impl PhysicalRead for DecodedRead<'_> {
+    fn expect(&mut self, records: usize) {
+        self.records.reserve_exact(records);
+    }
+
+    fn record(&mut self, record: GraphRecord) {
+        self.records.push(record);
+    }
+
+    fn history(&mut self, slots: Vec<versions::HistorySlot>) -> AdapterResult<()> {
+        let mut refused = None;
+        let records = self.sink.read_slots(slots, &mut |unknown| {
+            refused.get_or_insert(unknown);
+        })?;
+        if let Some(unknown) = refused.filter(|_| !self.served) {
+            return Err(read_back_error(&unknown.id, unknown.version.to_string()));
+        }
+        self.records.extend(records);
+        Ok(())
+    }
 }
 
 impl EmbeddedAletheiaSink {
@@ -1272,6 +1313,10 @@ impl EmbeddedAletheiaSink {
         &self,
         view: &crate::history_delta::HistoryView,
     ) -> AdapterResult<Vec<GraphRecord>> {
+        // Versioned history is read by plan: only what the view shows.
+        if let Some(planned) = self.plan_read(view)?.and_then(PlannedRead::plan) {
+            return planned.read(|_| true);
+        }
         Ok(crate::history_delta::materialize_in_store_order_with(
             self.read_all_records_physical()?,
             view,
@@ -1295,12 +1340,31 @@ impl EmbeddedAletheiaSink {
     /// [`Self::visit_current_records`] does: no commit observation of a record
     /// of a repository that `eg forget-repo` evicted, and no record of a
     /// schema version that this build does not know.
-    #[allow(clippy::too_many_lines)]
     fn read_physical(
         &self,
         only: Option<&neighborhood::Selection>,
         served: bool,
     ) -> AdapterResult<Vec<GraphRecord>> {
+        let mut read = DecodedRead {
+            sink: self,
+            served,
+            records: Vec::new(),
+        };
+        self.walk_physical(only, served, |_| true, &mut read)?;
+        Ok(read.records)
+    }
+
+    /// Hands the records of [`Self::read_physical`] to `read`, in its order.
+    /// Those of versioned history come undecoded, as
+    /// [`Self::history_slots`] gives them for `changed_in`.
+    #[allow(clippy::too_many_lines)]
+    fn walk_physical(
+        &self,
+        only: Option<&neighborhood::Selection>,
+        served: bool,
+        changed_in: impl Fn(crate::history_lines::CommitNo) -> bool,
+        read: &mut impl PhysicalRead,
+    ) -> AdapterResult<()> {
         let evicted = if served {
             self.active_eviction_tombstoned_ids()?
         } else {
@@ -1325,7 +1389,6 @@ impl EmbeddedAletheiaSink {
             }
         }
 
-        let mut records = Vec::new();
         let mut emitted_project_node_ids = BTreeSet::new();
 
         // Project records are mutable and append-with-same-entity-id. Include every
@@ -1370,7 +1433,7 @@ impl EmbeddedAletheiaSink {
                 continue;
             }
             emitted_project_node_ids.insert(node_id);
-            records.push(self.read_node_record(&record_id, node_id)?);
+            read.record(self.read_node_record(&record_id, node_id)?);
         }
 
         // Code nodes, temporal and non-temporal together, in WRITE order
@@ -1414,25 +1477,22 @@ impl EmbeddedAletheiaSink {
         let edges = self.latest_edge_versions(&active_tombstoned, only)?;
         // Records are large, so a vector that doubles as it grows holds
         // hundreds of megabytes that it does not need.
-        records.reserve_exact(code_nodes.len() + self.tombstone_ids.len() + edges.len());
-        let history = self.history_records(only, &evicted)?;
-        if let Some(unknown) = history.unknown.first()
-            && !served
-        {
-            return Err(read_back_error(&unknown.id, unknown.version.to_string()));
-        }
+        read.expect(code_nodes.len() + self.tombstone_ids.len() + edges.len());
         let mut history_edges = Vec::new();
-        let mut batches = history.batches.into_iter().peekable();
+        let mut batches = self
+            .history_slots(only, &evicted, changed_in)
+            .into_iter()
+            .peekable();
         for (seq, node_id, record_id) in code_nodes {
             while let Some(batch) = batches.next_if(|batch| batch.batch <= seq) {
-                records.extend(batch.nodes);
+                read.history(batch.nodes)?;
                 history_edges.push((batch.batch, batch.edges));
             }
-            records.push(self.read_node_record(record_id, node_id)?);
+            read.record(self.read_node_record(record_id, node_id)?);
         }
 
         for batch in batches {
-            records.extend(batch.nodes);
+            read.history(batch.nodes)?;
             history_edges.push((batch.batch, batch.edges));
         }
 
@@ -1443,7 +1503,7 @@ impl EmbeddedAletheiaSink {
             {
                 continue;
             }
-            records.push(self.read_tombstone_record(record_id, node_id)?);
+            read.record(self.read_tombstone_record(record_id, node_id)?);
         }
 
         // An edge written after an ingest of versioned history comes after
@@ -1451,16 +1511,14 @@ impl EmbeddedAletheiaSink {
         let mut history_edges = history_edges.into_iter().peekable();
         for (seq, codegraph_id, edge_id) in self.edges_in_write_order(edges) {
             while let Some((_, batch)) = history_edges.next_if(|&(batch, _)| batch <= seq) {
-                records.extend(batch);
+                read.history(batch)?;
             }
             if served && !self.is_known_edge(&codegraph_id, edge_id)? {
                 continue;
             }
-            records.push(self.read_edge_record(&codegraph_id, edge_id)?);
+            read.record(self.read_edge_record(&codegraph_id, edge_id)?);
         }
-        records.extend(history_edges.flat_map(|(_, batch)| batch));
-
-        Ok(records)
+        history_edges.try_for_each(|(_, batch)| read.history(batch))
     }
 
     /// Every node of this view with its write sequence, and in that order when
