@@ -10,6 +10,8 @@
 //! - each question ("the latest version", "the version at this commit") is
 //!   answered from the one version list of the ID, not from a table of its own.
 
+#[cfg(feature = "embeddings")]
+use std::ops::Bound;
 use std::{cmp::Ordering, collections::BTreeMap, num::NonZeroU32, num::NonZeroU64, sync::Arc};
 
 use ::aletheiadb::{EdgeId, NodeId, core::interning::GLOBAL_INTERNER};
@@ -186,6 +188,18 @@ impl NodeLookupIndex {
     /// The record IDs, in order.
     pub(super) fn record_ids(&self) -> impl Iterator<Item = &str> {
         self.versions.keys().map(AsRef::as_ref)
+    }
+
+    /// The record IDs after `after`, or all of them, in order.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn record_ids_after(
+        &self,
+        after: Option<&Arc<str>>,
+    ) -> impl Iterator<Item = &Arc<str>> {
+        let from = after.map_or(Bound::Unbounded, |after| Bound::Excluded(Arc::clone(after)));
+        self.versions
+            .range((from, Bound::Unbounded))
+            .map(|(record_id, _)| record_id)
     }
 
     pub(super) fn contains(&self, record_id: &str) -> bool {

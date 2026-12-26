@@ -35,9 +35,13 @@ use crate::{
 };
 use ::aletheiadb::api::transaction::WriteOps;
 
+#[cfg(feature = "embeddings")]
+mod code_texts;
 mod index_saves;
 mod lookup;
 mod neighborhood;
+#[cfg(feature = "embeddings")]
+pub use code_texts::CodeText;
 pub use neighborhood::{Question, Reach};
 mod overview;
 mod physical;

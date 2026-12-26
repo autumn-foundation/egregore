@@ -351,7 +351,8 @@ natural-language entry point the MCP surface was missing. The query is
 embedded with the default local model and ranked through the daemon's
 `semantic_search` verb, so the returned matches carry the same per-match
 fields and ranked order as `eg query semantic`. Requires a running local
-daemon and a store ingested with `--embed` when called over the wire (the
+daemon, and either a daemon started with `--embed` (which answers with its
+`code_search` verb) or a store ingested with `--embed`, when called over the wire (the
 `tool_search_code_from_verb_result` helper used in tests shapes a verb result
 directly).
 
@@ -363,6 +364,7 @@ directly).
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 | `limit` | integer | no | Maximum matches; defaults to 10 (the `eg query semantic` default), clamped to 100 (the daemon verb's ceiling) |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
+| `repo` | string | no | Keep one repository, by name, remote or record ID |
 
 **Success response**
 
@@ -385,6 +387,7 @@ directly).
 | `confidence` | object \| null | stable | The issue #221 verdict forwarded verbatim (verdict, best score, thresholds, selection basis) |
 | `compatibility_note` | string | provisional | States that the daemon applied the issue #104 vector-space gate to this answer (#59/#53) |
 | `tx_as_of` | object | stable | Present only when the call named `tx_as_of` (#59/#53): `{tx_as_of, clock: "store_commit_clock", temporal_snapshots, disclaimer}` |
+| `coverage` | object | provisional | Present only when the daemon keeps the vectors (`--embed`): `{state, symbols, waiting, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
 | `message` | string | stable | Present only on the explicit empty answer; names the stable `no_semantic_matches` marker |
 | `freshness` | object | stable | §6 |
 
@@ -397,8 +400,10 @@ a successful, explicitly-empty answer (`ok: true`, `matches: []`, the
 never an error.
 
 **Errors** — see §5.8: `missing_argument` (empty `query`),
-`missing_semantic_index` (structural-only store, never `--embed`ed —
-re-ingest to enable search), `semantic_index_unreadable` (present but
+`missing_semantic_index` (structural-only store, never `--embed`ed, and a
+daemon started without `--embed`), `semantic_index_building` (the daemon has
+no vector yet; ask again in some seconds), `embedding_model_unavailable` (the
+daemon cannot use its model), `semantic_index_unreadable` (present but
 damaged index, refused as data loss, never misreported as "never embedded"),
 `embedding_dimension_mismatch` (the issue #104 refusal: the query embedding's
 width disagrees with the index), `embeddings_unavailable` (the build lacks

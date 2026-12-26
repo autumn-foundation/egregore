@@ -34,6 +34,18 @@ daemon_start_failed: daemon for /tmp/dstore exited during startup (exit status: 
 - Refusals made before anything is spawned (a daemon already running, a lease
   already held) keep their existing messages and carry no code.
 
+## Search by meaning: `--embed`
+
+With `--embed`, the daemon keeps a small vector for each function and type of
+the store in memory, so `search_code` finds code by meaning. It makes them in
+the background, first for what the store already holds and then after each
+write. The first start downloads an 18 MB model into the Hugging Face cache.
+`GET /v1/status` shows the progress as `code_search`. Costs and limits:
+[ADR `vectors-beside-the-store`](../adr/vectors-beside-the-store.md).
+
+If the model does not load, the daemon runs on without the search and tries
+again after 15 seconds, then less often, up to every 15 minutes.
+
 ## The default port can be taken
 
 The default port, 37383, is inside Linux's ephemeral range (32768-60999), so an

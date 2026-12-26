@@ -6915,6 +6915,12 @@ pub(crate) enum DaemonAction {
         /// rotation (one token for the daemon lifetime).
         #[arg(long)]
         token_ttl_ms: Option<u64>,
+        /// Find code by meaning: keep a vector for each symbol in memory, made
+        /// in the background by a small local model. The first start downloads
+        /// the model (18 MB). Without it, `search_code` needs a store that was
+        /// ingested with `--embed`.
+        #[arg(long)]
+        embed: bool,
     },
     /// Run the daemon in the current process.
     #[command(hide = true)]
@@ -6935,6 +6941,12 @@ pub(crate) enum DaemonAction {
         /// Access-token lifetime in milliseconds (issue #70). See `Start`.
         #[arg(long)]
         token_ttl_ms: Option<u64>,
+        /// Find code by meaning: keep a vector for each symbol in memory, made
+        /// in the background by a small local model. The first start downloads
+        /// the model (18 MB). Without it, `search_code` needs a store that was
+        /// ingested with `--embed`.
+        #[arg(long)]
+        embed: bool,
         /// Existing file that receives the error if the daemon fails.
         /// `eg daemon start` passes it to learn why its child exited.
         #[arg(long, hide = true)]

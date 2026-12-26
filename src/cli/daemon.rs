@@ -10,12 +10,14 @@ pub(crate) fn daemon(action: DaemonAction) -> Result<()> {
             port,
             write_queue_capacity,
             token_ttl_ms,
+            embed,
         } => {
             let mut config = DaemonConfig::new(data_dir);
             config.host = host;
             config.port = port;
             config.write_queue_capacity = write_queue_capacity;
             config.token_ttl_ms = token_ttl_ms;
+            config.embed = embed;
             let metadata = crate::daemon::start_background(&config)?;
             println!("daemon started at {}", metadata.address);
             Ok(())
@@ -26,6 +28,7 @@ pub(crate) fn daemon(action: DaemonAction) -> Result<()> {
             port,
             write_queue_capacity,
             token_ttl_ms,
+            embed,
             startup_error_file,
         } => {
             let mut config = DaemonConfig::new(data_dir);
@@ -33,6 +36,7 @@ pub(crate) fn daemon(action: DaemonAction) -> Result<()> {
             config.port = port;
             config.write_queue_capacity = write_queue_capacity;
             config.token_ttl_ms = token_ttl_ms;
+            config.embed = embed;
             // On a Sprite, calls and ingest jobs hold the Sprite running.
             crate::sprite_task::install(crate::sprite_task::DAEMON_TASK);
             startup_error_file.map_or_else(

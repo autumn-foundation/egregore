@@ -253,6 +253,12 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
         "a connection takes a soon guard, the write worker one per write, each ingest job a busy guard",
     ),
     (
+        "daemon/code_search.rs",
+        "Builder::new()",
+        1,
+        "the thread that makes vectors takes a busy guard while it has work, and none while it waits",
+    ),
+    (
         "run_log.rs",
         "thread::spawn(",
         1,
@@ -273,6 +279,10 @@ fn every_detached_start_on_the_index_sprite_holds_it() {
         ("serve_feed.rs", include_str!("../serve_feed.rs")),
         ("serve_data.rs", include_str!("../serve_data.rs")),
         ("daemon.rs", include_str!("../daemon.rs")),
+        (
+            "daemon/code_search.rs",
+            include_str!("../daemon/code_search.rs"),
+        ),
         ("mcp.rs", include_str!("../mcp.rs")),
         ("run_log.rs", include_str!("../run_log.rs")),
     ];

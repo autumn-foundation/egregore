@@ -104,6 +104,9 @@ pub fn start_background(config: &DaemonConfig) -> Result<DaemonMetadata> {
     if let Some(token_ttl_ms) = config.token_ttl_ms {
         command.arg("--token-ttl-ms").arg(token_ttl_ms.to_string());
     }
+    if config.embed {
+        command.arg("--embed");
+    }
     // Without a writable temp dir the daemon can still start; only the cause
     // of a failure is lost.
     let error_file = tempfile::NamedTempFile::new().ok();
