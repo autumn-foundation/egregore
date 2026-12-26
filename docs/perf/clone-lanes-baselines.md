@@ -54,3 +54,32 @@ Both walks open a Tree-sitter cursor per inner node (118,006 in the
 
 Answers: 14 (7 flag sets over r4 and self), sha256
 `1559a0aea84bb71906e36648cb1a72587f984fd4a9ca91c8852b8b31b429c3cd`.
+
+## After: links kept from the walk, windows hashed as slices
+
+- Both tokenizers move one Tree-sitter cursor through the body instead of
+  opening one per inner node.
+- `rename-slips` keeps the path of ancestors it walked down, and the sibling it
+  just left, instead of asking each identifier for them. `Node::parent`,
+  `Node::prev_sibling` and `Node::next_sibling` are gone from the lane.
+- `shingle_set` lays the separated tokens out once and hashes each window as
+  one slice, and sorts and deduplicates in place. The digests are the same.
+
+| run | Ir | Δ Ir | `tokens` − `parse` | Δ | `shingles` | Δ | allocs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| near.r2 | 1,030,155,376 | −7.2% | 128,168,404 | −2.9% | 55,084,118 | −58.1% | 384,606 |
+| near.r4 | 3,497,516,316 | −6.2% | 372,330,660 | −3.1% | 156,867,631 | −58.4% | 1,571,833 |
+| families.r4 | 3,407,722,524 | −6.2% | 369,323,236 | −3.0% | 152,587,332 | −58.3% | 1,557,684 |
+| slips.r2 | 1,021,987,006 | −11.7% | 181,866,448 | −43.3% | 0 | | 497,057 |
+| slips.r4 | 3,427,148,467 | −9.8% | 520,744,826 | −42.5% | 0 | | 1,967,451 |
+
+dhat (C heap), r4: `near-clones` 39,010,424 bytes (−38.3%) in 367,592 blocks
+(−22.8%); `rename-slips` 43,928,920 bytes (−29.6%) in 371,814 blocks (−21.4%).
+
+`near-clones` gains its instructions in `shingle_set`; its single cursor
+mostly saves C allocations. `rename-slips` allocates 0.2% more on the Rust
+side, for the ancestor stack of each body.
+
+Answers sha256: `1559a0aea84bb71906e36648cb1a72587f984fd4a9ca91c8852b8b31b429c3cd`
+(identical to the baseline, over the same graphs). What is left is reading the
+graph (about a third of each lane) and Tree-sitter parsing (about 31%).
