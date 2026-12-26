@@ -450,12 +450,17 @@ fn with_tabs_expanded(line: &str) -> String {
 }
 
 /// The code spans of one line: the text between two backtick runs of equal
-/// length. An unmatched run opens nothing.
+/// length. An unmatched run or an escaped backtick opens nothing.
 fn code_spans(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = line;
     std::iter::from_fn(move || {
         loop {
             let open = rest.find('`')?;
+            let before = rest[..open].trim_end_matches('\\');
+            if (open - before.len()) % 2 == 1 {
+                rest = &rest[open + 1..];
+                continue;
+            }
             let run = backticks(&rest[open..]);
             let after = &rest[open + run..];
             let Some(close) = closing_run(after, run) else {
@@ -529,6 +534,9 @@ mod tests {
         assert_eq!(spans("a `b` c ``d ` e`` `f`"), ["b", "d ` e", "f"]);
         assert_eq!(spans("open ` only"), Vec::<&str>::new());
         assert_eq!(spans("`` x `y`"), ["y"]);
+        // An escaped backtick opens nothing; in a span a backslash is text.
+        assert_eq!(spans(r"a \` b, then `c()`"), ["c()"]);
+        assert_eq!(spans(r"\\`a` \``b` `c\` d"), ["a", "b", r"c\"]);
     }
 
     #[test]
