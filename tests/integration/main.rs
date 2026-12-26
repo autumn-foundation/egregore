@@ -32,6 +32,7 @@ mod bulk_ingest;
 mod bundle;
 mod bundle_prose_scrub;
 mod call_callee_identity;
+mod call_habits;
 mod capture_bench;
 mod capture_command_redaction;
 mod capture_coverage;
