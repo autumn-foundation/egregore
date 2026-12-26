@@ -27,7 +27,8 @@
 #   4. asks a wider set of questions of an uninstrumented daemon, over that
 #      store and over one with deleted, restored and retracted records, and
 #      prints the sha256 of all answers (`equivalence.txt`). A before/after
-#      pair with the same hash gave byte-identical answers.
+#      pair with the same hash gave byte-identical answers. Use one <out-dir>
+#      for both: a store built again has other scan times, and another hash.
 #
 # Wall-clock is NOT a counter here (shared vCPUs).
 #
@@ -107,6 +108,15 @@ PY
   done <"$out_dir/memory.ids"
 }
 
+# Scans the repositories that every store holds, once.
+scan_shared_graphs() {
+  local graph
+  for graph in itoa json ripgrep; do
+    [[ -f "$out_dir/$graph.jsonl" ]] || "$eg_bin" scan "$corpus/$graph" --no-index \
+      --out "$out_dir/$graph.jsonl" >/dev/null 2>&1
+  done
+}
+
 # Builds the store for one size once; later runs reuse it.
 build_store() {
   local commits="$1" store="$out_dir/h$1.store" graph
@@ -114,10 +124,7 @@ build_store() {
   rm -rf "$store"
   "$eg_bin" scan-history "$corpus/semver" --max-commits "$commits" --no-index \
     --out "$out_dir/semver$commits.jsonl" >/dev/null 2>&1
-  for graph in itoa json ripgrep; do
-    [[ -f "$out_dir/$graph.jsonl" ]] || "$eg_bin" scan "$corpus/$graph" --no-index \
-      --out "$out_dir/$graph.jsonl" >/dev/null 2>&1
-  done
+  scan_shared_graphs
   # One log of 400 lines with 40 distinct errors.
   python3 - >"$out_dir/app.log" <<'PY'
 words = "alpha beta gamma delta store index parse fetch".split()
@@ -140,6 +147,7 @@ build_churn_store() {
   local store="$out_dir/churn.store" tree="$out_dir/churn-tree" n
   [[ -f "$store.done" ]] && return 0
   rm -rf "$store" "$tree"
+  scan_shared_graphs
   git clone -q "$corpus/semver" "$tree"
   "$eg_bin" scan-history "$tree" --max-commits 40 --no-index \
     --out "$out_dir/churn.jsonl" >/dev/null 2>&1
