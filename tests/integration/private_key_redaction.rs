@@ -103,21 +103,8 @@ fn start_mock_github(routes: Vec<(&'static str, Value)>) -> String {
     format!("http://{addr}")
 }
 
-#[test]
-fn import_github_masks_every_line_of_a_private_key() {
-    const SENTINELS: &[&str] = &[
-        "WardenIssueKey",
-        "WardenDsaKey",
-        "WardenPgpKey",
-        "WardenPullKey",
-        "WardenCommentKey",
-        "WardenReviewKey",
-        "WardenInlineKey",
-        "WardenHunkKey",
-        "WardenCutHunkKey",
-        "WardenDismissKey",
-        "WardenQuotedSecret",
-    ];
+/// A GitHub API whose every free-text field holds a private key.
+fn routes_with_keys() -> Vec<(&'static str, Value)> {
     let at = "2026-01-02T00:00:00Z";
     let issue_body = format!(
         "Deploy fails with this key:\r\n\r\n```\r\n{}\r\n```\r\n\r\nAny idea why it fails?\r\n\
@@ -144,7 +131,7 @@ fn import_github_masks_every_line_of_a_private_key() {
         })
     };
     let ec = |sentinel: &str| key("EC PRIVATE KEY", sentinel, "", "\n");
-    let base = start_mock_github(vec![
+    vec![
         ("/repos/o/r", json!({"full_name": "o/r"})),
         (
             "/repos/o/r/issues",
@@ -196,8 +183,25 @@ fn import_github_masks_every_line_of_a_private_key() {
                 },
             }]),
         ),
-    ]);
+    ]
+}
 
+#[test]
+fn import_github_masks_every_line_of_a_private_key() {
+    const SENTINELS: &[&str] = &[
+        "WardenIssueKey",
+        "WardenDsaKey",
+        "WardenPgpKey",
+        "WardenPullKey",
+        "WardenCommentKey",
+        "WardenReviewKey",
+        "WardenInlineKey",
+        "WardenHunkKey",
+        "WardenCutHunkKey",
+        "WardenDismissKey",
+        "WardenQuotedSecret",
+    ];
+    let base = start_mock_github(routes_with_keys());
     let dir = tempfile::tempdir().expect("temp dir");
     let out = dir.path().join("project.jsonl");
     let state = dir.path().join("state.json");

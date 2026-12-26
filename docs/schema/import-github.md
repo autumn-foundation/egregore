@@ -798,6 +798,15 @@ content matches a known secret pattern from the redaction policy (e.g., lines
 containing `TOKEN=`, `SECRET=`, or matching the token scrubber patterns
 `gh[pousr]_[A-Za-z0-9]{36,}` or `github_pat_[A-Za-z0-9_]{36,}`).
 
+**Secrets of several lines:** the lines of a private key, or of a quoted value
+with a line break, are replaced with one marker, in every body and diff hunk.
+Only its first line looks like a secret on its own. A private key with no `END`
+line is masked to the end of the field, because GitHub cuts a diff hunk at the
+commented line. A re-import does not rewrite an issue or PR that has not changed
+since the last run. To mask a key that an older version stored, import again
+with a new `--state-file` and ingest the result. Rotate the key too: the older
+version of the record stays in the history of the store.
+
 ---
 
 ## 9 - Stable ID Composition
