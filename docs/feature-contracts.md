@@ -476,6 +476,24 @@ Honest limits: the rebuilt view is held in memory by readers (interval-based lan
 are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
 routing limit.
 
+### Code history as versions (ADR 0025)
+
+`eg ingest --history-versions` and `eg init --history-versions` store a `scan-history`
+replay as AletheiaDB versions: one node or edge per record and line of first parents,
+one version per change, valid from the commit. A line that rests on another commit is a
+namespace and stores only what differs. Deleted is a version with `deleted: true`.
+
+Contract: `read_all_records_physical` gives the records of the ingested delta stream, so
+every reader answers as over a store of copies. Pinned by
+`src/adapters/aletheiadb/versions/tests.rs` (branched and random repositories, growth,
+cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `init`,
+`refresh`, `export`, `repair`). The placement model is specified and tested against a
+whole-state model in `src/history_lines.rs`. A store has one layout for good; what the
+layout does not take is refused with `history_versions_refused` (exit 1), never stored in
+part as copies. Honest limits: readers still rebuild the delta stream; daemon tools read
+the whole of such a store; `eg re-embed` sees only the current tree's records; the daemon
+adds no commits; no conversion of an existing store yet.
+
 ### First-parent history replay (#651)
 
 `scan-history --first-parent` replays only the first-parent chain of `HEAD`, so each
@@ -642,6 +660,23 @@ binary. See `docs/cli/scan.md`, "Nothing outside the repository is read".
 Honest limit: the check resolves a path, then reads it. A local process that
 swaps a directory for a symlink between the two can still race it; the threat
 model here is repository content, not a concurrent local attacker.
+
+### A planted symlink never makes a write leave the directory (Warden)
+
+A clone can hold a symlink at a name `eg` writes by itself. The sidecar index
+(`<graph>.idx`), the refresh cache (`codegraph-cache.json`), the GitHub import
+state, the encrypted store's marker and `encryption.state`, and the `eg repair`
+reports are written by `crate::fs::replace_file`: a staging file with a random
+name, then a rename that replaces a symlink and never follows it. `eg refresh`
+counts a symlink at the cache path as no cache, so it never reads the target
+and rebuilds every file. `tests/integration/planted_write_symlink.rs` drives
+the scan and refresh cases through the binary.
+
+Honest limits: a path the operator types (`--out graph.jsonl`) is still
+followed when it is a symlink, as a shell redirect would (`--out /dev/stdout`
+needs it), and so is a data directory that is itself a symlink. Do not reuse a
+data directory that came with a repository: its records are whatever the author
+put there.
 
 ### Receiver method calls with an unproven type are `ambiguous` (#589)
 
@@ -2127,7 +2162,7 @@ at 10x records ≤ 2x latency (measured 0.95x).
 The producer commands write it: `eg scan`, `eg scan-history`, and `eg ingest`
 build `<graph>.idx` automatically after writing/validating the graph (opt out
 with `--no-index`; a failed auto-build prints a one-line stderr warning and never
-fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic `.idx.tmp`
+fails the scan/ingest), and `eg index` rebuilds it explicitly (atomic temporary file
 + rename, deterministic bytes) and refuses (exit 2) any graph a cold load would
 reject. A query path never writes it; `eg init`/`eg refresh` build none. Migrated lanes (`deps`, `context`/`symbol`, `at`/`locate`, `file`,
 `who-imports`, `transitive-callers`, `transitive-callees`, `tests`, `change-impact`) take the fast path only for the plain current-state, unscoped
@@ -2486,6 +2521,22 @@ line breaks. `--from` keeps what one function reaches over resolved `CALLS`, wit
 `no_match` (`--from` names nothing) / `no_hash_order`. Leads, never proof (`disclaimer`): macro
 arguments, `{:?}` and serialization of a map, and types nothing states are out of scope. See
 `docs/cli/hash-order.md`.
+
+### `eg query call-habits`
+
+`eg query call-habits` lists production functions that skip a call their peers make. A habit is an
+(anchor, companion) pair: at least `--min-support` (5) callers of the anchor, and at least
+`--min-confidence` (80) percent of them, also call the companion; an anchor that calls the companion
+itself makes none. Only `resolved` and unlabelled `CALLS` between non-test functions count. A break is
+counted in `explained`, never listed, when a callee makes the call (`delegated`), the body names the
+companion or holds an ambiguous call to it (`named`), or every known production caller makes the call
+(`covered_by_callers`). One row per (function, missing companion) under its strongest habit, ranked by
+`(keeper_count + 1) / (caller_count + 2)` compared exactly in integers, then path, position, name and
+record ID. `--under` narrows rows, never what habits are learned from. HEAD-anchored over history
+(head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / bad `--repo`; 2 `no_functions` /
+`scope_not_found` / `no_habits` / `no_broken_habits`. Leads, never proof (`disclaimer`): unresolved and
+external calls, and the order, arguments and conditions of calls, are out of scope. See
+`docs/cli/call-habits.md`.
 
 ### `eg query stale-mentions`
 
@@ -3357,8 +3408,8 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
 store of 765,000 records peaks at 5.5 GiB over both processes, where it was
-killed past 13 GiB. `browse_nodes` and `node_neighbors` read it into a slim
-copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
+killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and
+`node_neighbors` read it into a slim copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
 whole records take 1.5 GiB; the answers are the same. See "Memory of a large
 store" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
@@ -3379,7 +3430,8 @@ validation reads it only for a semantic drift node, every evidence link
 and retraction of a batch shares one read, the shared-store check finds
 `Repository` nodes through the label index and non-codegraph edges through
 the edge index, and the index persist is deferred to a quiet queue (2 s),
-at most 30 s, and daemon stop. A 7-record write to a 143,000-record store
+at most 30 s, and daemon stop, once one write in 40 (at most 20,000) is not
+persisted. A 7-record write to a 143,000-record store
 went from 4.5 s to 0.4 s. `DaemonClient` waits out `queue_full` for up to
 30 s (`QUEUE_FULL_RETRY_BUDGET`) before the 429 reaches a feed caller, and
 `eg query semantic --daemon` answers a store with no vector index (exit 2)
@@ -3392,11 +3444,13 @@ does not change; the first call after such a pause reads the store again. See
 "Memory at rest" in `docs/cli/serve.md`.
 The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
 `store_freshness`, the stamp of `search_code`, `inspect_store`, `symbol_at`
-(but not `tx_as_of`), `hot_paths` and `blast_radius` itself (ADR
-0024): it walks the stored edges from what the call names, reads only the
+(but not `tx_as_of`), `hot_paths`, `browse_nodes`, `node_neighbors` and
+`blast_radius` itself (ADR 0024): it walks the stored edges from what the call names, reads only the
 records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
 commit is read whole. One read of more than 50,000 records runs at a time.
+What the freshness stamp reads is kept until the next write, so a burst of
+`search_code` calls reads it once.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

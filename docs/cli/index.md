@@ -99,7 +99,7 @@ The `has_temporal_history` flag is `true` when the indexed graph is a
 `Commit` node is present. The loader uses it to decide, before hydrating,
 whether the fast path is sound (see the next section).
 
-The write is atomic (`.idx.tmp` then rename), so a reader never observes a torn
+The write is atomic (a temporary file with a random name, then a rename), so a reader never observes a torn
 index. Repeated builds of an unchanged graph produce a byte-identical `.idx`.
 
 ## Content-addressed validity + transparent fallback

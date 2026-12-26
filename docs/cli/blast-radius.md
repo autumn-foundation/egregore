@@ -31,6 +31,10 @@ composes lanes that already exist into one answer:
   ladder of `resolve-frames`, so a fed store needs no resolution pass.
   `counts.runtime` counts both kinds and `counts.runtime_spans` the spans.
 
+The radius of a file includes every symbol that the file defines, so a task,
+a failure or an error on one of them is a row also when nothing calls that
+symbol.
+
 Every row is a lead to inspect, never proof of breakage. The absence of a
 row is not proof that a change is safe.
 

@@ -136,6 +136,9 @@ Before this, the first refresh after a bootstrap retired nothing: a file
 deleted, or a function renamed, before that refresh stayed live in every
 query forever.
 
+A symlink at the cache path counts as no cache. The refresh neither reads nor
+writes its target, and replaces the link with a regular file.
+
 ### Committed, then deleted before the refresh
 
 History records are stamped at the commit they were replayed at, and the
@@ -195,6 +198,9 @@ as `history:`, and its `message`, when there is one, as `history_message:`.
 
 History replay reads committed Git objects only; the working tree, the
 index and `HEAD` are never changed.
+
+A store built with `--history-versions` gets the new commits as versions too,
+without a flag ([ADR 0025](../adr/0025-history-as-versions.md)).
 
 ---
 

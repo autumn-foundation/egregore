@@ -116,6 +116,70 @@ pub fn read_repo_file(repo_root: &Path, path: &Path) -> std::io::Result<String> 
     std::fs::read_to_string(path)
 }
 
+/// Replaces `path` with a regular file that holds `bytes`.
+///
+/// Every file `eg` writes under a name the operator did not type (a sidecar
+/// index, the refresh cache, a store marker) goes through here. Its directory
+/// is often a cloned repository, so its content is attacker-controlled: a
+/// committed symlink at the final name, or at a predictable staging name,
+/// would send a plain write to any file of the operator. The staging file has
+/// a random name and is created exclusively, and the rename replaces a symlink
+/// at `path` instead of following it. A reader sees the old content or the new
+/// content, never a part of it.
+///
+/// A device or a pipe the operator named (`--state-file /dev/null`) is
+/// written, not replaced. Git cannot carry one, so no repository plants it.
+///
+/// # Errors
+///
+/// Returns the I/O error of the write or the rename. `path` is unchanged then.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|found| {
+        let kind = found.file_type();
+        !kind.is_file() && !kind.is_symlink() && !kind.is_dir()
+    }) {
+        return std::fs::write(path, bytes);
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".egregore-");
+    // The mode of the regular file it replaces, or of an ordinary new file (the
+    // umask applies), not the private mode of a temporary file.
+    #[cfg(unix)]
+    let kept = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|found| found.permissions());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = kept.as_ref().map_or(0o666, |kept| kept.mode() & 0o777);
+        builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let mut staged = builder.tempfile_in(parent)?;
+    // The umask can only have narrowed the kept mode, so no content was exposed.
+    #[cfg(unix)]
+    if let Some(kept) = kept {
+        staged.as_file().set_permissions(kept)?;
+    }
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+/// Whether `path` is present and is not a symlink.
+///
+/// A file [`replace_file`] wrote is never a symlink, so a reader of such a
+/// file treats one as absent instead of reading what it points at.
+#[must_use]
+pub fn exists_unlinked(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_symlink())
+}
+
 /// Discovers supported source files (Rust, Python, TypeScript, Go) under a repository root.
 ///
 /// # Errors

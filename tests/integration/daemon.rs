@@ -11016,6 +11016,17 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
             serde_json::json!({"limit": "x"}),
             "bad_request",
         ),
+        (
+            "browse_nodes",
+            serde_json::json!({"limit": -1}),
+            "bad_request",
+        ),
+        (
+            "browse_nodes",
+            serde_json::json!({"text": 7}),
+            "bad_request",
+        ),
+        ("node_neighbors", serde_json::json!({}), "missing_field"),
     ] {
         let body = ask(verb, &params, &now);
         assert_eq!(body["error"]["code"], code, "{verb} {params}: {body}");
@@ -11025,6 +11036,8 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
         ("freshness_basis", serde_json::json!({})),
         ("inspect_store", serde_json::json!({})),
         ("hot_paths", serde_json::json!({})),
+        ("browse_nodes", serde_json::json!({})),
+        ("node_neighbors", serde_json::json!({"id": "x"})),
         ("blast_radius", serde_json::json!({"range": "a..b"})),
         (
             "symbol_at",
@@ -11077,6 +11090,16 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
             "invalid_timestamp",
         ),
         ("hot_paths", serde_json::json!({}), "no_spans"),
+        (
+            "browse_nodes",
+            serde_json::json!({"repo": "no/such"}),
+            "unknown_repository_selector",
+        ),
+        (
+            "node_neighbors",
+            serde_json::json!({"id": "no-such-id"}),
+            "no_match",
+        ),
     ] {
         let body = ask(verb, &params, &now);
         assert_eq!(body["ok"], true, "{verb} {params}: {body}");
@@ -11125,6 +11148,19 @@ fn query_verb_conformance() {
         body["result"]["payload"]["records"].clone()
     };
     assert_eq!(stored(), 0);
+    let basis = |as_of: &serde_json::Value| {
+        response_json(&http_json(
+            &metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": "vqc-basis", "agent_id": "verb-test-agent",
+                "verb": "freshness_basis", "params": {}, "as_of": as_of,
+            }),
+        ))
+    };
+    let empty = basis(&serde_json::Value::Null);
+    assert_eq!(empty["result"]["repositories"], serde_json::json!([]));
 
     let records = graph_records_json(&graph_path);
     let ingest_res = http_json(
@@ -11151,6 +11187,17 @@ fn query_verb_conformance() {
         .map(|record| record["id"].to_string())
         .collect();
     assert_eq!(stored(), ids.len());
+    // So does the kept freshness basis, which gives the same answer twice and
+    // answers no other instant.
+    let first = basis(&serde_json::Value::Null);
+    assert_eq!(
+        first["result"]["repositories"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    assert_eq!(basis(&serde_json::Value::Null), first);
+    let past = basis(&serde_json::json!({"valid_time": "2026-01-01T00:00:00Z"}));
+    assert_eq!(past["error"]["code"], "not_implemented", "{past}");
 
     // ── (e) unknown verb → bad_request with field: "verb" ─────────────────────
     {

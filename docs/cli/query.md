@@ -92,6 +92,8 @@ eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,
 eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query test-hazards     --data-dir <DIR>  [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
+eg query call-habits      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--min-confidence PERCENT] [--limit N] [--format json|text]
+eg query call-habits      --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--min-confidence PERCENT] [--limit N] [--format json|text]
 eg query hash-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--from <NAME|RECORD_ID>] [--max-depth N] [--include-ambiguous] [--include-tests] [--include-unclear] [--limit N] [--format json|text]
 eg query hash-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--from <NAME|RECORD_ID>] [--max-depth N] [--include-ambiguous] [--include-tests] [--include-unclear] [--limit N] [--format json|text]
 eg query stale-mentions   --graph <PATH>    [--repo-path <DIR>] [--repo <SELECTOR>] [--under <PREFIX>] [--exclude <PREFIX>]... [--limit N] [--format json|text]
@@ -327,6 +329,10 @@ Evidence-backed audit subcommands have their own pages:
   call chain; `sources` ranks those calls by the tests that share them, and
   `--test` explains one test by the name CI prints
   ([test-hazards.md](test-hazards.md)).
+- `eg query call-habits` — **which functions skip a call their peers always
+  make?** Learns from the call graph which calls travel together, and names the
+  callers that leave one out, with the peers to compare them to
+  ([call-habits.md](call-habits.md)).
 - `eg query hash-order` — **where can hash iteration order reach a result?**
   Every Rust function that collects, prints, picks or breaks a tie in the
   random order of a `HashMap` or `HashSet` without sorting; `--from` keeps what

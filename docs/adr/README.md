@@ -25,3 +25,4 @@ Use filenames like `0001-standalone-repo.md`.
 - [0022: The Servers Give Memory Back](0022-memory-at-rest.md)
 - [0023: A Committed Write Receipt Lasts 24 Hours](0023-write-receipts-expire.md)
 - [0024: The Daemon Answers the Tools From the Store](0024-tools-answered-in-the-daemon.md)
+- [0025: Code History as AletheiaDB Versions](0025-history-as-versions.md)

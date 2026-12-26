@@ -249,6 +249,7 @@ pub const LANES: &[&[&str]] = &[
     &["load-bearing"],
     &["stability"],
     &["effects"],
+    &["call-habits", "--min-support", "2"],
     &["hash-order"],
     // An empty tree: the prose of a real one is in stale_mentions.rs.
     &["stale-mentions", "--repo-path", "tests/fixtures/rust_basic"],

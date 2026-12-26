@@ -194,6 +194,8 @@ wins and this document needs a fix.
 | `inspect_store`         | implemented | none | The answer of the MCP `inspect_store` tool (ADR 0024) |
 | `symbol_at`             | implemented | `name: string`, `commit: string` or `instant: string` (RFC 3339), `candidate?: string` | The answer of the MCP `symbol_at` tool at a commit or an instant (ADR 0024) |
 | `hot_paths`             | implemented | those of the MCP `hot_paths` tool, all optional | The answer of the MCP `hot_paths` tool (ADR 0024) |
+| `browse_nodes`          | implemented | those of the MCP `browse_nodes` tool, all optional | The answer of the MCP `browse_nodes` tool (ADR 0024) |
+| `node_neighbors`        | implemented | `id: string`, `limit?: u64` | The answer of the MCP `node_neighbors` tool (ADR 0024) |
 | `freshness_basis`       | implemented | none | What a client needs to judge how fresh the store is (ADR 0024) |
 | `criteria_for_task`      | implemented | `task_id: string`            | Task acceptance-criteria/evidence context over [`docs/schema/project-graph.md`](project-graph.md); daemon face of `eg query task`. |
 | `tests_for_symbol`       | implemented | `handle: string`, `max_depth?: u64` (default 5, min 1), `repo?: string`, `at?: string`, `as_of?: string` | Tests that exercise a symbol over inbound `CALLS` edges (issue #126); daemon face of `eg query tests`. |
@@ -619,7 +621,7 @@ Coordination: issue #15 updates this response shape. Issue #10's future
 
 ---
 
-### `blast_radius`, `symbol_context`, `task_evidence`, `failure_history`, `inspect_store`, `symbol_at`, `hot_paths`, `freshness_basis`
+### `blast_radius`, `symbol_context`, `task_evidence`, `failure_history`, `inspect_store`, `symbol_at`, `hot_paths`, `browse_nodes`, `node_neighbors`, `freshness_basis`
 
 The answers of the MCP tools, each worked out from the part of the store that
 the question reaches (ADR 0024).
@@ -644,10 +646,10 @@ parameter is `missing_field`, and one of the wrong type is `bad_request`. An
 `symbol_at` at its own `commit` or `instant`. `blast_radius` with both `handle`
 and `range`, and `symbol_at` without exactly one of `commit` and `instant`, are
 `bad_request`. A build without `range` answers it with `missing_field` for
-`params.handle`. The daemon keeps the counts of `inspect_store` until the next
-write. One read of more than 50,000 records runs at a time. A request that waits
-for it past `budget.timeout_ms` is `query_timeout`, so ask for more than the 5 s default:
-`eg serve` asks for 60 s.
+`params.handle`. The daemon keeps the counts of `inspect_store` and
+the answer of `freshness_basis` until the next write. One read of more than
+50,000 records runs at a time. A request that waits for it past `budget.timeout_ms` is
+`query_timeout`, so ask for more than the 5 s default: `eg serve` asks for 60 s.
 
 ### `clone_classes`
 
@@ -1009,6 +1011,7 @@ observability endpoints in `daemon-api.md` §8):
   "verbs": [
     { "name": "agent_sessions_for_repo", "status": "implemented" },
     { "name": "blast_radius",            "status": "implemented" },
+    { "name": "browse_nodes",            "status": "implemented" },
     { "name": "clone_classes",           "status": "implemented" },
     { "name": "criteria_for_task",       "status": "implemented" },
     { "name": "drift",                   "status": "reserved" },
@@ -1020,6 +1023,7 @@ observability endpoints in `daemon-api.md` §8):
     { "name": "hot_paths",               "status": "implemented" },
     { "name": "inspect_store",           "status": "implemented" },
     { "name": "locate",                  "status": "implemented" },
+    { "name": "node_neighbors",          "status": "implemented" },
     { "name": "observations_for_symbol", "status": "implemented" },
     { "name": "semantic_search",         "status": "implemented" },
     { "name": "symbol_at",               "status": "implemented" },

@@ -3,7 +3,8 @@
 ## Status
 
 Accepted, 2026-12-25. Takes the next step that ADR 0022 names. Extended the
-same day to every read tool but the explorer (points 6 to 8).
+same day to every read tool but the explorer (points 6 to 8), and on
+2026-12-26 to the explorer (point 9).
 
 ## Context
 
@@ -55,9 +56,25 @@ directions, and by label.
    history store could cite another commit than the CLI did. A partial read
    gives the order of the store, as the CLI reads it. Like the full read, it
    leaves out evicted repositories and unknown schema versions.
+9. **The freshness basis is kept until the next write** (added 2026-12-26).
+   Every `search_code` asks for it, and it reads every version of every file.
+   It takes no parameter and answers at `HEAD` only, so the write count alone
+   says whether a kept answer still holds. The count is taken before the read:
+   a write that lands meanwhile costs one more read and is never missed.
+   Counters: `docs/perf/tool-answers-baselines.md`.
 
-Still over a full read: the explorer, which keeps its slim copy, and
-`symbol_at` with `tx_as_of`, for which the daemon rebuilds every commit. On the
+9. **The explorer counts over borrowed nodes.** `browse_nodes` shows a page, but
+   its counts cover every node. AletheiaDB lends a stored node without a copy,
+   so the daemon matches and counts on the few fields that a match reads, in ID
+   order, and decodes no record (`src/adapters/aletheiadb/overview.rs`). Then
+   it reads the nodes of the page and their containers. The rows and the counts
+   come from the same code as over a full read (`Listing` in `src/explore.rs`).
+   A `repo` filter needs the owner of every node, so it also reads the
+   containment edges. `node_neighbors` reads the node, its edges and the far
+   ends. The fleet writes every few minutes, so nearly every page of the
+   explorer paid for a whole read before.
+
+Still over a full read: `symbol_at` with `tx_as_of`, for which the daemon rebuilds every commit. On the
 store below that ran a machine with 16 GB out of memory. It needs its own
 change.
 
@@ -76,7 +93,10 @@ identical.
 | Of a file with 400,000 call edges in reach | 37.1 s, 6,195 MB | 13.7 s, 6,056 MB |
 | Four files at once | 28.1 s, 6,727 MB | 29.0 s, 6,167 MB |
 
-- In the last three rows, `eg serve` also held the explorer's copy (250 MB).
+- In the last three rows, `eg serve` also held the explorer's copy (250 MB),
+  which it no longer takes.
+- `browse_nodes` after a write went from about 20 s to 0.35 s on a plain scan of
+  960,000 records. See "Memory of a tool call" in `docs/cli/serve.md`.
 
 The tools of points 6 and 7, on the same store and measured the same way:
 

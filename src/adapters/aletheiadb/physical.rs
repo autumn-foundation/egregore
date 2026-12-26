@@ -1,6 +1,8 @@
 //! Reads of the physical inventory: every stored version of every record,
 //! with no temporal deduplication, tombstone filtering or version collapse.
 
+use std::collections::BTreeSet;
+
 use super::{
     AdapterResult, EmbeddedAletheiaSink, InspectStoreReport, optional_str_property, read_back_error,
 };
@@ -149,6 +151,41 @@ impl EmbeddedAletheiaSink {
                     body: stored_body(version, record)?,
                 });
             }
+        }
+        self.for_each_history_record(visit)
+    }
+
+    /// Hands `visit` the records that the version layout keeps, as the
+    /// versions of a `scan-history` file.
+    fn for_each_history_record(&self, visit: &mut dyn FnMut(StoredVersion)) -> AdapterResult<()> {
+        let history = self.history_records(None, &BTreeSet::new())?;
+        for batch in history.batches {
+            for (place, record) in (0..).zip(batch.nodes.into_iter().chain(batch.edges)) {
+                visit(StoredVersion {
+                    class: match record {
+                        GraphRecord::Node { .. } => StoredVersionClass::Node,
+                        GraphRecord::Edge { .. } => StoredVersionClass::Edge,
+                        GraphRecord::Tombstone { .. } => StoredVersionClass::Tombstone,
+                    },
+                    record_id: record.id().to_owned(),
+                    write_order: (batch.batch, place),
+                    superseded_deletion_of: None,
+                    body: StoredVersionBody::Known(Box::new(record)),
+                });
+            }
+        }
+        for (place, unknown) in (0..).zip(history.unknown) {
+            visit(StoredVersion {
+                class: if unknown.is_edge {
+                    StoredVersionClass::Edge
+                } else {
+                    StoredVersionClass::Node
+                },
+                record_id: unknown.id,
+                write_order: (0, place),
+                superseded_deletion_of: None,
+                body: StoredVersionBody::Unknown(unknown.version),
+            });
         }
         Ok(())
     }

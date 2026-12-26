@@ -68,6 +68,16 @@ pub enum Question<'q> {
     },
     /// The span signatures with their buckets, and the code that they ran.
     HotPaths,
+    /// The nodes `ids`, and which repository owns each.
+    Nodes {
+        /// The record IDs.
+        ids: &'q [String],
+    },
+    /// The node `id`, and the nodes one edge away.
+    Neighbors {
+        /// The record ID.
+        id: &'q str,
+    },
     /// The files and symbols that differ between two commits.
     Changes {
         /// The older commit, or a prefix of it.
@@ -122,6 +132,11 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the store cannot read a node or edge.
     pub fn reach(&self, question: Question<'_>) -> AdapterResult<Reach> {
+        // The walk follows stored edges, and a versioned history keeps the
+        // edges of every commit on one node.
+        if self.has_versioned_history() {
+            return Ok(Reach(None));
+        }
         let mut walk = Walk {
             sink: self,
             picked: Selection::default(),
@@ -129,7 +144,13 @@ impl EmbeddedAletheiaSink {
         };
         // Two repositories that share a commit are told apart by every edge
         // of the store, so no part of it is enough.
-        if walk.repositories_share_a_commit()? {
+        // A row of a node shows the stored version and its containers, which
+        // no commit decides.
+        let by_containment = matches!(
+            question,
+            Question::Nodes { .. } | Question::Neighbors { .. }
+        );
+        if !by_containment && walk.repositories_share_a_commit()? {
             return Ok(Reach(None));
         }
         walk.frame()?;
@@ -154,6 +175,20 @@ impl EmbeddedAletheiaSink {
                 }
             }
             Question::HotPaths => walk.spans()?,
+            Question::Nodes { ids } => {
+                for id in ids {
+                    walk.pick_owned(id)?;
+                }
+            }
+            Question::Neighbors { id } => {
+                walk.pick_owned(id)?;
+                for direction in [Direction::In, Direction::Out] {
+                    for hop in walk.hops(id, &EdgeLabel::ALL, direction)? {
+                        walk.picked.edges.insert(hop.edge);
+                        walk.pick_owned(&hop.far)?;
+                    }
+                }
+            }
             Question::Changes { base, head } => {
                 if !walk.changes(base, head)? {
                     return Ok(Reach(None));
@@ -325,6 +360,27 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// [`Self::pick`], with the code that a drift node is about: that code
+    /// says who owns it.
+    fn pick_owned(&mut self, id: &str) -> AdapterResult<()> {
+        self.pick(id)?;
+        if !self.is_kind(id, &[NodeKind::SemanticDrift])? {
+            return Ok(());
+        }
+        for hop in self.hops(id, &[EdgeLabel::DriftsFrom], Direction::Out)? {
+            self.pick_hop(&hop)?;
+        }
+        let versions: Vec<NodeId> = self.sink.node_lookup.nodes_of(id).collect();
+        for node in versions {
+            for key in ["drift_target_record_id", "drift_prior_record_id"] {
+                if let Some(about) = self.property(node, key)? {
+                    self.pick(&about)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pick_hop(&mut self, hop: &Hop) -> AdapterResult<()> {
         self.picked.edges.insert(hop.edge.clone());
         self.pick(&hop.far)
@@ -485,13 +541,20 @@ impl Walk<'_> {
     /// The vector nodes of an embedded store stay out: there is one for each
     /// symbol, and no answer reads them.
     fn other_domains(&mut self) -> AdapterResult<()> {
-        let others: Vec<String> = self
+        let mut others: Vec<String> = self
             .sink
             .node_lookup
             .record_ids()
             .filter(|id| !id.starts_with(CODE_PREFIX))
             .map(str::to_owned)
             .collect();
+        // A history replay gives its drift nodes the prefix of the code.
+        for node in self.of_kind(NodeKind::SemanticDrift) {
+            others.extend(
+                self.property(node, "codegraph_id")?
+                    .filter(|id| id.starts_with(CODE_PREFIX)),
+            );
+        }
         let mut span_code = SpanCodes::default();
         for id in others {
             if self.is_kind(&id, &[NodeKind::EmbeddingVector])? {

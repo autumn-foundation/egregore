@@ -152,3 +152,22 @@ re-ingest into each (`2ce50d56…928ab`; trunk and the change both report
 node records, unchanged here). `eg query deps`, `symbol`, `who-imports`,
 `transitive-callers --all-history` and `eg inspect --data-dir` are
 byte-identical across the two stores.
+
+## 2026-12-26: code history as versions (ADR 0025)
+
+`eg ingest <history.jsonl> --adapter embedded`, without and with
+`--history-versions`, release build, 4 cores, one run each into a new store.
+"Read" is one `eg query symbol` that finds nothing. Memory is the peak resident
+size.
+
+| history | layout | disk (MB) | ingest (s) | ingest peak (MB) | read (s) | read peak (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| flask, 400 commits | copies | 324 | 14.9 | 1,058 | 7.2 | 1,383 |
+| flask, 400 commits | versions | 70 | 24.9 | 310 | 3.6 | 795 |
+| tokio, 60 commits | copies | 791 | 49.2 | 2,711 | 21.1 | 3,661 |
+| tokio, 60 commits | versions | 569 | 52.2 | 2,350 | 19.7 | 3,424 |
+
+The gain grows with the number of commits per record: tokio's 60 commits are
+mostly the first full tree, which both layouts store once. The versioned
+ingest is slower because it writes each commit in transactions of its own.
+The sorted exports of the two flask stores are identical.

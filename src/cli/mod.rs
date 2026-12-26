@@ -27,6 +27,7 @@ mod belief_timeline;
 pub(crate) mod blast_radius;
 mod brief;
 mod bundle;
+mod call_habits;
 mod candidates;
 mod capture_bench;
 mod capture_coverage;
@@ -200,6 +201,7 @@ pub(crate) use audit::*;
 pub(crate) use belief_timeline::*;
 pub(crate) use brief::*;
 pub(crate) use bundle::*;
+pub(crate) use call_habits::*;
 pub(crate) use candidates::*;
 pub(crate) use capture_bench::*;
 pub(crate) use change_impact::*;
@@ -1299,6 +1301,11 @@ pub(crate) enum Commands {
         /// Include raw literal values in scanned records.
         #[arg(long)]
         raw_literals: bool,
+        /// Keep one node per code record and branch, with a version for each
+        /// change, instead of a copy per change (ADR 0025). Opt-in, for a
+        /// new store only; `eg refresh` then goes on the same way.
+        #[arg(long)]
+        history_versions: bool,
         /// Replay only the N most-recent commits reachable from HEAD
         /// (issue #519; same flag as `eg scan-history`). Without any window
         /// flag `init` replays full history.
@@ -1395,6 +1402,14 @@ pub(crate) enum Commands {
         #[cfg(feature = "embedded-aletheiadb")]
         #[arg(long, default_value_t = 1000)]
         bulk_batch_size: usize,
+        /// Write the code history of a `scan-history` graph as versions: one
+        /// node per code record and branch, with a version for each change,
+        /// instead of a copy per change (ADR 0025). Opt-in, for
+        /// `--adapter embedded` and a store without history. Later ingests
+        /// into the store go on the same way without the flag.
+        #[cfg(feature = "embedded-aletheiadb")]
+        #[arg(long)]
+        history_versions: bool,
         /// Dangling cross-domain evidence citation policy (issue #241):
         /// `quarantine` (default) skips records whose evidence citations cite
         /// no live node and ingests the rest of the batch; `reject-batch`
@@ -2680,6 +2695,48 @@ pub(crate) enum QuerySubcommand {
         include_tests: bool,
         /// Maximum rows returned (default 200, max 5000).
         #[arg(long, default_value_t = query::EFFECTS_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List the functions that skip a call their peers always make. When nine
+    /// of the ten functions that call `open_store` also call `check_store`,
+    /// this names the tenth. Habits are read from the call graph, never
+    /// configured. A function that gets there another way (through a callee,
+    /// through its callers, or by naming the companion) is counted, not listed.
+    ///
+    /// HEAD-anchored over a scan-history store. Rows are leads, never proof.
+    /// Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/call-habits.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound; 2 typed absence: no
+    /// production function in scope (`no_functions`), `--under` matches none
+    /// (`scope_not_found`), no pair of calls common enough (`no_habits`), or
+    /// no unexplained break in scope (`no_broken_habits`).
+    CallHabits {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Restrict functions to one repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Report only functions under this repo-relative path prefix. Habits
+        /// are still learned from every function.
+        #[arg(long)]
+        under: Option<String>,
+        /// Functions that must keep a habit (2..=100000).
+        #[arg(long, default_value_t = query::CALL_HABITS_DEFAULT_MIN_SUPPORT)]
+        min_support: usize,
+        /// Share of a function's callers that must keep a habit, in percent
+        /// (50..=99).
+        #[arg(long, default_value_t = query::CALL_HABITS_DEFAULT_MIN_CONFIDENCE)]
+        min_confidence: usize,
+        /// Maximum rows returned (default 50, max 1000).
+        #[arg(long, default_value_t = query::CALL_HABITS_DEFAULT_LIMIT)]
         limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
@@ -8317,6 +8374,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            history_versions,
             max_commits,
             since,
             from,
@@ -8331,6 +8389,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            history_versions,
             max_commits,
             since,
             from,
@@ -8358,6 +8417,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             #[cfg(feature = "embedded-aletheiadb")]
             bulk_batch_size,
             #[cfg(feature = "embedded-aletheiadb")]
+            history_versions,
+            #[cfg(feature = "embedded-aletheiadb")]
             encrypted,
             #[cfg(feature = "embedded-aletheiadb")]
             key_file,
@@ -8384,6 +8445,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             no_bulk,
             #[cfg(feature = "embedded-aletheiadb")]
             bulk_batch_size,
+            #[cfg(feature = "embedded-aletheiadb")]
+            history_versions,
             #[cfg(feature = "embedded-aletheiadb")]
             encrypted,
             #[cfg(feature = "embedded-aletheiadb")]
@@ -10037,6 +10100,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
         | Q::Effects { .. }
+        | Q::CallHabits { .. }
         | Q::HashOrder { .. }
         | Q::StaleMentions { .. }
         | Q::TestHazards { .. } => true,
@@ -11141,6 +11205,44 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_effects_cmd(&records, &index, &options, format)
+        }
+        QuerySubcommand::CallHabits {
+            graph,
+            data_dir,
+            repo,
+            under,
+            min_support,
+            min_confidence,
+            limit,
+            format,
+        } => {
+            check_bound("--limit", limit, 1, query::CALL_HABITS_MAX_LIMIT);
+            check_bound(
+                "--min-support",
+                min_support,
+                query::CALL_HABITS_LOWEST_MIN_SUPPORT,
+                query::CALL_HABITS_HIGHEST_MIN_SUPPORT,
+            );
+            check_bound(
+                "--min-confidence",
+                min_confidence,
+                query::CALL_HABITS_LOWEST_MIN_CONFIDENCE,
+                query::CALL_HABITS_HIGHEST_MIN_CONFIDENCE,
+            );
+            let records = crate::repo_evict::without_evicted_records(load_query_records(
+                graph.as_deref(),
+                data_dir.as_deref(),
+            )?);
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let options = query::CallHabitsOptions {
+                repo: selected.as_deref(),
+                under: under.as_deref(),
+                min_support,
+                min_confidence_percent: min_confidence,
+                limit,
+            };
+            query_call_habits_cmd(&records, &index, &options, format)
         }
         QuerySubcommand::HashOrder {
             graph,

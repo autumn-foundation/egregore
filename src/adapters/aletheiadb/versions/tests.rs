@@ -1,0 +1,736 @@
+//! The version layout must answer like the layout that stores a copy per
+//! commit, on histories with branches, merges, deletions and odd dates.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use super::super::EmbeddedAletheiaSink;
+use super::*;
+use crate::{
+    adapters::{AdapterResult, GraphSink as _, IngestReport, ingest_records, records_from_jsonl},
+    history::{HistoryWalk, HistoryWindow, write_repository_history_jsonl},
+    history_delta::HistoryView,
+};
+use ::aletheiadb::Timestamp;
+
+struct Repo {
+    dir: tempfile::TempDir,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let repo = Self {
+            dir: tempfile::tempdir().expect("temp dir"),
+        };
+        fs::create_dir_all(repo.path()).expect("repo dir");
+        repo.git(&["init", "-q", "-b", "one"], "");
+        repo.git(&["config", "user.email", "codegraph@example.invalid"], "");
+        repo.git(&["config", "user.name", "Codegraph"], "");
+        repo.git(&["config", "commit.gpgsign", "false"], "");
+        repo
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn git(&self, args: &[&str], date: &str) {
+        let output = crate::git_command::git()
+            .arg("-C")
+            .arg(self.path())
+            .args(args)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .stdin(Stdio::null())
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.path().join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    }
+
+    fn commit(&self, message: &str, date: &str) {
+        self.git(&["add", "-A"], date);
+        self.git(&["commit", "-q", "--allow-empty", "-m", message], date);
+    }
+
+    /// The whole history as a graph file.
+    fn scan(&self, name: &str, window: &HistoryWindow, walk: HistoryWalk) -> PathBuf {
+        let out = self.file(name);
+        write_repository_history_jsonl(self.path(), None, window, walk, false, &out, 1 << 24)
+            .expect("the history scans");
+        out
+    }
+
+    fn scan_all(&self, name: &str) -> PathBuf {
+        self.scan(name, &HistoryWindow::Full, HistoryWalk::Topo)
+    }
+}
+
+/// Branches from an old commit, a merge of newer code into a branch, a merge
+/// back, a deletion, a file that comes back, two edges with one ID, dates
+/// that go back and one in the far future.
+fn branched() -> Repo {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "pub mod a;\npub fn root() { a::new(); }\n");
+    repo.write("src/a.rs", "pub fn new() -> u32 { 1 }\n");
+    repo.commit("start", "2026-04-01T00:00:00Z");
+    repo.write("src/b.rs", "pub fn b() -> u32 { new(); new() }\n");
+    repo.write("tool.py", "def helper():\n    return 1\n");
+    repo.commit("add b", "2026-04-02T00:00:00Z");
+    repo.git(&["checkout", "-q", "-b", "two", "HEAD~1"], "");
+    repo.write("src/side.rs", "pub fn side() -> u32 { 9 }\n");
+    repo.commit("side", "2026-03-01T00:00:00Z");
+    repo.git(&["checkout", "-q", "one"], "");
+    repo.write(
+        "src/a.rs",
+        "\n\npub fn new() -> u32 { 2 }\npub fn more() {}\n",
+    );
+    repo.commit("change a", "2099-01-01T00:00:00Z");
+    fs::remove_file(repo.path().join("src/b.rs")).expect("remove");
+    repo.commit("drop b", "2026-04-04T00:00:00Z");
+    repo.git(&["checkout", "-q", "two"], "");
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "catch up", "one"],
+        "2026-04-05T00:00:00Z",
+    );
+    repo.write("src/side.rs", "pub fn side() -> u32 { new() }\n");
+    repo.commit("change side", "2026-04-06T00:00:00Z");
+    repo.git(&["checkout", "-q", "one"], "");
+    repo.write("src/b.rs", "pub fn b() -> u32 { new(); new() }\n");
+    repo.commit("b comes back", "2026-04-07T00:00:00Z");
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "merge side", "two"],
+        "2026-04-08T00:00:00Z",
+    );
+    repo
+}
+
+/// A history from a seed: commits, new branches, switches and merges.
+fn random(seed: u64) -> Repo {
+    let repo = Repo::new();
+    let mut state = seed;
+    let mut next = move |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    repo.write("src/f0.rs", "pub fn f0() {}\n");
+    repo.commit("start", "2026-01-01T00:00:00Z");
+    let mut branches = vec!["one".to_owned()];
+    for step in 0..24 {
+        // Dates wander, as committer clocks do.
+        let date = format!("2026-02-{:02}T{:02}:00:00Z", 1 + next(27), next(24));
+        match next(6) {
+            0 => {
+                let name = format!("b{step}");
+                repo.git(&["checkout", "-q", "-b", &name], &date);
+                branches.push(name);
+            }
+            1 => {
+                let at = usize::try_from(next(branches.len() as u64)).expect("small");
+                repo.git(&["checkout", "-q", &branches[at]], &date);
+            }
+            2 => {
+                let at = usize::try_from(next(branches.len() as u64)).expect("small");
+                repo.git(
+                    &[
+                        "merge",
+                        "-q",
+                        "--no-ff",
+                        "-X",
+                        "ours",
+                        "-m",
+                        "merge",
+                        &branches[at],
+                    ],
+                    &date,
+                );
+            }
+            _ => {
+                let file = next(4);
+                let path = repo.path().join(format!("src/f{file}.rs"));
+                if next(4) == 0 && path.exists() && file != 0 {
+                    // Same-named files never conflict on delete here: the
+                    // merge strategy keeps the current branch's side.
+                    repo.write(&format!("src/f{file}.rs"), "");
+                } else {
+                    let lines = "\n".repeat(usize::try_from(next(3)).expect("small"));
+                    repo.write(
+                        &format!("src/f{file}.rs"),
+                        &format!(
+                            "{lines}pub fn f{file}() {{ f{}(); }}\npub fn g{}() {{}}\n",
+                            next(4),
+                            next(3)
+                        ),
+                    );
+                }
+                repo.commit(&format!("step {step}"), &date);
+            }
+        }
+    }
+    repo
+}
+
+fn open(dir: &Path) -> EmbeddedAletheiaSink {
+    EmbeddedAletheiaSink::open(dir).expect("the store opens")
+}
+
+fn records(graph: &Path) -> Vec<GraphRecord> {
+    records_from_jsonl(&fs::read_to_string(graph).expect("graph")).expect("records")
+}
+
+fn ingest(sink: &mut EmbeddedAletheiaSink, graph: &Path) -> IngestReport {
+    let report = ingest_records(&records(graph), sink);
+    assert!(report.is_success(), "{:?}", report.failures);
+    report
+}
+
+fn place(sink: &mut EmbeddedAletheiaSink, graph: &Path) -> IngestReport {
+    sink.place_history(graph).expect("the history is placed");
+    ingest(sink, graph)
+}
+
+fn sorted(records: &[GraphRecord]) -> Vec<String> {
+    let mut lines: Vec<String> = records
+        .iter()
+        .map(|record| serde_json::to_string(record).expect("json"))
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// Both stores give the same records, for every view a reader can ask for.
+fn assert_same(copies: &EmbeddedAletheiaSink, versions: &EmbeddedAletheiaSink) {
+    let (a, b) = (
+        copies.read_all_records_physical().expect("copies"),
+        versions.read_all_records_physical().expect("versions"),
+    );
+    let (a_lines, b_lines) = (sorted(&a), sorted(&b));
+    let missing: Vec<_> = a_lines
+        .iter()
+        .filter(|l| !b_lines.contains(l))
+        .take(2)
+        .collect();
+    let extra: Vec<_> = b_lines
+        .iter()
+        .filter(|l| !a_lines.contains(l))
+        .take(2)
+        .collect();
+    assert!(
+        a_lines == b_lines,
+        "{} records as copies, {} as versions\nmissing {missing:#?}\nextra {extra:#?}",
+        a_lines.len(),
+        b_lines.len()
+    );
+    for view in [HistoryView::Head, HistoryView::EveryCommit] {
+        assert_eq!(
+            sorted(&copies.read_all_records_with_view(&view).expect("copies")),
+            sorted(
+                &versions
+                    .read_all_records_with_view(&view)
+                    .expect("versions")
+            ),
+        );
+    }
+    assert_eq!(sorted(&visited(versions)), a_lines);
+    assert_eq!(
+        versions
+            .inspect_all_records()
+            .expect("inspect")
+            .records
+            .len(),
+        copies.inspect_all_records().expect("inspect").records.len(),
+    );
+    let ids: BTreeMap<&str, &GraphRecord> = a.iter().map(|record| (record.id(), record)).collect();
+    for (&id, record) in &ids {
+        if matches!(
+            record,
+            GraphRecord::Edge {
+                label: EdgeLabel::ChangedIn,
+                ..
+            }
+        ) {
+            assert!(versions.read_back_changed_in(id).is_some());
+            continue;
+        }
+        assert_eq!(
+            copies.read_back(id).expect("copies"),
+            versions.read_back(id).expect("versions"),
+            "{id}"
+        );
+        assert_eq!(
+            copies.has_commit_observation(id),
+            versions.has_commit_observation(id) && matches!(record, GraphRecord::Node { .. })
+        );
+        if matches!(record, GraphRecord::Node { .. }) {
+            assert_eq!(
+                copies.temporal_observation_count(id),
+                versions.temporal_observation_count(id)
+            );
+        }
+    }
+}
+
+fn visited(sink: &EmbeddedAletheiaSink) -> Vec<GraphRecord> {
+    let mut visited = Vec::new();
+    sink.visit_current_records(|record| {
+        visited.push(record);
+        Ok(())
+    })
+    .expect("visit");
+    visited
+}
+
+fn check(repo: &Repo) {
+    let graph = repo.scan_all("history.jsonl");
+    let mut copies = open(&repo.file("copies"));
+    let mut versions = open(&repo.file("versions"));
+    let as_copies = ingest(&mut copies, &graph);
+    let as_versions = place(&mut versions, &graph);
+    assert_eq!(as_copies.inserted, as_versions.inserted);
+    assert_eq!(as_copies.unchanged, as_versions.unchanged);
+    assert_same(&copies, &versions);
+    drop(versions);
+    let mut versions = open(&repo.file("versions"));
+    assert_same(&copies, &versions);
+    // The same file again writes nothing.
+    let nodes = versions.stored_node_ids().len();
+    assert_eq!(
+        versions.place_history(&graph).expect("placed"),
+        PlacedHistory::default()
+    );
+    let again = ingest(&mut versions, &graph);
+    assert_eq!(again.inserted, 0);
+    assert_eq!(versions.stored_node_ids().len(), nodes);
+}
+
+#[test]
+fn versions_answer_like_copies_on_a_branched_history() {
+    check(&branched());
+}
+
+#[test]
+fn versions_answer_like_copies_on_random_histories() {
+    for seed in 1..=4 {
+        check(&random(seed));
+    }
+}
+
+/// One node per record and branch, however often the record changed.
+#[test]
+fn a_changed_record_keeps_its_node() {
+    let repo = Repo::new();
+    for step in 0..6 {
+        repo.write("a.rs", &format!("{}pub fn a() {{}}\n", "\n".repeat(step)));
+        repo.commit("step", &format!("2026-04-{:02}T00:00:00Z", step + 1));
+    }
+    let graph = repo.scan_all("history.jsonl");
+    let mut sink = open(&repo.file("store"));
+    place(&mut sink, &graph);
+    let symbols: Vec<NodeId> = sink.db.scan_nodes_by_label("Symbol").collect();
+    assert_eq!(symbols.len(), 1);
+    let history = sink.db.get_node_history(symbols[0]).expect("history");
+    assert_eq!(history.versions.len(), 6);
+    // The engine answers a question about the past on its own.
+    let time = |day| {
+        let text = format!("2026-04-{day:02}T12:00:00Z");
+        Timestamp::from(
+            DateTime::parse_from_rfc3339(&text)
+                .expect("time")
+                .timestamp_micros(),
+        )
+    };
+    for day in 1..=6 {
+        let node = sink
+            .db
+            .get_node_at_time(symbols[0], time(day), ::aletheiadb::time::now())
+            .expect("the symbol is there");
+        assert_eq!(
+            node.get_property("start_line")
+                .and_then(PropertyValue::as_int),
+            Some(day)
+        );
+    }
+}
+
+#[test]
+fn a_store_grows_with_the_history() {
+    let repo = branched();
+    let early = repo.scan(
+        "early.jsonl",
+        &HistoryWindow::Full,
+        HistoryWalk::FirstParent,
+    );
+    let mut copies = open(&repo.file("copies"));
+    let mut versions = open(&repo.file("versions"));
+    ingest(&mut copies, &early);
+    place(&mut versions, &early);
+    assert_same(&copies, &versions);
+
+    // New commits on the line, and a branch from an old commit.
+    repo.write("src/late.rs", "pub fn late() { root(); }\n");
+    repo.commit("late", "2026-04-09T00:00:00Z");
+    repo.git(&["checkout", "-q", "-b", "old", "HEAD~3"], "");
+    repo.write("src/old.rs", "pub fn old() {}\n");
+    repo.commit("old", "2026-04-10T00:00:00Z");
+    repo.git(&["checkout", "-q", "one"], "");
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "merge old", "old"],
+        "2026-04-11T00:00:00Z",
+    );
+    let resumed = repo.file("resumed.jsonl");
+    crate::history::write_resumed_history_jsonl(
+        repo.path(),
+        None,
+        &early,
+        HistoryWalk::FirstParent,
+        false,
+        &resumed,
+        1 << 24,
+    )
+    .expect("the resume writes");
+    drop(versions);
+    let mut versions = open(&repo.file("versions"));
+    ingest(&mut copies, &resumed);
+    place(&mut versions, &resumed);
+    assert_same(&copies, &versions);
+}
+
+/// Whatever write is the last one, the same ingest goes on from there.
+#[test]
+fn an_ingest_that_was_cut_off_goes_on() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut copies = open(&repo.file("copies"));
+    ingest(&mut copies, &graph);
+    let store = repo.file("versions");
+    for writes in [0, 1, 2, 3, 1, 1, 4, 5] {
+        let mut sink = open(&store);
+        sink.history.fail_after = Some(writes);
+        if sink.place_history(&graph).is_ok() {
+            break;
+        }
+        drop(sink);
+        // What the store holds stays readable.
+        open(&store).read_all_records().expect("readable");
+    }
+    let mut sink = open(&store);
+    place(&mut sink, &graph);
+    assert_same(&copies, &sink);
+    drop(sink);
+    assert_same(&copies, &open(&store));
+}
+
+/// Placed, but the ordinary records were never written.
+#[test]
+fn an_ingest_that_stopped_after_the_versions_goes_on() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut copies = open(&repo.file("copies"));
+    ingest(&mut copies, &graph);
+    let store = repo.file("versions");
+    open(&store).place_history(&graph).expect("placed");
+    let mut sink = open(&store);
+    place(&mut sink, &graph);
+    drop(sink);
+    assert_same(&copies, &open(&store));
+}
+
+#[test]
+fn what_the_layout_does_not_take_is_refused_before_a_write() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let code = |result: AdapterResult<PlacedHistory>| {
+        let message = result.expect_err("refused").to_string();
+        assert!(message.contains(HISTORY_VERSIONS_REFUSED_CODE), "{message}");
+        message
+    };
+
+    // The store holds the history as copies.
+    let mut copies = open(&repo.file("copies"));
+    ingest(&mut copies, &graph);
+    let count = copies.stored_node_ids().len();
+    assert!(code(copies.place_history(&graph)).contains("as copies"));
+    assert_eq!(copies.stored_node_ids().len(), count);
+
+    // Full states instead of deltas.
+    let full = repo.file("full.jsonl");
+    let lines: Vec<String> = crate::history_delta::materialize(records(&graph))
+        .into_iter()
+        .map(|mut record| {
+            if let GraphRecord::Node { history_delta, .. } = &mut record {
+                *history_delta = None;
+            }
+            serde_json::to_string(&record).expect("json")
+        })
+        .collect();
+    fs::write(&full, lines.join("\n")).expect("write");
+    let mut sink = open(&repo.file("versions"));
+    assert!(code(sink.place_history(&full)).contains("not delta-encoded"));
+    assert!(!sink.has_versioned_history());
+
+    // A delta that says a record changed when it did not.
+    let mut wrong = records(&graph);
+    let bases: std::collections::HashMap<String, String> = wrong
+        .iter()
+        .filter_map(|record| {
+            let marker = record.history_delta()?;
+            Some((
+                record.temporal()?.git_commit.clone(),
+                marker.base_commit.clone()?,
+            ))
+        })
+        .collect();
+    let (from, to) = bases
+        .iter()
+        .find(|(_, base)| !bases.contains_key(*base))
+        .map(|(sha, base)| (base.clone(), sha.clone()))
+        .expect("a first delta");
+    let stamp = |sha: &str| {
+        let of = wrong
+            .iter()
+            .find(|r| r.temporal().is_some_and(|t| t.git_commit == sha));
+        of.and_then(GraphRecord::temporal).cloned().expect("stamp")
+    };
+    let (_, later) = (stamp(&from), stamp(&to));
+    let changed: Vec<&str> = wrong
+        .iter()
+        .filter(|r| r.temporal().is_some_and(|t| t.git_commit == to))
+        .map(GraphRecord::id)
+        .collect();
+    let mut copy = wrong
+        .iter()
+        .find(|r| {
+            matches!(
+                r,
+                GraphRecord::Node {
+                    kind: NodeKind::Symbol,
+                    ..
+                }
+            ) && r.temporal().is_some_and(|t| t.git_commit == from)
+                && !changed.contains(&r.id())
+        })
+        .cloned()
+        .expect("an unchanged symbol");
+    copy.set_temporal(later);
+    wrong.push(copy);
+    let odd = repo.file("odd.jsonl");
+    fs::write(&odd, sorted(&wrong).join("\n")).expect("write");
+    let mut other = open(&repo.file("odd"));
+    assert!(code(other.place_history(&odd)).contains("does not change"));
+
+    // A replayed record of a commit that the store has no place for.
+    let window = HistoryWindow::Full;
+    let first = repo.scan("first.jsonl", &window, HistoryWalk::FirstParent);
+    place(&mut sink, &first);
+    let stray = ingest_records(&records(&graph), &mut sink);
+    assert!(stray.failed > 0);
+    assert!(
+        stray.failures[0]
+            .message
+            .contains(HISTORY_VERSIONS_REFUSED_CODE),
+        "{:?}",
+        stray.failures[0]
+    );
+}
+
+/// A pinned view holds the commits placed before the pin.
+#[test]
+fn a_view_of_the_past_has_the_history_of_then() {
+    let repo = branched();
+    let early = repo.scan(
+        "early.jsonl",
+        &HistoryWindow::Full,
+        HistoryWalk::FirstParent,
+    );
+    let store = repo.file("versions");
+    let mut sink = open(&store);
+    place(&mut sink, &early);
+    let then = sorted(&sink.read_all_records_physical().expect("read"));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let pin = chrono::Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let all = repo.scan_all("all.jsonl");
+    let more = sink.place_history(&all);
+    drop(sink);
+    let view = EmbeddedAletheiaSink::open_unleased_as_of(&store, pin).expect("view");
+    assert_eq!(
+        sorted(&view.read_all_records_physical().expect("read")),
+        then
+    );
+    drop(more);
+}
+
+/// Another run of the scan gives the records another producer stamp. A
+/// commit's facts are the same, so nothing is written.
+#[test]
+fn another_scan_of_the_same_commits_writes_nothing() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut sink = open(&repo.file("versions"));
+    place(&mut sink, &graph);
+    let nodes = sink.stored_node_ids().len();
+    let mut again = records(&graph);
+    for record in &mut again {
+        if let (Some(_), Some(producer)) = (record.temporal(), record.producer()) {
+            let mut producer = producer.clone();
+            producer.egregore_version = "99.0.0".to_owned();
+            *record = record.clone().with_producer(producer);
+        }
+    }
+    let later = repo.file("later.jsonl");
+    fs::write(&later, sorted(&again).join("\n")).expect("write");
+    let report = place(&mut sink, &later);
+    assert_eq!(report.inserted, 0);
+    assert_eq!(sink.stored_node_ids().len(), nodes);
+}
+
+/// A reader that keeps the last record of an ID gets the newest observation,
+/// whether a scan of the tree went in before the history or after it.
+#[test]
+fn records_come_in_the_order_they_were_written() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let tree = crate::scan_repository(repo.path()).expect("the tree scans");
+    let is_shared = |record: &&GraphRecord| {
+        matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::File | NodeKind::Symbol,
+                ..
+            } | GraphRecord::Edge {
+                label: EdgeLabel::Defines,
+                ..
+            }
+        )
+    };
+    let history: BTreeSet<String> = records(&graph)
+        .iter()
+        .map(|record| record.id().to_owned())
+        .collect();
+    let shared: BTreeSet<&str> = tree
+        .records()
+        .iter()
+        .filter(is_shared)
+        .map(GraphRecord::id)
+        .filter(|&id| history.contains(id))
+        .collect();
+    assert!(shared.len() > 6, "{shared:?}");
+    for tree_first in [true, false] {
+        let mut sink = open(&repo.file(&format!("store-{tree_first}")));
+        if tree_first {
+            assert!(ingest_records(tree.records(), &mut sink).is_success());
+        }
+        place(&mut sink, &graph);
+        if !tree_first {
+            assert!(ingest_records(tree.records(), &mut sink).is_success());
+        }
+        for read in [
+            sink.read_all_records_physical().expect("read"),
+            visited(&sink),
+        ] {
+            let last: BTreeMap<&str, bool> = read
+                .iter()
+                .map(|record| (record.id(), record.temporal().is_some()))
+                .collect();
+            for &id in &shared {
+                assert_eq!(last[id], tree_first, "{id}");
+            }
+        }
+    }
+}
+
+/// A later scan of fewer files must not continue the history of all files.
+#[test]
+fn a_history_that_leaves_records_out_is_refused() {
+    let repo = branched();
+    let store = repo.file("versions");
+    let graph = repo.scan_all("early.jsonl");
+    place(&mut open(&store), &graph);
+    repo.write("src/late.rs", "pub fn late() {}\n");
+    repo.commit("late", "2026-04-09T00:00:00Z");
+    let all = repo.scan_all("all.jsonl");
+    // The same history without the Python file and what is in it.
+    let mut left_out: BTreeSet<String> = BTreeSet::new();
+    let mut narrow = records(&all);
+    for record in &narrow {
+        if let GraphRecord::Node {
+            id,
+            kind: NodeKind::File | NodeKind::Symbol,
+            repo_relative_path: Some(path),
+            ..
+        } = record
+            && path == "tool.py"
+        {
+            left_out.insert(id.clone());
+        }
+    }
+    assert!(!left_out.is_empty());
+    narrow.retain(|record| match record {
+        GraphRecord::Edge { source, target, .. } => {
+            !left_out.contains(source) && !left_out.contains(target)
+        }
+        _ => !left_out.contains(record.id()),
+    });
+    let file = repo.file("narrow.jsonl");
+    fs::write(&file, sorted(&narrow).join("\n")).expect("write");
+    let mut sink = open(&store);
+    let nodes = sink.stored_node_ids().len();
+    let refusal = sink.place_history(&file).expect_err("refused").to_string();
+    assert!(
+        refusal.contains(HISTORY_VERSIONS_REFUSED_CODE) && refusal.contains("other files"),
+        "{refusal}"
+    );
+    assert_eq!(sink.stored_node_ids().len(), nodes);
+    // All files still go on.
+    place(&mut sink, &all);
+}
+
+/// A store of the newest commits takes the older ones later. The oldest one
+/// that it has then continues from a commit that is new.
+#[test]
+fn older_commits_can_come_later() {
+    let repo = branched();
+    let newest = repo.scan(
+        "newest.jsonl",
+        &HistoryWindow::Count { max_commits: 3 },
+        HistoryWalk::Topo,
+    );
+    let all = repo.scan_all("all.jsonl");
+    let mut sink = open(&repo.file("versions"));
+    place(&mut sink, &newest);
+    place(&mut sink, &all);
+    let states = |records: Vec<GraphRecord>| {
+        let mut states: Vec<GraphRecord> = crate::history_delta::materialize(records)
+            .into_iter()
+            .filter(|record| record.temporal().is_some() && record.history_delta().is_none())
+            .collect();
+        for record in &mut states {
+            if let GraphRecord::Node { producer, .. } | GraphRecord::Edge { producer, .. } = record
+            {
+                *producer = None;
+            }
+        }
+        sorted(&states)
+    };
+    let read = states(sink.read_all_records_physical().expect("read"));
+    assert!(read == states(records(&all)), "the states differ");
+}

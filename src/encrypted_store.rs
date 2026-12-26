@@ -30,7 +30,6 @@
 
 use std::{
     fs,
-    io::Write as _,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -365,30 +364,12 @@ pub fn write_marker(data_dir: &Path, marker: &StoreMarker) -> Result<(), Encrypt
             message: error.to_string(),
         }
     })?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file =
-            fs::File::create(&tmp).map_err(|error| EncryptedStoreError::MarkerUnreadable {
-                data_dir: data_dir.display().to_string(),
-                message: error.to_string(),
-            })?;
-        file.write_all(contents.as_bytes()).map_err(|error| {
-            EncryptedStoreError::MarkerUnreadable {
-                data_dir: data_dir.display().to_string(),
-                message: error.to_string(),
-            }
-        })?;
-        file.sync_all()
-            .map_err(|error| EncryptedStoreError::MarkerUnreadable {
-                data_dir: data_dir.display().to_string(),
-                message: error.to_string(),
-            })?;
-    }
-    fs::rename(&tmp, &path).map_err(|error| EncryptedStoreError::MarkerUnreadable {
-        data_dir: data_dir.display().to_string(),
-        message: error.to_string(),
-    })?;
-    Ok(())
+    crate::fs::replace_file(&path, contents.as_bytes()).map_err(|error| {
+        EncryptedStoreError::MarkerUnreadable {
+            data_dir: data_dir.display().to_string(),
+            message: error.to_string(),
+        }
+    })
 }
 
 /// Read `AletheiaDB`'s durable encryption authority (`{data_dir}/encryption.state`).
@@ -623,9 +604,11 @@ pub fn write_fresh_encryption_state(
         key_source: "data-dir".to_owned(),
         message: format!("failed to create data dir: {e}"),
     })?;
-    fs::write(&state_path, content).map_err(|e| EncryptedStoreError::KeyUnavailable {
-        key_source: "encryption.state".to_owned(),
-        message: format!("failed to write encryption.state: {e}"),
+    crate::fs::replace_file(&state_path, content.as_bytes()).map_err(|e| {
+        EncryptedStoreError::KeyUnavailable {
+            key_source: "encryption.state".to_owned(),
+            message: format!("failed to write encryption.state: {e}"),
+        }
     })?;
     Ok(())
 }

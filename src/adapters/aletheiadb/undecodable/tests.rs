@@ -467,3 +467,34 @@ fn a_failed_property_is_named_without_its_value() {
         assert_eq!(failed_property(message).as_deref(), property, "{message}");
     }
 }
+
+/// History reads need every version of an entity, not only the newest.
+#[test]
+fn a_damaged_older_version_is_found() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let sink = store(&temp);
+    let id = node_id(&sink, KEPT);
+    let properties = |kind: &str| {
+        ::aletheiadb::PropertyMapBuilder::new()
+            .insert(super::super::versions::LINE_PROPERTY, 0_i64)
+            .insert("kind", kind)
+            .build()
+    };
+    let kind = sink
+        .db
+        .get_node(id)
+        .expect("node")
+        .get_property("kind")
+        .and_then(PropertyValue::as_str)
+        .expect("kind")
+        .to_owned();
+    for kind in ["no such kind", &kind] {
+        sink.db
+            .write(|tx| tx.update_node(id, properties(kind)))
+            .expect("a version");
+    }
+    let scan = sink.scan_undecodable().expect("scan");
+    assert_eq!(scan.undecodable.len(), 1, "{scan:?}");
+    assert_eq!(scan.undecodable[0].record_id.as_deref(), Some(KEPT));
+    assert_eq!(scan.undecodable[0].property.as_deref(), Some("kind"));
+}

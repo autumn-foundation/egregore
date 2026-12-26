@@ -519,15 +519,39 @@ fn check_marker_field(field_path: &str, value: Option<&str>) -> Result<()> {
 
 // ── Pattern matchers ───────────────────────────────────────────────────────────
 
-fn find_ssh_private_key(value: &str) -> Option<usize> {
-    const MARKERS: &[&str] = &[
+/// The first and last line of each kind of private key block.
+const PRIVATE_KEY_BLOCKS: &[(&str, &str)] = &[
+    (
         "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+    ),
+    (
         "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----END OPENSSH PRIVATE KEY-----",
+    ),
+    (
         "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN PRIVATE KEY-----",
+        "-----END EC PRIVATE KEY-----",
+    ),
+    (
+        "-----BEGIN DSA PRIVATE KEY-----",
+        "-----END DSA PRIVATE KEY-----",
+    ),
+    ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+    (
         "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-    ];
-    MARKERS.iter().find_map(|m| value.find(m))
+        "-----END ENCRYPTED PRIVATE KEY-----",
+    ),
+    (
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "-----END PGP PRIVATE KEY BLOCK-----",
+    ),
+];
+
+fn find_ssh_private_key(value: &str) -> Option<usize> {
+    PRIVATE_KEY_BLOCKS
+        .iter()
+        .find_map(|(begin, _)| value.find(begin))
 }
 
 fn find_database_url(value: &str) -> Option<usize> {
@@ -1054,30 +1078,13 @@ fn find_email(value: &str) -> Option<usize> {
 // ── Span Matchers ─────────────────────────────────────────────────────────────
 
 fn find_ssh_private_key_span(value: &str) -> Option<(usize, usize)> {
-    const MARKERS: &[&str] = &[
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-    ];
-    const END_MARKERS: &[&str] = &[
-        "-----END RSA PRIVATE KEY-----",
-        "-----END OPENSSH PRIVATE KEY-----",
-        "-----END EC PRIVATE KEY-----",
-        "-----END PRIVATE KEY-----",
-        "-----END ENCRYPTED PRIVATE KEY-----",
-    ];
     let mut best = None;
-    for (i, m) in MARKERS.iter().enumerate() {
-        if let Some(start) = value.find(m) {
-            let end_m = END_MARKERS[i];
-            if let Some(end_pos) = value[start..].find(end_m) {
-                let end = start + end_pos + end_m.len();
-                keep_earlier(&mut best, (start, end - start));
-                continue;
-            }
-            let len = value.len() - start;
+    for (begin, end) in PRIVATE_KEY_BLOCKS {
+        if let Some(start) = value.find(begin) {
+            // A block with no last line runs to the end of the text.
+            let len = value[start..]
+                .find(end)
+                .map_or(value.len() - start, |at| at + end.len());
             keep_earlier(&mut best, (start, len));
         }
     }
@@ -1692,16 +1699,36 @@ fn starts_with_ignore_ascii_case(rest: &[u8], pattern: &[u8]) -> bool {
 /// that earlier secret through (Codex review on #620). Each detector likewise
 /// returns its own earliest match across all of its patterns, at full extent.
 ///
+/// The span also covers every match that overlaps it. In
+/// `KEY=$'-----BEGIN RSA PRIVATE KEY-----…` the environment value starts first
+/// but ends at the first space, and without its `BEGIN` the key is no longer
+/// seen.
+///
 /// A detector whose anchor (see [`secret_anchors`]) is absent from `value` is
 /// skipped, which cannot change the answer: it would have returned `None`.
 #[must_use]
 pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
-    // `min_by_key` keeps the FIRST of equal keys, so a tie stays with the
-    // higher-priority class listed earlier.
-    detector_matches(value)
-        .into_iter()
-        .flatten()
-        .min_by_key(|(_, start, _)| *start)
+    earliest_whole(detector_matches(value))
+}
+
+/// The earliest of `matches`, widened over each one that overlaps it.
+fn earliest_whole(
+    matches: [Option<(SecretClass, usize, usize)>; 8],
+) -> Option<(SecretClass, usize, usize)> {
+    let mut found: Vec<_> = matches.into_iter().flatten().collect();
+    // The sort is stable, so a tie stays with the higher-priority class listed
+    // earlier.
+    found.sort_by_key(|(_, start, _)| *start);
+    let mut found = found.into_iter();
+    let (class, start, len) = found.next()?;
+    let mut end = start + len;
+    for (_, next, len) in found {
+        if next >= end {
+            break;
+        }
+        end = end.max(next + len);
+    }
+    Some((class, start, end - start))
 }
 
 /// Each detector's own first match in `value`, in class-priority order. A
@@ -1752,10 +1779,7 @@ fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
 /// reference the gated version is tested against.
 #[cfg(test)]
 fn detect_secret_span_ungated(value: &str) -> Option<(SecretClass, usize, usize)> {
-    detector_matches_ungated(value)
-        .into_iter()
-        .flatten()
-        .min_by_key(|(_, start, _)| *start)
+    earliest_whole(detector_matches_ungated(value))
 }
 
 /// [`detector_matches`] without the anchor gate.
@@ -1843,6 +1867,28 @@ pub fn redact_secret_spans(text: &str) -> (String, usize) {
     }
     out.push_str(rest);
     (out, count)
+}
+
+/// The whole lines, as byte ranges, of each secret in `text` that spans more
+/// than one line: a private key block, or a quoted value with a line break.
+///
+/// For a caller that redacts line by line. Such a secret looks like one only as
+/// a whole, so each range has to be redacted as one piece. The ranges are in
+/// order, do not overlap, and leave out the final line break.
+#[must_use]
+pub(crate) fn multi_line_secrets(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some((_, at, len)) = detect_secret_span(&text[from..]) {
+        let start = from + at;
+        from = start + len;
+        if text[start..from].contains('\n') {
+            let first = text[..start].rfind('\n').map_or(0, |at| at + 1);
+            from += text[from..].find('\n').unwrap_or(text.len() - from);
+            ranges.push(first..from);
+        }
+    }
+    ranges
 }
 
 /// Redacts secrets in every source-bearing text field of a code-graph node.
@@ -2504,6 +2550,40 @@ mod redact_code_text_termination_tests {
             &header_then_prefix[start..start + len],
             "abcdefghghp_abcdefghijklmnopqrstuvwxyz"
         );
+    }
+
+    /// Whatever stands before the block on its line, no line of a private key
+    /// survives a redactor that works by spans.
+    #[test]
+    fn no_line_of_a_private_key_survives_whatever_stands_before_it() {
+        for (begin, end) in super::PRIVATE_KEY_BLOCKS {
+            for before in [
+                "",
+                "+",
+                "key: ",
+                "TLS_PRIVATE_KEY=",
+                "TLS_PRIVATE_KEY=\"",
+                "TLS_PRIVATE_KEY=\\\"",
+                "TLS_PRIVATE_KEY=$'",
+                "TLS_PRIVATE_KEY=bob@example.com,",
+                "x-api-key: a",
+                "?token=a",
+                "bob@example.com ",
+                "PASSWORD=hunter2hunter2 ",
+            ] {
+                for eol in ["\n", "\r\n", "\\n"] {
+                    for last in [*end, "SENTINEL"] {
+                        let text = format!("head\n{before}{begin}{eol}SENTINEL{eol}{last}");
+                        let (code, _) = redact_code_text(text.clone(), "<REDACTED:secret>");
+                        let (spans, _) = super::redact_secret_spans(&text);
+                        for out in [code, spans] {
+                            assert!(!out.contains("SENTINEL"), "{text:?} left {out:?}");
+                            assert!(out.starts_with("head\n"), "{text:?} left {out:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
