@@ -94,6 +94,8 @@ eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_wr
 eg query test-hazards     --data-dir <DIR>  [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query hash-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--from <NAME|RECORD_ID>] [--max-depth N] [--include-ambiguous] [--include-tests] [--include-unclear] [--limit N] [--format json|text]
 eg query hash-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--from <NAME|RECORD_ID>] [--max-depth N] [--include-ambiguous] [--include-tests] [--include-unclear] [--limit N] [--format json|text]
+eg query stale-mentions   --graph <PATH>    [--repo-path <DIR>] [--repo <SELECTOR>] [--under <PREFIX>] [--exclude <PREFIX>]... [--limit N] [--format json|text]
+eg query stale-mentions   --data-dir <DIR>  [--repo-path <DIR>] [--repo <SELECTOR>] [--under <PREFIX>] [--exclude <PREFIX>]... [--limit N] [--format json|text]
 eg query unsafe-reach     --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query unsafe-reach     --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query conflicts <SCOPE> --graph <PATH>   [--repo <SELECTOR>] [--include-resolved] [--format json|text]
@@ -330,6 +332,11 @@ Evidence-backed audit subcommands have their own pages:
   random order of a `HashMap` or `HashSet` without sorting; `--from` keeps what
   one function can reach, with a witness call chain
   ([hash-order.md](hash-order.md)).
+- `eg query stale-mentions` — **which docs and comments still name deleted
+  code?** The backticked names in the working tree's Markdown and comments whose
+  symbol or file the graph recorded and the current code no longer has, with the
+  removing commit and where the name lives now
+  ([stale-mentions.md](stale-mentions.md)).
 - `eg query unsafe-reach` — rank **public entry points by the `unsafe` code
   they can reach, safe wrappers first**: joins the unsafe-site inventory
   (#222) with the public API surface (#213) through the same walk as

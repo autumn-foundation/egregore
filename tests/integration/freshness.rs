@@ -1570,7 +1570,7 @@ fn dirty_probe_ignores_globally_hidden_untracked_file() {
     );
 }
 
-/// EE1: `discover_rust_source_files` must not descend into git submodules (or
+/// EE1: `discover_source_files` must not descend into git submodules (or
 /// linked worktrees), whose `.git` entry is a FILE rather than a directory.
 ///
 /// Without this guard, paths inside the submodule are fed to `git check-ignore
@@ -1666,7 +1666,7 @@ fn scan_history_ignores_untracked_egregore_store_dir() {
 }
 
 /// `HH1a`: unignored build output under `target/` must not count as source
-/// dirtiness.  `discover_rust_source_files` skips every `target` directory
+/// dirtiness.  `discover_source_files` skips every `target` directory
 /// (`fs::should_descend`), so neither the stamped snapshot nor the freshness
 /// probe may treat it as a working-tree change.
 #[test]

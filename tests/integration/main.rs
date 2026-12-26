@@ -212,6 +212,7 @@ mod rename_slips;
 mod risk;
 mod scan_scope;
 mod stability;
+mod stale_mentions;
 mod unsafe_reach;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
 mod query_suppressions;

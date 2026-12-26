@@ -849,7 +849,8 @@ Both org/file slices MUST NOT be wired to the daemon process when they ship.
 
 ## 11 - Conformance Tests
 
-File: `tests/import_github.rs`, using mocked HTTP (no live network access).
+Files: `tests/integration/import_github.rs` and
+`tests/integration/import_github_behaviour.rs`, using mocked HTTP (no live network access).
 
 The test suite covers:
 
@@ -871,9 +872,8 @@ The test suite covers:
 | PR-author identity from `pr.user` (issue #335, Codex P2) | A PR author who never appears as a requested reviewer, review author, or commenter still gets exactly one `ExternalIdentity` node minted from `pr.user` with the stable `(system, login)` id and NO authorship edge; an empty author login mints nothing; an author who is also a reviewer/requested reviewer dedupes to one node; the segregation-of-duties join (`{approver identities}` minus the `Task.author` identity) is computable with self-approval distinguishable from non-author approval |
 | Stderr summary | Documented fields present on every run |
 
-Implementation of behaviour tests is deferred to the `eg import github` CLI
-slice. The `#[ignore]` stubs in `tests/import_github.rs` form the red suite
-for that slice.
+The behaviour tests run the `eg import github` CLI and are in
+`tests/integration/import_github_behaviour.rs`.
 
 ---
 

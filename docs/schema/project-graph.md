@@ -335,7 +335,7 @@ This slice documents the parser contract but does not ship the parser.
 
 ## 12 - Conformance Tests
 
-`tests/daemon.rs` enforces:
+`tests/integration/daemon.rs` enforces:
 
 - Every project-domain `NodeKind` variant in `src/ir.rs` has a documented row
   here or is annotated reserved.
