@@ -53,4 +53,5 @@ records that are not at HEAD, once for each call that ran.
   removes the double property maps brings it to 2.6 GB.
 - What is left at rest is mostly the graph itself, inside AletheiaDB.
 - Read tools still take a full copy of the store. Answering them inside the
-  daemon, from AletheiaDB, is the next step.
+  daemon, from AletheiaDB, is the next step. ADR 0024 does it for
+  most of them.

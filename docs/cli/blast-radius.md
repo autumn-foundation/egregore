@@ -31,6 +31,10 @@ composes lanes that already exist into one answer:
   ladder of `resolve-frames`, so a fed store needs no resolution pass.
   `counts.runtime` counts both kinds and `counts.runtime_spans` the spans.
 
+The radius of a file includes every symbol that the file defines, so a task,
+a failure or an error on one of them is a row also when nothing calls that
+symbol.
+
 Every row is a lead to inspect, never proof of breakage. The absence of a
 row is not proof that a change is safe.
 
@@ -78,7 +82,9 @@ without `--all-history` (`history_window_not_applicable`).
 
 The output is one JSON object on stdout, deterministic and byte-identical
 across runs. The MCP tool `blast_radius` returns the same object plus the
-`freshness` stamp (see `docs/schema/mcp.md` §4.9).
+`freshness` stamp (see `docs/schema/mcp.md` §4.9). The tool gets its
+answer from the daemon, which reads only the part of the store that the radius
+reaches (ADR 0024). The command reads the whole graph or store.
 
 ## Not in this slice
 

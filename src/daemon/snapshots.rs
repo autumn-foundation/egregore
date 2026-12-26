@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-use super::{ApiError, Deadline, packed_records::PackedRecords};
+use super::{ApiError, Deadline, ToolAnswer, packed_records::PackedRecords};
 use crate::{
     adapters::{AdapterResult, EmbeddedAletheiaSink},
     history_delta::{CommitFilter, HistoryView, HistoryWindow, StoreHistory},
@@ -218,6 +218,10 @@ pub(super) struct StoreSnapshots {
     head: Mutex<Kept<CurrentState>>,
     /// The answer of `GET /v1/records`.
     current: Mutex<Kept<PackedRecords>>,
+    /// The answer of the `inspect_store` verb.
+    summary: Mutex<Kept<ToolAnswer>>,
+    /// The answer of the `freshness_basis` verb.
+    freshness: Mutex<Kept<ToolAnswer>>,
     /// When a reader last took a snapshot, of any kind.
     used: Mutex<Option<Instant>>,
 }
@@ -242,6 +246,8 @@ impl ReleaseIdle for StoreSnapshots {
         release_unused(&self.head);
         release_unused(&self.stored);
         release_unused(&self.current);
+        release_unused(&self.summary);
+        release_unused(&self.freshness);
     }
 }
 
@@ -302,6 +308,8 @@ impl StoreSnapshots {
         release(&self.head);
         release(&self.stored);
         release(&self.current);
+        release(&self.summary);
+        release(&self.freshness);
     }
 
     /// The stored records, read with `read` under the store lock from `lock`
@@ -367,6 +375,47 @@ impl StoreSnapshots {
             .map(|(_, report)| report)
     }
 
+    /// The counts of the store, for the `inspect_store` verb.
+    pub(super) fn summary<'a>(
+        &self,
+        deadline: Deadline,
+        lock: impl FnOnce() -> Result<RwLockReadGuard<'a, EmbeddedAletheiaSink>, ApiError>,
+        read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<ToolAnswer, ApiError>,
+    ) -> Result<Arc<ToolAnswer>, ApiError> {
+        self.snapshot(&self.summary, deadline, lock, read)
+            .map(|(_, answer)| answer)
+    }
+
+    /// What a client judges the freshness of the store by, for the
+    /// `freshness_basis` verb: the kept answer when no write landed since it
+    /// was read, else a new one from `read`.
+    ///
+    /// `read` takes and releases the store lock itself, so the write worker
+    /// does not wait while the answer is built. The writes are therefore
+    /// counted before the read: an answer can hold a later write than its
+    /// count says, which costs one more read, but it never lacks one.
+    pub(super) fn freshness(
+        &self,
+        deadline: Deadline,
+        read: impl FnOnce() -> Result<ToolAnswer, ApiError>,
+    ) -> Result<Arc<ToolAnswer>, ApiError> {
+        let mut kept = deadline.lock(&self.freshness)?;
+        self.note_use();
+        if let Some((at, answer)) = kept.as_ref()
+            && *at == self.generation()
+        {
+            return Ok(Arc::clone(answer));
+        }
+        *kept = None;
+        let at = self.generation();
+        let answer = Arc::new(read()?);
+        *kept = Some((at, Arc::clone(&answer)));
+        self.note_use();
+        // Held through the read, as in `Self::snapshot`.
+        drop(kept);
+        Ok(answer)
+    }
+
     /// The kept snapshot of `slot` when no write landed since it was read,
     /// else a new one read with `read` under the store lock from `lock`.
     /// Callers that come during a read wait for it and share it, until
@@ -398,5 +447,72 @@ impl StoreSnapshots {
         // meanwhile waits for this read instead of making its own.
         drop(kept);
         Ok((at, snapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asks for the freshness basis. A read gives `payload`, after `during`.
+    fn ask(
+        snapshots: &StoreSnapshots,
+        payload: u64,
+        during: impl FnOnce(),
+    ) -> Result<u64, ApiError> {
+        snapshots
+            .freshness(Deadline::none(), || {
+                during();
+                Ok(ToolAnswer {
+                    payload: payload.into(),
+                    repositories: Vec::new(),
+                    cited_files: crate::cli::CitedFiles::default(),
+                })
+            })
+            .map(|answer| answer.payload.as_u64().unwrap_or_default())
+    }
+
+    #[test]
+    fn the_freshness_basis_is_read_once_per_write() {
+        let snapshots = StoreSnapshots::default();
+        assert_eq!(ask(&snapshots, 1, || ()).ok(), Some(1));
+        assert_eq!(ask(&snapshots, 2, || ()).ok(), Some(1), "kept");
+        snapshots.wrote();
+        assert_eq!(ask(&snapshots, 3, || ()).ok(), Some(3), "read again");
+        assert_eq!(ask(&snapshots, 4, || ()).ok(), Some(3), "kept");
+    }
+
+    /// The read may have missed a write that landed while it ran.
+    #[test]
+    fn a_write_during_the_freshness_read_is_not_missed() {
+        let snapshots = StoreSnapshots::default();
+        assert_eq!(ask(&snapshots, 1, || snapshots.wrote()).ok(), Some(1));
+        assert_eq!(ask(&snapshots, 2, || ()).ok(), Some(2), "read again");
+    }
+
+    #[test]
+    fn a_failed_freshness_read_is_not_kept() {
+        let snapshots = StoreSnapshots::default();
+        let failed = snapshots.freshness(Deadline::none(), || Err(ApiError::internal("no store")));
+        assert!(failed.is_err());
+        assert_eq!(ask(&snapshots, 1, || ()).ok(), Some(1));
+    }
+
+    #[test]
+    fn a_kept_freshness_basis_goes_when_idle_or_out_of_date() {
+        let snapshots = StoreSnapshots::default();
+        let keeps = || {
+            snapshots
+                .freshness
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        };
+        assert_eq!(ask(&snapshots, 1, || ()).ok(), Some(1));
+        snapshots.release_idle(Instant::now());
+        assert!(!keeps(), "nobody used it");
+        assert_eq!(ask(&snapshots, 1, || ()).ok(), Some(1));
+        snapshots.wrote();
+        assert!(!keeps(), "a write came");
     }
 }

@@ -10931,6 +10931,188 @@ fn local_path_repository_identity_rejected_in_shared_store() {
     daemon.stop();
 }
 
+/// Asks the verbs that answer the tools: what they refuse, and that a handle
+/// that names nothing is an answer.
+#[allow(clippy::too_many_lines)]
+fn assert_tool_verbs(metadata: &DaemonMetadata) {
+    let ask = |verb: &str, params: &serde_json::Value, as_of: &serde_json::Value| {
+        response_json(&http_json(
+            metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": format!("tool-{verb}"), "agent_id": "verb-test-agent",
+                "verb": verb, "params": params, "as_of": as_of,
+            }),
+        ))
+    };
+    let now = serde_json::Value::Null;
+    for (verb, params, code) in [
+        ("blast_radius", serde_json::json!({}), "missing_field"),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": ""}),
+            "missing_field",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": 7}),
+            "bad_request",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "x", "depth": -1}),
+            "bad_request",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "x", "repo": 7}),
+            "bad_request",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"name": ""}),
+            "missing_field",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"candidate": 7}),
+            "bad_request",
+        ),
+        ("task_evidence", serde_json::json!({}), "missing_field"),
+        (
+            "failure_history",
+            serde_json::json!({"handle": null}),
+            "missing_field",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "x", "range": "a..b"}),
+            "bad_request",
+        ),
+        (
+            "blast_radius",
+            serde_json::json!({"range": "abc"}),
+            "bad_request",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"commit": "abc"}),
+            "missing_field",
+        ),
+        ("symbol_at", serde_json::json!({"name": "x"}), "bad_request"),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "commit": "abc", "instant": "2026-01-01T00:00:00Z"}),
+            "bad_request",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "commit": " "}),
+            "bad_request",
+        ),
+        (
+            "hot_paths",
+            serde_json::json!({"limit": "x"}),
+            "bad_request",
+        ),
+        (
+            "browse_nodes",
+            serde_json::json!({"limit": -1}),
+            "bad_request",
+        ),
+        (
+            "browse_nodes",
+            serde_json::json!({"text": 7}),
+            "bad_request",
+        ),
+        ("node_neighbors", serde_json::json!({}), "missing_field"),
+    ] {
+        let body = ask(verb, &params, &now);
+        assert_eq!(body["error"]["code"], code, "{verb} {params}: {body}");
+    }
+    let past = serde_json::json!({"valid_time": "2026-01-01T00:00:00Z"});
+    for (verb, params) in [
+        ("freshness_basis", serde_json::json!({})),
+        ("inspect_store", serde_json::json!({})),
+        ("hot_paths", serde_json::json!({})),
+        ("browse_nodes", serde_json::json!({})),
+        ("node_neighbors", serde_json::json!({"id": "x"})),
+        ("blast_radius", serde_json::json!({"range": "a..b"})),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "commit": "abc"}),
+        ),
+    ] {
+        let body = ask(verb, &params, &past);
+        assert_eq!(body["error"]["code"], "not_implemented", "{verb}: {body}");
+    }
+
+    for (verb, params, code) in [
+        (
+            "blast_radius",
+            serde_json::json!({"handle": "no_such_symbol"}),
+            "no_match",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"name": "no_such_symbol"}),
+            "no_match",
+        ),
+        (
+            "symbol_context",
+            serde_json::json!({"candidate": "src/none.rs:1-2"}),
+            "no_match",
+        ),
+        (
+            "task_evidence",
+            serde_json::json!({"handle": "acme/widget#1"}),
+            "no_match",
+        ),
+        (
+            "task_evidence",
+            serde_json::json!({"handle": ""}),
+            "unsupported_handle",
+        ),
+        (
+            "failure_history",
+            serde_json::json!({"handle": "no_such_symbol"}),
+            "no_match",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "no_such_symbol", "commit": "abc"}),
+            "no_match",
+        ),
+        (
+            "symbol_at",
+            serde_json::json!({"name": "x", "instant": "yesterday"}),
+            "invalid_timestamp",
+        ),
+        ("hot_paths", serde_json::json!({}), "no_spans"),
+        (
+            "browse_nodes",
+            serde_json::json!({"repo": "no/such"}),
+            "unknown_repository_selector",
+        ),
+        (
+            "node_neighbors",
+            serde_json::json!({"id": "no-such-id"}),
+            "no_match",
+        ),
+    ] {
+        let body = ask(verb, &params, &now);
+        assert_eq!(body["ok"], true, "{verb} {params}: {body}");
+        assert_eq!(body["result"]["verb"], verb);
+        let payload = &body["result"]["payload"];
+        assert_eq!(payload["ok"], false, "{verb} {params}: {payload}");
+        assert_eq!(payload["error"]["code"], code, "{verb} {params}: {payload}");
+    }
+    let body = ask("freshness_basis", &serde_json::json!({}), &now);
+    assert!(body["result"]["repositories"].is_array(), "{body}");
+    assert!(body["result"]["cited_files"].is_object(), "{body}");
+}
+
 // ── RED: query verb conformance ───────────────────────────────────────────────
 
 #[test]
@@ -10953,6 +11135,32 @@ fn query_verb_conformance() {
         .success();
 
     let metadata = read_metadata(&data_dir);
+    let stored = || {
+        let body = response_json(&http_json(
+            &metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": "vqc-inspect", "agent_id": "verb-test-agent",
+                "verb": "inspect_store", "params": {},
+            }),
+        ));
+        body["result"]["payload"]["records"].clone()
+    };
+    assert_eq!(stored(), 0);
+    let basis = |as_of: &serde_json::Value| {
+        response_json(&http_json(
+            &metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": "vqc-basis", "agent_id": "verb-test-agent",
+                "verb": "freshness_basis", "params": {}, "as_of": as_of,
+            }),
+        ))
+    };
+    let empty = basis(&serde_json::Value::Null);
+    assert_eq!(empty["result"]["repositories"], serde_json::json!([]));
 
     let records = graph_records_json(&graph_path);
     let ingest_res = http_json(
@@ -10973,6 +11181,23 @@ fn query_verb_conformance() {
         ingest_res.starts_with("HTTP/1.1 200"),
         "fixture ingest should succeed, got {ingest_res}"
     );
+    // The kept counts end at a write.
+    let ids: std::collections::BTreeSet<String> = graph_records_json(&graph_path)
+        .iter()
+        .map(|record| record["id"].to_string())
+        .collect();
+    assert_eq!(stored(), ids.len());
+    // So does the kept freshness basis, which gives the same answer twice and
+    // answers no other instant.
+    let first = basis(&serde_json::Value::Null);
+    assert_eq!(
+        first["result"]["repositories"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    assert_eq!(basis(&serde_json::Value::Null), first);
+    let past = basis(&serde_json::json!({"valid_time": "2026-01-01T00:00:00Z"}));
+    assert_eq!(past["error"]["code"], "not_implemented", "{past}");
 
     // ── (e) unknown verb → bad_request with field: "verb" ─────────────────────
     {
@@ -11001,7 +11226,13 @@ fn query_verb_conformance() {
             body["error"]["field"], "verb",
             "unknown verb error must name field:verb, got {body}"
         );
+        // A newer client reads this as "the daemon is an older build".
+        let refusal = aletheia_egregore::daemon::DaemonQueryRejection::from_body(&body.to_string());
+        assert!(refusal.is_unknown_verb(), "{refusal:?}");
     }
+
+    // ── the answers of the tools (ADR 0024) ───────────────────────────────────
+    assert_tool_verbs(&metadata);
 
     // ── (b) implemented: observations_for_symbol → 404 for unknown symbol ───────
     {

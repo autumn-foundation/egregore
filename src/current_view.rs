@@ -131,13 +131,13 @@ pub fn join_snapshots(head: Vec<GraphRecord>, snapshots: Vec<GraphRecord>) -> Ve
         .filter(|record| ids.contains(record.id()))
         .filter_map(version_key)
         .collect();
-    let mut records = snapshots;
-    records.retain(|record| version_key(record).is_some_and(|key| seen.insert(key)));
-    if records.is_empty() {
-        records = head;
-    } else {
-        records.extend(head);
-    }
+    let mut snapshots = snapshots;
+    snapshots.retain(|record| version_key(record).is_some_and(|key| seen.insert(key)));
+    // In front of the head view, without a second vector for it.
+    let mut records = head;
+    let in_front = snapshots.len();
+    records.append(&mut snapshots);
+    records.rotate_right(in_front);
     put_head_versions_last(&mut records);
     put_head_records_last(&mut records);
     records

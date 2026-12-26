@@ -178,6 +178,11 @@ impl NodeLookupIndex {
         self.versions.get(record_id).map_or(&[], Versions::as_slice)
     }
 
+    /// Every stored version of a record, from the least preferred one.
+    pub(super) fn nodes_of(&self, record_id: &str) -> impl Iterator<Item = NodeId> {
+        self.versions_of(record_id).iter().map(|v| v.node)
+    }
+
     /// The record IDs, in order.
     pub(super) fn record_ids(&self) -> impl Iterator<Item = &str> {
         self.versions.keys().map(AsRef::as_ref)
@@ -212,23 +217,42 @@ impl NodeLookupIndex {
             .is_some_and(|version| version.stamp.is_some())
     }
 
+    /// The commits that some version of a record is stamped with.
+    pub(super) fn commit_names(&self) -> impl Iterator<Item = &str> {
+        self.commits.names.iter().map(AsRef::as_ref)
+    }
+
+    /// The IDs of the records that have a version at one of `commits`.
+    pub(super) fn ids_at<'a>(
+        &'a self,
+        commits: &std::collections::BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a str> {
+        let commits: std::collections::BTreeSet<NonZeroU32> = commits
+            .iter()
+            .filter_map(|commit| self.commits.number(commit))
+            .collect();
+        self.versions
+            .iter()
+            .filter(move |(_, versions)| {
+                versions
+                    .as_slice()
+                    .iter()
+                    .filter_map(|version| version.stamp)
+                    .any(|stamp| commits.contains(&stamp.commit))
+            })
+            .map(|(record_id, _)| record_id.as_ref())
+    }
+
     /// The preferred version at each commit, for each record ID.
     pub(super) fn commit_nodes(&self) -> impl Iterator<Item = (&str, NodeId)> {
         self.versions.iter().flat_map(|(record_id, versions)| {
-            let versions = versions.as_slice();
-            // Nearly every record has one version, which needs no set.
-            let mut seen = std::collections::HashSet::new();
-            versions
-                .iter()
-                .rev()
-                .filter(move |version| {
-                    version
-                        .stamp
-                        .as_ref()
-                        .is_some_and(|stamp| versions.len() == 1 || seen.insert(stamp.commit))
-                })
-                .map(|version| (record_id.as_ref(), version.node))
+            at_commits(versions.as_slice()).map(|node| (record_id.as_ref(), node))
         })
+    }
+
+    /// The preferred version of a record at each commit.
+    pub(super) fn commit_nodes_of(&self, record_id: &str) -> impl Iterator<Item = NodeId> {
+        at_commits(self.versions_of(record_id))
     }
 
     pub(super) fn node_for_commit(&self, record_id: &str, git_commit: &str) -> Option<NodeId> {
@@ -443,6 +467,22 @@ impl EdgeLookupIndex {
             .iter()
             .map(|(record_id, edge)| (record_id.as_ref(), edge.ids.as_slice()))
     }
+}
+
+/// The preferred one of `versions` at each commit.
+fn at_commits(versions: &[Version]) -> impl Iterator<Item = NodeId> {
+    // Nearly every record has one version, which needs no set.
+    let mut seen = std::collections::HashSet::new();
+    versions
+        .iter()
+        .rev()
+        .filter(move |version| {
+            version
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| versions.len() == 1 || seen.insert(stamp.commit))
+        })
+        .map(|version| version.node)
 }
 
 #[cfg(test)]

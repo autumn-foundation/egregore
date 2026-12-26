@@ -37,6 +37,7 @@ use std::{
 };
 
 use crate::ir::{EdgeLabel, GraphRecord, HistoryDeltaPayload, NodeKind, TemporalMetadata};
+use crate::shared_value::Shared;
 
 /// Content fingerprint of one record group: a BLAKE3 hash.
 pub type Fingerprint = [u8; 32];
@@ -68,7 +69,7 @@ fn record_commit(record: &GraphRecord) -> Option<&str> {
 /// describes that one commit and is never copied to later ones, even when
 /// its SHA is a delta-chain commit. The matches have no wildcard arm, so a
 /// new kind or label fails to compile until it is classified.
-fn is_replay_owned(record: &GraphRecord) -> bool {
+pub(crate) fn is_replay_owned(record: &GraphRecord) -> bool {
     match record {
         GraphRecord::Node { kind, domain, .. } => is_replay_owned_node(*kind, domain.as_deref()),
         GraphRecord::Edge { label, .. } => is_replay_edge_label(*label),
@@ -321,6 +322,30 @@ fn owned_group_fingerprint(records: &mut [GraphRecord], indices: &[usize]) -> Fi
         hasher.update(b"\n");
     }
     *hasher.finalize().as_bytes()
+}
+
+/// A short hash of what the delta encoding compares: the record without its
+/// `temporal` and `producer` fields. The hashes of the records that share an ID
+/// are added up, so their order does not count.
+///
+/// Only hashes of one ID are ever compared with each other, so 64 bits are
+/// plenty.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn content_hash(record: &mut GraphRecord) -> u64 {
+    let fingerprint = owned_group_fingerprint(std::slice::from_mut(record), &[0]);
+    let mut head = [0; 8];
+    head.copy_from_slice(&fingerprint[..8]);
+    u64::from_le_bytes(head)
+}
+
+/// Sorts records of a graph into the order of a canonical graph file: by
+/// type, by ID, then by line.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn sort_in_file_order(records: &mut [GraphRecord]) {
+    let origins: Vec<usize> = (0..records.len()).collect();
+    let mut slots = origins.clone();
+    sort_by_line(records, &origins, &mut slots);
+    permute_in_place(records, &slots);
 }
 
 /// Fingerprint of a group of records that share one stable ID. Independent
@@ -910,10 +935,7 @@ fn record_owners(records: &[GraphRecord]) -> HashMap<String, String> {
 /// with no delta-marked `Commit` node is returned as is.
 #[must_use]
 pub fn materialize(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
-    materialize_indexed(records)
-        .into_iter()
-        .map(|(_, record)| record)
-        .collect()
+    Rebuilt::of(records, &HistoryView::EveryCommit).in_stored_order()
 }
 
 /// Which copies of the stored records a delta-graph rebuild emits.
@@ -1144,44 +1166,112 @@ fn plan_placements_of<R: ChainRecord>(
         .collect()
 }
 
-/// [`materialize`], with each output record paired with the index of the
-/// stored record it was rebuilt from.
-fn materialize_indexed(records: Vec<GraphRecord>) -> Vec<(usize, GraphRecord)> {
-    materialize_indexed_with(records, &HistoryView::EveryCommit)
+/// The records of a rebuild, made in the vector that held the stored records.
+///
+/// A record is a kilobyte and a half without its strings, and a large store
+/// has hundreds of thousands, so each more vector of them costs hundreds of
+/// megabytes. The rebuild drops and stamps the records where they are, and
+/// the order is worked out on indexes. [`permute_in_place`] then moves each
+/// record once.
+struct Rebuilt {
+    records: Vec<GraphRecord>,
+    /// The index of the stored record that each of `records` comes from.
+    origins: Vec<usize>,
+    /// How many of `records`, from the front, are stored records. The rest
+    /// are copies of those, for the other commits they are part of.
+    kept: usize,
 }
 
-/// [`materialize_indexed`] under `view`.
-fn materialize_indexed_with(
-    records: Vec<GraphRecord>,
-    view: &HistoryView,
-) -> Vec<(usize, GraphRecord)> {
-    let Some(chains) = Chains::build(&records) else {
-        return records.into_iter().enumerate().collect();
-    };
-    let placements = plan_placements(&records, &chains, view);
-    let mut output = Vec::with_capacity(records.len());
-    for ((index, record), placement) in records.into_iter().enumerate().zip(placements) {
-        match placement {
-            Placement::Stored => output.push((index, record)),
-            Placement::Dropped => {}
-            Placement::At(tags) => {
-                let (last, rest) = tags.split_last().unwrap_or((&tags[0], &[]));
-                for &tag in rest {
-                    output.push((
-                        index,
-                        record
-                            .clone()
-                            .with_temporal(chains.nodes[tag as usize].temporal.clone()),
-                    ));
-                }
-                output.push((
-                    index,
-                    record.with_temporal(chains.nodes[*last as usize].temporal.clone()),
-                ));
+impl Rebuilt {
+    /// Rebuilds the stored `records` under `view`.
+    fn of(mut records: Vec<GraphRecord>, view: &HistoryView) -> Self {
+        let Some(chains) = Chains::build(&records) else {
+            return Self {
+                origins: (0..records.len()).collect(),
+                kept: records.len(),
+                records,
+            };
+        };
+        let mut placements = plan_placements(&records, &chains, view);
+        let temporals = shared_temporals(chains.nodes);
+
+        let is_dropped = |placement: &Placement| matches!(placement, Placement::Dropped);
+        let mut origins: Vec<usize> = (0..records.len())
+            .filter(|&index| !is_dropped(&placements[index]))
+            .collect();
+        let mut dropped = placements.iter().map(is_dropped);
+        records.retain(|_| !dropped.next().unwrap_or(false));
+        placements.retain(|placement| !is_dropped(placement));
+
+        let kept = records.len();
+        let copies = placements.iter().map(|placement| match placement {
+            Placement::At(tags) => tags.len().saturating_sub(1),
+            Placement::Stored | Placement::Dropped => 0,
+        });
+        let copies = copies.sum();
+        records.reserve_exact(copies);
+        origins.reserve_exact(copies);
+        for (slot, placement) in placements.iter().enumerate() {
+            let Placement::At(tags) = placement else {
+                continue;
+            };
+            let Some((last, rest)) = tags.split_last() else {
+                continue;
+            };
+            for &tag in rest {
+                let mut copy = records[slot].clone();
+                copy.set_temporal(temporals[tag as usize].clone());
+                records.push(copy);
+                origins.push(origins[slot]);
             }
+            records[slot].set_temporal(temporals[*last as usize].clone());
+        }
+        Self {
+            records,
+            origins,
+            kept,
         }
     }
-    output
+
+    /// Records that are already apart from the stored ones, each paired with
+    /// the index of the stored record it was rebuilt from.
+    fn placed(placed: Vec<(usize, GraphRecord)>) -> Self {
+        let (origins, records) = placed.into_iter().unzip();
+        Self {
+            records,
+            origins,
+            kept: 0,
+        }
+    }
+
+    /// Where the record at `slot` stands among the records rebuilt from the
+    /// same stored one: the stored record has the newest commit, so it comes
+    /// after its copies.
+    const fn turn(&self, slot: usize) -> (bool, usize) {
+        (slot < self.kept, slot)
+    }
+
+    /// The records in the order of the stored ones.
+    fn in_stored_order(mut self) -> Vec<GraphRecord> {
+        let mut source: Vec<usize> = (0..self.records.len()).collect();
+        source.sort_unstable_by_key(|&slot| (self.origins[slot], self.turn(slot)));
+        permute_in_place(&mut self.records, &source);
+        self.records
+    }
+
+    /// The records in canonical graph-file order.
+    fn in_file_order(mut self) -> Vec<GraphRecord> {
+        let mut source: Vec<usize> = (0..self.records.len()).collect();
+        sort_by_line(&mut self.records, &self.origins, &mut source);
+        permute_in_place(&mut self.records, &source);
+        self.records
+    }
+}
+
+/// The temporal metadata of each chain node, held once for all the records
+/// that are stamped with it.
+fn shared_temporals(nodes: Vec<ChainNode>) -> Vec<Shared<TemporalMetadata>> {
+    nodes.into_iter().map(|node| node.temporal.into()).collect()
 }
 
 /// The few fields of one stored record the delta-chain logic reads
@@ -1338,7 +1428,7 @@ impl HistoryReadPlanner {
         Some(HistoryReadPlan {
             placements,
             coverage: coverage_of(&chains, view),
-            temporals: chains.nodes.into_iter().map(|node| node.temporal).collect(),
+            temporals: shared_temporals(chains.nodes),
         })
     }
 }
@@ -1467,7 +1557,7 @@ impl ResumeState {
 #[derive(Debug)]
 pub struct HistoryReadPlan {
     placements: Vec<Placement>,
-    temporals: Vec<TemporalMetadata>,
+    temporals: Vec<Shared<TemporalMetadata>>,
     coverage: Option<Vec<RepositoryCoverage>>,
 }
 
@@ -1525,11 +1615,10 @@ impl HistoryReadPlan {
     }
 
     /// The placed records in canonical graph-file order, as
-    /// [`materialize_head_view_in_file_order`] returns them. `stored` is the
-    /// number of stored records the plan was made over.
+    /// [`materialize_head_view_in_file_order`] returns them.
     #[must_use]
-    pub fn into_file_order(placed: Vec<(usize, GraphRecord)>, stored: usize) -> Vec<GraphRecord> {
-        sort_by_line(placed, stored)
+    pub fn into_file_order(placed: Vec<(usize, GraphRecord)>) -> Vec<GraphRecord> {
+        Rebuilt::placed(placed).in_file_order()
     }
 }
 
@@ -1556,8 +1645,7 @@ pub fn materialize_view_in_file_order(
     {
         return records;
     }
-    let stored = records.len();
-    sort_by_line(materialize_indexed_with(records, view), stored)
+    Rebuilt::of(records, view).in_file_order()
 }
 
 /// How many records rebuilding `records` under `view` emits, without
@@ -1656,7 +1744,7 @@ enum LineKey {
 /// Builds [`LineKey`]s for materialized records without serializing every
 /// rebuilt copy.
 ///
-/// `materialize_indexed` emits each routed record once per commit as a clone
+/// A rebuild emits each routed record once per commit as a clone
 /// of the stored record with only its `temporal` field replaced. The
 /// compact JSON serializer writes each field independently of the others, so
 /// a copy's line is the stored record's line with the temporal value
@@ -1666,8 +1754,8 @@ enum LineKey {
 /// serialized lines do ([`LineKeys::compare`]).
 #[derive(Default)]
 struct LineKeys {
-    /// The cut line of each stored record, by origin index, once computed.
-    splits: Vec<Option<LineSplit>>,
+    /// The cut line of each stored record seen, by origin index.
+    splits: HashMap<usize, LineSplit>,
     /// Serialized temporal metadata, numbered.
     temporals: Vec<String>,
     /// Temporal values already numbered, grouped by commit SHA.
@@ -1677,11 +1765,8 @@ struct LineKeys {
 }
 
 impl LineKeys {
-    fn new(stored: usize) -> Self {
-        let mut splits = Vec::new();
-        splits.resize_with(stored, || None);
+    fn new() -> Self {
         Self {
-            splits,
             splice_json: serde_json::to_string(&splice_temporal()).unwrap_or_default(),
             ..Self::default()
         }
@@ -1693,13 +1778,11 @@ impl LineKeys {
         if record_temporal(record).is_none() {
             return LineKey::Whole(serialized_line(record));
         }
-        if self.splits.len() <= origin {
-            self.splits.resize_with(origin + 1, || None);
+        if !self.splits.contains_key(&origin) {
+            let split = self.split(record);
+            self.splits.insert(origin, split);
         }
-        if self.splits[origin].is_none() {
-            self.splits[origin] = Some(self.split(record));
-        }
-        if matches!(self.splits[origin], Some(LineSplit::Whole)) {
+        if matches!(self.splits.get(&origin), Some(LineSplit::Whole)) {
             return LineKey::Whole(serialized_line(record));
         }
         record_temporal(record).map_or_else(
@@ -1756,7 +1839,7 @@ impl LineKeys {
     fn pieces<'a>(&'a self, key: &'a LineKey) -> [&'a [u8]; 3] {
         match key {
             LineKey::Whole(line) => [line.as_bytes(), &[], &[]],
-            LineKey::Spliced { origin, temporal } => match &self.splits[*origin] {
+            LineKey::Spliced { origin, temporal } => match self.splits.get(origin) {
                 Some(LineSplit::Around { prefix, suffix }) => [
                     prefix.as_bytes(),
                     self.temporals[*temporal].as_bytes(),
@@ -1809,12 +1892,13 @@ fn compare_concatenated(left: [&[u8]; 3], right: [&[u8]; 3]) -> Ordering {
     }
 }
 
-/// Sorts materialized records, each paired with the index of the stored
-/// record it was rebuilt from, by their serialized lines.
+/// Sorts `slots`, positions in `records`, by the serialized lines of the
+/// records there. `origins` has the index of the stored record that each of
+/// `records` was rebuilt from.
 ///
-/// The same order as sorting the records by `serde_json::to_string` of each:
-/// the keys compare exactly as the lines do. Only the small keys move while
-/// sorting; the records are then permuted in place, each moved once. Records
+/// The same order as sorting the records by `serde_json::to_string` of each.
+/// A line starts with the record type and the ID ([`compare_line_heads`]), so
+/// only the records that share both are serialized, one ID at a time. Records
 /// whose lines tie are equal (a `GraphRecord` serializes every field it has,
 /// with no skipped fields and no unordered maps), so how ties land cannot
 /// show.
@@ -1822,22 +1906,71 @@ fn compare_concatenated(left: [&[u8]; 3], right: [&[u8]; 3]) -> Ordering {
 /// The versions of an ID that also has an unstamped version (a working-tree
 /// scan or refresh) then go back to the order of the file: a reader takes the
 /// last one as current (issue #713).
-fn sort_by_line(records: Vec<(usize, GraphRecord)>, stored: usize) -> Vec<GraphRecord> {
-    let mut keys = LineKeys::new(stored);
-    let mut sorted: Vec<GraphRecord> = Vec::with_capacity(records.len());
-    let mut order: Vec<(LineKey, usize)> = Vec::with_capacity(records.len());
-    let mut origins: Vec<usize> = Vec::with_capacity(records.len());
-    for (origin, mut record) in records {
-        order.push((keys.key(origin, &mut record), sorted.len()));
-        origins.push(origin);
-        sorted.push(record);
+fn sort_by_line(records: &mut [GraphRecord], origins: &[usize], slots: &mut [usize]) {
+    slots.sort_unstable_by(|&left, &right| compare_line_heads(&records[left], &records[right]));
+    let mut keys = LineKeys::new();
+    let mut start = 0;
+    while start < slots.len() {
+        let first = &records[slots[start]];
+        let end = start
+            + slots[start..]
+                .iter()
+                .take_while(|&&slot| compare_line_heads(first, &records[slot]).is_eq())
+                .count();
+        if end - start > 1 {
+            let mut versions: Vec<(LineKey, usize)> = Vec::with_capacity(end - start);
+            for &slot in &slots[start..end] {
+                versions.push((keys.key(origins[slot], &mut records[slot]), slot));
+            }
+            versions.sort_unstable_by(|left, right| keys.compare(&left.0, &right.0));
+            for (place, (_, slot)) in slots[start..end].iter_mut().zip(versions) {
+                *place = slot;
+            }
+            keys.splits.clear();
+        }
+        start = end;
     }
-    order.sort_unstable_by(|left, right| keys.compare(&left.0, &right.0));
-    let mut source: Vec<usize> = order.into_iter().map(|(_, slot)| slot).collect();
-    drop(keys);
-    restore_write_order(&sorted, &origins, &mut source);
-    permute_in_place(&mut sorted, &source);
-    sorted
+    restore_write_order(records, origins, slots);
+}
+
+/// Compares two records by the start of their serialized lines, which is
+/// `{"record_type":"<type>","id":"<id>"`.
+fn compare_line_heads(left: &GraphRecord, right: &GraphRecord) -> Ordering {
+    const fn record_type(record: &GraphRecord) -> &'static str {
+        match record {
+            GraphRecord::Edge { .. } => "edge",
+            GraphRecord::Node { .. } => "node",
+            GraphRecord::Tombstone { .. } => "tombstone",
+        }
+    }
+    record_type(left)
+        .cmp(record_type(right))
+        .then_with(|| compare_as_json(left.id(), right.id()))
+}
+
+/// Compares two strings as their JSON forms compare.
+///
+/// The forms differ where the first unequal byte, or the closing quote, is
+/// written. No written form of a byte starts another one's, so that place
+/// decides.
+fn compare_as_json(left: &str, right: &str) -> Ordering {
+    fn written(byte: Option<&u8>) -> Vec<u8> {
+        match byte {
+            None => b"\"".to_vec(),
+            Some(&byte) if byte.is_ascii() => serde_json::to_string(&char::from(byte))
+                .map(|quoted| quoted.as_bytes()[1..quoted.len() - 1].to_vec())
+                .unwrap_or_default(),
+            Some(&byte) => vec![byte],
+        }
+    }
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let shared = left.iter().zip(right).take_while(|(l, r)| l == r).count();
+    match (left.get(shared), right.get(shared)) {
+        (None, None) => Ordering::Equal,
+        // The common case, in short: neither byte is escaped.
+        (Some(l), Some(r)) if l.is_ascii_alphanumeric() && r.is_ascii_alphanumeric() => l.cmp(r),
+        (l, r) => written(l).cmp(&written(r)),
+    }
 }
 
 /// Reorders the slots of `source`, a line-sorted permutation of `records`: the
@@ -1891,14 +2024,7 @@ fn permute_in_place<T>(items: &mut [T], source: &[usize]) {
 /// with no delta marker is returned as is, in its own order.
 #[must_use]
 pub fn materialize_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
-    if !records
-        .iter()
-        .any(|record| record.history_delta().is_some())
-    {
-        return records;
-    }
-    let stored = records.len();
-    sort_by_line(materialize_indexed(records), stored)
+    materialize_view_in_file_order(records, &HistoryView::EveryCommit)
 }
 
 /// [`materialize`] for a store read.
@@ -1930,7 +2056,7 @@ pub fn materialize_in_store_order_with(
     let Some(order) = StoreOrder::of(&records) else {
         return records;
     };
-    order.arrange(materialize_indexed_with(records, view))
+    order.arrange(Rebuilt::of(records, view))
 }
 
 /// Where the rebuilt chain records of a store read go
@@ -2004,49 +2130,62 @@ impl StoreOrder {
         })
     }
 
-    /// Puts rebuilt records, each paired with the index of the stored record
-    /// it was rebuilt from, in store order.
+    /// Puts rebuilt records in store order.
     ///
     /// Each run goes to the place of its first *stored* record, whether or
     /// not that record was rebuilt, so a rebuild of fewer records gives a
     /// subsequence of the full one.
-    fn arrange(&self, rebuilt: Vec<(usize, GraphRecord)>) -> Vec<GraphRecord> {
-        let mut runs: Vec<Vec<(usize, GraphRecord)>> = vec![Vec::new(); self.run_start.len()];
-        // Each slot is a record that keeps its place, or a run, keyed by the
-        // stored index it stands at.
-        let mut layout: Vec<(usize, Result<GraphRecord, usize>)> = self
+    fn arrange(&self, rebuilt: Rebuilt) -> Vec<GraphRecord> {
+        /// What stands at one place of the store order.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Slot {
+            /// All the records of a run.
+            Run(usize),
+            /// One record that keeps its place, by its turn there.
+            Record((bool, usize)),
+        }
+
+        let mut runs: Vec<Vec<usize>> = vec![Vec::new(); self.run_start.len()];
+        // Each slot is keyed by the stored index it stands at.
+        let mut layout: Vec<(usize, Slot)> = self
             .run_start
             .iter()
             .enumerate()
-            .map(|(run, &start)| (start, Err(run)))
+            .map(|(run, &start)| (start, Slot::Run(run)))
             .collect();
-        for (origin, record) in rebuilt {
-            let commit = record_commit(&record).filter(|sha| self.chain_shas.contains(*sha));
+        for (slot, record) in rebuilt.records.iter().enumerate() {
+            let origin = rebuilt.origins[slot];
+            let commit = record_commit(record).filter(|sha| self.chain_shas.contains(*sha));
             let (Some(origin_run), Some(sha)) = (self.run_of[origin], commit) else {
-                layout.push((origin, Ok(record)));
+                layout.push((origin, Slot::Record(rebuilt.turn(slot))));
                 continue;
             };
             let run = self
                 .commit_run
-                .get(&(is_edge(&record), sha.to_owned()))
+                .get(&(is_edge(record), sha.to_owned()))
                 .copied()
                 .unwrap_or(origin_run);
-            runs[run].push((origin, record));
+            runs[run].push(slot);
         }
-        // Stable: a record rebuilt more than once keeps its copies in order.
-        layout.sort_by_key(|&(place, _)| place);
-        let mut output =
-            Vec::with_capacity(layout.len() + runs.iter().map(Vec::len).sum::<usize>());
+        layout.sort_unstable();
+        let Rebuilt {
+            mut records,
+            origins,
+            ..
+        } = rebuilt;
+        let mut source = Vec::with_capacity(records.len());
         for (_, slot) in layout {
             match slot {
-                Ok(record) => output.push(record),
-                Err(run) => output.extend(sort_by_line(
-                    std::mem::take(&mut runs[run]),
-                    self.run_of.len(),
-                )),
+                Slot::Record((_, slot)) => source.push(slot),
+                Slot::Run(run) => {
+                    let mut slots = std::mem::take(&mut runs[run]);
+                    sort_by_line(&mut records, &origins, &mut slots);
+                    source.append(&mut slots);
+                }
             }
         }
-        output
+        permute_in_place(&mut records, &source);
+        records
     }
 }
 
@@ -2103,7 +2242,7 @@ impl StoreHistory {
                 .chains
                 .nodes
                 .iter()
-                .map(|node| node.temporal.clone())
+                .map(|node| node.temporal.clone().into())
                 .collect(),
             coverage: None,
         };
@@ -2113,7 +2252,7 @@ impl StoreHistory {
                 plan.place(index, record.clone(), &mut rebuilt);
             }
         }
-        self.order.arrange(rebuilt)
+        self.order.arrange(Rebuilt::placed(rebuilt))
     }
 }
 
@@ -2478,6 +2617,8 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
     by_commit
 }
 
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) mod file;
 mod stub;
 mod window;
 

@@ -923,11 +923,37 @@ fn mixed_random_graph(next: &mut impl FnMut(usize) -> usize) -> Vec<GraphRecord>
     records
 }
 
+/// Every rebuilt record, in stored order, with the index of its stored one.
+fn materialize_indexed(records: Vec<GraphRecord>) -> Vec<(usize, GraphRecord)> {
+    let rebuilt = Rebuilt::of(records, &HistoryView::EveryCommit);
+    let mut origins = rebuilt.origins.clone();
+    origins.sort_unstable();
+    origins.into_iter().zip(rebuilt.in_stored_order()).collect()
+}
+
+#[test]
+fn ids_compare_as_their_json_does() {
+    let ids = [
+        "", "a", "ab", "a b", "a!", "a\"", "a\\", "a\n", "a\u{1}", "a\u{1f}", "a\u{7f}", "aé",
+        "aê", "a#", "Z", "a:1", "a:10", "\u{8}", "\t",
+    ];
+    let json = |id: &str| serde_json::to_string(id).expect("serialize");
+    for left in ids {
+        for right in ids {
+            assert_eq!(
+                compare_as_json(left, right),
+                json(left).cmp(&json(right)),
+                "{left:?} vs {right:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn line_keys_concatenate_to_the_serialized_line() {
     let commits = history(REPO, &sample_trees());
     let records = materialize_indexed(encoded(&commits));
-    let mut keys = LineKeys::new(records.len());
+    let mut keys = LineKeys::new();
     let mut spliced = 0;
     for (origin, mut record) in records {
         let key = keys.key(origin, &mut record);
@@ -947,7 +973,7 @@ fn a_record_spelling_the_placeholder_is_keyed_whole() {
     // The placeholder's text inside a string value is escaped, so the
     // record still splits exactly once at its own temporal slot.
     let mut record = symbol("spoof", &placeholder, &temporal("s", None, 1));
-    let mut keys = LineKeys::new(1);
+    let mut keys = LineKeys::new();
     let key = keys.key(0, &mut record);
     assert_eq!(
         keys.pieces(&key).concat(),
@@ -1009,13 +1035,12 @@ fn store_order_runs_equal_sorting_by_serialized_line() {
     for _ in 0..200 {
         let records = mixed_random_graph(&mut next);
         let materialized = materialize_indexed(records.clone());
-        let stored = records.len();
         // Any subset of copies, in materialized order, sorts like the lines.
         let run: Vec<(usize, GraphRecord)> =
             materialized.into_iter().filter(|_| next(3) > 0).collect();
         let expected =
             sorted_by_serialized_line(run.iter().map(|(_, record)| record.clone()).collect());
-        assert_eq!(sort_by_line(run, stored), expected);
+        assert_eq!(Rebuilt::placed(run).in_file_order(), expected);
     }
 }
 
@@ -1236,7 +1261,7 @@ fn planned_view(records: &[GraphRecord], view: &HistoryView) -> Option<Vec<Graph
         plan.emitted(),
         "emitted() counts what is placed"
     );
-    Some(HistoryReadPlan::into_file_order(placed, records.len()))
+    Some(HistoryReadPlan::into_file_order(placed))
 }
 
 /// [`planned_view`] under the head view.

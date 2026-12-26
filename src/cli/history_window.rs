@@ -598,6 +598,7 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::Uses { repo, .. }
         | Q::Suppressions { repo, .. }
         | Q::Effects { repo, .. }
+        | Q::CallHabits { repo, .. }
         | Q::HashOrder { repo, .. }
         | Q::TestHazards { repo, .. }
         | Q::Since { repo, .. } => repo.as_ref(),

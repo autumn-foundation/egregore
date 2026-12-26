@@ -171,6 +171,14 @@ tree-to-history snapshot alignment stream the replayed graph from disk too (see
 neither loads the whole file. What still grows with history is the embedded
 store itself, which holds every commit's records.
 
+## History as versions: `--history-versions`
+
+`eg init --history-versions` keeps one node per code record and branch, with an
+AletheiaDB version for each change, instead of a copy per change. It answers
+every lane the same and takes less memory where records change often. It is
+opt-in and for a new store; `eg refresh` then goes on the same way. See
+[`ingest.md`](ingest.md#history-as-versions---history-versions).
+
 ## Messages printed by the storage engine
 
 Each time `init` reopens the store (the history ingest reopens what the tree

@@ -37,9 +37,15 @@ caller goes away holds its slot until the tool ends.
 
 ## Reads between writes
 
-Every read tool needs the whole store, and the daemon sends it whole: over
-a store of 185,000 records on a Sprite, one read took 18 seconds. So
-`eg serve` keeps the records of its last read under the `store_generation`
+Most read tools are answered in the daemon, from the part of the store that
+the question reaches, and `eg serve` keeps nothing for them (ADR 0024). Those
+are `symbol_context`, `task_evidence`, `failure_history`, `store_freshness`,
+`search_code`, `inspect_store`, `symbol_at`, `hot_paths`, `blast_radius`, and
+the two tools of the explorer, `browse_nodes` and `node_neighbors`.
+
+A daemon from before one of these verbs sends the whole store, and so does any
+daemon for `symbol_at` with `tx_as_of`: over a store of 185,000 records on a
+Sprite, one read took 18 seconds. For those, `eg serve` keeps the records of its last read under the `store_generation`
 that the daemon reported just before it (`GET /v1/status`). The daemon
 moves that count after each write is visible. A call that sees the same
 count reuses the records; a call after a write reads again. One read runs
@@ -188,19 +194,17 @@ diagnostic: a record that cannot be written never stops a service.
 
 ## Memory of a large store
 
-The daemon holds the graph, and a read tool holds each record in `eg serve`.
-The two tools of the explorer, `browse_nodes` and `node_neighbors`, need a
-few fields of each record. They hold a slim copy instead, with the whole
-nodes as compressed text, unless another tool read the records since the
-last write. The answers are the same. Over a `scan-history` store the explorer
-always takes its own copy: it counts every stored version of an ID, and the
-other tools keep only the state at `HEAD`.
+The daemon holds the graph. `eg serve` holds a copy only over a daemon that
+does not answer a tool itself (ADR 0024). The two tools of the explorer,
+`browse_nodes` and `node_neighbors`, need a few fields of each record, so over
+such a daemon they hold a slim copy, with the whole nodes as compressed text.
+The answers are the same.
 The daemon sends the records one at a time from a compressed copy, so an
 answer never exists as one text or one tree. A data feed reads the store
 only for a citation that a commit narrows.
 
-On a store of 765,000 records (173,000 nodes, 592,000 edges; Linux, 4
-cores), the peak of both processes together:
+Over such an older daemon, on a store of 765,000 records (173,000 nodes,
+592,000 edges; Linux, 4 cores), the peak of both processes together:
 
 | Step | Full records | Slim copy |
 |---|---|---|
@@ -209,10 +213,10 @@ cores), the peak of both processes together:
 | `browse_nodes` after two board feeds | 6.7 GiB | 5.6 GiB |
 | Held by `eg serve` between calls | 1.5 GiB | 0.3 GiB |
 
-A tool that needs the whole records, such as `blast_radius`, still costs what
-the first column says. A host for such a store needs 8 GiB. The mix matters
-more than the count: a node takes the daemon about 7.5 KiB and an edge about
-4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
+`symbol_at` with `tx_as_of` makes the daemon rebuild every commit. It can need
+more memory than such a host has, so keep it off a large history store. A host
+for such a store needs 8 GiB. The mix matters more than the count: a node takes
+the daemon about 7.5 KiB and an edge about 4.5 KiB. The same number of records with 408,000 nodes comes to about 4.4 GiB
 after the start. With the whole records that is an estimated peak of 7.5 GiB,
 which leaves an 8 GiB host little room.
 
@@ -231,6 +235,52 @@ cores, AletheiaDB 0.5.0), both processes together, in MB:
 | Peak of one `blast_radius` | 4,941 | 3,463 |
 | Peak of four `blast_radius` calls at once | 8,449 | 3,929 |
 | At rest after those calls | 5,268, until the next write | 2,233 |
+
+## Memory of a tool call
+
+The daemon reads what a question reaches, and `eg serve` holds no copy for it
+(ADR 0024). On a `scan-history` store of 840,000 records, the peaks of both
+processes together:
+
+| Step | Whole copy | From the store |
+|---|---|---|
+| First call (`store_freshness`) | 25.2 s, 7,223 MB | 0.2 s, 4,482 MB |
+| `symbol_context`, `failure_history` | 0.3 to 1.3 s, 6,065 MB | 0.1 to 0.3 s, 4,510 MB |
+| Held by `eg serve` after those calls | 1,550 MB | 31 MB |
+| `blast_radius` of a file with few callers | 5.8 s, 6,108 MB | 0.4 s, 4,863 MB |
+| Of a file with 400,000 call edges in reach | 37.1 s, 6,195 MB | 13.7 s, 6,056 MB |
+| Four files at once | 28.1 s, 6,727 MB | 29.0 s, 6,167 MB |
+| `inspect_store` | 22.4 s, 6,416 MB | 11.7 s, 4,654 MB |
+| `inspect_store` again, with no write between | 8.1 s, 6,412 MB | 0.1 s, 4,558 MB |
+| `symbol_at` a commit or an instant | 18.6 s, 6,494 MB | 0.2 s, 4,562 MB |
+| `hot_paths`, on a store without spans | 17.4 s, 7,347 MB | 0.1 s, 4,562 MB |
+| `blast_radius` of a small range | 38.0 s, 8,131 MB | 30.8 s, 5,875 MB |
+| Of a wide range | 74.3 s, 9,437 MB | 73.6 s, 7,600 MB |
+| Held by `eg serve` after those calls | 1,761 MB | 41 MB |
+
+The explorer, on a plain scan of 960,000 records (164,000 nodes, 796,000 edges;
+the same machine):
+
+| Step | Whole copy | From the store |
+|---|---|---|
+| `browse_nodes` after a write | 19 to 21 s | 0.35 s |
+| `browse_nodes` of one repository | 0.9 s, after such a read | 1.4 s |
+| `node_neighbors` | 1.2 to 1.4 s, after such a read | 0.1 s |
+| Held by `eg serve` | 330 MB | 31 MB |
+| Two readers and four log feeds for 40 s: median `browse_nodes` | 19.2 s | 0.4 s |
+| The slowest log feed meanwhile | 23.9 s | 0.4 s |
+| Resident memory after it | 5,469 MB | 4,023 MB |
+
+The slowest feed waited for an index persist. The daemon now runs one after a
+share of the store has changed (`persist_indexes` in
+`docs/schema/daemon-api.md`).
+
+A read of more than 50,000 records waits for the one before it, so the peaks do
+not add up. A call that waits past 60 seconds answers `query_timeout`.
+
+The daemon keeps the counts of `inspect_store` and what the freshness stamp
+reads until the next write, or until no call has used a kept copy for two
+minutes. A burst of `search_code` calls reads the files of the store once.
 
 ## The code feed: `/feed/code` and `/feed/status`
 

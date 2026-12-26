@@ -52,6 +52,8 @@ use crate::{
     slim_records::SlimRecords,
 };
 
+mod tool_answers;
+pub use tool_answers::ToolAnswer;
 mod packed_records;
 mod snapshots;
 mod start;
@@ -2060,11 +2062,13 @@ fn build_server_state(
     })
 }
 
-/// Drops the expired write receipts and finished jobs, if a sweep is due.
+/// Drops the expired write receipts, finished jobs and silent agent sessions,
+/// if a sweep is due.
 fn sweep_expired(sweep: &mut ReceiptSweep, state: &ServerState) {
     let now = unix_ms_u64();
     if sweep.run_if_due(&state.idempotency, Instant::now(), now) {
         drop_finished_jobs(state, oldest_kept(now));
+        drop_silent_agents(state, oldest_kept(now));
     }
 }
 
@@ -2074,6 +2078,15 @@ fn sweep_expired(sweep: &mut ReceiptSweep, state: &ServerState) {
 fn drop_finished_jobs(state: &ServerState, oldest: u64) {
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.retain(|_, job| job.finished_at_unix_ms.is_none_or(|at| at >= oldest));
+    }
+}
+
+/// Drops the agent sessions that last registered or sent a heartbeat before
+/// `oldest`. The table only counts sessions for `GET /v1/status`; what a
+/// session registered stays in the store.
+fn drop_silent_agents(state: &ServerState, oldest: u64) {
+    if let Ok(mut agents) = state.agents.lock() {
+        agents.retain(|_, agent| agent.last_seen_unix_ms >= u128::from(oldest));
     }
 }
 
@@ -2425,7 +2438,17 @@ pub struct DaemonQueryRejection {
     pub details: Option<serde_json::Value>,
 }
 
+/// How the `bad_request` message for a verb that the daemon lacks starts.
+const UNKNOWN_VERB_PREFIX: &str = "unknown verb '";
+
 impl DaemonQueryRejection {
+    /// Whether the daemon does not have the verb: it is an older build than
+    /// the client.
+    #[must_use]
+    pub fn is_unknown_verb(&self) -> bool {
+        self.code == ErrorCode::BadRequest.as_str() && self.message.starts_with(UNKNOWN_VERB_PREFIX)
+    }
+
     /// Reads the rejection out of the body of a daemon error answer. A body
     /// that is not JSON is the `parse_error` rejection, with the body as its
     /// message.
@@ -3277,8 +3300,7 @@ impl DaemonClient {
     /// Every record of `records` must carry the ID prefix of `domain`; the
     /// daemon refuses the batch otherwise. A feed sends each domain of its
     /// batch in its own call, or in several when the domain does not fit one
-    /// request (issue #515). Such a call passes `persist_indexes: false` and
-    /// the feed checkpoints once after its last request.
+    /// request (issue #515).
     ///
     /// # Errors
     ///
@@ -3289,7 +3311,6 @@ impl DaemonClient {
         domain: FeedDomain,
         session_id: &str,
         idempotency_key: &str,
-        persist_indexes: bool,
     ) -> Result<DaemonIngestResponse> {
         self.ingest_records_in_domain(
             records,
@@ -3297,7 +3318,7 @@ impl DaemonClient {
             session_id,
             idempotency_key,
             DanglingCitationPolicy::RejectBatch,
-            (domain.as_str(), persist_indexes),
+            (domain.as_str(), true),
         )
     }
 
@@ -3681,6 +3702,19 @@ impl DaemonClient {
         as_of: Option<&serde_json::Value>,
         timeout_ms: Option<u64>,
     ) -> Result<serde_json::Value> {
+        self.query_verb_waiting(verb, params, as_of, timeout_ms, CLIENT_OPERATION_TIMEOUT)
+    }
+
+    /// [`Self::query_verb_raw_with_budget`], waiting up to `wait` for the
+    /// answer.
+    fn query_verb_waiting(
+        &self,
+        verb: &str,
+        params: &serde_json::Value,
+        as_of: Option<&serde_json::Value>,
+        timeout_ms: Option<u64>,
+        wait: Duration,
+    ) -> Result<serde_json::Value> {
         let mut body = json!({
             "request_id": request_id("query", verb),
             "agent_id": "egregore-cli",
@@ -3691,13 +3725,8 @@ impl DaemonClient {
         if let Some(timeout_ms) = timeout_ms {
             body["budget"] = json!({ "timeout_ms": timeout_ms });
         }
-        let (status, body_str) = self.request_with_rotation_retry(
-            "POST",
-            "/v1/query",
-            Some(body),
-            CLIENT_OPERATION_TIMEOUT,
-            true,
-        )?;
+        let (status, body_str) =
+            self.request_with_rotation_retry("POST", "/v1/query", Some(body), wait, true)?;
         if status != 200 {
             return Err(anyhow::Error::new(DaemonQueryRejection::from_body(
                 &body_str,
@@ -3706,6 +3735,27 @@ impl DaemonClient {
         let envelope: serde_json::Value =
             serde_json::from_str(&body_str).context("failed to parse daemon query response")?;
         Ok(envelope["result"].clone())
+    }
+
+    /// The answer of a tool, worked out by the daemon from the part of the
+    /// store that the question reaches (ADR 0024). `verb` is `blast_radius`,
+    /// `symbol_context`, `task_evidence`, `failure_history`, `symbol_at`,
+    /// `hot_paths`, `inspect_store`, `browse_nodes`, `node_neighbors` or
+    /// `freshness_basis`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon rejects the request (a
+    /// [`DaemonQueryRejection`]) or cannot be reached.
+    pub fn tool_answer(&self, verb: &str, params: &serde_json::Value) -> Result<ToolAnswer> {
+        let result = self.query_verb_waiting(
+            verb,
+            params,
+            None,
+            Some(TOOL_ANSWER_BUDGET_MS),
+            TOOL_ANSWER_CLIENT_TIMEOUT,
+        )?;
+        serde_json::from_value(result).with_context(|| format!("failed to parse the {verb} answer"))
     }
 
     /// Requests daemon shutdown.
@@ -3856,7 +3906,10 @@ fn spawn_write_worker(
             // answer.
             snapshots.wrote();
             drop(busy);
-            if wants_persist && result.as_ref().is_ok_and(|response| response.succeeded > 0) {
+            if wants_persist
+                && result.as_ref().is_ok_and(|response| response.succeeded > 0)
+                && sink_read(&sink).is_ok_and(|sink| sink.owes_an_index_persist())
+            {
                 persist.mark(Instant::now());
             }
             // Drain one queue slot before replying so pressure recovery is
@@ -3891,6 +3944,11 @@ const INDEX_PERSIST_MAX_DEFER: Duration = Duration::from_secs(30);
 /// once the queue has been quiet for [`INDEX_PERSIST_QUIET`], at least every
 /// [`INDEX_PERSIST_MAX_DEFER`] while writes keep coming, and when the daemon
 /// stops, each time under the read lock, after the writer heard back.
+///
+/// None of that is due after each write. A persist took 23 seconds over
+/// 960,000 records, and the next write waited for it, so a feed of six log
+/// lines took as long. [`EmbeddedAletheiaSink::owes_an_index_persist`] says
+/// when enough is unsaved.
 #[derive(Debug, Default)]
 struct DeferredPersist {
     /// When the oldest write that the last persist does not cover landed.
@@ -13718,6 +13776,15 @@ fn semantic_search_current(
     )
 }
 
+/// Read budget (ms) that a client asks for the answer of a tool. One that
+/// reaches most of a large store takes longer than the 5 s default, and it can
+/// wait for another one first.
+pub const TOOL_ANSWER_BUDGET_MS: u64 = 60_000;
+
+/// The client wait for such an answer. The budget is checked between
+/// the steps of the work, so an answer can come some time after it.
+const TOOL_ANSWER_CLIENT_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Read budget (ms) a transaction-time `semantic_search` client asks for.
 ///
 /// The lane copies the store and rebuilds the temporal vector index per
@@ -15168,6 +15235,20 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(verb_agent_sessions_for_repo),
     },
     QueryVerbSpec {
+        // The daemon face of `eg query blast-radius <handle>`.
+        name: "blast_radius",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::blast_radius),
+    },
+    QueryVerbSpec {
+        // The answer of the `browse_nodes` tool, for the index explorer.
+        name: "browse_nodes",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::browse_nodes),
+    },
+    QueryVerbSpec {
         name: "clone_classes",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
@@ -15192,10 +15273,24 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(verb_drift_top_n),
     },
     QueryVerbSpec {
+        // The `failure_history` tool (ADR 0024).
+        name: "failure_history",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::failure_history),
+    },
+    QueryVerbSpec {
         name: "file_defines",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
         handler: Some(verb_file_defines),
+    },
+    QueryVerbSpec {
+        // What the freshness stamp of a tool reads (ADR 0024).
+        name: "freshness_basis",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::freshness_basis),
     },
     QueryVerbSpec {
         name: "get_records",
@@ -15204,10 +15299,31 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: Some(verb_get_records),
     },
     QueryVerbSpec {
+        // The `hot_paths` tool (ADR 0024).
+        name: "hot_paths",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::hot_paths),
+    },
+    QueryVerbSpec {
+        // The `inspect_store` tool (ADR 0024).
+        name: "inspect_store",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::inspect_store),
+    },
+    QueryVerbSpec {
         name: "locate",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
         handler: Some(verb_locate),
+    },
+    QueryVerbSpec {
+        // The answer of the `node_neighbors` tool, for the index explorer.
+        name: "node_neighbors",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::node_neighbors),
     },
     QueryVerbSpec {
         name: "observations_for_symbol",
@@ -15230,6 +15346,13 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         handler: None,
     },
     QueryVerbSpec {
+        // The `symbol_at` tool at a commit or an instant (ADR 0024).
+        name: "symbol_at",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::symbol_at),
+    },
+    QueryVerbSpec {
         name: "symbol_at_commit",
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
@@ -15246,6 +15369,20 @@ const QUERY_VERB_TABLE: &[QueryVerbSpec] = &[
         status: QueryVerbStatus::Implemented,
         reserved_reason: None,
         handler: Some(verb_symbol_by_name),
+    },
+    QueryVerbSpec {
+        // The `symbol_context` tool (ADR 0024).
+        name: "symbol_context",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::symbol_context),
+    },
+    QueryVerbSpec {
+        // The `task_evidence` tool (ADR 0024).
+        name: "task_evidence",
+        status: QueryVerbStatus::Implemented,
+        reserved_reason: None,
+        handler: Some(tool_answers::task_evidence),
     },
     QueryVerbSpec {
         // The daemon face of `eg query tests <handle>` (issue #126).
@@ -15426,7 +15563,7 @@ fn handle_query(request: &HttpRequest, state: &ServerState) -> HttpResponse {
     let Some(spec) = query_verb_spec(verb.as_str()) else {
         return HttpResponse::error_with_id(
             &request_id,
-            ApiError::bad_request_field(format!("unknown verb '{verb}'"), "verb"),
+            ApiError::bad_request_field(format!("{UNKNOWN_VERB_PREFIX}{verb}'"), "verb"),
         );
     };
     if spec.status == QueryVerbStatus::Reserved {
@@ -19113,6 +19250,35 @@ mod tests {
         Ok(())
     }
 
+    /// A session that went silent leaves the table, and a heartbeat keeps one.
+    #[test]
+    fn a_silent_agent_session_leaves_the_table() -> Result<()> {
+        let temp = tempfile::tempdir().context("temp dir should be created")?;
+        let (state, _tx, _rx) = build_pressure_test_state(temp.path(), 2)?;
+        for session in ["silent", "alive"] {
+            assert!(insert_agent_status(&state, "r", "agent", session, "kind", "scope").is_ok());
+        }
+        for agent in state.agents.lock().expect("agents lock").values_mut() {
+            agent.last_seen_unix_ms = 1;
+        }
+        let before = unix_ms_u64();
+        let heartbeat = capability_request(
+            "POST",
+            "/v1/agents/heartbeat",
+            &json!({ "request_id": "r", "agent_id": "agent", "session_id": "alive" }),
+        );
+        assert_eq!(handle_agent_heartbeat(&heartbeat, &state).status, 200);
+
+        drop_silent_agents(&state, 1);
+        assert_eq!(state.agents.lock().expect("agents lock").len(), 2);
+        drop_silent_agents(&state, before);
+        let agents = state.agents.lock().expect("agents lock");
+        let left = agents.values().map(|agent| agent.session_id.as_str());
+        assert_eq!(left.collect::<Vec<_>>(), ["alive"]);
+        drop(agents);
+        Ok(())
+    }
+
     /// AC1/AC2 (a): the status payload counts jobs into the closed
     /// {queued, running, completed, failed} bucket set, and an unknown status
     /// string canonicalizes into `queued` rather than being dropped.
@@ -21170,10 +21336,10 @@ mod tests {
     fn capability_probe_params(verb: &str) -> serde_json::Value {
         match verb {
             "get_records" => json!({ "record_ids": [] }),
-            "symbol_by_name" | "observations_for_symbol" => {
+            "symbol_by_name" | "symbol_context" | "observations_for_symbol" => {
                 json!({ "name": "capability-probe-missing-symbol" })
             }
-            "symbol_at_commit" => json!({
+            "symbol_at" | "symbol_at_commit" => json!({
                 "name": "capability-probe-missing-symbol",
                 "commit": "deadbee",
             }),
@@ -21182,11 +21348,15 @@ mod tests {
                 "repo_relative_path": "capability-probe-missing.rs",
                 "line": 1,
             }),
-            "drift_top_n" | "clone_classes" | "semantic_search" | "drift" => json!({}),
+            "browse_nodes" | "drift_top_n" | "clone_classes" | "semantic_search" | "drift"
+            | "freshness_basis" | "hot_paths" | "inspect_store" => json!({}),
             "criteria_for_task" => json!({ "task_id": "capability-probe-missing-task" }),
             "agent_sessions_for_repo" => json!({ "repo": "capability-probe-missing-repo" }),
-            "tests_for_symbol" => json!({ "handle": "capability-probe-missing-symbol" }),
+            "blast_radius" | "failure_history" | "task_evidence" | "tests_for_symbol" => {
+                json!({ "handle": "capability-probe-missing-symbol" })
+            }
             "resolve_record" => json!({ "record_id": "capability-probe-missing-record" }),
+            "node_neighbors" => json!({ "id": "capability-probe-missing-record" }),
             other => panic!(
                 "capability probe has no canned params for verb '{other}'; \
                  add them to capability_probe_params"

@@ -17,7 +17,7 @@ use crate::{
     ir::{
         EdgeLabel, GraphRecord, NodeKind, OutputHandle, PROJECT_SCHEMA_VERSION, project_stable_id,
     },
-    redaction::REDACTION_POLICY_VERSION,
+    redaction::{REDACTION_POLICY_VERSION, multi_line_secrets},
 };
 
 /// Stable importer ID stamped on every emitted record.
@@ -93,8 +93,23 @@ impl Emitted {
 /// Redacts a multi-line string line-by-line so structural context survives but
 /// any line carrying a secret is replaced with a redaction marker. Used for
 /// bodies and (per the `diff_hunk` sub-policy) diff hunks.
+///
+/// The lines of a secret that spans several, such as a private key, are
+/// replaced with one marker: on its own, a line inside it looks harmless.
 fn redact_lines(redact: &Redact<'_>, text: &str) -> String {
-    text.split('\n').map(redact).collect::<Vec<_>>().join("\n")
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0;
+    for secret in multi_line_secrets(text) {
+        if let Some(before) = text[from..secret.start].strip_suffix('\n') {
+            out.extend(before.split('\n').map(redact));
+        }
+        out.push(redact(&text[secret.clone()]));
+        from = secret.end + 1;
+    }
+    if let Some(rest) = text.get(from..) {
+        out.extend(rest.split('\n').map(redact));
+    }
+    out.join("\n")
 }
 
 /// Builds a redacted `OutputHandle` from already-redacted content.
@@ -2180,6 +2195,35 @@ mod tests {
         let inline = body_handle.as_ref().unwrap().inline.as_ref().unwrap();
         assert!(!inline.contains(&tok), "raw token must not survive");
         assert!(inline.contains("<REDACTED:api_token:"), "marker expected");
+    }
+
+    #[test]
+    fn a_secret_of_several_lines_is_one_marker_and_the_rest_is_kept() {
+        let redact = crate::redaction::redact_value;
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIE\n\nabcd\n-----END PRIVATE KEY-----";
+        let marker = redact(key);
+        for (text, expected) in [
+            (key.to_owned(), marker.clone()),
+            (format!("{key}\n"), format!("{marker}\n")),
+            (format!("\n{key}"), format!("\n{marker}")),
+            (
+                format!("a\n\n{key}\n{key}\n\nb"),
+                format!("a\n\n{marker}\n{marker}\n\nb"),
+            ),
+            (
+                format!("a\nmail bob@example.com {key} x\nb"),
+                format!("a\n{}\nb", redact(&format!("mail bob@example.com {key} x"))),
+            ),
+            (
+                "a\nmail bob@example.com\n\nb\n".to_owned(),
+                format!("a\n{}\n\nb\n", redact("mail bob@example.com")),
+            ),
+            (String::new(), String::new()),
+            ("\n\n".to_owned(), "\n\n".to_owned()),
+        ] {
+            assert_eq!(redact_lines(&redact, &text), expected, "{text:?}");
+            assert_eq!(redact_lines(&identity, &text), text);
+        }
     }
 
     #[test]

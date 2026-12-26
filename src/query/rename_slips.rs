@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, TreeCursor};
 
 use super::RepositoryIndex;
 use super::near_clones::{
@@ -38,6 +38,7 @@ use super::near_clones::{
     is_literal_kind, live_rust_function_bodies, rust_parser,
 };
 use crate::ir::GraphRecord;
+use crate::languages::common::for_each_child;
 
 /// Default cap on returned slips.
 pub const RENAME_SLIPS_DEFAULT_LIMIT: usize = 50;
@@ -211,14 +212,23 @@ impl AlignedToken<'_> {
     }
 }
 
-/// The role of an identifier leaf, from its kind and its parent.
-fn identifier_role(node: Node<'_>, kind: &str) -> IdentifierRole {
+/// The kinds of the siblings right before and right after a node.
+type SiblingKinds = (Option<&'static str>, Option<&'static str>);
+
+/// The role of an identifier leaf, from its kind, its parent and, inside a
+/// macro's token tree, its `siblings`.
+fn identifier_role(
+    node: Node<'_>,
+    kind: &str,
+    parent: Option<Node<'_>>,
+    siblings: impl FnOnce() -> SiblingKinds,
+) -> IdentifierRole {
     match kind {
         "field_identifier" => return IdentifierRole::Field,
         "type_identifier" => return IdentifierRole::Type,
         _ => {}
     }
-    let Some(parent) = node.parent() else {
+    let Some(parent) = parent else {
         return IdentifierRole::Local;
     };
     let is_field = |field: &str| {
@@ -230,9 +240,7 @@ fn identifier_role(node: Node<'_>, kind: &str) -> IdentifierRole {
     // neighbouring tokens still tell a field (`.x`), a path segment (`::x`,
     // `x::`) and a macro name (`x!`) from a value name.
     if parent.kind() == "token_tree" {
-        let before = node.prev_sibling().map(|n| n.kind());
-        let after = node.next_sibling().map(|n| n.kind());
-        return match (before, after) {
+        return match siblings() {
             (Some("."), _) => IdentifierRole::Field,
             (Some("::"), _) | (_, Some("::")) => IdentifierRole::PathSegment,
             (_, Some("!")) => IdentifierRole::Macro,
@@ -284,7 +292,7 @@ pub fn aligned_tokens<'b>(parser: &mut Parser, body: &'b str) -> Option<Vec<Alig
         active: HashMap::new(),
         pending: Vec::new(),
     };
-    walker.walk(tree.root_node());
+    walker.walk(&mut tree.walk(), None, &mut Vec::new());
     Some(walker.out)
 }
 
@@ -300,11 +308,11 @@ enum Activation {
 }
 
 /// Whether this identifier leaf introduces a local binding, and when the
-/// binding takes effect. Walks up through nested patterns.
-fn binding_site(node: Node<'_>) -> Option<Activation> {
+/// binding takes effect. Walks up through nested patterns; `ancestors` runs
+/// from the root of the body down to the leaf's parent.
+fn binding_site(node: Node<'_>, ancestors: &[Node<'_>]) -> Option<Activation> {
     let mut child = node;
-    let mut parent = node.parent()?;
-    loop {
+    for &parent in ancestors.iter().rev() {
         let in_field = |field: &str| {
             parent
                 .child_by_field_name(field)
@@ -342,8 +350,8 @@ fn binding_site(node: Node<'_>) -> Option<Activation> {
             _ => return None,
         }
         child = parent;
-        parent = parent.parent()?;
     }
+    None
 }
 
 /// Depth-first leaf walk that also tracks local binding generations, so a
@@ -383,50 +391,88 @@ impl<'b> Walker<'b> {
         });
     }
 
-    fn walk(&mut self, node: Node<'_>) {
+    /// Reads the tokens under the node `cursor` is on, which `before`
+    /// directly precedes among its siblings.
+    ///
+    /// Tree-sitter nodes hold no link to their parent or siblings: asking a
+    /// node for one descends again from the root. The walk came that way, so
+    /// it keeps the answers instead: `ancestors` runs from the root to the
+    /// node's parent.
+    fn walk<'t>(
+        &mut self,
+        cursor: &mut TreeCursor<'t>,
+        before: Option<Node<'t>>,
+        ancestors: &mut Vec<Node<'t>>,
+    ) {
+        let node = cursor.node();
+        if self.token(node, ancestors, || {
+            let mut ahead = cursor.clone();
+            let after = ahead.goto_next_sibling().then(|| ahead.node().kind());
+            (before.map(|n| n.kind()), after)
+        }) {
+            return;
+        }
+        ancestors.push(node);
+        let mut before = None;
+        for_each_child(cursor, false, |cursor| {
+            self.walk(cursor, before, ancestors);
+            before = Some(cursor.node());
+        });
+        ancestors.pop();
+    }
+
+    /// Pushes `node` when it is one token (a leaf or a whole literal).
+    /// `false` means its children hold the tokens.
+    fn token(
+        &mut self,
+        node: Node<'_>,
+        ancestors: &[Node<'_>],
+        siblings: impl FnOnce() -> SiblingKinds,
+    ) -> bool {
         let kind = node.kind();
         let text = self.body.get(node.byte_range()).unwrap_or("");
         if is_literal_kind(kind) {
             self.push(LIT_TOKEN, text, None);
-            return;
+            return true;
         }
-        if node.child_count() == 0 {
-            self.activate_pending(node.start_byte());
-            if is_identifier_kind(kind) {
-                let role = identifier_role(node, kind);
-                let binding = if role == IdentifierRole::Local {
-                    if let Some(activation) = binding_site(node) {
-                        let minted = self.minted.entry(text).or_insert(0);
-                        *minted += 1;
-                        let binding = *minted;
-                        match activation {
-                            Activation::Now => {
-                                self.active.insert(text, binding);
-                            }
-                            Activation::After(end) => self.pending.push((end, text, binding)),
-                        }
-                        binding
-                    } else {
-                        self.active.get(text).copied().unwrap_or(0)
-                    }
-                } else {
-                    0
-                };
-                self.out.push(AlignedToken {
-                    abstract_form: ID_TOKEN,
-                    text,
-                    role: Some(role),
-                    binding,
-                });
-            } else if !text.is_empty() {
-                self.push(text, text, None);
+        if node.child_count() != 0 {
+            return false;
+        }
+        self.activate_pending(node.start_byte());
+        if is_identifier_kind(kind) {
+            let role = identifier_role(node, kind, ancestors.last().copied(), siblings);
+            let binding = if role == IdentifierRole::Local {
+                self.local_binding(text, binding_site(node, ancestors))
+            } else {
+                0
+            };
+            self.out.push(AlignedToken {
+                abstract_form: ID_TOKEN,
+                text,
+                role: Some(role),
+                binding,
+            });
+        } else if !text.is_empty() {
+            self.push(text, text, None);
+        }
+        true
+    }
+
+    /// The binding a local `name` refers to, minting one at a binding `site`.
+    fn local_binding(&mut self, name: &'b str, site: Option<Activation>) -> u32 {
+        let Some(activation) = site else {
+            return self.active.get(name).copied().unwrap_or(0);
+        };
+        let minted = self.minted.entry(name).or_insert(0);
+        *minted += 1;
+        let binding = *minted;
+        match activation {
+            Activation::Now => {
+                self.active.insert(name, binding);
             }
-            return;
+            Activation::After(end) => self.pending.push((end, name, binding)),
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk(child);
-        }
+        binding
     }
 }
 
@@ -793,6 +839,46 @@ mod tests {
                 body_tokens(&mut parser(), body, true).unwrap(),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn tracked_links_match_the_links_tree_sitter_finds() {
+        /// The walk with every parent and sibling asked of the node itself.
+        fn walk_by_lookup(walker: &mut Walker<'_>, node: Node<'_>) {
+            let mut ancestors: Vec<Node<'_>> =
+                std::iter::successors(node.parent(), Node::parent).collect();
+            ancestors.reverse();
+            if !walker.token(node, &ancestors, || {
+                (
+                    node.prev_sibling().map(|n| n.kind()),
+                    node.next_sibling().map(|n| n.kind()),
+                )
+            }) {
+                for child in node.children(&mut node.walk()) {
+                    walk_by_lookup(walker, child);
+                }
+            }
+        }
+        let bodies = [
+            include_str!("rename_slips.rs"),
+            include_str!("near_clones.rs"),
+            "macro_rules! m { ($x:ident) => { $x.y(a::b, c!(d), e) }; }",
+            "fn f((a, B { c, d: Some(e) }): T) { for x in x { if let [y, ..] = x { |z| y + z; } } }",
+            "fn broken(a: { let = b.; m!(c.d e::f g!) match x { Some(y @ 1..) => , } }",
+        ];
+        for body in bodies {
+            let tree = parser().parse(body, None).unwrap();
+            let mut by_lookup = Walker {
+                body,
+                out: Vec::new(),
+                minted: HashMap::new(),
+                active: HashMap::new(),
+                pending: Vec::new(),
+            };
+            walk_by_lookup(&mut by_lookup, tree.root_node());
+            assert!(!by_lookup.out.is_empty());
+            assert_eq!(tokens(body), by_lookup.out);
         }
     }
 

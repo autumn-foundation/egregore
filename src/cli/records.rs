@@ -513,7 +513,7 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
             graph.display()
         );
     }
-    Ok(HistoryReadPlan::into_file_order(placed, stored))
+    Ok(HistoryReadPlan::into_file_order(placed))
 }
 
 /// Reads every record of an embedded store under this command's
