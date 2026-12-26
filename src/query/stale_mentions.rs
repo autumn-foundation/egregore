@@ -17,10 +17,11 @@
 //!
 //! What fails only the last tests is counted, never listed.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::deleted_symbols::{SymbolDeletion, deleted_symbols_matching};
-use super::{RepositoryIndex, head_current_versions, path_is_under_prefix};
+use super::{CommitOrder, RepositoryIndex, head_current_versions, path_is_under_prefix};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 use crate::prose_mentions::{CodeHandle, MentionSource, ProseCorpus, ProseMention};
 
@@ -436,7 +437,25 @@ fn symbol_name(record: &GraphRecord) -> Option<&str> {
     }
 }
 
-/// The commit and valid time of a node's version, for picking the latest.
+/// Orders two recorded versions, the later one greater. Commit times have whole
+/// seconds, so at equal times the commit with the longer ancestry is the later
+/// one. What is still equal is ordered by its content, never by its position.
+fn compare_versions(order: &CommitOrder<'_>, a: &GraphRecord, b: &GraphRecord) -> Ordering {
+    let key = |record| {
+        let (at, commit) = version(record);
+        (at, commit.map_or(0, |commit| order.rank(commit)), commit)
+    };
+    key(a)
+        .cmp(&key(b))
+        .then_with(|| b.id().cmp(a.id()))
+        .then_with(|| {
+            serde_json::to_string(a)
+                .ok()
+                .cmp(&serde_json::to_string(b).ok())
+        })
+}
+
+/// The valid time and commit of a node's version.
 fn version(record: &GraphRecord) -> (Option<chrono::DateTime<chrono::FixedOffset>>, Option<&str>) {
     let GraphRecord::Node {
         temporal,
@@ -467,6 +486,7 @@ fn path_and_span(record: &GraphRecord) -> (Option<String>, Option<SourceSpan>) {
 
 /// The code of one repository, split into what is current and what is gone.
 struct RecordedCode<'r> {
+    order: CommitOrder<'r>,
     /// Whether the store replayed commits or retired code: without either, an
     /// empty answer would only say that nothing was looked at.
     has_deletions_on_record: bool,
@@ -497,6 +517,7 @@ impl<'r> RecordedCode<'r> {
                 current.insert(id, record);
             }
         }
+        let order = CommitOrder::build(records);
         // The last recorded version of each other ID.
         let mut gone: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
         for record in records.iter().chain(retired_nodes) {
@@ -505,12 +526,13 @@ impl<'r> RecordedCode<'r> {
                 continue;
             }
             let slot = gone.entry(id).or_insert(record);
-            if version(record).0 >= version(slot).0 {
+            if compare_versions(&order, record, slot).is_gt() {
                 *slot = record;
             }
         }
 
         let mut code = Self {
+            order,
             has_deletions_on_record: false,
             crate_names: BTreeSet::new(),
             current_symbols: NameIndex::default(),
@@ -620,7 +642,7 @@ impl<'r> RecordedCode<'r> {
             .gone_matches(written)
             .filter(|record| deletions.contains_key(record.id()))
             .collect();
-        matches.sort_by_key(|record| (std::cmp::Reverse(version(record).0), record.id()));
+        matches.sort_by(|a, b| compare_versions(&self.order, b, a));
         let latest = *matches.first()?;
         let still_used = written
             .last()

@@ -310,57 +310,143 @@ fn push_mentions(
     );
 }
 
-/// The lines of a Markdown text outside its fenced code blocks, with their
-/// indexes. A fence closes on a run of its own character at least as long.
+/// The lines of a Markdown text that are outside its fenced code blocks, with
+/// their positions.
 fn unfenced_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut fence: Option<(char, usize)> = None;
-    text.lines().enumerate().filter(move |(_, line)| {
-        // A fence in a list item or a quote is indented or prefixed. Only an
-        // opening fence can share its line with the item's marker.
-        let line = if fence.is_none() {
-            after_item_markers(line)
-        } else {
-            line.trim_start_matches(CONTAINER_INDENT)
-        };
-        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let run = mark.map_or(0, |mark| line.chars().take_while(|c| *c == mark).count());
-        match (fence, mark) {
-            (None, Some(mark)) if run >= 3 && !line[run..].contains('`') => {
-                fence = Some((mark, run));
-                false
-            }
-            (Some((open, length)), Some(mark))
-                if mark == open && run >= length && line[run..].trim().is_empty() =>
-            {
-                fence = None;
-                false
-            }
-            (open, _) => open.is_none(),
-        }
-    })
+    let mut blocks = OpenBlocks::default();
+    text.lines()
+        .enumerate()
+        .filter(move |(_, line)| !blocks.is_fenced(line))
 }
 
-/// What indents or quotes a line inside a list item or a block quote.
-const CONTAINER_INDENT: [char; 3] = [' ', '\t', '>'];
+/// The Markdown blocks open at a line, as `CommonMark` nests them: a fence ends
+/// at its closing line, or with the quote or list item that holds it.
+#[derive(Default)]
+struct OpenBlocks {
+    containers: Vec<Container>,
+    /// The character and the length of the opening fence.
+    fence: Option<(char, usize)>,
+}
 
-/// The line without its indent, its quote marks and its list markers: `-`, `*`,
-/// `+`, `1.` or `1)`, each followed by a blank.
-fn after_item_markers(line: &str) -> &str {
-    let mut line = line.trim_start_matches(CONTAINER_INDENT);
-    loop {
-        let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
-        let markers: &[char] = if unnumbered.len() == line.len() {
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    /// A list item, with the indent that its later lines need.
+    Item(usize),
+}
+
+impl OpenBlocks {
+    /// Reads the next line. True when it opens, closes or is inside a fence.
+    fn is_fenced(&mut self, line: &str) -> bool {
+        let line = with_tabs_expanded(line);
+        let mut rest = line.as_str();
+        let held = self
+            .containers
+            .iter()
+            .take_while(|container| {
+                let inner = container.strip(rest);
+                rest = inner.unwrap_or(rest);
+                inner.is_some()
+            })
+            .count();
+        if held < self.containers.len() {
+            self.containers.truncate(held);
+            self.fence = None;
+        }
+        if let Some((mark, length)) = self.fence {
+            let closes = fence_run(rest)
+                .is_some_and(|(c, run, after)| c == mark && run >= length && after.is_empty());
+            if closes {
+                self.fence = None;
+            }
+            return true;
+        }
+        while let Some((container, inner)) = Container::open(rest) {
+            self.containers.push(container);
+            rest = inner;
+        }
+        self.fence = fence_run(rest)
+            .filter(|(mark, _, info)| *mark == '~' || !info.contains('`'))
+            .map(|(mark, run, _)| (mark, run));
+        self.fence.is_some()
+    }
+}
+
+impl Container {
+    /// The container that starts at the front of `line`, and the text in it.
+    fn open(line: &str) -> Option<(Self, &str)> {
+        if let Some(inner) = Self::Quote.strip(line) {
+            return Some((Self::Quote, inner));
+        }
+        let start = block_start(line)?;
+        let digits = start.chars().take_while(char::is_ascii_digit).count();
+        let markers: &[char] = if digits == 0 {
             &['-', '*', '+']
         } else {
             &['.', ')']
         };
-        match unnumbered.strip_prefix(markers) {
-            Some(rest) if rest.starts_with([' ', '\t']) => {
-                line = rest.trim_start_matches(CONTAINER_INDENT);
+        let after = start[digits..].strip_prefix(markers)?;
+        let text = after.trim_start_matches(' ');
+        let blanks = after.len() - text.len();
+        if blanks == 0 && !text.is_empty() {
+            return None;
+        }
+        // Five blanks or more are one blank and an indented code block.
+        let blanks = if text.is_empty() || blanks > 4 {
+            1
+        } else {
+            blanks
+        };
+        let indent = line.len() - after.len() + blanks;
+        Some((Self::Item(indent), after.get(blanks..).unwrap_or_default()))
+    }
+
+    /// The text of `line` in this container, when the line is still in it.
+    fn strip(self, line: &str) -> Option<&str> {
+        match self {
+            Self::Quote => {
+                let inner = block_start(line)?.strip_prefix('>')?;
+                Some(inner.strip_prefix(' ').unwrap_or(inner))
             }
-            _ => return line,
+            Self::Item(_) if line.trim().is_empty() => Some(""),
+            Self::Item(indent) => line
+                .get(..indent)
+                .filter(|front| front.trim().is_empty())
+                .map(|_| &line[indent..]),
         }
     }
+}
+
+/// `line` without its indent, unless that makes it an indented code block.
+fn block_start(line: &str) -> Option<&str> {
+    let start = line.trim_start_matches(' ');
+    (line.len() - start.len() <= 3).then_some(start)
+}
+
+/// The fence at the front of `line`: its character, its length and the text
+/// after it.
+fn fence_run(line: &str) -> Option<(char, usize, &str)> {
+    let start = block_start(line)?;
+    let mark = start.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let after = start.trim_start_matches(mark);
+    let run = start.len() - after.len();
+    (run >= 3).then(|| (mark, run, after.trim()))
+}
+
+/// `line` with each tab as the blanks up to the next multiple of four columns.
+fn with_tabs_expanded(line: &str) -> String {
+    let mut expanded = String::with_capacity(line.len());
+    let mut column = 0;
+    for c in line.chars() {
+        let width = if c == '\t' { 4 - column % 4 } else { 1 };
+        if c == '\t' {
+            expanded.extend(std::iter::repeat_n(' ', width));
+        } else {
+            expanded.push(c);
+        }
+        column += width;
+    }
+    expanded
 }
 
 /// The code spans of one line: the text between two backtick runs of equal
@@ -461,16 +547,56 @@ mod tests {
         );
     }
 
+    /// The lines of `text` that are read as prose, from 0.
+    fn prose_lines(text: &str) -> Vec<usize> {
+        unfenced_lines(text).map(|(index, _)| index).collect()
+    }
+
     #[test]
     fn a_fence_opened_on_a_list_item_line_is_a_fence() {
-        for marker in ["-", "*", "+", "1.", "12)", "> -", "- 1."] {
-            // A marker line inside the block does not close it.
-            let text = format!("{marker} ```rust\n  `a`\n- ```\n  ```\ntwo\n");
-            let kept: Vec<_> = unfenced_lines(&text).collect();
-            assert_eq!(kept, [(4, "two")], "{marker}");
+        for (first, later) in [
+            ("-", " "),
+            ("*", " "),
+            ("+", " "),
+            ("1.", "  "),
+            ("12)", "   "),
+            ("> -", ">  "),
+            ("- 1.", "    "),
+            ("-\t", "\t"),
+        ] {
+            let text = format!("{first} ```rust\n{later} `a`\n\n{later} ```\n{later} two\n");
+            let expected = if first.starts_with('>') {
+                // The blank line ends the quote; the next fence is a new one.
+                vec![2]
+            } else {
+                vec![4]
+            };
+            assert_eq!(prose_lines(&text), expected, "{first}");
         }
         for text in ["-```\ntwo", "1```\ntwo", "a. ```\ntwo", "- `a`\ntwo"] {
-            assert_eq!(unfenced_lines(text).count(), 2, "{text}");
+            assert_eq!(prose_lines(text), [0, 1], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_fence_ends_with_the_quote_or_list_item_that_holds_it() {
+        for (text, expected) in [
+            ("> ```rust\n> a\n\ntwo", vec![2, 3]),
+            ("> ```rust\n> a\ntwo", vec![2]),
+            ("> > ```\n> two", vec![1]),
+            ("- ```rust\n  a\n\n  b\ntwo", vec![4]),
+            ("- one\n\n  ```\n  a\ntwo", vec![0, 1, 4]),
+            ("- ```\n- ```\n  a\n  ```\n  two", vec![4]),
+            // A quote mark or a dedent inside a block is code.
+            ("```\n> a\n- b\n```\ntwo", vec![4]),
+            ("  ```\na\n  ```\ntwo", vec![3]),
+            // Four blanks are not a fence, and do not close one.
+            ("```\n    ```\na\n```\ntwo", vec![4]),
+            ("one\n\n    ```\n\ntwo", vec![0, 1, 2, 3, 4]),
+            // Backticks can stand in the info string of a tilde fence only.
+            ("~~~ `x`\na\n~~~\ntwo", vec![3]),
+        ] {
+            assert_eq!(prose_lines(text), expected, "{text}");
         }
     }
 

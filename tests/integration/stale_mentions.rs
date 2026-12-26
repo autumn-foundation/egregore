@@ -162,6 +162,15 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// The graph with its records in the opposite order.
+    fn reversed_graph(&self) -> PathBuf {
+        let reversed = self.dir.path().join("reversed.jsonl");
+        let graph = std::fs::read_to_string(&self.graph).expect("graph");
+        let lines: Vec<&str> = graph.lines().rev().collect();
+        std::fs::write(&reversed, lines.join("\n")).expect("write");
+        reversed
+    }
+
     fn ask(&self, extra: &[&str]) -> (Option<i32>, Value) {
         let (code, out) = self.raw(&["--graph", text(&self.graph)], extra);
         (code, serde_json::from_str(&out).expect("JSON"))
@@ -405,10 +414,7 @@ fn answers_are_byte_identical_across_runs_orders_and_views() {
     let first = fx.raw(&source, &[]);
     assert_eq!(first, fx.raw(&source, &[]));
 
-    let reversed = fx.dir.path().join("reversed.jsonl");
-    let graph = std::fs::read_to_string(&fx.graph).expect("graph");
-    let lines: Vec<&str> = graph.lines().rev().collect();
-    std::fs::write(&reversed, lines.join("\n")).expect("write");
+    let reversed = fx.reversed_graph();
     assert_eq!(first, fx.raw(&["--graph", text(&reversed)], &[]));
 
     assert_same_in_both_views(&fx);
@@ -514,9 +520,16 @@ fn an_evicted_repository_is_not_on_record() {
 }
 
 /// Two functions of one name, deleted at different times: the later deletion
-/// is cited, at its last recorded lines.
+/// is cited, at its last recorded lines. Commits made in the same second are
+/// told apart by their ancestry, in any order of the records.
 #[test]
 fn the_latest_deletion_and_its_last_version_are_cited() {
+    for days in [[1, 2, 3, 4], [1; 4]] {
+        the_latest_deletion_is_cited(days);
+    }
+}
+
+fn the_latest_deletion_is_cited(days: [u32; 4]) {
     const NAMES: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = dir.path().join("repo");
@@ -538,13 +551,13 @@ fn the_latest_deletion_and_its_last_version_are_cited() {
     );
     git(&repo, &["init", "-q", "-b", "trunk"], start);
     git(&repo, &["config", "commit.gpgsign", "false"], start);
-    commit(&repo, 1);
+    commit(&repo, days[0]);
     write(&repo, &[("src/b.rs", &body("\n\n"))]);
-    commit(&repo, 2);
+    commit(&repo, days[1]);
     write(&repo, &[("src/a.rs", "\n")]);
-    commit(&repo, 3);
+    commit(&repo, days[2]);
     write(&repo, &[("src/b.rs", "\n")]);
-    commit(&repo, 4);
+    commit(&repo, days[3]);
     let graph = dir.path().join("history.jsonl");
     eg_ok(&[
         "scan-history",
@@ -564,6 +577,12 @@ fn the_latest_deletion_and_its_last_version_are_cited() {
         assert_eq!(row["deleted_match_count"], 2);
     }
     assert_same_in_both_views(&fx);
+    let reversed = Fixture {
+        graph: fx.reversed_graph(),
+        ..fx
+    };
+    assert_eq!(answer, reversed.ask(&[]).1);
+    assert_same_in_both_views(&reversed);
 }
 
 /// A tree outside Git has no commits: only a refresh can delete there, and an
