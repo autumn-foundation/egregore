@@ -287,24 +287,31 @@ impl HistoryVersions {
         self.ids.len()
     }
 
-    /// The node records that are there at the end of a replay, among `count`
+    /// The node records that are there at a newest commit, among `count`
     /// records from number `from` on, each with the node that says what it is.
+    ///
+    /// A newest commit is one that is no parent of a stored commit. The last
+    /// commit of a replay is not always one: older commits can come later.
     #[cfg(feature = "embeddings")]
     pub(super) fn head_nodes(
         &self,
         from: usize,
         count: usize,
     ) -> impl Iterator<Item = (&Arc<str>, NodeId)> {
-        let followed: HashSet<CommitNo> = self
+        let parents: HashSet<&str> = self
             .commits
             .iter()
-            .filter_map(|commit| commit.replayed_after)
+            .flat_map(|commit| &commit.temporal.git_parent_commits)
+            .map(String::as_str)
             .collect();
-        let tips: Vec<CommitNo> = (0..)
+        // One per repository, and the heads that a rebase left behind. The
+        // latest speaks first.
+        let mut tips: Vec<(i64, CommitNo)> = (0..)
             .zip(&self.commits)
-            .map(|(commit, _)| commit)
-            .filter(|commit| !followed.contains(commit))
+            .filter(|(_, stored)| !parents.contains(&*stored.sha))
+            .map(|(commit, stored)| (stored.time, commit))
             .collect();
+        tips.sort_unstable();
         (0..)
             .zip(&self.ids)
             .skip(from)
@@ -313,7 +320,7 @@ impl HistoryVersions {
                 let (commit, _) = tips
                     .iter()
                     .rev()
-                    .find_map(|&tip| self.lines.at(tip, record))?;
+                    .find_map(|&(_, tip)| self.lines.at(tip, record))?;
                 match self.entity(commit, record, 0)? {
                     Entity::Node(node) => Some((id, node)),
                     Entity::Edge(_) => None,

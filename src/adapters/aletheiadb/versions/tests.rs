@@ -735,16 +735,9 @@ fn older_commits_can_come_later() {
     assert!(read == states(records(&all)), "the states differ");
 }
 
-/// The code vectors of a daemon read the symbols that are there now.
+/// The texts that the code vectors of a daemon are made from.
 #[cfg(feature = "embeddings")]
-#[test]
-fn the_code_texts_are_those_of_the_last_commit() {
-    let repo = branched();
-    fs::remove_file(repo.path().join("src/side.rs")).expect("removed");
-    repo.commit("drop side", "2026-02-01T00:00:00Z");
-    let graph = repo.scan_all("graph.jsonl");
-    let mut sink = open(&repo.file("store"));
-    place(&mut sink, &graph);
+fn code_texts(sink: &EmbeddedAletheiaSink) -> Vec<String> {
     let (mut cursor, mut found) = (None, BTreeMap::new());
     loop {
         let (texts, next) = sink.code_texts_after(cursor.as_ref(), 3).expect("texts");
@@ -753,12 +746,35 @@ fn the_code_texts_are_those_of_the_last_commit() {
         }
         cursor = next;
         if cursor.is_none() {
-            break;
+            return found.into_values().flatten().collect();
         }
     }
-    let texts: Vec<String> = found.into_values().flatten().collect();
-    let has = |part: &str| texts.iter().any(|text| text.contains(part));
-    assert!(has("fn root") && has("fn more") && has("fn b"), "{texts:?}");
-    assert!(has("u32{2}") && !has("u32{1}"), "the last body: {texts:?}");
-    assert!(!has("fn side"), "a deleted symbol: {texts:?}");
+}
+
+/// The code vectors of a daemon stand for the symbols that are there now,
+/// also when the older commits came later.
+#[cfg(feature = "embeddings")]
+#[test]
+fn the_code_texts_are_those_of_the_newest_commit() {
+    let repo = branched();
+    fs::remove_file(repo.path().join("src/side.rs")).expect("removed");
+    repo.write("src/a.rs", "pub fn new() -> u32 { 3 }\npub fn more() {}\n");
+    repo.commit("drop side", "2026-05-01T00:00:00Z");
+    let all = repo.scan_all("all.jsonl");
+    let newest = repo.scan(
+        "newest.jsonl",
+        &HistoryWindow::Count { max_commits: 1 },
+        HistoryWalk::Topo,
+    );
+    for (store, graphs) in [("once", &[&all][..]), ("older later", &[&newest, &all])] {
+        let mut sink = open(&repo.file(store));
+        for graph in graphs {
+            place(&mut sink, graph);
+        }
+        let texts = code_texts(&sink);
+        let has = |part: &str| texts.iter().any(|text| text.contains(part));
+        assert!(has("fn root") && has("fn more") && has("fn b"), "{texts:?}");
+        assert!(has("u32{3}") && !has("u32{2}"), "{store}: {texts:?}");
+        assert!(!has("fn side"), "{store}, a deleted symbol: {texts:?}");
+    }
 }
