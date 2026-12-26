@@ -287,45 +287,47 @@ impl HistoryVersions {
         self.ids.len()
     }
 
-    /// The node records that are there at a newest commit, among `count`
-    /// records from number `from` on, each with the node that says what it is.
+    /// The newest commits, the latest first: those that are no parent of a
+    /// stored commit. There is one per repository, and one per head that a
+    /// rebase left behind.
     ///
-    /// A newest commit is one that is no parent of a stored commit. The last
-    /// commit of a replay is not always one: older commits can come later.
+    /// The last commit of a replay is not always one: older commits can come
+    /// later.
     #[cfg(feature = "embeddings")]
-    pub(super) fn head_nodes(
-        &self,
-        from: usize,
-        count: usize,
-    ) -> impl Iterator<Item = (&Arc<str>, NodeId)> {
+    pub(super) fn newest_commits(&self) -> Vec<CommitNo> {
         let parents: HashSet<&str> = self
             .commits
             .iter()
             .flat_map(|commit| &commit.temporal.git_parent_commits)
             .map(String::as_str)
             .collect();
-        // One per repository, and the heads that a rebase left behind. The
-        // latest speaks first.
-        let mut tips: Vec<(i64, CommitNo)> = (0..)
+        let mut newest: Vec<(i64, CommitNo)> = (0..)
             .zip(&self.commits)
             .filter(|(_, stored)| !parents.contains(&*stored.sha))
             .map(|(commit, stored)| (stored.time, commit))
             .collect();
-        tips.sort_unstable();
-        (0..)
-            .zip(&self.ids)
-            .skip(from)
-            .take(count)
-            .filter_map(move |(record, id)| {
-                let (commit, _) = tips
-                    .iter()
-                    .rev()
-                    .find_map(|&(_, tip)| self.lines.at(tip, record))?;
-                match self.entity(commit, record, 0)? {
-                    Entity::Node(node) => Some((id, node)),
-                    Entity::Edge(_) => None,
-                }
-            })
+        newest.sort_unstable();
+        newest.into_iter().rev().map(|(_, commit)| commit).collect()
+    }
+
+    /// The IDs of `count` records from number `from` on.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn ids_from(&self, from: usize, count: usize) -> impl Iterator<Item = &Arc<str>> {
+        self.ids.iter().skip(from).take(count)
+    }
+
+    /// The node that says what `id` is at the first of `commits` that has it;
+    /// `None` for an edge and for a record that is at none of them.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn node_at_first(&self, id: &str, commits: &[CommitNo]) -> Option<NodeId> {
+        let &record = self.numbers.get(id)?;
+        let (commit, _) = commits
+            .iter()
+            .find_map(|&commit| self.lines.at(commit, record))?;
+        match self.entity(commit, record, 0)? {
+            Entity::Node(node) => Some(node),
+            Entity::Edge(_) => None,
+        }
     }
 
     /// The node that says what `record` is on a line that rests on `base`.

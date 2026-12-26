@@ -80,9 +80,12 @@ impl EmbeddedAletheiaSink {
         from: usize,
         count: usize,
     ) -> AdapterResult<(Vec<CodeText>, Option<CodeCursor>)> {
+        let newest = self.history.newest_commits();
         let mut texts = Vec::new();
-        for (id, node) in self.history.head_nodes(from, count) {
-            if !self.node_lookup.contains(id) {
+        for id in self.history.ids_from(from, count) {
+            if !self.node_lookup.contains(id)
+                && let Some(node) = self.history.node_at_first(id, &newest)
+            {
                 texts.extend(self.text_of(id, node)?);
             }
         }
@@ -98,9 +101,13 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the store cannot read a node.
     pub fn code_texts(&self, ids: &[Arc<str>]) -> AdapterResult<Vec<CodeText>> {
+        let newest = self.history.newest_commits();
         let mut texts = Vec::new();
         for id in ids {
-            match self.spoken_node(id)? {
+            let node = self
+                .spoken_node(id)?
+                .or_else(|| self.history.node_at_first(id, &newest));
+            match node {
                 Some(node) => texts.extend(self.text_of(id, node)?),
                 None => texts.push((Arc::clone(id), None)),
             }
@@ -114,7 +121,7 @@ impl EmbeddedAletheiaSink {
             .map_err(|error| read_back_error(id, error.to_string()))
     }
 
-    /// The version that speaks for `id` in a view of `HEAD`: the last write
+    /// The ordinary version that speaks for `id` in a view of `HEAD`: the last write
     /// among the newest observation and the current state. An `eg refresh`
     /// after a replay writes the current state.
     fn spoken_node(&self, id: &str) -> AdapterResult<Option<NodeId>> {

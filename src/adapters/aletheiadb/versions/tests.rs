@@ -741,6 +741,9 @@ fn code_texts(sink: &EmbeddedAletheiaSink) -> Vec<String> {
     let (mut cursor, mut found) = (None, BTreeMap::new());
     loop {
         let (texts, next) = sink.code_texts_after(cursor.as_ref(), 3).expect("texts");
+        // A write that names a symbol again reads the same text.
+        let ids: Vec<_> = texts.iter().map(|(id, _)| Arc::clone(id)).collect();
+        assert_eq!(sink.code_texts(&ids).expect("texts"), texts);
         for (id, text) in texts {
             assert!(found.insert(id, text).is_none(), "each symbol comes once");
         }
