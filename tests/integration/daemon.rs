@@ -11016,6 +11016,17 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
             serde_json::json!({"limit": "x"}),
             "bad_request",
         ),
+        (
+            "browse_nodes",
+            serde_json::json!({"limit": -1}),
+            "bad_request",
+        ),
+        (
+            "browse_nodes",
+            serde_json::json!({"text": 7}),
+            "bad_request",
+        ),
+        ("node_neighbors", serde_json::json!({}), "missing_field"),
     ] {
         let body = ask(verb, &params, &now);
         assert_eq!(body["error"]["code"], code, "{verb} {params}: {body}");
@@ -11025,6 +11036,8 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
         ("freshness_basis", serde_json::json!({})),
         ("inspect_store", serde_json::json!({})),
         ("hot_paths", serde_json::json!({})),
+        ("browse_nodes", serde_json::json!({})),
+        ("node_neighbors", serde_json::json!({"id": "x"})),
         ("blast_radius", serde_json::json!({"range": "a..b"})),
         (
             "symbol_at",
@@ -11077,6 +11090,16 @@ fn assert_tool_verbs(metadata: &DaemonMetadata) {
             "invalid_timestamp",
         ),
         ("hot_paths", serde_json::json!({}), "no_spans"),
+        (
+            "browse_nodes",
+            serde_json::json!({"repo": "no/such"}),
+            "unknown_repository_selector",
+        ),
+        (
+            "node_neighbors",
+            serde_json::json!({"id": "no-such-id"}),
+            "no_match",
+        ),
     ] {
         let body = ask(verb, &params, &now);
         assert_eq!(body["ok"], true, "{verb} {params}: {body}");

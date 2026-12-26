@@ -632,30 +632,55 @@ impl EgregoreMcpServer {
         serde_json::to_string(&payload).unwrap_or_default()
     }
 
-    /// Answers a call of the explorer, which reads a few fields of each
-    /// record. It takes the full records when a call since the last write
-    /// read them, else a slim copy ([`SlimRecords`]), which takes a small
-    /// part of the memory.
+    /// Answers a call of the explorer from `verb`, as [`Self::answer`] does.
+    ///
+    /// The explorer reads a few fields of each record. So over a daemon from
+    /// before the verb, it takes the full records when a call since the last
+    /// write read them, else a slim copy ([`SlimRecords`]), which takes a
+    /// small part of the memory.
+    fn explore(
+        &self,
+        data_dir: &Path,
+        repo_path: &Path,
+        verb: &str,
+        params: &Value,
+        over_records: impl FnOnce(&[GraphRecord]) -> Value,
+        over_slim: impl FnOnce(&SlimRecords) -> Value,
+    ) -> String {
+        Self::answer_or(data_dir, repo_path, verb, params, || {
+            match self.slim_records(data_dir) {
+                Ok(ReadRecords::Full(records)) => {
+                    let mut payload = over_records(&records);
+                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
+                    payload
+                }
+                Ok(ReadRecords::Slim(slim)) => {
+                    let mut payload = over_slim(&slim);
+                    stamp_freshness_on_payload(
+                        &mut payload,
+                        slim.records(),
+                        repo_path,
+                        Some(data_dir),
+                    );
+                    payload
+                }
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// The records for the explorer, in the form that is kept.
     ///
     /// # Errors
     ///
     /// Returns the `daemon_not_running` or `daemon_stale` envelope.
-    fn explore(
-        &self,
-        data_dir: &Path,
-        over_records: impl FnOnce(&[GraphRecord]) -> Value,
-        over_slim: impl FnOnce(&SlimRecords) -> Value,
-    ) -> Result<Value, Value> {
+    fn slim_records(&self, data_dir: &Path) -> Result<ReadRecords, Value> {
         let failed = |error: anyhow::Error| daemon_error(&error.to_string());
         let client = DaemonClient::from_data_dir(data_dir).map_err(failed)?;
         // As in `current_records`: a fresh read reports the real failure.
         let generation = client.store_generation().ok().flatten();
         self.records
             .get_or_read_slim(generation, || client.get_slim_records())
-            .map(|records| match records {
-                ReadRecords::Full(records) => over_records(&records),
-                ReadRecords::Slim(records) => over_slim(&records),
-            })
             .map_err(failed)
     }
 
@@ -1565,25 +1590,21 @@ impl EgregoreMcpServer {
             after: args.after.as_deref(),
             limit: args.limit,
         };
-        let answer = self.explore(
+        self.explore(
             &data_dir,
-            |records| {
-                let mut payload = crate::explore::browse_nodes(records, &query);
-                stamp_freshness_on_payload(&mut payload, records, &repo_path, Some(&data_dir));
-                payload
-            },
-            |slim| {
-                let mut payload = crate::explore::browse_nodes(slim.records(), &query);
-                stamp_freshness_on_payload(
-                    &mut payload,
-                    slim.records(),
-                    &repo_path,
-                    Some(&data_dir),
-                );
-                payload
-            },
-        );
-        serde_json::to_string(&answer.unwrap_or_else(|error| error)).unwrap_or_default()
+            &repo_path,
+            "browse_nodes",
+            &json!({
+                "text": args.text,
+                "kind": args.kind,
+                "domain": args.domain,
+                "repo": args.repo,
+                "after": args.after,
+                "limit": args.limit,
+            }),
+            |records| crate::explore::browse_nodes(records, &query),
+            |slim| crate::explore::browse_nodes(slim.records(), &query),
+        )
     }
 
     /// Returns one node, its fields, and the edges in and out of it with a
@@ -1603,25 +1624,14 @@ impl EgregoreMcpServer {
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let answer = self.explore(
+        self.explore(
             &data_dir,
-            |records| {
-                let mut payload = crate::explore::node_neighbors(records, &args.id, args.limit);
-                stamp_freshness_on_payload(&mut payload, records, &repo_path, Some(&data_dir));
-                payload
-            },
-            |slim| {
-                let mut payload = slim.node_neighbors(&args.id, args.limit);
-                stamp_freshness_on_payload(
-                    &mut payload,
-                    slim.records(),
-                    &repo_path,
-                    Some(&data_dir),
-                );
-                payload
-            },
-        );
-        serde_json::to_string(&answer.unwrap_or_else(|error| error)).unwrap_or_default()
+            &repo_path,
+            "node_neighbors",
+            &json!({ "id": args.id, "limit": args.limit }),
+            |records| crate::explore::node_neighbors(records, &args.id, args.limit),
+            |slim| slim.node_neighbors(&args.id, args.limit),
+        )
     }
 
     /// The span signatures of the store by p95, error rate or count, over a

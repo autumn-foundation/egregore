@@ -8,6 +8,7 @@ use crate::{
     adapters::ingest_records,
     cli::blast_radius::{parse_range, range_anchors},
     current_view::current_view,
+    explore::{self, BrowseQuery, ListedPage},
     feed_formats::import_span_rollups,
     history_delta::DeltaEncoder,
     mcp,
@@ -148,6 +149,12 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
             edge["resolution"] = json!(["resolved", "ambiguous"].choose(rng).expect("two"));
         }
         code.push(edge);
+    }
+    // Markers that no edge anchors: a file of the same path owns each.
+    for number in 0..4 {
+        let path = format!("src/f{}.rs", rng.gen_range(0..FILES + 1));
+        let extra = json!({ "name": "macro", "repo_relative_path": path });
+        code.push(node(&code_id("marker", number), "Diagnostic", &extra));
     }
     // A chain of calls up to a test: longer than most walks from its foot.
     for number in 1..6 {
@@ -293,6 +300,9 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
         let id = other_id("semantic:v1", number);
         records.push(node(&id, "EmbeddingVector", &json!({})));
     }
+    for number in 0..3 {
+        records.extend(random_drift(rng, number, &symbols));
+    }
     // Deletions, and some records that come back.
     let commits: BTreeSet<String> = (0..COMMITS * 2).map(|c| code_id("commit", c)).collect();
     for number in 0..rng.gen_range(0..6) {
@@ -335,6 +345,38 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
         .collect()
 }
 
+/// A replay of the history and the daemon give drift nodes different prefixes.
+fn drift_id(number: usize) -> String {
+    if number.is_multiple_of(2) {
+        code_id("drift", number)
+    } else {
+        other_id("semantic:v1", number + 1000)
+    }
+}
+
+/// A drift node about two symbols, with or without its edge.
+fn random_drift(rng: &mut StdRng, number: usize, symbols: &[String]) -> Vec<Value> {
+    let id = drift_id(number);
+    let target = symbols.choose(rng).expect("symbols");
+    let prior = symbols.choose(rng).expect("symbols");
+    let mut drift = node(&id, "SemanticDrift", &json!({}));
+    drift["semantic_drift"] = json!({
+        "embedding_model": {
+            "provider": "test", "name": "m", "version": "1", "dim": 2, "content_hash": "h",
+        },
+        "target_record_id": target, "prior_record_id": prior,
+        "before_git_commit": sha(0), "after_git_commit": sha(1),
+        "before_valid_time": "2026-01-01T00:00:00Z", "after_valid_time": "2026-01-02T00:00:00Z",
+        "metric_kind": "cosine_distance", "score": 0.5, "selection_threshold": 0.1,
+        "selection_basis": "threshold_only",
+    });
+    let mut records = vec![drift];
+    if rng.gen_bool(0.5) {
+        records.push(edge("DRIFTS_FROM", &id, target));
+    }
+    records
+}
+
 /// Span signatures of both repositories, some at a commit, with buckets.
 fn random_spans(rng: &mut StdRng, repos: &[String; 2]) -> Vec<Value> {
     let mut spans = Vec::new();
@@ -375,7 +417,7 @@ struct Call {
     repo: Option<String>,
 }
 
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 11] = [
     "blast_radius",
     "range",
     "symbol_context",
@@ -385,6 +427,8 @@ const TOOLS: [&str; 9] = [
     "commit",
     "instant",
     "hot_paths",
+    "browse_nodes",
+    "node_neighbors",
 ];
 
 fn read(sink: &EmbeddedAletheiaSink, question: Question<'_>) -> Vec<GraphRecord> {
@@ -419,6 +463,7 @@ impl Call {
                 read(sink, Question::SymbolAt { name })
             }
             "hot_paths" => read(sink, Question::HotPaths),
+            "node_neighbors" => read(sink, Question::Neighbors { id: handle }),
             _ => read(sink, Question::Evidence { handle }),
         }
     }
@@ -443,6 +488,7 @@ impl Call {
                 };
                 mcp::tool_symbol_at_from_stored(stored, name, selector, None).0
             }
+            "node_neighbors" => explore::node_neighbors(&stored, handle, depth),
             tool => {
                 let records = &current_view(stored);
                 match tool {
@@ -531,6 +577,20 @@ fn random_calls(rng: &mut StdRng) -> Vec<Call> {
         asked.push(("hot_paths", format!("{}..{}", sha(base), sha(COMMITS - 1))));
     }
     asked.extend([("hot_paths", String::new()), ("hot_paths", String::new())]);
+    for kind in [
+        "repo", "file", "module", "symbol", "import", "commit", "marker",
+    ] {
+        for number in 0..3 {
+            asked.push(("node_neighbors", code_id(kind, number)));
+        }
+    }
+    for number in 0..3 {
+        asked.push(("node_neighbors", drift_id(number)));
+    }
+    for number in 0..14 {
+        asked.push(("node_neighbors", other_id("project:v1", number)));
+        asked.push(("node_neighbors", other_id("agent:v1", number)));
+    }
     asked
         .into_iter()
         .map(|(tool, handle)| Call {
@@ -542,6 +602,68 @@ fn random_calls(rng: &mut StdRng) -> Vec<Call> {
                 .then(|| code_id("repo", rng.gen_range(0..2))),
         })
         .collect()
+}
+
+/// Compares pages of the store, each counted by the pass and read in part,
+/// with the same pages over the full read. Returns the number of rows.
+fn compare_pages(rng: &mut StdRng, sink: &EmbeddedAletheiaSink, full: &[GraphRecord]) -> usize {
+    let texts = ["", "f1", "SRC/F2.RS", "symbol", "a task", " shared ", "zzz"];
+    let kinds = [
+        "",
+        "Symbol",
+        "File",
+        "Diagnostic",
+        "SemanticDrift",
+        "Task",
+        "Nope",
+    ];
+    let domains = ["", "codegraph", "project", "log", "semantic"];
+    let repos = [
+        String::new(),
+        code_id("repo", 0),
+        code_id("repo", 1),
+        "nothing".to_owned(),
+    ];
+    let mut rows = 0;
+    for _ in 0..60 {
+        let mut asked = |of: &[&'static str]| {
+            of.choose_weighted(rng, |text| if text.is_empty() { 4 } else { 1 })
+                .ok()
+                .copied()
+                .filter(|text| !text.is_empty())
+        };
+        let (text, kind, domain) = (asked(&texts), asked(&kinds), asked(&domains));
+        let repo = repos.choose(rng).map(String::as_str);
+        let limit = Some(rng.gen_range(1..40));
+        let mut after: Option<String> = None;
+        loop {
+            let query = BrowseQuery {
+                text,
+                kind,
+                domain,
+                repo,
+                after: after.as_deref(),
+                limit,
+            };
+            let expected = explore::browse_nodes(full, &query);
+            let got = match ListedPage::of(sink, &query, || Ok(())).expect("a pass") {
+                Ok(listed) => {
+                    let part = read(sink, Question::Nodes { ids: listed.ids() });
+                    listed.answer(&part)
+                }
+                Err(refusal) => refusal,
+            };
+            if let Some(difference) = difference("", &got, &expected) {
+                panic!("{query:?}: {difference}");
+            }
+            rows += expected["nodes"].as_array().map_or(0, Vec::len);
+            after = expected["next_after"].as_str().map(str::to_owned);
+            if after.is_none() {
+                break;
+            }
+        }
+    }
+    rows
 }
 
 fn lines(records: &[GraphRecord]) -> BTreeSet<String> {
@@ -602,6 +724,9 @@ fn compare(seed: u64) -> (Vec<&'static str>, usize) {
     let full = sink.read_reach(&Reach(None)).expect("a full read");
     let served = sink.inspect_current_records().expect("a full read").records;
     assert_eq!(lines(&full), lines(&served), "seed {seed}");
+    if compare_pages(&mut rng, &sink, &full) > 100 {
+        answered.push("browse_nodes");
+    }
     for call in random_calls(&mut rng) {
         let part = call.part(&sink);
         if part.len() < full.len() {
@@ -642,7 +767,9 @@ fn a_partial_read_answers_as_a_full_read_does() {
     }
     for tool in TOOLS {
         let count = answered.get(tool).copied().unwrap_or(0);
-        assert!(count > 15, "only {count} calls of {tool} had an answer");
+        // A store counts once for all of its pages.
+        let least = if tool == "browse_nodes" { 7 } else { 15 };
+        assert!(count > least, "only {count} calls of {tool} had an answer");
     }
     assert!(smaller > 300, "only {smaller} reads were partial");
 }

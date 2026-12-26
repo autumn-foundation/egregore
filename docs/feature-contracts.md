@@ -3341,8 +3341,8 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
 store of 765,000 records peaks at 5.5 GiB over both processes, where it was
-killed past 13 GiB. `browse_nodes` and `node_neighbors` read it into a slim
-copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
+killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and
+`node_neighbors` read it into a slim copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
 whole records take 1.5 GiB; the answers are the same. See "Memory of a large
 store" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
@@ -3363,7 +3363,8 @@ validation reads it only for a semantic drift node, every evidence link
 and retraction of a batch shares one read, the shared-store check finds
 `Repository` nodes through the label index and non-codegraph edges through
 the edge index, and the index persist is deferred to a quiet queue (2 s),
-at most 30 s, and daemon stop. A 7-record write to a 143,000-record store
+at most 30 s, and daemon stop, once one write in 40 (at most 20,000) is not
+persisted. A 7-record write to a 143,000-record store
 went from 4.5 s to 0.4 s. `DaemonClient` waits out `queue_full` for up to
 30 s (`QUEUE_FULL_RETRY_BUDGET`) before the 429 reaches a feed caller, and
 `eg query semantic --daemon` answers a store with no vector index (exit 2)
@@ -3376,8 +3377,8 @@ does not change; the first call after such a pause reads the store again. See
 "Memory at rest" in `docs/cli/serve.md`.
 The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
 `store_freshness`, the stamp of `search_code`, `inspect_store`, `symbol_at`
-(but not `tx_as_of`), `hot_paths` and `blast_radius` itself (ADR
-0024): it walks the stored edges from what the call names, reads only the
+(but not `tx_as_of`), `hot_paths`, `browse_nodes`, `node_neighbors` and
+`blast_radius` itself (ADR 0024): it walks the stored edges from what the call names, reads only the
 records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
 commit is read whole. One read of more than 50,000 records runs at a time.

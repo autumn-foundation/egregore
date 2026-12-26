@@ -11,8 +11,9 @@
 //!   it with a short row for the node at the other end.
 //!
 //! Both are pure functions of the records, so a test needs no daemon. They
-//! read any record form ([`RecordShape`]): `eg serve` answers from a slim copy
-//! of the store.
+//! read any record form ([`RecordShape`]). The daemon answers both from the
+//! part of the store that the answer shows (ADR 0024): `ListedPage` counts the
+//! matches without a copy of the store.
 //! Each id appears once: the latest write of a node wins, and a node whose
 //! latest write is a tombstone is gone (the shared [`Liveness`] gate). A
 //! history store keeps several versions of one id, and a row counts them.
@@ -26,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
+#[cfg(feature = "embedded-aletheiadb")]
+use crate::adapters::{AdapterResult, EmbeddedAletheiaSink};
 use crate::ir::{GraphRecord, NodeKind};
 use crate::query::RepositoryIndex;
 use crate::query::liveness::Liveness;
@@ -127,104 +130,240 @@ fn node_at<R: RecordShape>(records: &[R], index: usize) -> Option<NodeShape<'_>>
 #[must_use]
 pub fn browse_nodes<R: RecordShape>(records: &[R], query: &BrowseQuery<'_>) -> Value {
     let index = RepositoryIndex::build_from(records);
-    let scope = match query.repo.filter(|repo| !repo.is_empty()) {
-        None => None,
-        Some(selector) => match index.resolve_selector(selector) {
-            Ok(id) => Some(id.to_owned()),
-            Err(err) => {
-                return json!({
-                    "ok": false,
-                    "error": { "code": err.code(), "selector": selector },
-                });
-            }
-        },
+    let scope = match scope_of(query, &index) {
+        Ok(scope) => scope,
+        Err(refusal) => return refusal,
     };
     let liveness = Liveness::new(records);
     let current = Current::new(records, &liveness);
-    let needle = query
-        .text
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_lowercase);
-    let limit = query.limit.map_or(BROWSE_DEFAULT_LIMIT, |limit| {
-        usize::try_from(limit).map_or(BROWSE_MAX_LIMIT, |limit| limit.clamp(1, BROWSE_MAX_LIMIT))
-    });
-    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut domains: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut matched: Vec<(&str, NodeShape<'_>, usize)> = Vec::new();
-    for (id, (position, versions)) in &current.nodes {
+    let mut listing = Listing::new(query);
+    for (position, versions) in current.nodes.values() {
         let Some(node) = node_at(records, *position) else {
             continue;
         };
-        if scope
-            .as_deref()
-            .is_some_and(|scope| repo_of(&node, &index) != Some(scope))
-        {
-            continue;
+        if in_scope(&node, scope.as_deref(), &index) {
+            listing.add(&node, || (node, *versions));
         }
-        if needle
+    }
+    let rows: Vec<Value> = listing
+        .page
+        .iter()
+        .map(|(node, versions)| node_row(node, *versions, &index))
+        .collect();
+    listing.answer(&rows, query, scope.as_deref(), &index)
+}
+
+/// The repository that `query` asks for: `None` for the whole store.
+///
+/// # Errors
+///
+/// The error envelope of a selector that names no repository, or several.
+fn scope_of(query: &BrowseQuery<'_>, index: &RepositoryIndex) -> Result<Option<String>, Value> {
+    let Some(selector) = query.repo.filter(|repo| !repo.is_empty()) else {
+        return Ok(None);
+    };
+    index
+        .resolve_selector(selector)
+        .map(|id| Some(id.to_owned()))
+        .map_err(|error| {
+            json!({
+                "ok": false,
+                "error": { "code": error.code(), "selector": selector },
+            })
+        })
+}
+
+fn in_scope(node: &NodeShape<'_>, scope: Option<&str>, index: &RepositoryIndex) -> bool {
+    scope.is_none_or(|scope| repo_of(node, index) == Some(scope))
+}
+
+/// The matches of a [`BrowseQuery`], counted as the nodes go by.
+///
+/// It keeps the nodes of the page only, so a store of any size takes a page of
+/// memory. A `T` stands for a node of the page.
+struct Listing<'q, T> {
+    /// The text to find, in lowercase.
+    needle: Option<String>,
+    kind: Option<&'q str>,
+    domain: Option<&'q str>,
+    after: Option<&'q str>,
+    limit: usize,
+    /// The nodes of each kind that match the text and the repository.
+    kinds: BTreeMap<&'static str, usize>,
+    domains: BTreeMap<String, usize>,
+    total: usize,
+    page: Vec<T>,
+    /// Whether a match comes after the page.
+    more: bool,
+}
+
+impl<'q, T> Listing<'q, T> {
+    fn new(query: &BrowseQuery<'q>) -> Self {
+        Self {
+            needle: query
+                .text
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_lowercase),
+            kind: query.kind,
+            domain: query.domain,
+            after: query.after,
+            limit: query.limit.map_or(BROWSE_DEFAULT_LIMIT, |limit| {
+                usize::try_from(limit)
+                    .map_or(BROWSE_MAX_LIMIT, |limit| limit.clamp(1, BROWSE_MAX_LIMIT))
+            }),
+            kinds: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            total: 0,
+            page: Vec::new(),
+            more: false,
+        }
+    }
+
+    /// Counts `node`, the current version of a live node in the repository
+    /// that the query asks for. Nodes come in the order of their IDs. `row`
+    /// makes what stands for the node when it is on the page.
+    fn add(&mut self, node: &NodeShape<'_>, row: impl FnOnce() -> T) {
+        if self
+            .needle
             .as_deref()
-            .is_some_and(|needle| !text_matches(&node, needle))
+            .is_some_and(|needle| !text_matches(node, needle))
         {
-            continue;
+            return;
         }
         let kind = node.kind.as_str();
         let domain = node.domain();
-        *kinds.entry(kind).or_default() += 1;
-        *domains.entry(domain).or_default() += 1;
-        if query.kind.is_some_and(|wanted| wanted != kind)
-            || query.domain.is_some_and(|wanted| wanted != domain)
-        {
-            continue;
+        *self.kinds.entry(kind).or_default() += 1;
+        if let Some(count) = self.domains.get_mut(domain) {
+            *count += 1;
+        } else {
+            self.domains.insert(domain.to_owned(), 1);
         }
-        matched.push((id, node, *versions));
+        if self.kind.is_some_and(|wanted| wanted != kind)
+            || self.domain.is_some_and(|wanted| wanted != domain)
+        {
+            return;
+        }
+        self.total += 1;
+        if self.after.is_some_and(|after| node.id <= after) {
+            return;
+        }
+        if self.page.len() < self.limit {
+            self.page.push(row());
+        } else {
+            self.more = true;
+        }
     }
-    let total = matched.len();
-    let start = query.after.map_or(0, |after| {
-        matched.partition_point(|(id, _, _)| *id <= after)
-    });
-    let page: Vec<Value> = matched
-        .iter()
-        .skip(start)
-        .take(limit)
-        .map(|(_, node, versions)| node_row(node, *versions, &index))
-        .collect();
-    let next_after = (start + page.len() < total)
-        .then(|| {
-            page.last()
-                .and_then(|row| row["id"].as_str())
-                .map(str::to_owned)
-        })
-        .flatten();
-    let repositories: Vec<Value> = index
-        .repository_ids()
-        .into_iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "display": index.display_of(id).map(sanitized),
+
+    /// The answer, with `rows` for the nodes of the page.
+    fn answer(
+        &self,
+        rows: &[Value],
+        query: &BrowseQuery<'_>,
+        scope: Option<&str>,
+        index: &RepositoryIndex,
+    ) -> Value {
+        let next_after = rows
+            .last()
+            .filter(|_| self.more)
+            .map_or(Value::Null, |row| row["id"].clone());
+        let repositories: Vec<Value> = index
+            .repository_ids()
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "display": index.display_of(id).map(sanitized),
+                })
             })
+            .collect();
+        json!({
+            "ok": true,
+            "outcome": if self.total == 0 { "no_match" } else { "matched" },
+            "query": {
+                "text": query.text.map(sanitized),
+                "kind": query.kind.map(sanitized),
+                "domain": query.domain.map(sanitized),
+                "repo": scope,
+                "after": query.after.map(sanitized),
+                "limit": self.limit,
+            },
+            "total": self.total,
+            "nodes": rows,
+            "next_after": next_after,
+            "kinds": self.kinds,
+            "domains": self.domains,
+            "repositories": repositories,
+            "disclaimer": DISCLAIMER,
         })
-        .collect();
-    json!({
-        "ok": true,
-        "outcome": if total == 0 { "no_match" } else { "matched" },
-        "query": {
-            "text": query.text.map(sanitized),
-            "kind": query.kind.map(sanitized),
-            "domain": query.domain.map(sanitized),
-            "repo": scope,
-            "after": query.after.map(sanitized),
-            "limit": limit,
-        },
-        "total": total,
-        "nodes": page,
-        "next_after": next_after,
-        "kinds": kinds,
-        "domains": domains,
-        "repositories": repositories,
-        "disclaimer": DISCLAIMER,
-    })
+    }
+}
+
+/// What [`browse_nodes`] answers over a whole store, before the rows of its
+/// page are read.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) struct ListedPage<'q> {
+    query: &'q BrowseQuery<'q>,
+    scope: Option<String>,
+    listing: Listing<'q, String>,
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+impl<'q> ListedPage<'q> {
+    /// Counts the matches of `query` over every node of `sink`, and picks the
+    /// page. It decodes no record: the engine lends the few fields that a
+    /// match reads. `keep_on` runs now and then, and its error ends the pass.
+    ///
+    /// The inner error is the answer to a repository selector that names no
+    /// repository, or several.
+    pub(crate) fn of(
+        sink: &EmbeddedAletheiaSink,
+        query: &'q BrowseQuery<'q>,
+        mut keep_on: impl FnMut() -> AdapterResult<()>,
+    ) -> AdapterResult<Result<Self, Value>> {
+        // Who owns a node takes the containment edges of the whole store, so
+        // only a query that asks for a repository pays for them.
+        let index = match query.repo.filter(|repo| !repo.is_empty()) {
+            Some(_) => RepositoryIndex::build_from(&sink.ownership_records(&mut keep_on)?),
+            None => RepositoryIndex::default(),
+        };
+        let scope = match scope_of(query, &index) {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let mut listing = Listing::new(query);
+        sink.visit_node_shapes(&mut keep_on, |node| {
+            if in_scope(node, scope.as_deref(), &index) {
+                listing.add(node, || node.id.to_owned());
+            }
+        })?;
+        Ok(Ok(Self {
+            query,
+            scope,
+            listing,
+        }))
+    }
+
+    /// The record IDs of the page, in order.
+    pub(crate) fn ids(&self) -> &[String] {
+        &self.listing.page
+    }
+
+    /// The answer. `records` holds the stored versions of the nodes of the
+    /// page, with what says which repository owns them.
+    pub(crate) fn answer<R: RecordShape>(&self, records: &[R]) -> Value {
+        let index = RepositoryIndex::build_from(records);
+        let liveness = Liveness::new(records);
+        let current = Current::new(records, &liveness);
+        let rows: Vec<Value> = self
+            .ids()
+            .iter()
+            .filter_map(|id| current.get(records, id))
+            .map(|(_, node, versions)| node_row(&node, versions, &index))
+            .collect();
+        self.listing
+            .answer(&rows, self.query, self.scope.as_deref(), &index)
+    }
 }
 
 /// One node of `records`, its fields, and the edges in and out of it.
