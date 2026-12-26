@@ -428,7 +428,7 @@ impl<R: std::io::BufRead> RecordLines<R> {
 ///
 /// [`HistoryReadPlanner`]: crate::history_delta::HistoryReadPlanner
 fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRecord>> {
-    use crate::history_delta::{HistoryReadPlan, HistoryReadPlanner};
+    use crate::history_delta::{HistoryReadPlan, HistoryReadPlanner, PlacedRecords};
 
     let open = || -> Result<RecordLines<std::io::BufReader<fs::File>>> {
         let file = fs::File::open(graph)
@@ -494,7 +494,11 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         check_budget(plan.emitted(), read)?;
         history_window::note_coverage(plan.window_coverage().map(<[_]>::to_vec));
     }
-    let mut placed = Vec::new();
+    let mut placed = PlacedRecords::with_capacity(if read.pins.is_none() {
+        plan.emitted()
+    } else {
+        0
+    });
     let mut position = 0usize;
     let mut lines = open()?;
     while let Some((line, number)) = lines.next_record().with_context(read_error)? {
@@ -516,6 +520,36 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
     Ok(HistoryReadPlan::into_file_order(placed))
 }
 
+/// Reads a store that keeps its history as versions (ADR 0025): the checks of
+/// [`load_view_from_jsonl`], then only the versions that the view shows.
+/// `None` when the read cannot be planned.
+#[cfg(feature = "embedded-aletheiadb")]
+fn read_planned(
+    planned: crate::adapters::PlannedRead<'_>,
+    read: &HistoryRead,
+) -> Result<Option<Vec<GraphRecord>>> {
+    if let Some(check) = read.window.as_ref().filter(|_| read.pins.is_none()) {
+        let repositories = if check.repo.is_some() {
+            planned.repositories()
+        } else {
+            Vec::new()
+        };
+        check.run(&repositories, |window, selector, targeted, repository| {
+            planned.window_gap(window, selector, targeted, repository)
+        })?;
+    }
+    let Some(view) = planned.plan() else {
+        return Ok(None);
+    };
+    if read.pins.is_none() {
+        check_budget(view.emitted(), read)?;
+        history_window::note_coverage(view.window_coverage().map(<[_]>::to_vec));
+    }
+    view.read(|record| read.pins.as_ref().is_none_or(|pins| pins.wants(record)))
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
+}
+
 /// Reads every record of an embedded store under this command's
 /// [`HistoryRead`] (budget-checked before the rebuild).
 #[cfg(feature = "embedded-aletheiadb")]
@@ -524,6 +558,11 @@ fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
     let Some(read) = selected_history_read() else {
         return sink.read_all_records().map_err(read_err);
     };
+    if let Some(planned) = sink.plan_read(&read.view).map_err(read_err)?
+        && let Some(records) = read_planned(planned, &read)?
+    {
+        return Ok(records);
+    }
     let physical = sink.read_all_records_physical().map_err(read_err)?;
     if let Some(pins) = &read.pins {
         return Ok(pins.versions(physical));

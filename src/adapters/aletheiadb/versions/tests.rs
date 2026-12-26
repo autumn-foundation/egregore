@@ -12,8 +12,11 @@ use super::super::EmbeddedAletheiaSink;
 use super::*;
 use crate::{
     adapters::{AdapterResult, GraphSink as _, IngestReport, ingest_records, records_from_jsonl},
-    history::{HistoryWalk, HistoryWindow, write_repository_history_jsonl},
-    history_delta::HistoryView,
+    history::{HistoryWalk, HistoryWindow as ScanWindow, write_repository_history_jsonl},
+    history_delta::{
+        CommitFilter, HistoryView, HistoryWindow, RecordClasses, materialize_in_store_order_with,
+        planned_emission, window_coverage,
+    },
 };
 use ::aletheiadb::Timestamp;
 
@@ -71,7 +74,7 @@ impl Repo {
     }
 
     /// The whole history as a graph file.
-    fn scan(&self, name: &str, window: &HistoryWindow, walk: HistoryWalk) -> PathBuf {
+    fn scan(&self, name: &str, window: &ScanWindow, walk: HistoryWalk) -> PathBuf {
         let out = self.file(name);
         write_repository_history_jsonl(self.path(), None, window, walk, false, &out, 1 << 24)
             .expect("the history scans");
@@ -79,7 +82,7 @@ impl Repo {
     }
 
     fn scan_all(&self, name: &str) -> PathBuf {
-        self.scan(name, &HistoryWindow::Full, HistoryWalk::Topo)
+        self.scan(name, &ScanWindow::Full, HistoryWalk::Topo)
     }
 }
 
@@ -374,11 +377,7 @@ fn a_changed_record_keeps_its_node() {
 #[test]
 fn a_store_grows_with_the_history() {
     let repo = branched();
-    let early = repo.scan(
-        "early.jsonl",
-        &HistoryWindow::Full,
-        HistoryWalk::FirstParent,
-    );
+    let early = repo.scan("early.jsonl", &ScanWindow::Full, HistoryWalk::FirstParent);
     let mut copies = open(&repo.file("copies"));
     let mut versions = open(&repo.file("versions"));
     ingest(&mut copies, &early);
@@ -538,7 +537,7 @@ fn what_the_layout_does_not_take_is_refused_before_a_write() {
     assert!(code(other.place_history(&odd)).contains("does not change"));
 
     // A replayed record of a commit that the store has no place for.
-    let window = HistoryWindow::Full;
+    let window = ScanWindow::Full;
     let first = repo.scan("first.jsonl", &window, HistoryWalk::FirstParent);
     place(&mut sink, &first);
     let stray = ingest_records(&records(&graph), &mut sink);
@@ -556,11 +555,7 @@ fn what_the_layout_does_not_take_is_refused_before_a_write() {
 #[test]
 fn a_view_of_the_past_has_the_history_of_then() {
     let repo = branched();
-    let early = repo.scan(
-        "early.jsonl",
-        &HistoryWindow::Full,
-        HistoryWalk::FirstParent,
-    );
+    let early = repo.scan("early.jsonl", &ScanWindow::Full, HistoryWalk::FirstParent);
     let store = repo.file("versions");
     let mut sink = open(&store);
     place(&mut sink, &early);
@@ -711,7 +706,7 @@ fn older_commits_can_come_later() {
     let repo = branched();
     let newest = repo.scan(
         "newest.jsonl",
-        &HistoryWindow::Count { max_commits: 3 },
+        &ScanWindow::Count { max_commits: 3 },
         HistoryWalk::Topo,
     );
     let all = repo.scan_all("all.jsonl");
@@ -733,4 +728,174 @@ fn older_commits_can_come_later() {
     };
     let read = states(sink.read_all_records_physical().expect("read"));
     assert!(read == states(records(&all)), "the states differ");
+}
+
+/// Every kind of view, over the commits of `repo`.
+fn views(repo: &Repo) -> Vec<HistoryView> {
+    let output = crate::git_command::git()
+        .arg("-C")
+        .arg(repo.path())
+        .args(["rev-list", "--all", "--topo-order"])
+        .output()
+        .expect("git runs");
+    let shas: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let filters = [
+        CommitFilter::All,
+        CommitFilter::Latest(2),
+        CommitFilter::Since(1_775_300_000),
+        CommitFilter::AsOf(1_775_300_000),
+        CommitFilter::Pinned(vec![shas[shas.len() / 2][..10].to_owned()]),
+        CommitFilter::Range {
+            base: shas[shas.len() - 2].clone(),
+            head: shas[1].clone(),
+        },
+    ];
+    let mut views = vec![HistoryView::Head, HistoryView::EveryCommit];
+    for commits in filters {
+        for classes in [
+            None,
+            Some(crate::current_view::SNAPSHOT_CLASSES),
+            Some(RecordClasses {
+                nodes: &[NodeKind::File, NodeKind::Commit, NodeKind::Change],
+                edges: &[EdgeLabel::Contains, EdgeLabel::ChangedIn],
+            }),
+        ] {
+            views.push(HistoryView::Window(HistoryWindow {
+                commits: commits.clone(),
+                classes,
+            }));
+        }
+    }
+    views
+}
+
+/// A planned read gives what a rebuild of the whole store gives, record for
+/// record and in the same order.
+fn assert_planned(sink: &EmbeddedAletheiaSink, views: &[HistoryView]) {
+    let physical = sink.read_all_records_physical().expect("read");
+    for view in views {
+        let whole = materialize_in_store_order_with(physical.clone(), view);
+        let planned = sink
+            .plan_read(view)
+            .expect("read")
+            .expect("versions")
+            .plan()
+            .expect("a plan");
+        assert_eq!(
+            planned.emitted(),
+            planned_emission(&physical, view),
+            "{view:?}"
+        );
+        assert_eq!(
+            planned.window_coverage().map(<[_]>::to_vec),
+            window_coverage(&physical, view),
+            "{view:?}"
+        );
+        let planned = planned.read(|_| true).expect("read");
+        let differs = whole.iter().zip(&planned).position(|(a, b)| a != b);
+        assert!(
+            whole.len() == planned.len() && differs.is_none(),
+            "{view:?}: {} and {} records, first difference {:#?}",
+            whole.len(),
+            planned.len(),
+            differs.map(|at| (&whole[at], &planned[at]))
+        );
+        let is_file = |record: &GraphRecord| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::File,
+                    ..
+                }
+            )
+        };
+        let files = sink
+            .plan_read(view)
+            .expect("read")
+            .and_then(PlannedRead::plan)
+            .expect("a plan")
+            .read(is_file)
+            .expect("read");
+        assert_eq!(
+            files,
+            whole.into_iter().filter(is_file).collect::<Vec<_>>(),
+            "{view:?}"
+        );
+    }
+}
+
+#[test]
+fn a_planned_read_is_a_rebuild_of_the_whole_store() {
+    for (place_in, repo) in [branched(), random(5), random(6)].iter().enumerate() {
+        let graph = repo.scan_all("history.jsonl");
+        let mut sink = open(&repo.file("versions"));
+        place(&mut sink, &graph);
+        let views = views(repo);
+        assert_planned(&sink, &views);
+        // A scan of the tree splits the order of the store in runs, and a
+        // later ingest starts another one.
+        let tree = crate::scan_repository(repo.path()).expect("the tree scans");
+        assert!(ingest_records(tree.records(), &mut sink).is_success());
+        assert_planned(&sink, &views);
+        if place_in == 0 {
+            repo.write("src/late.rs", "pub fn late() { root(); }\n");
+            repo.commit("late", "2026-04-09T00:00:00Z");
+            place(&mut sink, &repo.scan_all("later.jsonl"));
+            assert_planned(&sink, &views);
+        }
+    }
+}
+
+/// An ingest that was cut off between the versions and the `Commit` nodes.
+#[test]
+fn a_planned_read_of_a_half_written_history_is_the_same() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut sink = open(&repo.file("versions"));
+    sink.place_history(&graph).expect("placed");
+    // Then some of the `Commit` nodes are there.
+    let some: Vec<GraphRecord> = records(&graph)
+        .into_iter()
+        .filter(|record| record.history_delta().is_some())
+        .take(4)
+        .collect();
+    for step in 0..2 {
+        assert!(sink.plan_read(&HistoryView::Head).expect("read").is_none());
+        let whole = materialize_in_store_order_with(
+            sink.read_all_records_physical().expect("read"),
+            &HistoryView::Head,
+        );
+        assert_eq!(
+            sink.read_all_records_with_view(&HistoryView::Head)
+                .expect("read"),
+            whole
+        );
+        if step == 0 {
+            assert!(ingest_records(&some, &mut sink).is_success());
+        }
+    }
+}
+
+/// The versions of the past are not read to show the current code.
+#[test]
+fn a_view_of_the_current_code_reads_only_that() {
+    let repo = Repo::new();
+    for step in 0..12 {
+        repo.write("a.rs", &format!("{}pub fn a() {{}}\n", "\n".repeat(step)));
+        repo.commit("step", &format!("2026-04-{:02}T00:00:00Z", step + 1));
+    }
+    let mut sink = open(&repo.file("store"));
+    place(&mut sink, &repo.scan_all("history.jsonl"));
+    let reads = |view: &HistoryView| {
+        sink.plan_read(view)
+            .expect("read")
+            .and_then(PlannedRead::plan)
+            .expect("a plan")
+            .versions_read()
+    };
+    let (head, all) = (reads(&HistoryView::Head), reads(&HistoryView::EveryCommit));
+    assert!(head * 5 < all, "{head} of {all}");
 }

@@ -1166,6 +1166,31 @@ fn plan_placements_of<R: ChainRecord>(
         .collect()
 }
 
+/// Rebuilt records, each with the index of the stored record that it was
+/// rebuilt from ([`HistoryReadPlan::place`]).
+#[derive(Debug, Default)]
+pub struct PlacedRecords {
+    records: Vec<GraphRecord>,
+    origins: Vec<usize>,
+}
+
+impl PlacedRecords {
+    /// Room for `count` records. A record is large, so a vector that doubles
+    /// as it grows holds hundreds of megabytes that it does not need.
+    #[must_use]
+    pub fn with_capacity(count: usize) -> Self {
+        Self {
+            records: Vec::with_capacity(count),
+            origins: Vec::with_capacity(count),
+        }
+    }
+
+    fn push(&mut self, origin: usize, record: GraphRecord) {
+        self.records.push(record);
+        self.origins.push(origin);
+    }
+}
+
 /// The records of a rebuild, made in the vector that held the stored records.
 ///
 /// A record is a kilobyte and a half without its strings, and a large store
@@ -1233,13 +1258,11 @@ impl Rebuilt {
         }
     }
 
-    /// Records that are already apart from the stored ones, each paired with
-    /// the index of the stored record it was rebuilt from.
-    fn placed(placed: Vec<(usize, GraphRecord)>) -> Self {
-        let (origins, records) = placed.into_iter().unzip();
+    /// Records that are already apart from the stored ones.
+    fn placed(placed: PlacedRecords) -> Self {
         Self {
-            records,
-            origins,
+            records: placed.records,
+            origins: placed.origins,
             kept: 0,
         }
     }
@@ -1489,6 +1512,65 @@ impl HistoryReadPlanner {
     }
 }
 
+/// A stored record of a delta chain as a plan sees it, before it is decoded.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) struct UnreadRecord<'r> {
+    pub(crate) id: &'r str,
+    pub(crate) kind: RecordKind,
+    /// The commit that it is stamped with.
+    pub(crate) sha: &'r str,
+    /// The source and the target of a `CONTAINS` edge.
+    pub(crate) contains: Option<(&'r str, &'r str)>,
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+impl HistoryReadPlanner {
+    /// [`Self::push`] for a tree record of a replay that is not decoded yet.
+    pub(crate) fn push_unread(&mut self, record: &UnreadRecord<'_>) {
+        self.stubs.push(ChainStub {
+            id: record.id.into(),
+            commit_node: false,
+            replay_owned: true,
+            kind: record.kind,
+            kept_when_retired: match record.kind {
+                RecordKind::Node(_) | RecordKind::Tombstone => true,
+                RecordKind::Edge(label) => edge_label_kept(label),
+            },
+            commit: Some(self.shas.share(record.sha)),
+            contains: record
+                .contains
+                .map(|(source, target)| Box::new((source.into(), target.into()))),
+            marker: None,
+        });
+    }
+
+    /// [`Self::plan`] for the records of a store, fed in store order.
+    pub(crate) fn store_plan(self, view: &HistoryView) -> Option<StoreReadPlan> {
+        let order = StoreOrder::of(&self.stubs)?;
+        Some(StoreReadPlan {
+            order,
+            plan: self.plan(view)?,
+        })
+    }
+}
+
+/// The plan of a store read whose records are not decoded yet.
+#[cfg(feature = "embedded-aletheiadb")]
+#[derive(Debug)]
+pub(crate) struct StoreReadPlan {
+    pub(crate) plan: HistoryReadPlan,
+    order: StoreOrder,
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+impl StoreReadPlan {
+    /// The placed records in store order, as
+    /// [`materialize_in_store_order_with`] returns them.
+    pub(crate) fn into_store_order(&self, placed: PlacedRecords) -> Vec<GraphRecord> {
+        self.order.arrange(Rebuilt::placed(placed))
+    }
+}
+
 /// What [`HistoryReadPlanner::resume_state`] found.
 #[derive(Debug)]
 pub enum ResumeStatePlan {
@@ -1590,26 +1672,26 @@ impl HistoryReadPlan {
         !matches!(self.placements.get(index), Some(Placement::Dropped))
     }
 
-    /// The view's copies of the stored record at `index` (none when it is
-    /// dropped), each paired with `index`.
-    pub fn place(&self, index: usize, record: GraphRecord, out: &mut Vec<(usize, GraphRecord)>) {
+    /// Adds the view's copies of the stored record at `index` to `out` (none
+    /// when it is dropped).
+    pub fn place(&self, index: usize, record: GraphRecord, out: &mut PlacedRecords) {
         match self.placements.get(index) {
-            None | Some(Placement::Stored) => out.push((index, record)),
+            None | Some(Placement::Stored) => out.push(index, record),
             Some(Placement::Dropped) => {}
             Some(Placement::At(tags)) => {
                 let (last, rest) = tags.split_last().unwrap_or((&tags[0], &[]));
                 for &tag in rest {
-                    out.push((
+                    out.push(
                         index,
                         record
                             .clone()
                             .with_temporal(self.temporals[tag as usize].clone()),
-                    ));
+                    );
                 }
-                out.push((
+                out.push(
                     index,
                     record.with_temporal(self.temporals[*last as usize].clone()),
-                ));
+                );
             }
         }
     }
@@ -1617,7 +1699,7 @@ impl HistoryReadPlan {
     /// The placed records in canonical graph-file order, as
     /// [`materialize_head_view_in_file_order`] returns them.
     #[must_use]
-    pub fn into_file_order(placed: Vec<(usize, GraphRecord)>) -> Vec<GraphRecord> {
+    pub fn into_file_order(placed: PlacedRecords) -> Vec<GraphRecord> {
         Rebuilt::placed(placed).in_file_order()
     }
 }
@@ -2076,17 +2158,19 @@ struct StoreOrder {
 
 impl StoreOrder {
     /// The runs of `records`; `None` when no record carries a delta marker.
-    fn of(records: &[GraphRecord]) -> Option<Self> {
+    fn of<R: ChainRecord>(records: &[R]) -> Option<Self> {
         let chain_shas: HashSet<String> = records
             .iter()
-            .filter(|record| record.history_delta().is_some())
-            .filter_map(|record| record_commit(record).map(str::to_owned))
+            .filter(|record| record.marker().is_some())
+            .filter_map(|record| record.commit_sha().map(str::to_owned))
             .collect();
         if chain_shas.is_empty() {
             return None;
         }
-        let is_chain = |record: &GraphRecord| {
-            record_commit(record).is_some_and(|sha| chain_shas.contains(sha))
+        let is_chain = |record: &R| {
+            record
+                .commit_sha()
+                .is_some_and(|sha| chain_shas.contains(sha))
         };
 
         // Runs of stored chain records, per stream (false: nodes, true:
@@ -2099,14 +2183,14 @@ impl StoreOrder {
         let chain_ids: HashSet<&str> = records
             .iter()
             .filter(|record| is_chain(record))
-            .map(GraphRecord::id)
+            .map(ChainRecord::chain_id)
             .collect();
         let mut run_of: Vec<Option<usize>> = vec![None; records.len()];
         let mut run_start: Vec<usize> = Vec::new();
         let mut open_run: [Option<usize>; 2] = [None, None];
         let mut commit_run: HashMap<(bool, String), usize> = HashMap::new();
         for (index, record) in records.iter().enumerate() {
-            let edge = is_edge(record);
+            let edge = matches!(record.record_kind(), RecordKind::Edge(_));
             let open = &mut open_run[usize::from(edge)];
             if is_chain(record) {
                 let run = *open.get_or_insert_with(|| {
@@ -2114,11 +2198,11 @@ impl StoreOrder {
                     run_start.len() - 1
                 });
                 run_of[index] = Some(run);
-                if let Some(sha) = record_commit(record) {
+                if let Some(sha) = record.commit_sha() {
                     let entry = commit_run.entry((edge, sha.to_owned())).or_insert(run);
                     *entry = (*entry).max(run);
                 }
-            } else if chain_ids.contains(record.id()) {
+            } else if chain_ids.contains(record.chain_id()) {
                 *open = None;
             }
         }
@@ -2246,7 +2330,7 @@ impl StoreHistory {
                 .collect(),
             coverage: None,
         };
-        let mut rebuilt = Vec::new();
+        let mut rebuilt = PlacedRecords::default();
         for (index, record) in records.iter().enumerate() {
             if hits[index] && plan.keeps(index) {
                 plan.place(index, record.clone(), &mut rebuilt);

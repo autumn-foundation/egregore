@@ -29,11 +29,13 @@
 
 mod incoming;
 mod open;
+mod planned;
 mod read;
 mod write;
 
 pub(super) use open::is_bookkeeping;
-pub(super) use read::Taken;
+pub use planned::{PlannedRead, PlannedView};
+pub(super) use read::{HistorySlot, Taken};
 
 use super::{AdapterError, shared_text};
 use crate::history_delta::content_hash;
@@ -311,25 +313,24 @@ impl HistoryVersions {
     }
 
     /// The `CHANGED_IN` edges of `commit` that are not stored.
-    fn changed_in(&self, commit: CommitNo) -> Vec<GraphRecord> {
+    fn changed_in(&self, commit: CommitNo) -> impl Iterator<Item = GraphRecord> + '_ {
         let stored = self.commit(commit);
-        let mut edges = Vec::new();
-        if let Some(changes) = &stored.changes {
-            for &(record, file) in &changes.records {
+        stored.changes.iter().flat_map(move |changes| {
+            changes.records.iter().flat_map(move |&(record, file)| {
                 let (change, path) = &changes.files[file as usize];
-                edges.extend(changed_in_pair(
+                changed_in_pair(
                     self.id(record),
                     &stored.record_id,
                     change,
                     path,
                     &stored.sha,
-                ));
-            }
-        }
-        for edge in &mut edges {
-            stored.stamp(edge);
-        }
-        edges
+                )
+                .map(|mut edge| {
+                    stored.stamp(&mut edge);
+                    edge
+                })
+            })
+        })
     }
 
     /// Whether `edge` is one of [`Self::changed_in`].
@@ -362,11 +363,7 @@ impl HistoryVersions {
             .about
             .iter()
             .map(ToString::to_string)
-            .chain(
-                self.changed_in(commit)
-                    .iter()
-                    .map(|edge| edge.id().to_owned()),
-            )
+            .chain(self.changed_in(commit).map(|edge| edge.id().to_owned()))
             .collect()
     }
 
