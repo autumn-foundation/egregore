@@ -76,6 +76,8 @@ struct Vectors {
     index: VectorIndex,
     /// The symbols that a write touched since the thread last looked.
     touched: BTreeSet<Arc<str>>,
+    /// How many of them the thread works on now.
+    taken: usize,
     /// The first pass is over.
     complete: bool,
     problem: Option<String>,
@@ -146,7 +148,7 @@ impl CodeSearch {
                 (None, true) => "ready",
             },
             symbols: vectors.index.len(),
-            waiting: vectors.touched.len(),
+            waiting: vectors.touched.len() + vectors.taken,
             problem: vectors.problem.clone(),
         }
     }
@@ -264,6 +266,7 @@ impl Worker {
                 {
                     batch.push(id);
                 }
+                vectors.taken = batch.len();
                 return Some(Batch::Touched(batch));
             }
             if !vectors.complete {
@@ -311,6 +314,7 @@ impl Worker {
             }
         }
         vectors.problem = None;
+        vectors.taken = 0;
         if matches!(batch, Batch::Pass) {
             vectors.complete = last.is_none();
             self.cursor = last;
@@ -332,6 +336,7 @@ impl Worker {
     fn give_back(&self, batch: Batch, problem: String) {
         let mut vectors = self.search.vectors();
         vectors.problem = Some(problem);
+        vectors.taken = 0;
         if let Batch::Touched(ids) = batch {
             vectors.touched.extend(ids);
         }

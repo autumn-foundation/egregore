@@ -15,12 +15,15 @@ use crate::{
 struct Words {
     /// While true, `embed` waits.
     held: AtomicBool,
+    /// An `embed` waits now.
+    waits: AtomicBool,
     broken: AtomicBool,
 }
 
 impl Embed for Words {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
         while self.held.load(Ordering::SeqCst) {
+            self.waits.store(true, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(1));
         }
         if self.broken.load(Ordering::SeqCst) {
@@ -120,8 +123,6 @@ impl Daemon {
     /// Waits until every write so far has its vectors.
     fn settle(&self) {
         self.wait_for(|progress| progress.state == "ready" && progress.waiting == 0);
-        // The worker takes a batch out before it embeds it.
-        thread::sleep(Duration::from_millis(50));
     }
 
     fn ask(&self, params: &Value) -> Value {
@@ -360,13 +361,17 @@ fn a_slow_model_blocks_no_read_and_no_write() {
     let building = daemon.ask(&json!({ "query": "alpha" }));
     assert_eq!(building["error"]["code"], "semantic_index_building");
     assert!(building["error"]["retry_after_ms"].is_u64(), "{building}");
-    // The worker sits in the model now, or soon. The store stays free.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !daemon.model.waits.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the model was never asked");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The worker sits in the model now, and the store stays free.
     for number in 0..50 {
         daemon.write(&[symbol(&format!("later{number}"), "alpha")]);
         assert!(daemon.state.sink.try_write().is_ok(), "nobody holds it");
-        thread::sleep(Duration::from_millis(1));
     }
-    assert!(daemon.search.progress().waiting > 0);
+    assert_eq!(daemon.search.progress().waiting, 50);
     daemon.model.held.store(false, Ordering::SeqCst);
     daemon.wait_for(|progress| progress.state == "ready" && progress.symbols == 51);
 }
