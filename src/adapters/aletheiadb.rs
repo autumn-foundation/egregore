@@ -1433,18 +1433,9 @@ impl EmbeddedAletheiaSink {
 
         // An edge written after an ingest of versioned history comes after
         // the edges of that history, as the nodes do.
-        let mut edges: Vec<(usize, String, ::aletheiadb::EdgeId)> = edges
-            .into_iter()
-            .map(|(id, edge)| {
-                let seq = self.edge_ids_by_record.seqs(&id).any().unwrap_or(0);
-                let after = history_edges.partition_point(|&(batch, _)| batch <= seq);
-                (after, id, edge)
-            })
-            .collect();
-        edges.sort_by_key(|&(after, ..)| after);
-        let mut history_edges = history_edges.into_iter().zip(1..).peekable();
-        for (after, codegraph_id, edge_id) in edges {
-            while let Some(((_, batch), _)) = history_edges.next_if(|&(_, place)| place <= after) {
+        let mut history_edges = history_edges.into_iter().peekable();
+        for (seq, codegraph_id, edge_id) in self.edges_in_write_order(edges) {
+            while let Some((_, batch)) = history_edges.next_if(|&(batch, _)| batch <= seq) {
                 records.extend(batch);
             }
             if served && !self.is_known_edge(&codegraph_id, edge_id)? {
@@ -1452,9 +1443,72 @@ impl EmbeddedAletheiaSink {
             }
             records.push(self.read_edge_record(&codegraph_id, edge_id)?);
         }
-        records.extend(history_edges.flat_map(|((_, batch), _)| batch));
+        records.extend(history_edges.flat_map(|(_, batch)| batch));
 
         Ok(records)
+    }
+
+    /// Every node of this view with its write sequence, and in that order when
+    /// the store has versioned history (see [`Self::edges_in_write_order`]).
+    fn nodes_in_write_order(&self) -> AdapterResult<Vec<(u64, ::aletheiadb::NodeId)>> {
+        let ids = self.view_node_ids();
+        if !self.has_versioned_history() {
+            return Ok(ids.into_iter().map(|id| (0, id)).collect());
+        }
+        let mut nodes = ids
+            .into_iter()
+            .map(|id| Ok((self.node_write_seq("inspect_current_records", id)?, id)))
+            .collect::<AdapterResult<Vec<_>>>()?;
+        nodes.sort_unstable();
+        Ok(nodes)
+    }
+
+    /// Adds every stored edge of a schema version this build does not know.
+    fn tally_unknown_edges(
+        &self,
+        unknown_schema_versions: &mut Vec<crate::schema_version::UnknownSchemaVersion>,
+    ) -> AdapterResult<()> {
+        for node_id in self.view_node_ids() {
+            for edge_id in self.view_outgoing_edges(node_id) {
+                let edge = self.view_edge(edge_id).map_err(|error| {
+                    read_back_error("inspect_current_records", error.to_string())
+                })?;
+                let Some(codegraph_id) = optional_str_property(
+                    "inspect_current_records",
+                    "codegraph_id",
+                    edge.get_property("codegraph_id"),
+                )?
+                else {
+                    continue;
+                };
+                let version = Self::edge_record_version_from_properties(&edge, &codegraph_id)?;
+                if !crate::schema_version::is_known_record_version(&version) {
+                    unknown_schema_versions
+                        .push(crate::schema_version::UnknownSchemaVersion::new(version));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The edges of a store with versioned history by their write sequence,
+    /// so that a reader can put the edges of that history between them. A
+    /// store without one keeps their order.
+    fn edges_in_write_order(
+        &self,
+        edges: impl IntoIterator<Item = (String, ::aletheiadb::EdgeId)>,
+    ) -> Vec<(u64, String, ::aletheiadb::EdgeId)> {
+        let mut edges: Vec<_> = edges
+            .into_iter()
+            .map(|(id, edge)| {
+                let seq = self.edge_ids_by_record.seqs(&id).any().unwrap_or(0);
+                (seq, id, edge)
+            })
+            .collect();
+        if self.has_versioned_history() {
+            edges.sort_by_key(|&(seq, ..)| seq);
+        }
+        edges
     }
 
     /// Whether this build knows the schema version of a stored node.
@@ -2598,14 +2652,14 @@ impl EmbeddedAletheiaSink {
         let history = self.history_records(None, &eviction_suppressed)?;
         unknown_schema_versions.extend(history.unknown.into_iter().map(|row| row.version));
         let mut history_edges = Vec::new();
-        for batch in history.batches {
-            history_edges.extend(batch.edges);
-            for node in batch.nodes {
-                visit(node)?;
+        // The records of versioned history go between the others by write
+        // sequence, as in `read_physical`: a later observation comes later.
+        let mut batches = history.batches.into_iter().peekable();
+        for (seq, node_id) in self.nodes_in_write_order()? {
+            while let Some(batch) = batches.next_if(|batch| batch.batch <= seq) {
+                history_edges.push((batch.batch, batch.edges));
+                batch.nodes.into_iter().try_for_each(&mut visit)?;
             }
-        }
-
-        for node_id in self.view_node_ids() {
             let node = self
                 .view_node(node_id)
                 .map_err(|error| read_back_error("inspect_current_records", error.to_string()))?;
@@ -2668,33 +2722,21 @@ impl EmbeddedAletheiaSink {
             }
         }
 
+        for batch in batches {
+            history_edges.push((batch.batch, batch.edges));
+            batch.nodes.into_iter().try_for_each(&mut visit)?;
+        }
+
         // Edges: tally every unknown-version physical edge, then serve the
         // latest physical version of each stable edge ID (skipping actively
         // tombstoned IDs), mirroring `read_all_records`' edge collapse.
-        for node_id in self.view_node_ids() {
-            for edge_id in self.view_outgoing_edges(node_id) {
-                let edge = self.view_edge(edge_id).map_err(|error| {
-                    read_back_error("inspect_current_records", error.to_string())
-                })?;
-                let Some(codegraph_id) = optional_str_property(
-                    "inspect_current_records",
-                    "codegraph_id",
-                    edge.get_property("codegraph_id"),
-                )?
-                else {
-                    continue;
-                };
-                let version = Self::edge_record_version_from_properties(&edge, &codegraph_id)?;
-                if !crate::schema_version::is_known_record_version(&version) {
-                    unknown_schema_versions
-                        .push(crate::schema_version::UnknownSchemaVersion::new(version));
-                }
+        self.tally_unknown_edges(&mut unknown_schema_versions)?;
+        let mut history_edges = history_edges.into_iter().peekable();
+        let edges = self.latest_edge_versions(&active_tombstoned, None)?;
+        for (seq, codegraph_id, edge_id) in self.edges_in_write_order(edges) {
+            while let Some((_, batch)) = history_edges.next_if(|&(batch, _)| batch <= seq) {
+                batch.into_iter().try_for_each(&mut visit)?;
             }
-        }
-        for edge in history_edges {
-            visit(edge)?;
-        }
-        for (codegraph_id, edge_id) in self.latest_edge_versions(&active_tombstoned, None)? {
             let edge = self
                 .view_edge(edge_id)
                 .map_err(|error| read_back_error("inspect_current_records", error.to_string()))?;
@@ -2704,6 +2746,9 @@ impl EmbeddedAletheiaSink {
                 continue;
             }
             visit(self.read_edge_record_internal(&codegraph_id, edge_id)?)?;
+        }
+        for (_, batch) in history_edges {
+            batch.into_iter().try_for_each(&mut visit)?;
         }
         Ok(unknown_schema_versions)
     }

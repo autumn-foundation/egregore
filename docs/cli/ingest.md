@@ -245,8 +245,9 @@ answers. The store takes less memory and disk where records change often.
   whole stay, and the others are written again.
 - Refused with `history_versions_refused` (exit 1): a store that holds the
   history as copies; records of a commit without a delta marker; a commit that
-  continues from one that the store does not hold; known commits that another
-  extractor read otherwise; a store after `eg forget-repo`; `--embed` with a
+  continues from one that the store does not hold; known commits that the
+  graph reads otherwise, because another extractor, another `[scan]` scope or
+  another walk (`--first-parent`) wrote it; a store after `eg forget-repo`; `--embed` with a
   history graph. To search by meaning, embed the `eg scan` graph of the tree, as
   `eg init` does.
 - `eg ingest --adapter daemon` can not add commits to such a store.

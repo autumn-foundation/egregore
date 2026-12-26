@@ -5,7 +5,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use ::aletheiadb::{
-    EdgeId, Node, NodeId, PropertyMapBuilder, PropertyValue, api::transaction::WriteOps,
+    Edge, EdgeId, Node, NodeId, PropertyMapBuilder, PropertyValue, api::transaction::WriteOps,
 };
 use serde::Serialize;
 
@@ -255,7 +255,10 @@ impl EmbeddedAletheiaSink {
                 || text(&node, "record_type") == Some("tombstone");
             let verdict = Verdict::of(
                 |key| node.get_property(key),
-                |record_id| self.node_decodes(record_id, node_id, &node, is_tombstone),
+                |record_id| {
+                    Ok(self.node_decodes(record_id, node_id, &node, is_tombstone)?
+                        && self.node_versions_decode(record_id, &node)?)
+                },
             );
             let (record_type, action) = if !is_tombstone {
                 (StoredRecordType::Node, RecordRepairAction::Retire)
@@ -292,7 +295,7 @@ impl EmbeddedAletheiaSink {
                     }
                     self.read_edge_record_internal(record_id, edge_id)?;
                     check_write_seq(record_id, edge.get_property("egregore_seq"))?;
-                    Ok(true)
+                    self.edge_versions_decode(record_id, &edge)
                 },
             );
             let ends = [edge.source.as_u64(), edge.target.as_u64()];
@@ -349,6 +352,49 @@ impl EmbeddedAletheiaSink {
             self.read_node_record_internal(record_id, node_id)?;
         }
         check_write_seq(record_id, node.get_property("egregore_seq"))?;
+        Ok(true)
+    }
+
+    /// Whether every version of a node of the version layout (ADR 0025)
+    /// reads as a record of a known version. History reads need each of them.
+    fn node_versions_decode(&self, record_id: &str, node: &Node) -> AdapterResult<bool> {
+        if node.get_property(super::versions::LINE_PROPERTY).is_none() {
+            return Ok(true);
+        }
+        let history = self
+            .db
+            .get_node_history(node.id)
+            .map_err(|error| read_back_error(record_id, error.to_string()))?;
+        let mut past = node.clone();
+        for version in history.versions {
+            past.properties = version.properties;
+            let known = Self::node_record_version_from_properties(&past, record_id, Some("node"))?;
+            if !crate::schema_version::is_known_record_version(&known) {
+                return Ok(false);
+            }
+            Self::decode_node(record_id, &past)?;
+        }
+        Ok(true)
+    }
+
+    /// [`Self::node_versions_decode`] for an edge.
+    fn edge_versions_decode(&self, record_id: &str, edge: &Edge) -> AdapterResult<bool> {
+        if edge.get_property(super::versions::LINE_PROPERTY).is_none() {
+            return Ok(true);
+        }
+        let history = self
+            .db
+            .get_edge_history(edge.id)
+            .map_err(|error| read_back_error(record_id, error.to_string()))?;
+        let mut past = edge.clone();
+        for version in history.versions {
+            past.properties = version.properties;
+            let known = Self::edge_record_version_from_properties(&past, record_id)?;
+            if !crate::schema_version::is_known_record_version(&known) {
+                return Ok(false);
+            }
+            Self::decode_edge(record_id, &past)?;
+        }
         Ok(true)
     }
 

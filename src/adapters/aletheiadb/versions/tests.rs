@@ -250,14 +250,7 @@ fn assert_same(copies: &EmbeddedAletheiaSink, versions: &EmbeddedAletheiaSink) {
             ),
         );
     }
-    let mut visited = Vec::new();
-    versions
-        .visit_current_records(|record| {
-            visited.push(record);
-            Ok(())
-        })
-        .expect("visit");
-    assert_eq!(sorted(&visited), a_lines);
+    assert_eq!(sorted(&visited(versions)), a_lines);
     assert_eq!(
         versions
             .inspect_all_records()
@@ -294,6 +287,16 @@ fn assert_same(copies: &EmbeddedAletheiaSink, versions: &EmbeddedAletheiaSink) {
             );
         }
     }
+}
+
+fn visited(sink: &EmbeddedAletheiaSink) -> Vec<GraphRecord> {
+    let mut visited = Vec::new();
+    sink.visit_current_records(|record| {
+        visited.push(record);
+        Ok(())
+    })
+    .expect("visit");
+    visited
 }
 
 fn check(repo: &Repo) {
@@ -598,4 +601,136 @@ fn another_scan_of_the_same_commits_writes_nothing() {
     let report = place(&mut sink, &later);
     assert_eq!(report.inserted, 0);
     assert_eq!(sink.stored_node_ids().len(), nodes);
+}
+
+/// A reader that keeps the last record of an ID gets the newest observation,
+/// whether a scan of the tree went in before the history or after it.
+#[test]
+fn records_come_in_the_order_they_were_written() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let tree = crate::scan_repository(repo.path()).expect("the tree scans");
+    let is_shared = |record: &&GraphRecord| {
+        matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::File | NodeKind::Symbol,
+                ..
+            } | GraphRecord::Edge {
+                label: EdgeLabel::Defines,
+                ..
+            }
+        )
+    };
+    let history: BTreeSet<String> = records(&graph)
+        .iter()
+        .map(|record| record.id().to_owned())
+        .collect();
+    let shared: BTreeSet<&str> = tree
+        .records()
+        .iter()
+        .filter(is_shared)
+        .map(GraphRecord::id)
+        .filter(|&id| history.contains(id))
+        .collect();
+    assert!(shared.len() > 6, "{shared:?}");
+    for tree_first in [true, false] {
+        let mut sink = open(&repo.file(&format!("store-{tree_first}")));
+        if tree_first {
+            assert!(ingest_records(tree.records(), &mut sink).is_success());
+        }
+        place(&mut sink, &graph);
+        if !tree_first {
+            assert!(ingest_records(tree.records(), &mut sink).is_success());
+        }
+        for read in [
+            sink.read_all_records_physical().expect("read"),
+            visited(&sink),
+        ] {
+            let last: BTreeMap<&str, bool> = read
+                .iter()
+                .map(|record| (record.id(), record.temporal().is_some()))
+                .collect();
+            for &id in &shared {
+                assert_eq!(last[id], tree_first, "{id}");
+            }
+        }
+    }
+}
+
+/// A later scan of fewer files must not continue the history of all files.
+#[test]
+fn a_history_that_leaves_records_out_is_refused() {
+    let repo = branched();
+    let store = repo.file("versions");
+    let graph = repo.scan_all("early.jsonl");
+    place(&mut open(&store), &graph);
+    repo.write("src/late.rs", "pub fn late() {}\n");
+    repo.commit("late", "2026-04-09T00:00:00Z");
+    let all = repo.scan_all("all.jsonl");
+    // The same history without the Python file and what is in it.
+    let mut left_out: BTreeSet<String> = BTreeSet::new();
+    let mut narrow = records(&all);
+    for record in &narrow {
+        if let GraphRecord::Node {
+            id,
+            kind: NodeKind::File | NodeKind::Symbol,
+            repo_relative_path: Some(path),
+            ..
+        } = record
+            && path == "tool.py"
+        {
+            left_out.insert(id.clone());
+        }
+    }
+    assert!(!left_out.is_empty());
+    narrow.retain(|record| match record {
+        GraphRecord::Edge { source, target, .. } => {
+            !left_out.contains(source) && !left_out.contains(target)
+        }
+        _ => !left_out.contains(record.id()),
+    });
+    let file = repo.file("narrow.jsonl");
+    fs::write(&file, sorted(&narrow).join("\n")).expect("write");
+    let mut sink = open(&store);
+    let nodes = sink.stored_node_ids().len();
+    let refusal = sink.place_history(&file).expect_err("refused").to_string();
+    assert!(
+        refusal.contains(HISTORY_VERSIONS_REFUSED_CODE) && refusal.contains("other files"),
+        "{refusal}"
+    );
+    assert_eq!(sink.stored_node_ids().len(), nodes);
+    // All files still go on.
+    place(&mut sink, &all);
+}
+
+/// A store of the newest commits takes the older ones later. The oldest one
+/// that it has then continues from a commit that is new.
+#[test]
+fn older_commits_can_come_later() {
+    let repo = branched();
+    let newest = repo.scan(
+        "newest.jsonl",
+        &HistoryWindow::Count { max_commits: 3 },
+        HistoryWalk::Topo,
+    );
+    let all = repo.scan_all("all.jsonl");
+    let mut sink = open(&repo.file("versions"));
+    place(&mut sink, &newest);
+    place(&mut sink, &all);
+    let states = |records: Vec<GraphRecord>| {
+        let mut states: Vec<GraphRecord> = crate::history_delta::materialize(records)
+            .into_iter()
+            .filter(|record| record.temporal().is_some() && record.history_delta().is_none())
+            .collect();
+        for record in &mut states {
+            if let GraphRecord::Node { producer, .. } | GraphRecord::Edge { producer, .. } = record
+            {
+                *producer = None;
+            }
+        }
+        sorted(&states)
+    };
+    let read = states(sink.read_all_records_physical().expect("read"));
+    assert!(read == states(records(&all)), "the states differ");
 }

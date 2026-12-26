@@ -7,8 +7,8 @@ use super::super::{
 use super::incoming::read_commit;
 use super::{
     DELETED_PROPERTY, Entity, HistoryVersions, LINE_PROPERTY, LISTED_BYTES, MEMBER_PROPERTY,
-    PART_LABEL, PLACEMENT_LABEL, PlacedHistory, RECORDS_HELD, StoredCommit, VERSIONS_PER_PART,
-    WRITES_PER_TRANSACTION, engine, refused,
+    PART_LABEL, PLACEMENT_LABEL, Part, PlacedHistory, RECORDS_HELD, StoredCommit,
+    VERSIONS_PER_PART, WRITES_PER_TRANSACTION, engine, refused,
 };
 use crate::adapters::{ExpectedRecordState, WriteOutcome, write_and_verify};
 use crate::history_delta::content_hash;
@@ -21,7 +21,7 @@ use ::aletheiadb::api::transaction::{WriteOps as _, WriteRequestOptions};
 use ::aletheiadb::core::namespace::Namespace;
 use ::aletheiadb::{NodeId, PropertyMap, PropertyMapBuilder, PropertyValue, Timestamp};
 use chrono::DateTime;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 impl EmbeddedAletheiaSink {
@@ -126,27 +126,77 @@ impl EmbeddedAletheiaSink {
                 Some(_) | None => {}
             }
         }
-        let is_known = |commit: &&FileCommit| {
-            history
-                .by_sha
-                .contains_key(commit.temporal.git_commit.as_str())
-        };
-        if file.commits.iter().all(|commit| is_known(&commit)) {
+        let is_known = |sha: &str| history.by_sha.contains_key(sha);
+        if new.iter().all(|sha| is_known(sha)) {
             // The ingest that follows checks each record.
             return Ok(());
         }
-        let known: Vec<(String, Vec<u64>)> = file
-            .commits
+        let commits = std::mem::take(&mut file.commits);
+        let checked = commits
             .iter()
-            .filter(is_known)
-            .map(|commit| (commit.temporal.git_commit.clone(), commit.records.clone()))
-            .collect();
-        for (sha, records) in known {
-            for offset in records {
-                self.check_known_record(&sha, &file.read(offset)?)?;
+            .filter(|commit| is_known(&commit.temporal.git_commit))
+            // One that continues from a new commit waits until that is placed.
+            .filter(|commit| commit.marker.base_commit.as_deref().is_none_or(is_known))
+            .try_for_each(|commit| self.check_known_commit(file, commit));
+        file.commits = commits;
+        checked
+    }
+
+    /// Refuses a file whose tree at a stored commit is not the one that the
+    /// store has: records that the file leaves out, as a scan of fewer files
+    /// does, would stay in every later commit.
+    ///
+    /// The two agree on the commit that this one continues from, so it is
+    /// enough that they agree on what changed since.
+    fn check_known_commit(&self, file: &mut HistoryFile, commit: &FileCommit) -> AdapterResult<()> {
+        let history = &self.history;
+        let sha = commit.temporal.git_commit.as_str();
+        let other = |record: &str| {
+            Err(refused(format!(
+                "the graph has not the same records as the store at commit {sha} ({record}); a \
+                 history of other files, or one that another extractor read, needs a new store"
+            )))
+        };
+        let mut given: HashMap<RecordNo, Content> = HashMap::new();
+        for &offset in &commit.records {
+            let mut record = file.read(offset)?;
+            if self.check_known_record(sha, &record)?
+                && history.part(&record) == Part::Tree
+                && let Some(&number) = history.numbers.get(record.id())
+            {
+                let content = given.entry(number).or_insert(Content::GONE);
+                content.members += 1;
+                content.hash = content.hash.wrapping_add(content_hash(&mut record));
             }
         }
-        Ok(())
+        let number = history.by_sha[sha];
+        let there = |record| history.lines.at(number, record).map(|(_, content)| content);
+        if let Some((&record, _)) = given.iter().find(|&(&r, &c)| there(r) != Some(c)) {
+            return other(history.id(record));
+        }
+        let from = commit.marker.base_commit.as_deref();
+        let delta = history
+            .lines
+            .delta(from.map(|from| history.by_sha[from]), number);
+        if let Some(&record) = delta.changed.keys().find(|r| !given.contains_key(r)) {
+            return other(history.id(record));
+        }
+        let retired: HashSet<RecordNo> = commit
+            .marker
+            .retired
+            .iter()
+            .filter_map(|id| history.numbers.get(id.as_str()).copied())
+            .collect();
+        let wrong = delta
+            .retired
+            .iter()
+            .find(|&record| !retired.contains(record))
+            .or_else(|| {
+                retired
+                    .iter()
+                    .find(|&&record| there(record).is_some() && !given.contains_key(&record))
+            });
+        wrong.map_or(Ok(()), |&record| other(history.id(record)))
     }
 
     fn place_commits(
@@ -156,13 +206,18 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<PlacedHistory> {
         history.placed_here.clear();
         history.written_first.clear();
-        let mut commits = std::mem::take(&mut file.commits);
-        commits.retain(|commit| {
+        let commits = std::mem::take(&mut file.commits);
+        let is_new = |commit: &&FileCommit| {
             !history
                 .by_sha
                 .contains_key(commit.temporal.git_commit.as_str())
-        });
-        if commits.is_empty() {
+        };
+        let new: HashSet<String> = commits
+            .iter()
+            .filter(is_new)
+            .map(|commit| commit.temporal.git_commit.clone())
+            .collect();
+        if new.is_empty() {
             return Ok(PlacedHistory::default());
         }
         if !self.active_eviction_tombstoned_ids()?.is_empty() {
@@ -180,6 +235,7 @@ impl EmbeddedAletheiaSink {
         }
         let batch: Vec<(&str, Option<&str>)> = commits
             .iter()
+            .filter(is_new)
             .map(|commit| {
                 let parents = &commit.temporal.git_parent_commits;
                 (
@@ -198,6 +254,16 @@ impl EmbeddedAletheiaSink {
         let batch = self.write_seq;
         let mut placed = PlacedHistory::default();
         for commit in &commits {
+            if !new.contains(&commit.temporal.git_commit) {
+                let from = commit.marker.base_commit.as_ref();
+                if from.is_some_and(|from| new.contains(from)) {
+                    std::mem::swap(&mut self.history, history);
+                    let checked = self.check_known_commit(file, commit);
+                    std::mem::swap(&mut self.history, history);
+                    checked?;
+                }
+                continue;
+            }
             let start = starts[commit.temporal.git_commit.as_str()];
             placed.versions += self.place_commit(history, file, commit, start, batch)?;
             placed.commits += 1;
