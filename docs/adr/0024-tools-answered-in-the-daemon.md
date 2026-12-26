@@ -56,6 +56,12 @@ directions, and by label.
    history store could cite another commit than the CLI did. A partial read
    gives the order of the store, as the CLI reads it. Like the full read, it
    leaves out evicted repositories and unknown schema versions.
+9. **The freshness basis is kept until the next write** (added 2026-12-26).
+   Every `search_code` asks for it, and it reads every version of every file.
+   It takes no parameter and answers at `HEAD` only, so the write count alone
+   says whether a kept answer still holds. The count is taken before the read:
+   a write that lands meanwhile costs one more read and is never missed.
+   Counters: `docs/perf/tool-answers-baselines.md`.
 
 9. **The explorer counts over borrowed nodes.** `browse_nodes` shows a page, but
    its counts cover every node. AletheiaDB lends a stored node without a copy,

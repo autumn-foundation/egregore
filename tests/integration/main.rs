@@ -32,6 +32,7 @@ mod bulk_ingest;
 mod bundle;
 mod bundle_prose_scrub;
 mod call_callee_identity;
+mod call_habits;
 mod capture_bench;
 mod capture_command_redaction;
 mod capture_coverage;
@@ -161,6 +162,7 @@ mod panic_reach;
 mod phantom_call_edges;
 mod policy_context;
 mod preference_approval;
+mod private_key_redaction;
 mod producer_drift;
 mod producer_version;
 mod project_config;
@@ -316,6 +318,8 @@ mod scan_logs_credential_urls;
 mod git_config_command_exec;
 // Warden: eg scan never reads a file outside the repository through a symlink.
 mod scan_symlink_escape;
+// Warden: eg never writes its own files through a planted symlink.
+mod planted_write_symlink;
 // Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
 mod write_error_remedy;
 // Warden: one long name in a source file never exhausts memory in eg scan.

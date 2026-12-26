@@ -136,6 +136,9 @@ Before this, the first refresh after a bootstrap retired nothing: a file
 deleted, or a function renamed, before that refresh stayed live in every
 query forever.
 
+A symlink at the cache path counts as no cache. The refresh neither reads nor
+writes its target, and replaces the link with a regular file.
+
 ### Committed, then deleted before the refresh
 
 History records are stamped at the commit they were replayed at, and the

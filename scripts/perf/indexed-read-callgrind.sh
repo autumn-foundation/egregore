@@ -25,10 +25,17 @@
 #   3. reads deterministic counters off each run:
 #        Ir      total instructions executed (callgrind);
 #        lines   calls into `read_record_line` (graph records decoded);
-#        read    inclusive Ir share of `read_record_in_file` (line read + decode);
+#        read    inclusive Ir share of `FileView::read_record` (line read +
+#                decode; `read_record_in_file` is inlined into it);
 #        memset  self Ir share of the C library's memset;
-#        bytes, blocks  heap bytes and blocks allocated (dhat);
+#        allocs, reallocs  calls into the global allocator (callgrind). The
+#                binary links jemalloc (ADR 0022), which dhat cannot see;
 #        preads, pread_bytes  positional reads of the graph file (strace);
+#        idx_preads, idx_bytes  the same for the `<graph>.idx` file (strace);
+#        lookups  posting-list lookups in the index tables (callgrind, calls
+#                into `FileView::postings`, which `FileTable::lookup` is
+#                inlined into);
+#        lookup   inclusive Ir share of those lookups;
 #   4. writes every answer of a wide handle set through all the lanes over r4,
 #      churn and hist, each read twice: through the sidecar index and by a path
 #      that has no index beside it (the cold scan). `equivalence.txt` holds the indexed
@@ -128,16 +135,19 @@ measured() { # <label> <graph> <query args...>
   callgrind_annotate --tree=caller --inclusive=yes --threshold=100 "$cg" >"$cg.tree" 2>/dev/null
   callgrind_annotate --inclusive=yes --threshold=100 "$cg" >"$cg.flat" 2>/dev/null
   callgrind_annotate --threshold=100 "$cg" >"$cg.self" 2>/dev/null
-  valgrind --tool=dhat --dhat-out-file="$out_dir/dhat.$label.json" \
-    "$eg_bin" query "$@" --graph "$graph" >/dev/null 2>"$out_dir/$label.dhat.log" || true
   strace -f -y -e trace=pread64 -o "$out_dir/$label.strace" \
     "$eg_bin" query "$@" --graph "$graph" >/dev/null 2>&1 || true
-  local ir lines total preads
+  local ir lines allocs preads idx_preads lookups lookup_ir
   ir="$(awk '/^summary:/ { print $2 }' "$cg")"
   lines="$(calls_into "$cg.tree" 'schema_version::read_record_line')"
-  total="$(sed -nE 's/.*Total: +([0-9,]+) bytes in ([0-9,]+) blocks.*/bytes=\1 blocks=\2/p' "$out_dir/$label.dhat.log")"
+  allocs="allocs=$(($(calls_into "$cg.tree" '::__rust_alloc') + $(calls_into "$cg.tree" '::__rust_alloc_zeroed')))"
+  allocs="$allocs reallocs=$(calls_into "$cg.tree" '::__rust_realloc')"
   preads="$(awk '/\.jsonl>/ { n++; bytes += $NF } END { printf "preads=%d pread_bytes=%d", n, bytes }' "$out_dir/$label.strace")"
-  echo "indexed-read $label rc=$rc Ir=$ir lines=$lines read=$(pct_of "$cg.flat" 'graph_index::read_record_in_file') memset=$(pct_of "$cg.self" 'memset_avx2_unaligned_erms') $total $preads"
+  # `<file>.jsonl.idx` never matches the graph pattern above, nor the reverse.
+  idx_preads="$(awk '/\.jsonl\.idx>/ { n++; bytes += $NF } END { printf "idx_preads=%d idx_bytes=%d", n, bytes }' "$out_dir/$label.strace")"
+  lookups="$(calls_into "$cg.tree" 'graph_index::IndexView>::postings')"
+  lookup_ir="$(pct_of "$cg.flat" 'graph_index::IndexView>::postings')"
+  echo "indexed-read $label rc=$rc Ir=$ir lines=$lines read=$(pct_of "$cg.flat" 'graph_index::FileView::read_record') memset=$(pct_of "$cg.self" 'memset_avx2_unaligned_erms') $allocs $preads $idx_preads lookups=$lookups lookup=$lookup_ir"
 }
 
 old_pin=72a130323813d0486861403a8aaf9b778276e6e5

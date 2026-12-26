@@ -31,12 +31,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Parser, TreeCursor};
 
 use super::liveness::Liveness;
 use super::load_bearing::supersedes;
 use super::{RepositoryIndex, path_is_under_prefix};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
+use crate::languages::common::for_each_child;
 
 /// Default `--limit` (pairs returned).
 pub const NEAR_CLONES_DEFAULT_LIMIT: usize = 50;
@@ -240,11 +241,19 @@ pub fn body_tokens<'b>(
 ) -> Option<Vec<&'b str>> {
     let tree = parser.parse(body, None)?;
     let mut tokens = Vec::new();
-    push_leaves(tree.root_node(), body, rename_insensitive, &mut tokens);
+    push_leaves(&mut tree.walk(), body, rename_insensitive, &mut tokens);
     Some(tokens)
 }
 
-fn push_leaves<'b>(node: Node<'_>, body: &'b str, rename: bool, out: &mut Vec<&'b str>) {
+/// Pushes the leaf tokens under the node `cursor` is on. The one cursor moves
+/// through the whole body and ends where it started.
+fn push_leaves<'b>(
+    cursor: &mut TreeCursor<'_>,
+    body: &'b str,
+    rename: bool,
+    out: &mut Vec<&'b str>,
+) {
+    let node = cursor.node();
     let kind = node.kind();
     if rename && is_literal_kind(kind) {
         out.push(LIT_TOKEN);
@@ -260,10 +269,9 @@ fn push_leaves<'b>(node: Node<'_>, body: &'b str, rename: bool, out: &mut Vec<&'
         }
         return;
     }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        push_leaves(child, body, rename, out);
-    }
+    for_each_child(cursor, false, |cursor| {
+        push_leaves(cursor, body, rename, out);
+    });
 }
 
 /// The sorted, deduplicated shingle set of a token sequence.
@@ -276,21 +284,27 @@ pub fn shingle_set(tokens: &[&str], width: usize) -> Vec<u128> {
         return Vec::new();
     }
     let width = width.min(tokens.len());
-    let set: BTreeSet<u128> = tokens
-        .windows(width)
+    // Consecutive windows overlap, so the separated tokens are laid out once
+    // and each window is hashed as one slice of them.
+    let mut joined: Vec<u8> = Vec::new();
+    let mut starts: Vec<usize> = vec![0];
+    for token in tokens {
+        joined.extend_from_slice(token.as_bytes());
+        joined.push(0x1f);
+        starts.push(joined.len());
+    }
+    let mut set: Vec<u128> = starts
+        .windows(width + 1)
         .map(|window| {
-            let mut hasher = blake3::Hasher::new();
-            for token in window {
-                hasher.update(token.as_bytes());
-                hasher.update(&[0x1f]);
-            }
-            let digest = hasher.finalize();
+            let digest = blake3::hash(&joined[window[0]..window[width]]);
             let mut head = [0u8; 16];
             head.copy_from_slice(&digest.as_bytes()[..16]);
             u128::from_le_bytes(head)
         })
         .collect();
-    set.into_iter().collect()
+    set.sort_unstable();
+    set.dedup();
+    set
 }
 
 /// `ceil(percent * n / 100)`: the fewest shared shingles a set of size `n`
@@ -1147,6 +1161,45 @@ mod tests {
             "short input is one shingle"
         );
         assert!(shingle_set(&[], 5).is_empty());
+    }
+
+    /// The definition of a shingle set, one hasher per window: the oracle for
+    /// [`shingle_set`].
+    fn shingle_set_by_definition(tokens: &[&str], width: usize) -> Vec<u128> {
+        let set: BTreeSet<u128> = tokens
+            .windows(width.min(tokens.len()))
+            .map(|window| {
+                let mut hasher = blake3::Hasher::new();
+                for token in window {
+                    hasher.update(token.as_bytes());
+                    hasher.update(&[0x1f]);
+                }
+                let mut head = [0u8; 16];
+                head.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+                u128::from_le_bytes(head)
+            })
+            .collect();
+        set.into_iter().collect()
+    }
+
+    #[test]
+    fn shingle_set_matches_its_definition() {
+        // Longer than one BLAKE3 chunk (1,024 bytes), and not ASCII.
+        let long = "é".repeat(700);
+        let words = ["a", "b", "", "fn", "::", long.as_str()];
+        let mut rng = SplitMix(0xb1a4);
+        for len in 1..60usize {
+            let tokens: Vec<&str> = (0..len)
+                .map(|_| words[usize::try_from(rng.below(words.len() as u64)).unwrap()])
+                .collect();
+            for width in [1, 2, NEAR_CLONES_SHINGLE_WIDTH, 100] {
+                assert_eq!(
+                    shingle_set(&tokens, width),
+                    shingle_set_by_definition(&tokens, width),
+                    "width {width} tokens {tokens:?}"
+                );
+            }
+        }
     }
 
     /// BFS oracle for [`connected_components`].

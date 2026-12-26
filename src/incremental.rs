@@ -204,10 +204,13 @@ use crate::{
 /// conditions longer than `MAX_CFG_BYTES`, is skipped. A cache written before
 /// would replay the records of such a file, which a fresh scan no longer
 /// makes; caches must rebuild.
+/// 47 -> 48: redaction masks a whole private key after a quoted `NAME_KEY=`,
+/// and knows DSA and PGP keys. A cache written before would replay the key
+/// lines that it kept; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 47;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 48;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -861,7 +864,7 @@ impl Default for CacheFile {
 
 impl CacheFile {
     fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        if !crate::fs::exists_unlinked(path) {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path).map_err(|source| CodegraphError::ReadFile {
@@ -879,7 +882,7 @@ impl CacheFile {
             })?;
         }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(path, raw).map_err(|source| CodegraphError::WriteFile {
+        crate::fs::replace_file(path, raw.as_bytes()).map_err(|source| CodegraphError::WriteFile {
             path: path.to_path_buf(),
             source,
         })

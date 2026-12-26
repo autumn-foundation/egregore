@@ -52,7 +52,7 @@ The default policy must redact at least these named classes before persistence:
 | Class | Examples |
 |-------|----------|
 | `api_token` | API keys, bearer tokens, OAuth access/refresh tokens. |
-| `ssh_private_key` | PEM/OpenSSH private key material. |
+| `ssh_private_key` | PEM/OpenSSH private key material (RSA, EC, DSA, PKCS #8, encrypted) and PGP private key blocks. |
 | `database_url` | Database URLs with embedded credentials. |
 | `cloud_credential` | Cloud access keys, secret keys, service-account secrets. |
 | `webhook_secret` | Webhook signing secrets and shared callback tokens. |
@@ -81,6 +81,13 @@ whole. The 8-byte floor applies to the whole value.
 Lower-case `key=value` pairs outside a URL query (`password=…` in a logfmt
 line) are not matched: the same shape is an ordinary keyword argument in
 source code. The upper-case `.env` form below still applies.
+
+A secret can span several lines: a private key block, or a quoted `KEY="…"`
+value with a line break. It is masked as a whole, from its first line to its
+last. A private key block with no `END` line is masked to the end of the field.
+An importer that masks line by line (GitHub bodies and diff hunks) replaces the
+lines of such a secret with one marker. When two secrets overlap, as in
+`KEY=$'-----BEGIN RSA PRIVATE KEY-----…`, both are masked.
 
 The initial secret-name allowlist includes keys containing:
 
