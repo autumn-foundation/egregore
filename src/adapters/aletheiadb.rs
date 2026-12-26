@@ -1411,14 +1411,14 @@ impl EmbeddedAletheiaSink {
         for (seq, node_id, record_id) in code_nodes {
             while let Some(batch) = batches.next_if(|batch| batch.batch <= seq) {
                 records.extend(batch.nodes);
-                history_edges.extend(batch.edges);
+                history_edges.push((batch.batch, batch.edges));
             }
             records.push(self.read_node_record(record_id, node_id)?);
         }
 
         for batch in batches {
             records.extend(batch.nodes);
-            history_edges.extend(batch.edges);
+            history_edges.push((batch.batch, batch.edges));
         }
 
         // Tombstones: skip stale ones so the CLI deleted_id filter doesn't re-suppress restored records.
@@ -1431,13 +1431,28 @@ impl EmbeddedAletheiaSink {
             records.push(self.read_tombstone_record(record_id, node_id)?);
         }
 
-        for (codegraph_id, edge_id) in edges {
+        // An edge written after an ingest of versioned history comes after
+        // the edges of that history, as the nodes do.
+        let mut edges: Vec<(usize, String, ::aletheiadb::EdgeId)> = edges
+            .into_iter()
+            .map(|(id, edge)| {
+                let seq = self.edge_ids_by_record.seqs(&id).any().unwrap_or(0);
+                let after = history_edges.partition_point(|&(batch, _)| batch <= seq);
+                (after, id, edge)
+            })
+            .collect();
+        edges.sort_by_key(|&(after, ..)| after);
+        let mut history_edges = history_edges.into_iter().zip(1..).peekable();
+        for (after, codegraph_id, edge_id) in edges {
+            while let Some(((_, batch), _)) = history_edges.next_if(|&(_, place)| place <= after) {
+                records.extend(batch);
+            }
             if served && !self.is_known_edge(&codegraph_id, edge_id)? {
                 continue;
             }
             records.push(self.read_edge_record(&codegraph_id, edge_id)?);
         }
-        records.extend(history_edges);
+        records.extend(history_edges.flat_map(|((_, batch), _)| batch));
 
         Ok(records)
     }
@@ -2580,6 +2595,15 @@ impl EmbeddedAletheiaSink {
             .collect();
 
         let mut unknown_schema_versions = Vec::new();
+        let history = self.history_records(None, &eviction_suppressed)?;
+        unknown_schema_versions.extend(history.unknown.into_iter().map(|row| row.version));
+        let mut history_edges = Vec::new();
+        for batch in history.batches {
+            history_edges.extend(batch.edges);
+            for node in batch.nodes {
+                visit(node)?;
+            }
+        }
 
         for node_id in self.view_node_ids() {
             let node = self
@@ -2644,16 +2668,6 @@ impl EmbeddedAletheiaSink {
             }
         }
 
-        let history = self.history_records(None, &eviction_suppressed)?;
-        unknown_schema_versions.extend(history.unknown.into_iter().map(|row| row.version));
-        let mut history_edges = Vec::new();
-        for batch in history.batches {
-            history_edges.extend(batch.edges);
-            for node in batch.nodes {
-                visit(node)?;
-            }
-        }
-
         // Edges: tally every unknown-version physical edge, then serve the
         // latest physical version of each stable edge ID (skipping actively
         // tombstoned IDs), mirroring `read_all_records`' edge collapse.
@@ -2677,6 +2691,9 @@ impl EmbeddedAletheiaSink {
                 }
             }
         }
+        for edge in history_edges {
+            visit(edge)?;
+        }
         for (codegraph_id, edge_id) in self.latest_edge_versions(&active_tombstoned, None)? {
             let edge = self
                 .view_edge(edge_id)
@@ -2688,10 +2705,6 @@ impl EmbeddedAletheiaSink {
             }
             visit(self.read_edge_record_internal(&codegraph_id, edge_id)?)?;
         }
-        for edge in history_edges {
-            visit(edge)?;
-        }
-
         Ok(unknown_schema_versions)
     }
 

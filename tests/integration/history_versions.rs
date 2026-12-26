@@ -123,7 +123,7 @@ impl Fixture {
             vec!["query", "deps", "alpha"],
             vec!["query", "file", "a.rs"],
             vec!["query", "transitive-callers", "alpha"],
-            vec!["query", "deltas", "--base", &first, "--head", &head],
+            vec!["query", "deltas", &first, &head],
             vec!["query", "lifeline", "alpha"],
             vec!["query", "lifeline", "beta"],
             vec!["query", "churn"],
@@ -141,12 +141,23 @@ impl Fixture {
                     .output()
                     .expect("the lane runs");
                 let path = self.at(store).display().to_string();
-                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&path, "STORE");
-                (
-                    output.status.code(),
-                    text(&output.stdout),
-                    text(&output.stderr),
-                )
+                let text = |bytes: &[u8]| -> Vec<String> {
+                    String::from_utf8_lossy(bytes)
+                        .replace(&path, "STORE")
+                        .lines()
+                        // The engine counts what it loads, which differs.
+                        .filter(|line| {
+                            !line.contains("restor") && !line.contains("adjacency index")
+                        })
+                        .map(without_scan_times)
+                        .collect()
+                };
+                let errors = text(&output.stderr);
+                assert!(
+                    !errors.iter().any(|line| line.contains("Usage:")),
+                    "{errors:?}"
+                );
+                (output.status.code(), text(&output.stdout), errors)
             };
             assert_eq!(answer("copies"), answer("versions"), "{lane:?}");
         }
@@ -164,6 +175,24 @@ impl Fixture {
             .trim()
             .to_owned()
     }
+}
+
+/// `line` without the time of a tree scan, which is the time it ran.
+/// Commits are all of April 2026.
+fn without_scan_times(line: &str) -> String {
+    let mut parts = line.split("\"valid_time\":");
+    let mut kept = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let value = part.trim_start().trim_start_matches('"');
+        let rest = value.split_once('"').map_or("", |(_, rest)| rest);
+        kept.push_str("\"valid_time\":");
+        kept.push_str(if value.starts_with("2026-04-") {
+            value
+        } else {
+            rest
+        });
+    }
+    kept
 }
 
 fn eg() -> Command {
