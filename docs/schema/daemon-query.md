@@ -644,10 +644,10 @@ parameter is `missing_field`, and one of the wrong type is `bad_request`. An
 `symbol_at` at its own `commit` or `instant`. `blast_radius` with both `handle`
 and `range`, and `symbol_at` without exactly one of `commit` and `instant`, are
 `bad_request`. A build without `range` answers it with `missing_field` for
-`params.handle`. The daemon keeps the counts of `inspect_store` until the next
-write. One read of more than 50,000 records runs at a time. A request that waits
-for it past `budget.timeout_ms` is `query_timeout`, so ask for more than the 5 s default:
-`eg serve` asks for 60 s.
+`params.handle`. The daemon keeps the counts of `inspect_store` and
+the answer of `freshness_basis` until the next write. One read of more than
+50,000 records runs at a time. A request that waits for it past `budget.timeout_ms` is
+`query_timeout`, so ask for more than the 5 s default: `eg serve` asks for 60 s.
 
 ### `clone_classes`
 

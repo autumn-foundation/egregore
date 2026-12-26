@@ -54,3 +54,33 @@ Where a `freshness_basis` call spends its instructions on h400:
 
 The second call costs what the first did, for the same answer, and both grow
 with the length of the history.
+
+## Keep the freshness basis until the next write
+
+`freshness_basis` takes no parameter and answers at `HEAD` only, so its answer
+depends on the store alone. The daemon now keeps it under the write count of
+the store, as it already keeps the counts of `inspect_store`.
+
+| Store | `again`: instructions | | Engine reads | Allocator calls |
+| --- | ---: | ---: | ---: | ---: |
+| h100 | 76,632,239 → 336,469 | −99.56% | 4,334 → 0 | 48,891 → 1,199 |
+| h200 | 107,087,054 → 338,861 | −99.68% | 6,054 → 0 | 72,785 → 1,199 |
+| h400 | 216,841,542 → 343,645 | −99.84% | 10,415 → 0 | 152,906 → 1,220 |
+
+The repeated answer no longer grows with the history, and takes no store lock.
+
+What it does not improve:
+
+- The first call after a write, or after two minutes without a call, reads the
+  store as before. It makes about 300 more allocator calls (+0.2 to +0.6%), for
+  the copy that is kept.
+- Every question that still reads the store shows 1.2 to 1.8% more
+  instructions, with the same engine reads and, within 3, the same allocator
+  calls. No code on their path changed. The function profiles of `context` on
+  h100 show that the compiler now inlines AletheiaDB's `StringInterner::get_id`
+  into its callers, and that the lookups under it cost slightly more so.
+
+All 236 answers of the equivalence set are byte-identical before and after
+(sha256 `5966a8ec…`), over the three stores and over one with deleted,
+restored, retracted and evicted records. The set asks for the freshness basis
+again after a write through the daemon, and that answer names the new file.

@@ -11125,6 +11125,19 @@ fn query_verb_conformance() {
         body["result"]["payload"]["records"].clone()
     };
     assert_eq!(stored(), 0);
+    let basis = |as_of: &serde_json::Value| {
+        response_json(&http_json(
+            &metadata,
+            "POST",
+            "/v1/query",
+            &serde_json::json!({
+                "request_id": "vqc-basis", "agent_id": "verb-test-agent",
+                "verb": "freshness_basis", "params": {}, "as_of": as_of,
+            }),
+        ))
+    };
+    let empty = basis(&serde_json::Value::Null);
+    assert_eq!(empty["result"]["repositories"], serde_json::json!([]));
 
     let records = graph_records_json(&graph_path);
     let ingest_res = http_json(
@@ -11151,6 +11164,17 @@ fn query_verb_conformance() {
         .map(|record| record["id"].to_string())
         .collect();
     assert_eq!(stored(), ids.len());
+    // So does the kept freshness basis, which gives the same answer twice and
+    // answers no other instant.
+    let first = basis(&serde_json::Value::Null);
+    assert_eq!(
+        first["result"]["repositories"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    assert_eq!(basis(&serde_json::Value::Null), first);
+    let past = basis(&serde_json::json!({"valid_time": "2026-01-01T00:00:00Z"}));
+    assert_eq!(past["error"]["code"], "not_implemented", "{past}");
 
     // ── (e) unknown verb → bad_request with field: "verb" ─────────────────────
     {

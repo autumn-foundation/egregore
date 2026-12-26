@@ -319,9 +319,18 @@ pub(super) fn failure_history(args: &QueryVerbArgs<'_>, state: &ServerState) -> 
 }
 
 /// What a client needs to judge whether the store is fresh.
+///
+/// Every `search_code` asks for it, and it reads every version of every file,
+/// so the answer is kept until the next write.
 pub(super) fn freshness_basis(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
     respond("freshness_basis", args, || {
-        answer(Question::Freshness, args, state, |_| json!({ "ok": true }))
+        refuse_as_of(args)?;
+        let deadline = Deadline::of_query(args.started, args.budget);
+        let kept = state.snapshots.freshness(deadline, || {
+            answer(Question::Freshness, args, state, |_| json!({ "ok": true }))
+        })?;
+        check_query_budget(args.started, args.budget)?;
+        Ok(ToolAnswer::clone(&kept))
     })
 }
 
