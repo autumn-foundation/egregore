@@ -219,6 +219,18 @@ pub fn discover_cargo_manifests(repo_root: &Path) -> Result<Vec<SourceFile>> {
     Ok(discover_files_matching(repo_root, &is_cargo_manifest)?.0)
 }
 
+/// Discovers the files whose prose can name code, Markdown and supported
+/// source, under the same Git-scope, ignore and scan-scope rules as source
+/// discovery.
+///
+/// # Errors
+///
+/// Returns an error when directory traversal cannot read an entry or when a
+/// discovered file cannot be relativized against the repository root.
+pub fn discover_prose_files(repo_root: &Path) -> Result<Vec<SourceFile>> {
+    Ok(discover_files_matching(repo_root, &crate::prose_mentions::is_prose_file)?.0)
+}
+
 fn is_cargo_manifest(path: &Path) -> bool {
     path.file_name().and_then(OsStr::to_str) == Some("Cargo.toml")
 }

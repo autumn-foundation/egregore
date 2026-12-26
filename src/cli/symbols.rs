@@ -404,7 +404,7 @@ fn push_deleted_symbol_rows_matching<'a>(
 /// `store_parents` (`EmbeddedAletheiaSink::tombstoned_record_parents`)
 /// supplies those. Every version of a stable edge ID shares its endpoints,
 /// so the map is the same whichever version is read.
-fn retired_attribution_parents<'a>(
+pub(crate) fn retired_attribution_parents<'a>(
     all_records: &'a [GraphRecord],
     store_parents: &'a std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<&'a str, &'a str> {
@@ -429,7 +429,7 @@ fn retired_attribution_parents<'a>(
 /// The repository owning `record_id`, found by chasing `parents` until a
 /// record the live index owns. Containment chains are short (symbol, file,
 /// module, repository); the hop bound only guards a malformed store's cycle.
-fn owner_through_parents<'a>(
+pub(crate) fn owner_through_parents<'a>(
     index: &'a query::RepositoryIndex,
     record_id: &str,
     parents: &std::collections::BTreeMap<&str, &str>,

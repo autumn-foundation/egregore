@@ -131,6 +131,8 @@ pub mod project_config;
 /// Capture a local Verus proof run as citable `ProofResult` + `CommandRun`
 /// records (issue #69).
 pub mod proof_capture;
+/// Code names written in Markdown and source comments.
+pub mod prose_mentions;
 /// Protected raw-artifact capture and retrieval (issue #60).
 pub mod protected;
 /// Agent-facing graph query helpers.

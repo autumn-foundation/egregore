@@ -136,6 +136,7 @@ mod schema;
 mod schema_constraints;
 pub(crate) mod semantic;
 mod stability;
+mod stale_mentions;
 mod subsystem;
 mod symbols;
 mod task;
@@ -296,6 +297,7 @@ pub(crate) use schema_constraints::*;
 #[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 pub(crate) use semantic::*;
 pub(crate) use stability::*;
+pub(crate) use stale_mentions::*;
 pub(crate) use subsystem::*;
 pub(crate) use symbols::*;
 pub(crate) use task::*;
@@ -2788,6 +2790,51 @@ pub(crate) enum QuerySubcommand {
         include_unclear: bool,
         /// Maximum rows returned (default 200, max 5000).
         #[arg(long, default_value_t = query::HASH_ORDER_DEFAULT_LIMIT)]
+        limit: usize,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
+    /// List the documentation and comments that still name deleted code: a
+    /// code span (`` `old::name()` ``, `` `src/old.rs` ``) in a Markdown file
+    /// or a source comment of the working tree, whose symbol or file the graph
+    /// recorded once and the current code no longer has. Each row cites the
+    /// line to fix, the deleted code with its removing commit, and current
+    /// code of the same name as a lead.
+    ///
+    /// Needs a graph with deletions on record: from `eg scan-history`, or a
+    /// store kept up with `eg refresh`. HEAD-anchored. Rows are leads, never
+    /// proof. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/stale-mentions.md`.
+    ///
+    /// Exit codes: 0 answer, also when nothing is stale; 1 out-of-range
+    /// bound, bad `--repo-path`, or several repositories and no `--repo`
+    /// (`repository_required`); 2 typed absence: no deletion on record
+    /// (`no_deletions_on_record`) or no file in scope (`scope_not_found`).
+    StaleMentions {
+        /// Graph JSONL path (mutually exclusive with --data-dir).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The working tree whose prose is read, at the commit the graph was
+        /// scanned from.
+        #[arg(long, default_value = ".")]
+        repo_path: PathBuf,
+        /// The working tree's repository; required when the store holds
+        /// several.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Keep only prose under this repo-relative path prefix.
+        #[arg(long)]
+        under: Option<String>,
+        /// Leave out prose under this repo-relative path prefix, such as a
+        /// changelog or decision records. Repeatable.
+        #[arg(long, value_name = "PREFIX")]
+        exclude: Vec<String>,
+        /// Maximum rows returned (default 200, max 5000).
+        #[arg(long, default_value_t = query::STALE_MENTIONS_DEFAULT_LIMIT)]
         limit: usize,
         /// Output format.
         #[arg(long, default_value = "json")]
@@ -10055,6 +10102,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::Effects { .. }
         | Q::CallHabits { .. }
         | Q::HashOrder { .. }
+        | Q::StaleMentions { .. }
         | Q::TestHazards { .. } => true,
         _ => false,
     }
@@ -11229,6 +11277,49 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 limit,
             };
             query_hash_order_cmd(&records, &index, &options, format)
+        }
+        QuerySubcommand::StaleMentions {
+            graph,
+            data_dir,
+            repo_path,
+            repo,
+            under,
+            exclude,
+            limit,
+            format,
+        } => {
+            check_bound("--limit", limit, 1, query::STALE_MENTIONS_MAX_LIMIT);
+            // The retired nodes come from the same store snapshot, as in
+            // `query symbols`; a graph file's lines already carry them.
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[crate::graph_index::Selector::Whole],
+                true,
+            )?;
+            let index = query::RepositoryIndex::build(&records);
+            let selected = resolve_repo_scope(&index, repo.as_deref());
+            let corpus_mode = if query::store_has_source_snapshot(&records) {
+                query::CorpusMode::HeadAnchored
+            } else {
+                query::CorpusMode::SingleSnapshot
+            };
+            let options = query::StaleMentionsOptions {
+                repo: selected.as_deref(),
+                under: under.as_deref(),
+                exclude: &exclude,
+                committed: matches!(corpus_mode, query::CorpusMode::HeadAnchored),
+                limit,
+            };
+            query_stale_mentions_cmd(
+                &records,
+                &retired,
+                &index,
+                &repo_path,
+                &options,
+                corpus_mode,
+                format,
+            )
         }
         QuerySubcommand::TestHazards {
             graph,
