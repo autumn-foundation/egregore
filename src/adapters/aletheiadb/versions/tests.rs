@@ -734,3 +734,31 @@ fn older_commits_can_come_later() {
     let read = states(sink.read_all_records_physical().expect("read"));
     assert!(read == states(records(&all)), "the states differ");
 }
+
+/// The code vectors of a daemon read the symbols that are there now.
+#[cfg(feature = "embeddings")]
+#[test]
+fn the_code_texts_are_those_of_the_last_commit() {
+    let repo = branched();
+    fs::remove_file(repo.path().join("src/side.rs")).expect("removed");
+    repo.commit("drop side", "2026-02-01T00:00:00Z");
+    let graph = repo.scan_all("graph.jsonl");
+    let mut sink = open(&repo.file("store"));
+    place(&mut sink, &graph);
+    let (mut cursor, mut found) = (None, BTreeMap::new());
+    loop {
+        let (texts, next) = sink.code_texts_after(cursor.as_ref(), 3).expect("texts");
+        for (id, text) in texts {
+            assert!(found.insert(id, text).is_none(), "each symbol comes once");
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let texts: Vec<String> = found.into_values().flatten().collect();
+    let has = |part: &str| texts.iter().any(|text| text.contains(part));
+    assert!(has("fn root") && has("fn more") && has("fn b"), "{texts:?}");
+    assert!(has("u32{2}") && !has("u32{1}"), "the last body: {texts:?}");
+    assert!(!has("fn side"), "a deleted symbol: {texts:?}");
+}

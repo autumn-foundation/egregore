@@ -281,6 +281,46 @@ impl HistoryVersions {
         }
     }
 
+    /// How many records the history has.
+    #[cfg(feature = "embeddings")]
+    pub(super) const fn record_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// The node records that are there at the end of a replay, among `count`
+    /// records from number `from` on, each with the node that says what it is.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn head_nodes(
+        &self,
+        from: usize,
+        count: usize,
+    ) -> impl Iterator<Item = (&Arc<str>, NodeId)> {
+        let followed: HashSet<CommitNo> = self
+            .commits
+            .iter()
+            .filter_map(|commit| commit.replayed_after)
+            .collect();
+        let tips: Vec<CommitNo> = (0..)
+            .zip(&self.commits)
+            .map(|(commit, _)| commit)
+            .filter(|commit| !followed.contains(commit))
+            .collect();
+        (0..)
+            .zip(&self.ids)
+            .skip(from)
+            .take(count)
+            .filter_map(move |(record, id)| {
+                let (commit, _) = tips
+                    .iter()
+                    .rev()
+                    .find_map(|&tip| self.lines.at(tip, record))?;
+                match self.entity(commit, record, 0)? {
+                    Entity::Node(node) => Some((id, node)),
+                    Entity::Edge(_) => None,
+                }
+            })
+    }
+
     /// The node that says what `record` is on a line that rests on `base`.
     fn node_on(&self, line: u32, base: Option<CommitNo>, record: RecordNo) -> Option<NodeId> {
         let entity = self.entities.get(&(line, record, 0)).copied().or_else(|| {

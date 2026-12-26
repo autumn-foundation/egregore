@@ -328,6 +328,23 @@ fn a_symbol_that_a_later_commit_removed_is_no_row() {
     let answer = daemon.ask(&json!({ "query": "alpha beta gamma" }));
     assert_eq!(names_of(&answer), ["kept"], "{answer}");
     assert_eq!(answer["result"]["records"][0]["repository_id"], id("repo"));
+
+    // A refresh writes the current state, with no commit.
+    let score = |daemon: &Daemon| {
+        let answer = daemon.ask(&json!({ "query": "delta epsilon" }));
+        answer["result"]["records"][0]["score"]
+            .as_f64()
+            .expect("a row")
+    };
+    let before = score(&daemon);
+    daemon.write(&[symbol("kept", "delta epsilon")]);
+    daemon.settle();
+    assert!(score(&daemon) > before + 0.2, "the new body has the vector");
+    let mut constant = symbol("kept", "delta epsilon");
+    constant["symbol_kind"] = json!("const");
+    daemon.write(&[constant]);
+    daemon.settle();
+    assert!(daemon.names("delta epsilon").is_empty());
 }
 
 #[test]

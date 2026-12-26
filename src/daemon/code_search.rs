@@ -23,7 +23,9 @@ use super::{
     semantic_search_limit, tool_answers, verb_success_result,
 };
 use crate::{
-    adapters::{AdapterResult, CodeText, EmbeddedAletheiaSink, Question, SemanticMatch},
+    adapters::{
+        AdapterResult, CodeCursor, CodeText, EmbeddedAletheiaSink, Question, SemanticMatch,
+    },
     code_search::{CONFIDENT_THRESHOLD, Embed, Hit, VectorIndex, WEAK_THRESHOLD},
     current_view::current_view,
     embeddings::embedding_provenance,
@@ -180,7 +182,7 @@ struct Worker {
     /// Weak, so that a slow model never keeps a stopped store open.
     sink: Weak<RwLock<EmbeddedAletheiaSink>>,
     /// Where the first pass goes on.
-    cursor: Option<Arc<str>>,
+    cursor: Option<CodeCursor>,
 }
 
 /// A running [`Worker`].

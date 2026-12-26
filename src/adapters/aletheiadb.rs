@@ -41,7 +41,7 @@ mod index_saves;
 mod lookup;
 mod neighborhood;
 #[cfg(feature = "embeddings")]
-pub use code_texts::CodeText;
+pub use code_texts::{CodeCursor, CodeText};
 pub use neighborhood::{Question, Reach};
 mod overview;
 mod physical;
