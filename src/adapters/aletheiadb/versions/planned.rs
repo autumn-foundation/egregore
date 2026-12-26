@@ -167,9 +167,14 @@ impl PhysicalRead for PlannedRead<'_> {
     fn history(&mut self, slots: Vec<HistorySlot>) -> AdapterResult<()> {
         let history = &self.sink.history;
         for slot in slots {
-            match &slot {
-                HistorySlot::ChangedIn(edge) => self.planner.push(edge),
-                &HistorySlot::Version { commit, record, .. } => {
+            match slot {
+                HistorySlot::ChangedIn(slot) => {
+                    let edge = history.changed_in_at(slot).ok_or_else(|| {
+                        read_back_error("CHANGED_IN", "a history commit is missing")
+                    })?;
+                    self.planner.push(&edge);
+                }
+                HistorySlot::Version { commit, record, .. } => {
                     let id = history.id(record);
                     if !self.shapes.contains_key(&record) {
                         let entity = history
@@ -298,6 +303,6 @@ impl PlannedView<'_> {
                 plan.place(index, record, &mut placed);
             }
         }
-        Ok(self.plan.into_store_order(placed))
+        Ok(self.plan.in_store_order(placed))
     }
 }

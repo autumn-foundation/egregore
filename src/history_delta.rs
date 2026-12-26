@@ -1566,7 +1566,7 @@ pub(crate) struct StoreReadPlan {
 impl StoreReadPlan {
     /// The placed records in store order, as
     /// [`materialize_in_store_order_with`] returns them.
-    pub(crate) fn into_store_order(&self, placed: PlacedRecords) -> Vec<GraphRecord> {
+    pub(crate) fn in_store_order(&self, placed: PlacedRecords) -> Vec<GraphRecord> {
         self.order.arrange(Rebuilt::placed(placed))
     }
 }

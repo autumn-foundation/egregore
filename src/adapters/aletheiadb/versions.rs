@@ -295,6 +295,107 @@ impl HistoryVersions {
         }
     }
 
+    /// Every node that holds a version of the tree record `id`, on any line.
+    pub(super) fn nodes_of(&self, id: &str) -> BTreeSet<NodeId> {
+        let Some(&record) = self.numbers.get(id) else {
+            return BTreeSet::new();
+        };
+        self.lines
+            .versions_of(record)
+            .flat_map(|(commit, content)| {
+                (0..content.members).filter_map(move |member| self.entity(commit, record, member))
+            })
+            .filter_map(|entity| match entity {
+                Entity::Node(node) => Some(node),
+                Entity::Edge(_) => None,
+            })
+            .collect()
+    }
+
+    /// The SHAs of the placed commits.
+    pub(super) fn commit_names(&self) -> impl Iterator<Item = &str> {
+        self.commits.iter().map(|commit| commit.sha.as_ref())
+    }
+
+    /// The IDs of the tree records that one of the commits `shas` changed.
+    pub(super) fn ids_changed_at(&self, shas: &BTreeSet<String>) -> BTreeSet<String> {
+        shas.iter()
+            .filter_map(|sha| self.by_sha.get(sha.as_str()))
+            .flat_map(|&commit| {
+                let delta = self.lines.delta(self.commit(commit).replayed_after, commit);
+                delta.changed.into_keys()
+            })
+            .map(|record| self.id(record).to_owned())
+            .collect()
+    }
+
+    /// The [`Self::changed_in`] edges of the tree record `id`, at any commit.
+    pub(super) fn changed_in_of(&self, id: &str) -> Vec<GraphRecord> {
+        let Some(&record) = self.numbers.get(id) else {
+            return Vec::new();
+        };
+        let changed = |commit: CommitNo| {
+            let changes = self.commit(commit).changes.as_ref();
+            changes.is_some_and(|changes| {
+                changes
+                    .records
+                    .binary_search_by_key(&record, |&(record, _)| record)
+                    .is_ok()
+            })
+        };
+        (0..)
+            .zip(&self.commits)
+            .map(|(commit, _)| commit)
+            .filter(|&commit| changed(commit))
+            .flat_map(|commit| self.changed_in(commit, move |changed| changed == record))
+            .map(|(_, edge)| edge)
+            .collect()
+    }
+
+    /// The [`Self::changed_in`] edges to the `Commit` or `Change` node `id`.
+    pub(super) fn changed_in_to(&self, id: &str) -> Vec<GraphRecord> {
+        let mut edges = Vec::new();
+        for (commit, stored) in (0..).zip(&self.commits) {
+            let Some(changes) = &stored.changes else {
+                continue;
+            };
+            let to_commit = *stored.record_id == *id;
+            let file = changes.files.iter().position(|(change, _)| **change == *id);
+            if !to_commit && file.is_none() {
+                continue;
+            }
+            for (place, &(_, of)) in (0..).zip(&changes.records) {
+                if to_commit || file == Some(of as usize) {
+                    edges.extend(self.changed_in_at(ChangedInSlot {
+                        commit,
+                        place,
+                        to_file: !to_commit,
+                    }));
+                }
+            }
+        }
+        edges
+    }
+
+    /// The ID of every tree record that is a node.
+    pub(super) fn node_records(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .records()
+            .filter(|&record| !self.is_edge[record as usize])
+            .map(|record| self.id(record))
+    }
+
+    /// Every tree record that is an edge, with one stored edge of it.
+    pub(super) fn edge_records(&self) -> impl Iterator<Item = (&str, EdgeId)> {
+        self.lines.records().filter_map(|record| {
+            let (commit, _) = self.lines.versions_of(record).next()?;
+            match self.entity(commit, record, 0)? {
+                Entity::Edge(edge) => Some((self.id(record), edge)),
+                Entity::Node(_) => None,
+            }
+        })
+    }
+
     /// What part of the layout a replayed record belongs to.
     fn part(&self, record: &GraphRecord) -> Part {
         match record {
@@ -312,25 +413,42 @@ impl HistoryVersions {
         }
     }
 
-    /// The `CHANGED_IN` edges of `commit` that are not stored.
-    fn changed_in(&self, commit: CommitNo) -> impl Iterator<Item = GraphRecord> + '_ {
-        let stored = self.commit(commit);
-        stored.changes.iter().flat_map(move |changes| {
-            changes.records.iter().flat_map(move |&(record, file)| {
-                let (change, path) = &changes.files[file as usize];
-                changed_in_pair(
-                    self.id(record),
-                    &stored.record_id,
-                    change,
-                    path,
-                    &stored.sha,
-                )
-                .map(|mut edge| {
-                    stored.stamp(&mut edge);
-                    edge
+    /// The `CHANGED_IN` edges of `commit` that are not stored, for the records
+    /// that are `wanted`, each with its [`ChangedInSlot`].
+    fn changed_in(
+        &self,
+        commit: CommitNo,
+        wanted: impl Fn(RecordNo) -> bool,
+    ) -> impl Iterator<Item = (ChangedInSlot, GraphRecord)> {
+        let changes = self.commit(commit).changes.as_ref();
+        let records = changes.map_or(&[][..], |changes| &changes.records);
+        (0..)
+            .zip(records)
+            .filter(move |&(_, &(record, _))| wanted(record))
+            .flat_map(move |(place, _)| {
+                [false, true].map(|to_file| ChangedInSlot {
+                    commit,
+                    place,
+                    to_file,
                 })
             })
-        })
+            .filter_map(|slot| Some((slot, self.changed_in_at(slot)?)))
+    }
+
+    /// The edge at `slot`.
+    fn changed_in_at(&self, slot: ChangedInSlot) -> Option<GraphRecord> {
+        let stored = self.commit(slot.commit);
+        let changes = stored.changes.as_ref()?;
+        let &(record, file) = changes.records.get(slot.place as usize)?;
+        let (change, path) = &changes.files[file as usize];
+        let (what, target) = if slot.to_file {
+            ("change", change)
+        } else {
+            ("commit", &stored.record_id)
+        };
+        let mut edge = changed_in_edge(self.id(record), what, target, path, &stored.sha);
+        stored.stamp(&mut edge);
+        Some(edge)
     }
 
     /// Whether `edge` is one of [`Self::changed_in`].
@@ -350,10 +468,8 @@ impl HistoryVersions {
             .any(|&(_, file)| {
                 let (change, path) = &changes.files[file as usize];
                 changed_in_pair(source, &stored.record_id, change, path, &stored.sha)
-                    .iter()
-                    .any(|stated| {
-                        content_hash(&mut stated.clone()) == content_hash(&mut edge.clone())
-                    })
+                    .iter_mut()
+                    .any(|stated| content_hash(stated) == content_hash(&mut edge.clone()))
             })
     }
 
@@ -363,7 +479,10 @@ impl HistoryVersions {
             .about
             .iter()
             .map(ToString::to_string)
-            .chain(self.changed_in(commit).map(|edge| edge.id().to_owned()))
+            .chain(
+                self.changed_in(commit, |_| true)
+                    .map(|(_, edge)| edge.id().to_owned()),
+            )
             .collect()
     }
 
@@ -427,8 +546,30 @@ impl StoredCommit {
     }
 }
 
-/// The two `CHANGED_IN` edges that a replay writes for a record of a changed
-/// file: to the commit, and to the `Change` of the file.
+/// Which `CHANGED_IN` edge of a placed commit.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChangedInSlot {
+    commit: CommitNo,
+    /// The place in [`Changes::records`].
+    place: u32,
+    /// Whether it goes to the `Change` of the file, and not to the commit.
+    to_file: bool,
+}
+
+/// The `CHANGED_IN` edge that a replay writes from a record of a changed file
+/// to `target`: the `commit`, or the `change` of the file.
+fn changed_in_edge(record: &str, what: &str, target: &str, path: &str, sha: &str) -> GraphRecord {
+    let short = sha.get(..12).unwrap_or(sha);
+    GraphRecord::edge(
+        EdgeLabel::ChangedIn,
+        record.to_owned(),
+        target.to_owned(),
+        Some("1.0".to_owned()),
+        format!("{path} changed in {what} {short}"),
+    )
+}
+
+/// Both edges of a record of a changed file.
 fn changed_in_pair(
     record: &str,
     commit: &str,
@@ -436,17 +577,9 @@ fn changed_in_pair(
     path: &str,
     sha: &str,
 ) -> [GraphRecord; 2] {
-    let short = sha.get(..12).unwrap_or(sha);
-    [("commit", commit), ("change", change)].map(|(what, target)| {
-        GraphRecord::edge(
-            EdgeLabel::ChangedIn,
-            record.to_owned(),
-            target.to_owned(),
-            Some("1.0".to_owned()),
-            format!("{path} changed in {what} {short}"),
-        )
-    })
+    [("commit", commit), ("change", change)]
+        .map(|(what, target)| changed_in_edge(record, what, target, path, sha))
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

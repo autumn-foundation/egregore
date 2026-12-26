@@ -4,7 +4,7 @@
 use super::super::{
     AdapterResult, EmbeddedAletheiaSink, neighborhood::Selection, read_back_error, shared_text,
 };
-use super::{Entity, Part, refused};
+use super::{ChangedInSlot, Entity, Part, refused};
 use crate::adapters::{ExpectedRecordState, WriteOutcome, validate_adapter_record_version};
 use crate::history_delta::{content_hash, is_replay_owned, sort_in_file_order};
 use crate::history_lines::{CommitNo, RecordNo};
@@ -12,7 +12,7 @@ use crate::ir::{GraphRecord, HistoryDeltaPayload};
 use crate::schema_version::{RecordVersion, UnknownSchemaVersion, is_known_record_version};
 use ::aletheiadb::Timestamp;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 impl EmbeddedAletheiaSink {
@@ -78,6 +78,21 @@ impl EmbeddedAletheiaSink {
         Ok(())
     }
 
+    /// The tree record `id` at each commit that changed it, without those of
+    /// an unknown schema version.
+    pub(in crate::adapters::aletheiadb) fn history_observations(
+        &self,
+        id: &str,
+    ) -> AdapterResult<Vec<GraphRecord>> {
+        let mut records = Vec::new();
+        if let Some(&number) = self.history.numbers.get(id) {
+            for commit in self.history.observations(id) {
+                self.records_at(commit, number, &mut records, &mut |_| {})?;
+            }
+        }
+        Ok(records)
+    }
+
     /// One member of [`Self::records_at`].
     fn record_at(
         &self,
@@ -138,7 +153,11 @@ impl EmbeddedAletheiaSink {
                 record,
                 member,
             } => self.record_at(commit, record, member),
-            HistorySlot::ChangedIn(edge) => Ok(Ok(*edge)),
+            HistorySlot::ChangedIn(slot) => self
+                .history
+                .changed_in_at(slot)
+                .map(Ok)
+                .ok_or_else(|| read_back_error("CHANGED_IN", "a history commit is missing")),
         }
     }
 
@@ -178,12 +197,26 @@ impl EmbeddedAletheiaSink {
         changed_in: impl Fn(CommitNo) -> bool,
     ) -> Vec<HistorySlots> {
         let history = &self.history;
-        let wanted = |id: &str, is_edge: bool| {
-            !left_out.contains(id)
-                && only.is_none_or(|only| {
-                    let ids = if is_edge { &only.edges } else { &only.nodes };
-                    ids.contains(id)
-                })
+        // A history has millions of versions, so a selection is looked up by
+        // number.
+        let only = only.map(|only| {
+            let numbers = |ids: &BTreeSet<String>| -> HashSet<RecordNo> {
+                let known = ids.iter().filter_map(|id| history.numbers.get(id.as_str()));
+                known.copied().collect()
+            };
+            (only, numbers(&only.nodes), numbers(&only.edges))
+        });
+        let only = only.as_ref();
+        let wanted = |record: RecordNo, is_edge: bool| {
+            only.is_none_or(|(_, nodes, edges)| {
+                let numbers = if is_edge { edges } else { nodes };
+                numbers.contains(&record)
+            }) && (left_out.is_empty() || !left_out.contains(history.id(record)))
+        };
+        // A walk that picks a `CHANGED_IN` edge picks the record it is from.
+        let changed = |record| only.is_none_or(|(_, nodes, _)| nodes.contains(&record));
+        let wanted_edge = |id: &str| {
+            !left_out.contains(id) && only.is_none_or(|(only, ..)| only.edges.contains(id))
         };
         let mut batches: BTreeMap<u64, HistorySlots> = BTreeMap::new();
         for (commit, stored) in (0..).zip(&history.commits) {
@@ -192,7 +225,7 @@ impl EmbeddedAletheiaSink {
             let delta = history.lines.delta(stored.replayed_after, commit);
             for (&record, content) in &delta.changed {
                 let is_edge = history.is_edge[record as usize];
-                if wanted(history.id(record), is_edge) {
+                if wanted(record, is_edge) {
                     let slots = if is_edge {
                         &mut slots.edges
                     } else {
@@ -208,10 +241,10 @@ impl EmbeddedAletheiaSink {
             let most = if changed_in(commit) { usize::MAX } else { 1 };
             slots.edges.extend(
                 history
-                    .changed_in(commit)
-                    .filter(|edge| wanted(edge.id(), true))
+                    .changed_in(commit, changed)
+                    .filter(|(_, edge)| wanted_edge(edge.id()))
                     .take(most)
-                    .map(|edge| HistorySlot::ChangedIn(Box::new(edge))),
+                    .map(|(slot, _)| HistorySlot::ChangedIn(slot)),
             );
         }
         batches.into_values().collect()
@@ -393,9 +426,11 @@ impl EmbeddedAletheiaSink {
         id: &str,
     ) -> Option<GraphRecord> {
         let commits = CommitNo::try_from(self.history.commits.len()).ok()?;
-        (0..commits)
-            .rev()
-            .find_map(|commit| self.history.changed_in(commit).find(|edge| edge.id() == id))
+        (0..commits).rev().find_map(|commit| {
+            self.history
+                .changed_in(commit, |_| true)
+                .find_map(|(_, edge)| (edge.id() == id).then_some(edge))
+        })
     }
 
     /// Gives a placed `Commit` node back its whole delta marker.
@@ -468,7 +503,7 @@ pub(in crate::adapters::aletheiadb) struct HistoryRecords {
 }
 
 /// A rebuilt record that is not read yet.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(in crate::adapters::aletheiadb) enum HistorySlot {
     /// A tree record that `commit` changed.
     Version {
@@ -477,7 +512,7 @@ pub(in crate::adapters::aletheiadb) enum HistorySlot {
         member: u32,
     },
     /// A `CHANGED_IN` edge, which is made and not read.
-    ChangedIn(Box<GraphRecord>),
+    ChangedIn(ChangedInSlot),
 }
 
 /// The records of one [`HistoryBatch`] before they are read.

@@ -171,3 +171,24 @@ The gain grows with the number of commits per record: tokio's 60 commits are
 mostly the first full tree, which both layouts store once. The versioned
 ingest is slower because it writes each commit in transactions of its own.
 The sorted exports of the two flask stores are identical.
+
+### Reads that take only what they show (ADR 0026)
+
+The same versioned stores, before and after, one run each. The answers are
+identical. A daemon tool is one request to a new daemon, and its peak includes
+the open.
+
+| history | question | before (s) | after (s) | before peak (MB) | after peak (MB) |
+|---|---|---:|---:|---:|---:|
+| flask, 400 commits | `eg query symbols` | 3.6 | 1.3 | 775 | 285 |
+| flask, 400 commits | `eg query churn` | 4.3 | 2.2 | 779 | 721 |
+| flask, 400 commits | tool `symbol_context` | 2.8 | 0.3 | 815 | 286 |
+| flask, 400 commits | tool `blast_radius` of a range | 7.1 | 2.5 | 850 | 429 |
+| tokio, 60 commits | `eg query symbols` | 39.2 | 34.1 | 3,422 | 2,542 |
+| tokio, 60 commits | `eg query churn` | 22.2 | 13.2 | 3,409 | 2,543 |
+| tokio, 60 commits | tool `symbol_context` | 11.7 | 0.5 | 3,424 | 2,548 |
+| tokio, 60 commits | tool `blast_radius` | 12.1 | 5.3 | 3,412 | 2,546 |
+| tokio, 60 commits | tool `blast_radius` of a range | 29.5 | 1.6 | 3,477 | 2,547 |
+
+The rest of the memory is the open store: tokio's peak of about 2.5 GB is
+reached while it opens, and the daemon then rests at 1.9 GB.

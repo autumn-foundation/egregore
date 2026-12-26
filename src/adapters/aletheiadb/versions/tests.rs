@@ -20,7 +20,7 @@ use crate::{
 };
 use ::aletheiadb::Timestamp;
 
-struct Repo {
+pub(in crate::adapters::aletheiadb) struct Repo {
     dir: tempfile::TempDir,
 }
 
@@ -41,7 +41,7 @@ impl Repo {
         self.dir.path().join("repo")
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub(in crate::adapters::aletheiadb) fn file(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
@@ -81,7 +81,7 @@ impl Repo {
         out
     }
 
-    fn scan_all(&self, name: &str) -> PathBuf {
+    pub(in crate::adapters::aletheiadb) fn scan_all(&self, name: &str) -> PathBuf {
         self.scan(name, &ScanWindow::Full, HistoryWalk::Topo)
     }
 }
@@ -89,7 +89,7 @@ impl Repo {
 /// Branches from an old commit, a merge of newer code into a branch, a merge
 /// back, a deletion, a file that comes back, two edges with one ID, dates
 /// that go back and one in the far future.
-fn branched() -> Repo {
+pub(in crate::adapters::aletheiadb) fn branched() -> Repo {
     let repo = Repo::new();
     repo.write("src/lib.rs", "pub mod a;\npub fn root() { a::new(); }\n");
     repo.write("src/a.rs", "pub fn new() -> u32 { 1 }\n");
@@ -126,7 +126,7 @@ fn branched() -> Repo {
 }
 
 /// A history from a seed: commits, new branches, switches and merges.
-fn random(seed: u64) -> Repo {
+pub(in crate::adapters::aletheiadb) fn random(seed: u64) -> Repo {
     let repo = Repo::new();
     let mut state = seed;
     let mut next = move |below: u64| {
@@ -192,21 +192,27 @@ fn random(seed: u64) -> Repo {
     repo
 }
 
-fn open(dir: &Path) -> EmbeddedAletheiaSink {
+pub(in crate::adapters::aletheiadb) fn open(dir: &Path) -> EmbeddedAletheiaSink {
     EmbeddedAletheiaSink::open(dir).expect("the store opens")
 }
 
-fn records(graph: &Path) -> Vec<GraphRecord> {
+pub(in crate::adapters::aletheiadb) fn records(graph: &Path) -> Vec<GraphRecord> {
     records_from_jsonl(&fs::read_to_string(graph).expect("graph")).expect("records")
 }
 
-fn ingest(sink: &mut EmbeddedAletheiaSink, graph: &Path) -> IngestReport {
+pub(in crate::adapters::aletheiadb) fn ingest(
+    sink: &mut EmbeddedAletheiaSink,
+    graph: &Path,
+) -> IngestReport {
     let report = ingest_records(&records(graph), sink);
     assert!(report.is_success(), "{:?}", report.failures);
     report
 }
 
-fn place(sink: &mut EmbeddedAletheiaSink, graph: &Path) -> IngestReport {
+pub(in crate::adapters::aletheiadb) fn place(
+    sink: &mut EmbeddedAletheiaSink,
+    graph: &Path,
+) -> IngestReport {
     sink.place_history(graph).expect("the history is placed");
     ingest(sink, graph)
 }
