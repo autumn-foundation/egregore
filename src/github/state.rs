@@ -322,7 +322,7 @@ impl State {
     /// Returns an error if the file cannot be written.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(path, json)
+        crate::fs::replace_file(path, json.as_bytes())
     }
 
     /// Returns `true` when `key`'s stored content hash equals `hash` (i.e. the

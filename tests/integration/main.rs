@@ -317,6 +317,8 @@ mod scan_logs_credential_urls;
 mod git_config_command_exec;
 // Warden: eg scan never reads a file outside the repository through a symlink.
 mod scan_symlink_escape;
+// Warden: eg never writes its own files through a planted symlink.
+mod planted_write_symlink;
 // Wayfinder: every `eg write` invalid_field rejection names the accepted shape.
 mod write_error_remedy;
 // Warden: one long name in a source file never exhausts memory in eg scan.

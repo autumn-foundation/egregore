@@ -25,7 +25,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    io::Write,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -840,7 +839,7 @@ impl GraphIndex {
         Ok(out)
     }
 
-    /// Writes the index to `index_path` atomically (`.tmp` + rename), so a reader
+    /// Writes the index to `index_path` atomically (staging file + rename), so a reader
     /// never observes a torn index. Called by the shared CLI build path
     /// (`eg index` and the producer commands' automatic builds).
     ///
@@ -848,16 +847,7 @@ impl GraphIndex {
     ///
     /// Returns an error if serialization, the temp write, or the rename fails.
     pub fn write_atomic(&self, index_path: &Path) -> std::io::Result<()> {
-        let bytes = self.to_bytes()?;
-        let mut tmp = index_path.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, index_path)
+        crate::fs::replace_file(index_path, &self.to_bytes()?)
     }
 
     /// Parses the header + tables from raw index bytes into memory WITHOUT

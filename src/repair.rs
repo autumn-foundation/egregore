@@ -1055,14 +1055,14 @@ fn run_confirmed_repair(ctx: SessionContext) -> Result<RepairSessionReport> {
     // exists after a confirmed apply, so propagate any write failure.
     let manifest_path = runtime_dir.join(REPAIR_MANIFEST_FILE);
     let manifest_json = serde_json::to_vec_pretty(&manifest)?;
-    fs::write(&manifest_path, manifest_json)
+    crate::fs::replace_file(&manifest_path, &manifest_json)
         .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", manifest_path.display()))?;
 
     // Write the recovery report to the runtime dir so the operator can reference
     // it. Propagate any write failure instead of silently succeeding.
     let report_path = runtime_dir.join(RECOVERY_REPORT_FILE);
     let json = serde_json::to_vec_pretty(&report)?;
-    fs::write(&report_path, json)
+    crate::fs::replace_file(&report_path, &json)
         .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", report_path.display()))?;
 
     Ok(report)
