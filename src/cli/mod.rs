@@ -1297,6 +1297,11 @@ pub(crate) enum Commands {
         /// Include raw literal values in scanned records.
         #[arg(long)]
         raw_literals: bool,
+        /// Keep one node per code record and branch, with a version for each
+        /// change, instead of a copy per change (ADR 0025). Opt-in, for a
+        /// new store only; `eg refresh` then goes on the same way.
+        #[arg(long)]
+        history_versions: bool,
         /// Replay only the N most-recent commits reachable from HEAD
         /// (issue #519; same flag as `eg scan-history`). Without any window
         /// flag `init` replays full history.
@@ -1393,6 +1398,14 @@ pub(crate) enum Commands {
         #[cfg(feature = "embedded-aletheiadb")]
         #[arg(long, default_value_t = 1000)]
         bulk_batch_size: usize,
+        /// Write the code history of a `scan-history` graph as versions: one
+        /// node per code record and branch, with a version for each change,
+        /// instead of a copy per change (ADR 0025). Opt-in, for
+        /// `--adapter embedded` and a store without history. Later ingests
+        /// into the store go on the same way without the flag.
+        #[cfg(feature = "embedded-aletheiadb")]
+        #[arg(long)]
+        history_versions: bool,
         /// Dangling cross-domain evidence citation policy (issue #241):
         /// `quarantine` (default) skips records whose evidence citations cite
         /// no live node and ingests the rest of the batch; `reject-batch`
@@ -8270,6 +8283,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            history_versions,
             max_commits,
             since,
             from,
@@ -8284,6 +8298,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed_model,
             repo_id_override,
             raw_literals,
+            history_versions,
             max_commits,
             since,
             from,
@@ -8311,6 +8326,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             #[cfg(feature = "embedded-aletheiadb")]
             bulk_batch_size,
             #[cfg(feature = "embedded-aletheiadb")]
+            history_versions,
+            #[cfg(feature = "embedded-aletheiadb")]
             encrypted,
             #[cfg(feature = "embedded-aletheiadb")]
             key_file,
@@ -8337,6 +8354,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             no_bulk,
             #[cfg(feature = "embedded-aletheiadb")]
             bulk_batch_size,
+            #[cfg(feature = "embedded-aletheiadb")]
+            history_versions,
             #[cfg(feature = "embedded-aletheiadb")]
             encrypted,
             #[cfg(feature = "embedded-aletheiadb")]

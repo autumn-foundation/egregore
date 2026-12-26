@@ -183,6 +183,8 @@ pub(crate) fn ingest(
     // (`--no-bulk` / `--bulk-batch-size`).
     #[cfg(feature = "embedded-aletheiadb")] no_bulk: bool,
     #[cfg(feature = "embedded-aletheiadb")] bulk_batch_size: usize,
+    // Keep code history as versions (ADR 0025).
+    #[cfg(feature = "embedded-aletheiadb")] history_versions: bool,
     // Encrypted local store mode (issue #54): creation-time opt-in.
     #[cfg(feature = "embedded-aletheiadb")] encrypted: bool,
     #[cfg(feature = "embedded-aletheiadb")] key_file: Option<&Path>,
@@ -218,6 +220,10 @@ pub(crate) fn ingest(
         anyhow::bail!("--encrypted requires --adapter embedded");
     }
     #[cfg(feature = "embedded-aletheiadb")]
+    if history_versions && adapter != IngestAdapter::Embedded {
+        anyhow::bail!("--history-versions requires --adapter embedded");
+    }
+    #[cfg(feature = "embedded-aletheiadb")]
     let enable_encryption_key_source = if encrypted {
         crate::encrypted_store::prepare_encrypted_ingest(&data_dir, key_file, passphrase_env)
             .map_err(|error| embedded_write_open_error(&data_dir, error.to_adapter_error()))?
@@ -246,8 +252,8 @@ pub(crate) fn ingest(
                 graph,
                 &data_dir,
                 force,
-                no_bulk,
-                bulk_batch_size,
+                (no_bulk, bulk_batch_size),
+                history_versions,
                 enable_encryption_key_source.as_ref(),
                 dangling_citation_policy,
             )?
@@ -347,6 +353,7 @@ pub(crate) fn ingest(
                 sink.enable_store_encryption(key_source)
                     .map_err(|error| embedded_write_open_error(&data_dir, error))?;
             }
+            place_history(&mut sink, history_versions, graph, &data_dir, records.len())?;
             let report = ingest_records_with_policy(&records, &mut sink, dangling_citation_policy);
             // A capacity overflow surfaced as a per-record write failure is
             // fatal (never a generic exit-1 failure): a partial store whose
@@ -559,6 +566,30 @@ fn finish_daemon_ingest(
     anyhow::bail!("ingest failed for {} records", total.failed);
 }
 
+/// Writes the graph's code history as versions when `--history-versions` asks
+/// for it or the store has that layout (ADR 0025), and says what it wrote.
+#[cfg(feature = "embedded-aletheiadb")]
+fn place_history(
+    sink: &mut EmbeddedAletheiaSink,
+    asked: bool,
+    graph: &Path,
+    data_dir: &Path,
+    record_count: usize,
+) -> Result<()> {
+    match sink.place_history_if(asked, graph) {
+        Ok(None) => {}
+        Ok(Some(placed)) => {
+            println!("history_commits: {}", placed.commits);
+            println!("history_versions: {}", placed.versions);
+        }
+        Err(AdapterError::CapacityExceeded { detail, .. }) => {
+            refuse_ingest_capacity(data_dir, record_count, None, None, Some(&detail));
+        }
+        Err(error) => return Err(anyhow::Error::new(error)),
+    }
+    Ok(())
+}
+
 /// The chunked form of the embedded, non-embedding `eg ingest` (issue #519).
 ///
 /// One streaming pass validates every line (same parse errors as the
@@ -573,8 +604,8 @@ fn ingest_embedded_chunked(
     graph: &Path,
     data_dir: &Path,
     force: bool,
-    no_bulk: bool,
-    bulk_batch_size: usize,
+    (no_bulk, bulk_batch_size): (bool, usize),
+    history_versions: bool,
     enable_encryption_key_source: Option<&::aletheiadb::encryption::KeyProviderConfig>,
     dangling_citation_policy: DanglingCitationPolicy,
 ) -> Result<Option<crate::adapters::IngestReport>> {
@@ -597,6 +628,7 @@ fn ingest_embedded_chunked(
         sink.enable_store_encryption(key_source)
             .map_err(|error| embedded_write_open_error(data_dir, error))?;
     }
+    place_history(&mut sink, history_versions, graph, data_dir, record_count)?;
     let report = ingest_jsonl_chunked(
         graph,
         scan.phases,

@@ -63,6 +63,8 @@ pub(crate) struct InitArgs {
     pub repo_id_override: Option<String>,
     /// Explicit `--raw-literals`.
     pub raw_literals: bool,
+    /// Keep the history as versions (ADR 0025).
+    pub history_versions: bool,
     /// History window: replay only the N most-recent commits (issue #519).
     pub max_commits: Option<String>,
     /// History window: replay commits at or after this RFC 3339 instant.
@@ -392,7 +394,13 @@ fn run_history_stages(
         // Structural by design, whatever the plan: the tree batch, ingested
         // after this one, is the only one ever embedded.
         let mut structural = EmbedPlan::TreeEmbedded;
-        match ingest_graph_batch(history_jsonl, data_dir, "history", &mut structural) {
+        match ingest_graph_batch(
+            history_jsonl,
+            data_dir,
+            "history",
+            &mut structural,
+            args.history_versions,
+        ) {
             Ok(outcome) => {
                 stages.push(StageReport::completed_ingest(
                     "ingest_history",
@@ -507,7 +515,7 @@ fn run_tree_ingest_stage(
                 history_ingested,
             )
         })
-        .and_then(|()| ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan));
+        .and_then(|()| ingest_graph_batch(tree_jsonl, data_dir, "tree", embed_plan, false));
     match ingested {
         Ok(outcome) => {
             stages.push(StageReport::completed_ingest(
@@ -1310,6 +1318,7 @@ fn ingest_graph_batch(
     data_dir: &Path,
     batch: &'static str,
     embed_plan: &mut EmbedPlan,
+    history_versions: bool,
 ) -> Result<BatchIngestOutcome> {
     // Chunked path (issue #519): a batch that generates no embeddings (the
     // history batch, and any batch under `--no-embed`) streams from disk in
@@ -1320,7 +1329,8 @@ fn ingest_graph_batch(
     let embeds = matches!(embed_plan, EmbedPlan::Attempt { .. });
     #[cfg(not(feature = "embeddings"))]
     let embeds = false;
-    if !embeds && let Some(outcome) = ingest_graph_batch_chunked(graph, data_dir)? {
+    if !embeds && let Some(outcome) = ingest_graph_batch_chunked(graph, data_dir, history_versions)?
+    {
         return Ok(outcome);
     }
 
@@ -1408,6 +1418,7 @@ fn ingest_graph_batch(
             .map_err(|error| embedded_write_open_error(data_dir, error))?
     };
 
+    sink.place_history_if(history_versions, graph)?;
     let report =
         ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
     finish_batch_ingest(&report, &sink, data_dir)
@@ -1420,7 +1431,11 @@ fn ingest_graph_batch(
 /// Returns `None`, having written nothing, when the graph is not eligible
 /// (see [`crate::adapters::chunked`]); the caller then ingests it whole.
 #[cfg(feature = "embedded-aletheiadb")]
-fn ingest_graph_batch_chunked(graph: &Path, data_dir: &Path) -> Result<Option<BatchIngestOutcome>> {
+fn ingest_graph_batch_chunked(
+    graph: &Path,
+    data_dir: &Path,
+    history_versions: bool,
+) -> Result<Option<BatchIngestOutcome>> {
     use crate::adapters::chunked::{
         ChunkedEligibility, DEFAULT_INGEST_CHUNK_RECORDS, ingest_jsonl_chunked, scan_jsonl,
     };
@@ -1440,6 +1455,7 @@ fn ingest_graph_batch_chunked(graph: &Path, data_dir: &Path) -> Result<Option<Ba
     }
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .map_err(|error| embedded_write_open_error(data_dir, error))?;
+    sink.place_history_if(history_versions, graph)?;
     let report = ingest_jsonl_chunked(
         graph,
         scan.phases,

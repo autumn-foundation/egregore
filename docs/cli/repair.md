@@ -262,6 +262,11 @@ No row repeats a stored value other than a record ID of a known domain.
 - The scan finds records that do not *decode*. Damage that puts one valid string
   in the place of another, such as a wrong file name, decodes and is not found.
   If the scan finds many records, build a fresh store from the sources instead.
+- In a store with [versioned history](../adr/0025-history-as-versions.md) the
+  scan reads every version of a record. A repair takes the record out with all
+  its versions. An ingest of the same history does not bring it back: it is
+  refused with `history_versions_refused`. Build a fresh store to have the
+  whole history again.
 - An as-of read (`--tx-as-of`) from before the repair still meets the damaged
   version and fails.
 

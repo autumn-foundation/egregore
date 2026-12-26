@@ -75,6 +75,7 @@ pub mod graph_index;
 /// Git history replay.
 pub mod history;
 pub mod history_delta;
+pub mod history_lines;
 /// Repository identity computation.
 pub mod identity;
 /// Drops the store copies a server keeps between calls once they are idle.

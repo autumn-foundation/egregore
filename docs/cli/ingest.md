@@ -220,6 +220,38 @@ the last batch, so the cost of a batch does not grow with every index of
 the store. A batch waits up to 600 s for its answer. An ineligible graph
 (above) still goes in one request.
 
+## History as versions (`--history-versions`)
+
+```bash
+eg scan-history . --out history.jsonl
+eg ingest history.jsonl --adapter embedded --data-dir .egregore --history-versions
+```
+
+By default each change of a code record is stored as a new node or edge. With
+`--history-versions` a record has one node or edge per branch, and each change
+is an AletheiaDB version of it, valid from the commit that made it
+([ADR 0025](../adr/0025-history-as-versions.md)). Every lane gives the same
+answers. The store takes less memory and disk where records change often.
+
+- Opt-in, for `--adapter embedded` and a store that holds no history yet. The
+  store then keeps this layout: later ingests and `eg refresh` go on the same
+  way without the flag. Do not write to it with an `eg` from before this flag:
+  that release does not know the layout.
+- The input is a `scan-history` graph. Other records in the file, and other
+  graphs, are written as usual.
+- The report has two more lines: `history_commits` (the commits that the store
+  did not hold) and `history_versions` (the versions written for them).
+- A cut-off ingest is repaired by the same command: commits that were written
+  whole stay, and the others are written again.
+- Refused with `history_versions_refused` (exit 1): a store that holds the
+  history as copies; records of a commit without a delta marker; a commit that
+  continues from one that the store does not hold; known commits that the
+  graph reads otherwise, because another extractor, another `[scan]` scope or
+  another walk (`--first-parent`) wrote it; a store after `eg forget-repo`; `--embed` with a
+  history graph. To search by meaning, embed the `eg scan` graph of the tree, as
+  `eg init` does.
+- `eg ingest --adapter daemon` can not add commits to such a store.
+
 ## Sidecar index auto-build (issue #447)
 
 After a successful ingest — every adapter, `dry-run` included — `eg ingest`
@@ -489,4 +521,5 @@ same observation therefore stores the same graph whether it went through
 |---|---|
 | 0 | Every record ingested (and, for `embedded`, indexes persisted). |
 | 1 | A generic per-record ingest failure (surfaced through `anyhow`). |
+| 1 | `history_versions_refused`: the versioned layout does not take this history. |
 | 2 | Fatal capacity refusal — the preflight estimate reached, or a real write/persist overflow hit, the configured `AletheiaDB` string-interner cap of 10 000 000 (issue #439). |

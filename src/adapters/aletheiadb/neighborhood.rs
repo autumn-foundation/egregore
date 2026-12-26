@@ -132,6 +132,11 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the store cannot read a node or edge.
     pub fn reach(&self, question: Question<'_>) -> AdapterResult<Reach> {
+        // The walk follows stored edges, and a versioned history keeps the
+        // edges of every commit on one node.
+        if self.has_versioned_history() {
+            return Ok(Reach(None));
+        }
         let mut walk = Walk {
             sink: self,
             picked: Selection::default(),
