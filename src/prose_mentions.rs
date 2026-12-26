@@ -315,8 +315,13 @@ fn push_mentions(
 fn unfenced_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut fence: Option<(char, usize)> = None;
     text.lines().enumerate().filter(move |(_, line)| {
-        // A fence in a list item or a quote is indented or prefixed.
-        let line = line.trim_start_matches([' ', '\t', '>']);
+        // A fence in a list item or a quote is indented or prefixed. Only an
+        // opening fence can share its line with the item's marker.
+        let line = if fence.is_none() {
+            after_item_markers(line)
+        } else {
+            line.trim_start_matches(CONTAINER_INDENT)
+        };
         let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'));
         let run = mark.map_or(0, |mark| line.chars().take_while(|c| *c == mark).count());
         match (fence, mark) {
@@ -333,6 +338,29 @@ fn unfenced_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
             (open, _) => open.is_none(),
         }
     })
+}
+
+/// What indents or quotes a line inside a list item or a block quote.
+const CONTAINER_INDENT: [char; 3] = [' ', '\t', '>'];
+
+/// The line without its indent, its quote marks and its list markers: `-`, `*`,
+/// `+`, `1.` or `1)`, each followed by a blank.
+fn after_item_markers(line: &str) -> &str {
+    let mut line = line.trim_start_matches(CONTAINER_INDENT);
+    loop {
+        let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let markers: &[char] = if unnumbered.len() == line.len() {
+            &['-', '*', '+']
+        } else {
+            &['.', ')']
+        };
+        match unnumbered.strip_prefix(markers) {
+            Some(rest) if rest.starts_with([' ', '\t']) => {
+                line = rest.trim_start_matches(CONTAINER_INDENT);
+            }
+            _ => return line,
+        }
+    }
 }
 
 /// The code spans of one line: the text between two backtick runs of equal
@@ -431,6 +459,19 @@ mod tests {
                 (10, "```inline``` four")
             ]
         );
+    }
+
+    #[test]
+    fn a_fence_opened_on_a_list_item_line_is_a_fence() {
+        for marker in ["-", "*", "+", "1.", "12)", "> -", "- 1."] {
+            // A marker line inside the block does not close it.
+            let text = format!("{marker} ```rust\n  `a`\n- ```\n  ```\ntwo\n");
+            let kept: Vec<_> = unfenced_lines(&text).collect();
+            assert_eq!(kept, [(4, "two")], "{marker}");
+        }
+        for text in ["-```\ntwo", "1```\ntwo", "a. ```\ntwo", "- `a`\ntwo"] {
+            assert_eq!(unfenced_lines(text).count(), 2, "{text}");
+        }
     }
 
     fn read(path: &str, text: &str) -> (Vec<String>, HashSet<String>) {
