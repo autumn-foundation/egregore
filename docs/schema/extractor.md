@@ -74,9 +74,13 @@ On 2026-12-27:
 
 | | Calls | Beyond | Guesses | Beyond | Missing |
 |---|---:|---:|---:|---:|---:|
-| egregore | 40,021 | 219 | 480,053 | 1,568 | 0 |
+| egregore | 40,211 | 225 | 486,522 | 1,580 | 0 |
 | littleguy | 23,462 | 247 | 199,873 | 619 | 0 |
 | zerg | 17,726 | 75 | 102,565 | 182 | 0 |
+
+autumn-harvest (3,167 files, 133,767 nodes, 761,203 edges) takes 48 s to read.
+It has no comparison, because `eg scan` of it ran out of memory next to the
+store on a machine with 16 GB.
 
 To compare another repository:
 
