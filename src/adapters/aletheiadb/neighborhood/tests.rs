@@ -720,6 +720,22 @@ fn compare_hops(sink: &EmbeddedAletheiaSink, records: &[GraphRecord]) -> usize {
     met
 }
 
+/// [`EmbeddedAletheiaSink::links_and_log`] against the decoded record. Returns
+/// the number of links and logs.
+fn compare_claims(sink: &EmbeddedAletheiaSink) -> usize {
+    let mut found = 0;
+    for id in sink.node_lookup.record_ids() {
+        for node in sink.node_lookup.nodes_of(id) {
+            let record = sink.read_node_record(id, node).expect("the store reads");
+            let (links, log) = sink.links_and_log(id, node).expect("the store reads");
+            assert_eq!(links.as_deref(), record.evidence_links(), "{id}");
+            assert_eq!(log.as_ref(), record.log_payload(), "{id}");
+            found += usize::from(links.is_some()) + usize::from(log.is_some());
+        }
+    }
+    found
+}
+
 /// The first value at which two answers differ.
 fn difference(at: &str, got: &Value, expected: &Value) -> Option<String> {
     match (got, expected) {
@@ -762,6 +778,7 @@ fn compare(seed: u64) -> (Vec<&'static str>, usize) {
     let served = sink.inspect_current_records().expect("a full read").records;
     assert_eq!(lines(&full), lines(&served), "seed {seed}");
     assert!(compare_hops(&sink, &full) > 100, "seed {seed}");
+    assert!(compare_claims(&sink) > 10, "seed {seed}");
     if compare_pages(&mut rng, &sink, &full) > 100 {
         answered.push("browse_nodes");
     }
@@ -942,6 +959,7 @@ fn compare_layouts(seed: u64) -> (Vec<&'static str>, usize) {
     let mut answered = Vec::new();
     let mut smaller = 0;
     assert!(compare_hops(&sink, &full) > 100, "seed {seed}");
+    assert!(compare_claims(&sink) > 10, "seed {seed}");
     if compare_pages(&mut rng, &sink, &full) > 100 {
         answered.push("browse_nodes");
     }
@@ -1043,4 +1061,32 @@ fn of_two_edges_with_one_id_the_hop_is_the_first_by_label() {
     assert_eq!(ingest_records(&records, &mut sink).failed, 0);
     // One hop, seen from the source and from the target of each edge.
     assert_eq!(compare_hops(&sink, &records), 3);
+}
+
+#[test]
+fn a_question_about_evidence_reads_the_code_that_a_span_ran() {
+    let mut rng = StdRng::seed_from_u64(1);
+    let repo = code_id("repo", 0);
+    let mut records = vec![node(&repo, "Repository", &json!({}))];
+    for number in 0..SYMBOLS {
+        let extra = json!({ "name": symbol_name(number), "repo_relative_path": "src/f0.rs" });
+        records.push(node(&code_id("symbol", number), "Symbol", &extra));
+    }
+    records.extend(random_spans(&mut rng, &[repo.clone(), repo]));
+    let records: Vec<GraphRecord> = records
+        .into_iter()
+        .map(|record| serde_json::from_value(record).expect("a record"))
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut sink = EmbeddedAletheiaSink::open_unleased(dir.path()).expect("the store opens");
+    assert_eq!(ingest_records(&records, &mut sink).failed, 0);
+    let symbols = |question| -> usize {
+        let part = read(&sink, question);
+        let is_symbol = |record: &&GraphRecord| record.node_kind_ref() == Some(NodeKind::Symbol);
+        part.iter().filter(is_symbol).count()
+    };
+    let ran = symbols(Question::HotPaths);
+    assert!(ran > 0);
+    // The handle names nothing, so the spans alone lead to code.
+    assert_eq!(symbols(Question::Evidence { handle: "nothing" }), ran);
 }

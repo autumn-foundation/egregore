@@ -19,11 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::aletheiadb::{Edge, EdgeId, GLOBAL_INTERNER, NodeId};
+use ::aletheiadb::{Edge, EdgeId, GLOBAL_INTERNER, Node, NodeId};
+use serde::de::DeserializeOwned;
 
 use super::{AdapterResult, EmbeddedAletheiaSink, node_label, read_back_error};
 use crate::{
-    ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, SpanCode},
+    ir::{EdgeLabel, EvidenceLink, GraphRecord, LogPayload, NodeKind, SpanCode},
     query::{
         BLAST_RADIUS_TEST_DEPTH, IMPACT_INBOUND_LABELS, IMPACT_INBOUND_WALK_LABELS,
         IMPACT_OUTBOUND_LABELS, import_match_name, import_names_any,
@@ -256,6 +257,20 @@ impl EmbeddedAletheiaSink {
         Ok(Reach(Some(walk.picked)))
     }
 
+    /// The two fields of a stored node that name code: its evidence links and
+    /// its log payload. The rest of the record is not decoded.
+    fn links_and_log(
+        &self,
+        id: &str,
+        node: NodeId,
+    ) -> AdapterResult<(Option<Vec<EvidenceLink>>, Option<LogPayload>)> {
+        let node = self
+            .view_node(node)
+            .map_err(|error| read_back_error(id, error.to_string()))?;
+        let links = json_property(id, &node, "evidence_links_json")?;
+        Ok((links, json_property(id, &node, "log_json")?))
+    }
+
     /// How many records the store has taken: two reads with the same count
     /// read the same store.
     #[must_use]
@@ -276,6 +291,23 @@ impl EmbeddedAletheiaSink {
     }
 }
 
+/// The value of a property that holds JSON text; `None` without the property.
+fn json_property<T: DeserializeOwned>(
+    id: &str,
+    node: &Node,
+    key: &str,
+) -> AdapterResult<Option<T>> {
+    let Some(value) = node.get_property(key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| read_back_error(id, format!("embedded property {key} is not a string")))?;
+    serde_json::from_str(text)
+        .map(Some)
+        .map_err(|error| read_back_error(id, format!("{key} invalid: {error}")))
+}
+
 /// The code locations that span signatures name.
 #[derive(Default)]
 struct SpanCodes {
@@ -284,8 +316,8 @@ struct SpanCodes {
 }
 
 impl SpanCodes {
-    fn add(&mut self, record: &GraphRecord) {
-        let Some(LogPayload::SpanSignature(span)) = record.log_payload() else {
+    fn add(&mut self, log: Option<&LogPayload>) {
+        let Some(LogPayload::SpanSignature(span)) = log else {
             return;
         };
         match &span.code {
@@ -669,17 +701,15 @@ impl Walk<'_> {
                 if !self.sink.is_known_node(&id, node)? {
                     continue;
                 }
-                let record = self.sink.read_node_record(&id, node)?;
-                if let GraphRecord::Node { evidence_links, .. } = &record {
-                    for link in evidence_links.iter().flatten() {
-                        if let Some(target) = &link.target_record_id
-                            && target.starts_with(CODE_PREFIX)
-                        {
-                            self.pick(target)?;
-                        }
+                let (links, log) = self.sink.links_and_log(&id, node)?;
+                for link in links.iter().flatten() {
+                    if let Some(target) = &link.target_record_id
+                        && target.starts_with(CODE_PREFIX)
+                    {
+                        self.pick(target)?;
                     }
                 }
-                span_code.add(&record);
+                span_code.add(log.as_ref());
             }
             for direction in [Direction::In, Direction::Out] {
                 for hop in self.every_hop(&id, direction)? {
@@ -699,7 +729,7 @@ impl Walk<'_> {
                     continue;
                 };
                 if kind == NodeKind::SpanSignature && self.sink.is_known_node(&id, node)? {
-                    span_code.add(&self.sink.read_node_record(&id, node)?);
+                    span_code.add(self.sink.links_and_log(&id, node)?.1.as_ref());
                 }
                 self.picked.nodes.insert(id);
             }
