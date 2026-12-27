@@ -82,7 +82,7 @@ fn refused(message: impl std::fmt::Display) -> AdapterError {
 }
 
 fn engine(error: impl std::fmt::Display) -> AdapterError {
-    super::classify_store_error("embedded-store", error.to_string())
+    super::store_error("embedded-store", error.to_string())
 }
 
 /// What a replayed record is to the version layout.

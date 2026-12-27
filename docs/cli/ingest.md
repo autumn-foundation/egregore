@@ -121,7 +121,7 @@ The summary adds up the counts of every request.
 
 An embedded ingest without `--embed` no longer reads the whole graph into
 memory before writing. A first streaming pass validates every line (the same
-parse errors and line numbers as before) and runs the capacity preflight; the
+parse errors and line numbers as before); the
 records then go to the store in 20,000-record chunks, read from the file in
 three filtered passes (nodes, then edges, then tombstones) so the write order
 is exactly the whole-batch order. The ingest's own working set is one chunk
@@ -362,86 +362,19 @@ Out of scope: incremental refresh from working-tree *edits* (issue #98) and
 daemon request-level idempotency keys (already in `src/daemon.rs`) are
 separate mechanisms with their own contracts.
 
-## Capacity preflight and fatal capacity classification (issue #439)
+## No cap on graph size (issue #439)
 
-`AletheiaDB` bounds its **process-global string interner** — a DoS-protection
-limit on a monotonic/append-only structure. At write time only node/edge labels
-and property *keys* are interned, so tens of thousands of records write without
-complaint. At index-**persist** time the serializer interns every per-record
-property *value* string (record id, path, name, summary, signature, doc,
-boxed-payload JSON, ...). The interner, not the record count, is therefore the
-binding limit on how large a graph one embedded store can hold.
+Egregore sets no limit on how many strings a store holds, and `eg ingest`
+refuses no graph for its size. The engine stores each distinct property value
+once, under a 32-bit ID, so the ID space (about 4.3 billion strings) and the
+memory of the machine are the bounds. A string costs roughly 100 bytes of
+resident memory.
 
-Since the `AletheiaDB` 0.2.0 upgrade the cap is **10 000 000** entries. Egregore
-sets it **explicitly** on every embedded store open via
-`PersistenceConfig.max_interned_strings`, from the same
-`adapters::preflight::MAX_INTERNED_STRINGS` constant that bounds the preflight
-estimate below — so the number Egregore refuses at and the number the store
-enforces are the same by construction, and an upstream default change cannot
-silently desync them. (Since 0.6.0 upstream has no default cap, so this bound is
-Egregore's own.) The interner is process-global and read once at open, so
-this is a per-**process** budget shared by every store the process opens, not a
-per-store one. Roughly 100 bytes of resident memory per interned string (~1 GB
-at the cap).
-
-**What this changed.** On `AletheiaDB` 0.1.1 the cap was a hardcoded
-`MAX_STRING_COUNT` of **100 000**, overridable only by an environment variable,
-and an overflow made the store's background persistence thread hot-loop on
-`CapacityExceeded` forever — the observed "ingest hangs" symptom, and the reason
-a pre-open refusal was the only safe defense. 0.2.0 raised the cap 100× *and*
-removed that retry loop. Graphs in the 100 000–10 000 000 band that 0.1.1
-refused outright now ingest normally, with no `--force`.
-
-### Preflight refusal
-
-The preflight is retained, but it is no longer load-bearing against a hang: it
-is now an early, well-diagnosed refusal in place of a long write that would fail
-at persist time.
-
-For `--adapter embedded`, before the store is opened, `eg ingest` estimates the
-distinct value strings the graph would intern and **refuses fast** when that
-estimate reaches the cap — so a doomed writer is never spawned. The estimate is
-a deterministic count over the graph's string-bearing property values plus one
-per-record store-side sequence string; integer properties (spans,
-`schema_version`) are not counted because they are never interned as strings.
-
-On refusal, `eg ingest` prints a machine-readable envelope on stdout, a
-one-line human summary on stderr, and exits with code **2**:
-
-```json
-{"ok":false,"error":{"code":"ingest_capacity_exceeded","estimated_distinct_strings":12345678,"limit":10000000,"record_count":4100000,"message":"...","workaround":"...","data_dir":".egregore"}}
-```
-
-### Runtime refusal (fatal backstop)
-
-If a capacity overflow instead surfaces during the write or the synchronous
-`persist_indexes` (for example against a store that was already partway to the
-cap before this ingest), that error is classified as the fatal
-`CapacityExceeded` class — never a generic per-record failure — and the same
-envelope is printed with `records_written` (how far the ingest got) in place of
-`estimated_distinct_strings`, again exiting with code **2**.
-
-### `--force`
-
-`--force` bypasses the **preflight estimate** only. It does not make a real
-capacity overflow non-fatal: a genuine interner overflow during write/persist
-still classifies as fatal and exits 2 even under `--force`. Use `--force` for
-the rare false refusal (see the pre-existing-store gap below).
-
-### Known gap: pre-existing store contents
-
-The preflight is a **graph-only** estimate. It does not account for strings
-already interned in a store this graph is being appended to, so a store already
-near the cap can still overflow on a graph the preflight passes. That gap is on
-the safe side — the preflight refuses eagerly on what it can see, the runtime
-`CapacityExceeded` classification is the backstop for the pre-existing-store
-case, and `--force` is the escape hatch for a false refusal.
-
-### Workarounds
-
-- Split the graph into smaller per-crate / per-subsystem ingests.
-- Query the JSONL directly with the `--graph` query path, which needs no
-  embedded store at all.
+Earlier builds capped a store at 10 000 000 strings, about three million
+records, and refused a larger graph with exit code 2 and the code
+`ingest_capacity_exceeded`. That refusal, its exit code, and the `--force` flag
+that skipped it are gone. `AletheiaDB` 0.6.0 dropped its own cap for the same
+reason: a store that reached it stopped saving its indexes.
 
 ## Dangling cross-domain evidence citations (issue #241)
 
@@ -523,4 +456,3 @@ same observation therefore stores the same graph whether it went through
 | 0 | Every record ingested (and, for `embedded`, indexes persisted). |
 | 1 | A generic per-record ingest failure (surfaced through `anyhow`). |
 | 1 | `history_versions_refused`: the versioned layout does not take this history. |
-| 2 | Fatal capacity refusal — the preflight estimate reached, or a real write/persist overflow hit, the configured `AletheiaDB` string-interner cap of 10 000 000 (issue #439). |

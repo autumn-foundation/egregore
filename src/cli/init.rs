@@ -23,8 +23,7 @@
 //!   non-corrupt state (whatever the completed stages wrote, exactly as the
 //!   manual sequence would leave it).
 //! - `2` ([`INIT_REFUSED_EXIT_CODE`]) — refused before writing anything (the
-//!   capacity preflight or the embedding-index identity conflict). The store is
-//!   untouched.
+//!   embedding-index identity conflict). The store is untouched.
 //!
 //! History replay reads Git objects read-only — the `scan-history` lane's
 //! contract, preserved here — so the working tree and Git state are never
@@ -39,9 +38,8 @@ use super::*;
 /// printing the bootstrap report; `0` means the store was (re)built.
 pub(crate) const INIT_ALREADY_CURRENT_EXIT_CODE: i32 = 3;
 
-/// Exit code for refusing to write anything: the capacity preflight or the
-/// embedding-index identity conflict fired before any record was persisted, so
-/// the store is untouched.
+/// Exit code for refusing to write anything: the embedding-index identity
+/// conflict fired before any record was persisted, so the store is untouched.
 pub(crate) const INIT_REFUSED_EXIT_CODE: i32 = 2;
 
 /// Resolved inputs for [`init_cmd`].
@@ -1294,7 +1292,7 @@ fn read_existing_store(
 
 /// Ingests one JSONL graph into the embedded store, mirroring
 /// `eg ingest <graph> --adapter embedded --data-dir <dir> [--embed]` exactly:
-/// capacity preflight, embedding generation, the issue #104 identity-conflict
+/// embedding generation, the issue #104 identity-conflict
 /// refusal, the identity record, quarantine policy, persist.
 ///
 /// A generation failure does not fail the batch: per issue #229 the bootstrap
@@ -1339,19 +1337,6 @@ fn ingest_graph_batch(
     #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
     let mut records = records_from_jsonl(&jsonl).context("failed to parse graph JSONL")?;
 
-    // Capacity preflight (issue #439): refuse fast BEFORE opening the store,
-    // exactly like `eg ingest`. Nothing has been written at this point.
-    if let Err(refusal) = check_ingest_capacity(&records, false) {
-        refuse_init(
-            data_dir,
-            INGEST_CAPACITY_EXCEEDED_CODE,
-            &format!(
-                "ingest would overflow AletheiaDB's process-global string-interner cap of {} entries",
-                refusal.limit,
-            ),
-        );
-    }
-
     #[cfg(feature = "embeddings")]
     let mut sink = match embed_plan {
         EmbedPlan::Attempt { model } => match generate_embeddings(&records, model) {
@@ -1364,8 +1349,7 @@ fn ingest_graph_batch(
                 // see version, dimension, or weight-hash drift under a reused
                 // model name, so the full identity gate runs here against the
                 // just-loaded model. A conflict is a pre-write refusal
-                // (exit 2), like the capacity preflight above — never a
-                // stage failure. (Mirrors the condition in
+                // (exit 2), never a stage failure. (Mirrors the condition in
                 // `refuse_conflicting_index_identity`, whose ingest-style
                 // envelope init does not print: init reports refusals through
                 // its own envelope.)
@@ -1425,8 +1409,8 @@ fn ingest_graph_batch(
 }
 
 /// The chunked form of [`ingest_graph_batch`] for a batch that embeds
-/// nothing: one streaming pass validates the file and runs the capacity
-/// preflight before the store opens, then the records go to the store in
+/// nothing: one streaming pass validates the file before the store opens, then
+/// the records go to the store in
 /// [`crate::adapters::chunked::DEFAULT_INGEST_CHUNK_RECORDS`]-record chunks.
 /// Returns `None`, having written nothing, when the graph is not eligible
 /// (see [`crate::adapters::chunked`]); the caller then ingests it whole.
@@ -1443,16 +1427,6 @@ fn ingest_graph_batch_chunked(
     if scan.eligibility != ChunkedEligibility::Eligible {
         return Ok(None);
     }
-    if let Err(refusal) = crate::adapters::preflight::check_intern_estimate(scan.estimate, false) {
-        refuse_init(
-            data_dir,
-            INGEST_CAPACITY_EXCEEDED_CODE,
-            &format!(
-                "ingest would overflow AletheiaDB's process-global string-interner cap of {} entries",
-                refusal.limit,
-            ),
-        );
-    }
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .map_err(|error| embedded_write_open_error(data_dir, error))?;
     sink.place_history_if(history_versions, graph)?;
@@ -1462,37 +1436,19 @@ fn ingest_graph_batch_chunked(
         &mut sink,
         DanglingCitationPolicy::Quarantine,
         DEFAULT_INGEST_CHUNK_RECORDS,
-        &report_hit_interner_cap,
     )
     .map_err(chunked_ingest_error)?;
     finish_batch_ingest(&report, &sink, data_dir).map(Some)
 }
 
-/// Refuses on an interner overflow, fails on any other write failure, and
-/// persists the store: the tail shared by the whole-batch and chunked paths.
+/// Fails on any write failure, and persists the store: the tail shared by the
+/// whole-batch and chunked paths.
 #[cfg(feature = "embedded-aletheiadb")]
 fn finish_batch_ingest(
     report: &crate::adapters::IngestReport,
     sink: &EmbeddedAletheiaSink,
     data_dir: &Path,
 ) -> Result<BatchIngestOutcome> {
-    // A capacity overflow surfaced as a per-record write failure is fatal
-    // (never a generic failure): a partial store whose interner is at the cap
-    // cannot be persisted — same rule as `eg ingest`.
-    if let Some(failure) = report
-        .failures
-        .iter()
-        .find(|failure| crate::adapters::is_string_interner_capacity_error(&failure.message))
-    {
-        refuse_init(
-            data_dir,
-            INGEST_CAPACITY_EXCEEDED_CODE,
-            &format!(
-                "AletheiaDB reached its string-interner cap during write: {}",
-                failure.message
-            ),
-        );
-    }
     if !report.is_success() {
         for failure in &report.failures {
             eprintln!("{}: {}", failure.record_id, failure.message);

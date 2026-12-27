@@ -27,9 +27,10 @@ What 0.6.0 changes for Egregore:
   stores many distinct strings, so its stores reach that size at about one
   million records. The load has no size limit now, and a store that was locked
   out opens without a repair.
-- **The string cap of 10 000 000 is Egregore's own now.** Upstream removed its
-  default. Egregore keeps the bound, and the ingest preflight still refuses at
-  it (see [ingest](ingest.md#capacity-preflight-and-fatal-capacity-classification-issue-439)).
+- **There is no string cap.** A store that reached the cap of 10 000 000
+  strings stopped saving its indexes. Upstream removed its default cap, and
+  Egregore sets none, so `eg ingest` refuses no graph for its size and has no
+  `--force` flag any more (see [ingest](ingest.md#no-cap-on-graph-size-issue-439)).
 - **A reopened store takes less memory.** The current state and the newest
   version of a record share one property map again after a restart, and property
   maps are more compact.
@@ -230,8 +231,7 @@ configurable and Egregore sets it explicitly to **10 000 000**. Graphs that
 0.1.1 refused to ingest outright now ingest normally. 0.2.0 also removed the
 background-persistence retry loop that turned an overflow into a hang.
 
-Full contract — the preflight estimate, `--force`, and the exit-2 capacity
-class — is in [`ingest.md`](ingest.md#capacity-preflight-and-fatal-capacity-classification-issue-439).
+The cap is gone since the 0.6.0 upgrade (above).
 
 ### Vector indexes now fail quietly — and Egregore makes that loud again
 

@@ -1,85 +1,5 @@
 use super::*;
 
-/// Fatal-refusal exit code for an ingest that would (or did) overflow the
-/// configured `AletheiaDB` string-interner cap (issue #439).
-///
-/// `eg ingest` otherwise uses only 0 (every record ingested) and 1 (a generic
-/// per-record failure, surfaced via `anyhow` through `main`). 2 has no prior
-/// ingest meaning, so it is reserved here for the distinct "capacity exceeded"
-/// fatal class — both the preflight refusal and a real write/persist overflow.
-/// Documented in `docs/cli/ingest.md`.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) const INGEST_CAPACITY_EXIT_CODE: i32 = 2;
-
-/// Stable machine code carried by every ingest capacity-overflow refusal.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) const INGEST_CAPACITY_EXCEEDED_CODE: &str = "ingest_capacity_exceeded";
-
-/// Human-readable + machine-readable text shared by the preflight and runtime
-/// capacity refusals: names the upstream cap and the workarounds.
-#[cfg(feature = "embedded-aletheiadb")]
-const INGEST_CAPACITY_MESSAGE: &str = "ingest would overflow AletheiaDB's process-global string-interner cap of \
-     10000000 entries (the cap Egregore configures on every embedded store via \
-     PersistenceConfig.max_interned_strings); the interner is process-global and \
-     read once at open, so the budget is shared by every store this process \
-     opens";
-
-#[cfg(feature = "embedded-aletheiadb")]
-const INGEST_CAPACITY_WORKAROUND: &str = "split the graph into smaller per-crate / per-subsystem ingests, or query \
-     the JSONL directly with the `--graph` query path (which needs no embedded \
-     store)";
-
-/// Prints the machine-readable capacity envelope on stdout, a one-line human
-/// summary on stderr, and exits with [`INGEST_CAPACITY_EXIT_CODE`].
-///
-/// The preflight case (before the store is opened) carries
-/// `estimated_distinct_strings`; the runtime case (a real write/persist
-/// overflow) carries `records_written`. Both share the stable `code`, `limit`,
-/// `record_count`, `message`, and `workaround` fields.
-#[cfg(feature = "embedded-aletheiadb")]
-fn refuse_ingest_capacity(
-    data_dir: &Path,
-    record_count: usize,
-    estimated_distinct_strings: Option<u64>,
-    records_written: Option<usize>,
-    detail: Option<&str>,
-) -> ! {
-    let mut error = serde_json::json!({
-        "code": INGEST_CAPACITY_EXCEEDED_CODE,
-        "limit": MAX_INTERNED_STRINGS,
-        "record_count": record_count,
-        "message": INGEST_CAPACITY_MESSAGE,
-        "workaround": INGEST_CAPACITY_WORKAROUND,
-        "data_dir": data_dir.display().to_string(),
-    });
-    let map = error
-        .as_object_mut()
-        .expect("capacity error envelope is a JSON object");
-    if let Some(estimate) = estimated_distinct_strings {
-        map.insert("estimated_distinct_strings".to_owned(), estimate.into());
-    }
-    if let Some(written) = records_written {
-        map.insert("records_written".to_owned(), written.into());
-    }
-    if let Some(detail) = detail {
-        map.insert("detail".to_owned(), detail.into());
-    }
-    let envelope = serde_json::json!({ "ok": false, "error": error });
-    println!("{envelope}");
-    match estimated_distinct_strings {
-        Some(estimate) => eprintln!(
-            "ingest refused: estimated {estimate} distinct interned strings \
-             meets AletheiaDB's {MAX_INTERNED_STRINGS} cap; {INGEST_CAPACITY_WORKAROUND} \
-             (or re-run with --force to bypass the estimate)"
-        ),
-        None => eprintln!(
-            "ingest aborted: AletheiaDB reached its {MAX_INTERNED_STRINGS} \
-             string-interner cap during write/persist; {INGEST_CAPACITY_WORKAROUND}"
-        ),
-    }
-    std::process::exit(INGEST_CAPACITY_EXIT_CODE);
-}
-
 /// Maps an embedded open failure on the ingest write path into a CLI error.
 ///
 /// A write-lease contention refusal (issue #200) additionally prints the
@@ -154,16 +74,6 @@ pub(crate) fn chunked_ingest_error(
     }
 }
 
-/// True when a chunk's report carries an interner-overflow failure: every
-/// later write would fail the same way, and the caller refuses the ingest.
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-pub(crate) fn report_hit_interner_cap(report: &crate::adapters::IngestReport) -> bool {
-    report
-        .failures
-        .iter()
-        .any(|failure| crate::adapters::is_string_interner_capacity_error(&failure.message))
-}
-
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -178,7 +88,6 @@ pub(crate) fn ingest(
     idempotency_key: Option<&str>,
     #[cfg(feature = "embeddings")] embed: bool,
     #[cfg(feature = "embeddings")] embed_model: Option<String>,
-    #[cfg(feature = "embedded-aletheiadb")] force: bool,
     // Bulk (batched-transaction) write path for the embedded sink
     // (`--no-bulk` / `--bulk-batch-size`).
     #[cfg(feature = "embedded-aletheiadb")] no_bulk: bool,
@@ -251,7 +160,6 @@ pub(crate) fn ingest(
             && let Some(report) = ingest_embedded_chunked(
                 graph,
                 &data_dir,
-                force,
                 (no_bulk, bulk_batch_size),
                 history_versions,
                 enable_encryption_key_source.as_ref(),
@@ -291,23 +199,6 @@ pub(crate) fn ingest(
         }
         #[cfg(feature = "embedded-aletheiadb")]
         IngestAdapter::Embedded => {
-            // Capacity preflight (issue #439): refuse fast BEFORE opening the
-            // store when a graph is estimated to overflow the configured
-            // string-interner cap, rather than writing for a long time and
-            // failing at persist. On AletheiaDB 0.1.1 this was the only safe
-            // defense — an overflow made the background persistence thread
-            // hot-loop forever. 0.2.0 raised the cap 100x AND removed that retry
-            // loop, so this is now an early, better-diagnosed refusal rather
-            // than hang avoidance. Skipped under `--force`; a real overflow
-            // during write/persist is still fatal below.
-            if let Err(refusal) = check_ingest_capacity(&records, force) {
-                let PreflightRefusal {
-                    estimate,
-                    record_count,
-                    ..
-                } = refusal;
-                refuse_ingest_capacity(&data_dir, record_count, Some(estimate), None, None);
-            }
             #[cfg(feature = "embeddings")]
             let mut sink = if embed {
                 // Resolve the embedding model (issue #261): `--embed-model` >
@@ -353,41 +244,12 @@ pub(crate) fn ingest(
                 sink.enable_store_encryption(key_source)
                     .map_err(|error| embedded_write_open_error(&data_dir, error))?;
             }
-            place_history(&mut sink, history_versions, graph, &data_dir, records.len())?;
+            place_history(&mut sink, history_versions, graph)?;
             let report = ingest_records_with_policy(&records, &mut sink, dangling_citation_policy);
-            // A capacity overflow surfaced as a per-record write failure is
-            // fatal (never a generic exit-1 failure): a partial store whose
-            // interner is at the cap cannot be persisted.
-            if let Some(failure) = report.failures.iter().find(|failure| {
-                crate::adapters::is_string_interner_capacity_error(&failure.message)
-            }) {
-                refuse_ingest_capacity(
-                    &data_dir,
-                    records.len(),
-                    None,
-                    Some(report.succeeded),
-                    Some(&failure.message),
-                );
-            }
             if report.is_success() {
-                match sink.persist_indexes() {
-                    Ok(()) => {}
-                    Err(AdapterError::CapacityExceeded { detail, .. }) => {
-                        refuse_ingest_capacity(
-                            &data_dir,
-                            records.len(),
-                            None,
-                            Some(report.succeeded),
-                            Some(&detail),
-                        );
-                    }
-                    Err(error) => {
-                        return Err(anyhow::Error::new(error).context(format!(
-                            "failed to persist embedded store {}",
-                            data_dir.display()
-                        )));
-                    }
-                }
+                sink.persist_indexes().with_context(|| {
+                    format!("failed to persist embedded store {}", data_dir.display())
+                })?;
             }
             report
         }
@@ -569,21 +431,12 @@ fn finish_daemon_ingest(
 /// Writes the graph's code history as versions when `--history-versions` asks
 /// for it or the store has that layout (ADR 0025), and says what it wrote.
 #[cfg(feature = "embedded-aletheiadb")]
-fn place_history(
-    sink: &mut EmbeddedAletheiaSink,
-    asked: bool,
-    graph: &Path,
-    data_dir: &Path,
-    record_count: usize,
-) -> Result<()> {
+fn place_history(sink: &mut EmbeddedAletheiaSink, asked: bool, graph: &Path) -> Result<()> {
     match sink.place_history_if(asked, graph) {
         Ok(None) => {}
         Ok(Some(placed)) => {
             println!("history_commits: {}", placed.commits);
             println!("history_versions: {}", placed.versions);
-        }
-        Err(AdapterError::CapacityExceeded { detail, .. }) => {
-            refuse_ingest_capacity(data_dir, record_count, None, None, Some(&detail));
         }
         Err(error) => return Err(anyhow::Error::new(error)),
     }
@@ -593,7 +446,7 @@ fn place_history(
 /// The chunked form of the embedded, non-embedding `eg ingest` (issue #519).
 ///
 /// One streaming pass validates every line (same parse errors as the
-/// whole-batch path) and runs the capacity preflight before the store opens;
+/// whole-batch path) before the store opens;
 /// then the records go to the store in
 /// [`crate::adapters::chunked::DEFAULT_INGEST_CHUNK_RECORDS`]-record chunks
 /// with the same bulk, encryption, and citation-policy settings. Returns
@@ -603,7 +456,6 @@ fn place_history(
 fn ingest_embedded_chunked(
     graph: &Path,
     data_dir: &Path,
-    force: bool,
     (no_bulk, bulk_batch_size): (bool, usize),
     history_versions: bool,
     enable_encryption_key_source: Option<&::aletheiadb::encryption::KeyProviderConfig>,
@@ -616,11 +468,6 @@ fn ingest_embedded_chunked(
     if scan.eligibility != ChunkedEligibility::Eligible {
         return Ok(None);
     }
-    let record_count = scan.estimate.record_count;
-    // Capacity preflight (issue #439), as on the whole-batch path.
-    if let Err(refusal) = crate::adapters::preflight::check_intern_estimate(scan.estimate, force) {
-        refuse_ingest_capacity(data_dir, record_count, Some(refusal.estimate), None, None);
-    }
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .map_err(|error| embedded_write_open_error(data_dir, error))?;
     sink.set_bulk_writes(!no_bulk, bulk_batch_size);
@@ -628,48 +475,18 @@ fn ingest_embedded_chunked(
         sink.enable_store_encryption(key_source)
             .map_err(|error| embedded_write_open_error(data_dir, error))?;
     }
-    place_history(&mut sink, history_versions, graph, data_dir, record_count)?;
+    place_history(&mut sink, history_versions, graph)?;
     let report = ingest_jsonl_chunked(
         graph,
         scan.phases,
         &mut sink,
         dangling_citation_policy,
         DEFAULT_INGEST_CHUNK_RECORDS,
-        &report_hit_interner_cap,
     )
     .map_err(chunked_ingest_error)?;
-    if let Some(failure) = report
-        .failures
-        .iter()
-        .find(|failure| crate::adapters::is_string_interner_capacity_error(&failure.message))
-    {
-        refuse_ingest_capacity(
-            data_dir,
-            record_count,
-            None,
-            Some(report.succeeded),
-            Some(&failure.message),
-        );
-    }
     if report.is_success() {
-        match sink.persist_indexes() {
-            Ok(()) => {}
-            Err(AdapterError::CapacityExceeded { detail, .. }) => {
-                refuse_ingest_capacity(
-                    data_dir,
-                    record_count,
-                    None,
-                    Some(report.succeeded),
-                    Some(&detail),
-                );
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context(format!(
-                    "failed to persist embedded store {}",
-                    data_dir.display()
-                )));
-            }
-        }
+        sink.persist_indexes()
+            .with_context(|| format!("failed to persist embedded store {}", data_dir.display()))?;
     }
     Ok(Some(report))
 }

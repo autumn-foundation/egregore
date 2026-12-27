@@ -592,12 +592,6 @@ fn ingest_history_delta(delta: &Path, data_dir: &Path) -> Result<usize> {
         ChunkedEligibility, DEFAULT_INGEST_CHUNK_RECORDS, ingest_jsonl_chunked, scan_jsonl,
     };
     let scan = scan_jsonl(delta).map_err(|error| anyhow::anyhow!("{error}"))?;
-    if let Err(refusal) = crate::adapters::preflight::check_intern_estimate(scan.estimate, false) {
-        anyhow::bail!(
-            "ingest_capacity_exceeded: the history delta would overflow AletheiaDB's string-interner cap of {} entries",
-            refusal.limit
-        );
-    }
     let mut sink = EmbeddedAletheiaSink::open(data_dir)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
     sink.place_history_if(false, delta)
@@ -609,7 +603,6 @@ fn ingest_history_delta(delta: &Path, data_dir: &Path) -> Result<usize> {
             &mut sink,
             crate::adapters::DanglingCitationPolicy::Quarantine,
             DEFAULT_INGEST_CHUNK_RECORDS,
-            &super::ingest::report_hit_interner_cap,
         )
         .map_err(|error| anyhow::anyhow!("{error}"))?
     } else {

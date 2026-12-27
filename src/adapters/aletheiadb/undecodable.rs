@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::{
     AdapterError, AdapterResult, EmbeddedAletheiaSink, IndexesOnClose, acquire_write_lease,
-    classify_store_error, copy_store_for_read, read_back_error, temporal_read_key_from_properties,
+    copy_store_for_read, read_back_error, store_error, temporal_read_key_from_properties,
 };
 use crate::{daemon::IngestDomain, schema_constraints::TOMBSTONE_LABEL};
 
@@ -480,7 +480,7 @@ impl EmbeddedAletheiaSink {
                 Ok(())
             })
             .map_err(|error: ::aletheiadb::core::Error| {
-                classify_store_error("embedded-store", error.to_string())
+                store_error("embedded-store", error.to_string())
             })
     }
 }

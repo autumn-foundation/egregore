@@ -26,9 +26,7 @@
 ///
 /// Nothing crate-private is needed to make them work: the store is opened
 /// through `aletheiadb`'s own public `config::durable_config_for_data_dir`, the
-/// same call `EmbeddedAletheiaSink::open` uses, with Egregore's public
-/// `MAX_INTERNED_STRINGS` pinned so the interner budget matches the adapter's
-/// (issue #439) rather than silently inheriting upstream's default.
+/// same call `EmbeddedAletheiaSink::open` uses.
 ///
 /// Unlike the adapter's own open path these take NO write lease, which is
 /// correct here: the fixtures run between CLI subprocess invocations, never
@@ -38,13 +36,9 @@
 mod fixtures {
     use std::path::Path;
 
-    use aletheia_egregore::adapters::preflight::MAX_INTERNED_STRINGS;
-
     /// Opens the store the way the embedded adapter does, minus the lease.
     fn open(data_dir: &Path) -> Result<aletheiadb::AletheiaDB, String> {
-        let mut config = aletheiadb::config::durable_config_for_data_dir(data_dir);
-        config.persistence.max_interned_strings =
-            usize::try_from(MAX_INTERNED_STRINGS).unwrap_or(usize::MAX);
+        let config = aletheiadb::config::durable_config_for_data_dir(data_dir);
         aletheiadb::AletheiaDB::with_unified_config(config).map_err(|error| error.to_string())
     }
 

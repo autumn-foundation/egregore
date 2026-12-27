@@ -3290,17 +3290,10 @@ are all unaffected, and a graph exported before the upgrade re-ingests byte-iden
 it. Two operator-visible effects:
 
 - **String-interner headroom, 100k → 10M (issue #439).** 0.1.1 hardcoded a process-global
-  interner cap of `100_000`; 0.2.0 makes it `PersistenceConfig.max_interned_strings` and the
-  embedded adapter now sets it EXPLICITLY at every open from
-  `adapters::preflight::MAX_INTERNED_STRINGS` — the SAME constant that bounds the ingest
-  preflight estimate, so "what Egregore refuses at" and "what the store enforces" are one
-  number by construction and an upstream default change cannot silently desync them. The cap
-  is per-PROCESS (read once at open, shared by every store the process opens), not per-store.
-  0.2.0 also removed the background-persist retry loop that turned an overflow into the
-  observed "ingest hangs" symptom, so the preflight is no longer load-bearing against a hang —
-  it is RETAINED as an early, well-diagnosed refusal in place of a long write that would fail
-  at persist time. Graphs in the 100k–10M band that 0.1.1 refused outright now ingest with no
-  `--force`. Exit code 2 and the `ingest_capacity_exceeded` envelope are unchanged.
+  interner cap of `100_000`, and an overflow made its background persist retry forever, the
+  observed "ingest hangs" symptom. 0.2.0 raised the cap and removed the retry loop. Since the
+  0.6.0 upgrade there is no cap at all: Egregore refuses no graph for its size. See
+  `docs/cli/ingest.md`.
 - **Pre-v13 WAL-tail refusal.** 0.2.0 REFUSES to open a data dir holding an unreplayed
   pre-v13 write-ahead-log tail — reachable only when a 0.1.x-linked `eg` was hard-killed
   before draining. This is fail-closed, not corruption (0.1.x wrote WAL labels as

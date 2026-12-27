@@ -801,15 +801,6 @@ impl EmbeddedAletheiaSink {
         let resolved = crate::encrypted_store::resolve_encryption_config(data_dir)
             .map_err(|error| error.to_adapter_error())?;
         config.encryption = resolved.config;
-        // Pin the string-interner cap to Egregore's own constant rather than
-        // inheriting AletheiaDB's default (issue #439). `MAX_INTERNED_STRINGS`
-        // also bounds the ingest preflight estimate, so configuring the store
-        // from the same constant makes "what we refuse" and "what the store
-        // actually enforces" the same number by construction — an upstream
-        // default change can no longer silently desync them. The interner is
-        // process-global and read once at open, so this is a per-process budget.
-        config.persistence.max_interned_strings =
-            usize::try_from(super::preflight::MAX_INTERNED_STRINGS).unwrap_or(usize::MAX);
         string_table::pin_string_ids(&config);
         let db = ::aletheiadb::AletheiaDB::with_unified_config(config).map_err(|error| {
             // Issue #54: the key material loaded (checked pre-open), so a
@@ -1247,7 +1238,7 @@ impl EmbeddedAletheiaSink {
     pub fn persist_indexes(&self) -> AdapterResult<()> {
         self.db
             .persist_indexes()
-            .map_err(|error| classify_store_error("embedded-store", error.to_string()))?;
+            .map_err(|error| store_error("embedded-store", error.to_string()))?;
         self.saved_indexes.note(self.write_seq);
         Ok(())
     }
@@ -3787,7 +3778,7 @@ impl EmbeddedAletheiaSink {
         let node_id = self
             .db
             .create_node(prepared.label, prepared.properties)
-            .map_err(|error| classify_store_error(record.id(), error.to_string()))?;
+            .map_err(|error| store_error(record.id(), error.to_string()))?;
         self.bookkeep_node_write(record, node_id)?;
         Ok(WriteOutcome::Inserted)
     }
@@ -7512,22 +7503,11 @@ fn classify_open_error(data_dir: &Path, message: &str) -> String {
     message.to_owned()
 }
 
-/// Classifies a store write/persist error string, mapping the `AletheiaDB`
-/// string-interner capacity overflow (issue #439) to the fatal
-/// [`AdapterError::CapacityExceeded`] and everything else to
-/// [`AdapterError::Rejected`].
-fn classify_store_error(record_id: &str, message: String) -> AdapterError {
-    if crate::adapters::is_string_interner_capacity_error(&message) {
-        AdapterError::CapacityExceeded {
-            resource: "string interner".to_owned(),
-            limit: Some(crate::adapters::preflight::MAX_INTERNED_STRINGS),
-            detail: message,
-        }
-    } else {
-        AdapterError::Rejected {
-            record_id: record_id.to_owned(),
-            message,
-        }
+/// The error for a write or a persist that the store refused.
+fn store_error(record_id: &str, message: String) -> AdapterError {
+    AdapterError::Rejected {
+        record_id: record_id.to_owned(),
+        message,
     }
 }
 
@@ -8414,45 +8394,6 @@ mod tests {
             probe_persisted_vector_index(temp.path(), EMBEDDING_INDEX_PROPERTY),
             crate::embeddings::VectorIndexState::Unreadable { artifacts: vec![] }
         );
-    }
-
-    /// Issue #439: a store error carrying `AletheiaDB`'s real interner-overflow
-    /// Display maps through `classify_store_error` to the fatal
-    /// `CapacityExceeded` variant, while an unrelated error stays `Rejected`.
-    /// This exercises the exact mapping the `create_node` / `persist_indexes`
-    /// sites use, without needing a real cap-clearing ingest (millions of
-    /// distinct strings since the 0.2.0 upgrade — far too slow for CI). The
-    /// end-to-end overflow-through-a-live-store path is therefore covered only
-    /// at this boundary; see `docs/cli/ingest.md`. The sample Display below is
-    /// upstream's verbatim format; its numbers are illustrative, and the
-    /// classifier matches on the message shape, not the values.
-    #[test]
-    fn classify_store_error_maps_interner_overflow_to_capacity_exceeded() {
-        let upstream =
-            "Capacity exceeded for string interner: current=100000, limit=100000 (DoS protection)";
-        match classify_store_error("codegraph:v1:abc", upstream.to_owned()) {
-            AdapterError::CapacityExceeded {
-                resource,
-                limit,
-                detail,
-            } => {
-                assert_eq!(resource, "string interner");
-                assert_eq!(
-                    limit,
-                    Some(crate::adapters::preflight::MAX_INTERNED_STRINGS)
-                );
-                assert_eq!(detail, upstream);
-            }
-            other => panic!("expected CapacityExceeded, got {other:?}"),
-        }
-
-        match classify_store_error("codegraph:v1:abc", "node label mismatch".to_owned()) {
-            AdapterError::Rejected { record_id, message } => {
-                assert_eq!(record_id, "codegraph:v1:abc");
-                assert_eq!(message, "node label mismatch");
-            }
-            other => panic!("expected Rejected, got {other:?}"),
-        }
     }
 
     /// Issue #200 AC2: a second embedded writer is refused with the typed
@@ -11720,23 +11661,18 @@ mod tests {
         );
     }
 
-    /// `AletheiaDB` 0.2.0 upgrade: the adapter must actually APPLY
-    /// `PersistenceConfig.max_interned_strings` at open, not merely inherit the
-    /// upstream default. Asserted against the process-global interner's real
-    /// capacity, so an accidental removal of the config line fails here rather
-    /// than silently reverting the cap to whatever upstream defaults to next.
+    /// Egregore sets no string cap: a store takes as many strings as the
+    /// engine's 32-bit ID space has. A store that reached a cap stopped saving
+    /// its indexes.
     #[test]
-    fn opening_a_store_configures_the_interner_cap() {
+    fn opening_a_store_sets_no_string_cap() {
         let temp = tempfile::tempdir().expect("temp dir should be created");
-        let data_dir = temp.path().join("interner-cap-store");
+        let data_dir = temp.path().join("uncapped-store");
         let _sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
 
-        let expected = usize::try_from(crate::adapters::preflight::MAX_INTERNED_STRINGS)
-            .expect("cap fits in usize on supported targets");
         assert_eq!(
             ::aletheiadb::core::interning::GLOBAL_INTERNER.max_capacity(),
-            expected,
-            "open must configure the interner from MAX_INTERNED_STRINGS"
+            usize::try_from(u32::MAX).expect("the ID space fits in usize"),
         );
     }
 
