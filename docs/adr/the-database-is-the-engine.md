@@ -141,10 +141,11 @@ state only.
 
 Each tool runs one or a few fixed queries and formats the rows. It never loads a
 label to filter it in Rust. A test runs `EXPLAIN` on every fixed query and fails
-on a scan of a label that grows with the code. Long lists page with a cursor.
+on a scan of a label that grows with the code, unless the lane is a whole-code
+analysis (section 6). Long lists page with a cursor.
 
 Agents also get one new tool, `query`: read-only Cypher with a cursor and the
-AletheiaDB resource limits. It replaces the lanes that are only a graph lookup.
+AletheiaDB resource limits.
 A new question then needs no Egregore release.
 
 ### 5. One process owns the store
@@ -156,19 +157,23 @@ to a running `eg serve`, or open the store when none runs.
 The extractor hands over one file at a time, and one commit is one transaction.
 The scan no longer holds the whole graph: it peaked at 3.4 GB here.
 
-### 6. Egregore keeps what only it can do
+### 6. Every command stays
 
-| Stays | Goes |
-|---|---|
-| Tree-sitter extraction and call resolution | Lanes that no tool, feed or `query` call needs |
-| The schema, and what counts as a change | Lookup maps, deltas, head views, plans, read copies |
-| Redaction before any write | JSONL as a store: `--graph` reads and the sidecar index |
-| The 14 tools, the seven feeds, `query` | Evidence packs, bundles, proof capture, transcript importers |
-| Search by meaning, `blast_radius` | Protected artifacts, evaluation and audit commands |
+Mark chose on 2026-12-27 to keep the whole surface: the 101 query lanes, the
+audits, the importers, evidence packs and protected artifacts, next to the 14
+tools and seven feeds of the fleet. What goes is the machinery under them: lookup
+maps, deltas, head views, read plans, read copies and the sidecar index.
 
-The right-hand column is the part that Mark decides. The layout and the engine
-work do not depend on it, but each lane that stays must be written again as a
-query.
+- **Lookups and walks** (`deps`, `who-imports`, `task`, `lifeline`) become fixed
+  queries.
+- **Whole-code analyses** (`clones`, `cycles`, `hash-order`) must see all the
+  code. They page through it with a cursor and keep only the fields that they
+  compare. They never build a full copy of the records.
+- **`--graph` reads** load the file into an in-memory AletheiaDB store and run
+  the same query. So a lane has one implementation.
+- **Facts that only some lanes read** keep a place. The lines of an outside call
+  are a property of its edge. The `producer` block is one node per ingest, for
+  `producer-drift`.
 
 ## Invariants
 
@@ -178,8 +183,9 @@ query.
 4. An agent claim, a code fact, a check and a runtime record keep separate
    labels. A claim is never evidence for itself.
 5. No raw secret reaches the store.
-6. No tool reads a number of rows that grows with the repository, unless its
-   answer does.
+6. No tool or lane reads a number of rows that grows with the repository, unless
+   its answer does or it is on the list of whole-code analyses. A test holds the
+   list.
 
 The choice between create, update, delete and no write is a pure function of the
 stored and the new state. It gets a Verus proof of invariants 1 to 3, and
@@ -197,7 +203,7 @@ property tests against a model.
 
 ## Plan
 
-Each step is one pull request or a short series. The old path works until step 6.
+Each step is one pull request or a short series. The old path works until step 8.
 
 1. **AletheiaDB:** a public paging call in Rust. Then a release.
 2. **Store crate:** the schema, the write function with its proof, and a memory
@@ -214,7 +220,11 @@ Each step is one pull request or a short series. The old path works until step 6
    Git. Decisions, failures, observations and other records that no feed can send
    again are copied from an export. The old directory stays until Mark says that
    it can go.
-7. **Delete** the old adapter, the daemon and the lanes that go.
+7. **The other lanes and commands**, in groups: structure, history, inventory,
+   memory and project, audits and evidence. Each group has the comparison of
+   step 4. Until its group is done, a lane reads a store of the old layout, which
+   local commands can still make.
+8. **Delete** the old adapter, the daemon and the delta code.
 
 **Stop rule:** if step 4 does not keep the memory under half of today's on the
 fleet's repositories, or an answer is worse for a reason that the layout cannot
@@ -222,6 +232,10 @@ fix, stop and return to this ADR.
 
 ## Consequences
 
+- Two layouts live side by side from step 2 to step 8. This is the price of
+  keeping every lane. The fleet has its gain at step 6.
+- Egregore stays as wide as it is. The code gets smaller where it did the work of
+  the database, not where it answers a question.
 - Record IDs change. A handle that an agent saved from the old store does not
   resolve in the new one. Step 6 keeps the old ID on the copied records.
 - The state at a commit inside a merged side branch is no longer stored. The
