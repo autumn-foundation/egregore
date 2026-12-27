@@ -327,3 +327,5 @@ mod planted_write_symlink;
 mod write_error_remedy;
 // Warden: one long name in a source file never exhausts memory in eg scan.
 mod long_name_scan;
+// Warden: eg scan holds the graph it writes once, not several times over.
+mod scan_memory_peak;
