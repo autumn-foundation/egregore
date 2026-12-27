@@ -132,6 +132,61 @@ pub struct UnreferencedSymbols<'a> {
     pub diagnostics: Vec<UnreferencedDiagnostic>,
 }
 
+/// The markers of one (path, name) pair, still to be attributed.
+#[derive(Default)]
+struct MarkerGroup<'a> {
+    /// Marker records of the pair, repeated versions included. A macro marker's
+    /// ordinal counts the invocations of one name in one file, so it is always
+    /// below this.
+    ordinal_bound: u64,
+    /// Distinct marker IDs no repository has claimed yet.
+    pending: BTreeSet<&'a str>,
+}
+
+/// Maps each `(id, path, name)` extractor marker to the repository that
+/// produced it, by recomputing the IDs that repository's extractor would mint.
+///
+/// A marker missing from the result has an ID scheme this lane does not know.
+///
+/// The markers of one (path, name) pair are looked up together: every ID is
+/// hashed once per pair, not once per marker. A file with 600 `assert_eq!`
+/// markers would otherwise cost 600 x 600 hashes per repository.
+fn attribute_markers<'a, 'r>(
+    markers: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    repository_ids: &[&'r str],
+) -> BTreeMap<&'a str, &'r str> {
+    let mut groups: BTreeMap<(&str, &str), MarkerGroup<'a>> = BTreeMap::new();
+    for (id, path, name) in markers {
+        let group = groups.entry((path, name)).or_default();
+        group.ordinal_bound += 1;
+        group.pending.insert(id);
+    }
+
+    let mut attributions = BTreeMap::new();
+    for ((path, name), mut group) in groups {
+        let mut claim = |pending: &mut BTreeSet<&'a str>, minted: &str, repo: &'r str| {
+            if let Some(id) = pending.take(minted) {
+                attributions.insert(id, repo);
+            }
+        };
+        for &repo in repository_ids {
+            let minted = stable_id(&["node", "diagnostic", repo, path, "unresolved-call", name]);
+            claim(&mut group.pending, &minted, repo);
+        }
+        for ordinal in 0..group.ordinal_bound {
+            if group.pending.is_empty() {
+                break;
+            }
+            let ordinal = ordinal.to_string();
+            for &repo in repository_ids {
+                let minted = stable_id(&["node", "diagnostic", repo, path, name, &ordinal]);
+                claim(&mut group.pending, &minted, repo);
+            }
+        }
+    }
+    attributions
+}
+
 /// Selects code symbols with **no recorded inbound reference edges** as
 /// prune-triage candidates (issue #113).
 ///
@@ -285,14 +340,12 @@ pub fn unreferenced_symbols<'a>(
     let mut file_diagnostics: BTreeMap<(Option<String>, &str), BTreeSet<&str>> = BTreeMap::new();
     if !diagnostic_rows.is_empty() {
         let repository_ids = index.repository_ids();
-        // Macro-scheme disambiguators are per-(path, invocation) ordinals, so
-        // the instance count bounds the recomputation search.
-        let mut name_counts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
-        for (_, path, name, _) in &diagnostic_rows {
-            if let Some(name) = name {
-                *name_counts.entry((*path, *name)).or_default() += 1;
-            }
-        }
+        let attributions = attribute_markers(
+            diagnostic_rows
+                .iter()
+                .filter_map(|&(id, path, name, _)| name.map(|name| (id, path, name))),
+            &repository_ids,
+        );
         // Live File/Symbol owners per path: the fallback attribution rule.
         let mut path_owners: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for record in records {
@@ -317,17 +370,8 @@ pub fn unreferenced_symbols<'a>(
                     (Some((_, sa)), Some((_, sb))) if sa == sb
                 )
         };
-        for (id, path, name, _temporal) in &diagnostic_rows {
-            let attributed = name.and_then(|name| {
-                let ordinal_bound = name_counts.get(&(*path, name)).copied().unwrap_or(0);
-                repository_ids.iter().copied().find(|repo| {
-                    stable_id(&["node", "diagnostic", repo, path, "unresolved-call", name]) == *id
-                        || (0..ordinal_bound).any(|ordinal| {
-                            let ordinal = ordinal.to_string();
-                            stable_id(&["node", "diagnostic", repo, path, name, &ordinal]) == *id
-                        })
-                })
-            });
+        for (id, path, _, _) in &diagnostic_rows {
+            let attributed = attributions.get(id).copied();
             let in_scope = match (repo_scope, attributed) {
                 (None, _) => true,
                 (Some(scope), Some(repo)) => same_repo(repo, scope),
@@ -665,5 +709,98 @@ mod liveness_parity_tests {
                 .any(|d| d.code == "unresolved_call_edges_present"),
             "a superseded unresolved edge version must not raise the unresolved diagnostic"
         );
+    }
+}
+
+#[cfg(test)]
+mod marker_attribution_tests {
+    use super::*;
+
+    /// The rule `attribute_markers` answers for one marker at a time: the first
+    /// repository whose extractor would mint this ID.
+    fn attribute_one_by_one<'r>(
+        markers: &[(String, &str, &str)],
+        repository_ids: &[&'r str],
+        (id, path, name): (&str, &str, &str),
+    ) -> Option<&'r str> {
+        let ordinal_bound = markers
+            .iter()
+            .filter(|(_, p, n)| *p == path && *n == name)
+            .count();
+        repository_ids.iter().copied().find(|repo| {
+            stable_id(&["node", "diagnostic", repo, path, "unresolved-call", name]) == id
+                || (0..ordinal_bound).any(|ordinal| {
+                    let ordinal = ordinal.to_string();
+                    stable_id(&["node", "diagnostic", repo, path, name, &ordinal]) == id
+                })
+        })
+    }
+
+    fn macro_marker<'a>(
+        repo: &str,
+        path: &'a str,
+        name: &'a str,
+        ordinal: u32,
+    ) -> (String, &'a str, &'a str) {
+        let ordinal = ordinal.to_string();
+        (
+            stable_id(&["node", "diagnostic", repo, path, name, &ordinal]),
+            path,
+            name,
+        )
+    }
+
+    fn call_marker<'a>(repo: &str, path: &'a str, name: &'a str) -> (String, &'a str, &'a str) {
+        (
+            stable_id(&["node", "diagnostic", repo, path, "unresolved-call", name]),
+            path,
+            name,
+        )
+    }
+
+    #[test]
+    fn grouped_attribution_matches_one_marker_at_a_time() {
+        let repos = ["repo-a", "repo-b", "repo-c"];
+        let mut markers = Vec::new();
+        // The same path and name in two repositories, with different counts.
+        for ordinal in 0..7 {
+            markers.push(macro_marker("repo-b", "src/lib.rs", "assert!", ordinal));
+        }
+        for ordinal in 0..3 {
+            markers.push(macro_marker("repo-c", "src/lib.rs", "assert!", ordinal));
+        }
+        // Same name, other path; same path, other name.
+        markers.push(macro_marker("repo-a", "src/a.rs", "assert!", 0));
+        markers.push(macro_marker("repo-a", "src/lib.rs", "vec!", 0));
+        // Both schemes under one (path, name).
+        markers.push(call_marker("repo-a", "src/a.rs", "helper"));
+        markers.push(macro_marker("repo-b", "src/a.rs", "helper", 0));
+        // Repeated versions of one marker raise the bound, so a later ordinal
+        // whose earlier siblings are gone is still found.
+        for _ in 0..3 {
+            markers.push(macro_marker("repo-a", "src/old.rs", "panic!", 2));
+        }
+        // An ordinal at the bound, an unindexed repository and an unknown
+        // scheme stay unattributed.
+        markers.push(macro_marker("repo-a", "src/gap.rs", "panic!", 1));
+        markers.push(macro_marker("repo-z", "src/lib.rs", "assert!", 0));
+        markers.push(("codegraph:v12:other".to_owned(), "src/lib.rs", "assert!"));
+
+        let attributions = attribute_markers(
+            markers
+                .iter()
+                .map(|(id, path, name)| (id.as_str(), *path, *name)),
+            &repos,
+        );
+
+        for (id, path, name) in &markers {
+            assert_eq!(
+                attributions.get(id.as_str()).copied(),
+                attribute_one_by_one(&markers, &repos, (id, path, name)),
+                "{path} {name} {id}"
+            );
+        }
+        // 7 + 3 + 2 + 2 + 1 distinct attributed IDs; the last three are not.
+        assert_eq!(attributions.len(), 15);
     }
 }
