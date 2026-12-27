@@ -281,6 +281,55 @@ impl HistoryVersions {
         }
     }
 
+    /// How many records the history has.
+    #[cfg(feature = "embeddings")]
+    pub(super) const fn record_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// The newest commits, the latest first: those that are no parent of a
+    /// stored commit. There is one per repository, and one per head that a
+    /// rebase left behind.
+    ///
+    /// The last commit of a replay is not always one: older commits can come
+    /// later.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn newest_commits(&self) -> Vec<CommitNo> {
+        let parents: HashSet<&str> = self
+            .commits
+            .iter()
+            .flat_map(|commit| &commit.temporal.git_parent_commits)
+            .map(String::as_str)
+            .collect();
+        let mut newest: Vec<(i64, CommitNo)> = (0..)
+            .zip(&self.commits)
+            .filter(|(_, stored)| !parents.contains(&*stored.sha))
+            .map(|(commit, stored)| (stored.time, commit))
+            .collect();
+        newest.sort_unstable();
+        newest.into_iter().rev().map(|(_, commit)| commit).collect()
+    }
+
+    /// The IDs of `count` records from number `from` on.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn ids_from(&self, from: usize, count: usize) -> impl Iterator<Item = &Arc<str>> {
+        self.ids.iter().skip(from).take(count)
+    }
+
+    /// The node that says what `id` is at the first of `commits` that has it;
+    /// `None` for an edge and for a record that is at none of them.
+    #[cfg(feature = "embeddings")]
+    pub(super) fn node_at_first(&self, id: &str, commits: &[CommitNo]) -> Option<NodeId> {
+        let &record = self.numbers.get(id)?;
+        let (commit, _) = commits
+            .iter()
+            .find_map(|&commit| self.lines.at(commit, record))?;
+        match self.entity(commit, record, 0)? {
+            Entity::Node(node) => Some(node),
+            Entity::Edge(_) => None,
+        }
+    }
+
     /// The node that says what `record` is on a line that rests on `base`.
     fn node_on(&self, line: u32, base: Option<CommitNo>, record: RecordNo) -> Option<NodeId> {
         let entity = self.entities.get(&(line, record, 0)).copied().or_else(|| {

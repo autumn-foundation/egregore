@@ -293,7 +293,8 @@ Any request including `tx_as_of` or `tx_since` fields must receive a
     "ingest":        { ... },
     "index_persist": { ... }
   },
-  "store_generation": <integer>
+  "store_generation": <integer>,
+  "code_search": { "state": "ready", "symbols": <integer>, "waiting": <integer> }
 }
 ```
 
@@ -325,6 +326,8 @@ liveness-vs-operational distinction are documented for operators in
 - `write_stages` — where the time of a write goes, since this daemon started
   (issue #639). See [Write stages](#write-stages).
 
+- `code_search` — how far the vectors of a daemon with `--embed` are, as the
+  `coverage` of the `code_search` verb; `null` without the flag.
 - `store_generation` — the writes the write worker has finished since this
   daemon started. It moves after each write is visible, failed writes
   included. A reader that sees the same value twice saw no write land in
@@ -401,7 +404,8 @@ record. A client asks before it loads an embedding model: a load costs
 seconds, and on a host with an empty model cache it downloads the model. A
 store fed through `eg serve` has no vectors, so `semantic_search` on it
 always ends in `missing_semantic_index`. `eg serve`'s `search_code` tool
-asks first.
+asks first, and then sends the question to the `code_search` verb, which a
+daemon started with `--embed` answers from its own vectors.
 
 - No index: `422` with the `missing_semantic_index` error, the same error
   `semantic_search` answers for that store.

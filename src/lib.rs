@@ -23,6 +23,9 @@ pub mod citation_audit;
 pub mod claude_code;
 /// Command-line interface.
 pub mod cli;
+/// Search for code by meaning, over vectors in memory.
+#[cfg(feature = "embeddings")]
+pub mod code_search;
 /// Codex session/rollout JSONL importer (M3 agent-memory source).
 pub mod codex;
 /// Capture `cargo llvm-cov` runs as citable verification-domain

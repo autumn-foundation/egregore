@@ -734,3 +734,50 @@ fn older_commits_can_come_later() {
     let read = states(sink.read_all_records_physical().expect("read"));
     assert!(read == states(records(&all)), "the states differ");
 }
+
+/// The texts that the code vectors of a daemon are made from.
+#[cfg(feature = "embeddings")]
+fn code_texts(sink: &EmbeddedAletheiaSink) -> Vec<String> {
+    let (mut cursor, mut found) = (None, BTreeMap::new());
+    loop {
+        let (texts, next) = sink.code_texts_after(cursor.as_ref(), 3).expect("texts");
+        // A write that names a symbol again reads the same text.
+        let ids: Vec<_> = texts.iter().map(|(id, _)| Arc::clone(id)).collect();
+        assert_eq!(sink.code_texts(&ids).expect("texts"), texts);
+        for (id, text) in texts {
+            assert!(found.insert(id, text).is_none(), "each symbol comes once");
+        }
+        cursor = next;
+        if cursor.is_none() {
+            return found.into_values().flatten().collect();
+        }
+    }
+}
+
+/// The code vectors of a daemon stand for the symbols that are there now,
+/// also when the older commits came later.
+#[cfg(feature = "embeddings")]
+#[test]
+fn the_code_texts_are_those_of_the_newest_commit() {
+    let repo = branched();
+    fs::remove_file(repo.path().join("src/side.rs")).expect("removed");
+    repo.write("src/a.rs", "pub fn new() -> u32 { 3 }\npub fn more() {}\n");
+    repo.commit("drop side", "2026-05-01T00:00:00Z");
+    let all = repo.scan_all("all.jsonl");
+    let newest = repo.scan(
+        "newest.jsonl",
+        &HistoryWindow::Count { max_commits: 1 },
+        HistoryWalk::Topo,
+    );
+    for (store, graphs) in [("once", &[&all][..]), ("older later", &[&newest, &all])] {
+        let mut sink = open(&repo.file(store));
+        for graph in graphs {
+            place(&mut sink, graph);
+        }
+        let texts = code_texts(&sink);
+        let has = |part: &str| texts.iter().any(|text| text.contains(part));
+        assert!(has("fn root") && has("fn more") && has("fn b"), "{texts:?}");
+        assert!(has("u32{3}") && !has("u32{2}"), "{store}: {texts:?}");
+        assert!(!has("fn side"), "{store}, a deleted symbol: {texts:?}");
+    }
+}

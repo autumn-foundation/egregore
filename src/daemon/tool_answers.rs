@@ -402,7 +402,7 @@ fn count(args: &QueryVerbArgs<'_>, key: &str) -> Result<Option<u64>, ApiError> {
 }
 
 /// The string parameter `key`, which must not be empty.
-fn required<'a>(args: &QueryVerbArgs<'a>, key: &str) -> Result<&'a str, ApiError> {
+pub(super) fn required<'a>(args: &QueryVerbArgs<'a>, key: &str) -> Result<&'a str, ApiError> {
     optional(args, key)?
         .filter(|text| !text.is_empty())
         .ok_or_else(|| ApiError::missing_field(format!("params.{key}")))
@@ -424,7 +424,7 @@ fn answer(
 }
 
 /// An answer for another instant than the one asked would mislead.
-fn refuse_as_of(args: &QueryVerbArgs<'_>) -> Result<(), ApiError> {
+pub(super) fn refuse_as_of(args: &QueryVerbArgs<'_>) -> Result<(), ApiError> {
     if args.as_of_valid_time.is_some() || args.as_of_transaction_time.is_some() {
         return Err(ApiError::new(
             ErrorCode::NotImplemented,
@@ -436,7 +436,7 @@ fn refuse_as_of(args: &QueryVerbArgs<'_>) -> Result<(), ApiError> {
 
 /// `work` over the stored records that `question` reads, and the write count
 /// of the store that they are from.
-fn over<T>(
+pub(super) fn over<T>(
     question: Question<'_>,
     args: &QueryVerbArgs<'_>,
     state: &ServerState,
