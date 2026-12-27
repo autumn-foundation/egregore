@@ -33,9 +33,9 @@ use std::io::Write as _;
 
 use super::{
     DefinitionIndex, FileCallMaps, FileFacts, GraphRecord, apply_crate_root_remap,
-    apply_same_file_call_resolutions, call_records_from_maps, crate_root_id,
-    cross_file_construct_records, cross_file_route_records, emit_call_edge_records,
-    emit_unresolved_records, reassign_aux_helper_crate_roots, resolve_file_calls,
+    apply_same_file_call_resolutions, call_edge_records, call_records_from_maps, crate_root_id,
+    cross_file_construct_records, cross_file_route_records, emit_unresolved_records,
+    reassign_aux_helper_crate_roots, resolve_file_calls,
 };
 
 thread_local! {
@@ -284,8 +284,8 @@ impl IncrementalCallResolver {
                 counts.reused += 1;
             }
             match scope {
-                MergeScope::All => merged.merge(&state.maps),
-                MergeScope::SameFileOnly => merged.merge(&FileCallMaps {
+                MergeScope::All => merged.merge(state.maps.clone()),
+                MergeScope::SameFileOnly => merged.merge(FileCallMaps {
                     same_file: state.maps.same_file.clone(),
                     ..FileCallMaps::default()
                 }),
@@ -335,8 +335,7 @@ impl IncrementalCallResolver {
             return Vec::new();
         };
         let maps = state.maps.clone();
-        let mut records = Vec::new();
-        emit_call_edge_records(&mut records, maps.edges);
+        let mut records: Vec<_> = call_edge_records(maps.edges).collect();
         emit_unresolved_records(
             repository_id,
             &mut records,
@@ -380,7 +379,7 @@ impl IncrementalCallResolver {
         facts_by_file: &BTreeMap<String, FileFacts>,
     ) -> Vec<GraphRecord> {
         let resolved_facts = self.remapped.as_ref().unwrap_or(facts_by_file);
-        call_records_from_maps(repository_id, self.merged.clone(), resolved_facts)
+        call_records_from_maps(repository_id, self.merged.clone(), resolved_facts).collect()
     }
 
     /// Same-file resolution labeling (issue #134) for the tree last passed to

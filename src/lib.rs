@@ -508,13 +508,8 @@ pub(crate) fn scan_tree(
     // call sites against every file's definitions before sealing the graph.
     // The same walk yields the same-file statuses stamped further down.
     let (call_records, same_file_resolutions) =
-        languages::cross_file::cross_file_call_records_with_same_file(
-            &repository_id,
-            &facts_by_file,
-        );
-    for record in call_records {
-        graph.push(record.with_valid_time_inferred(transaction_time));
-    }
+        languages::cross_file::lazy_call_records_with_same_file(&repository_id, &facts_by_file);
+    graph.extend(call_records.map(|record| record.with_valid_time_inferred(transaction_time)));
     // Repo-wide cross-file trait resolution (issue #344): an out-of-line impl
     // (`impl crate::T for Foo` in a `mod m;` file) whose trait is defined in
     // another file resolves against every file's exported trait/type

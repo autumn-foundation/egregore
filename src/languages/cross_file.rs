@@ -41,7 +41,7 @@
 //! strongest status.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
@@ -2245,27 +2245,29 @@ fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>
 /// Emits the deduplicated cross-file `CALLS` edge records, attaching
 /// resolved call-site spans only to provably single-target pairs
 /// (issue #462; the #233 fabrication-guard discipline).
-fn emit_call_edge_records(
-    records: &mut Vec<GraphRecord>,
-    edges: BTreeMap<(String, String), (CallResolution, String, Vec<SourceSpan>)>,
-) {
-    for ((source, target), (resolution, summary, spans)) in edges {
-        let confidence = match resolution {
-            CallResolution::Resolved => Some("1.0".to_owned()),
-            CallResolution::Ambiguous
-            | CallResolution::Unresolved
-            | CallResolution::UnresolvedDispatch => None,
-        };
-        let mut record = GraphRecord::edge(EdgeLabel::Calls, source, target, confidence, summary)
-            .with_resolution(resolution);
-        // Only a provably single-target pair keeps its call-site spans; an
-        // ambiguous pair drops them even when a resolved site contributed
-        // (issue #462, the #233 fabrication-guard discipline).
-        if resolution == CallResolution::Resolved && !spans.is_empty() {
-            record = record.with_call_site_spans(spans);
-        }
-        records.push(record);
-    }
+fn call_edge_records(
+    edges: BTreeMap<(String, String), EdgeEntry>,
+) -> impl Iterator<Item = GraphRecord> {
+    edges
+        .into_iter()
+        .map(|((source, target), (resolution, summary, spans))| {
+            let confidence = match resolution {
+                CallResolution::Resolved => Some("1.0".to_owned()),
+                CallResolution::Ambiguous
+                | CallResolution::Unresolved
+                | CallResolution::UnresolvedDispatch => None,
+            };
+            let record = GraphRecord::edge(EdgeLabel::Calls, source, target, confidence, summary)
+                .with_resolution(resolution);
+            // Only a provably single-target pair keeps its call-site spans; an
+            // ambiguous pair drops them even when a resolved site contributed
+            // (issue #462, the #233 fabrication-guard discipline).
+            if resolution == CallResolution::Resolved && !spans.is_empty() {
+                record.with_call_site_spans(spans)
+            } else {
+                record
+            }
+        })
 }
 
 /// Emits the unresolved-call and unresolved-dispatch `Diagnostic` marker nodes
@@ -2370,60 +2372,54 @@ impl FileCallMaps {
     /// the strongest status is the minimum over both, the summary is the one
     /// the first site reaching that minimum wrote, and the span list is
     /// `self`'s followed by `later`'s spans not already in it.
-    fn merge(&mut self, later: &Self) {
-        for (key, (status, summary, spans)) in &later.edges {
-            match self.edges.get_mut(key) {
-                None => {
-                    self.edges
-                        .insert(key.clone(), (*status, summary.clone(), spans.clone()));
+    fn merge(&mut self, later: Self) {
+        for (key, (status, summary, spans)) in later.edges {
+            match self.edges.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert((status, summary, spans));
                 }
-                Some(entry) => {
-                    if *status < entry.0 {
-                        entry.0 = *status;
-                        entry.1.clone_from(summary);
+                Entry::Occupied(entry) => {
+                    let entry = entry.into_mut();
+                    if status < entry.0 {
+                        entry.0 = status;
+                        entry.1 = summary;
                     }
-                    for span in spans {
-                        if !entry.2.contains(span) {
-                            entry.2.push(*span);
-                        }
-                    }
+                    append_new_spans(&mut entry.2, &spans);
                 }
             }
         }
-        for (key, span) in &later.diagnostics {
-            self.diagnostics.entry(key.clone()).or_insert(*span);
+        for (key, span) in later.diagnostics {
+            self.diagnostics.entry(key).or_insert(span);
         }
-        for (key, name) in &later.diagnostic_edges {
-            self.diagnostic_edges
-                .entry(key.clone())
-                .or_insert_with(|| name.clone());
+        for (key, name) in later.diagnostic_edges {
+            self.diagnostic_edges.entry(key).or_insert(name);
         }
-        for (key, span) in &later.dispatch_diagnostics {
-            self.dispatch_diagnostics
-                .entry(key.clone())
-                .or_insert(*span);
+        for (key, span) in later.dispatch_diagnostics {
+            self.dispatch_diagnostics.entry(key).or_insert(span);
         }
-        for (key, name) in &later.dispatch_diagnostic_edges {
-            self.dispatch_diagnostic_edges
-                .entry(key.clone())
-                .or_insert_with(|| name.clone());
+        for (key, name) in later.dispatch_diagnostic_edges {
+            self.dispatch_diagnostic_edges.entry(key).or_insert(name);
         }
-        for (key, (status, spans)) in &later.same_file {
-            match self.same_file.get_mut(key) {
-                None => {
-                    self.same_file.insert(key.clone(), (*status, spans.clone()));
+        for (key, (status, spans)) in later.same_file {
+            match self.same_file.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert((status, spans));
                 }
-                Some(entry) => {
-                    if *status < entry.0 {
-                        entry.0 = *status;
-                    }
-                    for span in spans {
-                        if !entry.1.contains(span) {
-                            entry.1.push(*span);
-                        }
-                    }
+                Entry::Occupied(entry) => {
+                    let entry = entry.into_mut();
+                    entry.0 = entry.0.min(status);
+                    append_new_spans(&mut entry.1, &spans);
                 }
             }
+        }
+    }
+}
+
+/// Appends to `spans` each of `later` that it does not hold yet.
+fn append_new_spans(spans: &mut Vec<SourceSpan>, later: &[SourceSpan]) {
+    for span in later {
+        if !spans.contains(span) {
+            spans.push(*span);
         }
     }
 }
@@ -2598,6 +2594,20 @@ pub fn cross_file_call_records_with_same_file(
     repository_id: &str,
     facts_by_file: &BTreeMap<String, FileFacts>,
 ) -> (Vec<GraphRecord>, SameFileCallResolutions) {
+    let (records, same_file) = lazy_call_records_with_same_file(repository_id, facts_by_file);
+    (records.collect(), same_file)
+}
+
+/// [`cross_file_call_records_with_same_file`] with each edge record built as
+/// the caller takes it. A tree has far more call edges than other records, so
+/// a caller that moves them into a graph never holds them twice.
+pub(crate) fn lazy_call_records_with_same_file(
+    repository_id: &str,
+    facts_by_file: &BTreeMap<String, FileFacts>,
+) -> (
+    impl Iterator<Item = GraphRecord> + use<>,
+    SameFileCallResolutions,
+) {
     // Reassign auxiliary-target helper modules (`tests/common/mod.rs`) to the
     // entry crate that `mod`-includes them, exactly as
     // [`cross_file_construct_records`] does (issue #475): a `crate::…` call in
@@ -2631,7 +2641,7 @@ fn resolve_tree_calls(
             .get(path)
             .cloned()
             .unwrap_or_else(|| crate_root_id(path));
-        merged.merge(&resolve_file_calls(&index, path, facts, &caller_crate_root));
+        merged.merge(resolve_file_calls(&index, path, facts, &caller_crate_root));
     }
     merged
 }
@@ -2644,7 +2654,7 @@ fn call_records_from_maps(
     repository_id: &str,
     merged: FileCallMaps,
     facts_by_file: &BTreeMap<String, FileFacts>,
-) -> Vec<GraphRecord> {
+) -> impl Iterator<Item = GraphRecord> + use<> {
     let FileCallMaps {
         edges,
         diagnostics,
@@ -2655,7 +2665,6 @@ fn call_records_from_maps(
     } = merged;
 
     let mut records = Vec::new();
-    emit_call_edge_records(&mut records, edges);
     emit_unresolved_records(
         repository_id,
         &mut records,
@@ -2666,7 +2675,7 @@ fn call_records_from_maps(
     );
     records.extend(cross_file_construct_records(repository_id, facts_by_file));
     records.extend(cross_file_route_records(repository_id, facts_by_file));
-    records
+    call_edge_records(edges).chain(records)
 }
 
 /// Repo-wide macro-invocation resolution (issue #148).

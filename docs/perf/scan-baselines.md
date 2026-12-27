@@ -732,3 +732,21 @@ the same masked digest before and after. Tests:
 one-pass form with the two separate passes over random trees, and
 `single_includer_test_helper_is_reassigned_to_entry_crate_root` checks when the
 remap may borrow.
+
+## `eg scan`: peak memory (2026-12-27, trunk `5bcfc74`)
+
+Peak resident memory of the whole process, release build. Graphs are
+byte-identical before and after once the wall-clock stamps are masked.
+
+| Input | Graph | Before | After |
+| --- | --- | --- | --- |
+| this repository | 625,191 records, 490 MB | 3,440 MB | 1,737 MB |
+| 400 callers × 400 same-named methods, two files | 164,413 records, 101 MB | 775 MB | 458 MB |
+| 3,000 callers × 3,000 same-named methods, one file | 36,005 records, 25 MB | 5,246 MB | 2,829 MB |
+
+`Graph::to_jsonl` held every line, one text joined from them and a copy of
+that text beside the records. `scan` now turns each record into its line and
+frees it (`Graph::into_jsonl_lines`), then writes the lines. Call edges are
+built as the graph takes them, and `Graph::extend` grows the record list once
+for all of them. A record is 1,480 bytes wide, mostly fields that an edge
+never has, so the record list is still over half of what remains.

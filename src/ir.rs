@@ -281,6 +281,19 @@ impl Graph {
         self.records.push(record);
     }
 
+    /// Adds many records, with room left for as many again.
+    ///
+    /// Growing the list copies it, so for a moment both copies are held. One
+    /// growth here stands in for several, and the spare room costs address
+    /// space but no memory until records fill it.
+    pub fn extend(&mut self, records: impl Iterator<Item = GraphRecord>) {
+        let (expected, _) = records.size_hint();
+        if expected > self.records.capacity() - self.records.len() {
+            self.records.reserve_exact(expected.saturating_mul(2));
+        }
+        self.records.extend(records);
+    }
+
     /// Moves every record of `other` onto the end of this graph.
     pub fn append(&mut self, other: Self) {
         let mut records = other.records;
@@ -340,7 +353,27 @@ impl Graph {
             .map(serde_json::to_string)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         lines.sort_unstable();
-        Ok(format!("{}\n", lines.join("\n")))
+        let mut text = lines.join("\n");
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// The lines of [`Self::to_jsonl`], in the same order.
+    ///
+    /// Each record's own text is freed as its line is made, so a large graph
+    /// takes less memory than with [`Self::to_jsonl`]. Write the lines with
+    /// [`crate::jsonl_sort::write_lines`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any record cannot be serialized.
+    pub fn into_jsonl_lines(self) -> Result<Vec<String>> {
+        let mut lines = Vec::with_capacity(self.records.len());
+        for record in self.records {
+            lines.push(serde_json::to_string(&record)?);
+        }
+        lines.sort_unstable();
+        Ok(lines)
     }
 }
 
