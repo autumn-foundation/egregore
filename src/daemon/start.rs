@@ -86,7 +86,7 @@ pub fn start_background(config: &DaemonConfig) -> Result<DaemonMetadata> {
         ));
     }
 
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(crate::own_binary::own_binary()?);
     command
         .arg("daemon")
         .arg("run")

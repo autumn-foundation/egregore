@@ -71,6 +71,11 @@ fn start() -> Index {
 
 /// Starts a daemon and `eg serve` with `serve_args` added.
 fn start_with(serve_args: &[&str]) -> Index {
+    start_binary(&cargo_bin("eg"), serve_args)
+}
+
+/// Starts a daemon and the `eg serve` of the binary `eg`.
+fn start_binary(eg: &Path, serve_args: &[&str]) -> Index {
     let dir = tempfile::tempdir().expect("temp dir");
     let repo = dir.path().join("widget");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -101,7 +106,7 @@ fn start_with(serve_args: &[&str]) -> Index {
         thread::sleep(Duration::from_millis(100));
     }
 
-    let mut serve = Command::new(cargo_bin("eg"))
+    let mut serve = Command::new(eg)
         .args(["serve", "--listen", "127.0.0.1:0", "--allow-local-remotes"])
         .args(serve_args)
         .arg("--data-dir")
@@ -920,6 +925,25 @@ fn the_logs_of_an_agent_become_error_signatures() {
             (400, Some("invalid_agent"))
         );
     }
+}
+
+/// An install of a new `eg` takes the file of the running one away. Each
+/// feed runs a reader as a child, and that child must still start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_feed_runs_after_an_install_took_the_binary_away() {
+    let bin = tempfile::tempdir().expect("temp dir");
+    let eg = bin.path().join("eg");
+    std::fs::copy(cargo_bin("eg"), &eg).expect("copy eg");
+    let index = start_binary(&eg, &[]);
+    std::fs::remove_file(&eg).expect("remove eg");
+
+    let (status, reply) = post_data(&index, "/feed/logs?agent=vesper", LOG);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(count(&index, "ErrorSignature"), 2);
+
+    let run = feed_and_wait(&index);
+    assert_eq!(run["state"], "done", "{run}");
 }
 
 #[test]

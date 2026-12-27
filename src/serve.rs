@@ -39,6 +39,7 @@ use rmcp::transport::streamable_http_server::{
 };
 
 use crate::mcp::{EgregoreMcpServer, ServedPins};
+use crate::own_binary::own_binary;
 use crate::records_cache::RecordsCache;
 use crate::run_log::{RunRecord, SERVE_RUN_FILE, StopReason, StopSignals, exit_now};
 use crate::serve_data::{DataError, DataFeed, DataFeeds};
@@ -456,7 +457,7 @@ async fn serve(
         data_dir: config.data_dir.clone(),
         feeds_dir: config.feeds_dir.clone(),
         allow_local_remotes: config.allow_local_remotes,
-        eg: std::env::current_exe().context("failed to find the eg binary")?,
+        eg: own_binary().context("failed to find the eg binary")?,
         limits: config.feed_limits,
         records,
     };

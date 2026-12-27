@@ -487,7 +487,12 @@ answers when the batch is written:
   that it is still running, the detail says so. A batch sent again writes
   the same records, whether or not the first send committed.
 - `502 feed_failed` with a one-line `detail`: a reader or the daemon failed
-  in any other way.
+  in any other way. A daemon that is down says `daemon health validation
+  failed before ingest: <cause>`.
+
+A reader is a child of `eg serve` that runs the same file. On Linux it
+still starts after an install replaced or removed that file, and it is the
+version of the running `eg serve`, not the new one.
 
 `Retry-After` counts whole seconds, rounded up from `retry_after_ms`.
 Before issue #639 every daemon answer that was not a success came back as
