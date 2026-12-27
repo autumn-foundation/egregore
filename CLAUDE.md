@@ -16,6 +16,7 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/feature-contracts.md` — the full behavioral contract for every shipped surface (exit codes, determinism, trust labels, honest limits, issue history), grouped by area. This is where the long-form notes that used to live in this file went.
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
 - `docs/schema/store.md` — the new store (`crates/egregore-store`, ADR `the-database-is-the-engine`). `eg` does not use it yet. Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
+- `docs/schema/extractor.md` — how `crates/egregore-extract` reads code into that store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
 - `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.
@@ -135,7 +136,7 @@ cargo xtask fmt --fix        # cargo fmt --all
 cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
 cargo xtask test             # cargo test --all-targets for all four feature configs
 cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
-cargo xtask store            # tests and memory budget of crates/egregore-store
+cargo xtask store            # tests, memory budget and eg-scan comparison of the new store
 cargo xtask verus            # Verus proofs in formal/verus (downloads Verus, or set VERUS)
 cargo xtask rerun --config nova    # same-commit rerun protocol + shuffle canary (20 runs); docs/ci/test-health.md
 ```

@@ -1,0 +1,34 @@
+# The extractor of ADR `the-database-is-the-engine`, step 2. Nothing in `eg`
+# uses it yet. It is a crate of its own because it needs the store, which is
+# not published, so the published package cannot name it.
+[package]
+name = "egregore-extract"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Reads the code of a repository into Egregore's store, one file at a time"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/autumn-foundation/egregore"
+
+[dependencies]
+aletheia-egregore = { path = "../..", default-features = false }
+blake3 = "1.8.3"
+egregore-store = { path = "../egregore-store" }
+thiserror = "2.0.18"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# The budget measures memory with the allocator of `eg` (ADR 0022).
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dev-dependencies]
+tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"

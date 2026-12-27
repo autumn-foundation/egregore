@@ -1,0 +1,85 @@
+# The extractor of the new store
+
+Step 2 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
+in `crates/egregore-extract`. It reads the code of a repository into
+[the new store](store.md). **Nothing in `eg` uses it yet.**
+
+The parsers and the rules that resolve calls are those of `eg scan`. The
+extractor drops the records of a file before it reads the next one, and keeps
+only what the resolver needs. So no graph of the repository is ever in memory.
+
+## Where each fact goes
+
+| `eg scan` | The new store |
+|---|---|
+| `Module` | `Symbol` with `kind: "module"` |
+| The span of a symbol | `File.lines`, packed |
+| `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker` | `File.marks`, packed |
+| Crate attribution | `File.package` and `manifest`, or `no_package` with the reason |
+| `CALLS`, resolved | `CALLS` with `sites` |
+| `CALLS`, matched by text only | `CALLS` with no `sites`. Python, TypeScript and Go have only these |
+| `CALLS`, ambiguous | `MAY_CALL` to a `Candidates` node |
+| `CALLS`, unresolved, and unsupported macros | `USES_OUTSIDE` to an `Outside` node, with `sites` |
+| `Import` | One `Import` node per text. The `IMPORTS` edge has `sites`, `scope` and `doc` |
+| `IMPORTS` of a file or a module | `IMPORTS` from the file, with `scope` |
+| `DependencyDeclaration` | `Dependency`, contained by the `File` of its manifest |
+| Producer, scan coverage, files that no parser could read | The `Ingest` node of the scan |
+
+`path` starts with the name of the repository. The text of a symbol is in
+`Symbol.source`; the text of a whole file is not stored. A marker replaces each
+secret in a source, a signature or a doc, as `eg scan` does, and
+`Ingest.redacted` counts them. There is no `--raw-literals` here.
+
+`egregore_store::pack` reads and writes the packed values. Sites count from the
+start of the symbol that has the edge, so code that only moves changes no edge.
+The links of the file itself, such as its imports, count from the first line.
+
+## Keys
+
+- A file, a symbol and a dependency keep the start of the hash in the record ID
+  of `eg scan`. So one can be found from the other.
+- A `Candidates` node is known by its repository, its rule (`breadth`) and its
+  name, not by its members. A new method `as_str` adds one `CANDIDATE` edge, and
+  no caller changes. A set that no rule describes (`breadth: "these"`) is known
+  by its members.
+- A set holds every candidate, so it can hold the caller too. A reader leaves the
+  caller out.
+- `Outside` and `Import` nodes belong to one repository.
+
+## How a scan writes
+
+- It compares each file with what the store has, and writes the difference. The
+  same code again writes nothing, also from a new process.
+- A write that changes something adds one `Ingest` node, and sets `head`, `dirty`
+  and `ingested` of the `Repo`.
+- A write that is not later than the last one starts one microsecond after it.
+- A write that fits in one transaction is all or nothing. A first scan of a large
+  repository takes several. A file and its symbols are always in one, so a scan
+  that stops half way leaves nothing that the next one does not find.
+
+## The comparison with `eg scan`
+
+`cargo xtask store` scans this repository both ways and compares every file,
+symbol, place, call, guess, import and mark. It fails on any difference but
+these:
+
+- `eg scan` finds calls inside one file by their text and overlooks some, such as
+  `Self::new(..)`. The store has them. The comparison counts them as `beyond`.
+- `eg scan` says `production` of a module in a file that only tests load. The
+  store says `test`, as for the functions in it.
+- `eg scan` calls a macro with several definitions unsupported. The store has
+  them as candidates.
+
+On 2026-12-27:
+
+| | Calls | Beyond | Guesses | Beyond | Missing |
+|---|---:|---:|---:|---:|---:|
+| egregore | 40,021 | 219 | 480,053 | 1,568 | 0 |
+| littleguy | 23,462 | 247 | 199,873 | 619 | 0 |
+| zerg | 17,726 | 75 | 102,565 | 182 | 0 |
+
+To compare another repository:
+
+```powershell
+cargo run --release -p egregore-extract --example parity -- <dir>
+```

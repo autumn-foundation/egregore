@@ -1,8 +1,8 @@
 # The new store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `crates/egregore-store`. **Nothing in `eg` uses it yet.** The extractor
-writes to it from step 2 of the plan. Until step 5, `--data-dir` means a store
+in `crates/egregore-store`. **Nothing in `eg` uses it yet.** [The
+extractor](extractor.md) writes code to it. Until step 5, `--data-dir` means a store
 of the old layout ([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
@@ -59,13 +59,14 @@ of the old layout, so the two never mix.
 
 ## The budget
 
-`cargo xtask store` runs the tests, then writes one fixed scan with the counts of
-this repository and opens it in a new process. CI fails past these limits:
+`cargo xtask store` runs the tests, then [scans](extractor.md) this repository
+and opens the store in a new process. CI fails past these limits:
 
 | | Limit | Measured 2026-12-27, 4 cores | Old layout, same size |
 |---|---:|---:|---:|
-| Memory at rest | 450 MB | 372 MB | 1,593 MB |
-| Open | 5 s | 1.7 s | 17.3 s |
+| Memory at rest | 450 MB | 369 MB | 1,593 MB |
+| Open | 5 s | 1.6 s | 17.3 s |
+| Most memory of a scan | 1,300 MB | 982 MB | 3,400 MB |
 
-The scan is generated, because the extractor of step 2 is not there yet. The old
-layout was measured on a real scan of this repository.
+The scan had 882 files, 31,768 nodes and 180,290 edges. The repository grows, so
+look at these counts first when a limit is passed.

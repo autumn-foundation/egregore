@@ -86,8 +86,10 @@ enum Task {
     /// CI's structural query budget + scaling gate (issue #120), then the
     /// time-to-first-citable-answer gate (issue #57) on its own.
     QueryBudget,
-    /// CI's `store` job: the tests of `crates/egregore-store`, then its memory
-    /// and open-time budget on one fixed scan, on a release build.
+    /// CI's `store` job: the tests of `crates/egregore-store` and
+    /// `crates/egregore-extract`. Then, on release builds, the memory and
+    /// open-time budget on a scan of this repository, and the comparison of
+    /// that scan with `eg scan`.
     Store,
     /// CI's `proofs` job: verify the Verus proofs in `formal/verus`.
     ///
@@ -269,7 +271,8 @@ fn egregore_bin(root: &Path, profile: &str) -> PathBuf {
 
 fn store(root: &Path) -> Result<()> {
     cargo(root, &plan::store_test_args())?;
-    cargo(root, &plan::store_budget_args())
+    cargo(root, &plan::store_budget_args())?;
+    cargo(root, &plan::store_parity_args())
 }
 
 fn query_latency(root: &Path) -> Result<()> {

@@ -1,9 +1,10 @@
 # `xtask` holds the CI and release tasks (`cargo xtask --help`, ADR 0010).
 # `crates/egregore-store` is the store of ADR `the-database-is-the-engine`;
-# `cargo xtask store` tests it. The root package stays the only default member,
+# `crates/egregore-extract` writes code to it, with the parsers of the root
+# package. `cargo xtask store` tests both. The root package stays the only default member,
 # so a bare `cargo build` or `cargo test` at the root still builds Egregore alone.
 [workspace]
-members = ["crates/egregore-store", "xtask"]
+members = ["crates/egregore-extract", "crates/egregore-store", "xtask"]
 default-members = ["."]
 # Fixture and corpus crates are standalone packages that tests and audits run
 # `cargo` on in place; they must not inherit this workspace.
