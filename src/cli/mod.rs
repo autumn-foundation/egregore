@@ -398,7 +398,6 @@ use crate::adapters::EmbeddedAletheiaSink;
 #[cfg(feature = "embeddings")]
 use crate::adapters::SemanticMatch;
 #[cfg(feature = "embedded-aletheiadb")]
-use crate::adapters::preflight::{MAX_INTERNED_STRINGS, PreflightRefusal, check_ingest_capacity};
 #[cfg(feature = "embedded-aletheiadb")]
 use crate::adapters::{AdapterError, STORE_CONTENDED_CODE};
 #[cfg(feature = "embedded-aletheiadb")]
@@ -1270,8 +1269,8 @@ pub(crate) enum Commands {
     /// Optional stages (embeddings, history) may be skipped or partially
     /// fail — the report names every stage and the store stays non-corrupt —
     /// while required-stage failures print the report before exiting 1.
-    /// A refusal before any write (capacity preflight, embedding-index
-    /// identity conflict) exits 2 and leaves the store untouched.
+    /// A refusal before any write (embedding-index identity
+    /// conflict) exits 2 and leaves the store untouched.
     ///
     /// See `docs/cli/init.md`.
     Init {
@@ -1379,14 +1378,6 @@ pub(crate) enum Commands {
         #[cfg(feature = "embeddings")]
         #[arg(long)]
         embed_model: Option<String>,
-        /// Bypass the ingest capacity preflight (issue #439). The preflight
-        /// refuses fast when a graph is estimated to overflow the configured
-        /// `AletheiaDB` string-interner cap (10M since the 0.2.0 upgrade);
-        /// `--force` skips that estimate. A real capacity overflow during the
-        /// write/persist remains fatal even with `--force`.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long)]
-        force: bool,
         /// Do not use the bulk (batched-transaction) write path for
         /// `--adapter embedded`. By default the embedded sink commits
         /// records in multi-record transactions — the JSONL analog of
@@ -8467,8 +8458,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             #[cfg(feature = "embeddings")]
             embed_model,
             #[cfg(feature = "embedded-aletheiadb")]
-            force,
-            #[cfg(feature = "embedded-aletheiadb")]
             no_bulk,
             #[cfg(feature = "embedded-aletheiadb")]
             bulk_batch_size,
@@ -8495,8 +8484,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             embed,
             #[cfg(feature = "embeddings")]
             embed_model,
-            #[cfg(feature = "embedded-aletheiadb")]
-            force,
             #[cfg(feature = "embedded-aletheiadb")]
             no_bulk,
             #[cfg(feature = "embedded-aletheiadb")]

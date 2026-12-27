@@ -45,7 +45,6 @@ use crate::{
 use super::{
     AdapterError, DanglingCitationPolicy, GraphSink, IngestReport, WritePhase,
     collect_evidence_citations, ingest_records_with_policy,
-    preflight::{InternEstimate, InternEstimator},
 };
 
 /// Records per sink call on the chunked path. At roughly 1–2 KiB per parsed
@@ -80,13 +79,9 @@ pub enum ChunkedIneligibility {
     CarriesEvidenceCitations,
 }
 
-/// The outcome of [`scan_jsonl`]: the capacity estimate (computed for every
-/// graph) and whether the chunked path applies.
+/// The outcome of [`scan_jsonl`]: whether and how the chunked path applies.
 #[derive(Debug)]
 pub struct JsonlScan {
-    /// Interned-string estimate over every record, for the capacity
-    /// preflight.
-    pub estimate: InternEstimate,
     /// Whether [`ingest_jsonl_chunked`] reproduces the whole-batch ingest.
     pub eligibility: ChunkedEligibility,
     /// The extra passes that ingest needs.
@@ -221,22 +216,19 @@ fn for_each_record(
     Ok(())
 }
 
-/// One streaming pass over `path` that validates, estimates, and decides
-/// chunked eligibility.
+/// One streaming pass over `path` that validates it and decides chunked
+/// eligibility.
 ///
-/// Every line is validated exactly as the whole-batch parser does, interned
-/// strings are estimated for the capacity preflight, and eligibility is
-/// decided. Holds one record at a time plus the estimator's string set.
+/// Every line is validated exactly as the whole-batch parser does. Holds one
+/// record at a time.
 ///
 /// # Errors
 ///
 /// Returns [`ChunkedIngestError`] when the file cannot be read or a line is
 /// not a supported record — before anything is written.
 pub fn scan_jsonl(path: &Path) -> Result<JsonlScan, ChunkedIngestError> {
-    let mut estimator = InternEstimator::default();
-    let (eligibility, phases) = scan_records(path, Some(&mut estimator), &mut |_, _| {})?;
+    let (eligibility, phases) = scan_records(path, &mut |_, _| {})?;
     Ok(JsonlScan {
-        estimate: estimator.finish(),
         eligibility,
         phases,
     })
@@ -273,11 +265,8 @@ pub struct DaemonBatchScan {
 }
 
 /// One streaming pass over `path` that validates every line and plans a
-/// batched daemon ingest, with no capacity estimate.
-///
-/// A daemon ingest needs no estimate: the daemon checks its own store. The
-/// estimate keeps every distinct string, so skipping it keeps this pass at
-/// one record of memory, plus the few `Repository` nodes.
+/// batched daemon ingest. Holds one record at a time, plus the few
+/// `Repository` nodes.
 ///
 /// # Errors
 ///
@@ -289,7 +278,7 @@ pub fn scan_for_daemon_batches(path: &Path) -> Result<DaemonBatchScan, ChunkedIn
     let mut records = 0_usize;
     let mut bytes = 0_usize;
     let mut has_non_codegraph = false;
-    let (eligibility, phases) = scan_records(path, None, &mut |record, length| {
+    let (eligibility, phases) = scan_records(path, &mut |record, length| {
         records += 1;
         has_non_codegraph |= !record.id().starts_with("codegraph:");
         bytes = bytes.saturating_add(length);
@@ -328,7 +317,6 @@ pub const fn streams_after_repositories(record: &GraphRecord) -> bool {
 
 fn scan_records(
     path: &Path,
-    mut estimator: Option<&mut InternEstimator>,
     seen: &mut dyn FnMut(&GraphRecord, usize),
 ) -> Result<(ChunkedEligibility, MixedPhases), ChunkedIngestError> {
     let mut last_id: [Option<String>; 3] = [None, None, None];
@@ -337,9 +325,6 @@ fn scan_records(
     let mut out_of_order = false;
     let mut citations = false;
     for_each_record(path, None, &mut |record, length| {
-        if let Some(estimator) = estimator.as_deref_mut() {
-            estimator.add(&record);
-        }
         seen(&record, length);
         if !citations && !collect_evidence_citations(std::slice::from_ref(&record)).is_empty() {
             citations = true;
@@ -458,11 +443,6 @@ fn absorb(total: &mut IngestReport, chunk: IngestReport) {
 /// sink call, in the whole-batch write order (see the module docs for why the
 /// result is identical).
 ///
-/// Stops after the first chunk for which `stop_on` holds (the caller's fatal
-/// condition, such as an interner overflow, where every later write would
-/// fail the same way and the caller refuses the ingest anyway); the report
-/// then covers the records attempted so far.
-///
 /// # Errors
 ///
 /// Returns [`ChunkedIngestError`] when the file cannot be re-read or changed
@@ -474,41 +454,29 @@ pub fn ingest_jsonl_chunked<S: GraphSink>(
     sink: &mut S,
     policy: DanglingCitationPolicy,
     chunk_records: usize,
-    stop_on: &dyn Fn(&IngestReport) -> bool,
 ) -> Result<IngestReport, ChunkedIngestError> {
     let chunk_records = chunk_records.max(1);
     let mut total = IngestReport::default();
-    let mut stopped = false;
     for class in 0..3_u8 {
-        if stopped {
-            break;
-        }
         let mut chunk: Vec<GraphRecord> = Vec::with_capacity(chunk_records.min(4096));
-        let mut flush = |chunk: &mut Vec<GraphRecord>, total: &mut IngestReport| -> bool {
+        let mut flush = |chunk: &mut Vec<GraphRecord>, total: &mut IngestReport| {
             if chunk.is_empty() {
-                return false;
+                return;
             }
             let report = ingest_records_with_policy(chunk, sink, policy);
             chunk.clear();
-            let stop = stop_on(&report);
             absorb(total, report);
-            stop
         };
         for phase in phases.passes(class) {
             for_each_in_phase(path, class, phases, phase, &mut |record| {
-                if stopped {
-                    return Ok(());
-                }
                 chunk.push(record);
-                if chunk.len() >= chunk_records && flush(&mut chunk, &mut total) {
-                    stopped = true;
+                if chunk.len() >= chunk_records {
+                    flush(&mut chunk, &mut total);
                 }
                 Ok(())
             })?;
             // Each call sorts its records by ID, so none spans two phases.
-            if !stopped && flush(&mut chunk, &mut total) {
-                stopped = true;
-            }
+            flush(&mut chunk, &mut total);
         }
     }
     Ok(total)
@@ -587,7 +555,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        adapters::{AdapterResult, WriteOutcome, preflight::estimate_interned_strings},
+        adapters::{AdapterResult, WriteOutcome},
         ir::{EdgeLabel, EvidenceLink, Graph, NodeKind, SCHEMA_VERSION, SourceSpan, stable_id},
     };
 
@@ -724,7 +692,6 @@ mod tests {
 
         let scan = scan_jsonl(&path).expect("scan");
         assert_eq!(scan.eligibility, ChunkedEligibility::Eligible);
-        assert_eq!(scan.estimate, estimate_interned_strings(&records));
 
         for chunk_records in [1, 2, 3, 5, 7, 16, DEFAULT_INGEST_CHUNK_RECORDS] {
             let mut chunked = RecordingSink::default();
@@ -734,7 +701,6 @@ mod tests {
                 &mut chunked,
                 DanglingCitationPolicy::Quarantine,
                 chunk_records,
-                &|_| false,
             )
             .expect("chunked ingest");
             assert_eq!(chunked.log, whole.log, "write order, chunk {chunk_records}");
@@ -799,7 +765,6 @@ mod tests {
                 &mut chunked,
                 DanglingCitationPolicy::Quarantine,
                 chunk_records,
-                &|_| false,
             )
             .expect("chunked ingest");
             assert_eq!(chunked.log, whole.log, "chunk {chunk_records}");
@@ -830,33 +795,9 @@ mod tests {
             &mut sink,
             DanglingCitationPolicy::Quarantine,
             2,
-            &|_| false,
         )
         .expect_err("the last line does not parse");
         assert_eq!(sink.log.len(), 10);
-    }
-
-    #[test]
-    fn stop_on_ends_the_ingest_after_the_failing_chunk() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let path = write_graph(temp.path(), &history_graph().to_jsonl().expect("jsonl"));
-        let mut sink = RecordingSink::default();
-        let report = ingest_jsonl_chunked(
-            &path,
-            MixedPhases::default(),
-            &mut sink,
-            DanglingCitationPolicy::Quarantine,
-            4,
-            &|report| report.failed > 0,
-        )
-        .expect("chunked ingest");
-        assert_eq!(report.failed, 1);
-        assert_eq!(report.attempted % 4, 0, "stops at a chunk boundary");
-        assert!(
-            report.attempted < scan_jsonl(&path).expect("scan").estimate.record_count,
-            "later chunks are not written"
-        );
-        assert_eq!(sink.log.len(), report.attempted);
     }
 
     #[test]

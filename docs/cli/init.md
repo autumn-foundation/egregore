@@ -197,7 +197,7 @@ but cannot be read), and redirecting it would hide those too.
 | ---- | ------- |
 | `0`  | The store was built or rebuilt and is queryable. `status` is `rebuilt` when every attempted stage completed and embeddings reached their requested state; `partial` when an optional stage was skipped or failed, or embeddings were requested but unavailable — the report names every stage either way. |
 | `1`  | A required stage failed (the tree scan or a graph ingest). The bootstrap report is printed **first** so it names the completed and failed stages; the store is left exactly as the manual sequence would leave it. |
-| `2`  | Refused before writing anything: the ingest capacity preflight (issue #439) fired, the embedding-index identity conflict fired, or the history window was refused (issue #519). The store is untouched; use a fresh `--data-dir` to re-bootstrap, or fix the window flag. |
+| `2`  | Refused before writing anything: the embedding-index identity conflict fired, or the history window was refused (issue #519). The store is untouched; use a fresh `--data-dir` to re-bootstrap, or fix the window flag. |
 | `3`  | Already current: no rebuild was needed (`status: "already_current"`). |
 
 ## The bootstrap report

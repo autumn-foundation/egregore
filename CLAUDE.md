@@ -79,7 +79,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 
 - Egregore links **`AletheiaDB` 0.6.0**. Do not downgrade a store: only 0.6.0 back to 0.5.0 is safe. See `docs/cli/store-upgrade.md`.
 - Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
-- The ingest preflight interner cap and the store's `max_interned_strings` both come from `adapters::preflight::MAX_INTERNED_STRINGS`; keep them one constant.
+- Set no `max_interned_strings`: a store that reaches a string cap stops saving its indexes.
 
 ## Orient with eg first
 
