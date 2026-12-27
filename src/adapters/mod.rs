@@ -30,6 +30,10 @@ pub use aletheiadb::SemanticMatch;
 pub use aletheiadb::compare_semantic_matches;
 #[cfg(all(test, feature = "embedded-aletheiadb"))]
 pub(crate) use aletheiadb::read_snapshot_opens_for_test;
+#[cfg(feature = "embeddings")]
+pub use aletheiadb::{
+    CodeCursor, CodeText, ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index,
+};
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{
     EmbeddedAletheiaSink, HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory, PlannedRead, PlannedView,
@@ -41,8 +45,6 @@ pub use aletheiadb::{
     RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
     UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
 };
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::{ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index};
 /// Result type for adapter operations.
 pub type AdapterResult<T> = std::result::Result<T, AdapterError>;
 

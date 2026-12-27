@@ -415,11 +415,13 @@ characters, which names the step that failed. The
 status lives in memory, so a restart forgets it, and the next run rebuilds
 it.
 
-Not in this slice: embeddings. A daemon ingest writes no vectors, so
-`search_code` on a fed store reports that the store has no semantic index.
-It asks the daemon first (`GET /v1/semantic-index`), so it answers that
-refusal without loading or downloading an embedding model.
-Agent branches (`lg/<agent>/*`) are not fed yet either.
+A daemon ingest writes no vectors into the store. Start the daemon with
+`--embed` to have `search_code` on a fed store: it then keeps the vectors in
+its own memory and embeds the question itself (ADR
+[`vectors-beside-the-store`](../adr/vectors-beside-the-store.md)). Without the
+flag, `search_code` answers `missing_semantic_index`, and loads no model.
+
+Agent branches (`lg/<agent>/*`) are not fed yet.
 
 ## The GitHub feed: `/feed/github`
 

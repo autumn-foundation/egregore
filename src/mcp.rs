@@ -258,6 +258,9 @@ pub struct SearchCodeArgs {
     /// clock (transaction time), mirroring `eg query semantic --tx-as-of`.
     /// Optional; blank counts as absent.
     pub tx_as_of: Option<String>,
+    /// Keep only the code of this repository: its name, its remote or its
+    /// record ID.
+    pub repo: Option<String>,
 }
 
 /// Arguments for the `symbol_at` tool: temporal symbol lookup (issue #181).
@@ -1302,9 +1305,11 @@ impl EgregoreMcpServer {
             Arguments: query (required, non-empty), data_dir (optional store \
             path), limit (optional, default 10, max 100), tx_as_of (optional \
             RFC 3339 instant: answer as the store knew it then, mirroring \
-            `eg query semantic --tx-as-of`). Requires a running daemon \
-            (`eg daemon`) and a store ingested with --embed. Read-only and \
-            deterministic.")]
+            `eg query semantic --tx-as-of`), repo (optional: one repository \
+            by name, remote or record ID). Requires a running daemon started \
+            with --embed, which embeds the query itself and answers for \
+            functions and types (no tests or constants), or a store ingested \
+            with --embed. Read-only and deterministic.")]
     #[must_use]
     pub fn search_code(&self, Parameters(args): Parameters<SearchCodeArgs>) -> String {
         let trimmed = args.query.as_deref().map(str::trim).unwrap_or_default();
@@ -1340,6 +1345,14 @@ impl EgregoreMcpServer {
             // store that `eg serve` feeds has no vectors. With `tx_as_of` the
             // daemon checks other things first (an encrypted store), so the
             // verb decides.
+            // Such a daemon can keep vectors of its own (`--embed`), and then
+            // it embeds the query too.
+            let target = SearchCodeTarget {
+                data_dir: &data_dir,
+                repo_path: &repo_path,
+                tx_as_of: tx_as_of.as_deref(),
+                repo: args.repo.as_deref().filter(|repo| !repo.trim().is_empty()),
+            };
             let probe = if tx_as_of.is_none() {
                 client.semantic_index_probe()
             } else {
@@ -1347,8 +1360,8 @@ impl EgregoreMcpServer {
             };
             match probe {
                 Ok(crate::daemon::SemanticIndexProbe::Absent(rejection)) => {
-                    let err = search_code_rejection_error(&rejection);
-                    return serde_json::to_string(&err).unwrap_or_default();
+                    let payload = tool_code_search(&client, &target, trimmed, limit, &rejection);
+                    return serde_json::to_string(&payload).unwrap_or_default();
                 }
                 Ok(crate::daemon::SemanticIndexProbe::Unknown) => {}
                 Err(error) => {
@@ -1374,11 +1387,7 @@ impl EgregoreMcpServer {
             let query_identity =
                 crate::embeddings::default_embedding_model_identity(query_vector.len());
             let payload = tool_search_code_with_vector_at(
-                &SearchCodeTarget {
-                    data_dir: &data_dir,
-                    repo_path: &repo_path,
-                    tx_as_of: tx_as_of.as_deref(),
-                },
+                &target,
                 trimmed,
                 limit,
                 &query_vector,
@@ -3396,6 +3405,7 @@ pub fn tool_search_code_with_vector(
             data_dir,
             repo_path,
             tx_as_of: None,
+            repo: None,
         },
         query,
         limit,
@@ -3417,6 +3427,62 @@ pub struct SearchCodeTarget<'a> {
     pub repo_path: &'a Path,
     /// RFC 3339 transaction-time pin, or `None` for the current store.
     pub tx_as_of: Option<&'a str>,
+    /// The repository to keep, or `None` for all of them.
+    pub repo: Option<&'a str>,
+}
+
+/// The answer of a daemon that keeps the vectors itself (`--embed`).
+///
+/// `absent` is what the daemon said about a vector index in the store. It is
+/// the answer when the daemon is an older build without the verb.
+#[cfg(feature = "embeddings")]
+fn tool_code_search(
+    client: &DaemonClient,
+    target: &SearchCodeTarget<'_>,
+    query: &str,
+    limit: usize,
+    absent: &DaemonQueryRejection,
+) -> Value {
+    match client.code_search(query, limit, target.repo) {
+        Ok(result) => {
+            let payload = tool_search_code_from_verb_result(query, limit, &result);
+            with_search_freshness(client, target, payload)
+        }
+        Err(error) if lacks_verb(&error) => search_code_rejection_error(absent),
+        Err(error) => error.downcast_ref::<DaemonQueryRejection>().map_or_else(
+            || daemon_error(&error.to_string()),
+            search_code_rejection_error,
+        ),
+    }
+}
+
+/// `payload` with the freshness stamp of the store, or the error of the read
+/// that the stamp needs.
+fn with_search_freshness(
+    client: &DaemonClient,
+    target: &SearchCodeTarget<'_>,
+    mut payload: Value,
+) -> Value {
+    match client.tool_answer("freshness_basis", &json!({})) {
+        Ok(basis) => stamp_freshness_of_files(
+            &mut payload,
+            &basis.repositories,
+            &basis.cited_files,
+            target.repo_path,
+            target.data_dir,
+        ),
+        Err(error) if lacks_verb(&error) => match client.get_all_records() {
+            Ok((stored, _unknown, _ts)) => stamp_freshness_on_payload(
+                &mut payload,
+                &current_view(stored),
+                target.repo_path,
+                Some(target.data_dir),
+            ),
+            Err(error) => return daemon_error(&error.to_string()),
+        },
+        Err(error) => return daemon_query_error(&error),
+    }
+    payload
 }
 
 /// [`tool_search_code_with_vector`] with an explicit query-embedder identity
@@ -3445,6 +3511,7 @@ pub fn tool_search_code_with_vector_at(
         "query_vector": query_vector,
         "limit": limit,
         "query_identity": query_identity,
+        "repo": target.repo,
     });
     let as_of = target
         .tx_as_of
@@ -3465,27 +3532,8 @@ pub fn tool_search_code_with_vector_at(
             return daemon_error(&e.to_string());
         }
     };
-    let mut payload = tool_search_code_from_verb_result(query, limit, &result);
-    match client.tool_answer("freshness_basis", &json!({})) {
-        Ok(basis) => stamp_freshness_of_files(
-            &mut payload,
-            &basis.repositories,
-            &basis.cited_files,
-            target.repo_path,
-            target.data_dir,
-        ),
-        Err(error) if lacks_verb(&error) => match client.get_all_records() {
-            Ok((stored, _unknown, _ts)) => stamp_freshness_on_payload(
-                &mut payload,
-                &current_view(stored),
-                target.repo_path,
-                Some(target.data_dir),
-            ),
-            Err(error) => return daemon_error(&error.to_string()),
-        },
-        Err(error) => return daemon_query_error(&error),
-    }
-    payload
+    let payload = tool_search_code_from_verb_result(query, limit, &result);
+    with_search_freshness(&client, target, payload)
 }
 
 /// Validates `search_code`'s optional `tx_as_of` (#59/#53).
@@ -4045,13 +4093,6 @@ pub fn search_code_rejection_error(rejection: &DaemonQueryRejection) -> Value {
     }
 }
 
-/// Classifies a single semantic match's relevance band from its score, using
-/// the same calibrated threshold the CLI's `--daemon` row rendering uses
-/// ([`semantic_confidence`]).
-const fn search_code_confidence_band(score: f32) -> ConfidenceBand {
-    ConfidenceBand::of_score(score)
-}
-
 /// Shapes a daemon `semantic_search` verb result into the `search_code`
 /// success payload (issue #182).
 ///
@@ -4081,6 +4122,13 @@ pub fn tool_search_code_from_verb_result(query: &str, limit: usize, result: &Val
         .get("records")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
+    // The bar depends on the model, so the verdict names it. A result without
+    // a verdict is of the default model.
+    #[allow(clippy::cast_possible_truncation)]
+    let threshold = result
+        .pointer("/confidence/confident_threshold")
+        .and_then(Value::as_f64)
+        .map_or(SEMANTIC_CONFIDENT_THRESHOLD, |bar| bar as f32);
     let matches: Vec<Value> = records
         .iter()
         .map(|row| {
@@ -4089,14 +4137,14 @@ pub fn tool_search_code_from_verb_result(query: &str, limit: usize, result: &Val
                 // The CLI's `--daemon` row rendering (src/cli/semantic.rs);
                 // the precision loss is negligible for a threshold comparison.
                 #[allow(clippy::cast_possible_truncation)]
-                let band = search_code_confidence_band(
-                    row.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32,
-                );
+                let score = row.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let band = if score >= threshold {
+                    ConfidenceBand::Strong
+                } else {
+                    ConfidenceBand::Weak
+                };
                 obj.insert("confidence_band".to_owned(), Value::from(band.as_str()));
-                obj.insert(
-                    "selection_threshold".to_owned(),
-                    json!(SEMANTIC_CONFIDENT_THRESHOLD),
-                );
+                obj.insert("selection_threshold".to_owned(), json!(threshold));
                 obj.insert(
                     "selection_basis".to_owned(),
                     Value::from(SEMANTIC_SELECTION_BASIS),
@@ -4118,6 +4166,13 @@ pub fn tool_search_code_from_verb_result(query: &str, limit: usize, result: &Val
     // never be mistaken for a current-state one.
     if let Some(disclosure) = result.get("tx_as_of") {
         payload["tx_as_of"] = disclosure.clone();
+    }
+    // The daemon that keeps the vectors says how many symbols have one.
+    if let Some(coverage) = result.get("coverage") {
+        payload["coverage"] = coverage.clone();
+        payload["compatibility_note"] = Value::from(
+            "the daemon embedded the query with the model that made its vectors, so the two always match",
+        );
     }
     if empty {
         payload["message"] = Value::from(
