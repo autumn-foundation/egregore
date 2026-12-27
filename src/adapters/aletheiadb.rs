@@ -1319,7 +1319,7 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<Vec<GraphRecord>> {
         // Versioned history is read by plan: only what the view shows.
         if let Some(planned) = self.plan_read(view)?.and_then(PlannedRead::plan) {
-            return planned.read(|_| true);
+            return planned.read();
         }
         Ok(crate::history_delta::materialize_in_store_order_with(
             self.read_all_records_physical()?,

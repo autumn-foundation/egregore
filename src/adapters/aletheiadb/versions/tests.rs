@@ -800,7 +800,7 @@ fn assert_planned(sink: &EmbeddedAletheiaSink, views: &[HistoryView]) {
             window_coverage(&physical, view),
             "{view:?}"
         );
-        let planned = planned.read(|_| true).expect("read");
+        let planned = planned.read().expect("read");
         let differs = whole.iter().zip(&planned).position(|(a, b)| a != b);
         assert!(
             whole.len() == planned.len() && differs.is_none(),
@@ -823,8 +823,10 @@ fn assert_planned(sink: &EmbeddedAletheiaSink, views: &[HistoryView]) {
             .expect("read")
             .and_then(PlannedRead::plan)
             .expect("a plan")
-            .read(is_file)
+            .read_wanted(is_file)
             .expect("read");
+        // Room for the whole view would be gigabytes on a large history.
+        assert!(files.capacity() <= 4.max(files.len() * 2), "{view:?}");
         assert_eq!(
             files,
             whole.into_iter().filter(is_file).collect::<Vec<_>>(),

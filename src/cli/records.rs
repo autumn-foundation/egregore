@@ -545,7 +545,11 @@ fn read_planned(
         check_budget(view.emitted(), read)?;
         history_window::note_coverage(view.window_coverage().map(<[_]>::to_vec));
     }
-    view.read(|record| read.pins.as_ref().is_none_or(|pins| pins.wants(record)))
+    let records = match &read.pins {
+        Some(pins) => view.read_wanted(|record| pins.wants(record)),
+        None => view.read(),
+    };
+    records
         .map(Some)
         .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
 }

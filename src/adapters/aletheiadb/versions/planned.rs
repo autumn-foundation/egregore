@@ -278,16 +278,37 @@ impl PlannedView<'_> {
         self.plan.plan.window_coverage()
     }
 
-    /// Reads the shown records that are `wanted`, in store order. `wanted`
-    /// must not look at `temporal`.
+    /// Reads the shown records, in store order.
     ///
     /// # Errors
     ///
     /// Returns an error when a version does not read, or is of a schema
     /// version that this build does not know.
-    pub fn read(self, wanted: impl Fn(&GraphRecord) -> bool) -> AdapterResult<Vec<GraphRecord>> {
+    pub fn read(self) -> AdapterResult<Vec<GraphRecord>> {
+        let placed = PlacedRecords::with_capacity(self.emitted());
+        self.read_into(placed, |_| true)
+    }
+
+    /// [`Self::read`] of the records that are `wanted`, which must not look
+    /// at `temporal`. How many those are shows only as they are read, so no
+    /// room is taken for all that the view shows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub fn read_wanted(
+        self,
+        wanted: impl Fn(&GraphRecord) -> bool,
+    ) -> AdapterResult<Vec<GraphRecord>> {
+        self.read_into(PlacedRecords::default(), wanted)
+    }
+
+    fn read_into(
+        self,
+        mut placed: PlacedRecords,
+        wanted: impl Fn(&GraphRecord) -> bool,
+    ) -> AdapterResult<Vec<GraphRecord>> {
         let plan = &self.plan.plan;
-        let mut placed = PlacedRecords::with_capacity(plan.emitted());
         for (index, entry) in self.entries.into_iter().enumerate() {
             if !plan.keeps(index) {
                 continue;
