@@ -103,26 +103,87 @@ pub(super) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
     source.get(node.byte_range()).unwrap_or_default()
 }
 
-/// The names of methods that `root` calls on more than one receiver. The graph
-/// keeps one edge per callee, so it cannot say which call an edge is about.
-pub(super) fn shared_method_names<'s>(root: Node<'_>, source: &'s str) -> BTreeSet<&'s str> {
-    let mut receivers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if let Some((receiver, name, _)) = method_call(node, source) {
-            receivers
-                .entry(name)
-                .or_default()
-                .insert(text(receiver, source));
+/// How a function writes its calls, by the last name of the callee.
+///
+/// The graph keeps one edge per callee, not per call. Two spellings of one
+/// name can be two callees, of which the graph resolved only one.
+#[derive(Default)]
+pub(super) struct Spellings {
+    paths: BTreeMap<String, BTreeSet<String>>,
+    receivers: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Spellings {
+    /// Reads every call in `root`, those in macro input included.
+    pub(super) fn of(root: Node<'_>, source: &str) -> Self {
+        let mut found = Self::default();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "token_tree" {
+                found.read_tokens(node, source);
+            } else if let Some((receiver, name, _)) = method_call(node, source) {
+                found.add_method(name, text(receiver, source));
+            } else if node.kind() == "call_expression"
+                && let Some(path) = callee(node)
+            {
+                found.add_path(compact_path(text(path, source)));
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
         }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
+        found
     }
-    receivers
-        .into_iter()
-        .filter(|(_, receivers)| receivers.len() > 1)
-        .map(|(name, _)| name)
-        .collect()
+
+    fn add_method(&mut self, name: &str, receiver: &str) {
+        self.receivers
+            .entry(name.to_owned())
+            .or_default()
+            .insert(receiver.to_owned());
+    }
+
+    fn add_path(&mut self, path: String) {
+        let name = path.rsplit("::").next().unwrap_or(&path).to_owned();
+        self.paths.entry(name).or_default().insert(path);
+    }
+
+    /// Calls among the tokens of a macro: a name in front of a `(`. Of a
+    /// receiver only the last token is read.
+    fn read_tokens(&mut self, tree: Node<'_>, source: &str) {
+        let mut cursor = tree.walk();
+        let tokens: Vec<&str> = tree
+            .children(&mut cursor)
+            .map(|token| text(token, source))
+            .collect();
+        for (at, pair) in tokens.windows(2).enumerate() {
+            let is_name = pair[0].starts_with(|c: char| c.is_alphabetic() || c == '_');
+            if !is_name || !pair[1].starts_with('(') {
+                continue;
+            }
+            let mut start = at;
+            while start >= 2 && tokens[start - 1] == "::" {
+                start -= 2;
+            }
+            if start >= 2 && tokens[start - 1] == "." {
+                self.add_method(pair[0], tokens[start - 2]);
+            } else {
+                self.add_path(tokens[start..=at].concat());
+            }
+        }
+    }
+
+    /// Whether every path call of `name` is written alike.
+    pub(super) fn one_path(&self, name: &str) -> bool {
+        self.paths.get(name).is_none_or(|paths| paths.len() == 1)
+    }
+
+    /// Whether every call of `name` is a method call on one receiver.
+    pub(super) fn one_receiver(&self, name: &str) -> bool {
+        !self.paths.contains_key(name)
+            && self
+                .receivers
+                .get(name)
+                .is_none_or(|receivers| receivers.len() == 1)
+    }
 }
 
 /// The named children that are code.
@@ -582,6 +643,16 @@ mod tests {
             shapes("match go() { Ok(Some(x)) => x, _ => 0 }").0,
             ["replaced err_arm go()"]
         );
+    }
+
+    #[test]
+    fn calls_in_macro_input_are_spellings_too() {
+        let source = "fn f() { a::go(); s.put(); assert!(b::go() && t.put()); assert!(a::one()); }";
+        let syntax = parse_rust(&mut rust_parser().expect("grammar"), source).expect("tree");
+        let spellings = Spellings::of(syntax.tree.root_node(), source);
+        assert!(!spellings.one_path("go"));
+        assert!(!spellings.one_receiver("put"));
+        assert!(spellings.one_path("one"));
     }
 
     #[test]

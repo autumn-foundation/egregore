@@ -19,14 +19,12 @@
 mod shapes;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use tree_sitter::{Node, Parser};
 
 pub use self::shapes::ErrorLoss;
-use self::shapes::{
-    Drop, Needs, callee, carried_call, drops, method_call, shared_method_names, text,
-};
+use self::shapes::{Drop, Needs, Spellings, callee, carried_call, drops, method_call, text};
 use super::effects::{
     EFFECTS_DEFAULT_MAX_DEPTH, EFFECTS_MAX_DEPTH, EffectAnchor, EffectKind, EffectReach, EffectRow,
     EffectsError, EffectsOptions, Function, compact_path, effects, find_function,
@@ -421,11 +419,15 @@ struct Lane<'a, 'i> {
 }
 
 impl<'a> Lane<'a, '_> {
-    /// The one function `caller` calls as `written`, or `None` when no edge or
-    /// more than one fits.
-    ///
-    /// A method call (`by_method`) finds methods only, and a bare name none.
-    fn target(&self, caller: &str, written: &str, by_method: bool) -> Option<OutEdge<'a>> {
+    /// The one function `caller` calls as `written` (a path, or the bare name
+    /// of a method), or `None` when the graph does not prove which.
+    fn target(
+        &self,
+        caller: &str,
+        written: &str,
+        by_method: bool,
+        spellings: &Spellings,
+    ) -> Option<OutEdge<'a>> {
         let last = written.rsplit("::").next().unwrap_or(written);
         let named: Vec<(OutEdge<'a>, &'a str)> = self
             .outbound
@@ -435,11 +437,24 @@ impl<'a> Lane<'a, '_> {
             .filter(|(_, name)| name.rsplit("::").next() == Some(last))
             .filter(|((id, _, _), _)| written.contains("::") || self.is_method(id) == by_method)
             .collect();
-        if let [(only, _)] = named.as_slice() {
+        let one_spelling = if by_method {
+            spellings.one_receiver(last)
+        } else {
+            spellings.one_path(last)
+        };
+        if one_spelling && let [(only, _)] = named.as_slice() {
             return Some(*only);
         }
+        // Several calls share the name: only a path that says which will do.
+        let path = ["crate::", "self::"]
+            .iter()
+            .find_map(|head| written.strip_prefix(head))
+            .unwrap_or(written);
+        if !path.contains("::") || path.starts_with("super::") || path.starts_with("Self::") {
+            return None;
+        }
         let mut exact = named.iter().filter(|(_, name)| {
-            name.strip_suffix(written)
+            name.strip_suffix(path)
                 .is_some_and(|head| head.is_empty() || head.ends_with("::"))
         });
         exact
@@ -496,7 +511,7 @@ impl<'a> Lane<'a, '_> {
         caller: &str,
         drop: &Drop<'_>,
         source: &str,
-        shared: &BTreeSet<&str>,
+        spellings: &Spellings,
         wanted: &[DroppedEffect],
         parser: &mut Parser,
     ) -> Judged<'_> {
@@ -544,11 +559,8 @@ impl<'a> Lane<'a, '_> {
                 method.map_or_else(|| root.clone(), |name| format!("{root}(..).{name}"));
             return at_api(operation, effect);
         }
-        if method.is_some_and(|name| shared.contains(name)) {
-            return unknown;
-        }
         let name = written.trim_start_matches('.');
-        let Some(edge) = self.target(caller, name, method.is_some()) else {
+        let Some(edge) = self.target(caller, name, method.is_some(), spellings) else {
             return unknown;
         };
         if drop.needs == Needs::Result && !self.returns_result(edge.0, parser) {
@@ -781,14 +793,14 @@ fn read_function<'a>(
         return;
     };
     let found = drops(syntax.tree.root_node(), source);
-    let shared = shared_method_names(syntax.tree.root_node(), source);
+    let spellings = Spellings::of(syntax.tree.root_node(), source);
     let left_out = function.is_test && !options.include_tests;
     if !left_out {
         report.unjudged_count += found.unjudged;
     }
     let mut site_ordinal = 0;
     for drop in &found.drops {
-        let judged = lane.judge(id, drop, source, &shared, options.effects, parser);
+        let judged = lane.judge(id, drop, source, &spellings, options.effects, parser);
         if matches!(judged, Judged::NotADrop) {
             continue;
         }

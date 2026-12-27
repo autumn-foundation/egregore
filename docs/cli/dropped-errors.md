@@ -90,10 +90,10 @@ environment variable is an answer, not a failure, so `env` is no effect here.
 `unwrap_or(..)`, `unwrap_or_default()` and `map_or(..)` fit other types too, so
 there the API or the return type in the callee's signature must say `Result`.
 
-The graph keeps one edge per callee, not per call. So a call by a name that two
-callees of the function share is followed only when the written path (`A::save`)
-picks one, and a method that the function calls on two receivers (`a.save()`,
-`b.save()`) is not followed at all.
+The graph keeps one edge per callee, not per call. So when a function writes
+calls of one name in several ways (`a::save()` and `b::save()`, or `x.save()` and
+`y.save()`), an edge to one `save` proves nothing about the others. Such a call is
+followed only when its written path (`store::save`, `A::save`) names the callee.
 
 ### Checked against the compiler's types
 

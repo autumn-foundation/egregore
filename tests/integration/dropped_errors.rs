@@ -503,6 +503,13 @@ fn an_edge_to_one_callee_does_not_explain_a_call_of_another() {
     );
     let shared = "pub fn run(a: &A, o: &Other) { a.save().unwrap(); o.save().ok(); }";
     assert_eq!(rows(shared), Vec::<String>::new(), "two receivers");
+    for run in [
+        "pub fn run() { crate::keep(\"x\").unwrap(); external::keep(\"y\").ok(); }",
+        "pub fn run() { assert!(keep(\"x\").is_ok()); external::keep(\"y\").ok(); }",
+        "pub fn run(a: &A, o: &Other) { A::save(a).unwrap(); o.save().ok(); }",
+    ] {
+        assert_eq!(rows(run), Vec::<String>::new(), "{run}");
+    }
     assert_eq!(
         rows("pub fn run(a: &A) { a.save().unwrap(); a.save().ok(); }"),
         ["run: silent ok_ignored .save fs_write@1"]
