@@ -212,6 +212,7 @@ mod query_tx_delta;
 mod query_undocumented;
 mod query_unreferenced;
 mod query_unsafe_sites;
+mod quoted_env_secret_redaction;
 mod rename_slips;
 mod risk;
 mod scan_scope;

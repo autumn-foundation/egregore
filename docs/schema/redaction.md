@@ -89,6 +89,22 @@ An importer that masks line by line (GitHub bodies and diff hunks) replaces the
 lines of such a secret with one marker. When two secrets overlap, as in
 `KEY=$'-----BEGIN RSA PRIVATE KEY-----…`, both are masked.
 
+An `env_secret` value ends at the first space, tab, line break or semicolon. A
+quoted value ends at its closing quote instead, so `DB_PASSWORD="four plain
+words"` is masked whole. The 8-byte floor counts the quotes. These spellings are
+known:
+
+| Spelling | Example |
+|----------|---------|
+| Quotes | `KEY="my words"`, `KEY='my words'`, `KEY="my \"own\" words"` |
+| Shell strings | `KEY=$'my words'`, `KEY=$"my words"`, `KEY=my\ words` |
+| Quotes inside a string literal | `{"cmd":"KEY=\"my words\" make"}` |
+| Quotes with a tail | `KEY="my words"!more` |
+
+A quote with no partner is an ordinary byte: the value then ends as an unquoted
+one does, and later words stay. A `session_cookie` value can stand in quotes too
+(`session="…"`).
+
 The initial secret-name allowlist includes keys containing:
 
 `TOKEN`, `SECRET`, `PASSWORD`, `PASS`, `PWD`, `PRIVATE_KEY`, `ACCESS_KEY`,

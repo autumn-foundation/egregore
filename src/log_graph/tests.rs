@@ -419,8 +419,8 @@ fn safety_net_leaves_secret_free_and_already_redacted_lines_unchanged() {
         clean,
         "a secret-free line must pass through the net verbatim"
     );
-    // An already-redacted unquoted env value begins with the placeholder, so
-    // `find_env_secret` skips it and `redact_value` returns it unchanged — the net must
+    // An unquoted env value that is one placeholder is no secret to
+    // `find_env_secret`, so `redact_value` returns it unchanged — the net must
     // NOT fire (no gratuitous over-redaction of an already-safe line).
     let already = "API_KEY=<REDACTED:secret>\n";
     assert_eq!(
