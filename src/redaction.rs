@@ -1516,7 +1516,14 @@ fn unquoted_env_value_len(rest: &str) -> usize {
     let mut from = 0;
     while let Some(at) = rest[from..].find(['\n', '\r', ';', ' ', '\t']) {
         let at = from + at;
-        let escaped = at > 0 && bytes[at - 1] == b'\\' && !matches!(bytes[at], b'\n' | b'\r');
+        // A pair of backslashes is one literal backslash, so only an odd run
+        // escapes the byte after it.
+        let backslashes = bytes[from..at]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        let escaped = backslashes % 2 == 1 && !matches!(bytes[at], b'\n' | b'\r');
         if !escaped {
             return at;
         }
@@ -2505,6 +2512,8 @@ mod redact_code_text_termination_tests {
             (r#"TOKEN="C:\my dir\" next"#, r"C:\my dir\"),
             (r"TOKEN='C:\my dir\' next", r"C:\my dir\"),
             (r"TOKEN=my\ dog\ sat next", r"my\ dog\ sat"),
+            (r"TOKEN=abcdefgh\\ next", r"abcdefgh\\"),
+            (r"TOKEN=abcdefgh\\\ sat next", r"abcdefgh\\\ sat"),
             ("docker -e 'TOKEN=\"my dog\"' next", "my dog"),
             // One shell word: the tail after the quote is part of the value.
             ("TOKEN=\"my dog\"!sat next", "\"my dog\"!sat"),
