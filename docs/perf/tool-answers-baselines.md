@@ -84,3 +84,30 @@ All 236 answers of the equivalence set are byte-identical before and after
 (sha256 `5966a8ec…`), over the three stores and over one with deleted,
 restored, retracted and evicted records. The set asks for the freshness basis
 again after a write through the daemon, and that answer names the new file.
+
+## Baseline with more agent memory (trunk 1bcc57e)
+
+`SIZES="100x60 100x240 100x960"`: the same 100 commits and the same question,
+with 60, 240 or 960 failures and as many observations. Several claims can be
+about one symbol.
+
+| Store | Question | Instructions | Walk | Read | Engine reads | Allocator calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| h100x60 | freshness | 78,706,673 | 4,296,884 | 52,400,551 | 4,334 | 49,854 |
+| h100x60 | again | 334,624 | 0 | 0 | 0 | 1,199 |
+| h100x60 | context | 375,779,640 | 130,464,246 | 160,030,638 | 112,930 | 206,674 |
+| h100x60 | failures | 358,557,141 | 130,485,705 | 160,045,681 | 112,930 | 202,595 |
+| h100x60 | radius | 406,147,207 | 135,443,675 | 172,764,476 | 116,331 | 233,058 |
+| h100x60 | at | 96,098,956 | 11,244,176 | 52,489,850 | 12,116 | 60,713 |
+| h100x240 | freshness | 79,351,370 | 4,320,291 | 53,023,265 | 4,334 | 49,854 |
+| h100x240 | again | 334,291 | 0 | 0 | 0 | 1,199 |
+| h100x240 | context | 693,991,003 | 267,792,174 | 278,773,110 | 235,604 | 363,991 |
+| h100x240 | failures | 662,140,331 | 267,790,641 | 278,535,155 | 235,604 | 357,312 |
+| h100x240 | radius | 709,000,463 | 272,356,081 | 281,005,183 | 238,179 | 380,376 |
+| h100x240 | at | 96,795,837 | 11,289,067 | 53,165,349 | 12,116 | 60,713 |
+| h100x960 | freshness | 79,413,845 | 4,318,535 | 53,092,707 | 4,334 | 49,854 |
+| h100x960 | again | 334,625 | 0 | 0 | 0 | 1,199 |
+| h100x960 | context | 1,580,487,606 | 781,107,055 | 495,643,298 | 705,938 | 781,982 |
+| h100x960 | failures | 1,503,081,814 | 781,155,319 | 494,812,520 | 705,938 | 766,124 |
+| h100x960 | radius | 1,582,813,713 | 785,721,996 | 496,659,628 | 708,513 | 792,799 |
+| h100x960 | at | 96,766,664 | 11,311,370 | 53,230,385 | 12,116 | 60,713 |

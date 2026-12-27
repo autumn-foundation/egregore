@@ -12,7 +12,7 @@
 #      reused by later runs):
 #        semver `scan-history --max-commits N`, itoa, serde_json and ripgrep
 #        scans, one scanned log, and agent memory: 60 failures and 60
-#        observations about semver symbols;
+#        observations about semver symbols (or N of each, see SIZES);
 #   2. serves a private copy with `eg daemon run` under callgrind, collecting
 #      only inside `handle_query`, and asks each question once, and
 #      `freshness_basis` twice with no write between (`freshness`, `again`).
@@ -35,7 +35,8 @@
 # Usage:
 #   scripts/perf/tool-answers-callgrind.sh <corpus-dir> [--eg <path-to-eg>]
 #       [--out-dir <dir>] [--counters-only | --equivalence-only]
-#   SIZES="100 200 400" overrides the history lengths.
+#   SIZES="100 200 400" overrides the history lengths. `100x960` is 100
+#   commits with 960 failures and 960 observations, for the cost of memory.
 #
 # <corpus-dir> holds the reference workload (clone once, check out the pins):
 #   itoa     https://github.com/dtolnay/itoa         9339ca9
@@ -82,30 +83,42 @@ ingest() {
   "$eg_bin" ingest "$1" --adapter embedded --data-dir "$2" --no-index >/dev/null 2>&1
 }
 
-# Agent memory about the symbols of a graph: 60 failures and 60 observations.
+# One failure and one observation about the symbol "$4", the "$3"th, as "$2.$3".
+write_claims() {
+  local graph="$1" part="$2.$3" n="$3" id="$4"
+  local common=(--agent-id "agent-$((n % 5))" --agent-kind codex --session-id "session-$((n % 12))"
+    --observed-at "2026-01-01T$(printf '%02d:%02d' $((n / 60 % 24)) $((n % 60))):00Z")
+  rm -f "$part.f" "$part.o"
+  "$eg_bin" write failure "${common[@]}" --source-handle "f:$n" --failure-kind command_failure \
+    --exit-code 1 --text "build failed, case $n" --failed-on "$id" --out "$part.f" >/dev/null
+  "$eg_bin" write observation "${common[@]}" --source-handle "o:$n" --confidence 0.9 \
+    --text "note $n on this symbol" --evidence-target "$id" --evidence-domain codegraph \
+    --graph "$graph" --out "$part.o" >/dev/null
+}
+
+# Agent memory about the symbols of a graph: "$3" failures and observations.
 write_memory() {
-  local graph="$1" out="$2" part="$out_dir/memory.part.jsonl" n=0 id
-  : >"$out"
-  python3 - "$graph" >"$out_dir/memory.ids" <<'PY'
+  local graph="$1" out="$2" count="${3:-60}" parts="$out_dir/memory.part" n=0 i id
+  python3 - "$graph" "$count" >"$out_dir/memory.ids" <<'PY'
 import json, sys
+count = int(sys.argv[2])
 ids = sorted({r["id"] for r in map(json.loads, open(sys.argv[1]))
               if r.get("record_type") == "node" and r.get("kind") == "Symbol"})
-print("\n".join(ids[:: max(1, len(ids) // 60)][:60]))
+# More claims than symbols: some symbols get several.
+ids = ids[:: max(1, len(ids) // count)][:count]
+print("\n".join(ids[n % len(ids)] for n in range(count)))
 PY
   while read -r id; do
     n=$((n + 1))
-    local common=(--agent-id "agent-$((n % 5))" --agent-kind codex --session-id "session-$((n % 12))"
-      --observed-at "2026-01-01T00:$(printf %02d $((n % 60))):00Z")
-    rm -f "$part"
-    "$eg_bin" write failure "${common[@]}" --source-handle "f:$n" --failure-kind command_failure \
-      --exit-code 1 --text "build failed, case $n" --failed-on "$id" --out "$part" >/dev/null
-    cat "$part" >>"$out"
-    rm -f "$part"
-    "$eg_bin" write observation "${common[@]}" --source-handle "o:$n" --confidence 0.9 \
-      --text "note $n on this symbol" --evidence-target "$id" --evidence-domain codegraph \
-      --graph "$graph" --out "$part" >/dev/null
-    cat "$part" >>"$out"
+    write_claims "$graph" "$parts" "$n" "$id" &
+    ((n % 4)) || wait
   done <"$out_dir/memory.ids"
+  wait
+  : >"$out"
+  for ((i = 1; i <= n; i++)); do
+    cat "$parts.$i.f" "$parts.$i.o" >>"$out"
+    rm "$parts.$i.f" "$parts.$i.o"
+  done
 }
 
 # Scans the repositories that every store holds, once.
@@ -119,8 +132,9 @@ scan_shared_graphs() {
 
 # Builds the store for one size once; later runs reuse it.
 build_store() {
-  local commits="$1" store="$out_dir/h$1.store" graph
+  local size="$1" commits="${1%x*}" claims=60 store="$out_dir/h$1.store" graph
   [[ -f "$store.done" ]] && return 0
+  [[ "$size" != *x* ]] || claims="${size#*x}"
   rm -rf "$store"
   "$eg_bin" scan-history "$corpus/semver" --max-commits "$commits" --no-index \
     --out "$out_dir/semver$commits.jsonl" >/dev/null 2>&1
@@ -134,8 +148,8 @@ for n in range(400):
 PY
   "$eg_bin" scan-logs "$out_dir/app.log" --repo-path "$corpus/semver" \
     --out "$out_dir/log.jsonl" >/dev/null 2>&1
-  write_memory "$out_dir/semver$commits.jsonl" "$out_dir/memory$commits.jsonl"
-  for graph in "semver$commits" itoa json ripgrep log "memory$commits"; do
+  write_memory "$out_dir/semver$commits.jsonl" "$out_dir/memory$size.jsonl" "$claims"
+  for graph in "semver$commits" itoa json ripgrep log "memory$size"; do
     ingest "$out_dir/$graph.jsonl" "$store"
   done
   touch "$store.done"
@@ -252,12 +266,12 @@ questions=(
 )
 
 if [[ "$counters" == 1 ]]; then
-  printf '%-5s %-10s %15s %15s %15s %10s %10s\n' size question Ir reach_ir read_ir gets allocs
-  for commits in "${sizes[@]}"; do
-    build_store "$commits"
-    cg="$out_dir/cg.h$commits"
+  printf '%-8s %-10s %15s %15s %15s %10s %10s\n' size question Ir reach_ir read_ir gets allocs
+  for size in "${sizes[@]}"; do
+    build_store "$size"
+    cg="$out_dir/cg.h$size"
     rm -f "$cg" "$cg".*
-    start_daemon "$out_dir/h$commits.store" "$cg"
+    start_daemon "$out_dir/h$size.store" "$cg"
     # Callgrind counts calls while it does not collect, so the first dump
     # takes away those of opening the store.
     query hot_paths '{}' >/dev/null
@@ -274,7 +288,7 @@ if [[ "$counters" == 1 ]]; then
     for question in "${questions[@]}"; do
       label="${question%%|*}"
       callgrind_annotate --inclusive=yes --threshold=100 "$cg.$label" >"$cg.$label.incl" 2>/dev/null
-      python3 - "h$commits" "$label" "$cg.$label.incl" "$cg.$label" <<'PY'
+      python3 - "h$size" "$label" "$cg.$label.incl" "$cg.$label" <<'PY'
 import re, sys
 size, label, incl, profile = sys.argv[1:]
 total, spent = 0, {}
@@ -303,7 +317,7 @@ for line in open(profile):
             gets += calls
         elif re.search(r"__rust_alloc(_zeroed)?$", callee):
             allocs += calls
-print(f"{size:<5} {label:<10} {total:>15} {spent.get('reach', 0):>15} {spent.get('read_physical', 0):>15} {gets:>10} {allocs:>10}")
+print(f"{size:<8} {label:<10} {total:>15} {spent.get('reach', 0):>15} {spent.get('read_physical', 0):>15} {gets:>10} {allocs:>10}")
 PY
     done
   done
@@ -314,13 +328,16 @@ if [[ "$equivalence" == 1 ]]; then
   : >"$answers"
   build_churn_store
   stores=(churn)
-  for commits in "${sizes[@]}"; do
-    build_store "$commits"
-    stores+=("h$commits")
+  for size in "${sizes[@]}"; do
+    build_store "$size"
+    stores+=("h$size")
   done
   for store in "${stores[@]}"; do
     memory="$out_dir/memory-churn.jsonl" graph="$out_dir/churn.jsonl"
-    [[ "$store" == churn ]] || memory="$out_dir/memory${store#h}.jsonl" graph="$out_dir/semver${store#h}.jsonl"
+    [[ "$store" == churn ]] || {
+      graph="${store#h}"
+      memory="$out_dir/memory$graph.jsonl" graph="$out_dir/semver${graph%x*}.jsonl"
+    }
     start_daemon "$out_dir/$store.store" ""
     asked=('freshness_basis|{}' 'inspect_store|{}' 'hot_paths|{}'
       "symbol_at|{\"name\":\"$name\",\"commit\":\"$past\"}"
