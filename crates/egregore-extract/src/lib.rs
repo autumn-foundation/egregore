@@ -30,6 +30,9 @@ mod parsed;
 mod wants;
 mod write;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -277,6 +280,23 @@ impl<'s> Extractor<'s> {
     ///
     /// When the store refuses.
     pub fn write(&mut self, snapshot: &Snapshot, at: ValidTime) -> Result<Report, ExtractError> {
+        let (plan, files) = self.plan(snapshot, at)?;
+        let receipt = write::apply_all(self.store, &plan.steps, plan.at)?;
+        self.written = plan.written;
+        Ok(Report {
+            files,
+            unread: self.unread.len(),
+            receipt,
+            at: (!plan.steps.is_empty()).then_some(plan.at),
+        })
+    }
+
+    /// The steps of a write, and how many files the tree has.
+    fn plan(
+        &mut self,
+        snapshot: &Snapshot,
+        at: ValidTime,
+    ) -> Result<(write::Plan, usize), ExtractError> {
         let attribution = CrateAttributionIndex::from_facts(snapshot.manifests.clone());
         let tree = Tree::new(
             &self.repository,
@@ -306,15 +326,7 @@ impl<'s> Extractor<'s> {
         write.shared(tree.shared(&self.repository, &self.parsed))?;
 
         let (repo, ingest) = self.about(snapshot, &indexed, &problems);
-        let files = indexed.len();
-        let done = write.finish(repo, ingest, at)?;
-        self.written = done.written;
-        Ok(Report {
-            files,
-            unread: self.unread.len(),
-            receipt: done.receipt,
-            at: done.at,
-        })
+        Ok((write.plan(repo, ingest, at)?, indexed.len()))
     }
 
     /// The manifests that declare dependencies. Such a file has a node, though

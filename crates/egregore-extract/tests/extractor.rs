@@ -385,6 +385,26 @@ fn a_file_that_no_parser_can_read_is_a_problem_of_the_scan() {
 }
 
 #[test]
+fn a_new_problem_is_recorded_when_no_code_changed() {
+    let demo = Demo::new();
+    let store = demo.open();
+    let mut extractor = demo.extractor(&store);
+    demo.scan(&mut extractor, 1);
+    fs::write(demo.dir.path().join("src/odd.rs"), [0xff, 0xfe, 0x00]).unwrap();
+    let odd = demo.scan(&mut extractor, 2);
+    assert_eq!((odd.at, odd.unread), (Some(at(2)), 1));
+    let repo = demo.repository().node().key.into();
+    let ingests = store.with(NodeLabel::Ingest, "repo", &repo).unwrap();
+    let problems: Vec<_> = ingests
+        .iter()
+        .filter_map(|ingest| live(&store, ingest).unwrap().remove("problems"))
+        .collect();
+    assert_eq!(problems, [Value::from("non_utf8_source src/odd.rs")]);
+    // The same problem again is no news.
+    assert_eq!(demo.scan(&mut demo.extractor(&store), 3).at, None);
+}
+
+#[test]
 fn a_secret_in_the_code_never_reaches_the_store() {
     // In parts, so that no scanner takes this file for a leak.
     let secret = ["gh", "p_", "0123456789abcdefghijABCDEFGHIJ012345"].concat();
@@ -432,6 +452,36 @@ fn two_repositories_share_no_node() {
         .unwrap();
     assert_eq!(first.receipt, second.receipt);
     assert_eq!(first.receipt.nodes.created * 2, store.totals().nodes);
+}
+
+/// One transaction takes 50,000 writes. Here one file needs more than that, and
+/// so does one set of candidates that every function in it calls.
+#[test]
+fn a_file_too_large_for_one_transaction_can_come_and_go() {
+    use std::fmt::Write as _;
+    const CALLERS: usize = 50_010;
+    let demo = Demo::new();
+    let mut text = String::from("use crate::Cat;\n");
+    for n in 0..CALLERS {
+        writeln!(text, "fn f{n}(c: &[Cat]) {{ c[0].name() }}").unwrap();
+    }
+    let store = demo.open();
+    let mut extractor = demo.extractor(&store);
+    let lib = format!("pub mod greet;\n\n{LIB}");
+    extractor.read("src/lib.rs", Some(lib.as_bytes())).unwrap();
+    extractor
+        .read("src/greet.rs", Some(text.as_bytes()))
+        .unwrap();
+    extractor.write(&Snapshot::default(), at(1)).unwrap();
+    let set = named(&store, NodeLabel::Candidates, "name");
+    assert!(store.totals().edges > 2 * CALLERS);
+
+    extractor.forget("src/greet.rs");
+    let gone = extractor.write(&Snapshot::default(), at(2)).unwrap();
+    assert!(gone.receipt.nodes.deleted > CALLERS);
+    assert!(live(&store, &set).is_none());
+    let last = store.get_at(&set, at(1)).unwrap();
+    assert!(last.and_then(Found::live).is_some());
 }
 
 /// The other languages, and each odd case that the parsers have a fixture for.

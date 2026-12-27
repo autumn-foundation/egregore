@@ -1,11 +1,10 @@
 //! From what the store must hold to the batches that make it so.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
 
 use egregore_store::{
-    Batch, EdgeLabel, EdgeRef, NodeLabel, NodeRef, Properties, Receipt, Store, StoreError, Tally,
-    ValidTime, Value,
+    Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, StoreError,
+    Tally, ValidTime, Value,
 };
 
 use crate::Repository;
@@ -36,18 +35,18 @@ struct Shared {
     nodes: BTreeSet<NodeRef>,
 }
 
-/// The end of a [`Write`].
+/// A write that is ready.
 #[derive(Debug)]
-pub struct Done {
-    pub receipt: Receipt,
-    /// `None` when nothing changed.
-    pub at: Option<ValidTime>,
+pub struct Plan {
+    /// Empty when the store has it all.
+    pub steps: Vec<Step>,
+    pub at: ValidTime,
     pub written: Written,
 }
 
 /// One change of the store.
 #[derive(Debug, Clone)]
-enum Step {
+pub enum Step {
     Put(NodeRef, Properties),
     Remove(NodeRef),
     Link(EdgeRef, Properties),
@@ -55,24 +54,30 @@ enum Step {
 }
 
 /// One write of a whole tree.
+///
+/// The next scan finds what a file has through the links from the repository.
+/// So a write that stops half way must leave no node without the link that
+/// holds it. The steps are in this order:
+///
+/// 1. The nodes of each file. The link that holds a node comes right after the
+///    node, and [`parts`] never ends between the two.
+/// 2. The nodes that files share.
+/// 3. The other links, new and old.
+/// 4. The nodes that go, each one before the node that holds it. Only that one
+///    link is left, so the removal of a node that half the code uses fits in
+///    one transaction.
 #[derive(Debug)]
 pub struct Write<'a> {
     store: &'a Store,
     repository: &'a Repository,
     written: Written,
     /// The files that the store has and that no [`Write::file`] named yet.
-    gone: BTreeSet<NodeRef>,
-    /// The steps come in this order, so that each edge finds its ends. First
-    /// the nodes of each file, with the links that hold them.
+    unnamed: BTreeSet<NodeRef>,
     files: Vec<Step>,
-    /// The part of `files` that is one file.
-    together: Vec<Range<usize>>,
-    /// The other nodes.
-    nodes: Vec<Step>,
-    /// The other edges.
+    shared: Vec<Step>,
     edges: Vec<Step>,
-    digests: Vec<(NodeRef, [u8; 32])>,
-    shared: Option<Shared>,
+    gone: Vec<Step>,
+    shared_gone: Vec<Step>,
 }
 
 impl<'a> Write<'a> {
@@ -81,7 +86,7 @@ impl<'a> Write<'a> {
         repository: &'a Repository,
         written: Written,
     ) -> Result<Self, ExtractError> {
-        let gone = store
+        let unnamed = store
             .links(&repository.node())?
             .into_iter()
             .map(|edge| edge.target)
@@ -90,43 +95,55 @@ impl<'a> Write<'a> {
             store,
             repository,
             written,
-            gone,
+            unnamed,
             files: Vec::new(),
-            together: Vec::new(),
-            nodes: Vec::new(),
+            shared: Vec::new(),
             edges: Vec::new(),
-            digests: Vec::new(),
-            shared: None,
+            gone: Vec::new(),
+            shared_gone: Vec::new(),
         })
     }
 
     /// The tree has this file, with these nodes and links.
     pub fn file(&mut self, file: NodeRef, wants: Wants) -> Result<(), ExtractError> {
-        self.gone.remove(&file);
+        self.unnamed.remove(&file);
         let digest = wants.digest();
         if self.written.files.get(&file) == Some(&digest) {
             return Ok(());
         }
         let stored = Stored::inside(self.store, file.clone())?;
-        let start = self.files.len();
-        for node in stored.nodes {
-            if !wants.nodes.contains_key(&node) {
-                self.files.push(Step::Remove(node));
+        self.settle(stored, &wants);
+
+        let Wants { mut nodes, links } = wants;
+        let mut held: BTreeMap<NodeRef, Vec<(EdgeRef, Properties)>> = BTreeMap::new();
+        for (edge, properties) in links {
+            if edge.label == EdgeLabel::Contains {
+                let source = edge.source.clone();
+                held.entry(source).or_default().push((edge, properties));
+            } else {
+                self.edges.push(Step::Link(edge, properties));
             }
         }
-        let puts = wants.nodes.into_iter().map(|(n, p)| Step::Put(n, p));
-        self.files.extend(puts);
-        self.unlink(&wants.links, stored.links);
-        for (edge, properties) in wants.links {
-            let steps = if edge.label == EdgeLabel::Contains {
-                &mut self.files
-            } else {
-                &mut self.edges
-            };
-            steps.push(Step::Link(edge, properties));
+        let mut open = vec![self.repository.node()];
+        while let Some(holder) = open.pop() {
+            for (edge, properties) in held.remove(&holder).into_iter().flatten() {
+                // The first link holds the node. Another one can wait.
+                if let Some(content) = nodes.remove(&edge.target) {
+                    open.push(edge.target.clone());
+                    self.files.push(Step::Put(edge.target.clone(), content));
+                    self.files.push(Step::Link(edge, properties));
+                } else {
+                    self.edges.push(Step::Link(edge, properties));
+                }
+            }
         }
-        self.together.push(start..self.files.len());
-        self.digests.push((file, digest));
+        if let Some(node) = nodes.keys().next() {
+            return Err(ExtractError::NoPlace {
+                path: file.to_string(),
+                what: format!("{node}, which nothing contains"),
+            });
+        }
+        self.written.files.insert(file, digest);
         Ok(())
     }
 
@@ -145,117 +162,115 @@ impl<'a> Write<'a> {
                 nodes
             }
         };
-        let mut links = Vec::new();
-        for node in &before {
-            if wants.nodes.contains_key(node) {
-                links.extend(self.store.links(node)?);
-            } else {
-                self.nodes.push(Step::Remove(node.clone()));
+        for node in before {
+            for link in self.store.links(&node)? {
+                if !wants.links.contains_key(&link) {
+                    self.edges.push(Step::Unlink(link));
+                }
+            }
+            if !wants.nodes.contains_key(&node) {
+                self.shared_gone.push(Step::Remove(node));
             }
         }
-        self.shared = Some(Shared {
+        self.written.shared = Some(Shared {
             digest,
             nodes: wants.nodes.keys().cloned().collect(),
         });
-        self.unlink(&wants.links, links);
         let puts = wants.nodes.into_iter().map(|(n, p)| Step::Put(n, p));
-        self.nodes.extend(puts);
+        self.shared.extend(puts);
         let links = wants.links.into_iter().map(|(e, p)| Step::Link(e, p));
         self.edges.extend(links);
         Ok(())
     }
 
-    fn unlink(&mut self, wanted: &BTreeMap<EdgeRef, Properties>, stored: Vec<EdgeRef>) {
-        let old = stored.into_iter().filter(|edge| !wanted.contains_key(edge));
-        self.edges.extend(old.map(Step::Unlink));
+    /// Drops what the store has of a file and `wants` does not.
+    fn settle(&mut self, stored: Stored, wants: &Wants) {
+        let gone: BTreeSet<&NodeRef> = stored
+            .nodes
+            .iter()
+            .filter(|node| !wants.nodes.contains_key(node))
+            .collect();
+        for link in stored.links {
+            // The link that holds a node goes with the node.
+            let holds = link.label == EdgeLabel::Contains && gone.contains(&link.target);
+            if !holds && !wants.links.contains_key(&link) {
+                self.edges.push(Step::Unlink(link));
+            }
+        }
+        let inside_first = stored.nodes.iter().rev();
+        let gone = inside_first.filter(|node| gone.contains(node));
+        self.gone.extend(gone.cloned().map(Step::Remove));
     }
 
-    /// Writes it all, and the node of the repository. When something changed,
-    /// it also writes an `Ingest` node, as the last step.
-    pub fn finish(
+    /// Everything, with the node of the repository. When something changed, the
+    /// last step puts an `Ingest` node.
+    pub fn plan(
         mut self,
         mut repo: Properties,
         mut ingest: Properties,
         at: ValidTime,
-    ) -> Result<Done, ExtractError> {
-        let mut written = std::mem::take(&mut self.written);
-        written.files.extend(std::mem::take(&mut self.digests));
-        if self.shared.is_some() {
-            written.shared = self.shared.take();
-        }
-        for file in std::mem::take(&mut self.gone) {
+    ) -> Result<Plan, ExtractError> {
+        for file in std::mem::take(&mut self.unnamed) {
             // When it comes back, its last digest says nothing.
-            written.files.remove(&file);
+            self.written.files.remove(&file);
             let stored = Stored::inside(self.store, file)?;
-            self.nodes
-                .extend(stored.nodes.into_iter().map(Step::Remove));
+            self.settle(stored, &Wants::default());
         }
         let node = self.repository.node();
-        let before = self
-            .store
-            .get(&node)?
-            .and_then(egregore_store::Found::live)
-            .map(|version| version.properties);
-        let last = before
-            .as_ref()
-            .and_then(|properties| match properties.get("ingested") {
-                Some(Value::Integer(micros)) => Some(*micros),
-                _ => None,
-            });
+        let before = live(self.store, &node)?;
+        let last = match before.as_ref().and_then(|repo| repo.get("ingested")) {
+            Some(Value::Integer(micros)) => Some(*micros),
+            _ => None,
+        };
         // A later write needs a later time, or a read of the past is not exact.
         let at = last.map_or(at, |last| {
             ValidTime::from_micros(at.micros().max(last.saturating_add(1)))
         });
 
         let mut steps = self.files;
-        steps.append(&mut self.nodes);
+        steps.append(&mut self.shared);
         steps.append(&mut self.edges);
+        steps.append(&mut self.gone);
+        steps.append(&mut self.shared_gone);
         if let Some(last) = last {
             repo.insert("ingested", Value::from(last));
-        }
-        if before.as_ref() == Some(&repo) && !changes(self.store, &steps, at)? {
-            return Ok(Done {
-                receipt: Receipt::default(),
-                at: None,
-                written,
-            });
+            ingest.insert("time", Value::from(last));
+            // A scan can see a new problem and no new code. And when the last
+            // write stopped half way, it has no such node.
+            let same = before.as_ref() == Some(&repo)
+                && live(self.store, &ingest_node(self.repository, last))?.as_ref() == Some(&ingest);
+            if same && !changes(self.store, &steps, at)? {
+                steps.clear();
+                let written = self.written;
+                return Ok(Plan { steps, at, written });
+            }
         }
         repo.insert("ingested", Value::from(at.micros()));
         ingest.insert("time", Value::from(at.micros()));
-        steps.insert(0, Step::Put(node.clone(), repo));
-        for file in &mut self.together {
-            *file = file.start + 1..file.end + 1;
-        }
-        let parts = [node.key.as_str(), &at.micros().to_string()];
-        let ingest_node = NodeRef::new(NodeLabel::Ingest, key::of_parts(NodeLabel::Ingest, &parts));
-        steps.push(Step::Put(ingest_node, ingest));
-
-        let mut receipt = Receipt::default();
-        let mut start = 0;
-        while start < steps.len() {
-            let end = cut(&self.together, start, start + MOST_STEPS).min(steps.len());
-            apply(
-                self.store,
-                &steps,
-                start..end,
-                &self.together,
-                at,
-                &mut receipt,
-            )?;
-            start = end;
-        }
-        Ok(Done {
-            receipt,
-            at: Some(at),
-            written,
-        })
+        steps.insert(0, Step::Put(node, repo));
+        steps.push(Step::Put(ingest_node(self.repository, at.micros()), ingest));
+        let written = self.written;
+        Ok(Plan { steps, at, written })
     }
+}
+
+/// The node of the scan of a repository at a time.
+fn ingest_node(repository: &Repository, micros: i64) -> NodeRef {
+    let parts = [repository.node().key, micros.to_string()];
+    let parts = parts.each_ref().map(String::as_str);
+    NodeRef::new(NodeLabel::Ingest, key::of_parts(NodeLabel::Ingest, &parts))
+}
+
+fn live(store: &Store, node: &NodeRef) -> Result<Option<Properties>, StoreError> {
+    let found = store.get(node)?.and_then(Found::live);
+    Ok(found.map(|version| version.properties))
 }
 
 /// What the store holds of one file.
 #[derive(Debug, Default)]
 struct Stored {
-    nodes: BTreeSet<NodeRef>,
+    /// Each one after the node that holds it.
+    nodes: Vec<NodeRef>,
     links: Vec<EdgeRef>,
 }
 
@@ -263,18 +278,16 @@ impl Stored {
     /// The file and everything in it.
     fn inside(store: &Store, file: NodeRef) -> Result<Self, StoreError> {
         let mut stored = Self::default();
+        let mut seen = BTreeSet::from([file.clone()]);
         let mut open = vec![file];
         while let Some(node) = open.pop() {
-            if stored.nodes.contains(&node) {
-                continue;
-            }
             for link in store.links(&node)? {
-                if link.label == EdgeLabel::Contains {
+                if link.label == EdgeLabel::Contains && seen.insert(link.target.clone()) {
                     open.push(link.target.clone());
                 }
                 stored.links.push(link);
             }
-            stored.nodes.insert(node);
+            stored.nodes.push(node);
         }
         Ok(stored)
     }
@@ -305,38 +318,59 @@ fn batch(steps: &[Step], at: ValidTime) -> Result<Batch, StoreError> {
     Ok(batch)
 }
 
-/// Where to end a part that starts at `start` and can go up to `most`. It is
-/// before a file that would not fit whole. The next scan finds what a file has
-/// through the links from the repository, so a write that stops half way must
-/// not leave a symbol without the link that holds it.
-fn cut(together: &[Range<usize>], start: usize, most: usize) -> usize {
-    let file = together.partition_point(|file| file.end <= most);
-    match together.get(file) {
-        Some(file) if file.start < most && file.start > start => file.start,
-        _ => most,
+/// The steps in parts of `most` or fewer. No part ends between a node and the
+/// link that holds it.
+pub fn parts(steps: &[Step], most: usize) -> Vec<&[Step]> {
+    let mut parts = Vec::new();
+    let mut rest = steps;
+    while !rest.is_empty() {
+        let (part, after) = rest.split_at(cut(rest, most));
+        parts.push(part);
+        rest = after;
+    }
+    parts
+}
+
+fn cut(steps: &[Step], most: usize) -> usize {
+    let holds = matches!(
+        steps.get(most),
+        Some(Step::Link(edge, _)) if edge.label == EdgeLabel::Contains
+    );
+    if holds && most > 1 {
+        most - 1
+    } else {
+        most.min(steps.len())
     }
 }
 
-/// Writes a part of the steps in one transaction, or in halves when the edges
-/// of the removed nodes are too many for one.
-fn apply(
+/// Writes the steps, one transaction for each part.
+pub fn apply_all(store: &Store, steps: &[Step], at: ValidTime) -> Result<Receipt, ExtractError> {
+    let mut receipt = Receipt::default();
+    for part in parts(steps, MOST_STEPS) {
+        apply(store, part, at, &mut receipt)?;
+    }
+    Ok(receipt)
+}
+
+/// Writes the steps in one transaction, or in halves when the edges of the
+/// removed nodes are too many for one.
+pub fn apply(
     store: &Store,
     steps: &[Step],
-    part: Range<usize>,
-    together: &[Range<usize>],
     at: ValidTime,
     receipt: &mut Receipt,
 ) -> Result<(), ExtractError> {
-    match store.apply(&batch(&steps[part.clone()], at)?) {
+    match store.apply(&batch(steps, at)?) {
         Ok(done) => {
             add(&mut receipt.nodes, done.nodes);
             add(&mut receipt.edges, done.edges);
             Ok(())
         }
-        Err(StoreError::TooLarge { .. }) if part.len() > 1 => {
-            let middle = cut(together, part.start, part.start + part.len() / 2);
-            apply(store, steps, part.start..middle, together, at, receipt)?;
-            apply(store, steps, middle..part.end, together, at, receipt)
+        Err(StoreError::TooLarge { .. }) if steps.len() > 1 => {
+            for half in parts(steps, steps.len().div_ceil(2)) {
+                apply(store, half, at, receipt)?;
+            }
+            Ok(())
         }
         Err(error) => Err(error.into()),
     }
@@ -347,23 +381,4 @@ const fn add(sum: &mut Tally, part: Tally) {
     sum.updated += part.updated;
     sum.deleted += part.deleted;
     sum.unchanged += part.unchanged;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::cut;
-
-    #[test]
-    fn a_part_ends_between_files() {
-        let files = [1..4, 4..9, 9..10];
-        assert_eq!(cut(&files, 0, 4), 4);
-        assert_eq!(cut(&files, 0, 6), 4);
-        assert_eq!(cut(&files, 0, 9), 9);
-        assert_eq!(cut(&files, 4, 30), 30);
-    }
-
-    #[test]
-    fn a_file_too_large_for_one_part_is_cut() {
-        assert_eq!(cut(&[1..4, 4..90], 4, 40), 40);
-    }
 }

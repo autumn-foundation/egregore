@@ -51,11 +51,13 @@ The links of the file itself, such as its imports, count from the first line.
 - It compares each file with what the store has, and writes the difference. The
   same code again writes nothing, also from a new process.
 - A write that changes something adds one `Ingest` node, and sets `head`, `dirty`
-  and `ingested` of the `Repo`.
+  and `ingested` of the `Repo`. A new problem, such as a file that no parser can
+  read, is a change too.
 - A write that is not later than the last one starts one microsecond after it.
 - A write that fits in one transaction is all or nothing. A first scan of a large
-  repository takes several. A file and its symbols are always in one, so a scan
-  that stops half way leaves nothing that the next one does not find.
+  repository takes several. Each node is written with the link that holds it, and
+  removed after everything in it. So a scan that stops half way leaves nothing
+  that the next one does not find.
 
 ## The comparison with `eg scan`
 
