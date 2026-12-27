@@ -338,7 +338,9 @@ impl SendError {
             // The alternate form keeps the cause: which read expired.
             Self::TimedOut(format!("{error:#}"))
         } else {
-            Self::Failed(error.to_string())
+            // zerg finds a daemon that is down by the first words. The
+            // cause after them says why.
+            Self::Failed(format!("{error:#}"))
         }
     }
 }
@@ -729,6 +731,22 @@ mod tests {
             panic!("a pending write is a timeout, got {sent:?}");
         };
         assert!(detail.contains("accepted the write"), "{detail}");
+    }
+
+    /// `zerg` matches the first words, and a person needs the last ones.
+    #[test]
+    fn a_daemon_that_is_not_there_is_a_failure_that_names_its_cause() {
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            .context("failed to connect to daemon")
+            .context("daemon health validation failed before ingest");
+        assert_eq!(
+            SendError::of_daemon(&error),
+            SendError::Failed(
+                "daemon health validation failed before ingest: \
+                 failed to connect to daemon: connection refused"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]

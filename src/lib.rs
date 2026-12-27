@@ -123,6 +123,9 @@ pub mod memory_health;
 pub mod memory_recall_eval;
 /// Agent-memory record retirement from recall (issue #156).
 pub mod memory_retire;
+/// The path that starts this program again as a child.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) mod own_binary;
 /// Order-preserving data parallelism for the history replay.
 pub(crate) mod parallel;
 /// Parser orchestration.
