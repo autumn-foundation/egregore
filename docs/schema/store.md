@@ -43,7 +43,9 @@ This table is `rule::choose`, and Verus proves what follows from it
 - The versions of a node always go forward in time. When a commit date goes
   back, the version starts one microsecond after the one before it. A date in
   the future counts as now.
-- An edge that ends stays readable at the times before its end.
+- An edge that ends stays readable at the times before its end. When it comes
+  back, the new one starts after the old one, so no moment has the edge twice.
+  This needs the batches of a repository in time order.
 - When a node comes back, its edges must be given again.
 - One batch needs at most 50,000 writes, the limit of one AletheiaDB
   transaction. A larger one is an error, and nothing is written.

@@ -1,12 +1,13 @@
 //! From a batch to the writes that it needs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use aletheiadb::{
-    EdgeId, NodeId, PropertyMap, PropertyMapBuilder, Timestamp, WriteOps as _, WriteTransaction,
+    EdgeId, NodeId, PropertyMap, PropertyMapBuilder, TimeRange, Timestamp, WriteOps as _,
+    WriteTransaction,
 };
 
-use super::{Receipt, Store, Tally, state};
+use super::{Receipt, Store, Tally, all_known, state};
 use crate::batch::{Batch, EdgeRef, NodeRef};
 use crate::error::StoreError;
 use crate::rule::{Action, Stored, Wanted, choose, next_time};
@@ -34,6 +35,7 @@ struct NewEdge {
     label: &'static str,
     target: End,
     properties: PropertyMap,
+    at: Timestamp,
 }
 
 /// The writes of one batch, each one chosen by the write rule.
@@ -54,6 +56,9 @@ struct Seen<'a> {
     /// `None` for a node that is not there, or that the batch removes.
     ends: HashMap<&'a NodeRef, Option<End>>,
     out: HashMap<(NodeId, EdgeLabel), HashMap<NodeId, EdgeId>>,
+    /// The edges out of a node that ended, but not before the time of the
+    /// batch.
+    ended: HashMap<NodeId, Vec<EdgeId>>,
 }
 
 impl Plan {
@@ -71,6 +76,7 @@ impl Plan {
             store,
             ends: HashMap::new(),
             out: HashMap::new(),
+            ended: HashMap::new(),
         };
         let mut ended = BTreeSet::new();
         for (node, wanted) in &batch.nodes {
@@ -81,7 +87,9 @@ impl Plan {
         }
         plan.receipt.edges.deleted = ended.len();
         for id in ended {
-            let at = plan.edge_time(store, id, now)?;
+            // The end is not part of the life of the edge, so an edge can end
+            // when its last version starts.
+            let at = plan.at.max(last_life(store, id)?.start());
             plan.ended_edges.push((id, at));
         }
         Ok(plan)
@@ -209,11 +217,20 @@ impl Plan {
                     edge: edge.clone(),
                     missing: node.clone(),
                 };
+                let source = source.ok_or_else(|| missing(&edge.source))?;
+                let target = target.ok_or_else(|| missing(&edge.target))?;
+                let at = match (source, target) {
+                    (End::Stored(source), End::Stored(target)) => {
+                        seen.free_from(source, edge.label, target, self.at)?
+                    }
+                    _ => self.at,
+                };
                 self.new_edges.push(NewEdge {
-                    source: source.ok_or_else(|| missing(&edge.source))?,
+                    source,
                     label: edge.label.name(),
-                    target: target.ok_or_else(|| missing(&edge.target))?,
+                    target,
                     properties: map(wanted).build(),
+                    at,
                 });
             }
             (Action::Update, Some(id), Some(wanted)) => {
@@ -236,12 +253,7 @@ impl Plan {
         id: EdgeId,
         now: ValidTime,
     ) -> Result<Timestamp, StoreError> {
-        let before = store
-            .db
-            .get_edge_history(id)?
-            .versions
-            .last()
-            .map(|version| version.temporal.valid_time().start().wallclock());
+        let before = Some(last_life(store, id)?.start().wallclock());
         let at = next_time(self.at.wallclock(), now.micros(), before);
         Ok(ValidTime::from_micros(at).stamp())
     }
@@ -269,7 +281,7 @@ impl Plan {
                 id(edge.target),
                 edge.label,
                 edge.properties.clone(),
-                Some(self.at),
+                Some(edge.at),
             )?;
         }
         for (id, properties, at) in &self.changed_edges {
@@ -313,6 +325,61 @@ impl<'a> Seen<'a> {
         self.out.insert((source, label), edges);
         Ok(id)
     }
+
+    /// The first moment from `at` on at which the edge is not there already.
+    ///
+    /// Versions that share a time are a microsecond apart, so an edge can end
+    /// just after the time of the batch that brings it back. Batches in time
+    /// order leave no gap between those lives, so this finds the last one.
+    fn free_from(
+        &mut self,
+        source: NodeId,
+        label: EdgeLabel,
+        target: NodeId,
+        at: Timestamp,
+    ) -> Result<Timestamp, StoreError> {
+        let db = &self.store.db;
+        let ended = |at| -> Vec<EdgeId> {
+            let live: HashSet<EdgeId> = db.get_outgoing_edges(source).into_iter().collect();
+            let mut past = db.get_outgoing_edges_at_time(source, at, all_known());
+            past.retain(|id| !live.contains(id));
+            past
+        };
+        let mut free = at;
+        let mut past = self
+            .ended
+            .entry(source)
+            .or_insert_with(|| ended(at))
+            .clone();
+        loop {
+            let mut next = free;
+            for id in past {
+                let edge = db.get_edge_at_time(id, free, all_known())?;
+                if edge.target == target && edge.has_label_str(label.name()) {
+                    next = next.max(last_life(self.store, id)?.end());
+                }
+            }
+            if next == free {
+                return Ok(free);
+            }
+            free = next;
+            past = ended(free);
+        }
+    }
+}
+
+/// The time in which the last version of an edge is true.
+fn last_life(store: &Store, id: EdgeId) -> Result<TimeRange, StoreError> {
+    store
+        .db
+        .get_edge_history(id)?
+        .versions
+        .last()
+        .map(|version| version.temporal.valid_time())
+        .ok_or_else(|| StoreError::Damaged {
+            place: format!("edge {id}"),
+            reason: "no version",
+        })
 }
 
 const fn wanted_state(wanted: Option<&Properties>) -> Wanted {

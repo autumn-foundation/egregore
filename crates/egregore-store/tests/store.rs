@@ -227,6 +227,34 @@ fn an_edge_that_ended_stays_readable_in_the_past() {
 }
 
 #[test]
+fn an_edge_that_returns_at_the_same_time_never_overlaps_its_past() {
+    let (_dir, store) = pair();
+    let write = |sites: Option<u8>| {
+        let mut batch = Batch::new(at(0));
+        match sites {
+            Some(site) => {
+                let sites = Properties::from([("sites", Value::from(vec![site]))]);
+                batch.link(calls("a", "b"), sites).unwrap()
+            }
+            None => batch.unlink(calls("a", "b")).unwrap(),
+        };
+        store.apply(&batch).unwrap();
+    };
+    // Every batch has the time of the first one.
+    for sites in [Some(1), None, Some(2), Some(3), None, Some(4)] {
+        write(sites);
+    }
+    for micros in 0..20 {
+        let moment = ValidTime::from_micros(at(0).micros() + micros);
+        assert!(store.edge_at(&calls("a", "b"), moment).unwrap().is_some());
+    }
+    assert_eq!(
+        store.edge_at(&calls("a", "b"), at(1)).unwrap(),
+        store.edge(&calls("a", "b")).unwrap()
+    );
+}
+
+#[test]
 fn one_batch_can_unlink_an_edge_and_remove_its_end() {
     let (_dir, store) = pair();
     let mut batch = Batch::new(at(10));

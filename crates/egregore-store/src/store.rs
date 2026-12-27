@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 
 use aletheiadb::config::durable_config_for_data_dir;
 use aletheiadb::{
-    AletheiaDB, EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError,
+    AletheiaDB, EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError, Timestamp,
 };
 
 use crate::batch::{Batch, EdgeRef, NodeRef};
@@ -191,10 +191,7 @@ impl Store {
         let Some(id) = self.id(node)? else {
             return Ok(None);
         };
-        // A commit can stamp its record a tick after the clock that a read
-        // sees. One second covers it, and no record is later than that.
-        let known = ValidTime::from_micros(ValidTime::now().micros().saturating_add(1_000_000));
-        match self.db.get_node_at_time(id, at.stamp(), known.stamp()) {
+        match self.db.get_node_at_time(id, at.stamp(), all_known()) {
             Ok(past) => found(node, &past.properties).map(Some),
             Err(aletheiadb::Error::Storage(StorageError::NodeNotFound(_))) => Ok(None),
             Err(error) => Err(error.into()),
@@ -241,6 +238,37 @@ impl Store {
         }
         found
             .map(|id| read(edge.label.properties(), &self.db.get_edge(id)?.properties))
+            .transpose()
+    }
+
+    /// The properties of an edge as it was at a moment, by what the store
+    /// knows now.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn edge_at(&self, edge: &EdgeRef, at: ValidTime) -> Result<Option<Properties>, StoreError> {
+        let (Some(source), Some(target)) = (self.id(&edge.source)?, self.id(&edge.target)?) else {
+            return Ok(None);
+        };
+        let mut found = None;
+        for id in self
+            .db
+            .get_outgoing_edges_at_time(source, at.stamp(), all_known())
+        {
+            let past = self.db.get_edge_at_time(id, at.stamp(), all_known())?;
+            if past.target == target
+                && past.has_label_str(edge.label.name())
+                && found.replace(past).is_some()
+            {
+                return Err(StoreError::Damaged {
+                    place: edge.to_string(),
+                    reason: "two edges at one moment",
+                });
+            }
+        }
+        found
+            .map(|past| read(edge.label.properties(), &past.properties))
             .transpose()
     }
 
@@ -301,6 +329,12 @@ impl Store {
         }
         Ok(edges)
     }
+}
+
+/// The transaction time that sees every record. A commit can stamp its record
+/// a tick after the clock that a read sees. One second covers it.
+fn all_known() -> Timestamp {
+    ValidTime::from_micros(ValidTime::now().micros().saturating_add(1_000_000)).stamp()
 }
 
 /// Checks that `dir` is a store of this layout, or makes it one.
