@@ -23,6 +23,14 @@ fn content(name: &str, doc: &str) -> Properties {
     ])
 }
 
+fn outside_content(name: &str) -> Properties {
+    Properties::from([
+        ("name", Value::from(name)),
+        ("repo", Value::from("repo")),
+        ("kind", Value::from("function")),
+    ])
+}
+
 fn calls(source: &str, target: &str) -> EdgeRef {
     EdgeRef::new(symbol(source), EdgeLabel::Calls, symbol(target))
 }
@@ -395,12 +403,7 @@ fn two_labels_can_share_a_key() {
     let (_dir, store) = pair();
     let outside = NodeRef::new(NodeLabel::Outside, "repo:a");
     let mut batch = Batch::new(at(10));
-    batch
-        .put(
-            outside.clone(),
-            Properties::from([("name", Value::from("a"))]),
-        )
-        .unwrap();
+    batch.put(outside.clone(), outside_content("a")).unwrap();
     assert_eq!(store.apply(&batch).unwrap().nodes, tally(1, 0, 0, 0));
     assert!(store.get(&outside).unwrap().is_some());
 }
@@ -439,7 +442,7 @@ fn outside(numbers: std::ops::Range<usize>) -> Batch {
     let mut batch = Batch::new(at(0));
     for n in numbers {
         let node = NodeRef::new(NodeLabel::Outside, n.to_string());
-        let properties = Properties::from([("name", Value::from("x"))]);
+        let properties = outside_content("x");
         batch.put(node, properties).unwrap();
     }
     batch
@@ -491,4 +494,43 @@ fn a_first_start_that_stopped_half_way_starts_again() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("egregore-store.new"), "lay").unwrap();
     assert!(Store::open(dir.path()).is_ok());
+}
+
+#[test]
+fn the_links_of_a_node_are_those_that_are_there_now() {
+    let (_dir, store) = pair();
+    assert_eq!(store.links(&symbol("a")).unwrap(), [calls("a", "b")]);
+    assert_eq!(store.links(&symbol("b")).unwrap(), []);
+    assert_eq!(store.links(&symbol("none")).unwrap(), []);
+    remove(&store, 1, "b");
+    assert_eq!(store.links(&symbol("a")).unwrap(), []);
+}
+
+#[test]
+fn a_lookup_by_a_property_leaves_deleted_nodes_out() {
+    let (_dir, store) = pair();
+    let path = Value::from("repo/src/lib.rs");
+    let with = |property| store.with(NodeLabel::Symbol, property, &path).unwrap();
+    assert_eq!(with("path"), [symbol("a"), symbol("b")]);
+    // A property with no index too.
+    let one = Value::from("one");
+    let by_doc = store.with(NodeLabel::Symbol, "doc", &one).unwrap();
+    assert_eq!(by_doc, with("path"));
+    remove(&store, 1, "a");
+    assert_eq!(with("path"), [symbol("b")]);
+}
+
+#[test]
+fn a_preview_says_what_the_write_does_and_writes_nothing() {
+    let (_dir, store) = pair();
+    let before = store.totals();
+    let mut batch = Batch::new(at(1));
+    batch.put(symbol("a"), content("a", "two")).unwrap();
+    batch.remove(symbol("b")).unwrap();
+    let preview = store.preview(&batch).unwrap();
+    assert_eq!(store.totals(), before);
+    assert_eq!(doc(store.get(&symbol("a")).unwrap()).unwrap(), "one");
+    assert_eq!(store.apply(&batch).unwrap(), preview);
+    assert_eq!(preview.nodes, tally(0, 1, 1, 0));
+    assert_eq!(preview.edges, tally(0, 0, 1, 0));
 }

@@ -169,6 +169,15 @@ impl Store {
         Ok(plan.receipt)
     }
 
+    /// What [`Store::apply`] would do with `batch` now. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::apply`], but a batch of any size is fine.
+    pub fn preview(&self, batch: &Batch) -> Result<Receipt, StoreError> {
+        Ok(plan::Plan::new(self, batch, ValidTime::now())?.receipt)
+    }
+
     /// The node as it is now.
     ///
     /// # Errors
@@ -270,6 +279,78 @@ impl Store {
         found
             .map(|past| read(edge.label.properties(), &past.properties))
             .transpose()
+    }
+
+    /// The edges out of a node now, sorted.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn links(&self, source: &NodeRef) -> Result<Vec<EdgeRef>, StoreError> {
+        let Some(id) = self.id(source)? else {
+            return Ok(Vec::new());
+        };
+        let mut links = Vec::new();
+        for id in self.db.get_outgoing_edges(id) {
+            let edge = self.db.get_edge(id)?;
+            let target = self.db.get_node(edge.target)?;
+            let unknown = |reason| StoreError::Damaged {
+                place: format!("an edge from {source}"),
+                reason,
+            };
+            let label = EdgeLabel::ALL
+                .into_iter()
+                .find(|label| edge.has_label_str(label.name()))
+                .ok_or_else(|| unknown("a label that the store never writes"))?;
+            let end = NodeLabel::ALL
+                .into_iter()
+                .find(|label| target.has_label_str(label.name()))
+                .ok_or_else(|| unknown("a target that the store never writes"))?;
+            let Some(PropertyValue::String(key)) = target.properties.get(KEY) else {
+                return Err(unknown("a target with no key"));
+            };
+            links.push(EdgeRef::new(
+                source.clone(),
+                label,
+                NodeRef::new(end, key.to_string()),
+            ));
+        }
+        links.sort_unstable();
+        Ok(links)
+    }
+
+    /// The nodes of a label that are there now and have this value, sorted.
+    /// Without an index on the property it reads the whole label.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn with(
+        &self,
+        label: NodeLabel,
+        property: &'static str,
+        value: &Value,
+    ) -> Result<Vec<NodeRef>, StoreError> {
+        let mut nodes = Vec::new();
+        for id in self
+            .db
+            .find_nodes_by_property(label.name(), property, &value.to_property())
+        {
+            let stored = self.db.get_node(id)?.properties;
+            let key = match stored.get(KEY) {
+                Some(PropertyValue::String(key)) => key.to_string(),
+                _ => String::new(),
+            };
+            let node = NodeRef::new(label, key);
+            if node.key.is_empty() {
+                return Err(damaged(&node, "no key"));
+            }
+            if state(&node, &stored)?.1 {
+                nodes.push(node);
+            }
+        }
+        nodes.sort_unstable();
+        Ok(nodes)
     }
 
     /// Runs a query in AQL, which can only read. The rows come from an
