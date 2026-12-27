@@ -9,6 +9,13 @@
 //! same facts as over a full read. It errs on the side of more. Every record
 //! outside the code graph (tasks, failures, logs) is picked, with the code
 //! that it names.
+//!
+//! A history that is kept as versions is walked the same way, over the one
+//! node or edge that each line of commits has for a record. The ID of a
+//! record says its kind, its path, its name and the ends of an edge, so the
+//! newest version tells them for all. The ID of a record that is deleted now
+//! is still there. The `CHANGED_IN` edges of such a history are not stored:
+//! [`Walk::hops`] adds them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -132,11 +139,6 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the store cannot read a node or edge.
     pub fn reach(&self, question: Question<'_>) -> AdapterResult<Reach> {
-        // The walk follows stored edges, and a versioned history keeps the
-        // edges of every commit on one node.
-        if self.has_versioned_history() {
-            return Ok(Reach(None));
-        }
         let mut walk = Walk {
             sink: self,
             picked: Selection::default(),
@@ -285,12 +287,20 @@ impl Walk<'_> {
             .map_err(|error| read_back_error("reach", error.to_string()))
     }
 
+    /// Every node that holds a version of `id`.
+    fn nodes_of(&self, id: &str) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = self.sink.node_lookup.nodes_of(id).collect();
+        nodes.extend(self.sink.history.nodes_of(id));
+        nodes
+    }
+
+    /// Every node with the label of `kind`, also one of a versioned history.
     fn of_kind(&self, kind: NodeKind) -> Vec<NodeId> {
         self.sink.db.scan_nodes_by_label(node_label(kind)).collect()
     }
 
     fn is_kind(&self, id: &str, wanted: &[NodeKind]) -> AdapterResult<bool> {
-        for node in self.sink.node_lookup.nodes_of(id) {
+        for node in self.nodes_of(id) {
             if let Some(kind) = self.property(node, "kind")?
                 && wanted.iter().any(|wanted| wanted.as_str() == kind)
             {
@@ -309,17 +319,14 @@ impl Walk<'_> {
     ) -> AdapterResult<Vec<Hop>> {
         let failed = |error: ::aletheiadb::Error| read_back_error("reach", error.to_string());
         let mut hops: BTreeMap<String, Hop> = BTreeMap::new();
-        for node in self.sink.node_lookup.nodes_of(id) {
+        for node in self.nodes_of(id) {
             for &label in labels {
+                let db = &self.sink.db;
                 let edges: Vec<EdgeId> = match direction {
-                    Direction::In => self
-                        .sink
-                        .view_incoming_edges_with_label(node, label.as_str()),
-                    Direction::Out => self
-                        .sink
-                        .view_outgoing_edges_with_label(node, label.as_str()),
+                    Direction::In => db.get_incoming_edges_with_label(node, label.as_str()),
+                    Direction::Out => db.get_outgoing_edges_with_label(node, label.as_str()),
                 };
-                for edge in edges {
+                for edge in self.sink.stored_edges(edges) {
                     let stored = self.sink.view_edge(edge).map_err(failed)?;
                     let text = |key: &str| {
                         stored
@@ -334,6 +341,33 @@ impl Walk<'_> {
                     if let (Some(edge), Some(far)) = (text("codegraph_id"), far) {
                         hops.entry(edge.clone()).or_insert(Hop { edge, label, far });
                     }
+                }
+            }
+        }
+        if labels.contains(&EdgeLabel::ChangedIn) {
+            let history = &self.sink.history;
+            let edges = match direction {
+                Direction::In => history.changed_in_to(id),
+                Direction::Out => history.changed_in_of(id),
+            };
+            for edge in edges {
+                if let GraphRecord::Edge {
+                    id,
+                    label,
+                    source,
+                    target,
+                    ..
+                } = edge
+                {
+                    let far = match direction {
+                        Direction::In => source,
+                        Direction::Out => target,
+                    };
+                    hops.entry(id.clone()).or_insert(Hop {
+                        edge: id,
+                        label,
+                        far,
+                    });
                 }
             }
         }
@@ -370,8 +404,7 @@ impl Walk<'_> {
         for hop in self.hops(id, &[EdgeLabel::DriftsFrom], Direction::Out)? {
             self.pick_hop(&hop)?;
         }
-        let versions: Vec<NodeId> = self.sink.node_lookup.nodes_of(id).collect();
-        for node in versions {
+        for node in self.nodes_of(id) {
             for key in ["drift_target_record_id", "drift_prior_record_id"] {
                 if let Some(about) = self.property(node, key)? {
                     self.pick(&about)?;
@@ -433,10 +466,11 @@ impl Walk<'_> {
         for node in self.of_kind(NodeKind::Commit) {
             commits.extend(self.property(node, "git_commit")?);
         }
-        Ok(self
-            .sink
+        let sink = self.sink;
+        Ok(sink
             .node_lookup
             .commit_names()
+            .chain(sink.history.commit_names())
             .all(|name| commits.contains(name)))
     }
 
@@ -518,6 +552,7 @@ impl Walk<'_> {
             .node_lookup
             .ids_at(&between)
             .map(str::to_owned)
+            .chain(self.sink.history.ids_changed_at(&between))
             .collect();
         for sha in &between {
             ids.extend(
@@ -650,7 +685,7 @@ impl Walk<'_> {
             NodeKind::File => path == Some(handle),
             _ => name == Some(handle) || (path.is_some() && path == file),
         })?;
-        if self.sink.node_lookup.contains(handle) {
+        if !self.nodes_of(handle).is_empty() {
             found.insert(handle.to_owned());
         }
         for id in &found {
@@ -680,7 +715,7 @@ impl Walk<'_> {
                         .is_some_and(|rest| rest.ends_with("::") || rest.ends_with('.'))
             }),
         })?;
-        if self.sink.node_lookup.contains(handle) {
+        if !self.nodes_of(handle).is_empty() {
             found.insert(handle.to_owned());
         }
         self.radius_of(found, depth)
@@ -738,7 +773,7 @@ impl Walk<'_> {
     fn imports(&mut self, seeds: &BTreeSet<String>) -> AdapterResult<()> {
         let mut wanted = BTreeSet::new();
         for id in seeds {
-            for node in self.sink.node_lookup.nodes_of(id) {
+            for node in self.nodes_of(id) {
                 if let Some(name) = self.property(node, "name")? {
                     wanted.insert(import_match_name(&name).to_owned());
                 }

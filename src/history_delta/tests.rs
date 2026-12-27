@@ -1040,7 +1040,11 @@ fn store_order_runs_equal_sorting_by_serialized_line() {
             materialized.into_iter().filter(|_| next(3) > 0).collect();
         let expected =
             sorted_by_serialized_line(run.iter().map(|(_, record)| record.clone()).collect());
-        assert_eq!(Rebuilt::placed(run).in_file_order(), expected);
+        let mut placed = PlacedRecords::default();
+        for (origin, record) in run {
+            placed.push(origin, record);
+        }
+        assert_eq!(Rebuilt::placed(placed).in_file_order(), expected);
     }
 }
 
@@ -1250,14 +1254,14 @@ fn planned_view(records: &[GraphRecord], view: &HistoryView) -> Option<Vec<Graph
         planner.push(record);
     }
     let plan = planner.plan(view)?;
-    let mut placed = Vec::new();
+    let mut placed = PlacedRecords::default();
     for (index, record) in records.iter().enumerate() {
         if plan.keeps(index) {
             plan.place(index, record.clone(), &mut placed);
         }
     }
     assert_eq!(
-        placed.len(),
+        placed.records.len(),
         plan.emitted(),
         "emitted() counts what is placed"
     );

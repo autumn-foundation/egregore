@@ -36,8 +36,9 @@ pub use aletheiadb::{
 };
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{
-    EmbeddedAletheiaSink, HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory, Question, Reach,
-    SharedStoreFacts, StoreReadSnapshot, StoredVersion, StoredVersionBody, StoredVersionClass,
+    EmbeddedAletheiaSink, HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory, PlannedRead, PlannedView,
+    Question, Reach, SharedStoreFacts, StoreReadSnapshot, StoredVersion, StoredVersionBody,
+    StoredVersionClass,
 };
 #[cfg(feature = "embedded-aletheiadb")]
 pub use aletheiadb::{

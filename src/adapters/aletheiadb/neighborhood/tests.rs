@@ -1,11 +1,15 @@
 //! The partial read against the full read: the answer has to be the same text.
 
-use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{
+    Rng, SeedableRng,
+    rngs::StdRng,
+    seq::{IteratorRandom, SliceRandom},
+};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    adapters::ingest_records,
+    adapters::{aletheiadb::versions::tests as versions, ingest_records},
     cli::blast_radius::{parse_range, range_anchors},
     current_view::current_view,
     explore::{self, BrowseQuery, ListedPage},
@@ -235,6 +239,61 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
     }
 
     let all_code: Vec<&String> = files.iter().chain(&symbols).chain(&modules).collect();
+    records.extend(random_claims(rng, &all_code));
+    records.extend(random_spans(rng, &repos));
+    // An embedded store has a vector node for each symbol.
+    for number in 0..SYMBOLS {
+        let id = other_id("semantic:v1", number);
+        records.push(node(&id, "EmbeddingVector", &json!({})));
+    }
+    for number in 0..3 {
+        records.extend(random_drift(rng, number, &symbols));
+    }
+    // Deletions, and some records that come back.
+    let commits: BTreeSet<String> = (0..COMMITS * 2).map(|c| code_id("commit", c)).collect();
+    for number in 0..rng.gen_range(0..6) {
+        let victim = records
+            .iter()
+            .filter(|record| {
+                // Only an evicted repository loses its commits.
+                let commit = record["kind"] == "Commit"
+                    || record["target"]
+                        .as_str()
+                        .is_some_and(|id| commits.contains(id));
+                !commit && record["kind"] != "Repository" && record["record_type"] != "tombstone"
+            })
+            .collect::<Vec<_>>()
+            .choose(rng)
+            .copied()
+            .expect("records")
+            .clone();
+        records.push(json!({
+            "record_type": "tombstone", "id": format!("{CODE_PREFIX}v1:t:{number}"),
+            "schema_version": 1, "deleted_id": victim["id"], "summary": "gone",
+        }));
+        if rng.gen_bool(0.4) {
+            records.push(victim);
+        }
+    }
+    // Records of a repository that `eg forget-repo` evicted.
+    if rng.gen_bool(0.5) {
+        for victim in symbols.choose_multiple(rng, 3) {
+            let (id, schema_version) = eviction_tombstone_id(victim);
+            records.push(json!({
+                "record_type": "tombstone", "id": id, "schema_version": schema_version,
+                "deleted_id": victim, "summary": "evicted",
+            }));
+        }
+    }
+    records
+        .into_iter()
+        .map(|record| serde_json::from_value(record).expect("a record"))
+        .collect()
+}
+
+/// Tasks, failures, observations and log signatures that name `all_code`.
+fn random_claims(rng: &mut StdRng, all_code: &[&String]) -> Vec<Value> {
+    let mut records = Vec::new();
     let mut tasks: Vec<String> = Vec::new();
     for number in 0..14 {
         let (kind, extra) = [
@@ -294,55 +353,7 @@ fn random_records(rng: &mut StdRng) -> Vec<GraphRecord> {
             records.push(link);
         }
     }
-    records.extend(random_spans(rng, &repos));
-    // An embedded store has a vector node for each symbol.
-    for number in 0..SYMBOLS {
-        let id = other_id("semantic:v1", number);
-        records.push(node(&id, "EmbeddingVector", &json!({})));
-    }
-    for number in 0..3 {
-        records.extend(random_drift(rng, number, &symbols));
-    }
-    // Deletions, and some records that come back.
-    let commits: BTreeSet<String> = (0..COMMITS * 2).map(|c| code_id("commit", c)).collect();
-    for number in 0..rng.gen_range(0..6) {
-        let victim = records
-            .iter()
-            .filter(|record| {
-                // Only an evicted repository loses its commits.
-                let commit = record["kind"] == "Commit"
-                    || record["target"]
-                        .as_str()
-                        .is_some_and(|id| commits.contains(id));
-                !commit && record["kind"] != "Repository" && record["record_type"] != "tombstone"
-            })
-            .collect::<Vec<_>>()
-            .choose(rng)
-            .copied()
-            .expect("records")
-            .clone();
-        records.push(json!({
-            "record_type": "tombstone", "id": format!("{CODE_PREFIX}v1:t:{number}"),
-            "schema_version": 1, "deleted_id": victim["id"], "summary": "gone",
-        }));
-        if rng.gen_bool(0.4) {
-            records.push(victim);
-        }
-    }
-    // Records of a repository that `eg forget-repo` evicted.
-    if rng.gen_bool(0.5) {
-        for victim in symbols.choose_multiple(rng, 3) {
-            let (id, schema_version) = eviction_tombstone_id(victim);
-            records.push(json!({
-                "record_type": "tombstone", "id": id, "schema_version": schema_version,
-                "deleted_id": victim, "summary": "evicted",
-            }));
-        }
-    }
     records
-        .into_iter()
-        .map(|record| serde_json::from_value(record).expect("a record"))
-        .collect()
 }
 
 /// A replay of the history and the daemon give drift nodes different prefixes.
@@ -770,6 +781,189 @@ fn a_partial_read_answers_as_a_full_read_does() {
         // A store counts once for all of its pages.
         let least = if tool == "browse_nodes" { 7 } else { 15 };
         assert!(count > least, "only {count} calls of {tool} had an answer");
+    }
+    assert!(smaller > 300, "only {smaller} reads were partial");
+}
+
+/// The questions of every tool about the code of a scanned history.
+fn calls_about(rng: &mut StdRng, graph: &[GraphRecord]) -> Vec<Call> {
+    let mut handles: BTreeSet<String> = BTreeSet::new();
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let mut commits: BTreeSet<&str> = BTreeSet::new();
+    let mut linked: BTreeSet<&String> = BTreeSet::new();
+    for record in graph {
+        let GraphRecord::Node {
+            id,
+            kind,
+            name,
+            repo_relative_path,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        if matches!(
+            kind,
+            NodeKind::Repository | NodeKind::Commit | NodeKind::Change
+        ) {
+            linked.insert(id);
+        }
+        match kind {
+            NodeKind::Commit => {
+                commits.extend(record.temporal().map(|temporal| &*temporal.git_commit));
+            }
+            NodeKind::File => handles.extend(repo_relative_path.clone()),
+            NodeKind::Symbol => {
+                let name = name.as_deref().expect("a name");
+                names.insert(name);
+                linked.insert(id);
+                handles.extend([name.to_owned(), id.clone()]);
+                handles.extend(repo_relative_path.iter().map(|path| format!("{path}:1-1")));
+            }
+            _ => {}
+        }
+    }
+    let commits: Vec<&str> = commits.into_iter().collect();
+    let mut asked: Vec<(&'static str, String)> = vec![("hot_paths", String::new())];
+    for tool in ["blast_radius", "symbol_context", "candidate"] {
+        let some = handles.iter().choose_multiple(rng, 12);
+        asked.extend(some.into_iter().map(|handle| (tool, handle.clone())));
+    }
+    let some = linked.into_iter().choose_multiple(rng, 30);
+    asked.extend(some.into_iter().map(|id| ("node_neighbors", id.clone())));
+    for number in 0..14 {
+        asked.push(("task_evidence", other_id("project:v1", number)));
+        asked.push(("failure_history", other_id("project:v1", number)));
+    }
+    for name in names {
+        for commit in commits.choose_multiple(rng, 2) {
+            asked.push(("commit", format!("{name} {commit}")));
+        }
+        for day in [3, 14, 25] {
+            asked.push(("instant", format!("{name} 2026-02-{day:02}T12:00:00Z")));
+        }
+    }
+    for _ in 0..12 {
+        let pair: Vec<&&str> = commits.choose_multiple(rng, 2).collect();
+        asked.push(("range", format!("{}..{}", pair[0], pair[1])));
+        asked.push(("hot_paths", format!("{}..{}", pair[0], pair[1])));
+    }
+    asked
+        .into_iter()
+        .map(|(tool, handle)| Call {
+            tool,
+            handle,
+            depth: rng.gen_range(1..=3),
+            repo: None,
+        })
+        .collect()
+}
+
+/// A history kept as versions is walked to the same records as one that is
+/// kept as a copy for each commit.
+fn compare_layouts(seed: u64) -> (Vec<&'static str>, usize) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let repo = if seed == 0 {
+        versions::branched()
+    } else {
+        versions::random(seed)
+    };
+    let graph = repo.scan_all("history.jsonl");
+    let written = versions::records(&graph);
+    let code: Vec<&String> = written
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Node {
+                id,
+                kind: NodeKind::File | NodeKind::Symbol,
+                ..
+            } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let repos = [code_id("repo", 0), code_id("repo", 1)];
+    let mut later = random_claims(&mut rng, &code);
+    later.extend(random_spans(&mut rng, &repos));
+    // Code that is deleted after the replay, and some that comes back.
+    for (number, victim) in code.choose_multiple(&mut rng, 3).enumerate() {
+        later.push(json!({
+            "record_type": "tombstone", "id": format!("{CODE_PREFIX}v1:t:{number}"),
+            "schema_version": 1, "deleted_id": victim, "summary": "gone",
+        }));
+    }
+    let mut later: Vec<GraphRecord> = later
+        .into_iter()
+        .map(|record| serde_json::from_value(record).expect("a record"))
+        .collect();
+
+    let mut copies = versions::open(&repo.file("copies"));
+    let mut sink = versions::open(&repo.file("versions"));
+    versions::ingest(&mut copies, &graph);
+    versions::place(&mut sink, &graph);
+    // Copies refuse a link that names no commit when its target has several.
+    // One node for all of them takes it.
+    let refused = ingest_records(&later, &mut copies).failures;
+    later.retain(|record| !refused.iter().any(|row| row.record_id == record.id()));
+    assert_eq!(ingest_records(&later, &mut sink).failed, 0);
+    let full = sink.read_reach(&Reach(None)).expect("a full read");
+    assert_eq!(
+        lines(&full),
+        lines(&copies.read_reach(&Reach(None)).expect("a full read")),
+        "seed {seed}"
+    );
+
+    let mut answered = Vec::new();
+    let mut smaller = 0;
+    if compare_pages(&mut rng, &sink, &full) > 100 {
+        answered.push("browse_nodes");
+    }
+    for call in calls_about(&mut rng, &written) {
+        let part = call.part(&sink);
+        assert_eq!(
+            lines(&part),
+            lines(&call.part(&copies)),
+            "seed {seed}, {call:?}"
+        );
+        smaller += usize::from(part.len() < full.len());
+        let expected = call.answer(full.clone());
+        if let Some(difference) = difference("", &call.answer(part), &expected) {
+            panic!("seed {seed}, {call:?}: {difference}");
+        }
+        if expected["ok"] == true {
+            answered.push(call.tool);
+        }
+    }
+    (answered, smaller)
+}
+
+#[test]
+fn a_partial_read_of_versions_is_a_partial_read_of_copies() {
+    let mut answered: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut smaller = 0;
+    let results: Vec<_> = std::thread::scope(|scope| {
+        // Every thread starts before the first is joined.
+        #[allow(clippy::needless_collect)]
+        let seeds: Vec<_> = (0..4)
+            .map(|seed| scope.spawn(move || compare_layouts(seed)))
+            .collect();
+        seeds
+            .into_iter()
+            .map(|seed| seed.join().expect("no difference"))
+            .collect()
+    });
+    for (tools, partial) in results {
+        smaller += partial;
+        for tool in tools {
+            *answered.entry(tool).or_insert(0) += 1;
+        }
+    }
+    for tool in TOOLS {
+        let count = answered.get(tool).copied().unwrap_or(0);
+        // A store counts once for all of its pages.
+        assert!(
+            count > 3 || (tool == "browse_nodes" && count > 0),
+            "only {count} calls of {tool} had an answer"
+        );
     }
     assert!(smaller > 300, "only {smaller} reads were partial");
 }

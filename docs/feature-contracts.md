@@ -490,8 +490,11 @@ cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes,
 `refresh`, `export`, `repair`). The placement model is specified and tested against a
 whole-state model in `src/history_lines.rs`. A store has one layout for good; what the
 layout does not take is refused with `history_versions_refused` (exit 1), never stored in
-part as copies. Honest limits: readers still rebuild the delta stream; daemon tools read
-the whole of such a store; `eg re-embed` sees only the current tree's records; the daemon
+part as copies. A query lane reads only the versions that its view shows
+(`versions/planned.rs`), and the daemon tools walk to the records they need (ADR 0026):
+the answers are those of a whole read, pinned by `versions/tests.rs` and
+`neighborhood/tests.rs`. Honest limits: a store with a cut-off commit is read whole;
+`eg re-embed` sees only the current tree's records; the daemon
 adds no commits; no conversion of an existing store yet.
 
 ### First-parent history replay (#651)

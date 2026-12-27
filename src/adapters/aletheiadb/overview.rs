@@ -185,6 +185,26 @@ impl EmbeddedAletheiaSink {
         Ok(versions)
     }
 
+    /// The ID of every stored node record, in order.
+    fn node_record_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.node_lookup.record_ids().collect();
+        if self.has_versioned_history() {
+            ids.extend(self.history.node_records());
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        ids
+    }
+
+    /// The nodes that hold a versioned history of `id`. The fields that a
+    /// list matches are part of the ID, so any version tells them.
+    fn versioned_nodes(&self, id: &str, hidden: &Hidden) -> BTreeSet<NodeId> {
+        if hidden.evicted.contains(id) {
+            return BTreeSet::new();
+        }
+        self.history.nodes_of(id)
+    }
+
     fn lend_node<T>(
         &self,
         node: NodeId,
@@ -206,11 +226,13 @@ impl EmbeddedAletheiaSink {
         mut visit: impl FnMut(&NodeShape<'_>),
     ) -> AdapterResult<()> {
         let hidden = self.hidden()?;
-        for (number, id) in self.node_lookup.record_ids().enumerate() {
+        for (number, id) in self.node_record_ids().into_iter().enumerate() {
             if number % KEEP_ON_EVERY == 0 {
                 keep_on()?;
             }
-            for node in self.visible_versions(id, &hidden)?.into_iter().rev() {
+            let ordinary = self.visible_versions(id, &hidden)?;
+            let versioned = self.versioned_nodes(id, &hidden);
+            for node in ordinary.into_iter().rev().chain(versioned) {
                 let known = self.lend_node(node, |node| {
                     let shape = shape_of(id, node)?;
                     Ok(shape.map(|shape| visit(&shape)).is_some())
@@ -232,7 +254,7 @@ impl EmbeddedAletheiaSink {
     ) -> AdapterResult<Vec<OwnershipRecord>> {
         let hidden = self.hidden()?;
         let mut records = Vec::new();
-        for (number, id) in self.node_lookup.record_ids().enumerate() {
+        for (number, id) in self.node_record_ids().into_iter().enumerate() {
             if number % KEEP_ON_EVERY == 0 {
                 keep_on()?;
             }
@@ -250,6 +272,7 @@ impl EmbeddedAletheiaSink {
                 });
             }
         }
+        self.versioned_ownership(&hidden, &mut keep_on, &mut records)?;
         for (number, (id, versions)) in self.edge_ids_by_record.iter().enumerate() {
             if number % KEEP_ON_EVERY == 0 {
                 keep_on()?;
@@ -272,6 +295,45 @@ impl EmbeddedAletheiaSink {
             }
         }
         Ok(records)
+    }
+
+    /// The part of [`Self::ownership_records`] that a versioned history has.
+    fn versioned_ownership(
+        &self,
+        hidden: &Hidden,
+        keep_on: &mut impl FnMut() -> AdapterResult<()>,
+        records: &mut Vec<OwnershipRecord>,
+    ) -> AdapterResult<()> {
+        for (number, id) in self.history.node_records().enumerate() {
+            if number % KEEP_ON_EVERY == 0 {
+                keep_on()?;
+            }
+            for node in self.versioned_nodes(id, hidden) {
+                let Some(kind) =
+                    self.lend_node(node, |node| Ok(shape_of(id, node)?.map(|shape| shape.kind)))?
+                else {
+                    continue;
+                };
+                if matches!(kind, NodeKind::Repository | NodeKind::SemanticDrift) {
+                    let whole = self.history_observations(id)?.into_iter();
+                    records.extend(whole.map(|record| OwnershipRecord::Whole(Box::new(record))));
+                    break;
+                }
+                records.push(self.lend_node(node, |node| owned_node(id, kind, node))?);
+            }
+        }
+        for (number, (id, edge)) in self.history.edge_records().enumerate() {
+            if number % KEEP_ON_EVERY == 0 {
+                keep_on()?;
+            }
+            if !hidden.evicted.contains(id)
+                && self.tells_the_owner(id, edge)?
+                && self.is_known_edge(id, edge)?
+            {
+                records.push(self.owning_edge(id, edge)?);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the label of `edge` can say who owns a node.
