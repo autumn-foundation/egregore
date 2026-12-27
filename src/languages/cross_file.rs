@@ -54,6 +54,7 @@ use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 
 mod callee_owner;
 pub mod incremental;
+pub mod meanings;
 
 pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm, Visibility};
 
@@ -1506,19 +1507,65 @@ pub fn apply_out_of_line_cfg_gates(
     records: &mut [GraphRecord],
     facts_by_file: &BTreeMap<String, FileFacts>,
 ) {
-    let known_paths = known_file_paths(records, facts_by_file);
+    let inherited = out_of_line_cfg_gates(facts_by_file, &known_file_paths(records, facts_by_file));
+    for record in records.iter_mut() {
+        let GraphRecord::Node {
+            kind: NodeKind::File | NodeKind::Symbol | NodeKind::Module,
+            repo_relative_path: Some(path),
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let Some(prefix) = inherited.get(path.as_str()) else {
+            continue;
+        };
+        if prefix.is_empty() {
+            continue;
+        }
+        let merged = merged_cfg_gates(prefix, record.cfg().map_or(&[], Vec::as_slice));
+        // `with_cfg` consumes the record; clone, stamp, and write back.
+        // Every record reaching this point has a non-empty merged chain.
+        let stamped = record.clone().with_cfg(merged);
+        *record = stamped;
+    }
+}
+
+/// The gates that a file inherits, then those of its own that are not among
+/// them.
+#[must_use]
+pub fn merged_cfg_gates(inherited: &[String], own: &[String]) -> Vec<String> {
+    let mut merged = inherited.to_vec();
+    for gate in own {
+        if !merged.contains(gate) {
+            merged.push(gate.clone());
+        }
+    }
+    merged
+}
+
+/// The gates that each file inherits from the declarations that load it, by
+/// path. [`apply_out_of_line_cfg_gates`] has the rules and stamps them.
+///
+/// `known_paths` is every path of the tree and must include the keys of
+/// `facts_by_file`.
+#[must_use]
+pub fn out_of_line_cfg_gates(
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    known_paths: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<String>> {
     // Resolve every out-of-line declaration once into (target, declaring
     // file, extracted chain) triples.
     let mut declarations: Vec<(String, String, Vec<String>)> = Vec::new();
     for (file, facts) in facts_by_file {
         for fact in &facts.out_of_line_mods {
-            if let Some(target) = resolve_out_of_line_target(file, fact, &known_paths) {
+            if let Some(target) = resolve_out_of_line_target(file, fact, known_paths) {
                 declarations.push((target, file.clone(), fact.cfg_gates.clone()));
             }
         }
     }
     if declarations.is_empty() {
-        return;
+        return BTreeMap::new();
     }
 
     // Fixpoint over declaring files' inherited gates: a declaring file's own
@@ -1564,37 +1611,7 @@ pub fn apply_out_of_line_cfg_gates(
             break;
         }
     }
-    if inherited.is_empty() {
-        return;
-    }
-
-    for record in records.iter_mut() {
-        let GraphRecord::Node {
-            kind: NodeKind::File | NodeKind::Symbol | NodeKind::Module,
-            repo_relative_path: Some(path),
-            ..
-        } = record
-        else {
-            continue;
-        };
-        let Some(prefix) = inherited.get(path.as_str()) else {
-            continue;
-        };
-        if prefix.is_empty() {
-            continue;
-        }
-        let existing = record.cfg().cloned().unwrap_or_default();
-        let mut merged = prefix.clone();
-        for gate in existing {
-            if !merged.contains(&gate) {
-                merged.push(gate);
-            }
-        }
-        // `with_cfg` consumes the record; clone, stamp, and write back.
-        // Every record reaching this point has a non-empty merged chain.
-        let stamped = record.clone().with_cfg(merged);
-        *record = stamped;
-    }
+    inherited
 }
 
 /// Every repo-relative file path the repo-wide out-of-line passes can resolve
@@ -2448,18 +2465,33 @@ fn record_same_file(
     }
 }
 
-/// Resolves every call site of one file against the repo-wide `index`
-/// (issues #152, #134), filling both the cross-file CALLS maps and the
-/// same-file labeling map. `facts` must be the file's (aux-helper remapped)
-/// facts and `caller_crate_root` its (remapped) crate root.
-fn resolve_file_calls(
+/// What one call site means in the tree.
+#[derive(Debug)]
+enum Meaning<'call, 'index> {
+    /// It names nothing in the repository.
+    Outside,
+    /// It dispatches through this trait, and no method in the repository can
+    /// be proven to answer it (issue #267).
+    OutsideDispatch(&'call str),
+    /// It names a function local to the caller's body (issue #422).
+    BlockLocal(&'index [&'index BlockLocalDefinitionFact], CallResolution),
+    /// It names one of these definitions.
+    Definitions(&'index [&'index DefinitionFact], CallResolution),
+}
+
+/// Resolves every call site of one file against the repo-wide `index` and
+/// gives `visit` each one with its simple name and its meaning, in source
+/// order. `facts` must be the file's (aux-helper remapped) facts and
+/// `caller_crate_root` its (remapped) crate root.
+///
+/// Every consumer of call resolution walks through here, so the rules exist
+/// once.
+fn walk_file_calls(
     index: &DefinitionIndex<'_>,
-    path: &str,
     facts: &FileFacts,
     caller_crate_root: &str,
-) -> FileCallMaps {
-    let mut maps = FileCallMaps::default();
-    let dispatch_suppressed = dispatch_suppressed_names(facts);
+    mut visit: impl FnMut(&CallSiteFact, &str, Meaning<'_, '_>),
+) {
     let definitions_by_id: BTreeMap<&str, &DefinitionFact> = facts
         .definitions
         .iter()
@@ -2470,13 +2502,7 @@ fn resolve_file_calls(
             continue;
         };
         if call.calls_local_binding {
-            record_unresolved(
-                path,
-                call,
-                simple_name,
-                &mut maps.diagnostics,
-                &mut maps.diagnostic_edges,
-            );
+            visit(call, simple_name, Meaning::Outside);
             continue;
         }
         // Lexically-scoped block-local recall (issue #422): an in-scope
@@ -2492,12 +2518,11 @@ fn resolve_file_calls(
                 1 => CallResolution::Resolved,
                 _ => CallResolution::Ambiguous,
             };
-            for definition in &block_locals {
-                if definition.repo_relative_path == path && definition.id != call.caller_id {
-                    record_same_file(&mut maps.same_file, call, &definition.id, status);
-                }
-            }
-            record_block_local_call(call, &block_locals, &mut maps.edges);
+            visit(
+                call,
+                simple_name,
+                Meaning::BlockLocal(&block_locals, status),
+            );
             continue;
         }
         // A function of the caller's own module is always in the caller's file,
@@ -2513,41 +2538,67 @@ fn resolve_file_calls(
         } else {
             index.candidates(call, simple_name, caller_crate_root)
         };
-        let is_dispatch = call.dispatch_trait.is_some();
-        // Same-file pairs are emitted by the per-file textual pass for
-        // ordinary names; for dispatch-suppressed names that pass stays
-        // silent, so this pass emits them — dispatch sites always, and static
-        // sites in a dispatch-suppressed body too.
-        let emit_same_file = is_dispatch
-            || dispatch_suppressed
-                .get(call.caller_id.as_str())
-                .is_some_and(|names| names.contains(simple_name.as_str()));
         let resolution = match candidates.as_slice() {
             [_] if calls_own_module => Some(CallResolution::Resolved),
             _ => index.call_resolution(call, &candidates, caller_crate_root),
         };
-        match resolution {
-            None => {
-                if let Some(trait_path) = &call.dispatch_trait {
-                    record_unresolved_dispatch(
-                        path,
-                        call,
-                        trait_path,
-                        &mut maps.dispatch_diagnostics,
-                        &mut maps.dispatch_diagnostic_edges,
-                    );
-                } else {
-                    record_unresolved(
-                        path,
-                        call,
-                        simple_name,
-                        &mut maps.diagnostics,
-                        &mut maps.diagnostic_edges,
-                    );
+        let meaning = match (resolution, &call.dispatch_trait) {
+            (Some(resolution), _) => Meaning::Definitions(&candidates, resolution),
+            (None, Some(trait_path)) => Meaning::OutsideDispatch(trait_path),
+            (None, None) => Meaning::Outside,
+        };
+        visit(call, simple_name, meaning);
+    }
+}
+
+/// Resolves every call site of one file against the repo-wide `index`
+/// (issues #152, #134), filling both the cross-file CALLS maps and the
+/// same-file labeling map ([`walk_file_calls`] has the rules).
+fn resolve_file_calls(
+    index: &DefinitionIndex<'_>,
+    path: &str,
+    facts: &FileFacts,
+    caller_crate_root: &str,
+) -> FileCallMaps {
+    let mut maps = FileCallMaps::default();
+    let dispatch_suppressed = dispatch_suppressed_names(facts);
+    walk_file_calls(
+        index,
+        facts,
+        caller_crate_root,
+        |call, simple_name, meaning| match meaning {
+            Meaning::Outside => record_unresolved(
+                path,
+                call,
+                simple_name,
+                &mut maps.diagnostics,
+                &mut maps.diagnostic_edges,
+            ),
+            Meaning::OutsideDispatch(trait_path) => record_unresolved_dispatch(
+                path,
+                call,
+                trait_path,
+                &mut maps.dispatch_diagnostics,
+                &mut maps.dispatch_diagnostic_edges,
+            ),
+            Meaning::BlockLocal(block_locals, status) => {
+                for definition in block_locals {
+                    if definition.repo_relative_path == path && definition.id != call.caller_id {
+                        record_same_file(&mut maps.same_file, call, &definition.id, status);
+                    }
                 }
+                record_block_local_call(call, block_locals, &mut maps.edges);
             }
-            Some(resolution) => {
-                for candidate in &candidates {
+            Meaning::Definitions(candidates, resolution) => {
+                // Same-file pairs are emitted by the per-file textual pass for
+                // ordinary names; for dispatch-suppressed names that pass stays
+                // silent, so this pass emits them — dispatch sites always, and
+                // static sites in a dispatch-suppressed body too.
+                let emit_same_file = call.dispatch_trait.is_some()
+                    || dispatch_suppressed
+                        .get(call.caller_id.as_str())
+                        .is_some_and(|names| names.contains(simple_name));
+                for candidate in candidates {
                     if candidate.repo_relative_path == path && candidate.id != call.caller_id {
                         record_same_file(&mut maps.same_file, call, &candidate.id, resolution);
                     }
@@ -2561,8 +2612,8 @@ fn resolve_file_calls(
                     );
                 }
             }
-        }
-    }
+        },
+    );
     maps
 }
 
@@ -2808,10 +2859,61 @@ pub fn cross_file_route_records(
     let remapped = apply_crate_root_remap(facts_by_file, &remap);
     let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
     let index = DefinitionIndex::build(facts_by_file, remap.clone());
+    merged_links(route_links(facts_by_file, &remap, &index))
+        .into_iter()
+        .map(|((source, target), link)| {
+            GraphRecord::edge(
+                EdgeLabel::RegistersRoute,
+                source,
+                target,
+                Some("1.0".to_owned()),
+                link.summary,
+            )
+            .with_resolution(CallResolution::Resolved)
+        })
+        .collect()
+}
 
-    // (owner_id, handler_symbol_id) -> summary, collapsing repeated
-    // registrations between the same pair.
-    let mut edges: BTreeMap<(String, String), String> = BTreeMap::new();
+/// One use of a symbol by another, over every site.
+#[derive(Debug, Clone, Default)]
+struct Link {
+    summary: String,
+    /// Whether a site is a struct literal that names every field.
+    exhaustive: bool,
+    sites: Vec<SourceSpan>,
+}
+
+/// Source and target of each [`Link`].
+type Links = BTreeMap<(String, String), Link>;
+
+/// The links of every file as one map. A pair in two files keeps the summary
+/// of the first.
+fn merged_links(files: BTreeMap<String, Links>) -> Links {
+    let mut merged = Links::new();
+    for (ends, link) in files.into_values().flatten() {
+        match merged.entry(ends) {
+            std::collections::btree_map::Entry::Vacant(place) => {
+                place.insert(link);
+            }
+            std::collections::btree_map::Entry::Occupied(mut place) => {
+                let first = place.get_mut();
+                first.exhaustive |= link.exhaustive;
+                first.sites.extend(link.sites);
+            }
+        }
+    }
+    merged
+}
+
+/// The route registrations of each file that resolve to one handler
+/// ([`cross_file_route_records`] has the rules). `facts_by_file` are the facts
+/// with `remap` applied, and `index` is built from them.
+fn route_links(
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    remap: &BTreeMap<String, String>,
+    index: &DefinitionIndex<'_>,
+) -> BTreeMap<String, Links> {
+    let mut files: BTreeMap<String, Links> = BTreeMap::new();
     for (path, facts) in facts_by_file {
         let caller_crate_root = remap
             .get(path)
@@ -2858,30 +2960,21 @@ pub fn cross_file_route_records(
             if target.id == site.owner_id {
                 continue;
             }
-            edges
+            let link = files
+                .entry(path.clone())
+                .or_default()
                 .entry((site.owner_id.clone(), target.id.clone()))
-                .or_insert_with(|| {
-                    format!(
+                .or_insert_with(|| Link {
+                    summary: format!(
                         "{} registers route {}",
                         site.owner_name, site.handler_display
-                    )
+                    ),
+                    ..Link::default()
                 });
+            link.sites.push(site.span);
         }
     }
-
-    edges
-        .into_iter()
-        .map(|((source, target), summary)| {
-            GraphRecord::edge(
-                EdgeLabel::RegistersRoute,
-                source,
-                target,
-                Some("1.0".to_owned()),
-                summary,
-            )
-            .with_resolution(CallResolution::Resolved)
-        })
-        .collect()
+    files
 }
 
 /// Computes the cross-file struct-literal `CONSTRUCTS` records for one scanned
@@ -2922,12 +3015,32 @@ pub fn cross_file_construct_records(
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
     let remapped = apply_crate_root_remap(facts_by_file, &remap);
     let facts_by_file: &BTreeMap<String, FileFacts> = &remapped;
+    merged_links(construct_links(facts_by_file, &remap))
+        .into_iter()
+        .map(|((source, target), link)| {
+            GraphRecord::edge(
+                EdgeLabel::Constructs,
+                source,
+                target,
+                Some("1.0".to_owned()),
+                link.summary,
+            )
+            .with_construct_exhaustive(link.exhaustive)
+        })
+        .collect()
+}
+
+/// The struct literals of each file that resolve to one type
+/// ([`cross_file_construct_records`] has the rules). `facts_by_file` are the
+/// facts with `remap` applied.
+fn construct_links(
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    remap: &BTreeMap<String, String>,
+) -> BTreeMap<String, Links> {
     let index = ImplTargetIndex::build(facts_by_file);
     let crate_name_roots = build_crate_name_roots(facts_by_file);
 
-    // (constructor_id, type_symbol_id) -> (summary, OR-of-site-exhaustiveness),
-    // collapsing repeated construction sites between the same pair.
-    let mut edges: BTreeMap<(String, String), (String, bool)> = BTreeMap::new();
+    let mut files: BTreeMap<String, Links> = BTreeMap::new();
     for (path, facts) in facts_by_file {
         let caller_crate_root = remap
             .get(path)
@@ -2947,30 +3060,19 @@ pub fn cross_file_construct_records(
             if target.id == site.constructor_id {
                 continue;
             }
-            let key = (site.constructor_id.clone(), target.id.clone());
-            let entry = edges.entry(key).or_insert_with(|| {
-                (
-                    format!("{} constructs {}", site.constructor_name, site.type_display),
-                    false,
-                )
-            });
-            entry.1 = entry.1 || site.is_exhaustive;
+            let link = files
+                .entry(path.clone())
+                .or_default()
+                .entry((site.constructor_id.clone(), target.id.clone()))
+                .or_insert_with(|| Link {
+                    summary: format!("{} constructs {}", site.constructor_name, site.type_display),
+                    ..Link::default()
+                });
+            link.exhaustive |= site.is_exhaustive;
+            link.sites.push(site.span);
         }
     }
-
-    edges
-        .into_iter()
-        .map(|((source, target), (summary, is_exhaustive))| {
-            GraphRecord::edge(
-                EdgeLabel::Constructs,
-                source,
-                target,
-                Some("1.0".to_owned()),
-                summary,
-            )
-            .with_construct_exhaustive(is_exhaustive)
-        })
-        .collect()
+    files
 }
 
 /// Builds the workspace crate-name → library-crate-root registry (issue #440)
@@ -3852,6 +3954,12 @@ fn record_candidate_edge(
     }
 }
 
+/// Whether an unresolved call is one that the graph records.
+fn names_an_outside_function(call: &CallSiteFact, simple_name: &str) -> bool {
+    !matches!(call.call_kind, CallKind::Method | CallKind::SelfMethod)
+        && !simple_name.chars().next().is_some_and(char::is_uppercase)
+}
+
 fn record_unresolved(
     caller_path: &str,
     call: &CallSiteFact,
@@ -3865,10 +3973,7 @@ fn record_unresolved(
     // tuple-struct constructors) are value constructions, not function calls
     // the graph tracks. Both are documented out of the unresolved contract to
     // keep the graph bounded.
-    if matches!(call.call_kind, CallKind::Method | CallKind::SelfMethod) {
-        return;
-    }
-    if simple_name.chars().next().is_some_and(char::is_uppercase) {
+    if !names_an_outside_function(call, simple_name) {
         return;
     }
     diagnostics
