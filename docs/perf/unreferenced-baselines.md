@@ -42,3 +42,24 @@ ripgrep file holds 605 `assert_eq!` markers.
 
 Answers: 12 (3 flag sets over the 4 graphs), sha256
 `30df5b76cf316132d7f7c1db5faf656205f99d481cc0ac14e26e159f6b91206f`.
+
+## After: alike markers looked up together
+
+`attribute_markers` groups the markers by path and name. It hashes each
+(repository, ordinal) ID once per group, takes the marker with that ID out of
+the group, and stops when the group is empty. k alike markers cost at most k
+hashes per repository.
+
+| run | Ir | Δ Ir | `lane` | Δ | `hashes` | Δ | allocs | Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| r2 | 547,285,693 | −35.1% | 122,812,388 | −70.7% | 2,766 | −96.0% | 350,358 | −27.4% |
+| r4 | 2,368,172,744 | −79.5% | 656,298,275 | −93.3% | 21,120 | −98.9% | 1,488,405 | −72.0% |
+| self | 30,151,700,057 | −18.2% | 5,618,014,394 | −54.5% | 49,597 | −96.7% | 18,234,253 | −13.4% |
+
+Hashes per marker over the three graphs, r2 / r4 / self: 58 / 401 / 32 before,
+2.3 / 4.4 / 1.1 after. They follow the size of the largest group before, and
+the number of repositories after.
+
+Answers sha256: `30df5b76cf316132d7f7c1db5faf656205f99d481cc0ac14e26e159f6b91206f`
+(identical to the baseline, over the same graphs). What is left on self is
+mostly reading the graph.
