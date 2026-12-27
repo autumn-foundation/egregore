@@ -15,6 +15,7 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/cli/<command>.md` — the per-command reference (one file per `eg` subcommand or query lane, e.g. `docs/cli/deps.md`, `docs/cli/who-imports.md`). `docs/cli/query.md` is the query-lane overview and `docs/cli/query-lanes.md` the lane catalog.
 - `docs/feature-contracts.md` — the full behavioral contract for every shipped surface (exit codes, determinism, trust labels, honest limits, issue history), grouped by area. This is where the long-form notes that used to live in this file went.
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
+- `docs/schema/store.md` — the new store (`crates/egregore-store`, ADR `the-database-is-the-engine`). `eg` does not use it yet. Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
 - `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.
@@ -134,12 +135,14 @@ cargo xtask fmt --fix        # cargo fmt --all
 cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
 cargo xtask test             # cargo test --all-targets for all four feature configs
 cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
+cargo xtask store            # tests and memory budget of crates/egregore-store
+cargo xtask verus            # Verus proofs in formal/verus (downloads Verus, or set VERUS)
 cargo xtask rerun --config nova    # same-commit rerun protocol + shuffle canary (20 runs); docs/ci/test-health.md
 ```
 
 Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. CI invokes them as `cargo --locked xtask <task>` and every task's cargo call passes `--locked`, so a manifest change pushed without its `Cargo.lock` fails instead of re-resolving; run `cargo --locked xtask lint` to check that locally. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
 
-CI (`.github/workflows/ci.yml`) runs these same tasks on every pull request and every push to trunk: `cargo xtask lint`, `cargo xtask test --config <name>` for each of the four configs, `cargo xtask query-latency` and `cargo xtask query-budget`, on `ubuntu-latest`. `release.yml` runs `cargo xtask dist` and `cargo xtask publish`. A new CI step is a task in `xtask/src`, not inline shell in a workflow. Running the matrix locally remains the pre-push practice — CI is the backstop, not a substitute.
+CI (`.github/workflows/ci.yml`) runs these same tasks on every pull request and every push to trunk: `cargo xtask lint`, `cargo xtask test --config <name>` for each of the four configs, `cargo xtask store`, `cargo xtask verus`, `cargo xtask query-latency` and `cargo xtask query-budget`, on `ubuntu-latest`. `release.yml` runs `cargo xtask dist` and `cargo xtask publish`. A new CI step is a task in `xtask/src`, not inline shell in a workflow. Running the matrix locally remains the pre-push practice — CI is the backstop, not a substitute.
 
 For ingestion work, also test against a temporary AletheiaDB data dir before touching the shared memory store.
 

@@ -1,0 +1,494 @@
+//! What a caller of the store sees.
+
+use egregore_store::{
+    Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, StoreError,
+    Tally, ValidTime, Value,
+};
+use tempfile::TempDir;
+
+const fn at(seconds: i64) -> ValidTime {
+    ValidTime::from_seconds(1_700_000_000 + seconds)
+}
+
+fn symbol(name: &str) -> NodeRef {
+    NodeRef::new(NodeLabel::Symbol, format!("repo:{name}"))
+}
+
+fn content(name: &str, doc: &str) -> Properties {
+    Properties::from([
+        ("name", Value::from(name)),
+        ("short_name", Value::from(name)),
+        ("path", Value::from("repo/src/lib.rs")),
+        ("doc", Value::from(doc)),
+    ])
+}
+
+fn calls(source: &str, target: &str) -> EdgeRef {
+    EdgeRef::new(symbol(source), EdgeLabel::Calls, symbol(target))
+}
+
+fn put(store: &Store, seconds: i64, name: &str, doc: &str) -> Receipt {
+    let mut batch = Batch::new(at(seconds));
+    batch.put(symbol(name), content(name, doc)).unwrap();
+    store.apply(&batch).unwrap()
+}
+
+fn remove(store: &Store, seconds: i64, name: &str) -> Receipt {
+    let mut batch = Batch::new(at(seconds));
+    batch.remove(symbol(name)).unwrap();
+    store.apply(&batch).unwrap()
+}
+
+/// `a` calls `b`, both from second 0.
+fn pair() -> (TempDir, Store) {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut batch = Batch::new(at(0));
+    batch.put(symbol("a"), content("a", "one")).unwrap();
+    batch.put(symbol("b"), content("b", "one")).unwrap();
+    batch.link(calls("a", "b"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    (dir, store)
+}
+
+fn doc(found: Option<Found>) -> Option<String> {
+    match found?.live()?.properties.remove("doc")? {
+        Value::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+const fn tally(created: usize, updated: usize, deleted: usize, unchanged: usize) -> Tally {
+    Tally {
+        created,
+        updated,
+        deleted,
+        unchanged,
+    }
+}
+
+#[test]
+fn a_batch_is_there_after_a_reopen() {
+    let (dir, store) = pair();
+    let before = store.totals();
+    assert_eq!((before.nodes, before.edges), (2, 1));
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.totals(), before);
+    assert_eq!(doc(store.get(&symbol("a")).unwrap()).unwrap(), "one");
+    assert_eq!(
+        store.edge(&calls("a", "b")).unwrap(),
+        Some(Properties::new())
+    );
+    assert_eq!(store.edge(&calls("b", "a")).unwrap(), None);
+}
+
+#[test]
+fn an_equal_write_adds_no_version() {
+    let (_dir, store) = pair();
+    let mut batch = Batch::new(at(10));
+    batch.put(symbol("a"), content("a", "one")).unwrap();
+    batch.put(symbol("b"), content("b", "one")).unwrap();
+    batch.link(calls("a", "b"), Properties::new()).unwrap();
+    let receipt = store.apply(&batch).unwrap();
+    assert_eq!(receipt.nodes, tally(0, 0, 0, 2));
+    assert_eq!(receipt.edges, tally(0, 0, 0, 1));
+    assert_eq!(store.history(&symbol("a")).unwrap().len(), 1);
+}
+
+#[test]
+fn a_change_is_a_version_from_its_time() {
+    let (_dir, store) = pair();
+    assert_eq!(put(&store, 10, "a", "two").nodes, tally(0, 1, 0, 0));
+    let read = |seconds| doc(store.get_at(&symbol("a"), at(seconds)).unwrap());
+    assert_eq!(read(-1), None);
+    assert_eq!(read(0).unwrap(), "one");
+    assert_eq!(read(9).unwrap(), "one");
+    assert_eq!(read(10).unwrap(), "two");
+    assert_eq!(doc(store.get(&symbol("a")).unwrap()).unwrap(), "two");
+}
+
+#[test]
+fn a_write_takes_away_a_property_that_it_leaves_out() {
+    let (_dir, store) = pair();
+    let mut less = content("a", "");
+    less.remove("doc");
+    let mut batch = Batch::new(at(10));
+    batch.put(symbol("a"), less.clone()).unwrap();
+    assert_eq!(store.apply(&batch).unwrap().nodes, tally(0, 1, 0, 0));
+    let version = store.get(&symbol("a")).unwrap().unwrap().live().unwrap();
+    assert_eq!(version.properties, less);
+}
+
+#[test]
+fn a_deleted_symbol_stays_searchable_and_is_never_live() {
+    let (_dir, store) = pair();
+    let receipt = remove(&store, 10, "b");
+    assert_eq!(receipt.nodes, tally(0, 0, 1, 0));
+    // The call to it goes too, or a walk would answer it as live.
+    assert_eq!(receipt.edges, tally(0, 0, 1, 0));
+    assert_eq!(store.edge(&calls("a", "b")).unwrap(), None);
+
+    let Some(Found::Deleted(last)) = store.get(&symbol("b")).unwrap() else {
+        panic!("want a deleted node");
+    };
+    assert_eq!(last.since, at(10));
+    assert_eq!(last.properties, content("b", "one"));
+    assert_eq!(
+        doc(store.get_at(&symbol("b"), at(5)).unwrap()).unwrap(),
+        "one"
+    );
+    assert_eq!(remove(&store, 20, "b").nodes, tally(0, 0, 0, 1));
+    assert_eq!(remove(&store, 20, "never").nodes, tally(0, 0, 0, 1));
+}
+
+#[test]
+fn a_symbol_that_returns_goes_on_as_the_same_node() {
+    let (_dir, store) = pair();
+    remove(&store, 10, "b");
+    let nodes = store.totals().nodes;
+    assert_eq!(put(&store, 20, "b", "one").nodes, tally(0, 1, 0, 0));
+    assert_eq!(store.totals().nodes, nodes);
+    let states: Vec<bool> = store
+        .history(&symbol("b"))
+        .unwrap()
+        .into_iter()
+        .map(|found| found.live().is_some())
+        .collect();
+    assert_eq!(states, [true, false, true]);
+}
+
+#[test]
+fn a_commit_date_that_goes_back_keeps_the_versions_in_order() {
+    let (_dir, store) = pair();
+    put(&store, 100, "a", "two");
+    put(&store, 50, "a", "three");
+    let version = store.get(&symbol("a")).unwrap().unwrap().live().unwrap();
+    assert_eq!(version.since.micros(), at(100).micros() + 1);
+    assert_eq!(
+        doc(store.get_at(&symbol("a"), at(100)).unwrap()).unwrap(),
+        "two"
+    );
+}
+
+#[test]
+fn a_date_in_the_future_counts_as_now() {
+    let (_dir, store) = pair();
+    let now = ValidTime::now();
+    let mut batch = Batch::new(ValidTime::from_micros(i64::MAX / 2));
+    batch.put(symbol("a"), content("a", "two")).unwrap();
+    batch.put(symbol("c"), content("c", "one")).unwrap();
+    batch.link(calls("c", "a"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    for name in ["a", "c"] {
+        let version = store.get(&symbol(name)).unwrap().unwrap().live().unwrap();
+        assert!(version.since >= now && version.since <= ValidTime::now());
+    }
+}
+
+#[test]
+fn an_edge_changes_ends_and_returns() {
+    let (_dir, store) = pair();
+    let sites = Properties::from([("sites", Value::from(vec![1_u8, 2]))]);
+    let link = |seconds, properties: Option<Properties>| {
+        let mut batch = Batch::new(at(seconds));
+        match properties {
+            Some(properties) => batch.link(calls("a", "b"), properties).unwrap(),
+            None => batch.unlink(calls("a", "b")).unwrap(),
+        };
+        store.apply(&batch).unwrap().edges
+    };
+    assert_eq!(link(10, Some(sites.clone())), tally(0, 1, 0, 0));
+    assert_eq!(link(20, Some(sites.clone())), tally(0, 0, 0, 1));
+    assert_eq!(store.edge(&calls("a", "b")).unwrap(), Some(sites.clone()));
+    assert_eq!(link(30, None), tally(0, 0, 1, 0));
+    assert_eq!(link(40, None), tally(0, 0, 0, 1));
+    assert_eq!(store.edge(&calls("a", "b")).unwrap(), None);
+    assert_eq!(link(50, Some(sites.clone())), tally(1, 0, 0, 0));
+    assert_eq!(store.edge(&calls("a", "b")).unwrap(), Some(sites));
+    assert_eq!(store.totals().edges, 1);
+}
+
+#[test]
+fn an_edge_that_ended_stays_readable_in_the_past() {
+    let (_dir, store) = pair();
+    remove(&store, 10, "b");
+    let callees = |seconds: i64| {
+        // Second 0 of these tests is 2023-11-14T22:13:20Z.
+        let query = format!(
+            "AS OF '2023-11-14T22:13:{}Z' MATCH (a:Symbol {{name: 'a'}})-[:CALLS]->(b) RETURN b",
+            20 + seconds
+        );
+        store.query(&query).unwrap().map(Result::unwrap).count()
+    };
+    assert_eq!(callees(5), 1);
+    assert_eq!(callees(15), 0);
+}
+
+#[test]
+fn an_edge_that_returns_at_the_same_time_never_overlaps_its_past() {
+    let (_dir, store) = pair();
+    let write = |sites: Option<u8>| {
+        let mut batch = Batch::new(at(0));
+        match sites {
+            Some(site) => {
+                let sites = Properties::from([("sites", Value::from(vec![site]))]);
+                batch.link(calls("a", "b"), sites).unwrap()
+            }
+            None => batch.unlink(calls("a", "b")).unwrap(),
+        };
+        store.apply(&batch).unwrap();
+    };
+    // Every batch has the time of the first one.
+    for sites in [Some(1), None, Some(2), Some(3), None, Some(4)] {
+        write(sites);
+    }
+    for micros in 0..20 {
+        let moment = ValidTime::from_micros(at(0).micros() + micros);
+        assert!(store.edge_at(&calls("a", "b"), moment).unwrap().is_some());
+    }
+    assert_eq!(
+        store.edge_at(&calls("a", "b"), at(1)).unwrap(),
+        store.edge(&calls("a", "b")).unwrap()
+    );
+}
+
+#[test]
+fn a_new_edge_starts_when_both_ends_are_back() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    put(&store, 0, "a", "one");
+    put(&store, 0, "b", "one");
+    remove(&store, 0, "b");
+    put(&store, 0, "b", "one");
+    let mut batch = Batch::new(at(0));
+    batch.link(calls("a", "b"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    for micros in 0..5 {
+        let moment = ValidTime::from_micros(at(0).micros() + micros);
+        let there = store.edge_at(&calls("a", "b"), moment).unwrap().is_some();
+        assert_eq!(there, micros >= 2, "{micros}");
+    }
+}
+
+#[test]
+fn a_change_of_an_end_does_not_move_a_late_edge() {
+    let (_dir, store) = pair();
+    put(&store, 100, "b", "two");
+    let mut batch = Batch::new(at(50));
+    batch.link(calls("b", "a"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    assert!(store.edge_at(&calls("b", "a"), at(50)).unwrap().is_some());
+}
+
+#[test]
+fn one_batch_can_unlink_an_edge_and_remove_its_end() {
+    let (_dir, store) = pair();
+    let mut batch = Batch::new(at(10));
+    batch.remove(symbol("b")).unwrap();
+    batch.unlink(calls("a", "b")).unwrap();
+    let receipt = store.apply(&batch).unwrap();
+    assert_eq!(receipt.edges.deleted, 1);
+    assert_eq!(store.totals().edges, 0);
+}
+
+#[test]
+fn a_call_to_itself_ends_once() {
+    let (_dir, store) = pair();
+    let mut batch = Batch::new(at(5));
+    batch.link(calls("b", "b"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    assert_eq!(remove(&store, 10, "b").edges, tally(0, 0, 2, 0));
+}
+
+#[test]
+fn a_batch_with_an_error_writes_nothing() {
+    let (_dir, store) = pair();
+    let mut batch = Batch::new(at(10));
+    batch.put(symbol("a"), content("a", "two")).unwrap();
+    batch.link(calls("a", "gone"), Properties::new()).unwrap();
+    let error = store.apply(&batch).unwrap_err();
+    assert!(matches!(error, StoreError::MissingEnd { missing, .. } if missing == symbol("gone")));
+    assert_eq!(doc(store.get(&symbol("a")).unwrap()).unwrap(), "one");
+}
+
+#[test]
+fn an_edge_needs_live_ends() {
+    let (_dir, store) = pair();
+    remove(&store, 10, "b");
+    let mut batch = Batch::new(at(20));
+    batch.link(calls("a", "b"), Properties::new()).unwrap();
+    assert!(matches!(
+        store.apply(&batch),
+        Err(StoreError::MissingEnd { .. })
+    ));
+    // The batch that removes the end is no better.
+    let mut batch = Batch::new(at(20));
+    batch.remove(symbol("a")).unwrap();
+    batch.link(calls("a", "a"), Properties::new()).unwrap();
+    assert!(matches!(
+        store.apply(&batch),
+        Err(StoreError::MissingEnd { .. })
+    ));
+}
+
+#[test]
+fn a_fixed_property_never_changes() {
+    let (_dir, store) = pair();
+    remove(&store, 5, "b");
+    for name in ["a", "b"] {
+        let mut moved = content(name, "one");
+        moved.insert("path", Value::from("repo/src/other.rs"));
+        let mut batch = Batch::new(at(10));
+        batch.put(symbol(name), moved).unwrap();
+        assert!(matches!(
+            store.apply(&batch),
+            Err(StoreError::FixedProperty {
+                property: "path",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn the_schema_refuses_what_it_does_not_have() {
+    let mut batch = Batch::new(at(0));
+    let with = |name, value| {
+        let mut properties = content("a", "one");
+        properties.insert(name, value);
+        properties
+    };
+    let unknown = batch.put(symbol("a"), with("color", Value::from("red")));
+    assert!(matches!(unknown, Err(StoreError::UnknownProperty { .. })));
+    let reserved = batch.put(symbol("a"), with("live", Value::from(true)));
+    assert!(matches!(reserved, Err(StoreError::UnknownProperty { .. })));
+    let wrong = batch.put(symbol("a"), with("complexity", Value::from("high")));
+    assert!(matches!(wrong, Err(StoreError::WrongType { .. })));
+    let missing = batch.put(symbol("a"), Properties::new());
+    assert!(matches!(missing, Err(StoreError::MissingProperty { .. })));
+    let empty = batch.put(NodeRef::new(NodeLabel::Symbol, ""), content("a", "one"));
+    assert!(matches!(empty, Err(StoreError::EmptyKey("Symbol"))));
+
+    let guesses = NodeRef::new(NodeLabel::Candidates, "set");
+    let guess = EdgeRef::new(symbol("a"), EdgeLabel::Calls, guesses);
+    assert!(matches!(
+        batch.link(guess, Properties::new()),
+        Err(StoreError::WrongEnds(_))
+    ));
+
+    batch.put(symbol("a"), content("a", "one")).unwrap();
+    assert!(matches!(
+        batch.remove(symbol("a")),
+        Err(StoreError::NodeTwice(_))
+    ));
+    batch.link(calls("a", "a"), Properties::new()).unwrap();
+    assert!(matches!(
+        batch.unlink(calls("a", "a")),
+        Err(StoreError::EdgeTwice(_))
+    ));
+}
+
+#[test]
+fn two_labels_can_share_a_key() {
+    let (_dir, store) = pair();
+    let outside = NodeRef::new(NodeLabel::Outside, "repo:a");
+    let mut batch = Batch::new(at(10));
+    batch
+        .put(
+            outside.clone(),
+            Properties::from([("name", Value::from("a"))]),
+        )
+        .unwrap();
+    assert_eq!(store.apply(&batch).unwrap().nodes, tally(1, 0, 0, 0));
+    assert!(store.get(&outside).unwrap().is_some());
+}
+
+#[test]
+fn writes_from_two_threads_make_one_node_per_key() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for name in 0..20 {
+                    put(&store, 0, &name.to_string(), "one");
+                }
+            });
+        }
+    });
+    assert_eq!(store.totals().nodes, 20);
+    for name in 0..20 {
+        assert_eq!(store.history(&symbol(&name.to_string())).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_query_sees_the_schema_and_uses_its_indexes() {
+    let (_dir, store) = pair();
+    remove(&store, 10, "b");
+    let rows = |aql| store.query(aql).unwrap().map(Result::unwrap).count();
+    assert_eq!(rows("MATCH (s:Symbol {name: 'a'}) RETURN s"), 1);
+    assert_eq!(rows("MATCH (s:Symbol) RETURN s"), 2);
+    assert_eq!(rows("MATCH (s:Symbol {live: true}) RETURN s"), 1);
+    assert!(store.query("CREATE (s:Symbol {name: 'c'})").is_err());
+}
+
+fn outside(numbers: std::ops::Range<usize>) -> Batch {
+    let mut batch = Batch::new(at(0));
+    for n in numbers {
+        let node = NodeRef::new(NodeLabel::Outside, n.to_string());
+        let properties = Properties::from([("name", Value::from("x"))]);
+        batch.put(node, properties).unwrap();
+    }
+    batch
+}
+
+/// The default of the database reads the first 50,000 nodes and says nothing
+/// about the rest. A transaction holds 50,000 writes, so this takes two.
+#[test]
+fn a_scan_of_the_past_gives_every_node() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert!(matches!(
+        store.apply(&outside(0..50_001)),
+        Err(StoreError::TooLarge { writes: 50_001, .. })
+    ));
+    assert_eq!(store.totals().nodes, 0);
+    store.apply(&outside(0..50_000)).unwrap();
+    store.apply(&outside(50_000..50_100)).unwrap();
+    let rows = store
+        .query("AS OF '2023-11-15T00:00:00Z' MATCH (o:Outside) RETURN o")
+        .unwrap();
+    assert_eq!(rows.map(Result::unwrap).count(), 50_100);
+}
+
+#[test]
+fn only_a_new_directory_or_a_store_opens() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("wal"), "old").unwrap();
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(StoreError::NotAStore(_))
+    ));
+
+    let (dir, store) = pair();
+    assert!(
+        Store::open(dir.path()).is_err(),
+        "a second handle must fail"
+    );
+    drop(store);
+    std::fs::write(dir.path().join("egregore-store"), "layout 99\n").unwrap();
+    assert!(matches!(
+        Store::open(dir.path()),
+        Err(StoreError::Layout { found, .. }) if found == "layout 99"
+    ));
+}
+
+#[test]
+fn a_first_start_that_stopped_half_way_starts_again() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("egregore-store.new"), "lay").unwrap();
+    assert!(Store::open(dir.path()).is_ok());
+}

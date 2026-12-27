@@ -53,6 +53,35 @@ jobs:
       - name: test
         run: cargo --locked xtask test --config ${{ matrix.name }}
 
+  store:
+    name: new store
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: store
+      # The tests of crates/egregore-store, then its memory and open-time
+      # budget on one fixed scan. The limits are in examples/budget.rs.
+      - name: store tests and budget
+        run: cargo --locked xtask store
+
+  proofs:
+    name: Verus proofs
+    runs-on: ubuntu-latest
+    # Most of this is the download of Verus. The proofs take seconds.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: proofs
+      - name: verify the proofs
+        run: cargo --locked xtask verus
+
   query-latency:
     name: cold query-latency budget
     runs-on: ubuntu-latest

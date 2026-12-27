@@ -115,6 +115,26 @@ pub fn xtask_self_test_args() -> Vec<String> {
     strings(&["test", "--package", "xtask", LOCKED])
 }
 
+/// The tests of the new store (ADR `the-database-is-the-engine`). It is not a
+/// default member, so the test matrix does not run them.
+pub fn store_test_args() -> Vec<String> {
+    strings(&["test", "--package", "egregore-store", LOCKED])
+}
+
+/// The memory and open-time budget of the new store, in release mode: a debug
+/// build would gate the compiler settings.
+pub fn store_budget_args() -> Vec<String> {
+    strings(&[
+        "run",
+        "--release",
+        "--package",
+        "egregore-store",
+        "--example",
+        "budget",
+        LOCKED,
+    ])
+}
+
 /// `cargo test` for one config of the matrix.
 pub fn test_args(config: TestConfig, threads: u32, extra: &[String]) -> Vec<String> {
     let mut args = strings(&["test", "--all-targets", LOCKED]);
@@ -286,6 +306,8 @@ mod tests {
         let calls = [
             clippy_args(),
             xtask_self_test_args(),
+            store_test_args(),
+            store_budget_args(),
             test_args(TestConfig::Default, 4, &[]),
             test_args(TestConfig::AllFeatures, 4, &strings(&["init::"])),
             orient_build_args(),

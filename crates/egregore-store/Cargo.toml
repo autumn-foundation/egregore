@@ -1,0 +1,32 @@
+# The store of ADR `the-database-is-the-engine`, step 1. Nothing in `eg` uses
+# it yet: the extractor writes to it from step 2.
+[package]
+name = "egregore-store"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Egregore's store: a typed schema in AletheiaDB and one proved write rule"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/autumn-foundation/egregore"
+
+[dependencies]
+aletheiadb = { version = "0.6.0", default-features = false }
+thiserror = "2.0.18"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3.27.0"
+
+# The budget measures memory with the allocator of `eg` (ADR 0022).
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dev-dependencies]
+tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"
