@@ -5,7 +5,7 @@
 inputs, or changing metric semantics requires `semantic:v2:` records.
 
 **Source of truth:** This document. `src/ir.rs`, `src/embeddings.rs`,
-`src/daemon.rs`, and `tests/semantic_drift.rs` must conform to it.
+`src/daemon.rs`, and `tests/integration/semantic_drift.rs` must conform to it.
 
 **Related documents:**
 - Vision PRD: [`docs/prd/0000-egregore-vision.md`](../prd/0000-egregore-vision.md)

@@ -396,7 +396,7 @@ producer.
 | `CommandEvidence` | Command output or terminal evidence. |
 
 Adding a new reserved kind requires updating this table and the compile-time
-conformance test in `tests/daemon.rs`.
+conformance test in `tests/integration/daemon.rs`.
 
 ---
 

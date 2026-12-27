@@ -2538,6 +2538,22 @@ record ID. `--under` narrows rows, never what habits are learned from. HEAD-anch
 external calls, and the order, arguments and conditions of calls, are out of scope. See
 `docs/cli/call-habits.md`.
 
+### `eg query stale-mentions`
+
+`eg query stale-mentions` joins the code spans of the working tree's prose (Markdown outside fences,
+and Tree-sitter comments of the four languages; `src/prose_mentions.rs`) with the deletions on record
+(the `query symbol` deletion rules). A span counts only when it is a source path or a symbol name as a
+whole; no other prose leaves the reader. A row needs a recorded symbol whose name ends with the written
+one, or a recorded file at that path, and no current code the text could mean. Verdicts: `gone`,
+`name_reused` (qualified name absent, last part still in the code). An unqualified name the code
+outside comments still uses is counted in `still_used_name_count`; a plain lowercase word in
+`plain_word_count`. Rows cite the line, the deleted record with `deletion` (symbols) and
+`last_recorded_commit`, and at most 3 `current_leads`. HEAD-anchored over history (head-view eligible,
+ADR 0015). Exit 0 answer, empty included; 1 `invalid_limit` / `invalid_repo_path` / bad `--repo` /
+`repository_required`; 2 `no_deletions_on_record` / `scope_not_found`. Leads, never proof
+(`disclaimer`): text about the past names deleted code on purpose (`--exclude`). See
+`docs/cli/stale-mentions.md`.
+
 ### `eg query advisories`
 
 `eg query advisories` joins the locked versions of directly-declared Cargo dependencies

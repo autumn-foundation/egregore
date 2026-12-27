@@ -4,7 +4,7 @@
 //! memory by meaning with provenance-backed handles (issue #91).
 //!
 //! These tests inject hand-made embedding vectors (the same pattern
-//! `tests/ingest.rs` uses) so every behavioral acceptance criterion is proven
+//! `tests/integration/ingest.rs` uses) so every behavioral acceptance criterion is proven
 //! deterministically without downloading an embedding model:
 //!
 //! - AC2: a memory hit carries record ID, kind, source handle, author,

@@ -269,7 +269,7 @@ fn import_github_schema_doc_is_linked_and_coordinated() {
 // ─── Behaviour conformance tests ───
 //
 // The observable contract the original `#[ignore]` stubs described is now
-// implemented in `tests/import_github_behaviour.rs`, which drives the real
+// implemented in `tests/integration/import_github_behaviour.rs`, which drives the real
 // `eg import github` CLI against a local mock HTTP server (no live network
 // access). See that file for the fresh-import shape, idempotent re-import,
 // redaction, failure-mode, file-link, and threaded-review conformance tests.
