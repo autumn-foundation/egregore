@@ -117,12 +117,12 @@ string.
 | Label | One node per | Indexes |
 |---|---|---|
 | `Repo` | repository | `key` |
-| `File` | path | `key`, `path` (ordered) |
-| `Symbol` | symbol | `key`, `name` (ordered), `short_name`, `path`, `complexity` (ordered) |
+| `File` | path | `key` (ordered), `path` (ordered) |
+| `Symbol` | symbol | `key` (ordered), `name` (ordered), `short_name`, `path`, `complexity` (ordered) |
 | `Candidates` | distinct set of guesses | `name` |
 | `Outside` | name with no definition in the repository | `name` (ordered) |
 | `Commit` | commit | `sha` (ordered) |
-| `Task`, `Run`, `Decision`, `Failure`, `Observation`, `Post`, `ErrorSignature`, `SpanSignature` | thing that an agent or feed reports | `key`, and time (ordered) |
+| `Task`, `Run`, `Decision`, `Failure`, `Observation`, `Post`, `ErrorSignature`, `SpanSignature` | thing that an agent or feed reports | `key` (ordered), and time (ordered) |
 
 `path` starts with the repository, so a prefix read stays in one repository.
 There is one edge per source, label and target. Call sites are a property of it.
@@ -168,10 +168,15 @@ analysis (section 6).
 
 Long lists page in one of three ways. AletheiaDB 0.6.0 has all of them:
 
-- **A fixed list** starts the next page after the last value of an ordered index:
-  `WHERE n.path > $last ORDER BY n.path LIMIT 500`. The page token is that value,
-  so it survives a restart. On a test store of
-  120,000 nodes, 30,000 rows in pages of 500 took at most 1.2 ms a page.
+- **A fixed list** is sorted by one ordered property, then by `key`, which is
+  unique. The page token is that pair, so it survives a restart and no row is lost
+  where many rows share a value. A page is at most three queries: the rest of the
+  value (`n.p = $v AND n.key > $k ORDER BY n.key LIMIT 500`), the next values
+  (`n.p > $v ORDER BY n.p LIMIT 500`), and the last of those values again by `key`,
+  because the index does not order equal values by `key`. `key` has an ordered index.
+  On 60,000 test nodes, 60% with one value, pages of 500 gave every row once, in
+  order: 6 ms on average, 25 ms at most. A list sorted by a unique property needs
+  one query, about 1 ms.
 - **A whole-code analysis** reads the `execute_query` iterator to its end.
 - **The `query` tool** keeps the iterator of an open cursor in `eg serve`, with a
   cap on open cursors. The iterator is owned and `Send`, and writes go on while it
