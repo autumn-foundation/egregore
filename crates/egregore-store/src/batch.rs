@@ -85,8 +85,13 @@ pub struct Batch {
 impl Batch {
     /// An empty batch. What it says is true from `at`.
     ///
-    /// Give the batches of one repository in time order. When a commit date
-    /// goes back, use the latest date so far.
+    /// A batch that changes what an earlier one wrote needs a later time. For
+    /// a commit with a date that is not later, use the time of the commit
+    /// before it and one microsecond. Then a read of any moment is exact.
+    /// Otherwise the current state is still right, but around that moment the
+    /// past can show an edge whose end is deleted.
+    ///
+    /// The parts of one large write can share a time.
     #[must_use]
     pub const fn new(at: ValidTime) -> Self {
         Self {

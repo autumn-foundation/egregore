@@ -255,6 +255,34 @@ fn an_edge_that_returns_at_the_same_time_never_overlaps_its_past() {
 }
 
 #[test]
+fn a_new_edge_starts_when_both_ends_are_back() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    put(&store, 0, "a", "one");
+    put(&store, 0, "b", "one");
+    remove(&store, 0, "b");
+    put(&store, 0, "b", "one");
+    let mut batch = Batch::new(at(0));
+    batch.link(calls("a", "b"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    for micros in 0..5 {
+        let moment = ValidTime::from_micros(at(0).micros() + micros);
+        let there = store.edge_at(&calls("a", "b"), moment).unwrap().is_some();
+        assert_eq!(there, micros >= 2, "{micros}");
+    }
+}
+
+#[test]
+fn a_change_of_an_end_does_not_move_a_late_edge() {
+    let (_dir, store) = pair();
+    put(&store, 100, "b", "two");
+    let mut batch = Batch::new(at(50));
+    batch.link(calls("b", "a"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    assert!(store.edge_at(&calls("b", "a"), at(50)).unwrap().is_some());
+}
+
+#[test]
 fn one_batch_can_unlink_an_edge_and_remove_its_end() {
     let (_dir, store) = pair();
     let mut batch = Batch::new(at(10));

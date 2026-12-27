@@ -22,6 +22,14 @@ enum End {
     New(usize),
 }
 
+/// An end of an edge that is there after the batch.
+#[derive(Debug, Clone, Copy)]
+struct LiveEnd {
+    end: End,
+    /// No edge at it can start before this.
+    from: Timestamp,
+}
+
 #[derive(Debug)]
 struct NewNode {
     label: &'static str,
@@ -54,11 +62,12 @@ pub(super) struct Plan {
 struct Seen<'a> {
     store: &'a Store,
     /// `None` for a node that is not there, or that the batch removes.
-    ends: HashMap<&'a NodeRef, Option<End>>,
+    ends: HashMap<&'a NodeRef, Option<LiveEnd>>,
+    /// The time of the batch.
+    at: Timestamp,
     out: HashMap<(NodeId, EdgeLabel), HashMap<NodeId, EdgeId>>,
-    /// The edges out of a node that ended, but not before the time of the
-    /// batch.
-    ended: HashMap<NodeId, Vec<EdgeId>>,
+    /// The edges out of a node that were there at a moment and have ended.
+    ended: HashMap<(NodeId, Timestamp), Vec<EdgeId>>,
 }
 
 impl Plan {
@@ -75,6 +84,7 @@ impl Plan {
         let mut seen = Seen {
             store,
             ends: HashMap::new(),
+            at: plan.at,
             out: HashMap::new(),
             ended: HashMap::new(),
         };
@@ -172,10 +182,19 @@ impl Plan {
             }
             _ => {}
         }
-        let end = match (wanted, id) {
-            (None, _) => None,
-            (Some(_), Some(id)) => Some(End::Stored(id)),
-            (Some(_), None) => Some(End::New(self.new_nodes.len() - 1)),
+        let end = match (wanted, id, since) {
+            (None, _, _) => None,
+            (Some(_), Some(id), Some(since)) => Some(LiveEnd {
+                end: End::Stored(id),
+                from: match stored {
+                    Stored::Deleted | Stored::Absent => at.stamp(),
+                    Stored::Live => seen.live_from(node, id, since)?,
+                },
+            }),
+            (Some(_), _, _) => Some(LiveEnd {
+                end: End::New(self.new_nodes.len() - 1),
+                from: at.stamp(),
+            }),
         };
         seen.ends.insert(node, end);
         Ok(())
@@ -192,9 +211,16 @@ impl Plan {
         let source = seen.end(&edge.source)?;
         let target = seen.end(&edge.target)?;
         let id = match (source, target) {
-            (Some(End::Stored(source)), Some(End::Stored(target))) => {
-                seen.edge(source, edge.label, target)?
-            }
+            (
+                Some(LiveEnd {
+                    end: End::Stored(source),
+                    ..
+                }),
+                Some(LiveEnd {
+                    end: End::Stored(target),
+                    ..
+                }),
+            ) => seen.edge(source, edge.label, target)?,
             _ => None,
         };
         let same = match (id, wanted) {
@@ -219,11 +245,13 @@ impl Plan {
                 };
                 let source = source.ok_or_else(|| missing(&edge.source))?;
                 let target = target.ok_or_else(|| missing(&edge.target))?;
+                let from = self.at.max(source.from).max(target.from);
+                let (source, target) = (source.end, target.end);
                 let at = match (source, target) {
                     (End::Stored(source), End::Stored(target)) => {
-                        seen.free_from(source, edge.label, target, self.at)?
+                        seen.free_from(source, edge.label, target, from)?
                     }
-                    _ => self.at,
+                    _ => from,
                 };
                 self.new_edges.push(NewEdge {
                     source,
@@ -296,14 +324,20 @@ impl Plan {
 }
 
 impl<'a> Seen<'a> {
-    fn end(&mut self, node: &'a NodeRef) -> Result<Option<End>, StoreError> {
+    fn end(&mut self, node: &'a NodeRef) -> Result<Option<LiveEnd>, StoreError> {
         if let Some(end) = self.ends.get(node) {
             return Ok(*end);
         }
         let end = match self.store.id(node)? {
             Some(id) => {
-                let (_, live) = state(node, &self.store.db.get_node(id)?.properties)?;
-                live.then_some(End::Stored(id))
+                let (since, live) = state(node, &self.store.db.get_node(id)?.properties)?;
+                if live {
+                    let from = self.live_from(node, id, since.micros())?;
+                    let end = End::Stored(id);
+                    Some(LiveEnd { end, from })
+                } else {
+                    None
+                }
             }
             None => None,
         };
@@ -324,6 +358,24 @@ impl<'a> Seen<'a> {
         let id = edges.get(&target).copied();
         self.out.insert((source, label), edges);
         Ok(id)
+    }
+
+    /// The first moment from which an edge can join a live node: the time of
+    /// the batch, or the time when the node was last made or brought back.
+    /// A change of its content does not count.
+    fn live_from(&self, node: &NodeRef, id: NodeId, since: i64) -> Result<Timestamp, StoreError> {
+        if since <= self.at.wallclock() {
+            return Ok(self.at);
+        }
+        let mut from = since;
+        for version in self.store.db.get_node_history(id)?.versions.iter().rev() {
+            let (since, live) = state(node, &version.properties)?;
+            if !live {
+                break;
+            }
+            from = since.micros();
+        }
+        Ok(ValidTime::from_micros(from).stamp().max(self.at))
     }
 
     /// The first moment from `at` on at which the edge is not there already.
@@ -348,7 +400,7 @@ impl<'a> Seen<'a> {
         let mut free = at;
         let mut past = self
             .ended
-            .entry(source)
+            .entry((source, at))
             .or_insert_with(|| ended(at))
             .clone();
         loop {

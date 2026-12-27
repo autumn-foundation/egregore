@@ -16,6 +16,7 @@ const NODES: u8 = 4;
 #[derive(Debug, Clone)]
 struct Step {
     seconds: i64,
+    micros: i64,
     nodes: BTreeMap<u8, Option<u8>>,
     edges: BTreeMap<(u8, u8), Option<u8>>,
 }
@@ -27,6 +28,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     // Few times, in any order, so clocks go back and versions share a time.
     let step = (0..6_i64, nodes, edges).prop_map(|(seconds, nodes, edges)| Step {
         seconds,
+        micros: 0,
         nodes,
         edges,
     });
@@ -118,8 +120,13 @@ impl Model {
     }
 }
 
+const fn time(step: &Step) -> ValidTime {
+    let start = ValidTime::from_seconds(1_700_000_000 + step.seconds);
+    ValidTime::from_micros(start.micros() + step.micros)
+}
+
 fn batch(step: &Step) -> Batch {
-    let mut batch = Batch::new(ValidTime::from_seconds(1_700_000_000 + step.seconds));
+    let mut batch = Batch::new(time(step));
     for (&name, wanted) in &step.nodes {
         match wanted {
             Some(content) => batch.put(node(name), node_content(name, *content)).unwrap(),
@@ -176,25 +183,17 @@ fn check(store: &Store, model: &Model) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// The edges at each moment, when the batches come in time order.
-fn check_past(store: &Store, past: &[(i64, Model)]) -> Result<(), TestCaseError> {
-    for name in (0..NODES).flat_map(|a| (0..NODES).map(move |b| (a, b))) {
-        for (place, (seconds, model)) in past.iter().enumerate() {
-            let start = ValidTime::from_seconds(1_700_000_000 + seconds).micros();
-            // Batches with one time are microseconds apart, in an order that
-            // the store chooses. No moment has the edge twice.
-            for micros in 0..15 {
-                let moment = ValidTime::from_micros(start + micros);
-                prop_assert!(store.edge_at(&edge(name), moment).is_ok());
-            }
-            if past.get(place + 1).is_none_or(|(next, _)| next > seconds) {
-                let moment = ValidTime::from_micros(start + 500_000);
-                let wanted = model.edges.get(&name).map(|c| edge_content(*c));
-                prop_assert_eq!(store.edge_at(&edge(name), moment).unwrap(), wanted);
-            }
-        }
-    }
-    Ok(())
+fn edges() -> impl Iterator<Item = (u8, u8)> {
+    (0..NODES).flat_map(|a| (0..NODES).map(move |b| (a, b)))
+}
+
+/// Keeps few names, so an edge or an end often goes and returns at once.
+fn few_names(step: &mut Step) {
+    step.nodes.retain(|name, _| *name < 2);
+    step.edges = std::mem::take(&mut step.edges)
+        .into_iter()
+        .map(|((a, b), wanted)| ((a % 2, b % 2), wanted))
+        .collect();
 }
 
 proptest! {
@@ -224,27 +223,55 @@ proptest! {
         check(&Store::open(dir.path()).unwrap(), &model)?;
     }
 
+    /// Each batch is a microsecond after the one before it.
     #[test]
-    fn the_past_has_each_edge_once(mut steps in steps()) {
-        // Few edges and few times, so an edge often ends and returns at once.
+    fn a_read_of_any_moment_is_the_model_of_that_moment(steps in steps()) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut model = Model::default();
+        let mut past = Vec::new();
+        for (micros, mut step) in (0..).zip(steps) {
+            few_names(&mut step);
+            (step.seconds, step.micros) = (0, micros);
+            let step = model.fit(step);
+            model.apply(&step);
+            store.apply(&batch(&step)).unwrap();
+            past.push((time(&step), model.clone()));
+        }
+        for (moment, model) in past {
+            for name in 0..NODES {
+                let found = store.get_at(&node(name), moment).unwrap();
+                prop_assert_eq!(found.and_then(Found::live).is_some(), model.live(name));
+            }
+            for name in edges() {
+                let wanted = model.edges.get(&name).map(|c| edge_content(*c));
+                prop_assert_eq!(store.edge_at(&edge(name), moment).unwrap(), wanted);
+            }
+        }
+    }
+
+    /// `edge_at` fails when it finds an edge twice.
+    #[test]
+    fn batches_that_share_a_time_never_give_an_edge_twice(mut steps in steps()) {
         for step in &mut steps {
+            few_names(step);
             step.seconds %= 2;
-            step.edges = std::mem::take(&mut step.edges)
-                .into_iter()
-                .map(|((a, b), wanted)| ((a % 2, b % 2), wanted))
-                .collect();
         }
         steps.sort_by_key(|step| step.seconds);
         let dir = TempDir::new().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let mut model = Model::default();
-        let mut past = Vec::new();
         for step in steps {
             let step = model.fit(step);
             model.apply(&step);
             store.apply(&batch(&step)).unwrap();
-            past.push((step.seconds, model.clone()));
         }
-        check_past(&store, &past)?;
+        for name in edges() {
+            for (seconds, micros) in (0..2).flat_map(|s| (0..15).map(move |m| (s, m))) {
+                let start = ValidTime::from_seconds(1_700_000_000 + seconds).micros();
+                let moment = ValidTime::from_micros(start + micros);
+                prop_assert!(store.edge_at(&edge(name), moment).is_ok());
+            }
+        }
     }
 }
