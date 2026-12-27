@@ -122,9 +122,9 @@ dependencies = [
 
 [[package]]
 name = "aletheiadb"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e27b9d657820ea5098b05ce5125d1e3959341cdef516aa915e758b25b176139"
+checksum = "502ec92d5b0e1fabe8cbc213cf68e14b592ae583ab14594262200a2142e1de9b"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -140,7 +140,6 @@ dependencies = [
  "clap_complete",
  "comfy-table",
  "crc32fast",
- "crossbeam-channel",
  "crossterm",
  "dashmap",
  "embed_anything",
