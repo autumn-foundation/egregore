@@ -105,6 +105,7 @@ mod history_head_view;
 mod history_window_disclosure;
 
 mod clone_divergence;
+mod dropped_errors;
 mod effects;
 mod hidden_coupling;
 #[cfg(feature = "embedded-aletheiadb")]
