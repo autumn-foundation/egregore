@@ -10,6 +10,7 @@
 mod plan;
 mod release;
 mod rerun;
+mod verus;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -85,6 +86,14 @@ enum Task {
     /// CI's structural query budget + scaling gate (issue #120), then the
     /// time-to-first-citable-answer gate (issue #57) on its own.
     QueryBudget,
+    /// CI's `store` job: the tests of `crates/egregore-store`, then its memory
+    /// and open-time budget on one fixed scan, on a release build.
+    Store,
+    /// CI's `proofs` job: verify the Verus proofs in `formal/verus`.
+    ///
+    /// Downloads the pinned Verus release (about 500 MB, Linux x86-64). Set
+    /// `VERUS` to a local `verus` binary to skip that.
+    Verus,
     /// Everything the CI workflow runs on a pull request, one job after another.
     Ci,
     /// Orient in this repository with eg: scan it and print the orientation map.
@@ -156,9 +165,13 @@ fn run(task: Task, root: &Path) -> Result<()> {
         } => rerun_protocol(root, config, runs, test_threads, first_seed, &extra),
         Task::QueryLatency => query_latency(root),
         Task::QueryBudget => query_budget(root),
+        Task::Store => store(root),
+        Task::Verus => verus::check(root),
         Task::Ci => {
             lint(root)?;
             test(root, &[], plan::DEFAULT_TEST_THREADS, &[])?;
+            store(root)?;
+            verus::check(root)?;
             query_latency(root)?;
             query_budget(root)
         }
@@ -252,6 +265,11 @@ fn egregore_bin(root: &Path, profile: &str) -> PathBuf {
     target_dir(root)
         .join(profile)
         .join(format!("egregore{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn store(root: &Path) -> Result<()> {
+    cargo(root, &plan::store_test_args())?;
+    cargo(root, &plan::store_budget_args())
 }
 
 fn query_latency(root: &Path) -> Result<()> {

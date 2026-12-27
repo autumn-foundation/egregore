@@ -2,10 +2,11 @@
 
 ## Status
 
-Proposed, 2026-12-27. Mark asked for it: use the cursors and property indexes
+Accepted, 2026-12-27. Mark asked for it: use the cursors and property indexes
 of AletheiaDB 0.6, and stop doing in Egregore what the database does.
 
-If accepted, this replaces ADRs 0009, 0013, 0015, 0016, 0020, 0024, 0025 and
+Step 1 of the plan is built: [the new store](../schema/store.md). When step 7 is
+done, this replaces ADRs 0009, 0013, 0015, 0016, 0020, 0024, 0025 and
 0026, and the daemon half of ADR 0003. Those ADRs make whole-store reads
 cheaper. This one removes the whole-store reads.
 
@@ -121,11 +122,15 @@ string.
 | `Symbol` | symbol | `key` (ordered), `name` (ordered), `short_name`, `path`, `complexity` (ordered) |
 | `Candidates` | distinct set of guesses | `name` |
 | `Outside` | name with no definition in the repository | `name` (ordered) |
-| `Commit` | commit | `sha` (ordered) |
+| `Commit` | commit | `sha` (ordered), time (ordered) |
+| `Ingest` | run of the extractor or of a feed | time (ordered) |
 | `Task`, `Run`, `Decision`, `Failure`, `Observation`, `Post`, `ErrorSignature`, `SpanSignature` | thing that an agent or feed reports | `key` (ordered), and time (ordered) |
 
 `path` starts with the repository, so a prefix read stays in one repository.
-There is one edge per source, label and target. Call sites are a property of it.
+There is one edge per source, label and target. Call sites are a property of it,
+counted from the first line of the caller, so a caller that moves changes no edge.
+Every label has an ordered index on `key`. [store.md](../schema/store.md) has the
+rest.
 
 ### 2. A guess is stored once
 
@@ -203,6 +208,7 @@ them, the kept copies and the private read copies go away. Local commands talk
 to a running `eg serve`, or open the store when none runs.
 
 The extractor hands over one file at a time, and one commit is one transaction.
+AletheiaDB holds 50,000 writes in a transaction, so the first scan takes several.
 The scan no longer holds the whole graph: it peaked at 3.4 GB here.
 
 ### 6. Every command stays

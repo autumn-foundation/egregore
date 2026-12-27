@@ -1,0 +1,382 @@
+//! The store: one directory, one `AletheiaDB` database, one write function.
+
+mod plan;
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use aletheiadb::config::durable_config_for_data_dir;
+use aletheiadb::{
+    AletheiaDB, EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError,
+};
+
+use crate::batch::{Batch, EdgeRef, NodeRef};
+use crate::error::StoreError;
+use crate::schema::{EdgeLabel, Index, KEY, LIVE, NodeLabel, SINCE};
+use crate::time::ValidTime;
+use crate::value::{Properties, Value};
+
+/// The file that says which layout a directory has.
+const LAYOUT_FILE: &str = "egregore-store";
+/// It is written here first, so it is never half there.
+const LAYOUT_DRAFT: &str = "egregore-store.new";
+const LAYOUT: &str = "layout 1";
+
+/// The most writes that `AletheiaDB` takes in one transaction. It has no
+/// setting for it.
+const MOST_WRITES: usize = 50_000;
+
+/// One version of a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// The time from which it is true.
+    pub since: ValidTime,
+    /// Its content.
+    pub properties: Properties,
+}
+
+/// A node that the store knows. A reader has to say what it does with a
+/// deleted one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// It is there.
+    Live(Version),
+    /// It was deleted at `since`. The content is what it had before.
+    Deleted(Version),
+}
+
+impl Found {
+    /// The node, unless it is deleted.
+    #[must_use]
+    pub fn live(self) -> Option<Version> {
+        match self {
+            Self::Live(version) => Some(version),
+            Self::Deleted(_) => None,
+        }
+    }
+}
+
+/// What a write did to the nodes, or to the edges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// New ones.
+    pub created: usize,
+    /// Ones with a new version.
+    pub updated: usize,
+    /// Ones that are gone.
+    pub deleted: usize,
+    /// Ones that were already as asked. They have no new version.
+    pub unchanged: usize,
+}
+
+impl Tally {
+    /// How many versions the write added.
+    #[must_use]
+    pub const fn versions(&self) -> usize {
+        self.created + self.updated + self.deleted
+    }
+}
+
+/// What [`Store::apply`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Receipt {
+    /// To the nodes.
+    pub nodes: Tally,
+    /// To the edges. An edge that went with its node counts as deleted.
+    pub edges: Tally,
+}
+
+/// How much is in the store now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    /// Nodes, deleted ones too.
+    pub nodes: usize,
+    /// Edges.
+    pub edges: usize,
+}
+
+/// An open store. Only one process can have a directory open.
+pub struct Store {
+    db: AletheiaDB,
+    /// A write looks up what is there and then writes. No other write comes in
+    /// between.
+    writer: Mutex<()>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("totals", &self.totals())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Opens the store in `dir`, or makes one in a new or empty directory.
+    ///
+    /// # Errors
+    ///
+    /// When `dir` holds something else, or another process has it open.
+    pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        claim(dir)?;
+        let mut config = durable_config_for_data_dir(dir);
+        // A read of a past moment stops at this many nodes and gives no error.
+        // The default is 50,000.
+        config.historical.max_schema_as_of_entities = usize::MAX;
+        let db = AletheiaDB::with_unified_config(config)?;
+        // Backups and replicas do not carry index definitions, so each start
+        // asks for all of them. That does nothing when they are there.
+        for label in NodeLabel::ALL {
+            db.property_index(label.name(), KEY).ordered().enable()?;
+            for property in label.properties() {
+                let index = db.property_index(label.name(), property.name);
+                match property.index {
+                    Index::None => {}
+                    Index::Equal => index.enable()?,
+                    Index::Ordered => index.ordered().enable()?,
+                }
+            }
+        }
+        Ok(Self {
+            db,
+            writer: Mutex::new(()),
+        })
+    }
+
+    /// Makes the store say what `batch` says, in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// When an edge has an end that is not there, a write changes a fixed
+    /// property, the batch needs more than 50,000 writes, or the database
+    /// refuses. Then nothing is written.
+    pub fn apply(&self, batch: &Batch) -> Result<Receipt, StoreError> {
+        // The lock guards no data, so a panic in another write breaks nothing.
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let plan = plan::Plan::new(self, batch, ValidTime::now())?;
+        let writes = plan.receipt.nodes.versions() + plan.receipt.edges.versions();
+        if writes > MOST_WRITES {
+            return Err(StoreError::TooLarge {
+                writes,
+                most: MOST_WRITES,
+            });
+        }
+        if writes > 0 {
+            self.db.write(|tx| plan.write(tx))?;
+        }
+        Ok(plan.receipt)
+    }
+
+    /// The node as it is now.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn get(&self, node: &NodeRef) -> Result<Option<Found>, StoreError> {
+        let Some(id) = self.id(node)? else {
+            return Ok(None);
+        };
+        found(node, &self.db.get_node(id)?.properties).map(Some)
+    }
+
+    /// The node as it was at a moment, by what the store knows now. `None`
+    /// before its first version.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn get_at(&self, node: &NodeRef, at: ValidTime) -> Result<Option<Found>, StoreError> {
+        let Some(id) = self.id(node)? else {
+            return Ok(None);
+        };
+        // A commit can stamp its record a tick after the clock that a read
+        // sees. One second covers it, and no record is later than that.
+        let known = ValidTime::from_micros(ValidTime::now().micros().saturating_add(1_000_000));
+        match self.db.get_node_at_time(id, at.stamp(), known.stamp()) {
+            Ok(past) => found(node, &past.properties).map(Some),
+            Err(aletheiadb::Error::Storage(StorageError::NodeNotFound(_))) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Each version of the node, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn history(&self, node: &NodeRef) -> Result<Vec<Found>, StoreError> {
+        let Some(id) = self.id(node)? else {
+            return Ok(Vec::new());
+        };
+        self.db
+            .get_node_history(id)?
+            .versions
+            .iter()
+            .map(|version| found(node, &version.properties))
+            .collect()
+    }
+
+    /// The properties of an edge that is there now.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn edge(&self, edge: &EdgeRef) -> Result<Option<Properties>, StoreError> {
+        let (Some(source), Some(target)) = (self.id(&edge.source)?, self.id(&edge.target)?) else {
+            return Ok(None);
+        };
+        let mut found = None;
+        for id in self
+            .db
+            .get_outgoing_edges_with_label(source, edge.label.name())
+        {
+            if self.db.get_edge_target(id)? == target && found.replace(id).is_some() {
+                return Err(StoreError::Damaged {
+                    place: edge.to_string(),
+                    reason: "two live edges",
+                });
+            }
+        }
+        found
+            .map(|id| read(edge.label.properties(), &self.db.get_edge(id)?.properties))
+            .transpose()
+    }
+
+    /// Runs a query in AQL, which can only read. The rows come from an
+    /// iterator that the caller can keep while writes go on.
+    ///
+    /// # Errors
+    ///
+    /// When the query is wrong.
+    pub fn query(&self, aql: &str) -> Result<QueryResults, StoreError> {
+        Ok(self.db.execute_aql(aql)?)
+    }
+
+    /// How much is in the store now.
+    #[must_use]
+    pub fn totals(&self) -> Totals {
+        Totals {
+            nodes: self.db.node_count(),
+            edges: self.db.edge_count(),
+        }
+    }
+
+    /// Saves the indexes, so the next open does not replay the log. A write is
+    /// safe on disk without this.
+    ///
+    /// # Errors
+    ///
+    /// When the disk refuses.
+    pub fn save(&self) -> Result<(), StoreError> {
+        Ok(self.db.persist_indexes()?)
+    }
+
+    /// Finds a node by its key.
+    fn id(&self, node: &NodeRef) -> Result<Option<NodeId>, StoreError> {
+        let key = PropertyValue::from(node.key.as_str());
+        let ids = self.db.find_nodes_by_property(node.label.name(), KEY, &key);
+        match ids.as_slice() {
+            [] => Ok(None),
+            [id] => Ok(Some(*id)),
+            _ => Err(damaged(node, "two nodes with one key")),
+        }
+    }
+
+    /// The live edges out of a node, by where they go.
+    fn edges_out(
+        &self,
+        source: NodeId,
+        label: EdgeLabel,
+    ) -> Result<std::collections::HashMap<NodeId, EdgeId>, StoreError> {
+        let mut edges = std::collections::HashMap::new();
+        for id in self.db.get_outgoing_edges_with_label(source, label.name()) {
+            if edges.insert(self.db.get_edge_target(id)?, id).is_some() {
+                return Err(StoreError::Damaged {
+                    place: format!("{} from {source}", label.name()),
+                    reason: "two live edges with one source, label and target",
+                });
+            }
+        }
+        Ok(edges)
+    }
+}
+
+/// Checks that `dir` is a store of this layout, or makes it one.
+fn claim(dir: &Path) -> Result<(), StoreError> {
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| StoreError::Io { path, source }
+    };
+    fs::create_dir_all(dir).map_err(io(dir))?;
+    let file = dir.join(LAYOUT_FILE);
+    match fs::read_to_string(&file) {
+        Ok(found) if found.trim_end() == LAYOUT => return Ok(()),
+        Ok(found) => {
+            return Err(StoreError::Layout {
+                path: dir.to_path_buf(),
+                found: found.trim_end().chars().take(80).collect(),
+                expected: LAYOUT,
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(&file)(error)),
+    }
+    for entry in fs::read_dir(dir).map_err(io(dir))? {
+        // A start that stopped half way leaves only the draft.
+        if entry.map_err(io(dir))?.file_name() != LAYOUT_DRAFT {
+            return Err(StoreError::NotAStore(dir.to_path_buf()));
+        }
+    }
+    let draft = dir.join(LAYOUT_DRAFT);
+    fs::write(&draft, format!("{LAYOUT}\n")).map_err(io(&draft))?;
+    fs::rename(&draft, &file).map_err(io(&file))
+}
+
+fn damaged(node: &NodeRef, reason: &'static str) -> StoreError {
+    StoreError::Damaged {
+        place: node.to_string(),
+        reason,
+    }
+}
+
+/// The time and state that the store keeps on each node.
+fn state(node: &NodeRef, stored: &PropertyMap) -> Result<(ValidTime, bool), StoreError> {
+    match (stored.get(SINCE), stored.get(LIVE)) {
+        (Some(PropertyValue::Int(since)), Some(PropertyValue::Bool(live))) => {
+            Ok((ValidTime::from_micros(*since), *live))
+        }
+        _ => Err(damaged(node, "no time or no state")),
+    }
+}
+
+fn found(node: &NodeRef, stored: &PropertyMap) -> Result<Found, StoreError> {
+    let (since, live) = state(node, stored)?;
+    let version = Version {
+        since,
+        properties: read(node.label.properties(), stored)?,
+    };
+    Ok(if live {
+        Found::Live(version)
+    } else {
+        Found::Deleted(version)
+    })
+}
+
+fn read(
+    schema: &'static [crate::schema::Property],
+    stored: &PropertyMap,
+) -> Result<Properties, StoreError> {
+    let mut properties = Properties::new();
+    for property in schema {
+        if let Some(value) = stored.get(property.name) {
+            let value = Value::from_property(value).ok_or_else(|| StoreError::Damaged {
+                place: property.name.to_owned(),
+                reason: "a type that the store never writes",
+            })?;
+            properties.insert(property.name, value);
+        }
+    }
+    Ok(properties)
+}

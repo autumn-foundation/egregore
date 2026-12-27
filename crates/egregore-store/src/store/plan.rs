@@ -1,0 +1,358 @@
+//! From a batch to the writes that it needs.
+
+use std::collections::{BTreeSet, HashMap};
+
+use aletheiadb::{
+    EdgeId, NodeId, PropertyMap, PropertyMapBuilder, Timestamp, WriteOps as _, WriteTransaction,
+};
+
+use super::{Receipt, Store, Tally, state};
+use crate::batch::{Batch, EdgeRef, NodeRef};
+use crate::error::StoreError;
+use crate::rule::{Action, Stored, Wanted, choose, next_time};
+use crate::schema::{EdgeLabel, KEY, LIVE, SINCE};
+use crate::time::ValidTime;
+use crate::value::Properties;
+
+/// The end of an edge: a node of the store, or one that this plan makes.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Stored(NodeId),
+    New(usize),
+}
+
+#[derive(Debug)]
+struct NewNode {
+    label: &'static str,
+    properties: PropertyMap,
+    at: Timestamp,
+}
+
+#[derive(Debug)]
+struct NewEdge {
+    source: End,
+    label: &'static str,
+    target: End,
+    properties: PropertyMap,
+}
+
+/// The writes of one batch, each one chosen by the write rule.
+#[derive(Debug)]
+pub(super) struct Plan {
+    pub(super) receipt: Receipt,
+    at: Timestamp,
+    new_nodes: Vec<NewNode>,
+    changed_nodes: Vec<(NodeId, &'static str, PropertyMap, Timestamp)>,
+    new_edges: Vec<NewEdge>,
+    changed_edges: Vec<(EdgeId, PropertyMap, Timestamp)>,
+    ended_edges: Vec<(EdgeId, Timestamp)>,
+}
+
+/// The nodes and edges that the plan has looked up.
+struct Seen<'a> {
+    store: &'a Store,
+    /// `None` for a node that is not there, or that the batch removes.
+    ends: HashMap<&'a NodeRef, Option<End>>,
+    out: HashMap<(NodeId, EdgeLabel), HashMap<NodeId, EdgeId>>,
+}
+
+impl Plan {
+    pub(super) fn new(store: &Store, batch: &Batch, now: ValidTime) -> Result<Self, StoreError> {
+        let mut plan = Self {
+            receipt: Receipt::default(),
+            at: ValidTime::from_micros(next_time(batch.at.micros(), now.micros(), None)).stamp(),
+            new_nodes: Vec::new(),
+            changed_nodes: Vec::new(),
+            new_edges: Vec::new(),
+            changed_edges: Vec::new(),
+            ended_edges: Vec::new(),
+        };
+        let mut seen = Seen {
+            store,
+            ends: HashMap::new(),
+            out: HashMap::new(),
+        };
+        let mut ended = BTreeSet::new();
+        for (node, wanted) in &batch.nodes {
+            plan.node(&mut seen, &mut ended, node, wanted.as_ref(), now)?;
+        }
+        for (edge, wanted) in &batch.edges {
+            plan.edge(&mut seen, &mut ended, edge, wanted.as_ref(), now)?;
+        }
+        plan.receipt.edges.deleted = ended.len();
+        for id in ended {
+            let at = plan.edge_time(store, id, now)?;
+            plan.ended_edges.push((id, at));
+        }
+        Ok(plan)
+    }
+
+    fn node<'a>(
+        &mut self,
+        seen: &mut Seen<'a>,
+        ended: &mut BTreeSet<EdgeId>,
+        node: &'a NodeRef,
+        wanted: Option<&Properties>,
+        now: ValidTime,
+    ) -> Result<(), StoreError> {
+        let db = &seen.store.db;
+        let id = seen.store.id(node)?;
+        let before = id.map(|id| db.get_node(id)).transpose()?;
+        let (stored, since) = match &before {
+            None => (Stored::Absent, None),
+            Some(before) => {
+                let (since, live) = state(node, &before.properties)?;
+                let stored = if live { Stored::Live } else { Stored::Deleted };
+                (stored, Some(since.micros()))
+            }
+        };
+        if let (Some(before), Some(wanted)) = (&before, wanted) {
+            // A caller gives each fixed property, so a lookup by one finds the
+            // node at each time of its life.
+            for property in node.label.properties().iter().filter(|p| p.fixed) {
+                let same = match (
+                    wanted.get(property.name),
+                    before.properties.get(property.name),
+                ) {
+                    (Some(new), Some(old)) => new.is(old),
+                    _ => false,
+                };
+                if !same {
+                    return Err(StoreError::FixedProperty {
+                        node: node.clone(),
+                        property: property.name,
+                    });
+                }
+            }
+        }
+        let same = match (&before, wanted) {
+            // The stored map also has the key, the state and the time.
+            (Some(before), Some(wanted)) => equal(wanted, &before.properties, 3),
+            _ => false,
+        };
+        let at = ValidTime::from_micros(next_time(self.at.wallclock(), now.micros(), since));
+        let action = choose(stored, wanted_state(wanted), same);
+        count(&mut self.receipt.nodes, action);
+        match (action, id, wanted) {
+            (Action::Create, _, Some(wanted)) => {
+                self.new_nodes.push(NewNode {
+                    label: node.label.name(),
+                    properties: node_map(node, wanted, at),
+                    at: at.stamp(),
+                });
+            }
+            (Action::Update, Some(id), Some(wanted)) => {
+                self.changed_nodes.push((
+                    id,
+                    node.label.name(),
+                    node_map(node, wanted, at),
+                    at.stamp(),
+                ));
+            }
+            (Action::Delete, Some(id), _) => {
+                if let Some(before) = before {
+                    let properties = PropertyMapBuilder::from_map(before.properties)
+                        .insert(LIVE, false)
+                        .insert(SINCE, at.micros())
+                        .build();
+                    self.changed_nodes
+                        .push((id, node.label.name(), properties, at.stamp()));
+                }
+                // An edge at a deleted node would answer it as live.
+                ended.extend(db.get_outgoing_edges(id));
+                ended.extend(db.get_incoming_edges(id));
+            }
+            _ => {}
+        }
+        let end = match (wanted, id) {
+            (None, _) => None,
+            (Some(_), Some(id)) => Some(End::Stored(id)),
+            (Some(_), None) => Some(End::New(self.new_nodes.len() - 1)),
+        };
+        seen.ends.insert(node, end);
+        Ok(())
+    }
+
+    fn edge<'a>(
+        &mut self,
+        seen: &mut Seen<'a>,
+        ended: &mut BTreeSet<EdgeId>,
+        edge: &'a EdgeRef,
+        wanted: Option<&Properties>,
+        now: ValidTime,
+    ) -> Result<(), StoreError> {
+        let source = seen.end(&edge.source)?;
+        let target = seen.end(&edge.target)?;
+        let id = match (source, target) {
+            (Some(End::Stored(source)), Some(End::Stored(target))) => {
+                seen.edge(source, edge.label, target)?
+            }
+            _ => None,
+        };
+        let same = match (id, wanted) {
+            (Some(id), Some(wanted)) => equal(wanted, &seen.store.db.get_edge(id)?.properties, 0),
+            _ => false,
+        };
+        let stored = if id.is_some() {
+            Stored::Live
+        } else {
+            Stored::Absent
+        };
+        let action = choose(stored, wanted_state(wanted), same);
+        // `ended` counts the deletes, because a node can end the same edge.
+        if action != Action::Delete {
+            count(&mut self.receipt.edges, action);
+        }
+        match (action, id, wanted) {
+            (Action::Create, _, Some(wanted)) => {
+                let missing = |node: &NodeRef| StoreError::MissingEnd {
+                    edge: edge.clone(),
+                    missing: node.clone(),
+                };
+                self.new_edges.push(NewEdge {
+                    source: source.ok_or_else(|| missing(&edge.source))?,
+                    label: edge.label.name(),
+                    target: target.ok_or_else(|| missing(&edge.target))?,
+                    properties: map(wanted).build(),
+                });
+            }
+            (Action::Update, Some(id), Some(wanted)) => {
+                let at = self.edge_time(seen.store, id, now)?;
+                self.changed_edges.push((id, map(wanted).build(), at));
+            }
+            (Action::Delete, Some(id), _) => {
+                ended.insert(id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The time of the next version of an edge. An edge does not keep its time
+    /// as a property: there are many, and few change.
+    fn edge_time(
+        &self,
+        store: &Store,
+        id: EdgeId,
+        now: ValidTime,
+    ) -> Result<Timestamp, StoreError> {
+        let before = store
+            .db
+            .get_edge_history(id)?
+            .versions
+            .last()
+            .map(|version| version.temporal.valid_time().start().wallclock());
+        let at = next_time(self.at.wallclock(), now.micros(), before);
+        Ok(ValidTime::from_micros(at).stamp())
+    }
+
+    pub(super) fn write(&self, tx: &mut WriteTransaction) -> Result<(), StoreError> {
+        let mut made = Vec::with_capacity(self.new_nodes.len());
+        for node in &self.new_nodes {
+            made.push(tx.create_node_with_valid_time(
+                node.label,
+                node.properties.clone(),
+                Some(node.at),
+            )?);
+        }
+        for (id, label, properties, at) in &self.changed_nodes {
+            // `replace` also takes away a property that the write leaves out.
+            tx.replace_node_with_valid_time(*id, label, properties.clone(), Some(*at))?;
+        }
+        let id = |end| match end {
+            End::Stored(id) => id,
+            End::New(place) => made[place],
+        };
+        for edge in &self.new_edges {
+            tx.create_edge_with_valid_time(
+                id(edge.source),
+                id(edge.target),
+                edge.label,
+                edge.properties.clone(),
+                Some(self.at),
+            )?;
+        }
+        for (id, properties, at) in &self.changed_edges {
+            tx.replace_edge_with_valid_time(*id, properties.clone(), Some(*at))?;
+        }
+        for (id, at) in &self.ended_edges {
+            // A retraction keeps the edge readable at the times before it.
+            tx.retract_edge(*id, *at)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Seen<'a> {
+    fn end(&mut self, node: &'a NodeRef) -> Result<Option<End>, StoreError> {
+        if let Some(end) = self.ends.get(node) {
+            return Ok(*end);
+        }
+        let end = match self.store.id(node)? {
+            Some(id) => {
+                let (_, live) = state(node, &self.store.db.get_node(id)?.properties)?;
+                live.then_some(End::Stored(id))
+            }
+            None => None,
+        };
+        self.ends.insert(node, end);
+        Ok(end)
+    }
+
+    fn edge(
+        &mut self,
+        source: NodeId,
+        label: EdgeLabel,
+        target: NodeId,
+    ) -> Result<Option<EdgeId>, StoreError> {
+        if let Some(edges) = self.out.get(&(source, label)) {
+            return Ok(edges.get(&target).copied());
+        }
+        let edges = self.store.edges_out(source, label)?;
+        let id = edges.get(&target).copied();
+        self.out.insert((source, label), edges);
+        Ok(id)
+    }
+}
+
+const fn wanted_state(wanted: Option<&Properties>) -> Wanted {
+    if wanted.is_some() {
+        Wanted::Present
+    } else {
+        Wanted::Gone
+    }
+}
+
+const fn count(tally: &mut Tally, action: Action) {
+    match action {
+        Action::Create => tally.created += 1,
+        Action::Update => tally.updated += 1,
+        Action::Delete => tally.deleted += 1,
+        Action::Nothing => tally.unchanged += 1,
+    }
+}
+
+/// Whether the store holds exactly `wanted`, next to `extra` properties of its
+/// own.
+fn equal(wanted: &Properties, stored: &PropertyMap, extra: usize) -> bool {
+    stored.len() == wanted.len() + extra
+        && wanted
+            .iter()
+            .all(|(name, value)| stored.get(name).is_some_and(|old| value.is(old)))
+}
+
+fn map(properties: &Properties) -> PropertyMapBuilder {
+    properties
+        .iter()
+        .fold(PropertyMapBuilder::new(), |map, (name, value)| {
+            map.insert(name, value.to_property())
+        })
+}
+
+fn node_map(node: &NodeRef, properties: &Properties, at: ValidTime) -> PropertyMap {
+    map(properties)
+        .insert(KEY, node.key.as_str())
+        .insert(LIVE, true)
+        .insert(SINCE, at.micros())
+        .build()
+}
