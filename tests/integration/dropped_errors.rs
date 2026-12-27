@@ -123,6 +123,10 @@ fn a_failure_nobody_hears_of_is_silent() {
             "silent ok_ignored fs::write fs_write@0",
         ),
         (
+            "let _ = (fs::write(p, \"x\").ok()); None",
+            "silent ok_ignored fs::write fs_write@0",
+        ),
+        (
             "let _ = fs::write(p, \"x\").ok(); None",
             "silent ok_ignored fs::write fs_write@0",
         ),
@@ -232,6 +236,8 @@ fn a_failure_somebody_can_hear_of_is_no_row() {
         "Some(fs::read_to_string(p).unwrap_or(explain(p)))",
         "fs::read_dir(p).unwrap().map(|e| e.unwrap().path()).flatten().count(); None",
         "fs::read(p).unwrap().into_iter().flatten().count(); None",
+        "fs::write(p, \"x\").inspect_err(|e| eprintln!(\"{e}\")).ok(); None",
+        "(fs::write(p, \"x\").ok()).expect(\"write failed\"); None",
         "let _saved = fs::write(p, \"x\"); None",
         "let _ = Command::new(\"git\"); None",
         "let _ = Command::new(\"git\").arg(\"status\"); None",

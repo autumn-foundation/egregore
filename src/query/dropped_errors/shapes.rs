@@ -86,6 +86,12 @@ const REPORTERS: [&str; 6] = [
     "with_context",
 ];
 
+/// Methods without arguments that take a value out of an error.
+const ERROR_PARTS: [&str; 4] = ["display", "into_inner", "kind", "raw_os_error"];
+
+/// Functions that make one error of another; so does any `Capitalized` one.
+const CONVERSIONS: [&str; 5] = ["default", "from", "into", "new", "other"];
+
 /// Methods without arguments that only copy or view a value.
 const COPIES: [&str; 9] = [
     "as_ref",
@@ -239,6 +245,89 @@ pub(super) fn carried_call<'t>(mut node: Node<'t>, source: &str) -> Option<Node<
     }
 }
 
+/// Whether an adapter that `node` hands its error through may tell somebody of
+/// it: the closure of `inspect_err` is there for that, and one of `map_err` or
+/// `with_context` may do more than build a value.
+fn may_tell(mut node: Node<'_>, source: &str) -> bool {
+    loop {
+        node = match node.kind() {
+            "parenthesized_expression" | "await_expression" => match parts(node).first() {
+                Some(inner) => *inner,
+                None => return false,
+            },
+            "reference_expression" => match node.child_by_field_name("value") {
+                Some(inner) => inner,
+                None => return false,
+            },
+            _ => match method_call(node, source) {
+                Some((_, "inspect_err", _)) => return true,
+                Some((_, "map_err" | "with_context", handlers))
+                    if !handlers.iter().all(|handler| only_builds(*handler, source)) =>
+                {
+                    return true;
+                }
+                Some((receiver, name, _)) if ADAPTERS.contains(&name) => receiver,
+                _ => return false,
+            },
+        };
+    }
+}
+
+/// Whether an error handler, a closure or a function by name, does nothing but
+/// make a value.
+fn only_builds(handler: Node<'_>, source: &str) -> bool {
+    match handler.kind() {
+        "closure_expression" => handler
+            .child_by_field_name("body")
+            .is_some_and(|body| builds(body, source)),
+        "identifier" | "scoped_identifier" => converts(text(handler, source)),
+        _ => false,
+    }
+}
+
+/// Whether the function at `path` is a constructor or a conversion by its name.
+fn converts(path: &str) -> bool {
+    let path = compact_path(path);
+    let name = path.rsplit("::").next().unwrap_or(&path);
+    name.starts_with(char::is_uppercase) || CONVERSIONS.contains(&name)
+}
+
+/// Whether an expression only puts a value together, an error among others.
+fn builds(node: Node<'_>, source: &str) -> bool {
+    let all = |nodes: Vec<Node<'_>>| nodes.into_iter().all(|part| builds(part, source));
+    match node.kind() {
+        "identifier" | "scoped_identifier" | "shorthand_field_initializer" => true,
+        "block" => parts(node).len() <= 1 && all(parts(node)),
+        "reference_expression"
+        | "unary_expression"
+        | "parenthesized_expression"
+        | "tuple_expression"
+        | "array_expression"
+        | "base_field_initializer" => all(parts(node)),
+        "field_expression" | "field_initializer" => node
+            .child_by_field_name("value")
+            .is_some_and(|value| builds(value, source)),
+        "struct_expression" => node
+            .child_by_field_name("body")
+            .is_some_and(|fields| all(parts(fields))),
+        "macro_invocation" => node
+            .child_by_field_name("macro")
+            .is_some_and(|name| text(name, source) == "format"),
+        "call_expression" => {
+            if let Some((receiver, name, arguments)) = method_call(node, source) {
+                return arguments.is_empty()
+                    && (COPIES.contains(&name) || ERROR_PARTS.contains(&name))
+                    && builds(receiver, source);
+            }
+            callee(node).is_some_and(|function| converts(text(function, source)))
+                && node
+                    .child_by_field_name("arguments")
+                    .is_some_and(|arguments| all(parts(arguments)))
+        }
+        _ => plain(node, source),
+    }
+}
+
 /// Reads every drop in `root`, a parsed function body.
 pub(super) fn drops<'t>(root: Node<'t>, source: &str) -> BodyDrops<'t> {
     let mut found = BodyDrops::default();
@@ -266,7 +355,19 @@ pub(super) fn drops<'t>(root: Node<'t>, source: &str) -> BodyDrops<'t> {
 }
 
 impl<'t> BodyDrops<'t> {
-    fn push(&mut self, loss: ErrorLoss, by: &'static str, operation: Node<'t>, needs: Needs) {
+    /// Records a drop of the error of `operation`, which `source` spells.
+    fn push(
+        &mut self,
+        loss: ErrorLoss,
+        by: &'static str,
+        operation: Node<'t>,
+        needs: Needs,
+        source: &str,
+    ) {
+        if may_tell(operation, source) {
+            self.unjudged += 1;
+            return;
+        }
         self.drops.push(Drop {
             loss,
             dropped_by: by,
@@ -276,9 +377,15 @@ impl<'t> BodyDrops<'t> {
     }
 
     /// Records a proven `Result` whose failure path is `loss`, when judged.
-    fn judge(&mut self, loss: Option<ErrorLoss>, by: &'static str, operation: Node<'t>) {
+    fn judge(
+        &mut self,
+        loss: Option<ErrorLoss>,
+        by: &'static str,
+        operation: Node<'t>,
+        source: &str,
+    ) {
         match loss {
-            Some(loss) => self.push(loss, by, operation, Needs::Nothing),
+            Some(loss) => self.push(loss, by, operation, Needs::Nothing, source),
             None => self.unjudged += 1,
         }
     }
@@ -293,11 +400,17 @@ fn read_let<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
         return;
     };
     if text(pattern, source) == "_" {
-        found.push(ErrorLoss::Silent, "let_underscore", value, Needs::Result);
+        found.push(
+            ErrorLoss::Silent,
+            "let_underscore",
+            value,
+            Needs::Result,
+            source,
+        );
     } else if let Some(otherwise) = node.child_by_field_name("alternative")
         && is_ok_pattern(pattern, source)
     {
-        found.judge(fallback(otherwise, source), "let_ok_else", value);
+        found.judge(fallback(otherwise, source), "let_ok_else", value, source);
     }
 }
 
@@ -316,17 +429,23 @@ fn read_if_let<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
     ) else {
         return;
     };
-    let mut above = node.parent();
+    if is_ok_pattern(pattern, source)
+        && let Some(loss) = else_path(node, source)
+    {
+        found.judge(loss, "if_let_ok", value, source);
+    }
+}
+
+/// What the failure path of an `if let` leaves of the error, as [`fallback`]
+/// does. The outer `None` is for another statement (`while let`).
+#[allow(clippy::option_option)]
+fn else_path(condition: Node<'_>, source: &str) -> Option<Option<ErrorLoss>> {
+    let mut above = condition.parent();
     while let Some(chain) = above.filter(|n| n.kind() == "let_chain") {
         above = chain.parent();
     }
-    let Some(branch) = above.filter(|n| n.kind() == "if_expression") else {
-        return;
-    };
-    if !is_ok_pattern(pattern, source) {
-        return;
-    }
-    let loss = match branch.child_by_field_name("alternative") {
+    let branch = above.filter(|n| n.kind() == "if_expression")?;
+    Some(match branch.child_by_field_name("alternative") {
         Some(otherwise) => fallback(otherwise, source),
         // Code after a branch that leaves is the failure path.
         None if branch
@@ -336,8 +455,7 @@ fn read_if_let<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
             None
         }
         None => Some(ErrorLoss::Silent),
-    };
-    found.judge(loss, "if_let_ok", value);
+    })
 }
 
 /// Whether a block ends by leaving the code around it.
@@ -356,15 +474,9 @@ fn leaves(block: Node<'_>) -> bool {
     )
 }
 
-/// The `Err(_)` or `_` arm of a match that has an `Ok(..)` arm.
-fn read_match<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
-    let (Some(value), Some(body)) = (
-        node.child_by_field_name("value"),
-        node.child_by_field_name("body"),
-    ) else {
-        return;
-    };
-    let arms: Vec<(Node<'t>, Node<'t>)> = parts(body)
+/// The pattern and the value of each arm of a match block.
+fn arms(block: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
+    parts(block)
         .into_iter()
         .filter(|arm| arm.kind() == "match_arm")
         .filter_map(|arm| {
@@ -373,7 +485,18 @@ fn read_match<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
                 arm.child_by_field_name("value")?,
             ))
         })
-        .collect();
+        .collect()
+}
+
+/// The `Err(_)` or `_` arm of a match that has an `Ok(..)` arm.
+fn read_match<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
+    let (Some(value), Some(body)) = (
+        node.child_by_field_name("value"),
+        node.child_by_field_name("body"),
+    ) else {
+        return;
+    };
+    let arms = arms(body);
     let has_ok = arms.iter().any(|(pattern, _)| {
         parts(*pattern)
             .first()
@@ -392,7 +515,7 @@ fn read_match<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
             _ => false,
         };
         if has_ok && takes_errors {
-            found.judge(fallback(arm, source), "err_arm", value);
+            found.judge(fallback(arm, source), "err_arm", value, source);
         }
     }
 }
@@ -410,21 +533,29 @@ fn read_method<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
     match (name, arguments) {
         ("ok", []) => match after_ok(node, source) {
             Some(ErrorLoss::Silent) => {
-                found.push(ErrorLoss::Silent, "ok_ignored", receiver, Needs::Nothing);
+                found.push(
+                    ErrorLoss::Silent,
+                    "ok_ignored",
+                    receiver,
+                    Needs::Nothing,
+                    source,
+                );
             }
-            loss => found.judge(loss, "ok_to_none", receiver),
+            loss => found.judge(loss, "ok_to_none", receiver, source),
         },
         ("unwrap_or_default", []) => found.push(
             ErrorLoss::Replaced,
             "fallback_value",
             receiver,
             Needs::Result,
+            source,
         ),
         ("unwrap_or", [value]) | ("map_or", [value, _]) if plain(*value, source) => found.push(
             ErrorLoss::Replaced,
             "fallback_value",
             receiver,
             Needs::Result,
+            source,
         ),
         // `Option`'s closure takes no parameter, so `|_|` proves a `Result`.
         ("unwrap_or_else", [closure]) | ("map_or_else", [closure, _])
@@ -434,49 +565,110 @@ fn read_method<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
                 .child_by_field_name("body")
                 .and_then(|body| fallback(body, source))
                 .map(|_| ErrorLoss::Replaced);
-            found.judge(value, "fallback_value", receiver);
+            found.judge(value, "fallback_value", receiver, source);
         }
         ("filter_map" | "flat_map", [pick]) if picks_ok(*pick, source) => {
-            found.push(ErrorLoss::Silent, "items_skipped", receiver, Needs::Items);
+            found.push(
+                ErrorLoss::Silent,
+                "items_skipped",
+                receiver,
+                Needs::Items,
+                source,
+            );
         }
         ("flatten", []) => found.push(
             ErrorLoss::Silent,
             "items_skipped",
             receiver,
             Needs::ResultItems,
+            source,
         ),
         _ => {}
     }
 }
 
-/// What becomes of the `None` that `.ok()` leaves; `None` when a later method
-/// makes a failure of it again.
+/// What becomes of the `None` that `.ok()` leaves; `None` when later code makes
+/// a failure of it again or may tell somebody.
 fn after_ok(ok: Node<'_>, source: &str) -> Option<ErrorLoss> {
-    let mut node = ok;
+    let mut node = unwrapped(ok);
+    let mut untouched = true;
     while let Some(call) = node
         .parent()
         .filter(|parent| parent.kind() == "field_expression")
         .and_then(|field| field.parent())
         .filter(|call| call.kind() == "call_expression")
     {
-        if method_call(call, source).is_some_and(|(_, name, _)| REPORTERS.contains(&name)) {
+        let (_, name, arguments) = method_call(call, source)?;
+        let told = match (name, arguments.first()) {
+            ("unwrap_or" | "map_or", Some(value)) => !plain(*value, source),
+            ("unwrap_or_else" | "map_or_else" | "or_else", Some(otherwise)) => {
+                !falls_back(*otherwise, source)
+            }
+            _ => REPORTERS.contains(&name),
+        };
+        if told {
             return None;
         }
-        node = call;
+        node = unwrapped(call);
+        untouched = false;
     }
-    let ignored = node == ok
-        && ok.parent().is_some_and(|parent| match parent.kind() {
-            "expression_statement" => true,
-            "let_declaration" => parent
+    let Some(parent) = node.parent() else {
+        return Some(ErrorLoss::Replaced);
+    };
+    let ignored = match parent.kind() {
+        "expression_statement" => true,
+        "let_declaration" => {
+            if let Some(otherwise) = parent.child_by_field_name("alternative") {
+                fallback(otherwise, source)?;
+            }
+            parent
                 .child_by_field_name("pattern")
-                .is_some_and(|pattern| text(pattern, source) == "_"),
-            _ => false,
-        });
-    Some(if ignored {
+                .is_some_and(|pattern| text(pattern, source) == "_")
+        }
+        "let_condition" => {
+            if let Some(loss) = else_path(parent, source) {
+                loss?;
+            }
+            false
+        }
+        "match_expression" => {
+            let block = parent.child_by_field_name("body")?;
+            for (pattern, arm) in arms(block) {
+                if matches!(compact(text(pattern, source)).as_str(), "None" | "_") {
+                    fallback(arm, source)?;
+                }
+            }
+            false
+        }
+        _ => false,
+    };
+    Some(if ignored && untouched {
         ErrorLoss::Silent
     } else {
         ErrorLoss::Replaced
     })
+}
+
+/// `node` with the parentheses around it.
+fn unwrapped(mut node: Node<'_>) -> Node<'_> {
+    while let Some(outer) = node
+        .parent()
+        .filter(|parent| parent.kind() == "parenthesized_expression")
+    {
+        node = outer;
+    }
+    node
+}
+
+/// Whether the handler of a `None` only gives an ordinary value.
+fn falls_back(handler: Node<'_>, source: &str) -> bool {
+    if handler.kind() == "closure_expression" {
+        return handler
+            .child_by_field_name("body")
+            .is_some_and(|body| fallback(body, source).is_some());
+    }
+    let path = compact_path(text(handler, source));
+    path.ends_with("::new") || path.ends_with("::default")
 }
 
 fn ignores_its_parameter(closure: Node<'_>, source: &str) -> bool {
@@ -623,6 +815,72 @@ mod tests {
         ] {
             assert_eq!(shapes(body), (Vec::new(), 1), "{body}");
         }
+    }
+
+    /// The error is told in a closure on the way to the drop, or the `None`
+    /// that is left of it is.
+    #[test]
+    fn an_error_told_before_or_after_the_drop_is_counted_not_listed() {
+        for body in [
+            "go().inspect_err(|e| eprintln!(\"{e}\")).ok();",
+            "(go().inspect_err(log)).map(|x| x + 1).ok();",
+            "let _ = go().map_err(|e| { eprintln!(\"{e}\"); e });",
+            "let _ = go().map_err(|e| log(e));",
+            "let _ = go().map_err(log);",
+            "let _ = go().map_err(|e| e.report());",
+            "let _ = go().map_err(|e| Failure::Io(log(e)));",
+            "go().map_err(|e| Failure::Io { source: log(e) }).unwrap_or(0);",
+            "if let Ok(x) = go().inspect_err(log) { x }",
+            "let Ok(x) = go().with_context(|| log()) else { return; };",
+            "match go().inspect_err(log) { Ok(x) => x, Err(_) => 0 }",
+            "go().ok().unwrap_or_else(|| { eprintln!(\"no\"); 0 });",
+            "go().ok().map_or_else(|| log(), |x| x);",
+            "go().ok().or_else(log);",
+            "let Some(x) = go().ok() else { log(1); return; };",
+            "if let Some(x) = go().ok() { x } else { log(1) }",
+            "if let Some(x) = go().ok() { return x; }",
+            "match go().ok() { Some(x) => x, None => log(1) }",
+            "match (go().ok()) { Some(x) => x, _ => log(1) }",
+        ] {
+            assert_eq!(shapes(body), (Vec::new(), 1), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_closure_that_only_builds_a_value_tells_nobody() {
+        for body in [
+            "let _ = go().map_err(|e| e.kind());",
+            "let _ = go().map_err(|_| ());",
+            "let _ = go().map_err(Failure::Io);",
+            "let _ = go().map_err(io::Error::other);",
+            "let _ = go().map_err(|e| Failure::Io(p.to_owned(), e.to_string()));",
+            "let _ = go().map_err(|source| Failure::Io { path: p.into(), source });",
+            "let _ = go().map_err(|e| { format!(\"{p}: {e}\") });",
+            "let _ = go().with_context(|| format!(\"{p}\"));",
+            "let _ = go().context(describe(p));",
+            "go().ok().unwrap_or_else(|| 0);",
+            "go().ok().or_else(|| None);",
+            "let Some(x) = go().ok() else { return; };",
+            "if let Some(x) = go().ok() { x } else { 0 }",
+            "if let Some(x) = go().ok() { x }",
+            "match go().ok() { Some(x) => x, None => 0 }",
+        ] {
+            let (rows, unjudged) = shapes(body);
+            assert_eq!((rows.len(), unjudged), (1, 0), "{body}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn parentheses_change_nothing() {
+        for told in ["expect(\"no\")", "ok_or(1)", "context(\"no\")", "unwrap()"] {
+            for body in [
+                format!("(go().ok()).{told};"),
+                format!("((go().ok()).map(f)).{told};"),
+            ] {
+                assert_eq!(shapes(&body), (Vec::new(), 1), "{body}");
+            }
+        }
+        assert_eq!(shapes("(go().ok());").0, ["silent ok_ignored go()"]);
     }
 
     #[test]

@@ -62,6 +62,12 @@ several statements, or a named state (`Read::Unreadable`). The same holds for
 `if let Ok(x) = f() { return x; }`, whose failure path is the code below it, and
 for `.ok().ok_or(..)`.
 
+An error can also be told on its way to the drop. `.inspect_err(..)` always
+counts as that. `.map_err(..)` and `.with_context(..)` do unless their closure
+only builds a value: a constructor or conversion (`Failure::Io(e)`,
+`Error::from`), `format!`, or a part of the error (`e.kind()`). What handles the
+`None` after `.ok()` is read like any other failure path.
+
 ## Effects
 
 `effect` is the worst thing the operation can reach, in answer order:
