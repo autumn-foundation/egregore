@@ -75,6 +75,28 @@ query time limit and the second took 2.6 s. The tools of ADR 0024 are much
 better than that: 0.1 to 0.3 s for `symbol_context` on a store of 840,000
 records.
 
+Whole-code questions on the same store, through `execute_query`. It is an
+iterator, and large scans run on all cores (AletheiaDB ADR-0087). Best of seven,
+4 cores:
+
+| Question | Rows read | One core | All cores |
+|---|---:|---:|---:|
+| Every symbol, listed (clones, dead code) | 23,517 | 7.7 ms | 6.9 ms |
+| Every proven call, listed (cycles) | 39,248 | 23 ms | 25 ms |
+| Most-called symbols, top 20 | 39,248 | 51 ms | 42 ms |
+| Calls into complex functions, by file | 39,248 | 34 ms | 17 ms |
+| Text search in the docs of every symbol | 23,517 | 15 ms | 8 ms |
+| Calls two deep, counted | 61,266 | 57 ms | 29 ms |
+| Calls one to three deep, counted | 143,691 | 67 ms | 39 ms |
+| Every guessed call, counted | 406,761 | 100 ms | 65 ms |
+
+No question added more than 4 MB to the 380 to 430 MB at rest. For scale,
+`eg query load-bearing --graph` takes 12.0 s and 2.4 GB on this scan today, and
+`eg query cycles` 5.8 s and 2.4 GB. Those two load the file and also render, and
+their answers have more fields, so this is not the same work. The gain comes from
+the layout and from not loading everything. The cores add up to a factor of two on
+counts, groups and filters, and nothing on a plain list.
+
 What these numbers leave out:
 
 - The query times have no rendering and no network.
@@ -142,10 +164,31 @@ state only.
 Each tool runs one or a few fixed queries and formats the rows. It never loads a
 label to filter it in Rust. A test runs `EXPLAIN` on every fixed query and fails
 on a scan of a label that grows with the code, unless the lane is a whole-code
-analysis (section 6). Long lists page with a cursor.
+analysis (section 6).
 
-Agents also get one new tool, `query`: read-only Cypher with a cursor and the
-AletheiaDB resource limits.
+Long lists page in one of three ways. AletheiaDB 0.6.0 has all of them:
+
+- **A fixed list** starts the next page after the last value of an ordered index:
+  `WHERE n.path > $last ORDER BY n.path LIMIT 500`. The page token is that value,
+  so it survives a restart. On a test store of
+  120,000 nodes, 30,000 rows in pages of 500 took at most 1.2 ms a page.
+- **A whole-code analysis** reads the `execute_query` iterator to its end.
+- **The `query` tool** keeps the iterator of an open cursor in `eg serve`, with a
+  cap on open cursors. The iterator is owned and `Send`, and writes go on while it
+  is open. It ends after 300 s or a restart, and the tool then says to ask again.
+
+Rules for the iterator, each seen in a test on 0.6.0:
+
+- A scan of the current state can miss a write made while it is open. A reader that
+  needs one fixed moment pins it with `AS OF`, from `create_snapshot`.
+- An `AS OF` scan reads only the first 50,000 nodes and gives no error past that.
+  The store sets `max_schema_as_of_entities` above its node count, and a test
+  checks that a pinned scan returns every node.
+- The time limit runs from the start of the query, also while nobody reads.
+
+Agents also get one new tool, `query`: read-only AQL and Cypher with a cursor and
+the AletheiaDB resource limits. AQL is there because Cypher does not take
+`[:CALLS*1..3]` from a filtered start.
 A new question then needs no Egregore release.
 
 ### 5. One process owns the store
@@ -167,7 +210,7 @@ maps, deltas, head views, read plans, read copies and the sidecar index.
 - **Lookups and walks** (`deps`, `who-imports`, `task`, `lifeline`) become fixed
   queries.
 - **Whole-code analyses** (`clones`, `cycles`, `hash-order`) must see all the
-  code. They page through it with a cursor and keep only the fields that they
+  code. They read it as a stream and keep only the fields that they
   compare. They never build a full copy of the records.
 - **`--graph` reads** load the file into an in-memory AletheiaDB store and run
   the same query. So a lane has one implementation.
@@ -193,9 +236,12 @@ property tests against a model.
 
 ## What AletheiaDB lacks
 
+Nothing here blocks the build. It starts on 0.6.0, with no new release.
+
 | Gap | Effect here |
 |---|---|
-| Cursors exist only in the MCP and HTTP servers. `execute_query_page`, `find_nodes_page_at` and `stable_now` are private to the crate | **Needed first.** A public paging call in Rust |
+| No public call to resume a query at a position. The iterator of `execute_query` pages inside one process only | Not needed. Only a `query` cursor that outlives a restart would use it |
+| `STARTS WITH` takes no parameter in Cypher, and `IN` reads the whole label | Worked around: a range on the ordered index, and one lookup per value |
 | Property indexes do not serve `AS OF` | Worked around: find by a fixed property, then read at the time |
 | No index on edges, and none on two properties | Not needed. An edge is found from its node, and `path` holds the repository |
 | Backups and replicas do not carry index definitions | `eg serve` enables its indexes at each start, which does nothing when they exist |
@@ -203,46 +249,45 @@ property tests against a model.
 
 ## Plan
 
-Each step is one pull request or a short series. The old path works until step 8.
+Each step is one pull request or a short series. The old path works until step 7.
 
-1. **AletheiaDB:** a public paging call in Rust. Then a release.
-2. **Store crate:** the schema, the write function with its proof, and a memory
+1. **Store crate:** the schema, the write function with its proof, and a memory
    and open-time budget that CI checks on a fixed scan.
-3. **Extractor:** one file at a time, candidate sets, lines on the file.
-4. **Code tools:** `symbol_context`, `blast_radius`, `browse_nodes`,
+2. **Extractor:** one file at a time, candidate sets, lines on the file.
+3. **Code tools:** `symbol_context`, `blast_radius`, `browse_nodes`,
    `node_neighbors`, `symbol_at`, `search_code`, and `query`. A test compares
    each answer with the old one on the fleet's repositories. Each difference is
    fixed or written down.
-5. **Memory and feeds:** the write tools, `failure_history`, `task_evidence`,
+4. **Memory and feeds:** the write tools, `failure_history`, `task_evidence`,
    `hot_paths`, `inspect_store`, `store_freshness` and the seven feeds.
-6. **Switch:** one service in place of two, which needs a zerg change. The new
+5. **Switch:** one service in place of two, which needs a zerg change. The new
    store starts in a new directory next to the old one. Code is read again from
    Git. Decisions, failures, observations and other records that no feed can send
    again are copied from an export. The old directory stays until Mark says that
    it can go.
-7. **The other lanes and commands**, in groups: structure, history, inventory,
+6. **The other lanes and commands**, in groups: structure, history, inventory,
    memory and project, audits and evidence. Each group has the comparison of
-   step 4. Until its group is done, a lane reads a store of the old layout, which
+   step 3. Until its group is done, a lane reads a store of the old layout, which
    local commands can still make.
-8. **Delete** the old adapter, the daemon and the delta code.
+7. **Delete** the old adapter, the daemon and the delta code.
 
-**Stop rule:** if step 4 does not keep the memory under half of today's on the
+**Stop rule:** if step 3 does not keep the memory under half of today's on the
 fleet's repositories, or an answer is worse for a reason that the layout cannot
 fix, stop and return to this ADR.
 
 ## Consequences
 
-- Two layouts live side by side from step 2 to step 8. This is the price of
-  keeping every lane. The fleet has its gain at step 6.
+- Two layouts live side by side from step 1 to step 7. This is the price of
+  keeping every lane. The fleet has its gain at step 5.
 - Egregore stays as wide as it is. The code gets smaller where it did the work of
   the database, not where it answers a question.
 - Record IDs change. A handle that an agent saved from the old store does not
-  resolve in the new one. Step 6 keeps the old ID on the copied records.
+  resolve in the new one. Step 5 keeps the old ID on the copied records.
 - The state at a commit inside a merged side branch is no longer stored. The
   answer names the merge commit that brought it in. The served index has worked
   this way since the code feed was built.
 - A bug in the AletheiaDB planner becomes a wrong answer here. The comparison in
-  step 4 and the counts above guard against it.
+  step 3 and the counts above guard against it.
 - Issues #756, #767 and #779 are wrong answers about what is current. With one
   node per symbol there is one place to decide it. Each issue still needs its own
   test.
