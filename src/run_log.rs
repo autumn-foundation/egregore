@@ -244,6 +244,17 @@ impl RunRecord {
     }
 }
 
+impl Drop for RunRecord {
+    /// Unlocks the file. To close it is not enough: a child process that this
+    /// one is starting holds a copy until its `exec`, and the lock with it, so
+    /// the next run would read [`LastRun::Unknown`].
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Opens and locks the record at `path`, and reads how its last run ended.
 /// The lock keeps a second live process of the same store from reading the
 /// first one as an unclean end. The OS drops it when the process dies.
@@ -450,7 +461,13 @@ mod tests {
     }
 
     fn last(path: &Path) -> LastRun {
-        open(path, boot_id().as_deref()).1
+        let (file, last) = open(path, boot_id().as_deref());
+        // Another test may be starting a process that holds a copy of the
+        // file: see `the_lock_ends_with_the_record_though_a_child_holds_the_file`.
+        if let Some(file) = file {
+            file.unlock().expect("unlock");
+        }
+        last
     }
 
     #[test]
@@ -495,6 +512,30 @@ mod tests {
         record.stop(StopReason::Failed);
         drop(record);
         assert_eq!(last(&path), LastRun::Failed);
+    }
+
+    /// A process that this one starts holds a copy of every open file until its
+    /// `exec`. A duplicated handle shares the lock in the same way.
+    #[test]
+    fn the_lock_ends_with_the_record_though_a_child_holds_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("run.json");
+        let record = RunRecord::start("test", &path);
+        let held_by_a_child = record
+            .file
+            .as_ref()
+            .and_then(|file| file.try_clone().ok())
+            .expect("duplicate handle");
+        assert_eq!(last(&path), LastRun::Unknown, "a live run holds the lock");
+        record.stop(StopReason::Interrupt);
+        drop(record);
+        assert_eq!(
+            last(&path),
+            LastRun::Clean {
+                reason: StopReason::Interrupt
+            }
+        );
+        drop(held_by_a_child);
     }
 
     #[test]
