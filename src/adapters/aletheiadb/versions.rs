@@ -60,7 +60,8 @@ const MEMBER_PROPERTY: &str = "version_member";
 /// Set on the version that ends an entity.
 const DELETED_PROPERTY: &str = "deleted";
 
-/// The most writes in one transaction. `AletheiaDB` 0.5.0 takes about 1,000.
+/// The most writes in one transaction. The engine takes up to 50,000 since
+/// `AletheiaDB` 0.6.0, so this bounds the memory of one commit, not its success.
 const WRITES_PER_TRANSACTION: usize = 500;
 /// The most versions one part lists, about a megabyte.
 const VERSIONS_PER_PART: usize = 50_000;

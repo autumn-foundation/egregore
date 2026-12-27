@@ -1,10 +1,47 @@
 # Upgrading an embedded store across `AletheiaDB` releases
 
 Egregore's embedded store (`--data-dir`) is an `AletheiaDB` data directory.
-Egregore now links `AletheiaDB` **0.5.0** (0.4.0 before it, then 0.3.0, 0.2.0
-and 0.1.1).
+Egregore now links `AletheiaDB` **0.6.0** (0.5.0 before it, then 0.4.0, 0.3.0,
+0.2.0 and 0.1.1).
 This page is for operators who have an existing `.egregore` directory written
 by an older `eg` build.
+
+## `AletheiaDB` 0.5.0 → 0.6.0
+
+**Short version:** a store written by a 0.5.0-linked `eg` opens in place, also
+after a crash. There is no WAL drain, no re-ingest, and no data migration.
+Record IDs, schema versions, the JSONL contract, and determinism are unchanged.
+
+**You can go back to 0.5.0.** The WAL, index, and backup format versions are the
+same in both releases. A 0.5.0-linked `eg` opens a store that 0.6.0 wrote to,
+unless the store has grown past a 0.5.0 size limit (below). This was checked on
+a store of 47,579 records: `eg export` gave the same bytes from both builds,
+in both directions, and also after an ingest that was killed in the middle.
+Going back further, to 0.4.0, is still not possible.
+
+What 0.6.0 changes for Egregore:
+
+- **A large store opens again.** 0.5.0 could save a store that it then refused
+  to open. The first limit was a string table file of 256 MiB
+  (`indexes/indexes/strings/interner.idx` in the data directory). Egregore
+  stores many distinct strings, so its stores reach that size at about one
+  million records. The load has no size limit now, and a store that was locked
+  out opens without a repair.
+- **The string cap of 10 000 000 is Egregore's own now.** Upstream removed its
+  default. Egregore keeps the bound, and the ingest preflight still refuses at
+  it (see [ingest](ingest.md#capacity-preflight-and-fatal-capacity-classification-issue-439)).
+- **A reopened store takes less memory.** The current state and the newest
+  version of a record share one property map again after a restart, and property
+  maps are more compact.
+- **A store with a looped version chain opens.** Such a store (a replay before
+  0.5.0 could write one) made every open run forever on one core. The open now
+  breaks the loop and logs a warning. The current state is complete, but an
+  as-of read can miss a change of that chain.
+- **`eg query semantic --tx-as-of` sees whole commits.** A temporal vector
+  snapshot could miss vectors of the commit that made it.
+- **Inert for Egregore:** the AQL, Cypher, and SQL changes, ordered property
+  indexes, the server, MCP, CLI and replica changes, and the provenance chain
+  changes. Egregore uses none of them on an operator's store.
 
 ## `AletheiaDB` 0.4.0 → 0.5.0
 

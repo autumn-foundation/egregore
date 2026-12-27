@@ -47,13 +47,14 @@ use crate::ir::GraphRecord;
 /// of an upstream default — the same constant configures the store and bounds
 /// this estimate, so the two cannot disagree.
 ///
-/// It matches `AletheiaDB` 0.2.0's own
-/// `PersistenceConfig::DEFAULT_MAX_INTERNED_STRINGS` (and its `MAX_STRING_COUNT`
-/// load-path floor) of `10_000_000`, raised there from 0.1.1's hardcoded
-/// `100_000`. The interner is process-global, monotonic/append-only, and read
-/// once at open, so this is a per-PROCESS budget shared by every store the
-/// process opens — not a per-store one. Raising it costs roughly 100 bytes of
-/// resident memory per interned string (~1 GB at 10M).
+/// The value is Egregore's own bound since `AletheiaDB` 0.6.0. That release has
+/// no default cap (only the 32-bit ID space) and applies a cap to new strings,
+/// never to a load. `AletheiaDB` 0.2.0 to 0.5.0 defaulted to this same number,
+/// and 0.1.1 hardcoded `100_000`. The interner is process-global,
+/// monotonic/append-only, and read once at open, so this is a per-PROCESS
+/// budget shared by every store the process opens — not a per-store one.
+/// Raising it costs roughly 100 bytes of resident memory per interned string
+/// (~1 GB at 10M).
 pub const MAX_INTERNED_STRINGS: u64 = 10_000_000;
 
 /// The estimate of distinct value strings a graph would intern at persist time.
