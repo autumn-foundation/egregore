@@ -378,7 +378,8 @@ sets it **explicitly** on every embedded store open via
 `adapters::preflight::MAX_INTERNED_STRINGS` constant that bounds the preflight
 estimate below — so the number Egregore refuses at and the number the store
 enforces are the same by construction, and an upstream default change cannot
-silently desync them. The interner is process-global and read once at open, so
+silently desync them. (Since 0.6.0 upstream has no default cap, so this bound is
+Egregore's own.) The interner is process-global and read once at open, so
 this is a per-**process** budget shared by every store the process opens, not a
 per-store one. Roughly 100 bytes of resident memory per interned string (~1 GB
 at the cap).

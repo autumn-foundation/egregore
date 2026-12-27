@@ -105,6 +105,7 @@ mod history_head_view;
 mod history_window_disclosure;
 
 mod clone_divergence;
+mod dropped_errors;
 mod effects;
 mod hidden_coupling;
 #[cfg(feature = "embedded-aletheiadb")]
@@ -211,6 +212,7 @@ mod query_tx_delta;
 mod query_undocumented;
 mod query_unreferenced;
 mod query_unsafe_sites;
+mod quoted_env_secret_redaction;
 mod rename_slips;
 mod risk;
 mod scan_scope;

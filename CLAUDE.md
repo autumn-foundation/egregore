@@ -50,7 +50,7 @@ Example invocations with exit codes for every query lane are in `docs/feature-co
 | Store | `ingest`, `inspect`, `export`, `export scip`, `index`, `validate`, `forget`, `forget-repo`, `repair`, `re-embed`, `daemon start`, `daemon status` | `docs/cli/ingest.md`, `inspect.md`, `export.md`, `export-scip.md`, `index.md`, `validate.md`, `forget.md`, `forget-repo.md`, `repair.md`, `re-embed.md`, `daemon-start.md`, `daemon-status.md`, `embedded-concurrency.md`, `store-upgrade.md` |
 | Structural queries | `orient`, `context`, `subsystem`, `symbol(s)`, `at`, `locate`, `file`, `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `change-impact`, `blast-radius`, `cycles`, `evidence-path`, `load-bearing`, `stability` | `docs/cli/query.md`, `orient.md`, `deps.md`, `transitive-callers.md`, `transitive-callees.md`, `path.md`, `who-imports.md`, `who-constructs.md`, `change-impact.md`, `cycles.md`, `evidence-path.md`, `corpus-modes.md`, `blast-radius.md`, `load-bearing.md`, `stability.md` |
 | History queries | `deltas`, `public-api-deltas`, `lifeline`, `coupling`, `hidden-coupling`, `churn`, `recency`, `ownership`, `clone-divergence` | `docs/cli/deltas.md`, `public-api-deltas.md`, `lifeline.md`, `coupling.md`, `hidden-coupling.md`, `churn.md`, `recency.md`, `ownership.md`, `clone-divergence.md` |
-| Inventory queries | `public-api`, `undocumented`, `unreferenced`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `producer-drift`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` | matching `docs/cli/<name>.md` |
+| Inventory queries | `public-api`, `undocumented`, `unreferenced`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `dropped-errors`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `producer-drift`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` | matching `docs/cli/<name>.md` |
 | Semantic | `query semantic`, `semantic-memory`, `semantic-context`, `drift-reach` | `docs/cli/semantic-index-identity.md`, `semantic-search-guidance.md`, `semantic-memory-recall.md`, `drift-reach.md` |
 | Runtime logs and spans | `query log-deltas`, `query error-context`, `query hot-paths`, `import span-rollups` | `docs/cli/log-deltas.md`, `error-context.md`, `hot-paths.md`, `docs/schema/log-graph.md`, `docs/schema/span-rollup.md` |
 | Agent memory / project | `query sessions`, `query task`, `import github`, `import littleguy-runs`, `import board`, `write …` (incl. `write decision`) | `docs/cli/agent-sessions.md`, `task-queries.md`, `github-import.md`, `write-decision.md`, `docs/schema/agent-memory.md`, `littleguy-run.md`, `board-post.md` |
@@ -77,7 +77,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 
 ## Dependency pins to respect
 
-- Egregore links **`AletheiaDB` 0.5.0**. Do not downgrade a store after 0.3.0 or later has written to it. See `docs/cli/store-upgrade.md`.
+- Egregore links **`AletheiaDB` 0.6.0**. Do not downgrade a store: only 0.6.0 back to 0.5.0 is safe. See `docs/cli/store-upgrade.md`.
 - Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - The ingest preflight interner cap and the store's `max_interned_strings` both come from `adapters::preflight::MAX_INTERNED_STRINGS`; keep them one constant.
 
@@ -102,6 +102,7 @@ Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Ro
 | Which tests cover X? | `eg query tests <name> --graph G --format text` | ~13 s |
 | Biggest / most depended-on files | `eg query load-bearing --limit 10 --graph G --format text` | ~12 s |
 | What touches processes, network, files, env, clock? | `eg query effects --kind process --graph G --format text` (`--from <name>` for one function's reach) | ~10 s |
+| Which failed writes does nobody hear of? | `eg query dropped-errors --effect fs_write --graph G --format text` (`--from <name>` for what one command can swallow) | ~8 s |
 | Why might a test be flaky? | `eg query test-hazards --test <name as CI prints it> --graph G --format text` | ~8 s |
 | Can hash-map order leak into an output? | `eg query hash-order --graph G --format text` (`--from <name>` for one function's reach) | ~8 s |
 | Did my function skip a call its peers make? | `eg query call-habits --under src/fs.rs --graph G --format text` | ~8 s |

@@ -2488,6 +2488,25 @@ function reaches over resolved `CALLS` (shared walk with `panic-reach`), with ho
 (`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
 dependencies are out of scope. See `docs/cli/effects.md`.
 
+### `eg query dropped-errors`
+
+`eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
+process or socket operation. It parses each stored body and reads a closed list of shapes
+(`dropped_by`: `let_underscore`, `ok_ignored`, `if_let_ok`, `let_ok_else`, `err_arm`,
+`items_skipped`, `ok_to_none`, `fallback_value`), each `silent` (nothing is left of the failure) or
+`replaced` (it became an ordinary value). The call that produced the error is joined with the
+`effects` lane: it is a cataloged API (`hop: 0`), or a function whose resolved `CALLS` reach one
+(`hop`, `witness`, `path_resolution`). `effect` is the worst one reached, in answer order `fs_write`,
+`process`, `network`, `fs_read`, `fs_remove` (removals, most often cleanup). A shape that an `Option` fits too is a row only when the API or the
+callee's signature says `Result`. Everything else is counted: `no_known_effect_count`,
+`unjudged_count` (the failure path may report: a macro, a call with arguments, a named state),
+`test_drop_count` (unless `--include-tests`) and `unreadable_function_count`. `--from <name | record
+ID>` keeps the functions one function reaches. HEAD-anchored over history (head-view eligible, ADR
+0015). Exit 0 answer; 1 `invalid_limit` / `ambiguous_symbol` / bad `--repo`; 2 `no_rust_functions` /
+`scope_not_found` / `no_match` (`--from` names nothing) / `no_dropped_errors`. Leads, never proof
+(`disclaimer`): best-effort cleanup is often meant, and a call whose target the graph does not know
+is only counted. See `docs/cli/dropped-errors.md`.
+
 ### `eg query test-hazards`
 
 `eg query test-hazards` lists the Rust tests (functions with an `entry_point` of `test`) from which
