@@ -90,8 +90,18 @@ environment variable is an answer, not a failure, so `env` is no effect here.
 `unwrap_or(..)`, `unwrap_or_default()` and `map_or(..)` fit other types too, so
 there the API or the return type in the callee's signature must say `Result`.
 
-A call by a name that two callees of the function share is followed only when
-the written path (`A::save`) picks one.
+The graph keeps one edge per callee, not per call. So a call by a name that two
+callees of the function share is followed only when the written path (`A::save`)
+picks one, and a method that the function calls on two receivers (`a.save()`,
+`b.save()`) is not followed at all.
+
+### Checked against the compiler's types
+
+On this repository, Clippy's `let_underscore_must_use`, which has real types,
+flags 319 places in the library. 253 of them are `write!` and `writeln!`. The
+lane lists 31 of the other 66, and no place that Clippy does not flag.
+Most of the rest are methods on a value that already exists (`child.kill()`,
+`file.unlock()`, `thread.join()`), which the lane does not see.
 
 ## Output
 

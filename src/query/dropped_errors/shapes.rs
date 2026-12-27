@@ -4,6 +4,8 @@
 //! macro, a call with arguments, a named state such as `Read::Failed`) is
 //! [`BodyDrops::unjudged`], never a drop.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use tree_sitter::Node;
 
 use crate::query::effects::compact_path;
@@ -99,6 +101,28 @@ const COPIES: [&str; 9] = [
 
 pub(super) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
     source.get(node.byte_range()).unwrap_or_default()
+}
+
+/// The names of methods that `root` calls on more than one receiver. The graph
+/// keeps one edge per callee, so it cannot say which call an edge is about.
+pub(super) fn shared_method_names<'s>(root: Node<'_>, source: &'s str) -> BTreeSet<&'s str> {
+    let mut receivers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if let Some((receiver, name, _)) = method_call(node, source) {
+            receivers
+                .entry(name)
+                .or_default()
+                .insert(text(receiver, source));
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    receivers
+        .into_iter()
+        .filter(|(_, receivers)| receivers.len() > 1)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// The named children that are code.
@@ -294,9 +318,19 @@ fn read_match<'t>(node: Node<'t>, source: &str, found: &mut BodyDrops<'t>) {
             .first()
             .is_some_and(|inner| is_ok_pattern(*inner, source))
     });
-    for (pattern, arm) in arms {
-        let pattern = compact(text(pattern, source));
-        if has_ok && matches!(pattern.as_str(), "_" | "Err(_)" | "Err(..)") {
+    let patterns: Vec<String> = arms
+        .iter()
+        .map(|(pattern, _)| compact(text(*pattern, source)))
+        .collect();
+    // Next to an arm for errors, `_` can be about `Ok` values alone.
+    let has_err = patterns.iter().any(|pattern| pattern.starts_with("Err("));
+    for (pattern, (_, arm)) in patterns.iter().zip(arms) {
+        let takes_errors = match pattern.as_str() {
+            "Err(_)" | "Err(..)" => true,
+            "_" => !has_err,
+            _ => false,
+        };
+        if has_ok && takes_errors {
             found.judge(fallback(arm, source), "err_arm", value);
         }
     }
@@ -535,6 +569,18 @@ mod tests {
         assert_eq!(
             shapes("match go() { Some(x) => x, _ => 0 }"),
             (Vec::new(), 0)
+        );
+    }
+
+    #[test]
+    fn a_rest_arm_next_to_an_error_arm_is_about_ok_values() {
+        assert_eq!(
+            shapes("match go() { Ok(Some(x)) => x, Err(e) => log(e), _ => 0 }"),
+            (Vec::new(), 0)
+        );
+        assert_eq!(
+            shapes("match go() { Ok(Some(x)) => x, _ => 0 }").0,
+            ["replaced err_arm go()"]
         );
     }
 

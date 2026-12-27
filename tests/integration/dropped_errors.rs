@@ -488,6 +488,27 @@ fn a_history_graph_answers_for_head_only() {
     assert_eq!(rows[0]["symbol_name"], "added");
 }
 
+/// The graph keeps one edge per callee name, so an edge to one `save` says
+/// nothing about a call of another.
+#[test]
+fn an_edge_to_one_callee_does_not_explain_a_call_of_another() {
+    let store = "pub struct A;\n\
+         impl A { pub fn save(&self) -> std::io::Result<()> { std::fs::write(\"a\", \"\") } }\n\
+         pub fn keep(p: &str) -> std::io::Result<()> { std::fs::write(p, \"\") }\n";
+    let rows = |run: &str| rows_of(&format!("{store}{run}\n"));
+    assert_eq!(
+        rows("pub fn run(o: &Other) { keep(\"x\").unwrap(); o.keep().ok(); }"),
+        Vec::<String>::new(),
+        "a method call is not a call of the function"
+    );
+    let shared = "pub fn run(a: &A, o: &Other) { a.save().unwrap(); o.save().ok(); }";
+    assert_eq!(rows(shared), Vec::<String>::new(), "two receivers");
+    assert_eq!(
+        rows("pub fn run(a: &A) { a.save().unwrap(); a.save().ok(); }"),
+        ["run: silent ok_ignored .save fs_write@1"]
+    );
+}
+
 /// A stored body has no spaces, so `p: ::std::..` reads `p:::std::..` there.
 #[test]
 fn a_type_that_starts_at_a_crate_does_not_hide_the_body() {
