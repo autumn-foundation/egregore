@@ -419,3 +419,39 @@ fn a_store_and_its_graph_file_answer_alike() {
         );
     }
 }
+
+/// `eg refresh` writes the edited files after the committed versions, and the
+/// last write speaks for a record.
+#[test]
+fn blast_radius_cites_the_working_tree_after_a_refresh() {
+    let fx = fixture();
+    let repo = fx.root.join("repo");
+    let store = fx.root.join("refreshed");
+    eg(&[
+        "init",
+        text(&repo),
+        "--no-embed",
+        "--data-dir",
+        text(&store),
+    ]);
+    let lib = repo.join("src/lib.rs");
+    let edited = format!("// moved\n{}", fs::read_to_string(&lib).expect("lib.rs"));
+    fs::write(&lib, edited).expect("edit lib.rs");
+    eg(&["refresh", text(&repo), "--data-dir", text(&store)]);
+
+    let handles = ["src/lib.rs", "src/shapes.rs", "leaf", "user", "total"];
+    let source = ["--data-dir", text(&store)];
+    let lines = handles.map(|handle| cli(&[handle], &source, false));
+    let _daemon = start_daemon(&store);
+    let server = EgregoreMcpServer::new(store.clone()).with_repo_path(repo);
+    for (handle, line) in handles.iter().zip(lines) {
+        let answer = server.blast_radius(tool_args(json!({"handle": handle})));
+        let mut tool: Value = serde_json::from_str(&answer).expect("JSON");
+        tool.as_object_mut().expect("an object").remove("freshness");
+        assert_eq!(
+            serde_json::to_string_pretty(&tool).expect("JSON"),
+            serde_json::to_string_pretty(&line).expect("JSON"),
+            "{handle}"
+        );
+    }
+}
