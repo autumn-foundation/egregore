@@ -129,7 +129,9 @@ of record order.
 
 `--max-depth` (default 12, max 32) bounds both the walk from `--from` and the
 one from a dropped call to its effect; 0 keeps direct API calls only. Both
-follow resolved calls only, unless `--include-ambiguous`.
+follow resolved calls only, unless `--include-ambiguous`. With it, a dropped
+call of unproven receiver is read as every method the graph links it to. The row
+shows the worst effect among them and says `path_resolution: ambiguous`.
 
 ## History
 

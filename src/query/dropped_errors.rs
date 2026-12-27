@@ -408,6 +408,13 @@ struct Found<'e> {
     witness: Vec<PanicWitnessStep>,
 }
 
+impl Found<'_> {
+    /// Worst effect first, then nearest; the rest settles ties.
+    fn rank(&self) -> (DroppedEffect, usize, CallKey<'_>, &str) {
+        (self.effect, self.hop, call_key(self.api_call), self.call.0)
+    }
+}
+
 /// What the join reads: the graph, the functions and their effects.
 struct Lane<'a, 'i> {
     graph: ReachGraph<'a, 'i>,
@@ -419,20 +426,22 @@ struct Lane<'a, 'i> {
 }
 
 impl<'a> Lane<'a, '_> {
-    /// The one function `caller` calls as `written` (a path, or the bare name
-    /// of a method), or `None` when the graph does not prove which.
-    fn target(
+    /// The function `caller` calls as `written` (a path, or the bare name of a
+    /// method), or none when the graph does not say which. An `ambiguous` call,
+    /// followed on request only, gives every candidate.
+    fn targets(
         &self,
         caller: &str,
         written: &str,
         by_method: bool,
         spellings: &Spellings,
-    ) -> Option<OutEdge<'a>> {
+    ) -> Vec<OutEdge<'a>> {
         let last = written.rsplit("::").next().unwrap_or(written);
         let named: Vec<(OutEdge<'a>, &'a str)> = self
             .outbound
-            .get(caller)?
-            .iter()
+            .get(caller)
+            .into_iter()
+            .flatten()
             .filter_map(|edge| Some((*edge, self.functions.get(edge.0)?.name)))
             .filter(|(_, name)| name.rsplit("::").next() == Some(last))
             .filter(|((id, _, _), _)| written.contains("::") || self.is_method(id) == by_method)
@@ -443,7 +452,15 @@ impl<'a> Lane<'a, '_> {
             spellings.one_path(last)
         };
         if one_spelling && let [(only, _)] = named.as_slice() {
-            return Some(*only);
+            return vec![*only];
+        }
+        // An unproven receiver links every method of that name, so all such
+        // calls share their candidates. Paths do so only if written alike.
+        let guesses = named
+            .iter()
+            .all(|((_, _, resolution), _)| *resolution == CallResolution::Ambiguous);
+        if guesses && (by_method || one_spelling) {
+            return named.into_iter().map(|(edge, _)| edge).collect();
         }
         // Several calls share the name: only a path that says which will do.
         let path = ["crate::", "self::"]
@@ -451,16 +468,16 @@ impl<'a> Lane<'a, '_> {
             .find_map(|head| written.strip_prefix(head))
             .unwrap_or(written);
         if !path.contains("::") || path.starts_with("super::") || path.starts_with("Self::") {
-            return None;
+            return Vec::new();
         }
         let mut exact = named.iter().filter(|(_, name)| {
             name.strip_suffix(path)
                 .is_some_and(|head| head.is_empty() || head.ends_with("::"))
         });
-        exact
-            .next()
-            .filter(|_| exact.next().is_none())
-            .map(|(edge, _)| *edge)
+        match (exact.next(), exact.next()) {
+            (Some((edge, _)), None) => vec![*edge],
+            _ => Vec::new(),
+        }
     }
 
     fn is_method(&self, id: &str) -> bool {
@@ -560,15 +577,25 @@ impl<'a> Lane<'a, '_> {
             return at_api(operation, effect);
         }
         let name = written.trim_start_matches('.');
-        let Some(edge) = self.target(caller, name, method.is_some(), spellings) else {
+        let mut targets = self.targets(caller, name, method.is_some(), spellings);
+        if targets.is_empty() {
             return unknown;
-        };
-        if drop.needs == Needs::Result && !self.returns_result(edge.0, parser) {
-            return Judged::NotADrop;
         }
-        match self.effect_below(&written, edge, wanted) {
+        if drop.needs == Needs::Result {
+            targets.retain(|edge| self.returns_result(edge.0, parser));
+            if targets.is_empty() {
+                return Judged::NotADrop;
+            }
+        }
+        let worst = |wanted| {
+            targets
+                .iter()
+                .filter_map(|edge| self.effect_below(&written, *edge, wanted))
+                .min_by(|a, b| a.rank().cmp(&b.rank()))
+        };
+        match worst(wanted) {
             Some(found) => Judged::Row(found),
-            None if self.effect_below(&written, edge, &[]).is_some() => Judged::NotWanted,
+            None if worst(&[]).is_some() => Judged::NotWanted,
             None => Judged::NoKnownEffect,
         }
     }

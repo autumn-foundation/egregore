@@ -434,6 +434,52 @@ fn an_ambiguous_call_is_followed_only_on_request_and_says_so() {
     assert_eq!(asked.rows[0].path_resolution, "ambiguous");
 }
 
+/// An unproven receiver links every method of that name. On request each
+/// candidate is read, and the worst effect among them is the row.
+#[test]
+fn every_candidate_of_an_ambiguous_call_is_read_on_request() {
+    let rows = |run: &str| {
+        let records = scan_files(&[(
+            "src/lib.rs",
+            &format!(
+                "pub struct A;\npub struct B;\npub struct C;\n\
+                 impl A {{ pub fn save(&self) -> bool {{ true }} }}\n\
+                 impl B {{ pub fn save(&self) -> std::io::Result<String> {{ std::fs::read_to_string(\"b\") }} }}\n\
+                 impl C {{ pub fn save(&self) -> std::io::Result<()> {{ std::fs::write(\"c\", \"\") }} }}\n\
+                 {run}\n"
+            ),
+        )]);
+        assert!(
+            ask(&records, &DroppedErrorsOptions::default()).is_err(),
+            "no guess unasked"
+        );
+        let report = ask(
+            &records,
+            &DroppedErrorsOptions {
+                include_ambiguous: true,
+                ..DroppedErrorsOptions::default()
+            },
+        )
+        .expect("answer");
+        assert!(report.rows.iter().all(|r| r.path_resolution == "ambiguous"));
+        lines(&report)
+    };
+    assert_eq!(
+        rows("pub fn run(x: &impl Saves) { x.save().ok(); }"),
+        ["run: silent ok_ignored .save fs_write@1"]
+    );
+    assert_eq!(
+        rows("pub fn run(x: &impl Saves) { let _ = x.save(); }"),
+        ["run: silent let_underscore .save fs_write@1"],
+        "one candidate that gives no Result does not clear the others"
+    );
+    assert_eq!(
+        rows("pub fn run(x: &impl Saves, y: &impl Saves) { x.save().unwrap(); y.save().ok(); }"),
+        ["run: silent ok_ignored .save fs_write@1"],
+        "the candidates are the same for every unproven receiver"
+    );
+}
+
 fn git(repo: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
