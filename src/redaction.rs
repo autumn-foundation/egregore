@@ -926,64 +926,7 @@ fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
 }
 
 fn find_env_secret(value: &str) -> Option<usize> {
-    // Secret-name allowlist per docs/schema/redaction.md.
-    const KEYWORDS: &[&str] = &[
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASS",
-        "PWD",
-        "PRIVATE_KEY",
-        "ACCESS_KEY",
-        "API_KEY",
-        "AUTH",
-        "COOKIE",
-        "DATABASE_URL",
-        "DB_URL",
-        "WEBHOOK_SECRET",
-    ];
-
-    // `=` is ASCII, so its byte positions are exactly its `char` positions.
-    for eq_pos in memchr::memchr_iter(b'=', value.as_bytes()) {
-        let key_start = env_key_start(value, eq_pos);
-        let key = &value[key_start..eq_pos];
-
-        // The key must be non-empty and consist only of uppercase letters, digits,
-        // and underscores (standard env-var naming).
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            continue;
-        }
-
-        if !KEYWORDS.iter().any(|kw| key.contains(kw)) {
-            continue;
-        }
-
-        let val_start = eq_pos + 1;
-        if val_start >= value.len() {
-            continue; // Empty value — not a secret
-        }
-        let remaining = &value[val_start..];
-
-        // Already redacted — skip.
-        if remaining.starts_with("<REDACTED:") || remaining.starts_with("«redacted:secret»") {
-            continue;
-        }
-
-        // Value must be ≥8 non-whitespace chars with no newline/semicolon break.
-        let val_len = remaining
-            .find(['\n', '\r', ';', ' ', '\t'])
-            .unwrap_or(remaining.len());
-
-        if val_len >= 8 {
-            return Some(key_start);
-        }
-    }
-
-    None
+    find_env_assignment(value, true).map(|found| found.key_start)
 }
 
 /// Scans backwards from `eq_pos` to find the start byte of the env key.
@@ -1215,10 +1158,23 @@ fn find_session_cookie_span(value: &str) -> Option<(usize, usize)> {
         while let Some(rel) = value[search_from..].find(prefix) {
             let abs = search_from + rel;
             let after = &value[abs + prefix.len()..];
-            let len = after
+            // A cookie value may stand in quotes. A quote after which no value
+            // starts closes a string (`"sid=" + id`), so it is not one.
+            let opening = after.len() - after.trim_start_matches('\\').len();
+            let opening = match after.as_bytes().get(opening..) {
+                Some([b'"' | b'\'', first, ..]) if first.is_ascii_alphanumeric() => opening + 1,
+                _ => 0,
+            };
+            let len = after[opening..]
                 .find(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '"' | '\''))
-                .unwrap_or(after.len());
-            if len >= 8 {
+                .map_or(after.len(), |len| opening + len);
+            if len - opening >= 8 {
+                // The backslashes of an escaped closing quote stay with it.
+                let len = if after[len..].starts_with(['"', '\'']) {
+                    after[..len].trim_end_matches('\\').len()
+                } else {
+                    len
+                };
                 keep_earlier(&mut best, (abs, prefix.len() + len));
                 break;
             }
@@ -1410,6 +1366,29 @@ fn is_exact_placeholder(token: &str) -> bool {
 }
 
 fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
+    find_env_assignment(value, false).map(|found| (found.start, found.len))
+}
+
+/// A `KEY=value` assignment whose key names a secret.
+struct EnvAssignment {
+    key_start: usize,
+    /// Where the value starts, after an opening quote.
+    start: usize,
+    /// The length of the value, without a closing quote.
+    len: usize,
+}
+
+/// The first assignment in `value` that holds a secret.
+///
+/// Both [`find_env_secret`] and [`find_env_secret_span`] are this one search.
+/// They were two copies, and a passphrase with spaces was a secret to one and
+/// harmless to the other.
+///
+/// With `whole_text`, a placeholder behind a quote with no partner still counts
+/// (`PASSWORD="<REDACTED:secret> horse`): only the first word of that value was
+/// masked, and a caller that replaces the whole text can cover the rest.
+fn find_env_assignment(value: &str, whole_text: bool) -> Option<EnvAssignment> {
+    // Secret-name allowlist per docs/schema/redaction.md.
     const KEYWORDS: &[&str] = &[
         "TOKEN",
         "SECRET",
@@ -1425,83 +1404,125 @@ fn find_env_secret_span(value: &str) -> Option<(usize, usize)> {
         "DB_URL",
         "WEBHOOK_SECRET",
     ];
-    // Delimiters that terminate an UNQUOTED env value (and the fallback boundary for
-    // an unbalanced quote).
-    const DELIMS: [char; 5] = ['\n', '\r', ';', ' ', '\t'];
     // `=` is ASCII, so its byte positions are exactly its `char` positions.
     for eq_pos in memchr::memchr_iter(b'=', value.as_bytes()) {
         let key_start = env_key_start(value, eq_pos);
         let key = &value[key_start..eq_pos];
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        // `env_key_start` stops at the first byte that an env-var name cannot
+        // hold, so a non-empty key is well formed.
+        if key.is_empty() || !KEYWORDS.iter().any(|kw| key.contains(kw)) {
+            continue;
+        }
+        let rest = &value[eq_pos + 1..];
+        let Some((offset, len)) = env_value_span(rest) else {
+            continue;
+        };
+        let start = eq_pos + 1 + offset;
+        // Only a value that is EXACTLY one placeholder is already redacted. One
+        // that begins with a placeholder can hide a secret tail after it
+        // (`PASSWORD=<REDACTED:secret>!tail`), so it is a secret as a whole.
+        if is_exact_placeholder(&value[start..start + len])
+            && !(whole_text && offset > 0 && quoted_env_value(rest).is_none())
         {
             continue;
         }
-        if !KEYWORDS.iter().any(|kw| key.contains(kw)) {
-            continue;
-        }
-        let val_start = eq_pos + 1;
-        if val_start >= value.len() {
-            continue;
-        }
-        let remaining = &value[val_start..];
-        // Determine where the value token ends. For a QUOTED value the whole quoted
-        // run — internal whitespace and other delimiters included — is the value, so
-        // the boundary is the matching CLOSING quote, not the first delimiter. A
-        // delimiter-only boundary truncated `PASSWORD="correct horse battery staple"`
-        // at the first space, redacting only `correct`; the next pass then read the
-        // `"<REDACTED:secret>` head as an already-redacted exact placeholder and left
-        // `horse battery staple"` in the #321 protected-capture blob (Codex round-10
-        // P1). If the opening quote has no matching close on the line, fall back to
-        // the delimiter boundary so a stray/unbalanced quote can't swallow the rest
-        // of the line. For an UNQUOTED value the delimiter set (newline, CR, `;`,
-        // space, tab) terminates the token exactly as before — unquoted handling is
-        // unchanged, so a space still ends `PASSWORD=secretvalue nextword`.
-        let delim_boundary = || remaining.find(DELIMS).unwrap_or(remaining.len());
-        let opening_quote = remaining.chars().next().filter(|&c| c == '"' || c == '\'');
-        let val_len = opening_quote.map_or_else(delim_boundary, |quote| {
-            remaining[quote.len_utf8()..]
-                .find(quote)
-                .map_or_else(delim_boundary, |rel_close| {
-                    quote.len_utf8() + rel_close + quote.len_utf8()
-                })
+        return Some(EnvAssignment {
+            key_start,
+            start,
+            len,
         });
-        if val_len < 8 {
-            continue;
-        }
-        // Strip a wrapping quote pair so the returned span covers the secret VALUE
-        // bytes and leaves the structural quotes in place — the quote-as-delimiter
-        // convention already used by the database-url and session-cookie span
-        // matchers. The unquoted path is unchanged (span == the whole value token).
-        let token = &remaining[..val_len];
-        let (span_start, span_len) = opening_quote.map_or((val_start, val_len), |quote| {
-            // Drop the leading quote; drop the trailing quote too only when the
-            // token is actually closed within this value token.
-            let closed = token.len() >= 2 && token.ends_with(quote);
-            (val_start + 1, val_len - 1 - usize::from(closed))
-        });
-        if span_len == 0 {
-            continue;
-        }
-        // Skip (treat as already-redacted) ONLY when the ENTIRE value token — after
-        // stripping any wrapping quote pair — is EXACTLY one placeholder. A value
-        // that merely BEGINS with a placeholder but carries secret bytes AFTER the
-        // closing `>` (e.g. `PASSWORD=<REDACTED:secret>!tail`, produced when
-        // `redact_code_text` redacts a leading higher-priority API token first) is
-        // NOT already redacted: return a span covering the whole value so the
-        // re-scan loop collapses token + tail into one placeholder. A prefix-only
-        // guard (`remaining.starts_with("<REDACTED:")`) leaked that tail into the
-        // #321 protected-capture blob (Codex round-9 P1). Returning the whole value
-        // still terminates: each such pass either replaces real secret bytes or,
-        // once the value is exactly a placeholder, hits this skip.
-        if is_exact_placeholder(&value[span_start..span_start + span_len]) {
-            continue;
-        }
-        return Some((span_start, span_len));
     }
     None
+}
+
+/// The shortest value, with its quotes, that counts as a secret.
+const MIN_ENV_VALUE_LEN: usize = 8;
+
+/// Where the value at the start of `rest` begins and how long it is, without
+/// its quotes. `None` when it is too short to be a secret.
+///
+/// A quoted value runs to its closing quote, with the spaces, semicolons and
+/// line breaks in it. A quote with no partner, or one that closes at once
+/// (`KEY=''secret`), is an ordinary byte, so a stray quote cannot swallow the
+/// rest of the text.
+fn env_value_span(rest: &str) -> Option<(usize, usize)> {
+    let quoted = quoted_env_value(rest);
+    if let Some((open, inner, close)) = quoted
+        && open + inner + close >= MIN_ENV_VALUE_LEN
+        && inner > 0
+    {
+        let end = open + inner + close;
+        // `"abc"def` is one shell word, so mask its tail too. A byte that ends
+        // the literal or the list around the assignment is not part of it.
+        let tail = rest[end..]
+            .starts_with(|c: char| !c.is_whitespace() && !";,:}])>\"'`\\&|<".contains(c));
+        return Some(if tail {
+            (0, end + unquoted_env_value_len(&rest[end..]))
+        } else {
+            (open, inner)
+        });
+    }
+    let len = unquoted_env_value_len(rest);
+    if len < MIN_ENV_VALUE_LEN {
+        return None;
+    }
+    // Leave an opening quote with no partner in place.
+    let open = usize::from(quoted.is_none() && rest.starts_with(['"', '\'']));
+    Some((open, len - open))
+}
+
+/// The lengths of the opening quote, the text and the closing quote at the
+/// start of `rest`.
+///
+/// Besides `"…"` and `'…'` it knows the shell's `$'…'` and `$"…"`, and a quote
+/// inside a string literal (`\"…\"` in JSON, with more backslashes for each
+/// level). Within `"…"` and `$'…'` a backslash escapes a quote.
+fn quoted_env_value(rest: &str) -> Option<(usize, usize, usize)> {
+    let word = rest.strip_prefix('$').unwrap_or(rest);
+    let dollar = rest.len() - word.len();
+    let level = word.len() - word.trim_start_matches('\\').len();
+    let quote = *word
+        .as_bytes()
+        .get(level)
+        .filter(|byte| matches!(byte, b'"' | b'\''))?;
+    let open = dollar + level + 1;
+    let inner = &rest[open..];
+    let escapes = quote == b'"' || dollar > 0;
+    let mut first = None;
+    for at in memchr::memchr_iter(quote, inner.as_bytes()) {
+        let backslashes = inner.as_bytes()[..at]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        let Some(more) = backslashes.checked_sub(level) else {
+            continue;
+        };
+        let found = (open, at - level, level + 1);
+        if !escapes || more % (2 * (level + 1)) == 0 {
+            return Some(found);
+        }
+        first.get_or_insert(found);
+    }
+    // Every quote is escaped, as in `"C:\dir\"`. Then the first one closes.
+    first
+}
+
+/// The length of a value with no quotes: up to the first space, tab, line
+/// break or semicolon. A backslash takes the space, tab or semicolon after it
+/// into the value, as in a shell.
+fn unquoted_env_value_len(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut from = 0;
+    while let Some(at) = rest[from..].find(['\n', '\r', ';', ' ', '\t']) {
+        let at = from + at;
+        let escaped = at > 0 && bytes[at - 1] == b'\\' && !matches!(bytes[at], b'\n' | b'\r');
+        if !escaped {
+            return at;
+        }
+        from = at + 1;
+    }
+    rest.len()
 }
 
 /// Anchor bits for [`secret_anchors`]: one per detector, for a substring that
@@ -2464,6 +2485,77 @@ mod redact_code_text_termination_tests {
         );
     }
 
+    /// Each spelling of a value: the span is the value, and both detectors
+    /// see it.
+    #[test]
+    fn env_value_span_covers_the_whole_value() {
+        let cases: &[(&str, &str)] = &[
+            ("TOKEN=abcdefgh next", "abcdefgh"),
+            ("TOKEN=\"my dog\" next", "my dog"),
+            ("TOKEN='my dog; or\ncat' next", "my dog; or\ncat"),
+            ("TOKEN=$'my dog\\'s bed' next", "my dog\\'s bed"),
+            (r#"{"a":"TOKEN=\"my dog\" next"}"#, "my dog"),
+            (
+                r#"TOKEN=\"my \\\"dog\\\" sat\" next"#,
+                r#"my \\\"dog\\\" sat"#,
+            ),
+            (r#"TOKEN=\\\"my dog\\\" next"#, "my dog"),
+            (r#"TOKEN="my \"dog\" sat" next"#, r#"my \"dog\" sat"#),
+            (r#"TOKEN="my dog\\" next "x""#, r"my dog\\"),
+            (r#"TOKEN="C:\my dir\" next"#, r"C:\my dir\"),
+            (r"TOKEN='C:\my dir\' next", r"C:\my dir\"),
+            (r"TOKEN=my\ dog\ sat next", r"my\ dog\ sat"),
+            ("docker -e 'TOKEN=\"my dog\"' next", "my dog"),
+            // One shell word: the tail after the quote is part of the value.
+            ("TOKEN=\"my dog\"!sat next", "\"my dog\"!sat"),
+            ("TOKEN=''abcdefgh next", "''abcdefgh"),
+            // A quote with no partner takes no more than its own word.
+            ("TOKEN=\"abcdefgh next", "abcdefgh"),
+        ];
+        for (input, secret) in cases {
+            let (start, len) = super::find_env_secret_span(input)
+                .unwrap_or_else(|| panic!("{input:?} should be detected"));
+            assert_eq!(&input[start..start + len], *secret, "{input:?}");
+            assert_eq!(
+                detect_secret(input).map(|(class, _)| class),
+                Some(SecretClass::EnvSecret),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// Short values, empty values and masked values are no secrets, quoted or
+    /// not, and neither is a query string built in code.
+    #[test]
+    fn harmless_assignments_stay() {
+        for input in [
+            "TOKEN=\"a b\" next words",
+            "TOKEN='' next words",
+            "TOKEN= \"my dog sat\"",
+            "TOKEN=\"<REDACTED:secret>\"",
+            "TOKEN='<REDACTED:env_secret:0123456789ab>' next",
+            r#"{"a":"TOKEN=\"<REDACTED:secret>\""}"#,
+            "THEME=\"my dog sat\"",
+            r#"url + "?sid=" + encode(identifier)"#,
+            r#"url+"?sid="+encode(identifier)+"&x""#,
+        ] {
+            assert_eq!(detect_secret_span(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_session_cookie_is_masked() {
+        for input in [
+            "Cookie: session=\"abcdefgh12\"; theme=dark",
+            "Cookie: sid='abcdefgh12'; theme=dark",
+            r#"{"cookie":"sessionid=\"abcdefgh12\"; theme=dark"}"#,
+        ] {
+            let (masked, _) = redact_code_text(input.to_owned(), "<REDACTED:secret>");
+            assert!(!masked.contains("abcdefgh12"), "{masked}");
+            assert!(masked.contains("theme=dark"), "{masked}");
+        }
+    }
+
     #[test]
     fn http_credential_span_covers_only_the_value() {
         let cases: &[(&str, &str)] = &[
@@ -2828,6 +2920,69 @@ mod secret_anchor_gate_tests {
             detected > 1_000 && detected < texts.len() - 1_000,
             "{detected}"
         );
+    }
+
+    /// The write gate never calls a text clean in which a span is a secret,
+    /// and an environment value is a secret to both detectors or to neither,
+    /// except a half-masked one behind a quote with no partner.
+    /// [`redact_secret_spans`] leaves no environment value behind.
+    #[test]
+    fn both_detectors_agree_on_generated_texts() {
+        const PARTS: &[&str] = &[
+            "DB_PASSWORD=",
+            "API_KEY=",
+            "session=",
+            "sid=",
+            "KEY=",
+            "=",
+            "\"",
+            "'",
+            "\\\"",
+            "\\'",
+            "\\\\\\\"",
+            "\\",
+            "$'",
+            "$\"",
+            " ",
+            ";",
+            "\n",
+            ",",
+            "}",
+            "my dog",
+            "abcdefgh",
+            "x",
+            "é",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "postgres://u:hunter22@db/x",
+            "a.b@example.com",
+            "<REDACTED:env_secret:0123456789ab>",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..50_000 {
+            let len = next(&mut state) % 9 + 1;
+            let text: String = (0..len)
+                .map(|_| {
+                    let pick = usize::try_from(next(&mut state)).unwrap_or(0) % PARTS.len();
+                    PARTS[pick]
+                })
+                .collect();
+            if detect_secret_span(&text).is_some() {
+                assert!(detect_secret(&text).is_some(), "{text:?}");
+            }
+            let half_masked = text.contains("=\"<REDACTED") || text.contains("='<REDACTED");
+            assert!(
+                super::find_env_secret(&text).is_some()
+                    == super::find_env_secret_span(&text).is_some()
+                    || half_masked,
+                "{text:?}"
+            );
+            let (masked, _) = super::redact_secret_spans(&text);
+            assert_eq!(
+                super::find_env_secret_span(&masked),
+                None,
+                "{text:?} -> {masked:?}"
+            );
+        }
     }
 
     /// Each detector still fires when its anchor is the only one present, so

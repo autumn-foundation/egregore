@@ -644,10 +644,10 @@ pub fn redacted_source_bytes(text: &str) -> Vec<u8> {
     // `redact_value` (which detects over the whole line and collapses it to one
     // marker). If it DIFFERS from the line, the authoritative gate still found a
     // secret the primary pass left partially unredacted, so REPLACE the whole line
-    // with the collapsed marker; otherwise keep the line verbatim. An unquoted
-    // already-redacted value (`API_KEY=<REDACTED:secret>`) begins with the placeholder
-    // and is skipped by `find_env_secret`, so `redact_value` returns it unchanged and
-    // the net does NOT fire on it — the net only fires on lines that would otherwise
+    // with the collapsed marker; otherwise keep the line verbatim. An
+    // already-redacted value (`API_KEY=<REDACTED:secret>`) is no secret to the
+    // environment detector, so `redact_value` returns it unchanged and the net does
+    // NOT fire on it — the net only fires on lines that would otherwise
     // LEAK, at the acceptable cost of occasionally over-redacting one line. The net is
     // per-line, so a multi-line secret block the primary pass already collapsed to a
     // single marker is untouched (`redact_value` on each resulting line is a no-op).
