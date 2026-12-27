@@ -90,6 +90,8 @@ eg query panic-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] 
 eg query panic-reach      --data-dir <DIR>  [--repo <SELECTOR>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
+eg query dropped-errors   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
+eg query dropped-errors   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query test-hazards     --data-dir <DIR>  [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
 eg query call-habits      --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--min-support N] [--min-confidence PERCENT] [--limit N] [--format json|text]
@@ -323,6 +325,12 @@ Evidence-backed audit subcommands have their own pages:
   files, uses the environment, reads a clock or exits, proven through the
   file's imports; `--from` keeps what one function can reach, with a witness
   call chain ([effects.md](effects.md)).
+- `eg query dropped-errors` — **which code throws an error away, and what was
+  the failed call doing?** `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
+  `Err(_) => {}` and the like, kept when the call writes or reads files, starts
+  a process or opens a socket, itself or several calls down, with a witness
+  call chain. `--from` keeps what one function can swallow
+  ([dropped-errors.md](dropped-errors.md)).
 - `eg query test-hazards` — **which tests can reach a source of flakiness?**
   Every Rust test from which the call graph reaches a clock, a sleep, a random
   value, a socket, the process environment or a child process, with a witness

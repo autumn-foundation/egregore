@@ -64,6 +64,7 @@ mod doc_command_drift;
 mod doctor;
 mod drift;
 mod drift_reach;
+mod dropped_errors;
 mod effects;
 mod error_context;
 mod error_owners;
@@ -230,6 +231,7 @@ pub(crate) use diagnostics::*;
 pub(crate) use doctor::*;
 pub(crate) use drift::*;
 pub(crate) use drift_reach::*;
+pub(crate) use dropped_errors::*;
 pub(crate) use effects::*;
 pub(crate) use error_context::*;
 pub(crate) use error_owners::*;
@@ -2840,6 +2842,26 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// List the Rust functions that throw away the error of a file, process or
+    /// socket operation: `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
+    /// `Err(_) => {}` and the like. The call graph says what the failed call
+    /// was doing, also when it does so several calls down, so a lost write is
+    /// told apart from a number that did not parse. Worst first: writes,
+    /// processes, sockets, reads; a drop nobody hears of before one that
+    /// becomes an ordinary value.
+    ///
+    /// `--from <name>` keeps the functions that one function reaches: this
+    /// command said it worked, what could it have swallowed? HEAD-anchored
+    /// over a scan-history store. Rows are leads: best-effort cleanup is often
+    /// meant. Read-only and byte-identical across runs. Documented in
+    /// `docs/cli/dropped-errors.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, or a `--from` name that
+    /// several functions share; 2 typed absence: no Rust function in scope
+    /// (`no_rust_functions`), `--under` matches none (`scope_not_found`),
+    /// `--from` names none (`no_match`), or nothing to list
+    /// (`no_dropped_errors`).
+    DroppedErrors(DroppedErrorsArgs),
     /// List the Rust tests that can reach a source of flakiness: a clock, a
     /// sleep, a random value, a socket, the process environment or a child
     /// process, in the test itself or any number of calls below it. Each test
@@ -8071,13 +8093,35 @@ pub(crate) enum ProtectedSubcommand {
     },
 }
 
+/// Stack for [`parse_args`].
+const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parses the process arguments on a thread with a stack of its own.
+///
+/// The derived parser builds every subcommand in one function. Unoptimized,
+/// that takes more than the 8 MiB of a main thread, so a debug `eg` aborted on
+/// `--version` once one more subcommand was added.
+fn parse_args() -> Cli {
+    std::thread::Builder::new()
+        .stack_size(PARSE_STACK_BYTES)
+        .spawn(Cli::parse)
+        .map_or_else(
+            |_| Cli::parse(),
+            |parser| {
+                parser
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            },
+        )
+}
+
 /// Parses process arguments and runs the CLI.
 ///
 /// # Errors
 ///
 /// Returns an error if scanning, serialization, file IO, or inspection fails.
 pub fn run() -> Result<()> {
-    run_cli(Cli::parse())
+    run_cli(parse_args())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -10111,6 +10155,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
+        | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
         | Q::HashOrder { .. }
@@ -11333,6 +11378,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 format,
             )
         }
+        QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,
             data_dir,

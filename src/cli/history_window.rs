@@ -19,7 +19,7 @@
 //! object to a windowed answer, [`print_text`] a text line, and an answer
 //! whose window left commits out reads `corpus_mode: windowed_union`.
 
-use super::{HistoryRead, QuerySubcommand, WindowCheck, head_view_eligible};
+use super::{DroppedErrorsArgs, HistoryRead, QuerySubcommand, WindowCheck, head_view_eligible};
 use crate::history_delta::{
     CommitFilter, CommitSelector, HistoryView, HistoryWindow, RecordClasses, RepositoryCoverage,
 };
@@ -597,6 +597,7 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::TrackRecord { repo, .. }
         | Q::Uses { repo, .. }
         | Q::Suppressions { repo, .. }
+        | Q::DroppedErrors(DroppedErrorsArgs { repo, .. })
         | Q::Effects { repo, .. }
         | Q::CallHabits { repo, .. }
         | Q::HashOrder { repo, .. }
