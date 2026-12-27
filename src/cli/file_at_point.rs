@@ -87,13 +87,17 @@ pub(crate) fn query_file(
             id,
             kind: NodeKind::File,
             repo_relative_path,
+            temporal,
             ..
         } = r
         else {
             return false;
         };
+        // As for the rows below, a tombstone retires the current tree only:
+        // the union keeps the versions that history recorded.
+        let in_union = !head_anchored && temporal.is_some();
         repo_relative_path.as_deref() == Some(path)
-            && !deleted.contains(id.as_str())
+            && (in_union || !deleted.contains(id.as_str()))
             && selected_repo.is_none_or(|repo| index.owner_of(id) == Some(repo))
     });
 

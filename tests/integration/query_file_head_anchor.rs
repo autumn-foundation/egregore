@@ -184,3 +184,56 @@ fn query_file_over_a_plain_scan_is_unchanged_and_unstamped() {
         "a current-tree scan has one corpus; rows stay byte-identical: {stdout}"
     );
 }
+
+/// `eg refresh` retires a deleted file with a tombstone. The tombstone speaks
+/// about the current tree only, so `--all-history` keeps the versions that
+/// history recorded (`docs/cli/refresh.md`), as a fresh `eg init` does.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn query_file_all_history_keeps_a_file_that_a_refresh_retired() {
+    for committed in [true, false] {
+        let temp = tempfile::tempdir().expect("temp");
+        let repo = temp.path().join("repo");
+        let store = temp.path().join("store");
+        fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "-q"]);
+        git(
+            &repo,
+            &["config", "user.email", "codegraph@example.invalid"],
+        );
+        git(&repo, &["config", "user.name", "Codegraph Test"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("keep.rs"), "pub fn keep() {}\n").expect("write");
+        fs::write(repo.join("old.rs"), "pub fn gone() {}\n").expect("write");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "add"]);
+        let eg = |args: &[&str], path: Option<&Path>| {
+            CargoCommand::cargo_bin("egregore")
+                .expect("binary")
+                .args(args)
+                .args(path)
+                .arg("--data-dir")
+                .arg(&store)
+                .output()
+                .expect("eg should run")
+        };
+        assert!(eg(&["init", "--no-embed"], Some(&repo)).status.success());
+        fs::remove_file(repo.join("old.rs")).expect("remove");
+        if committed {
+            git(&repo, &["commit", "-qam", "remove"]);
+        }
+        assert!(eg(&["refresh"], Some(&repo)).status.success());
+
+        let union = eg(&["query", "file", "old.rs", "--all-history"], None);
+        assert_eq!(union.status.code(), Some(0), "committed: {committed}");
+        let rows: Vec<Value> = String::from_utf8_lossy(&union.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("row"))
+            .collect();
+        assert_eq!(names(&rows), vec!["gone"], "committed: {committed}");
+        assert!(rows[0]["git_commit"].is_string(), "{}", rows[0]);
+
+        let head = eg(&["query", "file", "old.rs"], None);
+        assert_eq!(head.status.code(), Some(2), "the file is not live");
+    }
+}
