@@ -2,7 +2,7 @@
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
 in `crates/egregore-store`. **Nothing in `eg` uses it yet.** [The
-extractor](extractor.md) writes code to it. Until step 5, `--data-dir` means a store
+extractor](extractor.md) writes code to it and [the tools](tools.md) read it. Until step 5, `--data-dir` means a store
 of the old layout ([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
@@ -50,6 +50,17 @@ This table is `rule::choose`, and Verus proves what follows from it
 - When a node comes back, its edges must be given again.
 - One batch needs at most 50,000 writes, the limit of one AletheiaDB
   transaction. A larger one is an error, and nothing is written.
+
+## How a read works
+
+- `Store::entry`, `arrows` and `read_entry` read one node or its links, now or at
+  a time (`entry_at`).
+- `Store::ask` runs a fixed Cypher text with parameters and returns nodes.
+  `visit` does the same and gives them one at a time. `explain` returns the plan.
+- `Store::question` runs a text that a person or an agent wrote, in Cypher or
+  AQL. It refuses each clause that writes, and returns an open iterator, so a
+  large answer takes no memory until somebody reads it.
+- Every query stops at 300 s or 256 MB of its own memory.
 
 ## The directory
 

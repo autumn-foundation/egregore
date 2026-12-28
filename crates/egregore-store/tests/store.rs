@@ -534,3 +534,74 @@ fn a_preview_says_what_the_write_does_and_writes_nothing() {
     assert_eq!(preview.nodes, tally(0, 1, 1, 0));
     assert_eq!(preview.edges, tally(0, 0, 1, 0));
 }
+
+mod reading {
+    use egregore_store::read::Way;
+
+    use super::*;
+
+    const NAMED: &str = "MATCH (s:Symbol) WHERE s.name = $name RETURN s";
+    const LIVE: &str = "MATCH (s:Symbol) WHERE s.live = true RETURN count(s)";
+
+    #[test]
+    fn a_question_gives_nodes_and_their_links() {
+        let (_dir, store) = pair();
+        let found = store.ask(NAMED, &[("name", Value::from("b"))]).unwrap();
+        let [b] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert_eq!((b.key(), b.live, b.since), ("repo:b", true, at(0)));
+        assert_eq!(b.stored.text("doc"), Some("one"));
+        assert_eq!(b.stored.integer("doc"), None, "it is a text");
+
+        let callers = store.arrows(b.id(), Way::In, EdgeLabel::Calls).unwrap();
+        assert_eq!(callers.len(), 1);
+        let a = store.read_entry(callers[0].other).unwrap();
+        assert_eq!(a.node(), symbol("a"));
+        assert_eq!(store.degree(a.id(), Way::Out, EdgeLabel::Calls), 1);
+        assert_eq!(store.degree(b.id(), Way::Out, EdgeLabel::Calls), 0);
+    }
+
+    #[test]
+    fn a_deleted_node_is_found_and_says_so() {
+        let (_dir, store) = pair();
+        remove(&store, 5, "b");
+        let found = store.ask(NAMED, &[("name", Value::from("b"))]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].live);
+        assert_eq!(store.versions(found[0].id()).unwrap(), 2);
+        assert_eq!(store.count(LIVE, &[]).unwrap(), 1);
+        let past = store.entry_at(&symbol("b"), at(3), None).unwrap().unwrap();
+        assert!(past.live);
+        assert!(
+            store
+                .entry_at(&symbol("b"), at(-1), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.entry(&symbol("nobody")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_plan_says_which_index_a_question_uses() {
+        let (_dir, store) = pair();
+        let named = store.explain(NAMED, &[("name", Value::from("b"))]).unwrap();
+        let live = store.explain(LIVE, &[]).unwrap();
+        assert!(named.contains("PropertyScan"), "{named}");
+        assert!(named.contains("key=name"), "{named}");
+        assert!(live.contains("key=live"), "{live}");
+    }
+
+    #[test]
+    fn a_question_that_returns_no_node_is_an_error() {
+        let (_dir, store) = pair();
+        assert!(matches!(
+            store.ask(LIVE, &[]),
+            Err(StoreError::WrongAnswer(_))
+        ));
+        assert!(matches!(
+            store.count("MATCH (s:Symbol) RETURN s", &[]),
+            Err(StoreError::WrongAnswer(_))
+        ));
+    }
+}
