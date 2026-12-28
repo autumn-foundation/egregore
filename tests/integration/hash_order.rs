@@ -97,10 +97,15 @@ fn verdicts(records: &[GraphRecord]) -> String {
 
 /// Scans one file per case, so that no case can lean on another.
 fn check(cases: &[(&str, &str)]) {
-    for (source, expected) in cases {
-        let records = scan_files(&[("src/lib.rs", &format!("{HEAD}{source}"))]);
-        assert_eq!(&verdicts(&records), expected, "for: {source}");
-    }
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(source, expected)| {
+            let records = scan_files(&[("src/lib.rs", &format!("{HEAD}{source}"))]);
+            let got = verdicts(&records);
+            (got != *expected).then(|| format!("{got}, not {expected}, for: {source}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -223,10 +228,6 @@ fn order_that_no_result_can_show_is_settled() {
         ),
         (
             "pub fn f(s: &HashSet<u8>) -> u8 { let mut n = 0; for x in s { n += x; } n }",
-            "settled=1 unproven=0",
-        ),
-        (
-            "pub fn f(s: &HashSet<u8>) -> BinaryHeap<u8> { let mut h = BinaryHeap::new(); for x in s { h.push(*x); } h }",
             "settled=1 unproven=0",
         ),
         (
@@ -436,6 +437,223 @@ fn what_an_adapter_closure_does_counts_too() {
     ]);
 }
 
+const SETTLED_ONE: &str = "settled=1 unproven=0";
+
+/// Each of `sources` with the one verdict all of them get.
+fn paired<'a>(sources: &'a [String], expected: &'a str) -> Vec<(&'a str, &'a str)> {
+    sources
+        .iter()
+        .map(|source| (source.as_str(), expected))
+        .collect()
+}
+
+#[test]
+fn the_closure_that_starts_the_iteration_counts() {
+    check(&[
+        (
+            "pub fn f(m: &mut HashMap<u8, u8>) -> usize { m.extract_if(|k, _| { println!(\"{k}\"); true }).count() }",
+            "exposed written extract_if m",
+        ),
+        (
+            "pub fn f(m: &mut HashMap<u8, u8>) -> usize { m.extract_if(|k, _| *k > 1).count() }",
+            SETTLED_ONE,
+        ),
+        // Only the items before the first match leave the map.
+        (
+            "pub fn f(m: &mut HashMap<u8, u8>) -> bool { m.extract_if(|k, _| *k > 1).any(|(k, _)| k > 3) }",
+            "unclear loop_effect extract_if m",
+        ),
+        (
+            "pub fn f(m: &mut HashMap<u8, u8>) { m.retain(|k, _| { println!(\"{k}\"); true }); }",
+            "exposed written retain m",
+        ),
+        (
+            "pub fn f(s: &mut HashSet<u8>, log: &mut Vec<u8>) { s.retain(|k| { log.push(*k); true }); }",
+            "exposed appended retain s",
+        ),
+        // Which ten stay depends on the order.
+        (
+            "pub fn f(s: &mut HashSet<u8>) { let mut n = 0; s.retain(|_| { n += 1; n <= 10 }); }",
+            "unclear loop_effect retain s",
+        ),
+        (
+            "pub fn f(s: &mut HashSet<u8>, mut keep: impl FnMut(&u8) -> bool) { s.retain(&mut keep); }",
+            "unclear passed_on retain s",
+        ),
+        (
+            "pub fn f(m: &mut HashMap<u8, u8>) { m.retain(|k, v| *k > 1 && *v > 1); }",
+            SETTLED_ONE,
+        ),
+        (
+            "pub fn f(v: &mut Vec<u8>) { v.retain(|k| *k > 1); }",
+            "settled=0 unproven=0",
+        ),
+    ]);
+}
+
+#[test]
+fn a_heap_settles_only_when_it_is_drained_in_order() {
+    let fill = |rest: &str| {
+        format!(
+            "pub fn f(s: &HashSet<u8>) -> Vec<u8> {{ let mut h = BinaryHeap::new(); for x in s {{ h.push(*x); }} {rest} }}"
+        )
+    };
+    let unclear = [
+        "h.into_vec()",
+        "h.into_iter().collect()",
+        "h.iter().copied().collect()",
+        "let raw = h.clone(); drop(h); raw.into_sorted_vec()",
+        "h.drain().collect()",
+    ]
+    .map(fill);
+    let settled = [
+        "h.into_sorted_vec()",
+        "let mut out = vec![]; while let Some(x) = h.pop() { out.push(x); } out",
+        "if h.is_empty() { return vec![]; } h.pop().into_iter().collect()",
+    ]
+    .map(fill);
+    check(&paired(&unclear, "unclear heap_order for s"));
+    check(&paired(&settled, SETTLED_ONE));
+    check(&[
+        (
+            "pub fn f(s: &HashSet<u8>) -> BinaryHeap<u8> { let mut h = BinaryHeap::new(); for x in s { h.push(*x); } h }",
+            "unclear heap_order for s",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>, h: &mut BinaryHeap<u8>) { h.extend(s.iter().copied()); }",
+            "unclear heap_order iter s",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>) -> BinaryHeap<u8> { s.iter().copied().collect() }",
+            "unclear heap_order iter s",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>) -> Vec<u8> { s.iter().copied().collect::<BinaryHeap<_>>().into_vec() }",
+            "unclear heap_order iter s",
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>) -> Vec<u8> { s.iter().copied().collect::<BinaryHeap<_>>().into_sorted_vec() }",
+            SETTLED_ONE,
+        ),
+        (
+            "pub fn f(s: &HashSet<u8>) -> Option<u8> { let mut h: BinaryHeap<u8> = s.iter().copied().collect(); h.pop() }",
+            SETTLED_ONE,
+        ),
+        (
+            "pub fn f(s: HashSet<u8>) -> Vec<u8> { let h = BinaryHeap::from_iter(s.into_iter()); h.into_vec() }",
+            "unclear heap_order into_iter s",
+        ),
+    ]);
+}
+
+#[test]
+fn what_was_done_before_the_loop_stopped_depends_on_the_order() {
+    let with = |body: &str| {
+        format!(
+            "pub fn f(m: &HashMap<u8, u8>, seen: &mut BTreeSet<u8>) -> Result<bool, u8> {{ {body} }}"
+        )
+    };
+    let unclear = [
+        "for k in m.keys() { seen.insert(*k); if *k == 1 { return Ok(true); } } Ok(false)",
+        "for k in m.keys() { seen.insert(*k); u8::try_from(300 - u16::from(*k)).map_err(|_| 1u8)?; } Ok(false)",
+        "'all: for _ in 0..3 { for k in m.keys() { seen.insert(*k); if *k == 1 { break 'all; } } } Ok(false)",
+        "'all: for _ in 0..3 { for k in m.keys() { seen.insert(*k); if *k == 1 { continue 'all; } } } Ok(false)",
+        "'all: for k in m.keys() { seen.insert(*k); for i in 0..3 { if *k == i { break 'all; } } } Ok(false)",
+        // The partial set itself is handed out.
+        "let mut own = BTreeSet::new(); for k in m.keys() { own.insert(*k); if *k == 1 { return Ok(own.len() > 3); } } Ok(false)",
+        // `a` may or may not have been set by then.
+        "let mut a = false; for k in m.keys() { if *k == 2 { a = true; } if *k == 1 { break; } } Ok(a)",
+        // A closure that is asked until it answers.
+        "Ok(m.keys().any(|k| { seen.insert(*k); *k == 1 }))",
+        "Ok(m.keys().inspect(|k| { seen.insert(**k); }).all(|k| *k == 1))",
+        "Ok(m.keys().filter(|k| seen.insert(**k)).find(|k| **k == 1).is_some())",
+        "for _ in m.keys().filter(|k| seen.insert(**k)) { if seen.len() > 3 { break; } } Ok(false)",
+    ]
+    .map(with);
+    check(&paired(&unclear, "unclear loop_effect keys m"));
+    // Which of two answers comes first.
+    check(&[(
+        &with(
+            "for k in m.keys() { if *k == 1 { return Ok(true); } if *k == 2 { return Ok(false); } } Ok(false)",
+        ),
+        "unclear first_match keys m",
+    )]);
+    let settled = [
+        // The set does not outlive the early return.
+        "let mut own = BTreeSet::new(); for k in m.keys() { own.insert(*k); if *k == 1 { return Ok(true); } } Ok(own.is_empty())",
+        "let mut own = BTreeSet::new(); for k in m.keys() { own.insert(u8::try_from(u16::from(*k)).map_err(|_| 1u8)?); } Ok(own.is_empty())",
+        "let mut hit = false; for k in m.keys() { if *k == 1 { hit = true; break; } } Ok(hit)",
+        // These end an inner loop only.
+        "for k in m.keys() { seen.insert(*k); for i in 0..3 { if *k == i { break; } } } Ok(false)",
+        "'each: for k in m.keys() { seen.insert(*k); for i in 0..3 { if *k == i { continue 'each; } } } Ok(false)",
+    ]
+    .map(with);
+    check(&paired(&settled, SETTLED_ONE));
+}
+
+#[test]
+fn a_step_the_lane_does_not_know_is_unclear() {
+    let with = |step: &str| {
+        format!(
+            "pub struct Ids;\nimpl Ids {{ pub fn next(&mut self) -> u8 {{ 0 }} pub fn see(&self, _: u8) -> Result<u8, u8> {{ Ok(1) }} }}\nfn id(ids: &mut Vec<u8>) -> u8 {{ ids.push(1); 1 }}\nfn note(_: u8) -> Result<u8, u8> {{ Ok(1) }}\npub fn f(m: &HashMap<u8, u8>, ids: &mut Ids, all: &mut Vec<u8>, shared: &Ids, out: &mut BTreeMap<u8, u8>) {{ for k in m.keys() {{ {step} }} }}"
+        )
+    };
+    let unclear = [
+        // Ids handed out in hash order.
+        "out.insert(*k, ids.next());",
+        "out.insert(*k, id(all));",
+        "let n = u8::try_from(out.len()).unwrap_or(0); out.insert(*k, n);",
+        // The result is dropped, so the call is made for its effect.
+        "shared.see(*k).unwrap();",
+        "note(*k).unwrap();",
+        "let _ = shared.see(*k);",
+        "ids.next()",
+        "tracing::info!(\"{k}\");",
+        // A name bound in the step that writes to what outlives it.
+        "let slot = out.entry(0).or_default(); *slot = *k;",
+        "let list = &mut *all; list.truncate(usize::from(*k));",
+        // The last item under one key stays.
+        "out.insert(0, *k);",
+        // The last `clear` wins.
+        "out.clear(); out.insert(*k, 1);",
+    ]
+    .map(with);
+    check(&paired(&unclear, "unclear loop_effect keys m"));
+    check(&[
+        (
+            "pub struct Job;\nimpl Job { pub fn run(&self) {} }\npub fn f(m: &HashMap<u8, Job>) { for job in m.values() { job.run(); } }",
+            "unclear loop_effect values m",
+        ),
+        (
+            "pub fn f(m: &HashMap<u8, u8>, log: impl FnMut(&u8) -> u8) -> BTreeSet<u8> { m.keys().map(log).collect() }",
+            "unclear passed_on keys m",
+        ),
+        (
+            "pub fn f<T: Default + std::iter::Sum<T> + Copy>(m: &HashMap<u8, T>) -> T { m.values().copied().sum() }",
+            "unclear float_sum values m",
+        ),
+        (
+            "pub fn f<T: std::ops::AddAssign + Copy>(m: &HashMap<u8, T>, total: &mut T) { for v in m.values() { *total += *v; } }",
+            "unclear float_sum values m",
+        ),
+    ]);
+    let settled = [
+        "out.insert(*k, note(*k).unwrap_or(1));",
+        "out.insert(*k, shared.see(*k).unwrap_or(1));",
+        "if !out.contains_key(k) { out.insert(*k, 1); }",
+        "*out.entry(*k).or_insert(0) += 1;",
+        "*out.entry(1).or_insert(0) += *k;",
+        "let n = out.entry(1).or_insert(0); *n += *k;",
+        "let n = out.entry(*k).or_default(); *n += 1;",
+        "let slot = out.entry(*k).or_default(); *slot = 1;",
+        "if let Some(n) = out.get_mut(k) { *n = 1; }",
+        "let mut one = vec![*k]; one.push(1); one.sort(); assert!(!one.is_empty()); drop(one);",
+        "out.insert(*k, u8::try_from(format!(\"{k}\").len()).unwrap());",
+    ]
+    .map(with);
+    check(&paired(&settled, SETTLED_ONE));
+}
+
 #[test]
 fn a_type_is_proven_through_every_place_that_states_it() {
     check(&[
@@ -513,6 +731,11 @@ fn a_type_is_proven_through_every_place_that_states_it() {
         (
             "type A = B;\ntype B = A;\npub fn f(m: &A) -> Vec<u8> { m.keys().copied().collect() }",
             "settled=0 unproven=0",
+        ),
+        // A field of a value the function builds.
+        (
+            "pub struct S { m: HashMap<u8, u8> }\npub fn f() -> Vec<u8> { let s = S { m: HashMap::new() }; s.m.into_keys().collect() }",
+            "exposed collected into_keys s.m",
         ),
         // The destination is a field.
         (
