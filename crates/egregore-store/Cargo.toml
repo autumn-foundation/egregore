@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/autumn-foundation/egregore"
 
 [dependencies]
-aletheiadb = { version = "0.6.0", default-features = false }
+aletheiadb = { version = "0.6.0", default-features = false, features = ["cypher"] }
 thiserror = "2.0.18"
 
 [dev-dependencies]
