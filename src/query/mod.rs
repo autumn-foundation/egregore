@@ -55,6 +55,7 @@ pub(crate) mod liveness;
 mod load_bearing;
 mod locate;
 mod log_deltas;
+pub(crate) mod marker_owner;
 mod memory_audit;
 mod memory_collapse;
 mod memory_decisions;

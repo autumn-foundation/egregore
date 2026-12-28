@@ -8860,13 +8860,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
 // Query output types
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Clone, Eq, PartialEq, Debug)]
-pub(crate) struct DiagnosticRef<'a> {
-    record_id: &'a str,
-    repo_relative_path: &'a str,
-    span: SourceSpan,
-}
-
 #[derive(Serialize)]
 pub(crate) struct SymbolResult<'a> {
     record_id: &'a str,
@@ -9151,38 +9144,6 @@ pub(crate) fn stamp_symbol_corpus(
     }
 }
 
-pub(crate) fn get_file_diagnostics<'a>(
-    records: &'a [GraphRecord],
-    file_path: &str,
-    deleted: &std::collections::BTreeSet<&str>,
-) -> (&'static str, Option<Vec<DiagnosticRef<'a>>>) {
-    let mut diagnostics = Vec::new();
-    for r in records {
-        if let GraphRecord::Node {
-            id,
-            kind: NodeKind::Diagnostic,
-            repo_relative_path: Some(path),
-            span: Some(span),
-            ..
-        } = r
-            && path == file_path
-            && !deleted.contains(id.as_str())
-        {
-            diagnostics.push(DiagnosticRef {
-                record_id: id.as_str(),
-                repo_relative_path: path.as_str(),
-                span: *span,
-            });
-        }
-    }
-    if diagnostics.is_empty() {
-        ("complete", None)
-    } else {
-        diagnostics.sort_by_key(|d| (d.span.start_line, d.record_id));
-        ("partial", Some(diagnostics))
-    }
-}
-
 #[derive(Serialize)]
 pub(crate) struct DriftResult<'a> {
     record_id: &'a str,
@@ -9358,6 +9319,7 @@ pub(crate) struct ContextSourceFact<'a> {
 /// Per AC3 from issue #38, every observation must include `record_id`,
 /// `provenance_handle` (or `agent_id`/`session_id`), `observed_at`,
 /// `confidence`, and the evidence links.
+use crate::query::marker_owner::{DiagnosticRef, FileDiagnostics};
 use crate::query::{
     ContextDecision, ContextLinkedItem, ContextObservation, context_decision, context_linked_item,
     context_observation,

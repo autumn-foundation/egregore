@@ -1072,7 +1072,9 @@ See [`freshness.md`](freshness.md) for the standalone store-level report.
 - `complete`: The queried file or symbol scope contains zero `Diagnostic` markers (unparsed macro blocks or syntax errors).
 - `partial`: The scope contains at least one active `Diagnostic` marker, indicating that code extraction may have been incomplete, and some symbols or elements within this scope might be missing from the index.
 
-For `eg query file <file>`, if the completeness is `partial`, the output also includes a `diagnostics` array enumerating the active diagnostic markers within that file (each containing `record_id`, `repo_relative_path`, and `span`).
+For `eg query file <file>`, if the completeness is `partial`, the output also includes a `diagnostics` array enumerating the active diagnostic markers within that file (each containing `record_id`, `repo_relative_path`, and `span`). The array is on the first printed row.
+
+A path can exist in several repositories of one store. Each row reads only the markers of its own repository (issue #783): without `--repo`, the rows of one repository can be `complete` while the rows of another are `partial`, and each repository's `diagnostics` array is on the first printed row of that repository. A marker whose repository cannot be proven counts for every row at its path, because a hidden gap is worse than a cautious answer.
 
 The completeness signal is advisory and states only that extraction *may* be incomplete in the scope; it does not make direct truth claims about symbol presence or absence.
 

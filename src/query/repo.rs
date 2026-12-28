@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::liveness::Liveness;
+use super::marker_owner::attribute_markers;
 use crate::ir::{
     EdgeLabel, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload, SnapshotHead,
     SourceSnapshotPayload, parse_codegraph_id,
@@ -316,7 +317,8 @@ impl RepositoryIndex {
         // containment topology too, so attribute each through the `File` that
         // holds its repo-relative path. A path held by Files of two different
         // repositories proves nothing about which one a marker belongs to, so
-        // it stays unattributed (fail closed) rather than guess.
+        // there the marker's own ID decides (issue #783). One with an unknown
+        // ID scheme stays unattributed (fail closed) rather than guess.
         let mut file_owners_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for record in records {
             if let Shape::Node(NodeShape {
@@ -334,21 +336,33 @@ impl RepositoryIndex {
             }
         }
         let mut diagnostic_owners: Vec<(String, String)> = Vec::new();
+        let mut contested_markers: Vec<(&str, &str, &str)> = Vec::new();
         for record in records {
             if let Shape::Node(NodeShape {
                 id,
                 kind: NodeKind::Diagnostic,
                 path: Some(path),
+                name,
                 ..
             }) = record.shape()
                 && !owner.contains_key(id)
                 && !liveness.deleted(id)
                 && let Some(repos_for_path) = file_owners_by_path.get(path)
-                && repos_for_path.len() == 1
-                && let Some(repo_id) = repos_for_path.iter().next()
             {
-                diagnostic_owners.push((id.to_owned(), (*repo_id).to_owned()));
+                if repos_for_path.len() > 1 {
+                    contested_markers.extend(name.map(|name| (id, path, name)));
+                } else if let Some(repo_id) = repos_for_path.first() {
+                    diagnostic_owners.push((id.to_owned(), (*repo_id).to_owned()));
+                }
             }
+        }
+        if !contested_markers.is_empty() {
+            let repository_ids: Vec<&str> = repos.keys().map(String::as_str).collect();
+            diagnostic_owners.extend(
+                attribute_markers(contested_markers.into_iter(), &repository_ids)
+                    .into_iter()
+                    .map(|(id, repo_id)| (id.to_owned(), repo_id.to_owned())),
+            );
         }
         for (id, repo_id) in diagnostic_owners {
             owner.entry(id).or_insert(repo_id);
