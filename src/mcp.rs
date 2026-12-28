@@ -2136,6 +2136,7 @@ pub fn tool_symbol_context_from_records_with_candidate(
     // Which domains the store holds is a fact about all of it.
     let coverage = query::StoreCoverage::from_records(records);
     let view = query::current_state_view(records, &query::RepositoryIndex::build(records));
+    let stored = records;
     let records: &[GraphRecord] = &view;
 
     // Disambiguated re-query: anchor on exactly one symbol identity.
@@ -2154,17 +2155,11 @@ pub fn tool_symbol_context_from_records_with_candidate(
             })
             .or_else(|| query::resolve_symbol_file_span_handle(records, selector));
         let Some(anchor) = anchor else {
-            return json!({
-                "ok": false,
-                "error": { "code": "no_match", "candidate": selector }
-            });
+            return symbol_miss(stored, "candidate", selector);
         };
         let ctx = query::record_context(records, anchor.id());
         if ctx.is_no_match() {
-            return json!({
-                "ok": false,
-                "error": { "code": "no_match", "candidate": selector }
-            });
+            return symbol_miss(stored, "candidate", selector);
         }
         let name = match anchor {
             GraphRecord::Node { name: Some(n), .. } => n.as_str(),
@@ -2204,13 +2199,47 @@ pub fn tool_symbol_context_from_records_with_candidate(
     }
 
     if ctx.is_no_match() {
-        return json!({
-            "ok": false,
-            "error": { "code": "no_match", "symbol_name": symbol_name }
-        });
+        return symbol_miss(stored, "symbol_name", symbol_name);
     }
 
     symbol_context_payload(records, &ctx, symbol_name, coverage)
+}
+
+/// The `no_match` of `symbol_context` for the `handle` in the field `key`.
+fn symbol_miss(stored: &[GraphRecord], key: &str, handle: &str) -> Value {
+    let mut payload = json!({ "ok": false, "error": { "code": "no_match", key: handle } });
+    tell_deleted_code(
+        &mut payload,
+        stored,
+        &[],
+        handle,
+        query::HandleScope::Symbols,
+    );
+    payload
+}
+
+/// Names the deleted code behind a refusal in `error.deleted`, so that a
+/// handle to code that is gone does not read as one that never was.
+///
+/// `stored` is what the answer was read from, before the cut to `HEAD`.
+/// `retired` holds the retired code nodes that a store read leaves out.
+pub(crate) fn tell_deleted_code(
+    payload: &mut Value,
+    stored: &[GraphRecord],
+    retired: &[GraphRecord],
+    handle: &str,
+    scope: query::HandleScope,
+) {
+    let index = query::RepositoryIndex::build(stored);
+    let deleted = query::deleted_code_of_handle(stored, retired, handle, scope, &index);
+    query::add_deleted_code(payload, &deleted);
+}
+
+/// Whether `payload` refuses a handle and names no deleted code.
+pub(crate) fn is_bare_miss(payload: &Value) -> bool {
+    let error = &payload["error"];
+    matches!(error["code"].as_str(), Some("no_match" | "stale_handle"))
+        && error["deleted"].is_null()
 }
 
 /// Renders the `ok:true` symbol-context payload from a resolved
@@ -2524,6 +2553,7 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
 pub fn tool_failure_history_from_records(records: &[GraphRecord], handle: &str) -> Value {
     let repo_index = query::RepositoryIndex::build(records);
     let view = query::current_state_view(records, &repo_index);
+    let stored = records;
     let records: &[GraphRecord] = &view;
     let target = match query::resolve_failure_handle(records, handle, &repo_index, None) {
         Ok(target) => target,
@@ -2559,10 +2589,18 @@ pub fn tool_failure_history_from_records(records: &[GraphRecord], handle: &str) 
         } else {
             "no_match"
         };
-        return json!({
+        let mut payload = json!({
             "ok": false,
             "error": { "code": code, "handle": handle },
         });
+        tell_deleted_code(
+            &mut payload,
+            stored,
+            &[],
+            handle,
+            query::HandleScope::AnyCode,
+        );
+        return payload;
     }
 
     let ctx = query::failure_history_context(records, &target);

@@ -3502,7 +3502,16 @@ commit is read whole. One read of more than 50,000 records runs at a time.
 What the freshness stamp reads is kept until the next write, so a burst of
 `search_code` calls reads it once. `symbol_context` and `failure_history` read
 the corpus that `eg query context` and `eg query failures` read by default, one
-version per live ID at `HEAD`, so deleted code is `no_match` in both (issue #756).
+version per live ID at `HEAD` (issue #756).
+
+A handle to deleted code is a miss in `eg query context`, `eg query failures`
+and those two tools, and the refusal says so: `error.deleted` has one row per
+deleted record with its last path, span and commit, `status: "deleted"` and the
+`deletion` object of `eg query symbol`. It covers symbols, files (`failures`)
+and code that `eg refresh` retired, by name, path, record ID or `file:span`
+candidate. The codes and exit codes are as before. `--all-history` marks
+nothing, and an evicted repository is never named. The rows come from
+`query::deleted_code_of_handle`. Tests: `tests/integration/mcp_head_view.rs`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

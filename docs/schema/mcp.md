@@ -174,10 +174,10 @@ Empty result: a symbol with no records returns the **`no_match`** error
 (§5.8), never an empty `ok: true` payload — so "not found" is unambiguous.
 
 Over a store that holds Git history the answer is about the code at `HEAD`, as
-in `eg query context`. A symbol that was deleted before `HEAD` is `no_match`,
-by its name and as a `candidate`, and never makes a live name ambiguous. A live
-symbol is listed once, at its current span. `symbol_at` (with a commit) reads
-code that is gone.
+in `eg query context`. A live symbol is listed once, at its current span. A
+symbol that was deleted is `no_match`, by its name and as a `candidate`, and
+never makes a live name ambiguous. The refusal names the deletion in
+`error.deleted` (§5.8). `symbol_at` (with a commit) reads code that is gone.
 
 ### 4.3 `task_evidence`
 
@@ -280,7 +280,8 @@ explicitly-empty answer (empty sections + `safety_note`) — distinct from an
 unresolvable handle, which is a structured error.
 
 Over a store that holds Git history a code handle names the code at `HEAD`: a
-symbol or file that was deleted or moved away before `HEAD` is `no_match`.
+symbol or file that was deleted or moved away is `no_match` (or
+`stale_handle`), and `error.deleted` names the deletion (§5.8).
 
 **Errors** — see §5.8: `missing_argument` (empty `handle`),
 `unsupported_handle` (malformed canonical ID), `ambiguous_handle`
@@ -823,7 +824,15 @@ Every error shares one stable envelope:
 | `ambiguous_repository` | Same-name collision across repositories | `repositories`, `includes_unattributed_rows` | Caller must query a single-repository store (issue #67) |
 | `ambiguous_symbol` | Name matched >1 distinct symbol | `symbol_name`, `candidates` (array of objects with `record_id`, `repo_relative_path`, `span`, `file_span_handle`) | `symbol_context` (ADR 0007, issue #192) and `symbol_at`: re-query with the `candidate` argument — the tool never picks one |
 
-The agent rule: `no_match` ⇒ the entity does not exist; `daemon_not_running`
+`symbol_context` and `failure_history` add `deleted` (array, provisional) to
+`no_match` and `stale_handle` when the handle names code that the store once
+held (#756): one row per record, with `record_id`, `kind`, `name`,
+`repo_relative_path`, `span` and `git_commit` of the last recorded version,
+`status: "deleted"`, and the `deletion` object of `eg query symbol` (`basis`,
+`deleted_in_commit`, …). Without `deleted`, the store has no record of such
+code.
+
+The agent rule: `no_match` ⇒ the entity does not exist now; `daemon_not_running`
 / `daemon_stale` ⇒ the store cannot be read. The two are never conflated.
 Error `code` identifiers are stable; adding a new code is additive.
 

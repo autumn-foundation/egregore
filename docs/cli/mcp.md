@@ -189,8 +189,9 @@ Stable error codes: `missing_argument` (empty `symbol_name`),
 daemon codes below.
 
 Over a store that holds Git history the answer is about the code at `HEAD`,
-like `eg query context`: a deleted symbol is `no_match`, and a live one is
-listed once, at its current span (issue #756). Use `symbol_at` for code that is
+like `eg query context`: a live symbol is listed once, at its current span. A
+deleted one is `no_match`, and `error.deleted` says where it was and which
+commit or refresh removed it (issue #756). Use `symbol_at` for code that is
 gone.
 
 ### `task_evidence`
@@ -261,7 +262,7 @@ unresolvable handle.
 Stable error codes: `missing_argument` (empty `handle`), `unsupported_handle`
 (malformed canonical ID), `ambiguous_handle` (cross-repository collision, with
 `candidates`), `no_match` (handle resolved to nothing live, which includes code
-deleted or moved away before `HEAD`),
+deleted or moved away before `HEAD`; `error.deleted` then names the deletion),
 `stale_handle` (handle named only tombstoned records), plus the daemon codes
 below.
 

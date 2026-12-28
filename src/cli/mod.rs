@@ -11780,7 +11780,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             } else {
                 crate::graph_index::Selector::Whole
             };
-            let records = load_records_selected(graph.as_deref(), data_dir.as_deref(), &selector)?;
+            // A refusal names deleted code, also what a refresh retired. The
+            // union marks no deletion.
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[selector],
+                !all_history,
+            )?;
             // Pre-compute the context owner so the freshness hint matches the
             // repository that actually owns the returned source facts.  Without this,
             // `query_freshness_code` auto-detects the identity from `repo_path`, which
@@ -11831,6 +11838,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             );
             query_context_cmd(
                 &records,
+                &retired,
                 &name,
                 freshness,
                 supersession,
@@ -12035,11 +12043,18 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             all_history,
             max_records,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // A refusal names deleted code, as in `query context`.
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[crate::graph_index::Selector::Whole],
+                !all_history,
+            )?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_failures_cmd(
                 &records,
+                &retired,
                 &handle,
                 &index,
                 selected.as_deref(),

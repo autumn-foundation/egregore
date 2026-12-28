@@ -1,7 +1,7 @@
 //! Issue #756: over a store that holds Git history, the `symbol_context` and
 //! `failure_history` tools answer about the code at `HEAD`, as `eg query
-//! context` and `eg query failures` do. Deleted code is absent, and a live
-//! symbol is one symbol with one span.
+//! context` and `eg query failures` do. A live symbol is one symbol with one
+//! span. Deleted code is a miss that names the deletion, so it is not hidden.
 //!
 //! The daemon verbs asked here are what `eg mcp` and `eg serve` send for the
 //! two tools (ADR 0024). The command line reads the same store directly.
@@ -61,8 +61,8 @@ fn commit(repo: &Path, day: u32) -> String {
 
 /// `lib.rs` holds `edited`, which moves down a line, and `back`, which is
 /// deleted and comes back. `a.rs` loses `gone`, and then moves with `kept`.
-/// Returns the first commit.
-fn moved_module(repo: &Path) -> String {
+/// Returns the commits, oldest first.
+fn moved_module(repo: &Path) -> [String; 3] {
     fs::create_dir_all(repo).expect("repo dir");
     git(repo, &["init", "-q", "-b", "main"], "2026-01-01T00:00:00Z");
     git(
@@ -76,7 +76,7 @@ fn moved_module(repo: &Path) -> String {
     let first = commit(repo, 1);
     write(repo, "src/lib.rs", "mod a;\n\npub fn edited() {}\n");
     write(repo, "src/a.rs", "pub fn kept() {}\n");
-    commit(repo, 2);
+    let second = commit(repo, 2);
     fs::remove_file(repo.join("src/a.rs")).expect("remove");
     write(repo, "src/a/mod.rs", "pub fn kept() {}\n");
     write(
@@ -84,8 +84,7 @@ fn moved_module(repo: &Path) -> String {
         "src/lib.rs",
         "mod a;\n\npub fn edited() {}\n\npub fn back() {}\n",
     );
-    commit(repo, 3);
-    first
+    [first, second, commit(repo, 3)]
 }
 
 /// The ID of the symbol `name` at `path`, at any commit of the store.
@@ -110,6 +109,7 @@ fn symbol_id(data_dir: &Path, name: &str, path: &str) -> String {
 struct Served {
     _dir: tempfile::TempDir,
     data_dir: PathBuf,
+    commits: [String; 3],
     client: DaemonClient,
     _daemon: RunningDaemon,
 }
@@ -119,17 +119,10 @@ fn serve(prepare: impl FnOnce(&Path, &Path, &str)) -> Served {
     let dir = tempfile::tempdir().expect("temp dir");
     let repo = dir.path().join("repo");
     let data_dir = dir.path().join("store");
-    let first = moved_module(&repo);
+    let commits = moved_module(&repo);
     ingest_history(&repo, &data_dir);
-    prepare(&repo, &data_dir, &first);
-    let daemon = start_daemon(&data_dir);
-    let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client");
-    Served {
-        _dir: dir,
-        data_dir,
-        client,
-        _daemon: daemon,
-    }
+    prepare(&repo, &data_dir, &commits[0]);
+    Served::over(dir, data_dir, commits)
 }
 
 fn ingest_history(repo: &Path, data_dir: &Path) {
@@ -162,6 +155,7 @@ fn says(answer: &Value) -> Value {
         return json!({
             "code": answer["error"]["code"],
             "candidates": answer["error"]["candidates"],
+            "deleted": answer["error"]["deleted"],
         });
     }
     let facts = answer["source_facts"].as_array().map(|facts| {
@@ -193,6 +187,18 @@ fn ids(answer: &Value, section: &str) -> Vec<String> {
 }
 
 impl Served {
+    fn over(dir: tempfile::TempDir, data_dir: PathBuf, commits: [String; 3]) -> Self {
+        let daemon = start_daemon(&data_dir);
+        let client = DaemonClient::from_data_dir(&data_dir).expect("daemon client");
+        Self {
+            _dir: dir,
+            data_dir,
+            commits,
+            client,
+            _daemon: daemon,
+        }
+    }
+
     fn tool(&self, verb: &str, params: &Value) -> Value {
         self.client
             .query_verb_raw(verb, params, None)
@@ -232,6 +238,26 @@ fn command_answer(mut answer: Value) -> Value {
     answer
 }
 
+/// Where the deleted code behind a refusal was, and how it left: the path,
+/// the basis and the commit that removed it.
+fn deletions(answer: &Value) -> Vec<[&str; 3]> {
+    answer["error"]["deleted"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no deletion is named: {answer}"))
+        .iter()
+        .map(|row| {
+            assert_eq!(row["status"], "deleted");
+            let deletion = &row["deletion"];
+            [
+                &row["repo_relative_path"],
+                &deletion["basis"],
+                &deletion["deleted_in_commit"],
+            ]
+            .map(|field| field.as_str().unwrap_or_default())
+        })
+        .collect()
+}
+
 /// The lines where `name` starts, in the source facts of an answer.
 fn starts(answer: &Value, name: &str) -> Vec<(String, u64)> {
     answer["source_facts"]
@@ -252,20 +278,21 @@ fn starts(answer: &Value, name: &str) -> Vec<(String, u64)> {
 }
 
 #[test]
-fn deleted_code_is_absent_and_a_moved_symbol_is_one_symbol() {
+fn deleted_code_is_told_as_deleted_and_a_moved_symbol_is_one_symbol() {
     let served = serve(|_, _, _| {});
-    assert_eq!(served.context("a::gone")["error"]["code"], "no_match");
+    let [_, second, third] = &served.commits;
+    for answer in [served.context("a::gone"), served.failures("a::gone")] {
+        assert_eq!(answer["error"]["code"], "no_match");
+        assert_eq!(deletions(&answer), [["src/a.rs", "commit", second]]);
+    }
+    let file = served.failures("src/a.rs");
+    assert_eq!(file["error"]["code"], "no_match");
+    assert_eq!(deletions(&file), [["src/a.rs", "commit", third]]);
+
     assert_eq!(
         starts(&served.context("a::kept"), "a::kept"),
         [("src/a/mod.rs".to_owned(), 1)]
     );
-    for handle in ["a::gone", "src/a.rs"] {
-        assert_eq!(
-            served.failures(handle)["error"]["code"],
-            "no_match",
-            "{handle}"
-        );
-    }
     for handle in ["a::kept", "src/a/mod.rs", "edited", "src/lib.rs"] {
         assert_eq!(served.failures(handle)["ok"], true, "{handle}");
     }
@@ -274,9 +301,49 @@ fn deleted_code_is_absent_and_a_moved_symbol_is_one_symbol() {
     let old = symbol_id(&served.data_dir, "a::kept", "src/a.rs");
     for candidate in [old.as_str(), "src/a.rs:1-1"] {
         let tool = served.tool("symbol_context", &json!({ "candidate": candidate }));
+        let command = served.command(&["context", "a::kept", "--candidate", candidate]);
+        assert_eq!(says(&tool), says(&command), "{candidate}");
         assert_eq!(tool["error"]["code"], "no_match", "{candidate}: {tool}");
+        assert_eq!(deletions(&tool), [["src/a.rs", "commit", third]]);
     }
-    assert_eq!(served.failures(&old)["error"]["code"], "no_match");
+    assert_eq!(
+        deletions(&served.failures(&old)),
+        [["src/a.rs", "commit", third]]
+    );
+}
+
+/// A handle that the store never held is a miss with no deletion.
+#[test]
+fn a_handle_that_never_was_names_no_deletion() {
+    let served = serve(|_, _, _| {});
+    for answer in [served.context("never"), served.failures("src/never.rs")] {
+        assert_eq!(answer["error"]["code"], "no_match");
+        assert!(answer["error"].get("deleted").is_none(), "{answer}");
+    }
+}
+
+/// A store without history leaves the code that a refresh retired out of its
+/// reads, and the refusal names it all the same.
+#[test]
+fn code_that_a_refresh_retired_is_told_without_history() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    let data_dir = dir.path().join("store");
+    moved_module(&repo);
+    let graph = dir.path().join("graph.jsonl");
+    eg_ok(&["scan", utf8(&repo), "--out", utf8(&graph), "--no-index"]);
+    ingest(&graph, &data_dir);
+    fs::remove_file(repo.join("src/a/mod.rs")).expect("remove");
+    eg_ok(&["refresh", utf8(&repo), "--data-dir", utf8(&data_dir)]);
+    let served = Served::over(dir, data_dir, [(); 3].map(|()| String::new()));
+    for answer in [
+        served.context("a::kept"),
+        served.failures("a::kept"),
+        served.failures("src/a/mod.rs"),
+    ] {
+        assert_eq!(answer["ok"], false);
+        assert_eq!(deletions(&answer), [["src/a/mod.rs", "refresh", ""]]);
+    }
 }
 
 #[test]
@@ -298,8 +365,10 @@ fn a_refresh_replaces_the_versions_of_head() {
         [("src/lib.rs".to_owned(), 6)]
     );
     // `back` was live at HEAD, and the refresh retired it.
-    assert_eq!(served.context("back")["error"]["code"], "no_match");
-    assert_eq!(served.failures("back")["ok"], false);
+    for answer in [served.context("back"), served.failures("back")] {
+        assert_eq!(answer["ok"], false);
+        assert_eq!(deletions(&answer), [["src/lib.rs", "refresh", ""]]);
+    }
 }
 
 #[test]
