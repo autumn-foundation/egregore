@@ -774,3 +774,50 @@ repository and `scan-history --max-commits 3` over it.
 
 The two-file input keeps its peak on purpose: each pair is an edge of the graph,
 and no edge is dropped.
+
+## `eg scan`: same-named type check, baseline (2026-12-28, trunk `2b8eddb`)
+
+A Rust `impl` that names its trait or type without a path is resolved only when
+one type of the crate has that name. `ImplTargetIndex` checked this by reading
+the name of every trait, struct, enum and type alias in the graph, once per
+check. The checks grow with the `impl` blocks and each check grows with the
+types, so the cost grows with the square of the crate.
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
+scripts/perf/scan-callgrind.sh /path/to/bevy/crates/bevy_ecs \
+  --focus rust::bare_simple_name_is_ambiguous
+```
+
+| Workload | Types | Ir | Check, Ir | Share | Checks | Ir per check |
+|---|---:|---:|---:|---:|---:|---:|
+| bevy_ui | 167 | 2,606,722,191 | 73,059,581 | 2.80% | 804 | 90,870 |
+| bevy_render | 559 | 4,460,730,405 | 384,471,197 | 8.62% | 1,263 | 304,411 |
+| bevy_ecs | 2,275 | 22,408,986,568 | 4,886,694,506 | **21.81%** | 6,406 | 762,831 |
+| all of bevy | | 166,229,744,936 | 17,862,315,840 | 10.75% | 26,427 | 675,912 |
+| tokio | 1,380 | 26,315,424,754 | 1,801,948,530 | 6.85% | 6,403 | 281,423 |
+| ripgrep | 435 | 6,689,864,947 | 66,342,954 | 0.99% | 1,099 | 60,367 |
+| serde_json | 358 | 2,510,119,494 | 56,775,823 | 2.26% | 740 | 76,724 |
+
+The three bevy crates are at `bdeecf1` and tokio at `96a844a`.
+
+## `eg scan`: after: the same-named type check reads one name's entries
+
+Same harness, machine and session. The check asks the index that already groups
+the types by name (`ImplTargetIndex::with_leaf`), so a check no longer depends
+on how many types the crate has.
+
+| Workload | Ir before | Ir after | Δ Ir | Ir per check before → after | graph_sha256 |
+|---|---:|---:|---:|---:|---|
+| bevy_ui | 2,606,722,191 | 2,537,587,272 | −2.65% | 90,870 → 927 | unchanged |
+| bevy_render | 4,460,730,405 | 4,079,266,696 | **−8.55%** | 304,411 → 1,242 | unchanged |
+| bevy_ecs | 22,408,986,568 | 17,486,742,385 | **−21.97%** | 762,831 → 1,586 | unchanged |
+| all of bevy | 166,229,744,936 | 148,295,646,474 | **−10.79%** | 675,912 → 1,778 | unchanged |
+| tokio | 26,315,424,754 | 24,524,285,281 | **−6.81%** | 281,423 → 1,544 | unchanged |
+| ripgrep | 6,689,864,947 | 6,632,950,033 | −0.85% | 60,367 → 2,052 | unchanged |
+| serde_json | 2,510,119,494 | 2,457,412,623 | −2.10% | 76,724 → 1,496 | unchanged |
+
+A native `eg scan` of this repository (640,554 records) and
+`eg scan-history --max-commits 10` of serde_json give the same masked digest
+before and after. Test:
+`the_same_named_type_check_matches_a_count_over_the_whole_index`.
