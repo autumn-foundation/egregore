@@ -1298,8 +1298,8 @@ impl EmbeddedAletheiaSink {
     }
 
     /// [`Self::read_all_records`] with delta-encoded history rebuilt under
-    /// `view` ([`crate::history_delta::HistoryView::Head`]: the state at each
-    /// chain tip plus the last version of every retired ID, ADR 0015).
+    /// `view` ([`crate::history_delta::HistoryView::Head`]: the state at
+    /// `HEAD` plus the last version of every ID that it does not have, ADR 0015).
     ///
     /// # Errors
     ///

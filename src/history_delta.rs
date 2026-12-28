@@ -36,7 +36,9 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
 };
 
-use crate::ir::{EdgeLabel, GraphRecord, HistoryDeltaPayload, NodeKind, TemporalMetadata};
+use crate::ir::{
+    EdgeLabel, GraphRecord, HistoryDeltaPayload, NodeKind, SnapshotHead, TemporalMetadata,
+};
 use crate::shared_value::Shared;
 
 /// Content fingerprint of one record group: a BLAKE3 hash.
@@ -58,6 +60,14 @@ fn record_temporal(record: &GraphRecord) -> Option<&TemporalMetadata> {
 /// The commit SHA a record is stamped with, if any.
 fn record_commit(record: &GraphRecord) -> Option<&str> {
     record_temporal(record).map(|temporal| temporal.git_commit.as_str())
+}
+
+/// The commit in the `source_snapshot` of a `Repository` node.
+fn stamped_head(record: &GraphRecord) -> Option<&str> {
+    match &record.source_snapshot()?.head {
+        SnapshotHead::Commit { sha } => Some(sha),
+        SnapshotHead::NoGit | SnapshotHead::UnbornHead => None,
+    }
 }
 
 /// Whether `record` is a fact a `scan-history` replay writes, and so takes
@@ -494,6 +504,8 @@ trait ChainRecord {
     fn marker(&self) -> Option<(&HistoryDeltaPayload, &TemporalMetadata)>;
     /// The commit SHA the record is stamped with, if any.
     fn commit_sha(&self) -> Option<&str>;
+    /// The checkout HEAD that a `Repository` node is stamped with.
+    fn stamped_head(&self) -> Option<&str>;
     /// [`is_replay_owned`].
     fn replay_owned(&self) -> bool;
     /// The record's [`RecordKind`].
@@ -543,6 +555,10 @@ impl ChainRecord for GraphRecord {
         record_commit(self)
     }
 
+    fn stamped_head(&self) -> Option<&str> {
+        stamped_head(self)
+    }
+
     fn replay_owned(&self) -> bool {
         is_replay_owned(self)
     }
@@ -577,6 +593,9 @@ struct Chains {
     nodes: Vec<ChainNode>,
     /// Parent chain node (the base commit's node) of each node.
     parent: Vec<Option<usize>>,
+    /// Each repository's node at its stamped `HEAD`; none for a repository
+    /// whose `HEAD` is unknown or not a node.
+    heads: HashMap<String, usize>,
     /// Records routed to each node, by index into the graph.
     routed: Vec<Vec<usize>>,
     /// Whether each record of the graph was routed to some node.
@@ -683,10 +702,24 @@ impl Chains {
             })
             .collect();
 
+        // A later write of a `Repository` node wins, as for the lanes.
+        let stamped: HashMap<&str, &str> = records
+            .iter()
+            .filter_map(|record| Some((record.chain_id(), record.stamped_head()?)))
+            .collect();
+        let heads = stamped
+            .into_iter()
+            .filter_map(|(repository, sha)| {
+                let node = *by_key.get(&(repository.to_owned(), sha.to_owned()))?;
+                Some((repository.to_owned(), node))
+            })
+            .collect();
+
         let (routed, is_routed, missing_owners) = route_records(records, &nodes);
         Some(Self {
             nodes,
             parent,
+            heads,
             routed,
             is_routed,
             missing_owners,
@@ -725,7 +758,11 @@ impl Chains {
         state.extend(upserts);
     }
 
-    /// Children of every node, in node order.
+    /// The node at the stamped `HEAD` of `node`'s repository.
+    fn head_of(&self, node: usize) -> Option<usize> {
+        self.heads.get(&self.nodes[node].repository).copied()
+    }
+
     /// Each node's merge parents other than its base: chain nodes of the same
     /// repository whose SHA is a Git parent of the node's commit.
     fn side_parents(&self) -> Vec<Vec<usize>> {
@@ -754,6 +791,7 @@ impl Chains {
             .collect()
     }
 
+    /// Children of every node, in node order.
     fn children(&self) -> Vec<Vec<usize>> {
         let mut children = vec![Vec::new(); self.nodes.len()];
         for (node, parent) in self.parent.iter().enumerate() {
@@ -944,14 +982,17 @@ pub enum HistoryView {
     /// Every commit's full state: one copy of a record per commit it is part
     /// of, stamped with that commit (what a full-copy replay wrote).
     EveryCommit,
-    /// The head view: each stored version once, stamped with the last
-    /// commit it is live at, kept only when that commit is a chain tip (the
-    /// replayed `HEAD`) or the next commit retires its ID. A version some
-    /// later commit replaced with a newer version of the same ID is left
-    /// out. So the view holds the full state at the tip plus the last live
-    /// version of every ID deleted along the way, in about one tree's
-    /// records; HEAD-anchored lanes answer from it as they do from
-    /// [`Self::EveryCommit`] (ADR 0015).
+    /// The head view: the full state at the commit that the `Repository`
+    /// node is stamped with, plus the last live version of every ID that
+    /// `HEAD` does not have, in about one tree's records. HEAD-anchored lanes
+    /// answer from it as they do from [`Self::EveryCommit`] (ADR 0015).
+    ///
+    /// Such an ID was deleted along the way, or is of a branch that `HEAD`
+    /// does not have. An ID that `HEAD` has is here once, at `HEAD`, also
+    /// when a newer branch holds another version of it (issue #779).
+    ///
+    /// When the stamped `HEAD` is not a commit of the graph, or none is
+    /// stamped, each chain tip stands for it.
     Head,
     /// Every commit's full state, but only at the commits and of the record
     /// kinds the window keeps (ADR 0016).
@@ -1015,11 +1056,7 @@ impl<'records> MergeParents<'records> {
             let kept = state
                 .iter()
                 .filter_map(|(&id, indices)| {
-                    let kept: Vec<usize> = indices
-                        .iter()
-                        .copied()
-                        .filter(|&index| records[index].kept_when_retired())
-                        .collect();
+                    let kept = kept_when_retired_of(records, indices);
                     (!kept.is_empty()).then_some((id, kept))
                 })
                 .collect();
@@ -1046,6 +1083,74 @@ impl<'records> MergeParents<'records> {
                     self.states.remove(&parent);
                 }
             }
+        }
+    }
+}
+
+/// Those of `indices` whose last version the head view keeps when its ID is
+/// not at `HEAD`.
+fn kept_when_retired_of<R: ChainRecord>(records: &[R], indices: &[usize]) -> Vec<usize> {
+    indices
+        .iter()
+        .copied()
+        .filter(|&index| records[index].kept_when_retired())
+        .collect()
+}
+
+/// The commits whose full state the head view shows, and the IDs live there.
+struct HeadAnchors<'c, 'records> {
+    chains: &'c Chains,
+    /// Whether each node is an anchor (all `false` outside the head view).
+    is_anchor: Vec<bool>,
+    /// The IDs live at each stamped `HEAD`, by its node.
+    live: HashMap<usize, HashSet<&'records str>>,
+}
+
+impl<'c, 'records> HeadAnchors<'c, 'records> {
+    fn new(chains: &'c Chains, view: &HistoryView) -> Self {
+        let mut is_anchor = vec![false; chains.nodes.len()];
+        if *view == HistoryView::Head {
+            for (node, kids) in chains.children().iter().enumerate() {
+                is_anchor[node] = chains
+                    .head_of(node)
+                    .map_or(kids.is_empty(), |head| head == node);
+            }
+        }
+        Self {
+            chains,
+            is_anchor,
+            live: HashMap::new(),
+        }
+    }
+
+    fn is_anchor(&self, node: usize) -> bool {
+        self.is_anchor[node]
+    }
+
+    /// Notes the IDs of `state`, the full state at the anchor `node`.
+    fn note(&mut self, node: usize, state: &HashMap<&'records str, Vec<usize>>) {
+        if self.chains.head_of(node) == Some(node) {
+            self.live.insert(node, state.keys().copied().collect());
+        }
+    }
+
+    /// Takes from `copies` each version of an ID that its repository's `HEAD`
+    /// has, except the one at `HEAD`.
+    fn keep_head_versions<R: ChainRecord>(&self, records: &[R], copies: &mut [Vec<u32>]) {
+        if self.live.is_empty() {
+            return;
+        }
+        for (record, tags) in records.iter().zip(copies) {
+            tags.retain(|&tag| {
+                let node = tag as usize;
+                self.chains.head_of(node).is_none_or(|head| {
+                    head == node
+                        || self
+                            .live
+                            .get(&head)
+                            .is_none_or(|live| !live.contains(record.chain_id()))
+                })
+            });
         }
     }
 }
@@ -1078,6 +1183,7 @@ fn plan_placements_of<R: ChainRecord>(
     // Commits each routed record is emitted at, in visit order.
     let mut copies: Vec<Vec<u32>> = vec![Vec::new(); records.len()];
     let mut merges = MergeParents::new(chains, view);
+    let mut anchors = HeadAnchors::new(chains, view);
     let mut visited = vec![false; chains.nodes.len()];
     let roots: Vec<usize> = (0..chains.nodes.len())
         .filter(|&node| chains.parent[node].is_none())
@@ -1107,17 +1213,21 @@ fn plan_placements_of<R: ChainRecord>(
                         tag(&window.emitted_at(window.selected[node], sha, records, &state));
                     }
                 }
-                HistoryView::Head if kids.is_empty() => state.values().for_each(&mut tag),
+                HistoryView::Head if anchors.is_anchor(node) => {
+                    state.values().for_each(&mut tag);
+                    anchors.note(node, &state);
+                }
+                // The tip of a branch that is not checked out.
+                HistoryView::Head if kids.is_empty() => {
+                    for indices in state.values() {
+                        tag(&kept_when_retired_of(records, indices));
+                    }
+                }
                 HistoryView::Head => {
                     for &kid in kids {
                         for id in &chains.nodes[kid].retired {
                             if let Some(indices) = state.get(id.as_str()) {
-                                let kept: Vec<usize> = indices
-                                    .iter()
-                                    .copied()
-                                    .filter(|&index| records[index].kept_when_retired())
-                                    .collect();
-                                tag(&kept);
+                                tag(&kept_when_retired_of(records, indices));
                             }
                         }
                     }
@@ -1131,6 +1241,7 @@ fn plan_placements_of<R: ChainRecord>(
             }
         }
     }
+    anchors.keep_head_versions(records, &mut copies);
     // A routed record stored at a visited node was live there; with no copy
     // it was superseded before any tip or retirement. Records of nodes no
     // root reaches (a base loop) stay as stored.
@@ -1308,6 +1419,7 @@ struct ChainStub {
     kind: RecordKind,
     kept_when_retired: bool,
     commit: Option<std::sync::Arc<str>>,
+    head: Option<std::sync::Arc<str>>,
     contains: Option<Box<(Box<str>, Box<str>)>>,
     marker: Option<Box<(HistoryDeltaPayload, TemporalMetadata)>>,
 }
@@ -1336,6 +1448,7 @@ impl ChainStub {
             kind: RecordKind::of(record),
             kept_when_retired: kept_when_retired(record),
             commit: record_commit(record).map(|sha| shas.share(sha)),
+            head: stamped_head(record).map(|sha| shas.share(sha)),
             contains: record
                 .contains_edge()
                 .map(|(source, target)| Box::new((source.into(), target.into()))),
@@ -1369,6 +1482,10 @@ impl ChainRecord for ChainStub {
 
     fn commit_sha(&self) -> Option<&str> {
         self.commit.as_deref()
+    }
+
+    fn stamped_head(&self) -> Option<&str> {
+        self.head.as_deref()
     }
 
     fn replay_owned(&self) -> bool {
@@ -1537,6 +1654,7 @@ impl HistoryReadPlanner {
                 RecordKind::Edge(label) => edge_label_kept(label),
             },
             commit: Some(self.shas.share(record.sha)),
+            head: None,
             contains: record
                 .contains
                 .map(|(source, target)| Box::new((source.into(), target.into()))),
@@ -1706,8 +1824,8 @@ impl HistoryReadPlan {
 
 /// [`materialize_in_file_order`] under [`HistoryView::Head`].
 ///
-/// The full state at each chain tip plus the last live version of every
-/// retired node and containment edge, in canonical graph-file order. A graph
+/// The full state at `HEAD` plus the last live version of every node and
+/// containment edge that `HEAD` does not have, in canonical graph-file order. A graph
 /// with no delta marker is returned as is.
 #[must_use]
 pub fn materialize_head_view_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {

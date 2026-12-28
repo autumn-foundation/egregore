@@ -46,6 +46,15 @@ holds working-tree records of that repository (`eg scan`, `eg init`,
 `eg refresh`): those describe the checkout, so an older window beside them
 never brings back code the checkout no longer has.
 
+#### A store that also holds another branch
+
+One store can hold the history of several branches: ingest a feature branch,
+check out `main`, and ingest again. `head_anchored` lanes then answer `main`,
+the commit that the last ingest stamped, also when the other branch has newer
+commits (issue #779). Code that only the other branch has is not live at HEAD:
+`eg query symbol` returns it as a `status: "deleted"` row with the
+`absent_at_head` basis.
+
 ### `corpus_mode_source` values
 
 | Value | Meaning |
@@ -140,8 +149,8 @@ chosen by record order; `context` and `subsystem` list each live record once.
 
 Over a delta-encoded `scan-history` graph or store, a lane reading the
 default `head_anchored` corpus loads only the *head view*: the full state at
-`HEAD` plus the last version of every deleted node and the containment edges
-that place it. It answers byte-identically to a full rebuild of every commit
+`HEAD` plus the last version of every node that `HEAD` does not have and the
+containment edges that place it. It answers byte-identically to a full rebuild of every commit
 (`tests/integration/history_head_view.rs`) in about one tree's memory.
 `--all-history`, `--at`, `--as-of` and the history lanes rebuild past commits,
 narrowed as below (ADR 0016). `EGREGORE_HISTORY_VIEW=every` forces the full,

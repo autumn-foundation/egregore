@@ -102,6 +102,8 @@ mod history;
 mod history_deltas;
 mod history_first_parent;
 mod history_head_view;
+#[cfg(feature = "embedded-aletheiadb")]
+mod history_other_branch;
 mod history_window_disclosure;
 
 mod clone_divergence;

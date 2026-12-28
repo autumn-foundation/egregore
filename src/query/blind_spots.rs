@@ -298,6 +298,7 @@ pub fn blind_spots<'a>(
     // as in the unreferenced lane. A symbol/edge absent at HEAD does not
     // shape the answer; snapshot-less stores keep every recorded edge.
     let non_head_current = super::non_head_current_record_ids(records, index);
+    let ranks = super::as_of::VersionRanks::at_head(records, index);
 
     // Target population: live, in-scope Symbol (non-impl) and File nodes,
     // keep-last dedupe by stable ID so history graphs resolve to their
@@ -346,10 +347,9 @@ pub fn blind_spots<'a>(
         if !is_owned(id) || non_head_current.contains(id.as_str()) {
             continue;
         }
-        let replace = targets.get(id.as_str()).is_none_or(|(existing, _)| {
-            super::file_at_point::version_recency_key(record)
-                >= super::file_at_point::version_recency_key(existing)
-        });
+        let replace = targets
+            .get(id.as_str())
+            .is_none_or(|(existing, _)| ranks.of(record) >= ranks.of(existing));
         if replace {
             targets.insert(id.as_str(), (record, target_kind));
         }

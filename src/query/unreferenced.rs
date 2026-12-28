@@ -249,7 +249,7 @@ pub fn unreferenced_symbols<'a>(
     // replay re-emits the full graph at every commit with `temporal` provenance
     // and no tombstone for a between-commit removal, so a symbol/edge absent at
     // HEAD would otherwise resurface. The drop-set groups by stable ID (an ID
-    // with any HEAD-current version is retained whole) and the recency keep-last
+    // with any HEAD-current version is retained whole) and the version ranks
     // below selects its HEAD version — matching the prior inline per-record
     // gate; snapshot-less stores yield an empty drop-set (keep-last dedupe, every
     // recorded edge counts). Records outside the containment topology (Diagnostic
@@ -257,6 +257,7 @@ pub fn unreferenced_symbols<'a>(
     // any-head rule — commit SHAs never collide across repositories in practice,
     // so it agrees with the removed owner-specific check.
     let non_head_current = super::non_head_current_record_ids(records, index);
+    let ranks = super::as_of::VersionRanks::at_head(records, index);
 
     // Candidate population: live, in-scope Symbol nodes, keep-last dedupe by
     // stable ID so history graphs resolve to their newest version.
@@ -294,14 +295,13 @@ pub fn unreferenced_symbols<'a>(
                 if symbol_kind.as_deref() == Some("impl") {
                     continue;
                 }
-                // Keep-last dedupe by recency so a retained ID's HEAD
-                // (newest-valid-time) version wins — the shared drop-set keeps
+                // Rank the versions so that a retained ID's HEAD version
+                // wins — the shared drop-set keeps
                 // every version of a HEAD-current ID, and this selects the same
                 // version the removed per-record HEAD gate did.
-                let replace = symbols.get(id.as_str()).is_none_or(|existing| {
-                    super::file_at_point::version_recency_key(record)
-                        >= super::file_at_point::version_recency_key(existing)
-                });
+                let replace = symbols
+                    .get(id.as_str())
+                    .is_none_or(|existing| ranks.of(record) >= ranks.of(existing));
                 if replace {
                     symbols.insert(id.as_str(), record);
                 }

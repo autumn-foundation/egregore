@@ -767,7 +767,7 @@ fn is_external(frame: &StackFrame) -> bool {
 
 /// Recency ordering for two versions of one stable record ID in the
 /// current-state view, mirroring `location_context`'s selection
-/// (`file_at_point::version_recency_key`): a non-temporal (current-scan) record
+/// (`query::as_of::VersionRanks`): a non-temporal (current-scan) record
 /// outranks every history-backed snapshot; history-backed snapshots order by
 /// parsed valid time (unparseable valid times sort oldest), with the commit SHA
 /// as a deterministic tiebreak for equal-time commits (e.g. rebases).
