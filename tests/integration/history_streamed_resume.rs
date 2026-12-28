@@ -493,6 +493,17 @@ fn only_an_extended_resume_takes_a_window_and_only_a_first_parent_one() {
         )),
         "no_resume_point"
     );
+    assert_eq!(
+        code(write_extended_window_jsonl(
+            &repo,
+            Some("someone/else"),
+            &frontier,
+            false,
+            &out,
+            4096
+        )),
+        "repository_identity_mismatch"
+    );
     window(&repo, 1, HistoryWalk::Topo, &frontier);
     assert_eq!(
         code(write_extended_window_jsonl(

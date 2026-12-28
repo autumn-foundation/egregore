@@ -397,6 +397,8 @@ struct FrontierScan {
     tip_attached: bool,
     tip_repositories: BTreeSet<String>,
     windows: Vec<crate::ir::HistoryReplayWindowPayload>,
+    /// A window belongs to another repository identity than this resume.
+    foreign_window: bool,
     language_tags: BTreeSet<&'static str>,
     needs_redaction: bool,
 }
@@ -603,6 +605,8 @@ fn write_resumed_jsonl(
             }
         }
         if let Some(window) = record.history_replay_window() {
+            // The ID of a window folds in its repository.
+            scan.foreign_window |= record.id() != history_replay_window_id(&repository_id, window);
             scan.windows.push(window.clone());
         }
         if let GraphRecord::Edge {
@@ -626,6 +630,15 @@ fn write_resumed_jsonl(
     })?;
     let end = match scan.tip.filter(|_| scan.tip_attached) {
         Some(tip) => Some(FrontierEnd::Tip(tip)),
+        None if extend_window && scan.foreign_window => {
+            return Err(CodegraphError::HistoryResume {
+                code: "repository_identity_mismatch",
+                message: format!(
+                    "the window of resume frontier {} belongs to another repository than {repository_id}; resume points never cross repository identities",
+                    frontier.display(),
+                ),
+            });
+        }
         None if extend_window => extendable_window(scan.windows).map(FrontierEnd::Window),
         None => None,
     };

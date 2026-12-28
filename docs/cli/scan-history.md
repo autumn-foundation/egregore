@@ -191,8 +191,10 @@ records. A new `--max-commits 50` would start three commits later, and its
 first commit is a full copy of the tree.
 
 It needs `--first-parent`, and exactly one count window that was made with it.
-Any other frontier without a tip fails with `no_resume_point`. A full frontier
-resumes as it does without the flag.
+Any other frontier without a tip fails with `no_resume_point`, and so does a
+window made with `--raw-literals` that this run would redact: replay the window
+instead. A window of another repository identity fails with
+`repository_identity_mismatch`. A full frontier resumes as it does without the flag.
 
 ## The first-parent walk (`--first-parent`, issue #651)
 
