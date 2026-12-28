@@ -95,6 +95,9 @@ pub enum StoreError {
         /// What a transaction holds.
         most: usize,
     },
+    /// A query of the program does not return what its caller reads.
+    #[error("the query returns something else: {0}")]
+    WrongAnswer(&'static str),
     /// The store breaks its own rules. Something else wrote to it.
     #[error("the store is damaged at {place}: {reason}")]
     Damaged {
