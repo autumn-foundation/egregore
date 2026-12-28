@@ -1,0 +1,31 @@
+# The code tools of ADR `the-database-is-the-engine`, step 3. Nothing in `eg`
+# uses them yet: step 5 puts them behind `eg serve`.
+[package]
+name = "egregore-tools"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Answers the questions of agents about code with queries on Egregore's store"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/autumn-foundation/egregore"
+
+[dependencies]
+aletheia-egregore = { path = "../..", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+egregore-store = { path = "../egregore-store" }
+serde_json = "1"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+egregore-extract = { path = "../egregore-extract" }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"

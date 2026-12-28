@@ -7,21 +7,23 @@
 
 use std::collections::HashMap;
 
+use aletheiadb::core::GLOBAL_INTERNER;
 use aletheiadb::cypher::CypherParameterValue;
 use aletheiadb::query::executor::EntityResult;
 use aletheiadb::{EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError};
 
+use super::question::Cell;
 use super::{Store, all_known, damaged, state};
 use crate::batch::NodeRef;
 use crate::error::StoreError;
-use crate::schema::{EdgeLabel, KEY, NodeLabel};
+use crate::schema::{EdgeLabel, KEY, NodeLabel, SINCE};
 use crate::time::ValidTime;
 use crate::value::Value;
 
 /// The properties of a node or an edge as the store has them. A clone shares
 /// them.
 #[derive(Debug, Clone)]
-pub struct Stored(PropertyMap);
+pub struct Stored(pub(super) PropertyMap);
 
 impl Stored {
     /// A text, or `None` when it is not there.
@@ -49,6 +51,21 @@ impl Stored {
             Some(PropertyValue::Bool(flag)) => Some(*flag),
             _ => None,
         }
+    }
+
+    /// Every property, by name.
+    #[must_use]
+    pub fn properties(&self) -> Vec<(String, Cell)> {
+        let mut all: Vec<(String, Cell)> = self
+            .0
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = GLOBAL_INTERNER.resolve_with(*name, str::to_owned)?;
+                Some((name, Cell::from(value)))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
     }
 
     /// Packed data, or `None` when it is not there.
@@ -97,7 +114,7 @@ impl Entry {
 
 /// Stands for a node while the store is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EntryId(NodeId);
+pub struct EntryId(pub(super) NodeId);
 
 /// Which links of a node to follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,6 +183,30 @@ impl Store {
         }
     }
 
+    /// When the store learned what this version of a node says, as it knew it
+    /// at the time `known`. `None` when it did not know it then.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn learned(
+        &self,
+        version: &Entry,
+        known: Option<ValidTime>,
+    ) -> Result<Option<ValidTime>, StoreError> {
+        let known = known.map_or(i64::MAX, ValidTime::micros);
+        let history = self.db.get_node_history(version.id)?;
+        let of_version = history.versions.iter().filter(|stored| {
+            matches!(stored.properties.get(SINCE), Some(PropertyValue::Int(since))
+                if *since == version.since.micros())
+        });
+        Ok(of_version
+            .map(|stored| stored.temporal.transaction_time().start().wallclock())
+            .filter(|learned| *learned <= known)
+            .max()
+            .map(ValidTime::from_micros))
+    }
+
     /// How many versions a node has, a deletion included.
     ///
     /// # Errors
@@ -228,14 +269,26 @@ impl Store {
         with: Parameters<'_>,
     ) -> Result<Vec<Entry>, StoreError> {
         self.answers(question, with)?
-            .map(|row| match row?.entity {
-                EntityResult::Node(node) => {
-                    let label = label_of(|name| node.has_label_str(name))?;
-                    entry(node.id, label, node.properties)
-                }
-                _ => Err(StoreError::WrongAnswer(question)),
-            })
+            .map(|row| node_of(question, row?.entity))
             .collect()
+    }
+
+    /// Gives `take` each node that a query in Cypher returns, one at a time, so
+    /// that a query over a whole label needs no memory for it.
+    ///
+    /// # Errors
+    ///
+    /// When the query is wrong or returns something else than nodes.
+    pub fn visit(
+        &self,
+        question: &'static str,
+        with: Parameters<'_>,
+        mut take: impl FnMut(Entry),
+    ) -> Result<(), StoreError> {
+        for row in self.answers(question, with)? {
+            take(node_of(question, row?.entity)?);
+        }
+        Ok(())
     }
 
     /// The number that a query in Cypher returns in its one row.
@@ -280,17 +333,19 @@ impl Store {
             .db
             .execute_cypher_with_params(question, parameters(with))?)
     }
+}
 
-    /// The database, for a query that somebody else wrote. The caller must
-    /// refuse one that writes: a write that does not go through
-    /// [`Store::apply`] breaks what the store promises.
-    #[must_use]
-    pub const fn database(&self) -> &aletheiadb::AletheiaDB {
-        &self.db
+fn node_of(question: &'static str, entity: EntityResult) -> Result<Entry, StoreError> {
+    match entity {
+        EntityResult::Node(node) => {
+            let label = label_of(|name| node.has_label_str(name))?;
+            entry(node.id, label, node.properties)
+        }
+        _ => Err(StoreError::WrongAnswer(question)),
     }
 }
 
-fn parameters(with: Parameters<'_>) -> HashMap<String, CypherParameterValue> {
+pub(super) fn parameters(with: Parameters<'_>) -> HashMap<String, CypherParameterValue> {
     with.iter()
         .filter_map(|(name, value)| {
             let value = match value {
@@ -305,7 +360,7 @@ fn parameters(with: Parameters<'_>) -> HashMap<String, CypherParameterValue> {
         .collect()
 }
 
-fn label_of(has: impl Fn(&str) -> bool) -> Result<NodeLabel, StoreError> {
+pub(super) fn label_of(has: impl Fn(&str) -> bool) -> Result<NodeLabel, StoreError> {
     NodeLabel::ALL
         .into_iter()
         .find(|label| has(label.name()))
@@ -315,7 +370,11 @@ fn label_of(has: impl Fn(&str) -> bool) -> Result<NodeLabel, StoreError> {
         })
 }
 
-fn entry(id: NodeId, label: NodeLabel, properties: PropertyMap) -> Result<Entry, StoreError> {
+pub(super) fn entry(
+    id: NodeId,
+    label: NodeLabel,
+    properties: PropertyMap,
+) -> Result<Entry, StoreError> {
     let stored = Stored(properties);
     let node = NodeRef::new(label, stored.text(KEY).unwrap_or_default());
     if node.key.is_empty() {

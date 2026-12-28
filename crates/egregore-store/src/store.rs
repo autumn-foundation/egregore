@@ -1,6 +1,7 @@
 //! The store: one directory, one `AletheiaDB` database, one write function.
 
 mod plan;
+pub mod question;
 pub mod read;
 
 use std::fmt;

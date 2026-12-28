@@ -98,6 +98,9 @@ pub enum StoreError {
     /// A query of the program does not return what its caller reads.
     #[error("the query returns something else: {0}")]
     WrongAnswer(&'static str),
+    /// A question would write. It has this clause.
+    #[error("the question must only read, but it has the clause {0}")]
+    Writes(&'static str),
     /// The store breaks its own rules. Something else wrote to it.
     #[error("the store is damaged at {place}: {reason}")]
     Damaged {

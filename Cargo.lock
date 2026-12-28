@@ -1758,6 +1758,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "egregore-tools"
+version = "0.0.0"
+dependencies = [
+ "aletheia-egregore",
+ "chrono",
+ "egregore-extract",
+ "egregore-store",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "either"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
