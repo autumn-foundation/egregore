@@ -121,15 +121,7 @@ impl BlockingKind {
                 "std::thread::sleep",
                 "std::thread::sleep_until",
             ],
-            Self::Network => &[
-                "ureq::delete",
-                "ureq::get",
-                "ureq::head",
-                "ureq::patch",
-                "ureq::post",
-                "ureq::put",
-            ],
-            Self::Process | Self::FsWrite | Self::FsRead => &[],
+            Self::Process | Self::Network | Self::FsWrite | Self::FsRead => &[],
         }
     }
 
@@ -459,7 +451,7 @@ struct CallReader<'r, 'a> {
     item: Node<'r>,
 }
 
-/// A type of `std` that does nothing until one of its methods is called.
+/// A type that does nothing until one of its methods is called.
 struct Builder {
     /// Its path: what a function returns, or a parameter is, to be one.
     ty: &'static str,
@@ -470,7 +462,7 @@ struct Builder {
     finished_by: &'static [(&'static str, &'static str)],
 }
 
-const BUILDERS: [Builder; 3] = [
+const BUILDERS: [Builder; 4] = [
     Builder {
         ty: "std::process::Command",
         made_by: &["std::process::Command::new"],
@@ -494,6 +486,29 @@ const BUILDERS: [Builder; 3] = [
         made_by: &["std::fs::DirBuilder::new"],
         kind: BlockingKind::FsWrite,
         finished_by: &[("create", "std::fs::DirBuilder::create")],
+    },
+    Builder {
+        // The type in `ureq` 2; `ureq` 3 has a generic `RequestBuilder`.
+        ty: "ureq::Request",
+        made_by: &[
+            "ureq::delete",
+            "ureq::get",
+            "ureq::head",
+            "ureq::patch",
+            "ureq::post",
+            "ureq::put",
+            "ureq::request",
+        ],
+        kind: BlockingKind::Network,
+        finished_by: &[
+            ("call", "ureq::Request::call"),
+            ("send", "ureq::Request::send"),
+            ("send_bytes", "ureq::Request::send_bytes"),
+            ("send_empty", "ureq::RequestBuilder::send_empty"),
+            ("send_form", "ureq::Request::send_form"),
+            ("send_json", "ureq::Request::send_json"),
+            ("send_string", "ureq::Request::send_string"),
+        ],
     },
 ];
 
@@ -536,6 +551,25 @@ impl CallReader<'_, '_> {
         })
     }
 
+    /// The full path of the function written `path`, when the source proves
+    /// one.
+    fn full_path(&self, path: &str) -> Option<String> {
+        match resolve_callee(path, self.imports, self.file) {
+            Callee::Imported(full, _) if !self.is_shadowed(path) => Some(full),
+            Callee::Unbound if path.contains("::") => Some(path.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Whether the function may give the first name of `path` a meaning of its
+    /// own: a bare name can be a local variable, the head of a path a type.
+    fn is_shadowed(&self, path: &str) -> bool {
+        match path.split_once("::") {
+            None => may_be_shadowed(Some(self.source), path),
+            Some((head, _)) => declares_type(self.function, head),
+        }
+    }
+
     /// What a call of the function written `path` does.
     fn read_path(&self, path: &str) -> Fact {
         let api = match resolve_callee(path, self.imports, self.file) {
@@ -557,12 +591,7 @@ impl CallReader<'_, '_> {
                 Fact::Quiet
             };
         };
-        // A bare name can be a local variable, the head of a path a local type.
-        let shadowed = match path.split_once("::") {
-            None => may_be_shadowed(Some(self.source), path),
-            Some((head, _)) => declares_type(self.function, head),
-        };
-        if shadowed {
+        if self.is_shadowed(path) {
             Fact::Unproven
         } else {
             Fact::Blocks(kind, api)
@@ -663,9 +692,43 @@ fn named_type(ty: &str, imports: &Imports<'_>, file: FileKey<'_>) -> Option<Stri
     }
 }
 
+/// Whether a call is one of a given function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Is,
+    /// The source does not say.
+    MayBe,
+    IsNot,
+}
+
+/// How the call of the full path `path` fits the function `name`.
+fn fit(path: &str, name: &str) -> Fit {
+    let mut inner = path;
+    while let Some((_, rest)) = inner
+        .split_once("::")
+        .filter(|(head, _)| matches!(*head, "crate" | "self" | "super"))
+    {
+        inner = rest;
+    }
+    let ends_with = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|head| head.is_empty() || head.ends_with("::"))
+    };
+    if ends_with(name, inner) && (inner.contains("::") || path.starts_with("crate::")) {
+        Fit::Is
+    } else if inner.len() < path.len() || inner.starts_with("Self::") || ends_with(inner, name) {
+        // A re-export, a relative path, or the crate's own name in front.
+        Fit::MayBe
+    } else {
+        Fit::IsNot
+    }
+}
+
 /// A function whose body was read.
 struct Read {
     shape: Shape<Fact>,
+    /// The full path that each site calls, when the source proves one.
+    paths: Vec<Option<String>>,
     /// The thread of each region.
     classes: Vec<Class>,
 }
@@ -720,34 +783,51 @@ fn is_method(graph: &ReachGraph<'_, '_>, id: &str) -> bool {
 }
 
 impl<'a> Lane<'a, '_, '_> {
-    /// The calls of `caller` that the edge to `target` can stand for.
-    fn sites_of(&self, caller: &str, target: &str) -> Vec<&Site<Fact>> {
+    /// The calls of `caller` that its edge to `target` can stand for, and
+    /// whether each is proven to be one.
+    fn sites_of(
+        &self,
+        caller: &str,
+        target: &str,
+        edges: &[OutEdge<'a>],
+    ) -> Vec<(&Site<Fact>, bool)> {
         let (Some(read), Some(function)) = (self.read.get(caller), self.functions.get(target))
         else {
             return Vec::new();
         };
         let name = last_name(function.name);
         let by_method = is_method(&self.graph, target);
-        let named: Vec<&Site<Fact>> = read
+        let is_another = |path: &str| {
+            edges
+                .iter()
+                .filter(|edge| edge.0 != target)
+                .filter_map(|edge| self.functions.get(edge.0))
+                .any(|other| fit(path, other.name) == Fit::Is)
+        };
+        let named: Vec<(&Site<Fact>, Fit)> = read
             .shape
             .sites
             .iter()
-            .filter(|site| site.name == name)
-            .filter(|site| site.by_method == by_method || site.written.contains("::"))
+            .zip(&read.paths)
+            .filter(|(site, _)| site.name == name)
+            .filter(|(site, _)| site.by_method == by_method || site.written.contains("::"))
+            .map(|(site, path)| {
+                let fit =
+                    path.as_deref()
+                        .map_or(Fit::MayBe, |path| match fit(path, function.name) {
+                            Fit::MayBe if is_another(path) => Fit::IsNot,
+                            fit => fit,
+                        });
+                (site, fit)
+            })
             .collect();
-        // A path that spells the callee out leaves no doubt.
-        let exact = |site: &&Site<Fact>| {
-            site.written.contains("::")
-                && function
-                    .name
-                    .strip_suffix(site.written.trim_start_matches("crate::"))
-                    .is_some_and(|head| head.is_empty() || head.ends_with("::"))
-        };
-        if named.iter().any(&exact) {
-            named.into_iter().filter(exact).collect()
-        } else {
-            named
-        }
+        // One call that is the callee for sure rules out those that are not.
+        let proven = named.iter().any(|(_, fit)| *fit == Fit::Is);
+        named
+            .into_iter()
+            .filter(|(_, fit)| !proven || *fit != Fit::IsNot)
+            .map(|(site, fit)| (site, fit == Fit::Is))
+            .collect()
     }
 
     /// Finds the calls behind each edge of `caller`, and counts the edges
@@ -755,7 +835,8 @@ impl<'a> Lane<'a, '_, '_> {
     ///
     /// The graph keeps one edge per callee, not per call. Calls of one name
     /// that are written differently can be calls of different functions, so
-    /// they say which thread the edge is on only when they all share it.
+    /// they say which thread the edge is on only when they all share it, or
+    /// when each is proven to be a call of the callee.
     fn place(&self, caller: &'a str, edges: &[OutEdge<'a>]) -> (Vec<Placed<'a>>, usize) {
         let Some(read) = self.read.get(caller) else {
             return (Vec::new(), 0);
@@ -771,17 +852,20 @@ impl<'a> Lane<'a, '_, '_> {
             {
                 continue;
             }
-            let sites = self.sites_of(caller, edge.0);
+            let sites = self.sites_of(caller, edge.0, edges);
             let mut by_class: BTreeMap<Class, (String, usize)> = BTreeMap::new();
-            for site in &sites {
+            for (site, _) in &sites {
                 by_class
                     .entry(site.class(&read.classes))
                     .or_insert_with(|| (site.written.clone(), 0))
                     .1 += 1;
             }
-            let spellings: BTreeSet<&str> =
-                sites.iter().map(|site| site.spelling.as_str()).collect();
-            if spellings.len() > 1 && by_class.len() > 1 {
+            let spellings: BTreeSet<&str> = sites
+                .iter()
+                .map(|(site, _)| site.spelling.as_str())
+                .collect();
+            let proven = sites.iter().all(|(_, proven)| *proven);
+            if !proven && spellings.len() > 1 && by_class.len() > 1 {
                 open += 1;
                 continue;
             }
@@ -1036,6 +1120,7 @@ fn read_bodies<'a>(
         })
         .collect();
     let mut shapes: BTreeMap<&str, Shape<Fact>> = BTreeMap::new();
+    let mut paths: Vec<Vec<Option<String>>> = Vec::new();
     for (id, function) in functions {
         let source = function.body.map(spaced).unwrap_or_default();
         let Some(syntax) =
@@ -1063,6 +1148,13 @@ fn read_bodies<'a>(
         };
         let on_worker = entry == Some(*id);
         let shape = read(item, &source, on_worker, |call| reader.read(&call));
+        paths.push(
+            shape
+                .sites
+                .iter()
+                .map(|site| reader.full_path(&site.written))
+                .collect(),
+        );
         shapes.insert(id, shape);
     }
     let classes: Vec<Vec<Class>> = shapes
@@ -1088,7 +1180,15 @@ fn read_bodies<'a>(
     shapes
         .into_iter()
         .zip(classes)
-        .map(|((id, shape), classes)| (id, Read { shape, classes }))
+        .zip(paths)
+        .map(|(((id, shape), classes), paths)| {
+            let read = Read {
+                shape,
+                paths,
+                classes,
+            };
+            (id, read)
+        })
         .collect()
 }
 

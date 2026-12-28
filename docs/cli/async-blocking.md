@@ -60,7 +60,7 @@ replace with its async twin.
 | `block_on` | another future: `.block_on(..)`, `futures::executor::block_on`. Tokio panics here |
 | `sleep` | time: `std::thread::sleep`, `park` |
 | `process` | a child process: `output()`, `status()` or `wait()` on a `std` `Command` or its child |
-| `network` | a socket or a name lookup: `TcpStream::connect`, `to_socket_addrs()`, `reqwest::blocking`, the request functions of `ureq` |
+| `network` | a socket or a name lookup: `TcpStream::connect`, `to_socket_addrs()`, `reqwest::blocking`, `call()` or `send..()` on a request that `ureq::get`, `post`, ... built |
 | `fs_write` | a change to the file system: `std::fs::write`, `create_dir_all`, `OpenOptions..open` |
 | `fs_read` | a read from it: `std::fs::read`, `metadata`, `File::open` |
 
@@ -90,14 +90,15 @@ to `block_on` on a thread that may block.
 An API is known by its full path or through the file's imports, as in
 [`eg query effects`](effects.md). A name that no import explains, or that the
 function may shadow, is counted in `unproven_call_count`. `Command::new`,
-`OpenOptions::new` and `DirBuilder::new` do nothing by themselves. The row is
-the call that waits or opens, on the same chain, on a variable, on a parameter
+`OpenOptions::new`, `DirBuilder::new` and `ureq::get` do nothing by themselves.
+The row is the call that waits, opens or sends, on the same chain, on a variable, on a parameter
 of that type or on what a function of the repository returns.
 
 The graph keeps one edge per callee, not per call. When a function writes calls
 of one name in several ways (`a.save()` and `b.save()`) on different threads, the
 graph does not say which of them the edge is. That is counted in
-`unproven_call_count` too, never guessed.
+`unproven_call_count` too, never guessed. Calls whose full path or import proves
+that they are the callee are placed one by one.
 
 ### Checked against public crates
 

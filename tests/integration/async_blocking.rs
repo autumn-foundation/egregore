@@ -427,6 +427,84 @@ fn an_edge_that_fits_calls_on_two_threads_is_not_guessed() {
     );
 }
 
+/// An imported name, a method or a re-export next to a path that spells the
+/// callee out is still a call.
+#[test]
+fn a_call_beside_a_spelled_out_one_is_not_dropped() {
+    let source = |body: &str| {
+        format!(
+            "use crate::store::load;\nuse crate::prelude::load as again;\n\
+             pub mod prelude {{ pub use crate::store::load; }}\n\
+             pub struct A;\n\
+             impl A {{ pub fn save(&self) {{ std::fs::write(\"a\", \"\").unwrap(); }} }}\n\
+             pub mod store {{ pub fn load() {{ std::fs::read(\"a\").unwrap(); }} }}\n\
+             pub async fn f(a: &A, b: A) {{ {body} }}\n"
+        )
+    };
+    // Both are the callee, so each thread is known.
+    let report = answer_of(&source(
+        "load(); tokio::task::spawn_blocking(|| crate::store::load());",
+    ))
+    .expect("the imported call blocks the worker");
+    assert_eq!(
+        lines(&report),
+        ["f: async_fn load -> load -> std::fs::read fs_read"]
+    );
+    assert_eq!(report.coverage.offloaded_call_count, 1);
+    // Whether the first is the callee is open.
+    for body in [
+        "crate::prelude::load(); tokio::task::spawn_blocking(|| crate::store::load());",
+        "a.save(); tokio::task::spawn_blocking(move || crate::A::save(&b));",
+        "let load = pick(); load(); tokio::task::spawn_blocking(|| crate::store::load());",
+    ] {
+        let Err(AsyncBlockingError::NoBlockingCalls { coverage, .. }) = answer_of(&source(body))
+        else {
+            panic!("{body}");
+        };
+        assert_eq!(
+            (coverage.offloaded_call_count, coverage.unproven_call_count),
+            (0, 1),
+            "{body}"
+        );
+    }
+    // A path that is another function of the repository is not this one.
+    let report = answer_of(
+        "pub mod a { pub fn load() {} }\n\
+         pub mod b { pub fn load() { std::fs::read(\"a\").unwrap(); } }\n\
+         pub async fn f() { crate::b::load(); spawn_blocking(|| crate::a::load()); }\n",
+    )
+    .expect("answer");
+    assert_eq!(
+        lines(&report),
+        ["f: async_fn crate::b::load -> load -> std::fs::read fs_read"]
+    );
+    assert_eq!(report.coverage.unproven_call_count, 0);
+}
+
+/// `ureq::get` only builds the request.
+#[test]
+fn a_request_blocks_where_it_is_sent() {
+    for (body, api) in [
+        ("ureq::get(p).set(\"a\", \"b\").call();", "call"),
+        (
+            "let r = ureq::post(p); r.send_string(\"a\");",
+            "send_string",
+        ),
+    ] {
+        assert_eq!(
+            body_rows(body),
+            [format!("async_fn .{api} -> ureq::Request::{api} network")],
+            "{body}"
+        );
+    }
+    for body in [
+        "let r = ureq::get(p); spawn_blocking(move || r.call());",
+        "let _r = ureq::get(p);",
+    ] {
+        assert_eq!(body_rows(body), Vec::<String>::new(), "{body}");
+    }
+}
+
 /// Another thing of the same name does not make an edge doubtful.
 #[test]
 fn a_call_that_cannot_be_the_callee_says_nothing_about_its_thread() {
