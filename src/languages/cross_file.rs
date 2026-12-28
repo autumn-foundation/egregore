@@ -6176,13 +6176,15 @@ mod tests {
                     impl_target("t8", "Twice", &[], "struct"),
                     // Names that only end in the same letters.
                     impl_target("t9", "a::MyStore", &["a"], "struct"),
+                    impl_target("t10", "a::Pair", &["a"], "enum"),
+                    impl_target("t11", "b::Pair", &["b"], "struct"),
                 ],
                 ..FileFacts::default()
             },
         );
         let index = ImplTargetIndex::build(&facts_by_file);
         let names = [
-            "Store", "Only", "Limit", "Twice", "MyStore", "Missing", "", "a::Store",
+            "Store", "Pair", "Only", "Limit", "Twice", "MyStore", "Missing", "", "a::Store",
         ];
         for crate_root in ["lib", "bin/tool", "elsewhere"] {
             for name in names {
@@ -6201,6 +6203,7 @@ mod tests {
             }
         }
         assert!(index.bare_simple_name_is_ambiguous("lib", "Store"));
+        assert!(index.bare_simple_name_is_ambiguous("lib", "Pair"));
         assert!(!index.bare_simple_name_is_ambiguous("lib", "Only"));
         assert!(!index.bare_simple_name_is_ambiguous("lib", "Limit"));
     }
