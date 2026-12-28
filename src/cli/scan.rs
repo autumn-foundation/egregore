@@ -112,11 +112,20 @@ fn exit_with_diagnostic(code: &'static str, message: &str) -> ! {
     std::process::exit(2);
 }
 
+/// The frontier that a `scan-history` resume goes on from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResumeFrom<'a> {
+    /// A full replay (`--resume-from`).
+    History(&'a Path),
+    /// A full replay or a `--max-commits` window (`--extend-window`).
+    HistoryOrWindow(&'a Path),
+}
+
 pub(crate) fn scan_history(
     repo_path: &Path,
     out: &Path,
     args: &ResolvedScanArgs,
-    resume_from: Option<&Path>,
+    resume_from: Option<ResumeFrom<'_>>,
 ) -> Result<()> {
     let _scope_note = note_scan_scope();
 
@@ -213,8 +222,8 @@ pub(crate) fn scan_history(
     //
     // Issue #224: `--resume-from` replays only the commits that landed after
     // the frontier's tip and merges them with the frontier's records.
-    if let Some(frontier_path) = resume_from {
-        return scan_history_resumed(repo_path, out, args, frontier_path);
+    if let Some(frontier) = resume_from {
+        return scan_history_resumed(repo_path, out, args, frontier);
     }
 
     // Issue #519: stream the replay commit by commit to disk and merge sorted
@@ -268,22 +277,36 @@ fn scan_history_resumed(
     repo_path: &Path,
     out: &Path,
     args: &ResolvedScanArgs,
-    frontier_path: &Path,
+    frontier: ResumeFrom<'_>,
 ) -> Result<()> {
+    let (ResumeFrom::History(frontier_path) | ResumeFrom::HistoryOrWindow(frontier_path)) =
+        frontier;
     let walk = crate::history::HistoryWalk::from_first_parent(args.first_parent);
     // Issue #651: stream the frontier, so the resume holds a few fields
     // per frontier record instead of every record. It writes the bytes of
     // the in-memory resume below, which takes over only for a frontier the
     // stream cannot resume exactly.
-    match crate::history::write_resumed_history_jsonl(
-        repo_path,
-        args.repo_id_override.as_deref(),
-        frontier_path,
-        walk,
-        args.raw_literals,
-        out,
-        crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
-    ) {
+    let resumed = if matches!(frontier, ResumeFrom::HistoryOrWindow(_)) {
+        crate::history::write_extended_window_jsonl(
+            repo_path,
+            args.repo_id_override.as_deref(),
+            frontier_path,
+            args.raw_literals,
+            out,
+            crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
+        )
+    } else {
+        crate::history::write_resumed_history_jsonl(
+            repo_path,
+            args.repo_id_override.as_deref(),
+            frontier_path,
+            walk,
+            args.raw_literals,
+            out,
+            crate::jsonl_sort::DEFAULT_RUN_BUDGET_BYTES,
+        )
+    };
+    match resumed {
         Ok(crate::history::StreamedResume::Resumed { processed, skipped }) => {
             if processed > 0 {
                 auto_build_sidecar_index_unless(out, args.no_index);

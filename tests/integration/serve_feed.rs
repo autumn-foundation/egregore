@@ -364,6 +364,96 @@ fn a_long_history_replays_only_its_newest_commits() {
     }
 }
 
+/// The count, the oldest and the newest commit of the one window that the
+/// frontier of `acme/widget` names.
+fn fed_window(index: &Index) -> (u64, String, String) {
+    let windows: Vec<Value> = feed_frontier(index)
+        .into_iter()
+        .filter(|record| record["kind"] == "HistoryReplayWindow")
+        .collect();
+    let [window] = windows.as_slice() else {
+        panic!("one window, not {windows:?}");
+    };
+    let payload = &window["history_replay_window"];
+    let sha = |name: &str| payload[name].as_str().expect("a commit").to_owned();
+    (
+        payload["selected_commit_count"].as_u64().expect("a count"),
+        sha("oldest_commit_sha"),
+        sha("newest_commit_sha"),
+    )
+}
+
+/// A window that slides writes the whole tree again at its new first commit.
+/// Each push of littleguy sent 290,000 of its 815,000 records again.
+#[test]
+fn a_bounded_history_goes_on_from_its_last_run() {
+    let index = start();
+    for name in ["b", "c", "d"] {
+        commit(
+            &index.repo,
+            &format!("src/{name}.rs"),
+            &format!("pub fn {name}_probe() {{}}\n"),
+            name,
+        );
+    }
+    let bounded = |max_commits: u32| {
+        let run = feed_body_and_wait(
+            &index,
+            &json!({ "repo": "acme/widget", "remote": remote(&index), "max_commits": max_commits }),
+        );
+        assert_eq!(run["state"], "done", "{run}");
+        run
+    };
+    bounded(2);
+    let (count, oldest, _) = fed_window(&index);
+    assert_eq!((count, oldest), (2, rev_parse(&index.repo, "HEAD~1")));
+
+    // A new commit is added to the window. The oldest commit stays.
+    let kept = rev_parse(&index.repo, "HEAD~1");
+    commit(&index.repo, "src/e.rs", "pub fn e_probe() {}\n", "e");
+    bounded(2);
+    assert_eq!(
+        fed_window(&index),
+        (3, kept, rev_parse(&index.repo, "HEAD"))
+    );
+    assert_eq!(symbol_context(&index, "e::e_probe")["ok"], true);
+    assert_eq!(bounded(2)["records_sent"], 0);
+
+    // More new commits than the bound: the newest ones only.
+    for name in ["f", "g", "h"] {
+        commit(
+            &index.repo,
+            &format!("src/{name}.rs"),
+            &format!("pub fn {name}_probe() {{}}\n"),
+            name,
+        );
+    }
+    bounded(2);
+    assert_eq!(fed_window(&index).0, 2);
+
+    // A wider bound asks for older commits, so it replays them.
+    bounded(4);
+    assert_eq!(
+        fed_window(&index),
+        (
+            4,
+            rev_parse(&index.repo, "HEAD~3"),
+            rev_parse(&index.repo, "HEAD")
+        )
+    );
+
+    // Without a bound, the whole history comes.
+    let whole = feed_and_wait(&index);
+    assert_eq!(whole["state"], "done", "{whole}");
+    assert!(whole.get("history_window").is_none(), "{whole}");
+    assert!(
+        feed_frontier(&index)
+            .iter()
+            .any(|record| record["kind"] == "HistoryReplayTip"),
+        "a full history ends at a tip"
+    );
+}
+
 /// The clone of `acme/widget` that the feed keeps.
 fn feed_clone(index: &Index) -> std::path::PathBuf {
     let mut feeds = index.data_dir.as_os_str().to_owned();
