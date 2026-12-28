@@ -411,14 +411,13 @@ impl<'v, 's> Radius<'v, 's> {
             }
             for set in near {
                 let choices = store.degree(set.other, Way::Out, EdgeLabel::Candidate);
-                let others = match sets.get(&set.other) {
-                    Some(others) => Rc::clone(others),
-                    None => {
-                        let others = store.arrows(set.other, way, from_set)?;
-                        let others: Rc<[_]> = others.into_iter().map(|arrow| arrow.other).collect();
-                        sets.insert(set.other, Rc::clone(&others));
-                        others
-                    }
+                let others = if let Some(others) = sets.get(&set.other) {
+                    Rc::clone(others)
+                } else {
+                    let others = store.arrows(set.other, way, from_set)?;
+                    let others: Rc<[_]> = others.into_iter().map(|arrow| arrow.other).collect();
+                    sets.insert(set.other, Rc::clone(&others));
+                    others
                 };
                 for &other in others.iter() {
                     guess(other, Some(choices));
@@ -538,16 +537,16 @@ impl<'v, 's> Radius<'v, 's> {
             if label == EdgeLabel::Calls {
                 row["resolution"] = json!(if sites.is_some() { "resolved" } else { BY_TEXT });
             }
-            if let Some(sites) = sites {
-                if let Some(start) = view.span(source)? {
-                    let mut lines: Vec<u64> = unpack_sites(start, sites)?
-                        .iter()
-                        .map(|site| site.start_line)
-                        .collect();
-                    lines.dedup();
-                    lines.truncate(MOST_LINES);
-                    row["site_lines"] = json!(lines);
-                }
+            if let Some(sites) = sites
+                && let Some(start) = view.span(source)?
+            {
+                let mut lines: Vec<u64> = unpack_sites(start, sites)?
+                    .iter()
+                    .map(|site| site.start_line)
+                    .collect();
+                lines.dedup();
+                lines.truncate(MOST_LINES);
+                row["site_lines"] = json!(lines);
             }
             if label == EdgeLabel::Constructs {
                 row["e0063_risk"] = json!(stored.flag("exhaustive").unwrap_or(true));

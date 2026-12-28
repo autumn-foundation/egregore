@@ -110,8 +110,8 @@ pub fn target(
 /// nothing else has the name.
 pub fn named(view: &View<'_>, name: &str) -> Result<Vec<Entry>, ToolError> {
     let with = [("name", Value::from(name))];
-    let mut found = questions::NAMED.ask(view.store, &with)?;
-    let (modules, others): (Vec<_>, Vec<_>) = found.drain(..).partition(is_module);
+    let found = questions::NAMED.ask(view.store, &with)?;
+    let (modules, others): (Vec<_>, Vec<_>) = found.into_iter().partition(is_module);
     Ok(if others.is_empty() { modules } else { others })
 }
 

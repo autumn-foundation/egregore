@@ -144,7 +144,7 @@ pub fn store_parity_args() -> Vec<String> {
 
 /// The memory and the time of the answers of the new tools on this repository.
 pub fn store_tools_args() -> Vec<String> {
-    example_args("egregore-tools", "budget", &[])
+    example_args("egregore-tools", "tools_budget", &[])
 }
 
 fn example_args(package: &str, example: &str, extra: &[&str]) -> Vec<String> {

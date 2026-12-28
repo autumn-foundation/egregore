@@ -28,7 +28,7 @@ const MOST_CHARACTERS: usize = 200_000;
 /// when another one needs its place.
 const MOST_OPEN: usize = 8;
 /// An open query ends after this time. The database stops it then too.
-const MOST_AGE: Duration = Duration::from_secs(300);
+const MOST_AGE: Duration = Duration::from_mins(5);
 
 /// A question that an agent wrote.
 #[derive(Debug, Clone, Copy, Default)]

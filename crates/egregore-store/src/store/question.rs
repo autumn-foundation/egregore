@@ -65,7 +65,6 @@ pub enum Cell {
 impl From<&PropertyValue> for Cell {
     fn from(value: &PropertyValue) -> Self {
         match value {
-            PropertyValue::Null => Self::Nothing,
             PropertyValue::Bool(flag) => Self::Flag(*flag),
             PropertyValue::Int(number) => Self::Integer(*number),
             PropertyValue::Float(number) => Self::Number(*number),
@@ -73,7 +72,9 @@ impl From<&PropertyValue> for Cell {
             PropertyValue::Bytes(bytes) => Self::Packed(bytes.len()),
             PropertyValue::Array(values) => Self::List(values.iter().map(Self::from).collect()),
             // The store has no vectors.
-            PropertyValue::Vector(_) | PropertyValue::SparseVector(_) => Self::Nothing,
+            PropertyValue::Null | PropertyValue::Vector(_) | PropertyValue::SparseVector(_) => {
+                Self::Nothing
+            }
         }
     }
 }

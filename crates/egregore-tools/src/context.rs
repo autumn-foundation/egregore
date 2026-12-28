@@ -25,20 +25,18 @@ pub fn symbol_context(
 ) -> Result<Value, ToolError> {
     let name = name.trim();
     let candidate = candidate.map(str::trim).filter(|text| !text.is_empty());
-    if let (true, None) = (name.is_empty(), candidate) {
+    if name.is_empty() && candidate.is_none() {
         let about = json!({ "field": "symbol_name" });
         let message = "symbol_name is required and must be non-empty";
         return Ok(row::error("missing_argument", Some(message), about));
     }
     let view = View::new(store)?;
     if let Some(candidate) = candidate {
-        return match picked(&view, candidate)? {
-            Some(symbol) => context(&view, &symbol),
-            None => {
-                let about = json!({ "candidate": row::clean(candidate) });
-                Ok(row::error("no_match", None, about))
-            }
+        let Some(symbol) = picked(&view, candidate)? else {
+            let about = json!({ "candidate": row::clean(candidate) });
+            return Ok(row::error("no_match", None, about));
         };
+        return context(&view, &symbol);
     }
     let found = handle::named(&view, name)?;
     let live: Vec<&Entry> = found.iter().filter(|symbol| symbol.live).collect();

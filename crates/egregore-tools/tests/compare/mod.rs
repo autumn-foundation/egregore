@@ -128,7 +128,7 @@ impl Old {
                     id,
                     repo_relative_path: Some(path),
                     ..
-                } if path.ends_with(".rs") => Some(id.as_str()),
+                } if path.rsplit_once('.').is_some_and(|(_, end)| end == "rs") => Some(id.as_str()),
                 _ => None,
             })
             .collect();
@@ -291,10 +291,9 @@ impl Old {
                 let old: BTreeSet<&String> = self
                     .guessed
                     .iter()
-                    .filter_map(|(from, to)| match inbound {
-                        true => (*to == anchor).then_some(from),
-                        false => (*from == anchor).then_some(to),
-                    })
+                    .map(|(from, to)| if inbound { (to, from) } else { (from, to) })
+                    .filter(|(asked, _)| **asked == anchor)
+                    .map(|(_, other)| other)
                     .filter(|other| **other != anchor)
                     .collect();
                 let total = new["counts"][name].as_u64().unwrap_or_default();
