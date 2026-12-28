@@ -1,10 +1,13 @@
 //! The store: one directory, one `AletheiaDB` database, one write function.
 
 mod plan;
+pub mod question;
+pub mod read;
 
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use aletheiadb::config::durable_config_for_data_dir;
@@ -27,6 +30,9 @@ const LAYOUT: &str = "layout 1";
 /// The most writes that `AletheiaDB` takes in one transaction. It has no
 /// setting for it.
 const MOST_WRITES: usize = 50_000;
+
+/// The most memory, in bytes, that the engine takes for the rows of one query.
+const MOST_QUERY_MEMORY: usize = 256 * 1024 * 1024;
 
 /// One version of a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +109,8 @@ pub struct Store {
     /// A write looks up what is there and then writes. No other write comes in
     /// between.
     writer: Mutex<()>,
+    /// Goes up before and after each write.
+    changes: AtomicU64,
 }
 
 impl fmt::Debug for Store {
@@ -125,6 +133,10 @@ impl Store {
         // A read of a past moment stops at this many nodes and gives no error.
         // The default is 50,000.
         config.historical.max_schema_as_of_entities = usize::MAX;
+        // The clock of a query runs also while nobody reads its rows. A cursor
+        // that an agent reads page by page needs more than the default of 30 s.
+        config.query_limits.default_timeout_ms = config.query_limits.max_timeout_ms;
+        config.query_limits.default_max_memory_bytes = MOST_QUERY_MEMORY;
         let db = AletheiaDB::with_unified_config(config)?;
         // Backups and replicas do not carry index definitions, so each start
         // asks for all of them. That does nothing when they are there.
@@ -142,6 +154,7 @@ impl Store {
         Ok(Self {
             db,
             writer: Mutex::new(()),
+            changes: AtomicU64::new(0),
         })
     }
 
@@ -164,9 +177,21 @@ impl Store {
             });
         }
         if writes > 0 {
-            self.db.write(|tx| plan.write(tx))?;
+            // Both, because a reader can look while the write goes on.
+            self.changes.fetch_add(1, Ordering::SeqCst);
+            let written = self.db.write(|tx| plan.write(tx));
+            self.changes.fetch_add(1, Ordering::SeqCst);
+            written?;
         }
         Ok(plan.receipt)
+    }
+
+    /// A number that is another one after each write. An open query can miss a
+    /// write that comes while it is read. Its reader compares this number from
+    /// before the query with the one after the last row.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
     }
 
     /// What [`Store::apply`] would do with `batch` now. It writes nothing.

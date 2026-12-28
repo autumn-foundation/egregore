@@ -218,11 +218,13 @@ impl VectorIndex {
 }
 
 /// The static model of [`MODEL_NAME`].
+#[cfg(feature = "embeddings")]
 pub struct CodeModel {
     model: crate::embeddings::embed_anything::embeddings::local::model2vec::Model2VecEmbedder,
     identity: EmbeddingModel,
 }
 
+#[cfg(feature = "embeddings")]
 impl CodeModel {
     /// Loads the model from the local Hugging Face cache, or downloads its
     /// three files (18 MB) there the first time. A cached model loads with no
@@ -254,6 +256,7 @@ impl CodeModel {
 }
 
 /// The BLAKE3 hash of the cached weights, or `unknown`.
+#[cfg(feature = "embeddings")]
 fn weights_hash() -> String {
     crate::reembed::cached_hub_revision(MODEL_NAME)
         .map(|revision| {
@@ -270,6 +273,7 @@ fn weights_hash() -> String {
         )
 }
 
+#[cfg(feature = "embeddings")]
 impl Embed for CodeModel {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
         // One text at a time: a batch takes every core, and this work runs

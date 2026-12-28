@@ -143,6 +143,13 @@ pub fn import_match_name(symbol_name: &str) -> &str {
     last_path_segment(symbol_name)
 }
 
+/// The names that the import path `import_name` brings in, by the rule the
+/// import leads use: `a::{X, Y as Z}` gives `X` and `Y`, and a glob nothing.
+#[must_use]
+pub fn import_names(import_name: &str) -> Vec<&str> {
+    imported_symbol_names(import_name)
+}
+
 /// Whether the import path `import_name` names any of `wanted` (each an
 /// [`import_match_name`]), by the rule the import leads use.
 #[must_use]

@@ -19,7 +19,7 @@
 //!
 //! # Field-Stability Tiers
 //!
-//! See `docs/adr/codex-field-stability-tiers.md` for the authoritative table.
+//! See `docs/adr/0005-codex-field-stability-tiers.md` for the authoritative table.
 //! Summary:
 //! - `required`: `type` on every event; `call_id` on function_call/output; `role`
 //!   on message; `name` on function_call. Importer returns an error if absent.
@@ -58,7 +58,7 @@
 //! A new Codex version that adds fields is non-breaking (best-effort tier absorbs
 //! them). A Codex version that renames or removes a `required` field requires a new
 //! importer version and a JSONL `schema_version` bump on all emitted records.
-//! See `docs/adr/codex-field-stability-tiers.md §Upgrade Contract`.
+//! See `docs/adr/0005-codex-field-stability-tiers.md`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -166,7 +166,7 @@ fn redact(value: &str, opts: &ImportOptions) -> String {
 
 /// An event line from a Codex session or rollout JSONL.
 ///
-/// Field-stability tiers are documented in `docs/adr/codex-field-stability-tiers.md`.
+/// Field-stability tiers are documented in `docs/adr/0005-codex-field-stability-tiers.md`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum CodexEvent {
