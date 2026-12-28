@@ -86,6 +86,9 @@ not have, the oldest first.
   has the time that Git gives. A commit from the future is true from now.
 - A call that stops half way goes on after its last commit. After a push that
   replaced commits, it goes on after the last one that is still there.
+- The first call of a process that has commits to write first reads the commit in
+  `Repo.head` again, so a new extractor corrects it. When Git no longer has that
+  commit, this step does not run.
 - A limit on the number of commits is for the first call. A later one leaves no gap.
 - A store that was scanned before it knew a commit takes only the newest one. A
   write is never true before an earlier write.

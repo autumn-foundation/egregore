@@ -766,6 +766,42 @@ mod history {
     }
 
     #[test]
+    fn a_new_extractor_changes_no_code_with_the_next_commit() {
+        let demo = Demo::new();
+        demo.git(100, &["init", "-q", "-b", "trunk"]);
+        demo.commit(100, "one");
+        let store = demo.open();
+        demo.extractor(&store)
+            .replay(demo.dir.path(), None, all)
+            .unwrap();
+        // An older extractor that reads the same commit with a wrong doc.
+        let mut old = demo.extractor(&store);
+        let wrong = USE.replace("pub fn describe", "/// Wrong.\npub fn describe");
+        old.read("src/greet.rs", Some(wrong.as_bytes())).unwrap();
+        let commit = commits(&store).remove(0);
+        let Value::Text(sha) = &commit["sha"] else {
+            panic!("{commit:?}");
+        };
+        let snapshot = Snapshot {
+            commit: Some(sha.clone()),
+            ..Snapshot::default()
+        };
+        old.write(&snapshot, at(100)).unwrap();
+        let describe = named(&store, NodeLabel::Symbol, "greet::describe");
+        assert!(live(&store, &describe).unwrap().contains_key("doc"));
+
+        demo.put("README.md", "hello\n");
+        demo.commit(200, "two");
+        let mut extractor = demo.extractor(&store);
+        let done = extractor.replay(demo.dir.path(), None, all).unwrap();
+        assert_eq!((done.written, done.left), (1, 0));
+        demo.matches_a_scan(&extractor);
+        let history = store.history(&describe).unwrap().into_iter();
+        let times: Vec<_> = history.filter_map(Found::live).map(|v| v.since).collect();
+        assert_eq!(times, [at(100)]);
+    }
+
+    #[test]
     fn a_push_that_replaces_commits_is_followed() {
         let demo = Demo::with_history();
         let store = demo.open();

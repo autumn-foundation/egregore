@@ -321,9 +321,12 @@ impl<'a> Write<'a> {
 
 /// Whether two states of the `Repo` node have the code of one commit.
 fn same_commit(before: &Properties, after: &Properties) -> bool {
-    let clean = |repo: &Properties| repo.get("dirty") == Some(&Value::from(false));
     let head = after.get("head");
-    head.is_some() && before.get("head") == head && clean(before) && clean(after)
+    head.is_some() && before.get("head") == head && is_clean(before) && is_clean(after)
+}
+
+fn is_clean(repo: &Properties) -> bool {
+    repo.get("dirty") == Some(&Value::from(false))
 }
 
 /// The node of the scan of a repository at a time.
@@ -331,6 +334,41 @@ fn ingest_node(repository: &Repository, micros: i64) -> NodeRef {
     let parts = [repository.node().key, micros.to_string()];
     let parts = parts.each_ref().map(String::as_str);
     NodeRef::new(NodeLabel::Ingest, key::of_parts(NodeLabel::Ingest, &parts))
+}
+
+/// What the last write of a repository left behind.
+#[derive(Debug)]
+pub struct LastWrite {
+    /// The commit whose code it wrote.
+    pub head: Option<String>,
+    /// Whether the code was that of the commit.
+    pub clean: bool,
+    /// Whether it came to its end.
+    pub whole: bool,
+}
+
+/// The last write of a repository, or `None` when the store has nothing of it.
+pub fn last_write(
+    store: &Store,
+    repository: &Repository,
+) -> Result<Option<LastWrite>, ExtractError> {
+    let Some(repo) = live(store, &repository.node())? else {
+        return Ok(None);
+    };
+    let head = match repo.get("head") {
+        Some(Value::Text(sha)) => Some(sha.clone()),
+        _ => None,
+    };
+    // A write that stopped half way has no such node.
+    let whole = match repo.get("ingested") {
+        Some(Value::Integer(micros)) => live(store, &ingest_node(repository, *micros))?.is_some(),
+        _ => false,
+    };
+    Ok(Some(LastWrite {
+        head,
+        clean: is_clean(&repo),
+        whole,
+    }))
 }
 
 fn live(store: &Store, node: &NodeRef) -> Result<Option<Properties>, StoreError> {

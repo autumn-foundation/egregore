@@ -15,7 +15,7 @@ use egregore_store::{Found, NodeLabel, NodeRef, Properties, ValidTime, Value};
 
 use crate::error::ExtractError;
 use crate::git::{self, Commit, Contents, Listing, Manifests};
-use crate::{Extractor, Report, Repository, Snapshot, key};
+use crate::{Extractor, Report, Repository, Snapshot, key, write};
 
 /// What a replay did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,9 +94,10 @@ impl Extractor<'_> {
             _ => Listing::new(),
         };
         let mut tree = CommittedTree::open(root)?;
+        self.correct(root, &mut tree)?;
         for commit in &commits {
             let files = git::listing(root, &commit.sha)?;
-            let snapshot = tree.read(self, commit, &files)?;
+            let snapshot = tree.read(self, &commit.sha, &files)?;
             let point = self.point(commit, &before, &files)?;
             let report = self.write_commit(&snapshot, point)?;
             before = files;
@@ -108,6 +109,27 @@ impl Extractor<'_> {
             }
         }
         Ok(replayed)
+    }
+
+    /// Reads the commit of the last write again, when this extractor has read
+    /// nothing yet. It can be a newer one than the one that wrote. Then what it
+    /// says otherwise is a correction, and no change of the next commit.
+    fn correct(&mut self, root: &Path, tree: &mut CommittedTree) -> Result<(), ExtractError> {
+        if !self.parsed.is_empty() || !self.unread.is_empty() {
+            return Ok(());
+        }
+        let last = write::last_write(self.store, &self.repository)?;
+        let last = last.filter(|last| last.clean && last.whole);
+        let Some(head) = last.and_then(|last| last.head) else {
+            return Ok(());
+        };
+        if git::has(root, &head) {
+            let files = git::listing(root, &head)?;
+            let snapshot = tree.read(self, &head, &files)?;
+            // A correction has its own time.
+            self.write(&snapshot, ValidTime::now())?;
+        }
+        Ok(())
     }
 
     /// The position after the newest commit that the store has. After a push
@@ -214,7 +236,7 @@ impl CommittedTree {
     fn read(
         &mut self,
         extractor: &mut Extractor<'_>,
-        commit: &Commit,
+        sha: &str,
         files: &Listing,
     ) -> Result<Snapshot, ExtractError> {
         if self.read.is_empty() {
@@ -257,7 +279,7 @@ impl CommittedTree {
         }
         self.read.clone_from(files);
         Ok(Snapshot {
-            commit: Some(commit.sha.clone()),
+            commit: Some(sha.to_owned()),
             dirty: false,
             manifests: self.snapshot.manifests.clone(),
             dependencies: self.snapshot.dependencies.clone(),
