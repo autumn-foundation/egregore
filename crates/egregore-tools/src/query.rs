@@ -1,8 +1,12 @@
 //! `query`: a question that an agent writes, in Cypher or AQL.
 //!
 //! The rows come a page at a time from an open query. The next page goes on
-//! where the last one ended, over the same state of the store. An open query
-//! takes memory, so few can be open, and each one ends after some minutes.
+//! where the last one ended. An open query takes memory, so few can be open, and
+//! each one ends after some minutes.
+//!
+//! A query is not pinned to one moment. No property index serves `AS OF`, so a
+//! pinned query reads all nodes of its label. An answer says instead whether the
+//! store changed since the query started.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -52,6 +56,8 @@ struct Open {
     /// A row that did not fit on the last page, or that proved that there is
     /// one more.
     next: Option<Row>,
+    /// [`Store::changes`] from before the query.
+    changes: u64,
     started: Instant,
     used: Instant,
 }
@@ -105,6 +111,7 @@ impl Cursors {
                 None => return Ok(gone(&cursor)),
             },
             (Some(text), None) => {
+                let changes = store.changes();
                 let started = match start(store, &text, asked) {
                     Ok(started) => started,
                     Err(answer) => return Ok(answer),
@@ -113,6 +120,7 @@ impl Cursors {
                 let open = Open {
                     rows: started,
                     next: None,
+                    changes,
                     started: now,
                     used: now,
                 };
@@ -160,6 +168,7 @@ impl Cursors {
             "ok": true,
             "rows": rows,
             "cursor": cursor,
+            "store_changed": store.changes() != open.changes,
             "disclaimer": "Rows are what the store holds, deleted nodes too: filter on \
                            `live = true`. A row is a lead, not proof.",
         });

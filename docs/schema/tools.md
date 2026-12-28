@@ -48,7 +48,7 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - `outside_names` lists what the code calls outside the repository.
 - `site_lines` has the lines of each call or use.
 - `tests` has proven paths first, and then tests that reach the code through one
-  guess, with `path_resolution: "ambiguous"`.
+  guess at any place on the path, with `path_resolution: "ambiguous"`.
 - A list has at most 200 rows. `counts` has the totals.
 - The sections `project`, `history` and `runtime` are empty, and there is no
   range of commits, until step 4 brings their data.
@@ -79,8 +79,11 @@ A new tool. An agent asks its own question in Cypher or AQL.
 | `limit` | Rows of a page: 100, at most 1,000 |
 
 - It only reads. Any clause that writes is the error `read_only`.
-- A cursor is an open query, so all pages show one state. It ends after its last
-  page, after 5 minutes, when 8 newer ones are open, or at a restart. Then the
+- A cursor is an open query. `store_changed` says that a write came since the
+  query started. The rows can then miss a part of that write, so ask again when
+  that matters. A query is not pinned to one moment, because no property index
+  serves `AS OF`.
+- A cursor ends after its last page, after 5 minutes, when 8 newer ones are open, or at a restart. Then the
   answer is `cursor_gone`, and the caller asks again.
 - A page has at most 200,000 characters.
 - Rows hold deleted nodes too. Ask for `live = true` to leave them out.

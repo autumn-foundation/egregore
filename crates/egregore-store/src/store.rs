@@ -7,6 +7,7 @@ pub mod read;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use aletheiadb::config::durable_config_for_data_dir;
@@ -108,6 +109,8 @@ pub struct Store {
     /// A write looks up what is there and then writes. No other write comes in
     /// between.
     writer: Mutex<()>,
+    /// Goes up before and after each write.
+    changes: AtomicU64,
 }
 
 impl fmt::Debug for Store {
@@ -151,6 +154,7 @@ impl Store {
         Ok(Self {
             db,
             writer: Mutex::new(()),
+            changes: AtomicU64::new(0),
         })
     }
 
@@ -173,9 +177,21 @@ impl Store {
             });
         }
         if writes > 0 {
-            self.db.write(|tx| plan.write(tx))?;
+            // Both, because a reader can look while the write goes on.
+            self.changes.fetch_add(1, Ordering::SeqCst);
+            let written = self.db.write(|tx| plan.write(tx));
+            self.changes.fetch_add(1, Ordering::SeqCst);
+            written?;
         }
         Ok(plan.receipt)
+    }
+
+    /// A number that is another one after each write. An open query can miss a
+    /// write that comes while it is read. Its reader compares this number from
+    /// before the query with the one after the last row.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
     }
 
     /// What [`Store::apply`] would do with `batch` now. It writes nothing.

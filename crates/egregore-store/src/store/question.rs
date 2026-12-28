@@ -82,8 +82,9 @@ impl From<&PropertyValue> for Cell {
 /// One row: its values with their names.
 pub type Row = Vec<(String, Cell)>;
 
-/// The rest of the rows of an open question. It keeps the state of the store
-/// that it reads, and a query ends at the time limit of the store.
+/// The rest of the rows of an open question. A write that comes while it is
+/// open can be in the rows or not: [`Store::changes`] tells whether there was
+/// one. A query ends at the time limit of the store.
 pub struct Rows(QueryResults);
 
 impl std::fmt::Debug for Rows {

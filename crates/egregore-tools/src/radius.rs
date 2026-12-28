@@ -113,15 +113,12 @@ impl Guess {
     }
 }
 
-/// The calls that no rule decides, between the seeds and other code.
-#[derive(Debug, Default)]
-struct Guesses {
-    /// The best one for each symbol at the other end. The rows show these.
-    best: BTreeMap<EntryId, Guess>,
-    /// Every one: the seed and the other end, which can be a seed too. One call
-    /// can mean several seeds, and a test of it then covers each of them.
-    pairs: BTreeMap<EntryId, BTreeSet<EntryId>>,
-}
+/// The symbols at the other end of the undecided calls of a symbol, and how
+/// many symbols each call can mean, as in [`Guess`].
+type Possible = Rc<[(EntryId, Option<usize>)]>;
+
+/// Nodes that several walks read.
+type Nodes = Rc<[EntryId]>;
 
 /// Rows of a group, cut, with the count of all of them.
 struct Rows {
@@ -173,7 +170,12 @@ struct Radius<'v, 's> {
     seeds: BTreeSet<EntryId>,
     /// The proven callers of a symbol. The walks to the tests of a file cross
     /// the same symbols many times.
-    callers: RefCell<HashMap<EntryId, Rc<[EntryId]>>>,
+    callers: RefCell<HashMap<EntryId, Nodes>>,
+    /// The possible callers of a symbol, for the same walks.
+    possible_callers: RefCell<HashMap<EntryId, Possible>>,
+    /// The symbols on the far side of a set of candidates. Many symbols of a
+    /// file are in one set or call it.
+    sets: RefCell<HashMap<(EntryId, Way), Nodes>>,
 }
 
 impl<'v, 's> Radius<'v, 's> {
@@ -191,6 +193,8 @@ impl<'v, 's> Radius<'v, 's> {
             anchor_ids,
             seeds,
             callers: RefCell::default(),
+            possible_callers: RefCell::default(),
+            sets: RefCell::default(),
         })
     }
 
@@ -218,26 +222,22 @@ impl<'v, 's> Radius<'v, 's> {
             code[group.name()] = json!(rows.rows);
         }
         let mut counts = json!({ "radius": radius.len(), "code": shown });
-        let mut guessed_callers = Guesses::default();
         for (name, way) in [
             ("possible_callers", Way::In),
             ("possible_callees", Way::Out),
         ] {
             let guesses = self.guesses(way)?;
-            let rows = self.guess_rows(&guesses.best, way)?;
+            let rows = self.guess_rows(&guesses, way)?;
             cut(name, &rows, 1);
             counts[name] = json!(rows.total);
             code[name] = json!(rows.rows);
-            if way == Way::In {
-                guessed_callers = guesses;
-            }
         }
         let outside = self.outside()?;
         cut("outside_names", &outside, 1);
         counts["outside_names"] = json!(outside.total);
         code["outside_names"] = json!(outside.rows);
 
-        let (covering, untested) = self.tests(&guessed_callers.pairs)?;
+        let (covering, untested) = self.tests()?;
         cut("covering_tests", &covering, BLAST_RADIUS_TEST_DEPTH);
         counts["tests"] = json!(covering.total);
         cut("untested_symbols", &untested, BLAST_RADIUS_TEST_DEPTH);
@@ -381,36 +381,14 @@ impl<'v, 's> Radius<'v, 's> {
         Ok(found.into_values().collect())
     }
 
-    /// The nodes at the other end of the calls that nothing decided. A proven
-    /// call of the same two symbols is not here.
-    fn guesses(&self, way: Way) -> Result<Guesses, ToolError> {
-        let store = self.view.store;
+    /// The best guess for each symbol at the other end of the calls of the
+    /// seeds that nothing decided.
+    fn guesses(&self, way: Way) -> Result<BTreeMap<EntryId, Guess>, ToolError> {
         let mut best: BTreeMap<EntryId, Guess> = BTreeMap::new();
-        let mut pairs: BTreeMap<EntryId, BTreeSet<EntryId>> = BTreeMap::new();
-        // Many symbols of a file are in one set or call it.
-        let mut sets: BTreeMap<EntryId, Rc<[EntryId]>> = BTreeMap::new();
-        let (to_set, from_set) = match way {
-            Way::In => (EdgeLabel::Candidate, EdgeLabel::MayCall),
-            Way::Out => (EdgeLabel::MayCall, EdgeLabel::Candidate),
-        };
         for &from in &self.seeds {
-            let near = store.arrows(from, way, to_set)?;
-            let mut proven = BTreeSet::new();
-            let mut by_text = Vec::new();
-            for arrow in store.arrows(from, way, EdgeLabel::Calls)? {
-                if self.is_call(from, &arrow)? {
-                    proven.insert(arrow.other);
-                } else {
-                    by_text.push(arrow.other);
-                }
-            }
-            let mut guess = |other: EntryId, choices: Option<usize>| {
-                if other == from || proven.contains(&other) {
-                    return;
-                }
-                pairs.entry(from).or_default().insert(other);
+            for &(other, choices) in self.possible(from, way)?.iter() {
                 if self.seeds.contains(&other) {
-                    return;
+                    continue;
                 }
                 let guess = Guess { from, choices };
                 best.entry(other)
@@ -420,26 +398,55 @@ impl<'v, 's> Radius<'v, 's> {
                         }
                     })
                     .or_insert(guess);
-            };
-            for other in by_text {
-                guess(other, None);
-            }
-            for set in near {
-                let choices = store.degree(set.other, Way::Out, EdgeLabel::Candidate);
-                let others = if let Some(others) = sets.get(&set.other) {
-                    Rc::clone(others)
-                } else {
-                    let others = store.arrows(set.other, way, from_set)?;
-                    let others: Rc<[_]> = others.into_iter().map(|arrow| arrow.other).collect();
-                    sets.insert(set.other, Rc::clone(&others));
-                    others
-                };
-                for &other in others.iter() {
-                    guess(other, Some(choices));
-                }
             }
         }
-        Ok(Guesses { best, pairs })
+        Ok(best)
+    }
+
+    /// The symbols at the other end of the calls of `from` that nothing
+    /// decided. A proven call of the same two symbols is not here.
+    fn possible(&self, from: EntryId, way: Way) -> Result<Possible, ToolError> {
+        let store = self.view.store;
+        let (to_set, from_set) = match way {
+            Way::In => (EdgeLabel::Candidate, EdgeLabel::MayCall),
+            Way::Out => (EdgeLabel::MayCall, EdgeLabel::Candidate),
+        };
+        let mut proven = BTreeSet::from([from]);
+        let mut found = Vec::new();
+        for arrow in store.arrows(from, way, EdgeLabel::Calls)? {
+            if self.is_call(from, &arrow)? {
+                proven.insert(arrow.other);
+            } else {
+                found.push((arrow.other, None));
+            }
+        }
+        for set in store.arrows(from, way, to_set)? {
+            let choices = store.degree(set.other, Way::Out, EdgeLabel::Candidate);
+            let key = (set.other, way);
+            let known = self.sets.borrow().get(&key).map(Rc::clone);
+            let others = if let Some(others) = known {
+                others
+            } else {
+                let others = store.arrows(set.other, way, from_set)?;
+                let others: Rc<[_]> = others.into_iter().map(|arrow| arrow.other).collect();
+                self.sets.borrow_mut().insert(key, Rc::clone(&others));
+                others
+            };
+            found.extend(others.iter().map(|&other| (other, Some(choices))));
+        }
+        found.retain(|(other, _)| !proven.contains(other));
+        Ok(found.into())
+    }
+
+    fn possible_callers(&self, of: EntryId) -> Result<Possible, ToolError> {
+        if let Some(known) = self.possible_callers.borrow().get(&of) {
+            return Ok(Rc::clone(known));
+        }
+        let found = self.possible(of, Way::In)?;
+        self.possible_callers
+            .borrow_mut()
+            .insert(of, Rc::clone(&found));
+        Ok(found)
     }
 
     /// The names with no definition in the repository that the seeds use.
@@ -597,24 +604,49 @@ impl<'v, 's> Radius<'v, 's> {
         Ok(found)
     }
 
-    /// The nodes that reach `start` through proven calls, with their distance.
-    /// `start` is at the distance `hop`.
-    fn reach(&self, start: &[EntryId], hop: usize) -> Result<BTreeMap<EntryId, usize>, ToolError> {
-        let mut found: BTreeMap<EntryId, usize> = start.iter().map(|id| (*id, hop)).collect();
-        let mut open = start.to_vec();
-        for hop in hop + 1..=BLAST_RADIUS_TEST_DEPTH {
+    /// The nodes that reach a start through proven calls, with their distance.
+    /// Each start has the distance that it begins with.
+    fn reach(
+        &self,
+        starts: &BTreeMap<EntryId, usize>,
+    ) -> Result<BTreeMap<EntryId, usize>, ToolError> {
+        let mut found: BTreeMap<EntryId, usize> = BTreeMap::new();
+        let mut open: Vec<EntryId> = Vec::new();
+        for hop in 0..=BLAST_RADIUS_TEST_DEPTH {
+            let new = starts.iter().filter(|(_, at)| **at == hop);
+            open.extend(new.map(|(id, _)| *id));
             let mut next = Vec::new();
             for at in open {
-                for &caller in self.callers(at)?.iter() {
-                    if let std::collections::btree_map::Entry::Vacant(new) = found.entry(caller) {
-                        new.insert(hop);
-                        next.push(caller);
-                    }
+                if found.contains_key(&at) {
+                    continue;
+                }
+                found.insert(at, hop);
+                if hop < BLAST_RADIUS_TEST_DEPTH {
+                    next.extend(self.callers(at)?.iter().copied());
                 }
             }
             open = next;
         }
         Ok(found)
+    }
+
+    /// The nodes that reach the starts of `proven` with one guess, which can be
+    /// at any place on the way.
+    fn reach_by_guess(
+        &self,
+        proven: &BTreeMap<EntryId, usize>,
+    ) -> Result<BTreeMap<EntryId, usize>, ToolError> {
+        let mut starts: BTreeMap<EntryId, usize> = BTreeMap::new();
+        for (&at, &hop) in proven {
+            if hop == BLAST_RADIUS_TEST_DEPTH {
+                continue;
+            }
+            for &(caller, _) in self.possible_callers(at)?.iter() {
+                let nearest = starts.entry(caller).or_insert(hop + 1);
+                *nearest = (*nearest).min(hop + 1);
+            }
+        }
+        self.reach(&starts)
     }
 
     fn is_test(&self, id: EntryId) -> Result<bool, ToolError> {
@@ -624,10 +656,7 @@ impl<'v, 's> Radius<'v, 's> {
     /// The tests that reach each changed symbol, and the symbols that none
     /// reaches. A test that needs one guess is there too, marked, because a
     /// symbol with only such tests is not untested.
-    fn tests(
-        &self,
-        guessed: &BTreeMap<EntryId, BTreeSet<EntryId>>,
-    ) -> Result<(Rows, Rows), ToolError> {
+    fn tests(&self) -> Result<(Rows, Rows), ToolError> {
         // Proven first, then the nearest.
         let mut found = Vec::new();
         let mut reached: BTreeSet<EntryId> = BTreeSet::new();
@@ -639,21 +668,16 @@ impl<'v, 's> Radius<'v, 's> {
             }
         }
         for symbol in &symbols {
-            for (id, hop) in self.reach(&[symbol.id()], 0)? {
+            let symbol = symbol.id();
+            let proven = self.reach(&BTreeMap::from([(symbol, 0)]))?;
+            let guessed = self.reach_by_guess(&proven)?;
+            let guessed = guessed.iter().filter(|(id, _)| !proven.contains_key(id));
+            let ways = proven.iter().map(|way| (false, way));
+            for (guess, (&id, &hop)) in ways.chain(guessed.map(|way| (true, way))) {
                 if hop > 0 && self.is_test(id)? {
-                    reached.insert(symbol.id());
-                    let test = self.view.entry(id)?;
-                    found.push((false, hop, place_of(&test), symbol.id(), id));
-                }
-            }
-        }
-        let proven: BTreeSet<(EntryId, EntryId)> = found.iter().map(|row| (row.3, row.4)).collect();
-        for (&symbol, callers) in guessed {
-            let callers: Vec<EntryId> = callers.iter().copied().collect();
-            for (id, hop) in self.reach(&callers, 1)? {
-                if self.is_test(id)? && !proven.contains(&(symbol, id)) {
                     reached.insert(symbol);
-                    found.push((true, hop, place_of(&*self.view.entry(id)?), symbol, id));
+                    let test = place_of(&*self.view.entry(id)?);
+                    found.push((guess, hop, test, symbol, id));
                 }
             }
         }

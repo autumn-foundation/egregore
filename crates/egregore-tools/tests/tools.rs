@@ -316,6 +316,34 @@ mod radius {
     }
 
     #[test]
+    fn a_guess_can_come_after_a_proven_call() {
+        let demo = Demo::new();
+        // Test, then a guess to `wrap`, then a proven call of `polish`.
+        demo.put(
+            "src/fur.rs",
+            "pub fn polish() {}\npub struct Lynx;\nimpl Lynx {\n    \
+             pub fn wrap(&self) { polish(); }\n}\n\
+             pub struct Puma;\nimpl Puma {\n    pub fn wrap(&self) {}\n}\n",
+        );
+        let lib = LIB.replace(
+            "    #[test]\n",
+            "    fn soft<T>(x: &T) { x.wrap(); }\n    #[test]\n    fn is_soft() { soft(&1); }\n    #[test]\n",
+        );
+        demo.put("src/lib.rs", &format!("pub mod fur;\n{lib}"));
+        demo.scan("demo", 20);
+        let answer = demo.radius("fur::polish");
+        let covering = &answer["tests"]["covering"];
+        assert_eq!(
+            names(covering),
+            ["tests::soft", "tests::is_soft"],
+            "{answer}"
+        );
+        assert_eq!(covering[0]["path_resolution"], "ambiguous");
+        assert_eq!(covering[1]["hop"], 3);
+        assert_eq!(answer["counts"]["untested_symbols"], 0);
+    }
+
+    #[test]
     fn a_file_stands_for_what_is_in_it() {
         let demo = Demo::new();
         let answer = demo.radius("src/lib.rs");
@@ -772,7 +800,30 @@ mod an_own_question {
     }
 
     #[test]
-    fn a_cursor_goes_on_over_the_same_state() {
+    fn an_answer_says_that_the_store_changed() {
+        let demo = Demo::new();
+        let cursors = Cursors::default();
+        let ask = |text, cursor: Option<&str>| {
+            let asked = Asked {
+                text,
+                cursor,
+                limit: Some(1),
+                ..Asked::default()
+            };
+            cursors.query(&demo.store, &asked).unwrap()
+        };
+        let first = ask(Some("MATCH (s:Symbol) RETURN s"), None);
+        assert_eq!(first["store_changed"], false);
+        let same = ask(None, first["cursor"].as_str());
+        assert_eq!(same["store_changed"], false);
+        demo.put("src/new.rs", "pub fn new_one() {}\n");
+        demo.scan("demo", 20);
+        let later = ask(None, same["cursor"].as_str());
+        assert_eq!(later["store_changed"], true, "{later}");
+    }
+
+    #[test]
+    fn a_cursor_goes_on_where_the_page_ended() {
         let demo = Demo::new();
         let cursors = Cursors::default();
         let text = "MATCH (s:Symbol) RETURN s.key";
