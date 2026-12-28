@@ -1288,6 +1288,40 @@ mod ranges {
     }
 
     #[test]
+    fn many_commits_of_another_repository_hide_no_match() {
+        use egregore_store::{Batch, NodeRef, Properties};
+        let history = History::new();
+        history.demo.scan("other", 600);
+        let repo = Repository::of(history.demo.dir.path(), Some("other")).node();
+        let short = &history.shas[0][..6];
+        let mut batch = Batch::new(at(700));
+        for number in 0..60 {
+            // Each one comes before the commit of the demo.
+            let sha = format!("{short}0000{number:02}");
+            let properties = Properties::from([
+                ("sha", Stored::from(sha.as_str())),
+                ("repo", Stored::from(repo.key.as_str())),
+                ("time", Stored::from(at(number).micros())),
+            ]);
+            let node = NodeRef::new(NodeLabel::Commit, sha.as_str());
+            batch.put(node, properties).unwrap();
+        }
+        history.demo.store.apply(&batch).unwrap();
+        let range = format!("{short}..{}", history.shas[1]);
+        // The other end names the repository too.
+        for repo in [Some("demo"), None] {
+            let question = RangeQuestion {
+                range: &range,
+                depth: None,
+                repo,
+            };
+            let answer = range_radius(&history.demo.store, &question).unwrap();
+            assert_eq!(answer["ok"], true, "{answer}");
+            assert_eq!(names(&answer["anchors"]), ["hello"]);
+        }
+    }
+
+    #[test]
     fn a_deleted_symbol_of_a_repository_with_the_same_name_is_not_in_the_range() {
         let history = History::new();
         // `gone` ends in the range of the other history.

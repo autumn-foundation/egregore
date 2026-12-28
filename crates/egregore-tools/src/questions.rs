@@ -109,6 +109,17 @@ pub const COMMITS_FROM: Question = Question {
     reads: Reads::Index("sha"),
 };
 
+/// Every commit whose SHA is in a range, in no order.
+///
+/// A limit would count the commits of all repositories, so those of one could
+/// hide those of another. With a filter by repository, the engine reads every
+/// commit.
+pub const EVERY_COMMIT_FROM: Question = Question {
+    text: "MATCH (c:Commit) WHERE c.sha >= $from AND c.sha < $to RETURN c",
+    parameters: &[("from", Sample::Text), ("to", Sample::Text)],
+    reads: Reads::Index("sha"),
+};
+
 /// The questions about any label. Cypher takes no label as a parameter, so
 /// each label has its own text.
 macro_rules! of_each_label {
@@ -196,6 +207,7 @@ pub fn all() -> Vec<Question> {
         COMMITTED_AT,
         SYMBOLS_IN,
         COMMITS_FROM,
+        EVERY_COMMIT_FROM,
     ];
     for label in NodeLabel::ALL {
         all.extend([page(label), count(label), every(label)]);

@@ -5,7 +5,7 @@
 //! range is a chain. The nodes of the commits list the files that changed, and
 //! only those files and their symbols are read, at both ends.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aletheia_egregore::query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, CorpusMode};
 use egregore_store::read::{Entry, EntryId, Way};
@@ -173,7 +173,7 @@ fn repo_of(commit: &Entry) -> Option<&str> {
     commit.stored.text("repo")
 }
 
-/// The commits whose SHA starts with `prefix`.
+/// The commits whose SHA starts with `prefix`, of one repository or of each.
 fn commits(view: &View<'_>, prefix: &str, scope: Option<&Entry>) -> Result<Vec<Entry>, ToolError> {
     let prefix = prefix.to_ascii_lowercase();
     if !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -184,10 +184,22 @@ fn commits(view: &View<'_>, prefix: &str, scope: Option<&Entry>) -> Result<Vec<E
         ("from", Stored::from(prefix.as_str())),
         ("to", Stored::from(format!("{prefix}g"))),
     ];
-    let mut found = questions::COMMITS_FROM.ask(view.store, &with)?;
-    found.retain(|commit| {
-        commit.live && scope.is_none_or(|scope| repo_of(commit) == Some(scope.key()))
-    });
+    let mut of_repos: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+    let question = questions::EVERY_COMMIT_FROM.text;
+    view.store.visit(question, &with, |commit| {
+        let Some(repo) = repo_of(&commit).filter(|_| commit.live) else {
+            return;
+        };
+        if scope.is_none_or(|scope| repo == scope.key()) {
+            let of_repo = of_repos.entry(repo.to_owned()).or_default();
+            // A few are enough to know that a prefix is too short.
+            if of_repo.len() < 50 {
+                of_repo.push(commit);
+            }
+        }
+    })?;
+    let mut found: Vec<Entry> = of_repos.into_values().flatten().collect();
+    found.sort_by(|a, b| (a.stored.text("sha"), a.key()).cmp(&(b.stored.text("sha"), b.key())));
     Ok(found)
 }
 
