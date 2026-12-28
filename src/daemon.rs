@@ -14641,6 +14641,11 @@ fn handle_verb_criteria_for_task(
         }
     };
 
+    let all_history = match all_history_param(params, as_of_valid_time.is_some()) {
+        Ok(all_history) => all_history,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+
     let pin = pinned_commits(None, as_of_valid_time);
     let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
         Ok(r) => r,
@@ -14748,7 +14753,14 @@ fn handle_verb_criteria_for_task(
     }
 
     let task_id = resolved_task_ids.iter().next().unwrap();
-    let ctx = graph_query::task_evidence_context(&records, task_id);
+    // The union and a pinned read list what they hold, and mark no deletion.
+    let at_head = !all_history && as_of_valid_time.is_none();
+    let retired_nodes = if at_head {
+        corpus.stored().retired_nodes()
+    } else {
+        &[]
+    };
+    let ctx = graph_query::task_evidence_context_with_retired(&records, retired_nodes, task_id);
 
     if let Err(e) = check_query_budget(started, budget) {
         return HttpResponse::error_with_id(request_id, e);
@@ -14818,12 +14830,36 @@ fn handle_verb_criteria_for_task(
         .collect();
     rem = rem.saturating_sub(acceptance_criteria.len());
 
-    let source_facts: Vec<_> = ctx
-        .source_facts
-        .iter()
-        .take(rem)
-        .map(|r| context_source_fact_to_json(r, &trust))
-        .collect();
+    // The head view holds one version of the cited code; the union rebuilds
+    // that code, and nothing else, at every commit.
+    let every_commit = all_history.then(|| {
+        corpus.stored().at_every_commit(|record| {
+            matches!(record, GraphRecord::Tombstone { .. }) || ctx.cited_code.contains(record.id())
+        })
+    });
+    let corpus_mode = if at_head {
+        graph_query::disclose_corpus(&records, graph_query::CorpusMode::HeadAnchored).0
+    } else {
+        graph_query::CorpusMode::Union
+    };
+    if let Err(e) = check_query_budget(started, budget) {
+        return HttpResponse::error_with_id(request_id, e);
+    }
+    let source_facts: Vec<_> = graph_query::task_code_facts(
+        every_commit.as_deref().unwrap_or(&records),
+        retired_nodes,
+        &ctx.cited_code,
+        corpus.index(),
+        corpus_mode,
+    )
+    .iter()
+    .take(rem)
+    .map(|fact| {
+        let mut row = context_source_fact_to_json(fact.record, &trust);
+        fact.mark(&mut row);
+        row
+    })
+    .collect();
     rem = rem.saturating_sub(source_facts.len());
 
     let observations: Vec<_> = ctx
@@ -14891,27 +14927,28 @@ fn handle_verb_criteria_for_task(
         })
         .collect();
 
-    HttpResponse::success(
-        Some(request_id),
-        200,
-        json!({
-            "verb": "criteria_for_task",
-            "snapshot": snapshot,
-            "task_id": task_id,
-            "tasks": tasks,
-            "acceptance_criteria": acceptance_criteria,
-            "source_facts": source_facts,
-            "observations": observations,
-            "decisions": decisions,
-            "artifacts": artifacts,
-            "verification_evidence": verification_evidence,
-            "reviews": reviews,
-            "external_links": external_links,
-            "unresolved": unresolved,
-            // Issue #196: store-level trust-domain presence (computed pre-filter above).
-            "store_coverage": store_coverage,
-        }),
-    )
+    let mut answer = json!({
+        "verb": "criteria_for_task",
+        "snapshot": snapshot,
+        "task_id": task_id,
+        "tasks": tasks,
+        "acceptance_criteria": acceptance_criteria,
+        "source_facts": source_facts,
+        "observations": observations,
+        "decisions": decisions,
+        "artifacts": artifacts,
+        "verification_evidence": verification_evidence,
+        "reviews": reviews,
+        "external_links": external_links,
+        "unresolved": unresolved,
+        // Issue #196: store-level trust-domain presence (computed pre-filter above).
+        "store_coverage": store_coverage,
+    });
+    // An answer at an instant holds each version up to it: neither corpus.
+    if as_of_valid_time.is_none() {
+        answer["corpus_mode"] = json!(corpus_mode.as_str());
+    }
+    HttpResponse::success(Some(request_id), 200, answer)
 }
 
 // ── agent_sessions_for_repo (issue #112) ─────────────────────────────────────

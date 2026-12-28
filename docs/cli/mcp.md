@@ -199,6 +199,8 @@ Stable `ok: true` fields: `task_id`, then sections `tasks`,
 `source_facts`, `observations`, `artifacts`, `verification_evidence`,
 `reviews`, `external_links`, `unresolved`,
 plus the `freshness` object (issue #220) — see [Freshness stamping](#freshness-stamping).
+`source_facts` lists each cited code record once, at `HEAD`. A record that the
+current code no longer has carries `status: "deleted"` and `deletion` (#767).
 
 Stable error codes: `no_match`, `ambiguous_handle` (with `candidates`),
 `unsupported_handle` (with `message`), plus the daemon codes below.
