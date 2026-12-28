@@ -49,7 +49,7 @@ fn a_scan_that_stops_half_way_leaves_nothing_that_the_next_one_misses() {
         let mut first = Extractor::new(&store, repository(&dir));
         first.read("src/lib.rs", Some(CODE.as_bytes())).unwrap();
         let (plan, _) = first
-            .plan(&Snapshot::default(), ValidTime::from_seconds(1))
+            .plan(&Snapshot::default(), ValidTime::from_seconds(1), None)
             .unwrap();
         // As small as parts get. A node and its link stay together.
         let parts = parts(&plan.steps, 2);
@@ -84,7 +84,7 @@ fn a_removal_that_stops_half_way_is_completed() {
             .unwrap();
         extractor.forget("src/lib.rs");
         let (plan, _) = extractor
-            .plan(&Snapshot::default(), ValidTime::from_seconds(2))
+            .plan(&Snapshot::default(), ValidTime::from_seconds(2), None)
             .unwrap();
         let parts = parts(&plan.steps, 1);
         for part in &parts[..stops] {

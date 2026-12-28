@@ -11,8 +11,8 @@ use egregore_store::schema::{Index, KEY};
 use egregore_store::{NodeLabel, Store, ValidTime, Value as Stored};
 use egregore_tools::questions::{self, Reads, Sample};
 use egregore_tools::{
-    Asked, AtQuestion, BrowseQuery, CodeVectors, Cursors, RadiusQuestion, blast_radius,
-    browse_nodes, node_neighbors, symbol_at, symbol_context,
+    Asked, AtQuestion, BrowseQuery, CodeVectors, Cursors, RadiusQuestion, RangeQuestion,
+    blast_radius, browse_nodes, node_neighbors, range_radius, symbol_at, symbol_context,
 };
 use serde_json::{Value, json};
 
@@ -1095,5 +1095,210 @@ mod by_meaning {
             .search(&demo.store, &model, "x", None, None)
             .unwrap();
         assert_eq!(code(&answer), "embedding_model_unavailable");
+    }
+}
+
+mod ranges {
+    use aletheia_egregore::git_command::git;
+    use aletheia_egregore::scan_repository_history_with_override;
+
+    use super::*;
+
+    struct History {
+        demo: Demo,
+        shas: Vec<String>,
+    }
+
+    impl History {
+        /// The demo, a change of `hello`, one that only moves code, a new
+        /// file, and the end of `lonely`.
+        fn new() -> Self {
+            let data = tempfile::tempdir().unwrap();
+            let demo = Demo {
+                dir: tempfile::tempdir().unwrap(),
+                store: Store::open(data.path()).unwrap(),
+                _data: data,
+            };
+            let mut history = Self {
+                demo,
+                shas: Vec::new(),
+            };
+            history.git(0, &["init", "-q", "-b", "trunk"]);
+            history.demo.put("Cargo.toml", MANIFEST);
+            history.demo.put("src/lib.rs", LIB);
+            history.demo.put("src/helper.rs", HELPER);
+            history.demo.put("src/pets.rs", PETS);
+            history.commit(100);
+            let loud = LIB.replace(
+                "helper::polite(name)",
+                "helper::polite(name).to_uppercase()",
+            );
+            history.demo.put("src/lib.rs", &loud);
+            history.commit(200);
+            let moved = format!("//! One more line.\n{loud}");
+            history.demo.put("src/lib.rs", &moved);
+            history.commit(300);
+            let more = moved.replace("mod helper;", "mod helper;\nmod more;");
+            history.demo.put("src/lib.rs", &more);
+            history.demo.put("src/more.rs", "pub fn more() {}\n");
+            history.commit(400);
+            history
+                .demo
+                .put("src/lib.rs", &more.replace("pub fn lonely() {}\n", ""));
+            history.commit(500);
+            history.replay();
+            history
+        }
+
+        fn replay(&self) {
+            let repository = Repository::of(self.demo.dir.path(), Some("demo"));
+            Extractor::new(&self.demo.store, repository)
+                .replay(self.demo.dir.path(), None, |_| true)
+                .unwrap();
+        }
+
+        fn git(&self, time: i64, args: &[&str]) -> String {
+            let date = format!("@{time} +0000");
+            let output = git()
+                .arg("-C")
+                .arg(self.demo.dir.path())
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", &date)
+                .env("GIT_AUTHOR_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        fn commit(&mut self, time: i64) {
+            self.git(time, &["add", "-A"]);
+            self.git(time, &["commit", "-q", "-m", "a change"]);
+            self.shas.push(self.git(time, &["rev-parse", "HEAD"]));
+        }
+
+        fn ask(&self, range: &str) -> Value {
+            let question = RangeQuestion {
+                range,
+                depth: None,
+                repo: None,
+            };
+            range_radius(&self.demo.store, &question).unwrap()
+        }
+
+        fn between(&self, base: usize, head: usize) -> Value {
+            let answer = self.ask(&format!("{}..{}", self.shas[base], self.shas[head]));
+            assert_eq!(answer["ok"], true, "{answer}");
+            answer
+        }
+    }
+
+    #[test]
+    fn a_change_leads_to_its_callers_and_tests() {
+        let history = History::new();
+        let answer = history.between(0, 1);
+        assert_eq!(answer["target_type"], "range");
+        assert_eq!(answer["range"]["commit_count"], 1);
+        assert_eq!(names(&answer["anchors"]), ["hello"]);
+        assert_eq!(answer["range"]["added_symbols"], json!([]));
+        assert_eq!(names(&answer["tests"]["covering"]), ["tests::says_hello"]);
+        assert_eq!(answer["query"]["range"]["base"], history.shas[0].as_str());
+    }
+
+    #[test]
+    fn a_comment_that_moves_code_changes_nothing() {
+        let history = History::new();
+        let answer = history.between(1, 2);
+        assert_eq!(answer["range"]["modified_symbols"], json!([]));
+        assert_eq!(answer["range"]["modified_files"], json!([]));
+        assert_eq!(answer["anchors"], json!([]));
+        assert_eq!(answer["range"]["commit_count"], 1);
+    }
+
+    #[test]
+    fn a_deleted_symbol_is_in_the_range_but_no_anchor() {
+        let history = History::new();
+        let answer = history.between(2, 4);
+        assert_eq!(answer["range"]["commit_count"], 2);
+        assert_eq!(names(&answer["anchors"]), ["more::more"]);
+        let removed = answer["range"]["removed_symbols"].as_array().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(answer["range"]["added_files"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_symbol_is_what_it_was_at_a_commit() {
+        let history = History::new();
+        let line = |commit: &str| {
+            let answer = history.demo.at(&AtQuestion {
+                name: "hello",
+                commit: Some(commit),
+                ..AtQuestion::default()
+            });
+            assert_eq!(answer["ok"], true, "{answer}");
+            answer["symbol"]["span"]["start_line"].as_u64().unwrap()
+        };
+        assert_eq!(line(&history.shas[1]) + 1, line(&history.shas[2][..12]));
+        let answer = history.demo.at(&AtQuestion {
+            name: "hello",
+            commit: Some(&history.shas[4]),
+            ..AtQuestion::default()
+        });
+        // Its last change.
+        assert_eq!(answer["symbol"]["git_commit"], history.shas[1].as_str());
+    }
+
+    #[test]
+    fn it_says_what_the_old_history_says() {
+        let history = History::new();
+        let root = history.demo.dir.path();
+        let graph = scan_repository_history_with_override(root, Some("demo")).unwrap();
+        let shas = &history.shas;
+        let pairs: Vec<(String, String)> = (0..shas.len())
+            .flat_map(|base| (base + 1..shas.len()).map(move |head| (base, head)))
+            .map(|(base, head)| (shas[base].clone(), shas[head].clone()))
+            .collect();
+        assert_eq!(pairs.len(), 10);
+        let store = &history.demo.store;
+        let wrong = compare::others::ranges(graph.records(), store, &pairs).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_wrong_range_says_why() {
+        let history = History::new();
+        let [one, two, ..] = &history.shas[..] else {
+            panic!("the history has five commits");
+        };
+        let ask = |range: String| code(&history.ask(&range)).to_owned();
+        for range in ["", "..", "a", "a..", "..a", "a...b", "a ..b"] {
+            assert_eq!(ask(range.to_owned()), "malformed_range", "{range}");
+        }
+        assert_eq!(ask(format!("{two}..{one}")), "reversed_range");
+        assert_eq!(ask(format!("{one}..{one}")), "identical_endpoints");
+        assert_eq!(ask(format!("{one}..{}", "0".repeat(40))), "missing_commit");
+        assert_eq!(ask(format!("{one}..HEAD")), "missing_commit");
+    }
+
+    #[test]
+    fn a_commit_of_two_repositories_needs_a_choice() {
+        let history = History::new();
+        let root = history.demo.dir.path();
+        Extractor::new(&history.demo.store, Repository::of(root, Some("other")))
+            .replay(root, None, |_| true)
+            .unwrap();
+        let range = format!("{}..{}", history.shas[0], history.shas[1]);
+        let answer = history.ask(&range);
+        assert_eq!(code(&answer), "repo_scope_required");
+        let repos = answer["error"]["candidate_repositories"].as_array();
+        assert_eq!(repos.unwrap().len(), 2);
+        let question = RangeQuestion {
+            range: &range,
+            depth: None,
+            repo: Some("other"),
+        };
+        let answer = range_radius(&history.demo.store, &question).unwrap();
+        assert_eq!(names(&answer["anchors"]), ["hello"]);
     }
 }

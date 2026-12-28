@@ -50,13 +50,15 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - `tests` has proven paths first, and then tests that reach the code through one
   guess at any place on the path, with `path_resolution: "ambiguous"`.
 - A list has at most 200 rows. `counts` has the totals.
-- The sections `project`, `history` and `runtime` are empty, and there is no
-  range of commits, until step 4 brings their data.
+- A `range` reads the files that its commits list, at both ends, and no others.
+  A merge counts as one commit. Today its second parent counts too.
+- The sections `project`, `history` and `runtime` are empty until step 4 brings
+  their data.
 
 **`symbol_context`**: the same source facts. The sections of agents and people
 are empty until step 4.
 
-**`symbol_at`**: `commit` needs the commits of step 4. `as_of` and `tx_as_of` work.
+**`symbol_at`**: a `commit` is one of the default branch.
 
 **`browse_nodes`, `node_neighbors`**: risk marks, spans and candidates are not
 nodes of the old kinds, so the counts of kinds differ. Rows sort by label, then
@@ -102,6 +104,10 @@ A new tool. An agent asks its own question in Cypher or AQL.
 ```powershell
 cargo run --release -p egregore-tools --example compare -- 60 <dir>
 ```
+
+The files and symbols that a range changed are compared with `eg scan-history
+--first-parent`: give the example the arguments `ranges 25 <dir>`. There was no
+difference in 24 ranges of mercer and 29 of zerg.
 
 On 2026-12-28 there was no difference but those above in 200 answers of
 `blast_radius` for each of egregore, littleguy and zerg and 184 for mercer, and

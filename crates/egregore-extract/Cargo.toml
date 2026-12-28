@@ -15,10 +15,8 @@ repository = "https://github.com/autumn-foundation/egregore"
 aletheia-egregore = { path = "../..", default-features = false }
 blake3 = "1.8.3"
 egregore-store = { path = "../egregore-store" }
-thiserror = "2.0.18"
-
-[dev-dependencies]
 tempfile = "3.27.0"
+thiserror = "2.0.18"
 
 # The budget measures memory with the allocator of `eg` (ADR 0022).
 [target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dev-dependencies]

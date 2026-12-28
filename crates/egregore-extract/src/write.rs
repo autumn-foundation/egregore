@@ -9,6 +9,7 @@ use egregore_store::{
 
 use crate::Repository;
 use crate::error::ExtractError;
+use crate::history::Point;
 use crate::key;
 use crate::wants::Wants;
 
@@ -203,12 +204,13 @@ impl<'a> Write<'a> {
     }
 
     /// Everything, with the node of the repository. When something changed, the
-    /// last step puts an `Ingest` node.
+    /// last step puts an `Ingest` node. A commit is always a change.
     pub fn plan(
         mut self,
         mut repo: Properties,
         mut ingest: Properties,
         at: ValidTime,
+        point: Option<Point>,
     ) -> Result<Plan, ExtractError> {
         for file in std::mem::take(&mut self.unnamed) {
             // When it comes back, its last digest says nothing.
@@ -232,7 +234,18 @@ impl<'a> Write<'a> {
         steps.append(&mut self.edges);
         steps.append(&mut self.gone);
         steps.append(&mut self.shared_gone);
-        if let Some(last) = last {
+        if let Some(point) = point {
+            let mut properties = point.properties;
+            properties.insert("time", Value::from(at.micros()));
+            if point.time != at {
+                properties.insert("committed", Value::from(point.time.micros()));
+            }
+            // Last, so a commit that the store has is there completely.
+            steps.push(Step::Put(point.node.clone(), properties));
+            let link = |parent| EdgeRef::new(parent, EdgeLabel::ParentOf, point.node);
+            let link = point.parent.map(link);
+            steps.extend(link.map(|link| Step::Link(link, Properties::new())));
+        } else if let Some(last) = last {
             repo.insert("ingested", Value::from(last));
             ingest.insert("time", Value::from(last));
             // A scan can see a new problem and no new code. And when the last

@@ -25,6 +25,8 @@
 //! ```
 
 mod error;
+mod git;
+mod history;
 mod key;
 mod parsed;
 mod wants;
@@ -53,6 +55,7 @@ use egregore_store::{
 };
 
 pub use error::ExtractError;
+pub use history::Replayed;
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};
@@ -280,7 +283,25 @@ impl<'s> Extractor<'s> {
     ///
     /// When the store refuses.
     pub fn write(&mut self, snapshot: &Snapshot, at: ValidTime) -> Result<Report, ExtractError> {
-        let (plan, files) = self.plan(snapshot, at)?;
+        self.put(snapshot, at, None)
+    }
+
+    /// Writes the read files as those of a commit, and the commit.
+    fn write_commit(
+        &mut self,
+        snapshot: &Snapshot,
+        point: history::Point,
+    ) -> Result<Report, ExtractError> {
+        self.put(snapshot, point.time, Some(point))
+    }
+
+    fn put(
+        &mut self,
+        snapshot: &Snapshot,
+        at: ValidTime,
+        point: Option<history::Point>,
+    ) -> Result<Report, ExtractError> {
+        let (plan, files) = self.plan(snapshot, at, point)?;
         let receipt = write::apply_all(self.store, &plan.steps, plan.at)?;
         self.written = plan.written;
         Ok(Report {
@@ -296,6 +317,7 @@ impl<'s> Extractor<'s> {
         &mut self,
         snapshot: &Snapshot,
         at: ValidTime,
+        point: Option<history::Point>,
     ) -> Result<(write::Plan, usize), ExtractError> {
         let attribution = CrateAttributionIndex::from_facts(snapshot.manifests.clone());
         let tree = Tree::new(
@@ -326,7 +348,7 @@ impl<'s> Extractor<'s> {
         write.shared(tree.shared(&self.repository, &self.parsed))?;
 
         let (repo, ingest) = self.about(snapshot, &indexed, &problems);
-        Ok((write.plan(repo, ingest, at)?, indexed.len()))
+        Ok((write.plan(repo, ingest, at, point)?, indexed.len()))
     }
 
     /// The manifests that declare dependencies. Such a file has a node, though

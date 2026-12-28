@@ -99,11 +99,12 @@ pub const SYMBOLS_IN: Question = Question {
     reads: Reads::Index("path"),
 };
 
-/// The commits whose SHA is in a range: those that start with a prefix. Three
-/// are enough to know that a prefix is too short.
+/// The commits whose SHA is in a range: those that start with a prefix. Several
+/// repositories can have one commit. Past that, a few are enough to know that a
+/// prefix is too short.
 pub const COMMITS_FROM: Question = Question {
     text: "MATCH (c:Commit) WHERE c.sha >= $from AND c.sha < $to \
-           RETURN c ORDER BY c.sha LIMIT 3",
+           RETURN c ORDER BY c.sha LIMIT 50",
     parameters: &[("from", Sample::Text), ("to", Sample::Text)],
     reads: Reads::Index("sha"),
 };
