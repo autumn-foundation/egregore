@@ -2405,8 +2405,8 @@ last-change commit, the last-change commit SHA + valid time, and a dormancy span
 whole days) computed as `anchor.valid_time − last_change.valid_time`. A symbol's last change is
 the highest-topological-rank commit at which its body differs from its parent snapshot or at
 which it was introduced (reusing the #96/#215 lifeline change-detection). Dormancy is measured
-against the NEWEST INDEXED COMMIT per repository (highest topological rank, SHA-ascending
-tie-break — the same anchor `eg query churn` uses for `last_commit`), NEVER wall-clock "now", so
+against the CURRENT COMMIT per repository (the stamped HEAD when indexed, else the newest
+indexed commit — the same anchor `eg query churn` uses for `last_commit`), NEVER wall-clock "now", so
 a symbol changed at the anchor commit has dormancy 0 and the ranking is byte-identical across
 replays. Ordering is deterministic: `dormancy_seconds` descending, then last-change commit
 topological rank ascending, then repo-relative path ascending, then record ID ascending. Both
@@ -2424,6 +2424,12 @@ commit whose parent is not indexed is a bound, not a change: `recency` and `who`
 `last_change_basis: at_or_before_window_start`, `lifeline` says `in_window_at_start`, and
 `origin` exits 2 with `introduced_before_history`. See `docs/cli/corpus-modes.md`.
 
+A store that holds two lines of one repository (a force push, or two windows with a gap) is
+answered from HEAD's line (#795): `recency`, `churn`, `hotspots` and `clone-divergence` anchor at
+the stamped HEAD when it is indexed, else at the newest indexed commit, count only that commit and
+its indexed ancestors, and give the rest as `off_line_commit_count`. The length of a line never
+picks the anchor. See "Two lines of one repository" in `docs/cli/corpus-modes.md`.
+
 ### `eg query hotspots`
 
 `eg query hotspots` is the churn x complexity fusion that #128 and #162 left out of scope, at
@@ -2431,7 +2437,7 @@ symbol granularity, over a `scan-history` graph/store. Each live Rust callable s
 `hotspot_score = change_count x complexity`: `change_count` counts commits whose recorded body
 differs from EVERY parent snapshot present (an introduction is not a change; a merge that keeps
 one parent's body is not a second change), and `complexity` is the #162 score of the snapshot at
-the newest indexed commit per repository (the recency/churn anchor, never wall-clock). Rows also
+the current commit per repository (the recency/churn anchor, never wall-clock). Rows also
 carry `introduced_complexity` (earliest snapshot) and `complexity_growth`. Live means a snapshot
 at the anchor, so code deleted before it never ranks; score 0 (never changed) never ranks.
 Ordering: score, change count, complexity (all descending), then path and record ID ascending.
@@ -3661,7 +3667,7 @@ never proof. Read-only, byte-identical across runs and across
 
 `eg query clone-divergence` joins `near-clones` with `scan-history`: the
 twins are the near-clone pairs among live Rust functions/methods at each
-repository's newest indexed commit (the `hotspots` anchor; the token after
+repository's current commit (the `hotspots` anchor; the token after
 the first `fn`, the twin's own name, is masked), and every co-live commit
 (both twins present, at least one parent where both were present) sorts body
 changes, judged against those co-live parents only, into co-edits and lone

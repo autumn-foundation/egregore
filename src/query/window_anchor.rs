@@ -6,6 +6,11 @@
 //! so no history version can match it, and a lane anchored there would call
 //! every symbol deleted. For such a repository the current state is the state
 //! at its newest indexed commit.
+//!
+//! The history lanes (`recency`, `churn`, `hotspots`, `clone-divergence`)
+//! read [`HistoryLine`]s: the same current commit, and the commits that lead
+//! to it. A store can hold another line of the same repository, from before a
+//! force push or from a window with a gap after it (issue #795).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -13,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use chrono::{DateTime, FixedOffset};
 
 use super::RepositoryIndex;
+use super::as_of::collect_repo_heads;
 use crate::ir::{GraphRecord, NodeKind, SnapshotHead, TemporalMetadata};
 
 /// Repository record ID → the newest indexed commit, for each repository
@@ -103,31 +109,138 @@ pub fn window_lineage_tips<'r>(
             if indexed.iter().any(|commit| commit.git_commit == head) {
                 return None;
             }
-            newest_commit(indexed).map(|sha| (repo, sha))
+            let indexed = indexed.iter().map(|commit| {
+                let sha = commit.git_commit.as_str();
+                (sha, CommitFacts::from(*commit))
+            });
+            newest_commit(&indexed.collect()).map(|sha| (repo, sha))
         })
         .collect()
 }
+
+/// What the anchor rule needs of one indexed commit. A commit node with no
+/// temporal metadata has neither fact.
+#[derive(Clone, Default)]
+pub struct CommitFacts<'r> {
+    /// Committer date, RFC 3339.
+    pub valid_time: Option<&'r str>,
+    /// Parent SHAs; `None` when they are not recorded.
+    pub parents: Option<Vec<&'r str>>,
+}
+
+impl<'r> From<&'r TemporalMetadata> for CommitFacts<'r> {
+    fn from(temporal: &'r TemporalMetadata) -> Self {
+        Self {
+            valid_time: Some(&temporal.valid_time),
+            parents: Some(
+                temporal
+                    .git_parent_commits
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// The indexed commits of one repository, by SHA.
+pub type IndexedCommits<'r> = BTreeMap<&'r str, CommitFacts<'r>>;
 
 /// The newest of `commits`: one no other commit descends from, latest
 /// committer date first, then smallest SHA.
 ///
 /// Topology decides before dates because committer dates can run backwards
 /// along a branch. Dates decide between disjoint windows, which share no
-/// topology.
-fn newest_commit<'r>(commits: &[&'r TemporalMetadata]) -> Option<&'r str> {
+/// topology; the length of a line says nothing there (issue #795).
+pub fn newest_commit<'r>(commits: &IndexedCommits<'r>) -> Option<&'r str> {
     let parents: HashSet<&str> = commits
-        .iter()
-        .flat_map(|commit| commit.git_parent_commits.iter().map(String::as_str))
+        .values()
+        .flat_map(|facts| facts.parents.iter().flatten().copied())
         .collect();
     commits
         .iter()
-        .filter(|commit| !parents.contains(commit.git_commit.as_str()))
-        .max_by_key(|commit| {
-            let committed: Option<DateTime<FixedOffset>> =
-                DateTime::parse_from_rfc3339(&commit.valid_time).ok();
-            (committed, Reverse(commit.git_commit.as_str()))
+        .filter(|(sha, _)| !parents.contains(*sha))
+        .max_by_key(|(sha, facts)| {
+            let committed: Option<DateTime<FixedOffset>> = facts
+                .valid_time
+                .and_then(|date| DateTime::parse_from_rfc3339(date).ok());
+            (committed, Reverse(**sha))
         })
-        .map(|commit| commit.git_commit.as_str())
+        .map(|(sha, _)| *sha)
+}
+
+/// The line of history a history lane reads for one repository scope.
+pub struct HistoryLine<'r> {
+    /// The current commit: the stamped HEAD when it is indexed, else the
+    /// newest indexed commit.
+    pub anchor: &'r str,
+    /// The anchor and its indexed ancestors.
+    commits: HashSet<&'r str>,
+    /// Indexed commits of the scope that are not on the line.
+    pub off_line_commit_count: usize,
+}
+
+impl<'r> HistoryLine<'r> {
+    /// The anchor and its indexed ancestors, in no particular order.
+    pub fn commits(&self) -> impl Iterator<Item = &'r str> + '_ {
+        self.commits.iter().copied()
+    }
+
+    /// Whether `sha` is the anchor or one of its indexed ancestors.
+    pub fn contains(&self, sha: &str) -> bool {
+        self.commits.contains(sha)
+    }
+}
+
+/// The [`HistoryLine`] of each repository scope of `commits_by_owner`.
+///
+/// Only commits that the store can show to lead to the anchor are on the
+/// line. A line that a force push abandoned is not, and neither is a window
+/// before a gap: the store cannot tell the two apart. A commit whose parents
+/// are not recorded stays on the line, because nothing says that it left it.
+pub fn history_lines<'r>(
+    records: &'r [GraphRecord],
+    commits_by_owner: &BTreeMap<Option<&'r str>, IndexedCommits<'r>>,
+) -> BTreeMap<Option<&'r str>, HistoryLine<'r>> {
+    let heads = collect_repo_heads(records);
+    commits_by_owner
+        .iter()
+        .filter_map(|(owner, commits)| {
+            let anchor = owner
+                .and_then(|repo| heads.get(repo))
+                .and_then(|head| commits.get_key_value(head))
+                .map(|(sha, _)| *sha)
+                .or_else(|| newest_commit(commits))?;
+            let mut line: HashSet<&str> = commits
+                .iter()
+                .filter(|(_, facts)| facts.parents.is_none())
+                .map(|(sha, _)| *sha)
+                .collect();
+            line.remove(anchor);
+            let mut queue = vec![anchor];
+            while let Some(sha) = queue.pop() {
+                if let Some(facts) = commits.get(sha)
+                    && line.insert(sha)
+                {
+                    queue.extend(facts.parents.iter().flatten());
+                }
+            }
+            Some((
+                *owner,
+                HistoryLine {
+                    anchor,
+                    off_line_commit_count: commits.len() - line.len(),
+                    commits: line,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Serde helper: a count of zero is left out of the answer.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+pub const fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[cfg(test)]
@@ -288,5 +401,119 @@ mod tests {
             window_lineage_tips(&records, &index).get("codegraph:r"),
             Some(&"aaaa")
         );
+    }
+
+    /// `(anchor, on the line, off the line)` of `codegraph:r`.
+    fn line(records: &[GraphRecord]) -> (String, Vec<String>, usize) {
+        let index = RepositoryIndex::build(records);
+        let mut commits: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
+        for record in records {
+            if let GraphRecord::Node {
+                id,
+                kind: NodeKind::Commit,
+                name: Some(sha),
+                temporal,
+                ..
+            } = record
+            {
+                commits.entry(index.owner_of(id)).or_default().insert(
+                    sha,
+                    temporal
+                        .as_deref()
+                        .map(CommitFacts::from)
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        let lines = history_lines(records, &commits);
+        let line = &lines[&Some("codegraph:r")];
+        let on_line = commits[&Some("codegraph:r")]
+            .keys()
+            .filter(|sha| line.contains(sha))
+            .map(|&sha| sha.to_owned())
+            .collect();
+        (line.anchor.to_owned(), on_line, line.off_line_commit_count)
+    }
+
+    #[test]
+    fn a_short_line_at_head_wins_over_a_longer_abandoned_one() {
+        let mut records = repository("codegraph:r", false);
+        records.extend(commit("codegraph:r", "aaaa", &[], "2026-01-01T00:00:00Z"));
+        // The abandoned line is longer and also newer than HEAD.
+        records.extend(commit(
+            "codegraph:r",
+            "bbbb",
+            &["aaaa"],
+            "2026-01-07T00:00:00Z",
+        ));
+        records.extend(commit(
+            "codegraph:r",
+            "cccc",
+            &["bbbb"],
+            "2026-01-08T00:00:00Z",
+        ));
+        records.extend(commit(
+            "codegraph:r",
+            HEAD,
+            &["aaaa"],
+            "2026-01-06T00:00:00Z",
+        ));
+        let expected = (HEAD.to_owned(), vec!["aaaa".to_owned(), HEAD.to_owned()], 2);
+        assert_eq!(line(&records), expected);
+        records.reverse();
+        assert_eq!(line(&records), expected);
+    }
+
+    #[test]
+    fn without_an_indexed_head_the_newest_line_wins_and_a_gap_is_not_crossed() {
+        let mut records = repository("codegraph:r", true);
+        records.extend(commit("codegraph:r", "aaaa", &[], "2026-01-01T00:00:00Z"));
+        records.extend(commit(
+            "codegraph:r",
+            "bbbb",
+            &["aaaa"],
+            "2026-01-02T00:00:00Z",
+        ));
+        records.extend(commit(
+            "codegraph:r",
+            "cccc",
+            &["not-indexed"],
+            "2026-01-05T00:00:00Z",
+        ));
+        assert_eq!(
+            line(&records),
+            ("cccc".to_owned(), vec!["cccc".to_owned()], 2)
+        );
+    }
+
+    #[test]
+    fn a_merge_keeps_both_sides_on_the_line() {
+        let mut records = repository("codegraph:r", false);
+        for (sha, parents) in [
+            ("aaaa", &[][..]),
+            ("bbbb", &["aaaa"]),
+            ("cccc", &["aaaa"]),
+            (HEAD, &["bbbb", "cccc"]),
+        ] {
+            records.extend(commit("codegraph:r", sha, parents, "2026-01-01T00:00:00Z"));
+        }
+        let (anchor, on_line, off_line) = line(&records);
+        assert_eq!((anchor.as_str(), on_line.len(), off_line), (HEAD, 4, 0));
+    }
+
+    #[test]
+    fn a_commit_with_no_recorded_parents_is_not_called_off_the_line() {
+        let mut records = repository("codegraph:r", false);
+        records.extend(commit("codegraph:r", HEAD, &[], "2026-01-01T00:00:00Z"));
+        records.push(GraphRecord::node(
+            "codegraph:legacy".to_owned(),
+            NodeKind::Commit,
+            None,
+            None,
+            Some("aaaa".to_owned()),
+            "commit".to_owned(),
+        ));
+        records.push(contains("codegraph:r", "codegraph:legacy"));
+        assert_eq!(line(&records).2, 0);
     }
 }

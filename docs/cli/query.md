@@ -294,7 +294,7 @@ Evidence-backed audit subcommands have their own pages:
   deliberate argument swaps are marked `reciprocal_token_index`
   ([rename-slips.md](rename-slips.md)).
 - `eg query clone-divergence` — the **missed-fix lead**: over a
-  `scan-history` store, the near-clone pairs at the newest indexed commit
+  `scan-history` store, the near-clone pairs at the current commit
   ranked by the commits that edited one twin and not the other (lone edits),
   with the pair similarity before and after each. A lone edit that split
   twins identical apart from their names ranks first; pairs edited only

@@ -29,7 +29,7 @@ pub(crate) fn query_hotspots_cmd(
         OutputFormat::Text => {
             println!(
                 "Hotspots: body changes x structural complexity, hottest first \
-                 (measured at the newest indexed commit, never wall-clock)"
+                 (measured at the current commit, never wall-clock)"
             );
             for anchor in &report.anchors {
                 let scope = anchor
@@ -37,7 +37,11 @@ pub(crate) fn query_hotspots_cmd(
                     .as_deref()
                     .or(anchor.repository_id.as_deref())
                     .unwrap_or("(unattributed)");
-                let line = format!("anchor {} [{scope}]", anchor.commit_sha);
+                let line = format!(
+                    "anchor {} [{scope}]{}",
+                    anchor.commit_sha,
+                    history_window::off_line_note(anchor.off_line_commit_count)
+                );
                 println!("{}", crate::embeddings::sanitized_handle(&line));
             }
             for row in &report.symbols {

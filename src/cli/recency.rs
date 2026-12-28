@@ -26,7 +26,7 @@ pub(crate) fn query_recency_cmd(
                 OutputFormat::Text => {
                     println!(
                         "Symbol recency ranking: least-recent last change first (dormancy \
-                         measured against the newest indexed commit, never wall-clock)"
+                         measured against the current commit, never wall-clock)"
                     );
                     for anchor in &report.anchors {
                         let scope = anchor
@@ -35,8 +35,10 @@ pub(crate) fn query_recency_cmd(
                             .or(anchor.repository_id.as_deref())
                             .unwrap_or("(unattributed)");
                         let line = format!(
-                            "anchor {} @ {} [{scope}]",
-                            anchor.commit_sha, anchor.valid_time
+                            "anchor {} @ {} [{scope}]{}",
+                            anchor.commit_sha,
+                            anchor.valid_time,
+                            history_window::off_line_note(anchor.off_line_commit_count)
                         );
                         println!("{}", crate::embeddings::sanitized_handle(&line));
                     }

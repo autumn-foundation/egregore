@@ -6162,7 +6162,8 @@ pub(crate) enum QuerySubcommand {
     /// dormancy-triage signal. Each row carries the stable `Symbol` record ID
     /// and name, the repo-relative path and span, the last-change commit SHA
     /// and its valid time, and a dormancy span (seconds and whole days)
-    /// measured against the **newest indexed commit per repository**, never
+    /// measured against the **current commit per repository** (the stamped
+    /// HEAD when it is indexed, else the newest indexed commit), never
     /// wall-clock "now". Only live (non-tombstoned) symbols with an
     /// attributable last change can rank.
     ///
@@ -6204,9 +6205,9 @@ pub(crate) enum QuerySubcommand {
     /// callable scores `change_count x complexity`: the commits whose
     /// recorded body differs from every parent snapshot (introductions are
     /// not changes; a merge that keeps one side's body is not a second
-    /// change), times its complexity at the newest indexed commit. Rows also
+    /// change), times its complexity at the current commit. Rows also
     /// carry the complexity the symbol was introduced with and the growth
-    /// since. Unchanged code and code deleted before the newest indexed
+    /// since. Unchanged code and code deleted before the current
     /// commit never rank. Answers are leads, not proof.
     ///
     /// Ordering is byte-stable: score descending, then change count, then
