@@ -10,6 +10,12 @@ pub struct EntryPoint {
     pub record_id: String,
     /// Repository-relative path to the entry point file.
     pub repo_relative_path: String,
+    /// Owning repository record ID, when attributable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
+    /// Human-usable repository handle, when attributable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// The kind of a node in the module tree.
@@ -47,6 +53,13 @@ pub struct ModuleTreeNode {
     /// of `children`. Absent when nothing was elided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elided_files: Option<usize>,
+    /// Owning repository record ID, when attributable. Only a top-level node
+    /// carries it; everything below belongs to the same repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
+    /// Human-usable repository handle, beside `repository_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Cuts a module tree at `depth` levels (1 = top-level entries only).
@@ -105,6 +118,12 @@ pub struct ReferencedSymbol {
     pub absent_handle_reason: Option<crate::citation_audit::AbsentHandleRule>,
     /// Total count of inbound reference/calls edges.
     pub inbound_degree: usize,
+    /// Owning repository record ID, when attributable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
+    /// Human-usable repository handle, when attributable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Structured orientation map for cold-starting in a repository.
@@ -112,7 +131,8 @@ pub struct ReferencedSymbol {
 pub struct OrientationMap {
     /// Entry points (roots/binaries).
     pub entry_points: Vec<EntryPoint>,
-    /// Directory/file tree with transitive symbol counts.
+    /// Directory/file tree with transitive symbol counts. Each repository has
+    /// its own top-level nodes, so two may share a `path`.
     pub module_tree: Vec<ModuleTreeNode>,
     /// Top most-referenced symbols ranked by degree.
     pub top_referenced_symbols: Vec<ReferencedSymbol>,
@@ -245,6 +265,119 @@ fn convert_trie_node(node: TrieNode) -> ModuleTreeNode {
         },
         children,
         elided_files: None,
+        repository_id: None,
+        repository: None,
+    }
+}
+
+/// The `repository_id` / `repository` pair of a row owned by `owner`.
+fn repository_handles(
+    index: &RepositoryIndex,
+    owner: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    (
+        owner.map(ToOwned::to_owned),
+        owner
+            .and_then(|id| index.display_of(id))
+            .map(ToOwned::to_owned),
+    )
+}
+
+/// Builds the module tree of each repository and lists them one after the
+/// other, by repository handle, then ID; files without an owner come last.
+///
+/// Paths are unique only inside one repository, so files and symbols are
+/// joined on repository and path (issue #778). `files` and `symbols` hold
+/// `(record ID, path)` pairs.
+fn module_forest(
+    index: &RepositoryIndex,
+    files: &[(&str, &str)],
+    symbols: &[(&str, &str)],
+) -> Vec<ModuleTreeNode> {
+    // BTreeMap keys: record order must not pick the file a path cites.
+    let mut file_ids: BTreeMap<(Option<&str>, String), &str> = BTreeMap::new();
+    let mut owners_by_path: BTreeMap<String, BTreeSet<Option<&str>>> = BTreeMap::new();
+    for (id, path) in files {
+        let path = path.replace('\\', "/");
+        let owner = index.owner_of(id);
+        owners_by_path
+            .entry(path.clone())
+            .or_default()
+            .insert(owner);
+        file_ids
+            .entry((owner, path))
+            .and_modify(|cited| *cited = (*cited).min(id))
+            .or_insert(id);
+    }
+
+    let mut symbol_counts: BTreeMap<(Option<&str>, String), usize> = BTreeMap::new();
+    for (id, path) in symbols {
+        let path = path.replace('\\', "/");
+        // A symbol no containment edge attributes belongs to the file at its
+        // path only when a single repository has one there.
+        let owner = index.owner_of(id).or_else(|| {
+            let owners = owners_by_path.get(&path)?;
+            if owners.len() == 1 {
+                owners.first().copied().flatten()
+            } else {
+                None
+            }
+        });
+        *symbol_counts.entry((owner, path)).or_default() += 1;
+    }
+
+    let mut tries: BTreeMap<Option<&str>, BTreeMap<String, TrieNode>> = BTreeMap::new();
+    for ((owner, path), id) in &file_ids {
+        let count = symbol_counts
+            .get(&(*owner, path.clone()))
+            .copied()
+            .unwrap_or(0);
+        insert_file(tries.entry(*owner).or_default(), path, id, count);
+    }
+
+    let mut tries: Vec<_> = tries.into_iter().collect();
+    tries.sort_by_key(|(owner, _)| {
+        (
+            owner.is_none(),
+            owner.and_then(|id| index.display_of(id)),
+            *owner,
+        )
+    });
+    tries
+        .into_iter()
+        .flat_map(|(owner, roots)| {
+            roots.into_values().map(move |mut root| {
+                root.compute_transitive_counts();
+                let mut node = convert_trie_node(root);
+                (node.repository_id, node.repository) = repository_handles(index, owner);
+                node
+            })
+        })
+        .collect()
+}
+
+/// Adds the file at `path` and its parent directories to one repository's trie.
+fn insert_file(
+    roots: &mut BTreeMap<String, TrieNode>,
+    path: &str,
+    record_id: &str,
+    symbol_count: usize,
+) {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut level = roots;
+    for (i, segment) in segments.iter().enumerate() {
+        let is_file = i + 1 == segments.len();
+        level = &mut level
+            .entry((*segment).to_owned())
+            .or_insert_with(|| TrieNode {
+                name: (*segment).to_owned(),
+                path: segments[..=i].join("/"),
+                is_file,
+                symbol_count: if is_file { symbol_count } else { 0 },
+                record_id: is_file.then(|| record_id.to_owned()),
+                children: BTreeMap::new(),
+            })
+            .children;
     }
 }
 
@@ -342,9 +475,12 @@ pub fn orientation_map(
                 continue;
             }
             if is_entry_point(path) {
+                let (repository_id, repository) = repository_handles(&index, index.owner_of(id));
                 entry_points.push(EntryPoint {
                     record_id: id.clone(),
                     repo_relative_path: path.clone(),
+                    repository_id,
+                    repository,
                 });
             }
         }
@@ -352,7 +488,14 @@ pub fn orientation_map(
     if entry_points.is_empty() {
         return Err(OrientationError::NoEntryPoints);
     }
-    entry_points.sort_by(|a, b| a.repo_relative_path.cmp(&b.repo_relative_path));
+    // Repository and ID break the tie of two repositories with the same path.
+    entry_points.sort_by(|a, b| {
+        let key = |e: &EntryPoint| (e.repository.is_none(), e.repository.clone());
+        a.repo_relative_path
+            .cmp(&b.repo_relative_path)
+            .then_with(|| key(a).cmp(&key(b)))
+            .then_with(|| a.record_id.cmp(&b.record_id))
+    });
 
     // 3. Module/file tree
     let mut files = Vec::new();
@@ -370,11 +513,11 @@ pub fn orientation_map(
             if !is_owned(id.as_str()) {
                 continue;
             }
-            files.push((id.clone(), path.clone()));
+            files.push((id.as_str(), path.as_str()));
         }
     }
 
-    let mut file_symbol_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut symbols = Vec::new();
     for r in records {
         if let GraphRecord::Node {
             id,
@@ -389,60 +532,11 @@ pub fn orientation_map(
             if !is_owned(id.as_str()) {
                 continue;
             }
-            let normalized_path = path.replace('\\', "/");
-            *file_symbol_counts.entry(normalized_path).or_default() += 1;
+            symbols.push((id.as_str(), path.as_str()));
         }
     }
 
-    let mut trie_roots: BTreeMap<String, TrieNode> = BTreeMap::new();
-    for (file_id, file_path) in &files {
-        let normalized = file_path.replace('\\', "/");
-        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-        if segments.is_empty() {
-            continue;
-        }
-        let first_seg = segments[0].to_string();
-        let count = file_symbol_counts.get(&normalized).copied().unwrap_or(0);
-
-        let mut curr_node = trie_roots
-            .entry(first_seg.clone())
-            .or_insert_with(|| TrieNode {
-                name: first_seg.clone(),
-                path: first_seg.clone(),
-                is_file: segments.len() == 1,
-                symbol_count: if segments.len() == 1 { count } else { 0 },
-                record_id: if segments.len() == 1 {
-                    Some(file_id.clone())
-                } else {
-                    None
-                },
-                children: BTreeMap::new(),
-            });
-
-        for (i, seg) in segments.iter().enumerate().skip(1) {
-            let subpath = segments[0..=i].join("/");
-            let is_last = i == segments.len() - 1;
-            curr_node = curr_node
-                .children
-                .entry(seg.to_string())
-                .or_insert_with(|| TrieNode {
-                    name: seg.to_string(),
-                    path: subpath,
-                    is_file: is_last,
-                    symbol_count: if is_last { count } else { 0 },
-                    record_id: if is_last { Some(file_id.clone()) } else { None },
-                    children: BTreeMap::new(),
-                });
-        }
-    }
-
-    let mut roots: Vec<TrieNode> = trie_roots.into_values().collect();
-    for root in &mut roots {
-        root.compute_transitive_counts();
-    }
-    // Sort roots alphabetically
-    roots.sort_by(|a, b| a.name.cmp(&b.name));
-    let module_tree: Vec<ModuleTreeNode> = roots.into_iter().map(convert_trie_node).collect();
+    let module_tree = module_forest(&index, &files, &symbols);
 
     // 4. Top-referenced symbols
     let mut inbound_degrees: BTreeMap<String, usize> = BTreeMap::new();
@@ -506,6 +600,7 @@ pub fn orientation_map(
         .into_iter()
         .map(|(id, (name, repo_relative_path, span))| {
             let inbound_degree = inbound_degrees.get(&id).copied().unwrap_or(0);
+            let (repository_id, repository) = repository_handles(&index, index.owner_of(&id));
             ReferencedSymbol {
                 record_id: id,
                 name,
@@ -517,6 +612,8 @@ pub fn orientation_map(
                     None
                 },
                 inbound_degree,
+                repository_id,
+                repository,
             }
         })
         .collect();
@@ -533,4 +630,70 @@ pub fn orientation_map(
         module_tree,
         top_referenced_symbols: ranked_symbols,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, kind: NodeKind, path: Option<&str>) -> GraphRecord {
+        GraphRecord::node(
+            id.to_owned(),
+            kind,
+            path.map(ToOwned::to_owned),
+            None,
+            Some(id.to_owned()),
+            id.to_owned(),
+        )
+    }
+
+    /// Repository `name` holding the file `file:<name>` at `path`.
+    fn repository(name: &str, path: &str) -> Vec<GraphRecord> {
+        let file = format!("file:{name}");
+        vec![
+            node(name, NodeKind::Repository, None),
+            node(&file, NodeKind::File, Some(path)),
+            GraphRecord::edge(
+                EdgeLabel::Contains,
+                name.to_owned(),
+                file,
+                None,
+                String::new(),
+            ),
+        ]
+    }
+
+    /// `(repository, symbol count)` of each top-level node.
+    fn counts(records: &[GraphRecord]) -> Vec<(Option<String>, usize)> {
+        orientation_map(records, None, 10)
+            .expect("map")
+            .module_tree
+            .into_iter()
+            .map(|root| (root.repository, root.symbol_count))
+            .collect()
+    }
+
+    #[test]
+    fn a_symbol_without_owner_counts_only_where_its_path_has_one_repository() {
+        let mut records = repository("one", "src/lib.rs");
+        records.push(node("symbol:a", NodeKind::Symbol, Some("src/lib.rs")));
+        assert_eq!(counts(&records), [(Some("one".to_owned()), 1)]);
+
+        records.extend(repository("two", "src/lib.rs"));
+        assert_eq!(
+            counts(&records),
+            [(Some("one".to_owned()), 0), (Some("two".to_owned()), 0)],
+            "nothing says which repository has the symbol"
+        );
+    }
+
+    #[test]
+    fn files_without_owner_come_last_in_a_tree_of_their_own() {
+        let mut records = vec![
+            node("file:legacy", NodeKind::File, Some("src/lib.rs")),
+            node("symbol:a", NodeKind::Symbol, Some("src/lib.rs")),
+        ];
+        records.extend(repository("one", "src/lib.rs"));
+        assert_eq!(counts(&records), [(Some("one".to_owned()), 0), (None, 1)]);
+    }
 }

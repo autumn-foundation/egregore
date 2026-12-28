@@ -1394,3 +1394,126 @@ fn scoped_file_query_with_no_match_in_selected_repo_exits_no_match() {
         .code(2)
         .stdout(predicate::str::is_empty());
 }
+
+/// Scans repositories `one` (2 functions) and `two` (3), both with a
+/// `src/lib.rs`, into one graph file each.
+fn scan_one_and_two(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut scans = Vec::new();
+    for (dir, body) in [
+        ("one", "pub fn a() {}\npub fn b() { a(); }\n"),
+        (
+            "two",
+            "pub fn x() {}\npub fn y() { x(); }\npub fn z() { x(); }\n",
+        ),
+    ] {
+        let src = root.join(dir).join("src");
+        fs::create_dir_all(&src).expect("create src dir");
+        fs::write(src.join("lib.rs"), body).expect("write lib.rs");
+        let out = root.join(format!("{dir}.jsonl"));
+        eg().arg("scan")
+            .arg(root.join(dir))
+            .arg("--out")
+            .arg(&out)
+            .args(["--repo-id-override", dir])
+            .assert()
+            .success();
+        scans.push(out);
+    }
+    scans
+}
+
+/// `query orient` over two repositories with `src/lib.rs`, in both record
+/// orders and through both transports (issue #778).
+#[test]
+fn unscoped_orient_keeps_each_repository_its_own_tree_in_any_order() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let scans = scan_one_and_two(temp.path());
+    let file_id = |scan: &PathBuf| {
+        parse_jsonl(&fs::read(scan).expect("read scan"))
+            .into_iter()
+            .find(|record| record["kind"] == "File")
+            .and_then(|record| record["id"].as_str().map(str::to_owned))
+            .expect("scan has a File record")
+    };
+    let expected_files = [file_id(&scans[0]), file_id(&scans[1])];
+    let orient = |source: &[&std::ffi::OsStr], extra: &[&str]| {
+        let assert = eg()
+            .args(["query", "orient"])
+            .args(source)
+            .args(extra)
+            .assert()
+            .success();
+        String::from_utf8(assert.get_output().stdout.clone()).expect("utf8")
+    };
+
+    let mut answers = Vec::new();
+    for (name, order) in [("one-two", [0, 1]), ("two-one", [1, 0])] {
+        let graph = temp.path().join(format!("{name}.jsonl"));
+        let store = temp.path().join(name);
+        let mut merged = String::new();
+        for scan in order.map(|i| &scans[i]) {
+            merged.push_str(&fs::read_to_string(scan).expect("read scan"));
+            eg().arg("ingest")
+                .arg(scan)
+                .args(["--adapter", "embedded", "--no-index", "--data-dir"])
+                .arg(&store)
+                .assert()
+                .success();
+        }
+        fs::write(&graph, merged).expect("write merged graph");
+        for source in [
+            ["--graph".as_ref(), graph.as_os_str()],
+            ["--data-dir".as_ref(), store.as_os_str()],
+        ] {
+            answers.push((orient(&source, &[]), orient(&source, &["--format", "text"])));
+        }
+    }
+    for answer in &answers[1..] {
+        assert_eq!(answer, &answers[0], "order or transport changed the answer");
+    }
+
+    let (json, text) = &answers[0];
+    let parsed: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+    let result = &parsed["result"];
+    let tree = result["module_tree"].as_array().expect("module tree");
+    assert_eq!(tree.len(), 2, "{json}");
+    for (root, (repository, symbols, file)) in tree.iter().zip([
+        ("one", 2, &expected_files[0]),
+        ("two", 3, &expected_files[1]),
+    ]) {
+        assert_eq!(root["repository"], repository);
+        assert!(root["repository_id"].is_string());
+        assert_eq!(root["path"], "src");
+        assert_eq!(root["symbol_count"], symbols);
+        assert_eq!(root["children"][0]["path"], "src/lib.rs");
+        assert_eq!(root["children"][0]["symbol_count"], symbols);
+        assert_eq!(root["children"][0]["record_id"], **file);
+    }
+    assert_eq!(result["entry_points"][0]["repository"], "one");
+    assert_eq!(result["entry_points"][1]["repository"], "two");
+    for section in ["entry_points", "top_referenced_symbols"] {
+        let rows = result[section].as_array().expect("rows");
+        for repository in ["one", "two"] {
+            assert!(
+                rows.iter().any(|row| row["repository"] == repository),
+                "{section} names {repository}: {json}"
+            );
+        }
+        assert!(rows.iter().all(|row| row["repository_id"].is_string()));
+    }
+    assert!(text.contains("\nRepository one ("), "{text}");
+    assert!(text.contains("\nRepository two ("), "{text}");
+    assert!(text.contains(&format!("- src/lib.rs ({}) [one]", expected_files[0])));
+
+    // A scoped map is the same tree, and needs no repository heading.
+    let graph = temp.path().join("one-two.jsonl");
+    let source = ["--graph".as_ref(), graph.as_os_str()];
+    let scoped: serde_json::Value =
+        serde_json::from_str(&orient(&source, &["--repo", "two"])).expect("valid JSON");
+    assert_eq!(
+        scoped["result"]["module_tree"],
+        serde_json::json!([tree[1]])
+    );
+    let scoped_text = orient(&source, &["--repo", "two", "--format", "text"]);
+    assert!(!scoped_text.contains("Repository two"), "{scoped_text}");
+}
