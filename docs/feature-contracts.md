@@ -381,6 +381,19 @@ store, an empty directory, or an initialized store holding zero Egregore
 records fails with a diagnostic naming the path — never successful zero
 counts. See `docs/cli/inspect.md` for the JSON contract.
 
+### A `--data-dir` that is not a store
+
+Every `--data-dir` read refuses a path that is missing, empty, or a folder with
+neither a `wal` nor an `indexes` folder, before the read copies or opens it:
+exit 1, empty stdout, and one stderr line with the cause and the remedy. When
+the folder has a store in its `.egregore` (the repository root was passed), the
+line names that path. The engine opens any folder as a store without records,
+so such a path used to answer `no_match` or an empty success. One of the two
+folders is enough to pass: a damaged store is for the engine to report. Writes
+that need an existing store (`forget`, `forget-repo`, `re-embed`, `decide`,
+`retire`) make the same check, so they no longer create a store in a wrong
+folder. See `docs/cli/query.md`.
+
 ### Scan coverage (#135, #403, #406)
 
 `eg scan` makes file-level indexing coverage a stated, deterministic, queryable
@@ -2282,7 +2295,11 @@ they are a DOCUMENTED residual gap disclosed in the report's `temporal_snapshots
 #472 then suppressed active eviction targets (snapshots included) from `symbol`/`symbols`/`context`/
 `deps`/`transitive-callers`/`inspect`, and #561 extended that to the union-corpus lanes
 (`subsystem --all-history`, `complexity`, `near-clones --all-history`, `file --all-history`) via
-`repo_evict::without_evicted_records`; the snapshots stay readable only through `--at`/`--as-of`.
+`repo_evict::without_evicted_records`. The shared store read (`read_store_records` in
+`src/cli/records.rs`) now drops them for every command, so `ownership`, `diagram`,
+`belief-timeline`, the other `--all-history` lanes, `bundle export` and `export scip` hold the
+eviction too. The snapshots stay readable only by a query that names a commit: `--at`, `--as-of`
+or a commit range.
 See `docs/cli/forget-repo.md`.
 
 ## Inventory and triage lanes

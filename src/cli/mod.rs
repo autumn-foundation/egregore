@@ -61,6 +61,8 @@ mod deps;
 mod diagnostics;
 #[cfg(all(test, feature = "embeddings"))]
 mod doc_command_drift;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_surface_map;
 mod doctor;
 mod drift;
 mod drift_reach;
@@ -1490,7 +1492,7 @@ pub(crate) enum Commands {
     },
     /// Import a Claude Code transcript JSONL into agent-memory JSONL.
     ///
-    /// Documented in `docs/cli/claude-code-import.md`.
+    /// Documented in `docs/cli/agent-sessions.md`.
     ImportClaudeCode {
         /// Path to the Claude Code session transcript JSONL file.
         transcript_path: PathBuf,

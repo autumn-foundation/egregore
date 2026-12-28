@@ -69,16 +69,27 @@ fn eg_ok(args: &[&str]) -> String {
 /// One single-commit repository whose `lib.rs` defines `function`, scanned
 /// with `scan-history` and ingested into `store`.
 fn add_repo(root: &Path, store: &Path, name: &str, function: &str, date: &str) {
+    let source = format!("pub fn {function}(x: u32) -> u32 {{ if x > 1 {{ x }} else {{ 0 }} }}\n");
+    add_repo_with(root, store, name, &source, date, &[]);
+}
+
+/// [`add_repo`] for any `source`, by the author `<name>@example.com`.
+/// `ingest_args` go to `eg ingest`.
+fn add_repo_with(
+    root: &Path,
+    store: &Path,
+    name: &str,
+    source: &str,
+    date: &str,
+    ingest_args: &[&str],
+) {
     let repo = root.join(name);
     std::fs::create_dir_all(&repo).expect("repo dir");
     git(&repo, &["init", "-q", "-b", "main"], None);
-    git(&repo, &["config", "user.name", "A"], None);
-    git(&repo, &["config", "user.email", "a@example.com"], None);
-    std::fs::write(
-        repo.join("lib.rs"),
-        format!("pub fn {function}(x: u32) -> u32 {{ if x > 1 {{ x }} else {{ 0 }} }}\n"),
-    )
-    .expect("write lib.rs");
+    git(&repo, &["config", "user.name", name], None);
+    let email = format!("{name}@example.com");
+    git(&repo, &["config", "user.email", &email], None);
+    std::fs::write(repo.join("lib.rs"), source).expect("write lib.rs");
     git(&repo, &["add", "lib.rs"], None);
     git(&repo, &["commit", "-q", "-m", "c1"], Some(date));
 
@@ -89,14 +100,16 @@ fn add_repo(root: &Path, store: &Path, name: &str, function: &str, date: &str) {
         store.to_str().expect("utf-8 path"),
     );
     eg_ok(&["scan-history", repo_arg, "--out", graph_arg]);
-    eg_ok(&[
+    let mut ingest = vec![
         "ingest",
         graph_arg,
         "--adapter",
         "embedded",
         "--data-dir",
         store_arg,
-    ]);
+    ];
+    ingest.extend_from_slice(ingest_args);
+    eg_ok(&ingest);
 }
 
 /// The three lanes from the issue plus `query file --all-history`, which the
@@ -204,4 +217,151 @@ fn evicted_repo_leaves_union_corpus_lanes_on_a_scan_history_store() {
         "--at still resolves the evicted snapshot: {stdout}"
     );
     assert!(stdout.contains("gone_fn"), "{stdout}");
+}
+
+/// The lanes that still answered with the evicted repository after #472 and
+/// #561. Each took the store as it is read, with no eviction check of its own.
+const UNCHECKED_LANES: [&[&str]; 11] = [
+    &["ownership"],
+    &["ownership", "lib.rs"],
+    &["belief-timeline", "gone_fn"],
+    &["diagram", "gone_fn"],
+    &["debt-markers", "--all-history"],
+    &["deps", "gone_fn", "--all-history"],
+    &["transitive-callees", "gone_fn", "--all-history"],
+    &["transitive-callers", "gone_helper", "--all-history"],
+    &["path", "gone_fn", "gone_helper", "--all-history"],
+    &["blast-radius", "gone_fn", "--all-history"],
+    &["change-impact", "gone_helper", "--all-history"],
+];
+
+/// The record ID of the node called `name` in the graph file of `repo`.
+fn record_id(root: &Path, repo: &str, name: &str) -> String {
+    let graph = std::fs::read_to_string(root.join(format!("{repo}.jsonl"))).expect("graph");
+    graph
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record"))
+        .find(|record| record["name"] == name)
+        .and_then(|record| record["id"].as_str().map(str::to_owned))
+        .expect("record of the name")
+}
+
+/// Asserts that no lane, and no file made to leave the machine, holds
+/// anything of `gone` after its eviction.
+fn assert_eviction_reaches_every_answer(ingest_args: &[&str]) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path();
+    let store = root.join("st");
+    let store_arg = store.to_str().expect("utf-8 path");
+    for (name, date) in [
+        ("kept", "2026-01-01T00:00:00Z"),
+        ("gone", "2026-01-02T00:00:00Z"),
+    ] {
+        let source = format!(
+            "pub fn {name}_fn() -> u32 {{ {name}_helper() }}\n\
+             // TODO: {name}_note\n\
+             pub fn {name}_helper() -> u32 {{ 1 }}\n"
+        );
+        add_repo_with(root, &store, name, &source, date, ingest_args);
+    }
+
+    // What a lane can say about `gone`. The operator types `gone_fn` or
+    // `gone_helper`, so an echo of the argument alone is no answer.
+    let gone_ids = [
+        record_id(root, "gone", "gone_fn"),
+        record_id(root, "gone", "gone_helper"),
+    ];
+    let says_gone = |stdout: &str| {
+        ["gone@example.com", "gone_note", "lib.rs#gone_fn"]
+            .into_iter()
+            .chain(gone_ids.iter().map(String::as_str))
+            .any(|sentinel| stdout.contains(sentinel))
+    };
+    let bundle = root.join("bundle.json");
+    let export_bundle = || {
+        let _ = std::fs::remove_file(&bundle);
+        eg(&[
+            "bundle",
+            "export",
+            "--root-selector",
+            "symbol:gone_fn",
+            "--data-dir",
+            store_arg,
+            "--out",
+            bundle.to_str().expect("utf-8 path"),
+        ]);
+        std::fs::read_to_string(&bundle).unwrap_or_default()
+    };
+    let scip = root.join("index.scip");
+    let export_scip = || {
+        let scip_arg = scip.to_str().expect("utf-8 path");
+        eg_ok(&["export", "scip", "--data-dir", store_arg, "--out", scip_arg]);
+        String::from_utf8_lossy(&std::fs::read(&scip).expect("scip index")).into_owned()
+    };
+
+    for lane in UNCHECKED_LANES {
+        let (code, stdout) = query(&store, lane);
+        assert!(
+            says_gone(&stdout),
+            "{lane:?} answers before eviction (exit {code}): {stdout}"
+        );
+    }
+    assert!(says_gone(&export_bundle()), "the bundle before eviction");
+    assert!(export_scip().contains("gone_fn"), "the index before it");
+
+    let gone = root.join("gone");
+    let root_commit = git_stdout(&gone, &["rev-list", "--max-parents=0", "HEAD"]);
+    eg_ok(&[
+        "forget-repo",
+        &root_commit,
+        "--data-dir",
+        store_arg,
+        "--reason",
+        "offboarded",
+        "--confirm",
+    ]);
+
+    let mut leaks = Vec::new();
+    for lane in UNCHECKED_LANES {
+        let (_, stdout) = query(&store, lane);
+        if says_gone(&stdout) {
+            leaks.push(format!("query {}", lane.join(" ")));
+        }
+    }
+    if says_gone(&export_bundle()) {
+        leaks.push("bundle export".to_owned());
+    }
+    let index = export_scip();
+    if index.contains("gone_fn") {
+        leaks.push("export scip".to_owned());
+    }
+    assert!(
+        leaks.is_empty(),
+        "these still hold the evicted repository:\n{}",
+        leaks.join("\n")
+    );
+
+    // The other repository still answers.
+    assert!(index.contains("kept_fn"), "{index}");
+    let (code, stdout) = query(&store, &["ownership"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("kept@example.com"), "{stdout}");
+
+    // A read that names the commit still sees the history (issue #231).
+    let head = git_stdout(&gone, &["rev-parse", "HEAD"]);
+    for lane in [["ownership", "lib.rs"], ["deps", "gone_fn"]] {
+        let (code, stdout) = query(&store, &[lane[0], lane[1], "--at", &head]);
+        assert_eq!(code, 0, "{lane:?} --at: {stdout}");
+        assert!(says_gone(&stdout), "{lane:?} --at: {stdout}");
+    }
+}
+
+#[test]
+fn eviction_reaches_every_answer_over_a_history_of_copies() {
+    assert_eviction_reaches_every_answer(&[]);
+}
+
+#[test]
+fn eviction_reaches_every_answer_over_a_history_of_versions() {
+    assert_eviction_reaches_every_answer(&["--history-versions"]);
 }

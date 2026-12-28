@@ -1074,7 +1074,7 @@ fn embed_uses_default_model_when_nothing_pinned() {
 
 /// `eg query similar` must honor the config-pinned `data_dir` like the other
 /// store-backed query lanes: with `--data-dir` omitted it reaches the store
-/// lookup (here an absent semantic index) instead of failing in argument
+/// lookup (here of a store that does not exist) instead of failing in argument
 /// parsing for a "required" flag.
 #[cfg(feature = "embeddings")]
 #[test]
@@ -1085,8 +1085,10 @@ fn query_similar_resolves_the_config_pinned_data_dir() {
         .args(["query", "similar", "some::handle"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("required").not())
-        .stdout(predicate::str::contains("semantic_index_absent"));
+        .stderr(
+            predicate::str::contains("embedded store not found")
+                .and(predicate::str::contains("pinned-store")),
+        );
 }
 
 /// With neither `--data-dir` nor a pinned `data_dir`, the failure names both
