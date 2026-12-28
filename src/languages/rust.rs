@@ -26,9 +26,9 @@ use crate::{
     },
     languages::{
         common::{
-            InheritedGate, SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges,
-            next_symbol_ordinal, node_name, path_segments, reference_text_by_trigger,
-            repeatable_node_id, span,
+            Declarations, InheritedGate, SymbolBody, add_graph_edge, collapse_whitespace,
+            emit_reference_edges, next_symbol_ordinal, node_name, path_segments,
+            reference_text_by_trigger, repeatable_node_id, span,
         },
         cross_file::{
             BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
@@ -171,6 +171,38 @@ pub(super) const REFERENCE_EXCLUDED_KINDS: &[&str] = &[
 /// with `/`, string and raw string literals contain `"`, char literals `'` (the
 /// contract of [`reference_text_by_trigger`]).
 pub(super) const REFERENCE_TRIGGER_BYTES: &[u8] = b"/\"'";
+
+/// The items that a function body can declare. A declaration is not a use of
+/// the name (issue #738).
+pub(super) const DECLARATIONS: Declarations = Declarations {
+    kinds: &[
+        "function_item",
+        "function_signature_item",
+        "struct_item",
+        "enum_item",
+        "enum_variant",
+        "union_item",
+        "trait_item",
+        "type_item",
+        "associated_type",
+        "mod_item",
+        "const_item",
+        "static_item",
+        "macro_definition",
+    ],
+    keywords: &[
+        "fn",
+        "struct",
+        "enum",
+        "union",
+        "trait",
+        "type",
+        "mod",
+        "const",
+        "static",
+        "macro_rules",
+    ],
+};
 
 /// The closed panic-risk method-call set for issue #223: safe `.unwrap()` and
 /// `.expect(..)` method calls only. Unsafe variants such as
@@ -1048,6 +1080,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.source,
                 REFERENCE_EXCLUDED_KINDS,
                 REFERENCE_TRIGGER_BYTES,
+                DECLARATIONS,
             ),
         });
         let is_test_fn = self.has_test_attribute(&run);

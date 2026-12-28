@@ -60,6 +60,7 @@ mod daemon;
 mod daemon_history_reads;
 mod daemon_start;
 mod decision_write;
+mod declared_names;
 mod deep_syntax_scan;
 mod dependency_floors;
 mod deprecation_note_secret_truncation;

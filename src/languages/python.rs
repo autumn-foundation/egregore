@@ -107,6 +107,10 @@ struct Scope {
 /// expressions still count as code.
 const REFERENCE_EXCLUDED_KINDS: &[&str] = &["comment", "string_content"];
 
+/// Node kinds that declare the item in their `name` field. A declaration is not
+/// a use of the name (issue #738).
+const DECLARING_KINDS: &[&str] = &["function_definition", "class_definition"];
+
 struct PythonExtractor<'graph, 'source> {
     file: &'source SourceFile,
     file_id: &'source str,
@@ -254,7 +258,7 @@ impl<'graph, 'source> PythonExtractor<'graph, 'source> {
         self.symbol_bodies.push(SymbolBody {
             id: id.clone(),
             name: qualified_name,
-            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS),
+            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS, DECLARING_KINDS),
         });
 
         self.scope_stack.push(Scope {
