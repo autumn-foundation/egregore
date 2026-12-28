@@ -1,3 +1,4 @@
+use egregore_extract::ExtractError;
 use egregore_store::{StoreError, pack::PackError};
 use thiserror::Error;
 
@@ -9,6 +10,9 @@ pub enum ToolError {
     /// The store cannot be read.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// What an agent says cannot be written.
+    #[error(transparent)]
+    Write(#[from] ExtractError),
     /// Packed data in the store cannot be read.
     #[error(transparent)]
     Pack(#[from] PackError),

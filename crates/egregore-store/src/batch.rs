@@ -77,6 +77,8 @@ impl fmt::Display for EdgeRef {
 pub struct Batch {
     pub(crate) at: ValidTime,
     pub(crate) corrects: bool,
+    /// The nodes that change at another time than `at`.
+    pub(crate) times: BTreeMap<NodeRef, ValidTime>,
     /// `None` for a node that must be gone.
     pub(crate) nodes: BTreeMap<NodeRef, Option<Properties>>,
     /// `None` for an edge that must be gone.
@@ -98,6 +100,7 @@ impl Batch {
         Self {
             at,
             corrects: false,
+            times: BTreeMap::new(),
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
         }
@@ -149,6 +152,20 @@ impl Batch {
     /// When the batch names the node already.
     pub fn remove(&mut self, node: NodeRef) -> Result<&mut Self, StoreError> {
         self.node(node, None)
+    }
+
+    /// What the batch says of the node is true from `at`. Reports of many
+    /// moments can then share one transaction. The time of the batch must not
+    /// be later. An edge of the batch changes at the later time of its ends.
+    pub fn date(&mut self, node: NodeRef, at: ValidTime) -> &mut Self {
+        self.times.insert(node, at);
+        self
+    }
+
+    /// The time from which what the batch says of an edge is true.
+    pub(crate) fn edge_time(&self, edge: &EdgeRef) -> ValidTime {
+        let time = |node| self.times.get(node).copied().unwrap_or(self.at);
+        time(&edge.source).max(time(&edge.target))
     }
 
     /// The edge is there, with exactly these properties.

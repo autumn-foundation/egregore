@@ -1,12 +1,15 @@
 //! `symbol_context`: what the store knows about one symbol.
 
+use aletheia_egregore::evidence_answers::tool_symbol_context_from_records_with_candidate;
+use aletheia_egregore::ir::{EdgeLabel as Relation, GraphRecord};
 use egregore_store::read::{Entry, Way};
 use egregore_store::{EdgeLabel, Store, Value as Stored};
 use serde_json::{Value, json};
 
 use crate::error::ToolError;
+use crate::records::{Records, record_id};
 use crate::view::{View, by_id, id_of, repo_name};
-use crate::{handle, questions, row};
+use crate::{evidence, handle, questions, row};
 
 /// The most characters of a doc comment or a signature.
 const MOST_TEXT: usize = 2_000;
@@ -114,14 +117,17 @@ fn ambiguous(view: &View<'_>, name: &str, symbols: &[&Entry]) -> Result<Value, T
 fn context(view: &View<'_>, symbol: &Entry) -> Result<Value, ToolError> {
     let mut facts = vec![fact(view, symbol)?];
     let mut links = Vec::new();
+    let mut holders = Vec::new();
     let path = symbol.stored.text("path").unwrap_or_default();
-    for file in view.files(path)?.iter().filter(|file| file.live) {
+    let files = view.files(path)?;
+    for file in files.iter().filter(|file| file.live) {
         // Of two repositories with one name, only one has the symbol.
         let owner = |entry| Ok::<_, ToolError>(view.owner(entry)?.map(Entry::key));
         if owner(file)? != owner(symbol)? {
             continue;
         }
         facts.push(fact(view, file)?);
+        holders.push(file);
         for arrow in view
             .store
             .arrows(symbol.id(), Way::In, EdgeLabel::Contains)?
@@ -140,29 +146,46 @@ fn context(view: &View<'_>, symbol: &Entry) -> Result<Value, ToolError> {
             }
         }
     }
+    let reported = reports(view, symbol, &holders)?;
     let name = symbol.stored.text("name").unwrap_or_default();
     Ok(json!({
         "ok": true,
         "symbol_name": row::clean(name),
         "source_facts": facts,
         "topology_edges": links,
-        // Step 4 of the ADR brings what agents and people report.
-        "observations": [],
-        "decisions": [],
-        "project_state": [],
-        "artifacts": [],
-        "verification_evidence": [],
+        "observations": reported["observations"],
+        "decisions": reported["decisions"],
+        "project_state": reported["project_state"],
+        "artifacts": reported["artifacts"],
+        "verification_evidence": reported["verification_evidence"],
+        // The store has no measured drift and no approved rules.
         "drift_history": [],
-        "unresolved": [],
+        "unresolved": reported["unresolved"],
         "policy": [],
-        "store_coverage": {
-            "code_graph": true,
-            "agent_memory": false,
-            "project": false,
-            "artifact": false,
-            "verification": false,
-        },
+        "store_coverage": evidence::coverage(view.store)?,
     }))
+}
+
+/// What people and agents report about a symbol and its file, by the rules of
+/// `eg query context`.
+fn reports(view: &View<'_>, symbol: &Entry, files: &[&Entry]) -> Result<Value, ToolError> {
+    let seeds = files.iter().copied().chain([symbol]).map(Entry::id);
+    let mut records = Records::around(view, seeds, evidence::HOPS, 0)?;
+    let anchor = record_id(symbol);
+    for file in files {
+        // The rules find the file of a symbol through this.
+        records.list.push(GraphRecord::edge(
+            Relation::Contains,
+            record_id(file),
+            anchor.clone(),
+            None,
+            "contains".to_owned(),
+        ));
+    }
+    let list = &records.list;
+    let mut answer = tool_symbol_context_from_records_with_candidate(list, "", Some(&anchor));
+    records.show(&mut answer);
+    Ok(answer)
 }
 
 fn fact(view: &View<'_>, entry: &Entry) -> Result<Value, ToolError> {

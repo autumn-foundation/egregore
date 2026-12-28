@@ -36,30 +36,6 @@ pub(crate) fn head_display(head: &SnapshotHead) -> String {
     }
 }
 
-/// Builds the human-oriented explanation for a freshness verdict.
-pub(crate) fn freshness_message(verdict: Freshness) -> String {
-    match verdict {
-        Freshness::Fresh => {
-            "store matches the current working tree (HEAD unchanged, tree clean)".to_owned()
-        }
-        Freshness::StaleHead => {
-            "current HEAD differs from the stored snapshot; queried file/span handles may be \
-             invalid — re-scan before citing them"
-                .to_owned()
-        }
-        Freshness::StaleDirty => {
-            "working tree has uncommitted changes relative to the stored snapshot; queried \
-             file/span handles may be invalid — re-scan before citing them"
-                .to_owned()
-        }
-        Freshness::Unknown => {
-            "store predates snapshot stamping or no Git context exists; freshness cannot be \
-             determined"
-                .to_owned()
-        }
-    }
-}
-
 /// Computes the store-freshness assessment shared by `eg freshness` and the MCP
 /// freshness stamp (issue #220).
 ///
@@ -226,7 +202,7 @@ fn assess_freshness_citing<R: RecordShape>(
         current_head,
         current_dirty,
         stored_snapshot: stored.cloned(),
-        message: freshness_message(verdict),
+        message: verdict.message().to_owned(),
     }
 }
 

@@ -746,7 +746,9 @@ fn candidate_handles(
 }
 
 /// True when the frame is a standard-library or dependency frame.
-fn is_external(frame: &StackFrame) -> bool {
+/// Whether a frame is in the standard library or a dependency.
+#[must_use]
+pub fn is_external(frame: &StackFrame) -> bool {
     if let Some(module) = frame.module_path.as_deref() {
         let root = module.split("::").next().unwrap_or(module);
         if STDLIB_MODULE_ROOTS.contains(&root) {
@@ -786,7 +788,8 @@ fn version_recency_key(record: &GraphRecord) -> (u8, Option<DateTime<chrono::Fix
 
 /// The last `::`-delimited segment of a frame's module path (the simple symbol
 /// name), stripped of any trailing hash disambiguator (`::h1a2b3c`).
-fn simple_name(frame: &StackFrame) -> Option<&str> {
+#[must_use]
+pub fn simple_name(frame: &StackFrame) -> Option<&str> {
     let module = frame.module_path.as_deref()?;
     let last = module.rsplit("::").next()?;
     if last.is_empty() { None } else { Some(last) }

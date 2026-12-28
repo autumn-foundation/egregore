@@ -1,0 +1,76 @@
+# Reports in the new store
+
+Step 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md).
+A report is what a person, an agent or a running program says: a task, a review,
+a check, a claim, a post, an error or a span. `crates/egregore-extract` writes
+them to [the new store](store.md). **Nothing in `eg` uses this yet.**
+
+## The feeds
+
+`egregore_extract::feeds` has one function per feed. Each one keeps the format
+and the rules of the feed that `eg serve` has today, so a bad line fails the
+whole batch and nothing is written.
+
+| Feed | Function | Format |
+|---|---|---|
+| Code | `Extractor::scan`, `Extractor::replay` | [extractor.md](extractor.md) |
+| Issues, pull requests, reviews | `feeds::github` | [import-github.md](import-github.md) |
+| Local tasks | `feeds::project` | [local-project-jsonl.md](local-project-jsonl.md) |
+| Runs of agents | `feeds::runs` | [littleguy-run.md](littleguy-run.md) |
+| Board posts | `feeds::board` | [board-post.md](board-post.md) |
+| Logs | `feeds::logs` | [log-graph.md](log-graph.md) |
+| Spans | `feeds::spans` | [span-rollup.md](span-rollup.md) |
+
+- The same batch again writes nothing.
+- A large batch takes several transactions. A batch that stops half way leaves
+  what it wrote, and the same batch again adds the rest.
+- A feed can name what no other feed has sent yet. That link is left out, and the
+  answer lists it. An agent that names something unknown gets an error, and
+  nothing is written.
+
+## Where each record goes
+
+| `eg` | The new store |
+|---|---|
+| `Task`, `GitHubIssue`, `PR` | `Task`, with its `handle` (`owner/repo#12`) and `url` |
+| `AcceptanceCriterion` | `Criterion`, contained by its `Task` |
+| `Review`, and each change of one | `Review` |
+| `Verification` and the other proofs | `Check` |
+| `AgentRun` and its tool calls | `Run`, with the calls in `tools` |
+| `Observation`, `Decision`, `Failure` | The same names. They are claims of their `author` |
+| A board post | `Post`. It is not an `Observation`, so it is never read as a claim |
+| `ErrorSignature` | `ErrorSignature`, and a `Frame` for each place of its backtrace that is not in a library |
+| `LogOccurrenceBucket` | `ErrorHour`, contained by its `ErrorSignature` |
+| `SpanSignature` | `SpanSignature` |
+| `SpanBucket` | A row in the `spans` of a `SpanHour` |
+| `Agent`, `AgentSession`, `AgentTurn`, `ExternalLink`, `ExternalIdentity`, `LogSource` | Properties of what has them |
+| `LogEvent` | Nothing. It repeats the text of its signature |
+
+- `ABOUT` goes from a report to the code, commit or report that it is about.
+  `relation` has the names of today, such as `FAILED_ON`. It stays when the code
+  is deleted, because the claim was made.
+- A report says all of its links each time. A link that it no longer says ends.
+- A key is the start of the hash in the record ID of `eg`.
+- The time of a report is when it happened, not when it came.
+
+## Errors and spans find their code late
+
+A log can come before the code that it names. So an error or a span has a place,
+and a question finds the code there, at the commit that ran when the store has
+it. No pass has to run after a feed.
+
+- `ErrorSignature -MENTIONS-> Frame`. A `Frame` has a `file` with a `line`, or
+  the last part of a name in `function`. Errors with the same place share it.
+- A `SpanSignature` has the same properties for its one place.
+
+## Hours of spans
+
+A `SpanHour` is one hour of one revision of a service. It holds the numbers of
+each kind of span in one packed property, by the key of the `SpanSignature`.
+
+A node for each kind of span and hour took about 4 KB, and a fleet makes
+thousands each day. On 2026-12-28, 24,000 of them took about 86 MB more than the
+same data in hours of a service.
+
+An hour can come in several parts. Each part adds its kinds of span, and one that
+comes again replaces its numbers.

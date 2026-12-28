@@ -7,9 +7,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use egregore_extract::find;
 use egregore_store::pack::{Span, find_line};
 use egregore_store::read::{Entry, EntryId, Way};
-use egregore_store::{EdgeLabel, NodeLabel, NodeRef, Store, ValidTime, Value};
+use egregore_store::{EdgeLabel, NodeLabel, Store, ValidTime, Value};
 
 use crate::error::ToolError;
 use crate::questions;
@@ -253,19 +254,8 @@ fn whole(file: &Entry) -> Option<Span> {
 /// The node that an ID of an answer names, or a record ID of the old store,
 /// deleted or not.
 pub fn by_id(store: &Store, id: &str) -> Result<Option<Entry>, ToolError> {
-    if let Some(key) = record_key(id) {
-        for label in [NodeLabel::Symbol, NodeLabel::File, NodeLabel::Repo] {
-            if let Some(entry) = store.entry(&NodeRef::new(label, key))? {
-                return Ok(Some(entry));
-            }
-        }
-        return Ok(None);
-    }
-    let Some((label, key)) = id.split_once(':') else {
-        return Ok(None);
-    };
-    match NodeLabel::from_name(label) {
-        Some(label) => Ok(store.entry(&NodeRef::new(label, key))?),
+    match find(store, id)? {
+        Some(node) => Ok(store.entry(&node)?),
         None => Ok(None),
     }
 }

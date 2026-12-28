@@ -25,8 +25,8 @@ fn labels() -> Vec<NodeLabel> {
     labels
 }
 
-/// How far to trust what a node says.
-const fn domain(label: NodeLabel) -> &'static str {
+/// The domain of the records of `eg` that stand for a label.
+pub const fn domain(label: NodeLabel) -> &'static str {
     match label {
         NodeLabel::Repo
         | NodeLabel::File
@@ -37,13 +37,18 @@ const fn domain(label: NodeLabel) -> &'static str {
         | NodeLabel::Dependency
         | NodeLabel::Commit
         | NodeLabel::Ingest => "codegraph",
-        NodeLabel::Task => "project",
+        NodeLabel::Task | NodeLabel::Criterion | NodeLabel::Review => "project",
+        NodeLabel::Check => "verification",
         NodeLabel::Run
         | NodeLabel::Decision
         | NodeLabel::Failure
         | NodeLabel::Observation
         | NodeLabel::Post => "agent_memory",
-        NodeLabel::ErrorSignature | NodeLabel::SpanSignature => "log",
+        NodeLabel::ErrorSignature
+        | NodeLabel::Frame
+        | NodeLabel::ErrorHour
+        | NodeLabel::SpanSignature
+        | NodeLabel::SpanHour => "log",
     }
 }
 

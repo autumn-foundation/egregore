@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::error::ToolError;
 use crate::handle::{self, Target, is_module};
+use crate::known::Known;
 use crate::row;
 use crate::view::{View, id_of};
 
@@ -242,17 +243,26 @@ impl<'v, 's> Radius<'v, 's> {
         counts["tests"] = json!(covering.total);
         cut("untested_symbols", &untested, BLAST_RADIUS_TEST_DEPTH);
         counts["untested_symbols"] = json!(untested.total);
-        // Step 4 of the ADR brings the tasks, failures, logs and traces.
-        for name in [
-            "tasks",
-            "runtime_failures",
-            "agent_failures",
-            "runtime",
-            "runtime_spans",
-        ] {
-            counts[name] = json!(0);
-        }
-        let diagnostics: Vec<Value> = truncations.iter().map(truncated).collect();
+        let known = Known::about(self.view, &self.seeds, &radius)?;
+        let mut few = |name: &str, rows: Vec<Value>| {
+            let total = rows.len();
+            let rows = rows.into_iter().take(MOST_ROWS).collect();
+            let rows = Rows { rows, total };
+            cut(name, &rows, 1);
+            counts[name] = json!(total);
+            rows.rows
+        };
+        let tasks = few("tasks", known.tasks);
+        let runtime_failures = few("runtime_failures", known.attempts.runtime);
+        let agent_failures = few("agent_failures", known.attempts.agent);
+        let seen = known.errors.len() + known.spans.len();
+        let mut runtime = few("runtime_errors", known.errors);
+        runtime.extend(few("runtime_spans", known.spans));
+        counts["runtime"] = json!(seen);
+        let mut diagnostics = known.attempts.diagnostics;
+        diagnostics.extend(truncations.iter().map(truncated));
+        diagnostics.sort_by_key(Value::to_string);
+        diagnostics.dedup();
         code["truncations"] = json!(truncations);
 
         let mut anchors = Vec::new();
@@ -267,9 +277,12 @@ impl<'v, 's> Radius<'v, 's> {
             "counts": counts,
             "code": code,
             "tests": { "covering": covering.rows, "untested_symbols": untested.rows },
-            "project": { "status": "no_project_data", "tasks": [] },
-            "history": { "runtime_failures": [], "agent_failures": [] },
-            "runtime": [],
+            "project": { "status": known.project, "tasks": tasks },
+            "history": {
+                "runtime_failures": runtime_failures,
+                "agent_failures": agent_failures,
+            },
+            "runtime": runtime,
             "diagnostics": diagnostics,
             "corpus_mode": CorpusMode::HeadAnchored.as_str(),
             "corpus_mode_source": "default",

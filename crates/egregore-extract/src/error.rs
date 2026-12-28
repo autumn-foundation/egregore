@@ -31,6 +31,15 @@ pub enum ExtractError {
         /// The reason.
         source: PackError,
     },
+    /// A report has no time.
+    #[error("record {0} has no time")]
+    NoTime(String),
+    /// An hour of spans comes without the kind of span.
+    #[error("record {0} does not come with its kind of span")]
+    NoSpan(String),
+    /// A report is about something that the store does not have.
+    #[error("{} is about {}, which the store does not have", .0.from, .0.to)]
+    Dangling(crate::Unlinked),
     /// A parser says something that the store has no place for.
     #[error("{path}: no place in the store for {what}")]
     NoPlace {
