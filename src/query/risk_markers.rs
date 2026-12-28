@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::inventory_scope::InventoryView;
+use super::inventory_scope::{InventoryView, row_order};
 use super::{RepositoryIndex, path_is_under_prefix};
 use crate::ir::{GraphRecord, NodeKind};
 
@@ -397,32 +397,12 @@ pub fn risk_markers<'a>(
         });
     }
 
-    markers.sort_by(|a, b| risk_marker_sort_key(a).cmp(&risk_marker_sort_key(b)));
+    markers.sort_by(|a, b| row_order(a.record).cmp(&row_order(b.record)));
 
     Ok(RiskMarkerInventory {
         markers,
         at_commit: view.at_commit,
     })
-}
-
-/// Deterministic ordering key for risk-marker rows:
-/// `(repo_relative_path, span.start_byte, git_commit, record_id)`.
-fn risk_marker_sort_key<'k>(marker: &RiskMarkerRow<'k>) -> (&'k str, usize, &'k str, &'k str) {
-    match marker.record {
-        GraphRecord::Node {
-            repo_relative_path,
-            span,
-            temporal,
-            id,
-            ..
-        } => (
-            repo_relative_path.as_deref().unwrap_or(""),
-            span.map_or(0, |s| s.start_byte),
-            temporal.as_ref().map_or("", |t| t.git_commit.as_str()),
-            id.as_str(),
-        ),
-        _ => ("", 0, "", ""),
-    }
 }
 
 #[cfg(test)]

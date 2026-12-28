@@ -1,6 +1,6 @@
 // ── Marker-inventory scope rejection (issue #196) ─────────────────────────────
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::liveness::Liveness;
 use super::{RepositoryIndex, path_is_under_prefix};
@@ -56,6 +56,9 @@ impl InventoryScopeError {
 
 /// The scope a marker-inventory lane reads, resolved once from its selectors.
 ///
+/// It also answers which markers of that scope are rows ([`Self::markers`]) and
+/// which symbol encloses each ([`Self::innermost_enclosing`]).
+///
 /// One implementation of the stage the four contained-marker lanes
 /// (`debt-markers`, `unwrap-expect`, `unsafe-sites`, `suppressions`) run before
 /// collecting rows, and that `risk-markers` runs up to its scope check:
@@ -72,7 +75,10 @@ impl InventoryScopeError {
 /// [`Self::require_scope`] is the scope-existence check (issue #196) for lanes
 /// whose markers are owned through `CONTAINS` edges. `risk-markers` keeps its
 /// own check because the scanner wires no `CONTAINS` edge to a `Diagnostic`
-/// node, so it attributes markers to a repository through their file.
+/// node, so it attributes markers to a repository through their file. For that
+/// reason it also keeps its own row collection and enclosing-symbol guard; a
+/// change to the latest-write rule of [`latest_writes`] (issue #432) belongs in
+/// `risk_markers.rs` too.
 #[derive(Debug)]
 pub struct InventoryView<'v> {
     /// The normalized path prefix, when one was supplied.
@@ -243,6 +249,171 @@ impl<'v> InventoryView<'v> {
                 prefix: prefix.to_owned(),
             })
         }
+    }
+
+    /// The `kind` markers in scope, one per row, in [`row_order`]: the latest
+    /// write of each (issue #432) that has a path and a span, that the selected
+    /// repository owns, in the selected view and under the prefix.
+    #[must_use]
+    pub fn markers<'a>(
+        &self,
+        records: &'a [GraphRecord],
+        marker_kind: NodeKind,
+    ) -> Vec<&'a GraphRecord> {
+        let writes = records
+            .iter()
+            .filter(|r| matches!(r, GraphRecord::Node { kind, .. } if *kind == marker_kind));
+        let mut markers = latest_writes(writes);
+        markers.retain(|record| {
+            let GraphRecord::Node {
+                repo_relative_path: Some(path),
+                span: Some(_),
+                ..
+            } = record
+            else {
+                return false;
+            };
+            self.owned_by_repo(record)
+                && self.in_selected_view(record)
+                && self
+                    .prefix
+                    .is_none_or(|prefix| path_is_under_prefix(path, prefix))
+        });
+        markers.sort_by(|a, b| row_order(a).cmp(&row_order(b)));
+        markers
+    }
+
+    /// The narrowest of `symbols` whose span covers `marker` in the same file
+    /// version; `None` when the marker sits at module top level. Symbols of one
+    /// width tie-break on record ID.
+    #[must_use]
+    pub fn innermost_enclosing<'a>(
+        &self,
+        symbols: &SymbolsByPath<'a>,
+        marker: &GraphRecord,
+    ) -> Option<&'a GraphRecord> {
+        let GraphRecord::Node {
+            repo_relative_path: Some(path),
+            span: Some(marker_span),
+            ..
+        } = marker
+        else {
+            return None;
+        };
+        symbols
+            .get(path.as_str())?
+            .iter()
+            .filter_map(|&symbol| match symbol {
+                GraphRecord::Node {
+                    span: Some(span), ..
+                } => Some((span, symbol)),
+                _ => None,
+            })
+            .filter(|(span, symbol)| {
+                span.start_byte <= marker_span.start_byte
+                    && marker_span.end_byte <= span.end_byte
+                    && self.same_file_version(marker, symbol)
+            })
+            .min_by_key(|(span, symbol)| (span.end_byte - span.start_byte, symbol.id()))
+            .map(|(_, symbol)| symbol)
+    }
+
+    /// Whether `node`, at the path of `marker`, is of the same version of the
+    /// same file: pinned to the marker's commit, or live when neither is
+    /// pinned, and of the marker's own repository. Two repositories can share a
+    /// path (and, for clones of one history, even a commit SHA), and a lane
+    /// must never cite a symbol of the other one.
+    #[must_use]
+    pub fn same_file_version(&self, marker: &GraphRecord, node: &GraphRecord) -> bool {
+        let same_version = match (commit_of(marker), commit_of(node)) {
+            (Some(marker_sha), Some(node_sha)) => marker_sha == node_sha,
+            (None, None) => !self.is_tombstoned(node.id()),
+            _ => false,
+        };
+        same_version && self.index.owner_of(node.id()) == self.index.owner_of(marker.id())
+    }
+}
+
+/// The `Symbol` nodes that can enclose a marker, by repo-relative path.
+pub type SymbolsByPath<'a> = BTreeMap<&'a str, Vec<&'a GraphRecord>>;
+
+/// The latest write of every `Symbol` that has a path and a span, by path.
+#[must_use]
+pub fn symbols_by_path(records: &[GraphRecord]) -> SymbolsByPath<'_> {
+    let writes = records.iter().filter(|r| {
+        matches!(
+            r,
+            GraphRecord::Node {
+                kind: NodeKind::Symbol,
+                repo_relative_path: Some(_),
+                span: Some(_),
+                ..
+            }
+        )
+    });
+    let mut by_path = SymbolsByPath::new();
+    for symbol in latest_writes(writes) {
+        if let GraphRecord::Node {
+            repo_relative_path: Some(path),
+            ..
+        } = symbol
+        {
+            by_path.entry(path.as_str()).or_default().push(symbol);
+        }
+    }
+    by_path
+}
+
+/// `writes` without the superseded writes of a current-tree node, in the order
+/// given.
+///
+/// An append-only `--graph` holds every physical write of a node: a re-ingest,
+/// or a re-add after a tombstone, can move its span. The embedded `--data-dir`
+/// read returns only the latest, so an earlier one here would count a marker
+/// twice or cite a stale span (issue #432). History-backed versions are keyed
+/// by commit and all kept.
+fn latest_writes<'a>(writes: impl Iterator<Item = &'a GraphRecord>) -> Vec<&'a GraphRecord> {
+    let writes: Vec<&GraphRecord> = writes.collect();
+    let latest: BTreeMap<&str, usize> = writes
+        .iter()
+        .enumerate()
+        .filter(|(_, write)| commit_of(write).is_none())
+        .map(|(position, write)| (write.id(), position))
+        .collect();
+    writes
+        .iter()
+        .enumerate()
+        .filter(|(position, write)| {
+            commit_of(write).is_some() || latest.get(write.id()) == Some(position)
+        })
+        .map(|(_, write)| *write)
+        .collect()
+}
+
+/// The commit a history-backed node is pinned to.
+fn commit_of(record: &GraphRecord) -> Option<&str> {
+    record
+        .temporal()
+        .map(|temporal| temporal.git_commit.as_str())
+}
+
+/// The documented row order of the marker-inventory lanes:
+/// `(repo_relative_path, span.start_byte, git_commit, record_id)`.
+#[must_use]
+pub fn row_order(record: &GraphRecord) -> (&str, usize, &str, &str) {
+    match record {
+        GraphRecord::Node {
+            repo_relative_path,
+            span,
+            id,
+            ..
+        } => (
+            repo_relative_path.as_deref().unwrap_or(""),
+            span.map_or(0, |s| s.start_byte),
+            commit_of(record).unwrap_or(""),
+            id.as_str(),
+        ),
+        _ => ("", 0, "", ""),
     }
 }
 
