@@ -329,3 +329,5 @@ mod write_error_remedy;
 mod long_name_scan;
 // Warden: eg scan holds the graph it writes once, not several times over.
 mod scan_memory_peak;
+// Issue #777: a file with a syntax error never answers `complete`.
+mod syntax_errors;

@@ -53,7 +53,8 @@ The links of the file itself, such as its imports, count from the first line.
   same code again writes nothing, also from a new process.
 - A write that changes something adds one `Ingest` node, and sets `head`, `dirty`
   and `ingested` of the `Repo`. A new problem, such as a file that no parser can
-  read, is a change too.
+  read, is a change too. A file with a syntax error is read and is a problem as
+  well (`syntax_error <path>`), because symbols of it can be missing.
 - A write that is not later than the last one starts one microsecond after it.
 - A write that fits in one transaction is all or nothing. A first scan of a large
   repository takes several. Each node is written with the link that holds it, and

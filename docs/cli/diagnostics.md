@@ -24,6 +24,16 @@ the scanner mints:
 | unsupported macro invocation | `unsupported macro invocation println!` | a `macro_invocation` naming no uniquely resolvable repo-defined macro: external macros (e.g. `println!`), or a repo name defined zero or ≥2 times |
 | unresolved call | `unresolved call external_crate::missing_fn` | a call with no in-repo resolution target |
 | unresolved dispatch | `unresolved trait-dispatch target Trait::method (no in-crate implementor method)` | a trait call with no matching implementor |
+| syntax error (`name`: `syntax_error`) | `syntax error: 3 places in this file did not parse, symbols can be missing` | the file parsed with errors (issue #777), so code near them can have no record |
+
+A file has at most one `syntax_error` marker, however many errors it holds. Its
+span is the first place that did not parse and the summary counts the places.
+The parser guesses how to go on after an error, so a missing symbol can be
+outside the span: read the whole file as incomplete. A stray `<<<<<<<` from a
+merge is the common cause. All four languages have the marker. Valid code that
+a Tree-sitter grammar does not know yet gets it too, even when no symbol was
+lost. A file that does not parse at all is skipped instead (see
+[scan.md](scan.md)).
 
 A `macro_invocation` that names exactly one repo-defined `macro_rules!`
 macro does not surface here at all: it resolves repo-wide to a `CALLS`

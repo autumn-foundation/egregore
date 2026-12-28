@@ -429,6 +429,25 @@ fn a_new_problem_is_recorded_when_no_code_changed() {
 }
 
 #[test]
+fn a_syntax_error_is_a_problem_of_the_scan_and_the_file_stays() {
+    let demo = Demo::new();
+    let store = demo.open();
+    let mut extractor = demo.extractor(&store);
+    demo.scan(&mut extractor, 1);
+    demo.put("src/greet.rs", &format!("{USE}<\npub fn lost() {{}}\n"));
+    let report = demo.scan(&mut extractor, 2);
+    assert_eq!((report.at, report.unread), (Some(at(2)), 0));
+    assert!(live(&store, &demo.repository().file("src/greet.rs")).is_some());
+    let repo = demo.repository().node().key.into();
+    let ingests = store.with(NodeLabel::Ingest, "repo", &repo).unwrap();
+    let problems: Vec<_> = ingests
+        .iter()
+        .filter_map(|ingest| live(&store, ingest).unwrap().remove("problems"))
+        .collect();
+    assert_eq!(problems, [Value::from("syntax_error src/greet.rs")]);
+}
+
+#[test]
 fn a_secret_in_the_code_never_reaches_the_store() {
     // In parts, so that no scanner takes this file for a leak.
     let secret = ["gh", "p_", "0123456789abcdefghijABCDEFGHIJ012345"].concat();
