@@ -727,7 +727,7 @@ pub(super) fn resolve_callee(written: &str, imports: &Imports<'_>, file: FileKey
 /// Conservative: any mention of the name other than as the called function (a
 /// parameter, a `let` or `match` pattern, a nested `fn`, a value) counts, and
 /// so does a body that is missing or does not parse.
-fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
+pub(super) fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
     let Some(body) = body else { return true };
     let Some(syntax) = rust_parser().and_then(|mut parser| parse_rust(&mut parser, body)) else {
         return true;

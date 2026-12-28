@@ -83,6 +83,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub fn evil() -> u32 { crate::helper().unwrap() }\n\
          pub unsafe fn raw() {}\n\
          pub fn lose() { let _ = std::fs::write(\"x\", \"\"); }\n\
+         pub async fn stall() { std::thread::sleep(WAIT) }\n\
          pub fn stop() { std::process::exit(1) }\n\
          pub fn order(s: std::collections::HashSet<u8>) -> Vec<u8> { s.into_iter().collect() }\n\
          pub fn open() {}\npub fn check() {}\n\
@@ -106,6 +107,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub fn evil() -> u32 { crate::helper().unwrap() + 1 }\n\
          pub unsafe fn raw() {}\n\
          pub fn lose() { let _ = std::fs::write(\"x\", \"\"); }\n\
+         pub async fn stall() { std::thread::sleep(WAIT) }\n\
          pub fn stop() { std::process::exit(1) }\n\
          pub fn order(s: std::collections::HashSet<u8>) -> Vec<u8> { s.into_iter().collect() }\n\
          pub fn open() {}\npub fn check() {}\n\
@@ -216,6 +218,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["file", &evil_file, "--at", &head, "--graph", history_s],
         vec!["debt-markers", "--graph", graph_s],
         vec!["unsafe-sites", "--graph", graph_s],
+        vec!["async-blocking", "--graph", graph_s],
         vec!["dropped-errors", "--graph", graph_s],
         vec!["effects", "--graph", graph_s],
         vec!["call-habits", "--min-support=2", "--graph", graph_s],

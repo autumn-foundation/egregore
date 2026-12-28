@@ -248,6 +248,7 @@ pub const LANES: &[&[&str]] = &[
     &["file", "src/shapes.rs", "--format", "text"],
     &["load-bearing"],
     &["stability"],
+    &["async-blocking"],
     &["dropped-errors"],
     &["effects"],
     &["call-habits", "--min-support", "2"],
