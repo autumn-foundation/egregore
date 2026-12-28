@@ -1204,6 +1204,37 @@ fn method_call_means_the_named_types_own_method_within_one_file() {
     }
 }
 
+/// A call form without a call-site fact keeps its textual edge next to a call
+/// that the repo-wide pass owns, and no edge is stored twice.
+#[test]
+fn qualified_trait_call_survives_a_path_call_of_the_same_name() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\n\nimpl A {\n    pub fn f() {}\n}\n\npub trait T {\n    fn f();\n}\n\npub struct B;\n\nimpl T for B {\n    fn f() {}\n}\n\npub fn plain() {\n    A::f();\n    <B as T>::f();\n}\n\npub fn in_macro() {\n    A::f();\n    assert_eq!(<B as T>::f(), ());\n}\n\npub fn both() {\n    A::f();\n    B::f();\n    <B as T>::f();\n}\n",
+    )]);
+    for caller in ["plain", "in_macro"] {
+        assert_eq!(scan.call(caller, "A::f"), Some("resolved"), "{caller}");
+        assert_eq!(
+            scan.call(caller, "T for B::f"),
+            Some("unlabeled"),
+            "{caller}"
+        );
+    }
+    assert_eq!(scan.call("both", "A::f"), Some("resolved"));
+    let edges = |target: &str| {
+        let (source, target) = (scan.id("both"), scan.id(target));
+        scan.0
+            .iter()
+            .filter(|record| {
+                record["label"] == "CALLS"
+                    && record["source"] == source
+                    && record["target"] == target
+            })
+            .count()
+    };
+    assert_eq!(edges("T for B::f"), 1);
+}
+
 /// A same-named function in a child module does not hide the root's import.
 #[test]
 fn child_module_function_does_not_hide_an_import() {

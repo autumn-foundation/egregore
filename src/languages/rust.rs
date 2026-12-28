@@ -354,6 +354,9 @@ struct RustExtractor<'graph, 'source> {
     /// Written paths to bind once the whole file is indexed, because a module
     /// sees its items and imports whatever their order.
     unbound_paths: Vec<UnboundPath>,
+    /// `(caller ID, callee name)` of each path call that has no call-site fact:
+    /// `<B as T>::f()`, `Set::<u8>::new()`. Only the textual pass sees these.
+    factless_calls: BTreeSet<(String, String)>,
 }
 
 /// A written path whose [`PathBinding`] waits for the end of the walk.
@@ -488,6 +491,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             glob_import_modules: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
+            factless_calls: BTreeSet::new(),
         }
     }
 
@@ -1182,6 +1186,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
                     let receiver_scope = self.call_receiver_scope(child);
                     self.record_call_site(fact, receiver_scope);
+                } else if let Some(name) = self.path_call_name(child) {
+                    self.factless_calls.insert((caller_id.to_owned(), name));
                 }
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
             }
@@ -1568,6 +1574,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             _ => return None,
         };
         callee.into_fact(caller_id, caller_name, span(node))
+    }
+
+    /// The last segment of the path that `call` calls, `None` for another form.
+    fn path_call_name(&self, call: Node<'_>) -> Option<String> {
+        let function = call.child_by_field_name("function")?;
+        let function = function.child_by_field_name("function").unwrap_or(function);
+        (function.kind() == "scoped_identifier")
+            .then(|| node_name(function, self.source))
+            .flatten()
     }
 
     /// The callee of a bare call `name()`.
@@ -3135,7 +3150,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // label, same-file targets included. The textual pass stays silent for
         // each key with that last segment (`now` and `a::now`), so its unlabeled
         // edges never collide with the owning pass's stable edge IDs. A call
-        // inside a macro has a call-site fact too, so no call is lost.
+        // inside a macro has a call-site fact too. A call without one
+        // (`<B as T>::f()`) keeps its textual edge where the owning pass
+        // certainly makes no edge to the same target.
         let mut keys_by_name: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
         for key in self.definitions.keys() {
             let name = key.rsplit("::").next().unwrap_or(key);
@@ -3152,6 +3169,13 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 )
             })
             .flatten()
+            .filter(|(caller_id, key)| {
+                let call = (caller_id.clone(), key.clone());
+                !(self.factless_calls.contains(&call)
+                    && self
+                        .facts
+                        .never_links(caller_id, key, &self.definitions[key]))
+            })
             .collect();
         // A block-local `fn` shadows its bare simple name for the enclosing
         // body (issue #422): the text pass must not emit an edge from the

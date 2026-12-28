@@ -560,6 +560,8 @@ impl RustExtractor<'_, '_> {
             }
             "::" => {
                 let Some(start) = tokens.path_start(name) else {
+                    let call = (body.caller_id.to_owned(), tokens.text(name).to_owned());
+                    self.factless_calls.insert(call);
                     return;
                 };
                 let written = tokens.nodes[start].start_byte()..tokens.nodes[name].end_byte();

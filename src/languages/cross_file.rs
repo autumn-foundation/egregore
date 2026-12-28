@@ -318,6 +318,35 @@ impl CallSiteFact {
         };
         Some(vec![owner, name])
     }
+
+    /// Whether the repo-wide pass can link this call to `target`, a definition
+    /// of the caller's file that has the callee's simple name. `false` only
+    /// when that is certain from the call alone.
+    fn may_mean(&self, target: &DefinitionFact) -> bool {
+        if self.calls_local_binding {
+            return false;
+        }
+        if !self.own_functions.is_empty() {
+            return self.own_functions.contains(&target.id);
+        }
+        let names_its_type = match self.call_kind {
+            CallKind::Direct | CallKind::Method => false,
+            CallKind::SelfMethod => true,
+            // The first segment of `a::f()` can be a crate.
+            CallKind::Path => self
+                .callee_segments
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|owner| owner.starts_with(char::is_uppercase)),
+        };
+        !names_its_type
+            || self.named_suffix().is_none_or(|suffix| {
+                // A leading crate name is no part of the definition's path.
+                let owner_and_name = &suffix[suffix.len().saturating_sub(2)..];
+                segments_end_with(&target.match_segments, owner_and_name)
+            })
+    }
 }
 
 /// A syntactic struct-literal construction site `Type { … }` found inside a
@@ -669,6 +698,23 @@ impl FileFacts {
                     .iter()
                     .any(|definition| segments_end_with(&definition.match_segments, &suffix))
             })
+        })
+    }
+
+    /// Whether the repo-wide pass certainly makes no edge from `caller_id` to
+    /// the file's last definition of `name`, whose record ID is `target_id`.
+    pub(crate) fn never_links(&self, caller_id: &str, name: &str, target_id: &str) -> bool {
+        let target = self
+            .definitions
+            .iter()
+            .rfind(|definition| definition.simple_name == name);
+        target.is_some_and(|target| {
+            target.id == target_id
+                && !self.call_sites.iter().any(|call| {
+                    call.caller_id == caller_id
+                        && call.callee_segments.last().is_some_and(|last| last == name)
+                        && call.may_mean(target)
+                })
         })
     }
 
