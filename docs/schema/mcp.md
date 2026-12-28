@@ -200,7 +200,8 @@ GitHub short handle, or local JSONL handle.
 | `task_id` | string | stable | Resolved canonical task record ID |
 | `tasks` | array | stable | The anchor task row(s) (§5.3) |
 | `acceptance_criteria` | array | stable | Linked-item rows (§5.3); a row with `status: "verified"` may carry a nested `verification_record` object (provisional) |
-| `source_facts` | array | stable | §5.1 |
+| `corpus_mode` | string | provisional | The corpus of `source_facts`: `head_anchored`, or `single_snapshot` when the store does not know its `HEAD` (#767) |
+| `source_facts` | array | stable | §5.1. Each cited record once, at `HEAD`; then those that the current code no longer has, with `status: "deleted"` and a `deletion` object (both provisional, absent on a live row; #767) |
 | `observations` | array | stable | §5.2. `Decision` records never appear here; see `decisions` |
 | `decisions` | array | provisional | §5.9; added by #191 |
 | `artifacts` | array | stable | §5.3 |

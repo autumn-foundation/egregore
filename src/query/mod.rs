@@ -80,6 +80,7 @@ mod stability;
 mod stale_mentions;
 mod subsystem;
 mod symbols;
+mod task_code_facts;
 mod task_evidence;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.
 mod task_ready;
@@ -197,6 +198,7 @@ pub use stability::*;
 pub use stale_mentions::*;
 pub use subsystem::*;
 pub use symbols::*;
+pub use task_code_facts::*;
 pub use task_evidence::*;
 pub use test_hazards::*;
 pub use transaction_time::*;

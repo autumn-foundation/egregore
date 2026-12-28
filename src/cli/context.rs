@@ -555,5 +555,7 @@ pub(crate) fn context_source_fact<'a>(
             .or_else(|| temporal.as_ref().map(|t| t.valid_time.as_str())),
         language: language.as_deref(),
         symbol_kind: symbol_kind.as_deref(),
+        status: None,
+        deletion: None,
     })
 }

@@ -265,6 +265,31 @@ fn source_fact_schema() -> Value {
     })
 }
 
+/// A `source_facts` row of `task_evidence`: a deleted record is marked
+/// (issue #767).
+fn task_source_fact_schema() -> Value {
+    let mut schema = source_fact_schema();
+    schema["properties"]["status"] = json!({
+        "const": "deleted",
+        "description": "Present only when the current code no longer has the record."
+    });
+    schema["properties"]["deletion"] = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["basis", "note"],
+        "properties": {
+            "basis": { "type": "string", "enum": ["commit", "refresh", "absent_at_head"] },
+            "deleted_in_commit": { "type": "string" },
+            "deleted_at": { "type": "string" },
+            "scanned_head_commit": { "type": "string" },
+            "tombstone_record_id": { "type": "string" },
+            "note": { "type": "string" }
+        },
+        "description": "How the record was deleted. Present with `status`."
+    });
+    schema
+}
+
 fn observation_schema() -> Value {
     let mut props = record_header_properties();
     extend_props(
@@ -724,12 +749,17 @@ fn task_evidence_schema() -> Value {
         "properties": {
             "ok": { "const": true },
             "task_id": { "type": "string" },
+            "corpus_mode": {
+                "type": "string",
+                "enum": ["head_anchored", "single_snapshot"],
+                "description": "The corpus that `source_facts` was read from."
+            },
             "tasks": { "type": "array", "items": linked_item_schema() },
             "acceptance_criteria": {
                 "type": "array",
                 "items": acceptance_criterion_schema()
             },
-            "source_facts": { "type": "array", "items": source_fact_schema() },
+            "source_facts": { "type": "array", "items": task_source_fact_schema() },
             "observations": { "type": "array", "items": observation_schema() },
             "decisions": { "type": "array", "items": decision_schema() },
             "artifacts": { "type": "array", "items": linked_item_schema() },

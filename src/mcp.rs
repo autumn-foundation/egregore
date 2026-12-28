@@ -2414,14 +2414,24 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
         })
         .collect();
 
+    let (corpus_mode, ..) = query::disclose_corpus(records, query::CorpusMode::HeadAnchored);
     // Reuses the index built above: each build scans the whole graph and
     // allocates the node/edge/tombstone maps plus a temporal resolver, so a
     // second one would double that cost per request for no benefit.
-    let source_facts: Vec<Value> = ctx
-        .source_facts
-        .iter()
-        .filter_map(|r| record_to_source_fact(r, &trust))
-        .collect();
+    let source_facts: Vec<Value> = query::task_code_facts(
+        records,
+        &[],
+        &ctx.cited_code,
+        &query::RepositoryIndex::build(records),
+        corpus_mode,
+    )
+    .iter()
+    .filter_map(|fact| {
+        let mut row = record_to_source_fact(fact.record, &trust)?;
+        fact.mark(&mut row);
+        Some(row)
+    })
+    .collect();
     let observations: Vec<Value> = ctx
         .observations
         .iter()
@@ -2459,6 +2469,7 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
     json!({
         "ok": true,
         "task_id": task_id,
+        "corpus_mode": corpus_mode.as_str(),
         "tasks": tasks,
         "acceptance_criteria": acceptance_criteria,
         "source_facts": source_facts,

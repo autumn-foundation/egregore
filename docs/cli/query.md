@@ -28,7 +28,7 @@ eg query similar <HANDLE> --data-dir <DIR>  [--limit N] [--format json|text]
 eg query implementors <TRAIT> --graph <PATH>   [--at <COMMIT>] [--as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query implementors <TRAIT> --data-dir <DIR> [--at <COMMIT>] [--as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query context  <NAME>  --graph <PATH>    [--repo-path <DIR>] [--max-records N] [--candidate <RECORD_ID|FILE:SPAN>] [--max-tokens N | --max-bytes N]
-eg query task     <HANDLE> --graph <PATH>
+eg query task     <HANDLE> --graph <PATH> [--at-head | --all-history]
 eg query task-ready       --graph <PATH>    [--format json|text]
 eg query task-ready       --data-dir <DIR>  [--format json|text]
 eg query task-overlap     --graph <PATH>    [--format json|text] [--status <LIST>]

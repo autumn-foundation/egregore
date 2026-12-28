@@ -199,7 +199,7 @@ wins and this document needs a fix.
 | `browse_nodes`          | implemented | those of the MCP `browse_nodes` tool, all optional | The answer of the MCP `browse_nodes` tool (ADR 0024) |
 | `node_neighbors`        | implemented | `id: string`, `limit?: u64` | The answer of the MCP `node_neighbors` tool (ADR 0024) |
 | `freshness_basis`       | implemented | none | What a client needs to judge how fresh the store is (ADR 0024) |
-| `criteria_for_task`      | implemented | `task_id: string`            | Task acceptance-criteria/evidence context over [`docs/schema/project-graph.md`](project-graph.md); daemon face of `eg query task`. |
+| `criteria_for_task`      | implemented | `task_id: string`, `all_history?: bool` | Task acceptance-criteria/evidence context over [`docs/schema/project-graph.md`](project-graph.md); daemon face of `eg query task`. |
 | `tests_for_symbol`       | implemented | `handle: string`, `max_depth?: u64` (default 5, min 1), `repo?: string`, `at?: string`, `as_of?: string` | Tests that exercise a symbol over inbound `CALLS` edges (issue #126); daemon face of `eg query tests`. |
 
 Partial-name symbol matching (`eg query symbols <PATTERN>`, issue #102) is
@@ -923,6 +923,15 @@ A repository that resolves but has **zero** scoped sessions is a successful
 is an answer, never a `404` and never a fabricated row. Sessions with no
 derivable repository scope surface under `unresolved_repository_scope`.
 
+### `criteria_for_task` — cited code (issue #767)
+
+`source_facts` lists each cited code record once, as it is at `HEAD`, then the
+deleted ones with `status: "deleted"` and the `deletion` object of
+`symbol_by_name`. `params.all_history: true` lists every commit's version and
+marks none; it is refused with `as_of`. `corpus_mode` is `head_anchored`,
+`single_snapshot` or `union`. With `as_of.valid_time` the section lists every
+version up to that instant, and the answer has no `corpus_mode`.
+
 ### `observations_for_symbol` / `criteria_for_task` — the `trust` field (issue #114)
 
 The two cross-domain verbs return code facts, agent observations, project
@@ -955,7 +964,7 @@ query over an unchanged store yields byte-identical labels.
 **Parity:** the daemon and `eg query context` / `eg query task` call the same
 derivation, so the *rule* cannot drift between transports. Caveat: the CLI lanes
 derive over their corpus-filtered slice (`--at-head` / `--all-history`) while
-this surface has no corpus selector. `observations_for_symbol` answers from the
+`observations_for_symbol` has no corpus selector. It answers from the
 HEAD-anchored corpus, the default of `eg query context`, so it differs only from
 a lane run with `--all-history`.
 
