@@ -173,6 +173,12 @@ Evidence-backed context for a named code symbol, trust-separated by domain.
 Empty result: a symbol with no records returns the **`no_match`** error
 (§5.8), never an empty `ok: true` payload — so "not found" is unambiguous.
 
+Over a store that holds Git history the answer is about the code at `HEAD`, as
+in `eg query context`. A symbol that was deleted before `HEAD` is `no_match`,
+by its name and as a `candidate`, and never makes a live name ambiguous. A live
+symbol is listed once, at its current span. `symbol_at` (with a commit) reads
+code that is gone.
+
 ### 4.3 `task_evidence`
 
 Evidence-backed context for a task: canonical record ID, GitHub URL,
@@ -271,6 +277,9 @@ summaries, and redaction markers.
 A resolved target with no recorded failures returns a successful,
 explicitly-empty answer (empty sections + `safety_note`) — distinct from an
 unresolvable handle, which is a structured error.
+
+Over a store that holds Git history a code handle names the code at `HEAD`: a
+symbol or file that was deleted or moved away before `HEAD` is `no_match`.
 
 **Errors** — see §5.8: `missing_argument` (empty `handle`),
 `unsupported_handle` (malformed canonical ID), `ambiguous_handle`

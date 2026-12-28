@@ -2123,12 +2123,21 @@ pub fn tool_symbol_context_from_records(records: &[GraphRecord], symbol_name: &s
 /// When `candidate` is `None`, the name is resolved with
 /// [`query::symbol_context`]: a name shared by distinct identities returns
 /// the `ambiguous_symbol` disambiguation error instead of a blended answer.
+///
+/// The answer is about the code at `HEAD`, as `eg query context` gives it:
+/// `records` may hold deleted code and old versions, and those are absent
+/// here ([`query::current_state_view`], issue #756).
 #[must_use]
 pub fn tool_symbol_context_from_records_with_candidate(
     records: &[GraphRecord],
     symbol_name: &str,
     candidate: Option<&str>,
 ) -> Value {
+    // Which domains the store holds is a fact about all of it.
+    let coverage = query::StoreCoverage::from_records(records);
+    let view = query::current_state_view(records, &query::RepositoryIndex::build(records));
+    let records: &[GraphRecord] = &view;
+
     // Disambiguated re-query: anchor on exactly one symbol identity.
     if let Some(selector) = candidate {
         let anchor = records
@@ -2161,7 +2170,7 @@ pub fn tool_symbol_context_from_records_with_candidate(
             GraphRecord::Node { name: Some(n), .. } => n.as_str(),
             _ => selector,
         };
-        return symbol_context_payload(records, &ctx, name);
+        return symbol_context_payload(records, &ctx, name, coverage);
     }
 
     let ctx = query::symbol_context(records, symbol_name);
@@ -2201,7 +2210,7 @@ pub fn tool_symbol_context_from_records_with_candidate(
         });
     }
 
-    symbol_context_payload(records, &ctx, symbol_name)
+    symbol_context_payload(records, &ctx, symbol_name, coverage)
 }
 
 /// Renders the `ok:true` symbol-context payload from a resolved
@@ -2211,6 +2220,7 @@ fn symbol_context_payload(
     records: &[GraphRecord],
     ctx: &query::SymbolContext<'_>,
     symbol_name: &str,
+    coverage: query::StoreCoverage,
 ) -> Value {
     let trust = query::TrustIndex::build(records);
 
@@ -2297,10 +2307,9 @@ fn symbol_context_payload(
         "drift_history": drift_history,
         "unresolved": unresolved,
         "policy": policy,
-        // Issue #196: store-level domain presence. The twins always receive
-        // the full record slice (`get_all_records`), so `from_records` reads
-        // the whole store.
-        "store_coverage": crate::query::StoreCoverage::from_records(records),
+        // Issue #196: store-level domain presence, read from the records
+        // before the cut to `HEAD`.
+        "store_coverage": coverage,
     })
 }
 
@@ -2496,9 +2505,15 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
 /// Rows reuse the CLI's redaction-safe serializers — no raw transcript text,
 /// command stdout/stderr, or patch hunks appear anywhere; only hashes,
 /// handles, bounded summaries, and redaction markers.
+///
+/// A handle names the code at `HEAD`, as in `eg query failures`: `records` may
+/// hold deleted code and old versions, and those are absent here
+/// ([`query::current_state_view`], issue #756).
 #[must_use]
 pub fn tool_failure_history_from_records(records: &[GraphRecord], handle: &str) -> Value {
     let repo_index = query::RepositoryIndex::build(records);
+    let view = query::current_state_view(records, &repo_index);
+    let records: &[GraphRecord] = &view;
     let target = match query::resolve_failure_handle(records, handle, &repo_index, None) {
         Ok(target) => target,
         Err(query::FailureHandleError::Ambiguous { handle, candidates }) => {

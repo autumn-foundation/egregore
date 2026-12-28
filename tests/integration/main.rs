@@ -143,6 +143,7 @@ mod mcp;
 mod mcp_contract;
 mod mcp_failure_history;
 mod mcp_freshness;
+mod mcp_head_view;
 mod mcp_record_observation;
 mod mcp_search_code;
 mod mcp_stdio;
