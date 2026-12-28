@@ -98,7 +98,9 @@ The graph keeps one edge per callee, not per call. When a function writes calls
 of one name in several ways (`a.save()` and `b.save()`) on different threads, the
 graph does not say which of them the edge is. That is counted in
 `unproven_call_count` too, never guessed. Calls whose full path or import proves
-that they are the callee are placed one by one.
+that they are the callee are placed one by one. An edge whose call is not found
+in the body, for example because it is in an unread macro, is counted there as
+well.
 
 ### Checked against public crates
 

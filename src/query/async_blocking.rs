@@ -26,7 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
 
-use self::regions::{AsyncContext, Call, Class, Shape, Site, function_item, parameters, read};
+use self::regions::{
+    AsyncContext, Call, Class, Shape, Site, function_item, last_name, parameters, read,
+};
 use super::dropped_errors::{callee, method_call, spaced, text};
 use super::effects::{
     Callee, EffectKind, EffectsError, FileKey, Function, Imports, compact_path, declares_type,
@@ -639,7 +641,9 @@ impl CallReader<'_, '_> {
     /// Whether the function written `path` returns a `builder`.
     fn makes(&self, builder: &Builder, path: Node<'_>) -> bool {
         let path = compact_path(text(path, self.source));
-        self.makers.contains(&(builder.ty, last_name(&path)))
+        let full = self.full_path(&path);
+        let name = last_name(full.as_deref().unwrap_or(&path));
+        self.makers.contains(&(builder.ty, name))
             || match resolve_callee(&path, self.imports, self.file) {
                 Callee::Imported(api, _) => builder.made_by.contains(&api.as_str()),
                 Callee::Unbound => builder.made_by.contains(&path.trim_start_matches("::")),
@@ -771,10 +775,6 @@ struct Lane<'a, 'i, 'o> {
     options: &'o AsyncBlockingOptions<'o>,
 }
 
-fn last_name(path: &str) -> &str {
-    path.rsplit("::").next().unwrap_or(path)
-}
-
 fn is_method(graph: &ReachGraph<'_, '_>, id: &str) -> bool {
     matches!(
         graph.nodes.get(id),
@@ -853,6 +853,11 @@ impl<'a> Lane<'a, '_, '_> {
                 continue;
             }
             let sites = self.sites_of(caller, edge.0, edges);
+            if sites.is_empty() {
+                // Called by a name that nothing ties to the function.
+                open += 1;
+                continue;
+            }
             let mut by_class: BTreeMap<Class, (String, usize)> = BTreeMap::new();
             for (site, _) in &sites {
                 by_class
@@ -1147,12 +1152,19 @@ fn read_bodies<'a>(
             item,
         };
         let on_worker = entry == Some(*id);
-        let shape = read(item, &source, on_worker, |call| reader.read(&call));
+        let mut shape = read(item, &source, on_worker, |call| reader.read(&call));
+        let mut full_paths: BTreeMap<String, Option<String>> = BTreeMap::new();
+        shape.resolve_names(|written| {
+            full_paths
+                .entry(written.to_owned())
+                .or_insert_with(|| reader.full_path(written))
+                .clone()
+        });
         paths.push(
             shape
                 .sites
                 .iter()
-                .map(|site| reader.full_path(&site.written))
+                .map(|site| full_paths.get(&site.written).cloned().flatten())
                 .collect(),
         );
         shapes.insert(id, shape);

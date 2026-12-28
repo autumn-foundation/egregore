@@ -481,6 +481,53 @@ fn a_call_beside_a_spelled_out_one_is_not_dropped() {
     assert_eq!(report.coverage.unproven_call_count, 0);
 }
 
+/// A renamed import is the function it names, wherever a name is read.
+#[test]
+fn a_renamed_import_hides_nothing() {
+    let store = "pub fn load() { std::fs::read(\"a\").unwrap(); }\n\
+         pub fn git() -> std::process::Command { std::process::Command::new(\"git\") }\n\
+         pub fn aside(work: impl FnOnce() + Send) { tokio::task::spawn_blocking(work); }\n";
+    let ask = |source: &str| {
+        let lib = format!("{source}\npub mod store;\n");
+        ask(
+            &scan_files(&[("src/lib.rs", &lib), ("src/store.rs", store)]),
+            &AsyncBlockingOptions::default(),
+        )
+    };
+    for (source, expected) in [
+        (
+            "use crate::store::load as read_config;\npub async fn f() { read_config(); }",
+            "f: async_fn read_config -> load -> std::fs::read fs_read",
+        ),
+        (
+            "use crate::store::load as read_config;\nfn mid() { read_config(); }\n\
+             pub async fn f() { mid(); }",
+            "f: async_fn mid -> mid -> load -> std::fs::read fs_read",
+        ),
+        (
+            "use crate::store::git as tool;\npub async fn f() { tool().output().unwrap(); }",
+            "f: async_fn .output -> std::process::Command::output process",
+        ),
+    ] {
+        let report = ask(source).unwrap_or_else(|error| panic!("{error}: {source}"));
+        assert_eq!(lines(&report), [expected], "{source}");
+    }
+    for source in [
+        "use crate::store::aside as go;\npub async fn f() { go(|| crate::store::load()); }",
+        "use tokio::task::spawn_blocking as go;\n\
+         pub async fn f() { go(|| crate::store::load()).await; }",
+    ] {
+        let Err(AsyncBlockingError::NoBlockingCalls { coverage, .. }) = ask(source) else {
+            panic!("{source}");
+        };
+        assert_eq!(
+            (coverage.offloaded_call_count, coverage.unjudged_call_count),
+            (1, 0),
+            "{source}"
+        );
+    }
+}
+
 /// `ureq::get` only builds the request.
 #[test]
 fn a_request_blocks_where_it_is_sent() {

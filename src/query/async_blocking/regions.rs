@@ -146,9 +146,16 @@ struct Region {
     receiver: Option<Receiver>,
 }
 
+/// The last segment of `path`.
+pub(super) fn last_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
 /// The call a closure is handed to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Receiver {
+    /// The callee as written, for a path.
+    written: String,
     /// Last name of the callee.
     pub(super) name: String,
     /// Whether it is called as a method.
@@ -265,6 +272,7 @@ fn receiver_of(argument: Node<'_>, source: &str) -> Option<Receiver> {
         .parent()?;
     if let Some((_, name, _)) = method_call(call, source) {
         return Some(Receiver {
+            written: String::new(),
             name: name.to_owned(),
             by_method: true,
         });
@@ -272,6 +280,7 @@ fn receiver_of(argument: Node<'_>, source: &str) -> Option<Receiver> {
     let path = compact_path(text(callee(call)?, source));
     Some(Receiver {
         name: path.rsplit("::").next()?.to_owned(),
+        written: path,
         by_method: false,
     })
 }
@@ -399,6 +408,30 @@ fn site<'t, T>(
 }
 
 impl<T> Shape<T> {
+    /// Gives each function called by a path the last name of its full path, so
+    /// that `use store::load as read` hides nothing. `full_path` is asked for
+    /// every path as written.
+    pub(super) fn resolve_names(&mut self, mut full_path: impl FnMut(&str) -> Option<String>) {
+        let sites = self
+            .sites
+            .iter_mut()
+            .map(|site| (&site.written, &mut site.name, site.by_method));
+        let receivers = self
+            .regions
+            .iter_mut()
+            .filter_map(|region| region.receiver.as_mut())
+            .chain(self.handed_on.iter_mut().map(|(_, receiver)| receiver))
+            .map(|to| (&to.written, &mut to.name, to.by_method));
+        for (written, name, by_method) in sites.chain(receivers) {
+            if by_method {
+                continue;
+            }
+            if let Some(last) = full_path(written).as_deref().map(last_name) {
+                last.clone_into(name);
+            }
+        }
+    }
+
     /// Reads the calls among the tokens of a macro, which run where the macro
     /// is, as in `format!("{}", load())`. Tokens do not show where a closure or
     /// an `async` block ends, so a macro with one is left unread, and so is one
