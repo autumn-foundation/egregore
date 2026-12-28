@@ -363,6 +363,35 @@ mod tests {
         assert!(cargo_lines >= 7, "found only {cargo_lines} cargo steps");
     }
 
+    /// A cache that a pull request saves can be read by that pull request
+    /// only, and it still counts against the repository's 10 GiB. One set of
+    /// CI's caches is over 7 GB, so such copies evict trunk's set, which every
+    /// other pull request restores from (`docs/ci/test-health.md`).
+    #[test]
+    fn only_trunk_saves_a_ci_build_cache() {
+        let ci = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".github")
+            .join("workflows")
+            .join("ci.yml");
+        let text = std::fs::read_to_string(&ci)
+            .unwrap_or_else(|error| panic!("read {}: {error}", ci.display()));
+        let mut caches = 0;
+        for step in text.split("\n      - ") {
+            if !step.contains("uses: Swatinem/rust-cache@") {
+                continue;
+            }
+            caches += 1;
+            assert!(
+                step.lines().any(|line| {
+                    line.trim() == "save-if: ${{ github.ref == 'refs/heads/trunk' }}"
+                }),
+                "ci.yml: a rust-cache step must save on trunk only:\n{step}"
+            );
+        }
+        assert!(caches >= 6, "found only {caches} rust-cache steps");
+    }
+
     #[test]
     fn clippy_covers_the_workspace_and_denies_warnings() {
         assert_eq!(
