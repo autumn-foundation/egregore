@@ -337,9 +337,8 @@ impl StoreSnapshots {
     /// The stored records if they are kept and no write landed since. Never
     /// reads the store or waits for a reader.
     pub(super) fn stored_if_kept(&self) -> Option<Arc<StoredRecords>> {
-        let kept = self.stored.try_lock().ok()?;
-        let (at, stored) = kept.as_ref()?;
-        (*at == self.generation()).then(|| Arc::clone(stored))
+        let (at, stored) = self.stored.try_lock().ok()?.clone()?;
+        (at == self.generation()).then_some(stored)
     }
 
     /// The store at HEAD, from [`Self::stored`].
