@@ -2,7 +2,18 @@
 
 ## Status
 
-Accepted, 2026-12-22. Fixes the cause of #613.
+Withdrawn, 2026-12-28. `AletheiaDB` 0.5.0 keeps the IDs itself: each index
+directory has an append-only string table, and the index files store positions in
+it (its issue #4021). `string_table::pin_string_ids` is gone.
+
+`tests/integration/stored_record_repair.rs` still builds the disk of a process
+killed between the renames, for a plain and an encrypted store, and passes
+without the pin. We also killed 133 real ingests, 90 of them after the new string
+table was in place and before the other index files were. Every record that had
+reached the store stayed, with its own strings.
+
+Before that: accepted, 2026-12-22, for `AletheiaDB` 0.4.0. Fixed the cause of
+#613.
 
 ## Context
 
