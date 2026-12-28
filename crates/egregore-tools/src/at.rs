@@ -97,6 +97,7 @@ pub fn symbol_at(store: &Store, question: &AtQuestion<'_>) -> Result<Value, Tool
             symbol: then,
         });
     }
+    let mut past = handle::without_modules(past, |past| &past.symbol);
     if past.is_empty() {
         let gone = gone.and_then(row::time);
         let mut message = format!(

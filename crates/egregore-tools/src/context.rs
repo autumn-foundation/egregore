@@ -39,7 +39,8 @@ pub fn symbol_context(
         return context(&view, &symbol);
     }
     let found = handle::named(&view, name)?;
-    let live: Vec<&Entry> = found.iter().filter(|symbol| symbol.live).collect();
+    let live = found.iter().filter(|symbol| symbol.live).collect();
+    let live: Vec<&Entry> = handle::without_modules(live, |symbol| symbol);
     match live[..] {
         [symbol] => context(&view, symbol),
         [] => {

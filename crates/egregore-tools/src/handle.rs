@@ -89,7 +89,7 @@ pub fn target(
     let symbols = named(view, handle)?;
     let any = !files.is_empty() || !symbols.is_empty();
     for (kind, found) in [("file", files), ("symbol", symbols)] {
-        let live = in_scope(view, found, scope)?;
+        let live = without_modules(in_scope(view, found, scope)?, |entry| entry);
         if live.is_empty() {
             continue;
         }
@@ -106,13 +106,23 @@ pub fn target(
     nothing(view, handle, scope, any).map(Err)
 }
 
-/// The symbols with a full name, deleted or not. A module is one only when
-/// nothing else has the name.
+/// The symbols with a full name, deleted or not. Leave out the ones that the
+/// question does not mean, then ask [`without_modules`].
 pub fn named(view: &View<'_>, name: &str) -> Result<Vec<Entry>, ToolError> {
     let with = [("name", Value::from(name))];
-    let found = questions::NAMED.ask(view.store, &with)?;
-    let (modules, others): (Vec<_>, Vec<_>) = found.into_iter().partition(is_module);
-    Ok(if others.is_empty() { modules } else { others })
+    Ok(questions::NAMED.ask(view.store, &with)?)
+}
+
+/// Leaves out the modules when something else is there too.
+///
+/// This comes after the filters for the repository and for deleted code. Before
+/// them, a function of another repository would hide the module that was asked
+/// for.
+pub fn without_modules<T>(mut found: Vec<T>, symbol: impl Fn(&T) -> &Entry) -> Vec<T> {
+    if found.iter().any(|one| !is_module(symbol(one))) {
+        found.retain(|one| !is_module(symbol(one)));
+    }
+    found
 }
 
 pub fn is_module(entry: &Entry) -> bool {

@@ -26,7 +26,7 @@ use crate::view::{View, id_of};
 pub const QUERY_DEFAULT_LIMIT: usize = 100;
 /// The most rows of a page.
 pub const QUERY_MAX_LIMIT: usize = 1_000;
-/// The most characters of a page. A page ends early at a row past it.
+/// The most characters of a page. A row that goes past it is on the next page.
 const MOST_CHARACTERS: usize = 200_000;
 /// The most open queries. The one that nobody used for the longest time ends
 /// when another one needs its place.
@@ -53,9 +53,9 @@ pub struct Asked<'a> {
 
 struct Open {
     rows: Rows,
-    /// A row that did not fit on the last page, or that proved that there is
+    /// The row after the last page: it did not fit, or it proved that there is
     /// one more.
-    next: Option<Row>,
+    next: Option<Value>,
     /// [`Store::changes`] from before the query.
     changes: u64,
     started: Instant,
@@ -142,27 +142,28 @@ impl Cursors {
         let view = View::new(store)?;
         let mut rows = Vec::new();
         let mut characters = 0;
-        while rows.len() < limit && characters < MOST_CHARACTERS {
-            let next = match open.next.take() {
-                Some(row) => Some(Ok(row)),
-                None => open.rows.next(),
+        // It reads one row ahead, so that the last page has no cursor.
+        loop {
+            let row = match open.next.take() {
+                Some(row) => row,
+                None => match open.rows.next() {
+                    None => break,
+                    Some(Ok(cells)) => shown(&view, cells)?,
+                    Some(Err(error)) => return Ok(refused(&error)),
+                },
             };
-            match next {
-                None => break,
-                Some(Err(error)) => return Ok(refused(&error)),
-                Some(Ok(cells)) => {
-                    let row = shown(&view, cells)?;
-                    characters += row.to_string().len();
-                    rows.push(row);
-                }
+            let size = row.to_string().chars().count();
+            // The rows before it go out first.
+            if rows.is_empty() && size > MOST_CHARACTERS {
+                return Ok(too_large(size));
             }
+            if rows.len() == limit || characters + size > MOST_CHARACTERS {
+                open.next = Some(row);
+                break;
+            }
+            characters += size;
+            rows.push(row);
         }
-        // One row ahead, so that the last page has no cursor.
-        open.next = match open.rows.next() {
-            None => None,
-            Some(Ok(row)) => Some(row),
-            Some(Err(error)) => return Ok(refused(&error)),
-        };
         let cursor = open.next.is_some().then(|| id.to_string());
         let answer = json!({
             "ok": true,
@@ -284,6 +285,18 @@ fn refused(error: &StoreError) -> Value {
         code,
         Some(&clean(&error.to_string())),
         json!({ "hint": hint }),
+    )
+}
+
+fn too_large(size: usize) -> Value {
+    let message = format!(
+        "the next row has {size} characters and a page at most {MOST_CHARACTERS}; return fewer \
+         properties, or leave the row out"
+    );
+    row::error(
+        "row_too_large",
+        Some(&message),
+        json!({ "characters": size }),
     )
 }
 

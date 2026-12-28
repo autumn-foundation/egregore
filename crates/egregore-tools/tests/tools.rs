@@ -415,6 +415,36 @@ mod radius {
     }
 
     #[test]
+    fn code_that_is_not_asked_for_hides_no_module() {
+        let demo = Demo::new();
+        // In the other repository, `pets` is a function and no module. It ends at
+        // byte 16, and the module at byte 13.
+        let text = LIB.replace("pub mod pets;", "pub fn pets() {}");
+        demo.put("src/lib.rs", &text);
+        fs::remove_file(demo.dir.path().join("src/pets.rs")).unwrap();
+        demo.scan("other", 20);
+        let ask = |repo| {
+            blast_radius(
+                &demo.store,
+                &RadiusQuestion {
+                    handle: "pets",
+                    depth: None,
+                    repo: Some(repo),
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(ask("demo")["anchors"][0]["span"]["end_byte"], 13);
+        assert_eq!(ask("other")["anchors"][0]["span"]["end_byte"], 16);
+
+        // The deleted function does not hide the module that came in its place.
+        demo.put("src/lib.rs", LIB);
+        demo.put("src/pets.rs", PETS);
+        demo.scan("other", 30);
+        assert_eq!(ask("other")["anchors"][0]["span"]["end_byte"], 13);
+    }
+
+    #[test]
     fn it_says_what_a_scan_says() {
         let demo = Demo::new();
         let graph = aletheia_egregore::scan_repository_with_override(demo.dir.path(), Some("demo"))
@@ -820,6 +850,49 @@ mod an_own_question {
         demo.scan("demo", 20);
         let later = ask(None, same["cursor"].as_str());
         assert_eq!(later["store_changed"], true, "{later}");
+    }
+
+    #[test]
+    fn a_page_is_never_larger_than_its_limit() {
+        let demo = Demo::new();
+        let cursors = Cursors::default();
+        let ask = |text: Option<&str>, cursor: Option<&str>| {
+            let asked = Asked {
+                text,
+                cursor,
+                ..Asked::default()
+            };
+            cursors.query(&demo.store, &asked).unwrap()
+        };
+        // The store keeps about 4,000 characters of the code of a function.
+        let body = "    hello(\"cat\");\n".repeat(400);
+        let functions: Vec<String> = (0..90)
+            .map(|index| format!("pub fn long{index}() {{\n{body}}}\n"))
+            .collect();
+        demo.put("src/long.rs", &functions.concat());
+        demo.scan("demo", 20);
+        let all = "MATCH (s:Symbol) WHERE s.path = 'demo/src/long.rs' RETURN s";
+
+        let mut page = ask(Some(all), None);
+        let mut names = BTreeSet::new();
+        let mut pages = 0;
+        loop {
+            assert_eq!(page["ok"], true, "{}", page["error"]);
+            // A comma stands between two rows.
+            assert!(page["rows"].to_string().chars().count() < 200_100);
+            for row in page["rows"].as_array().unwrap() {
+                assert!(names.insert(row.to_string()));
+            }
+            pages += 1;
+            let Some(cursor) = page["cursor"].as_str() else {
+                break;
+            };
+            page = ask(None, Some(cursor));
+        }
+        assert_eq!((names.len(), pages), (90, 3));
+
+        let one = "MATCH (s:Symbol) RETURN collect(s.source) AS sources";
+        assert_eq!(code(&ask(Some(one), None)), "row_too_large");
     }
 
     #[test]
