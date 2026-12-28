@@ -335,7 +335,7 @@ fn batch(steps: &[Step], at: ValidTime) -> Result<Batch, StoreError> {
 }
 
 /// The steps in parts of `most` or fewer. No part ends between a node and the
-/// link that holds it.
+/// link that holds it, or between a commit and the link to its parent.
 pub fn parts(steps: &[Step], most: usize) -> Vec<&[Step]> {
     let mut parts = Vec::new();
     let mut rest = steps;
@@ -350,7 +350,7 @@ pub fn parts(steps: &[Step], most: usize) -> Vec<&[Step]> {
 fn cut(steps: &[Step], most: usize) -> usize {
     let holds = matches!(
         steps.get(most),
-        Some(Step::Link(edge, _)) if edge.label == EdgeLabel::Contains
+        Some(Step::Link(edge, _)) if matches!(edge.label, EdgeLabel::Contains | EdgeLabel::ParentOf)
     );
     if holds && most > 1 {
         most - 1

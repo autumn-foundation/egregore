@@ -573,6 +573,14 @@ mod reading {
         assert_eq!(store.count(LIVE, &[]).unwrap(), 1);
         let past = store.entry_at(&symbol("b"), at(3), None).unwrap().unwrap();
         assert!(past.live);
+        // Its link ended with it.
+        let callers = |at| {
+            let arrows = store.arrows_at(found[0].id(), Way::In, EdgeLabel::Calls, at);
+            arrows.unwrap().len()
+        };
+        assert_eq!((callers(at(3)), callers(at(5))), (1, 0));
+        let other = store.arrows_at(found[0].id(), Way::In, EdgeLabel::Contains, at(3));
+        assert!(other.unwrap().is_empty());
         assert!(
             store
                 .entry_at(&symbol("b"), at(-1), None)

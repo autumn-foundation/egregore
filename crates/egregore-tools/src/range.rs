@@ -256,15 +256,11 @@ fn differences(view: &View<'_>, range: &Range) -> Result<(Changes, Changes), Too
             ),
         ] {
             for entry in question.ask(view.store, &with)? {
-                // Two repositories can have one name.
                 // A manifest is a file too, with no code in it.
                 if entry.label == NodeLabel::File && entry.stored.text("language").is_none() {
                     continue;
                 }
-                let ours = view
-                    .owner(&entry)?
-                    .is_none_or(|owner| owner.key() == repo.key());
-                if !ours || is_module(&entry) || !seen.insert(entry.id()) {
+                if is_module(&entry) || !seen.insert(entry.id()) {
                     continue;
                 }
                 let node = entry.node();
@@ -272,7 +268,15 @@ fn differences(view: &View<'_>, range: &Range) -> Result<(Changes, Changes), Too
                     let then = view.store.entry_at(&node, at, None)?;
                     Ok(then.filter(|then| then.live))
                 };
-                match (then(base)?, then(head)?) {
+                let (old, new) = (then(base)?, then(head)?);
+                // Two repositories can have one name. The containment tells
+                // them apart, and a deleted node has it only in the past.
+                let at = if new.is_some() { head } else { base };
+                let owner = view.owner_at(&entry, Some(at))?;
+                if owner.is_none_or(|owner| owner.key() != repo.key()) {
+                    continue;
+                }
+                match (old, new) {
                     (None, Some(new)) => changes.added.push(new),
                     (Some(old), None) => changes.removed.push(old),
                     (Some(old), Some(new)) => {

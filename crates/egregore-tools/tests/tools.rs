@@ -1110,20 +1110,26 @@ mod ranges {
     }
 
     impl History {
-        /// The demo, a change of `hello`, one that only moves code, a new
-        /// file, and the end of `lonely`.
-        fn new() -> Self {
+        /// A repository with no commit.
+        fn empty() -> Self {
             let data = tempfile::tempdir().unwrap();
             let demo = Demo {
                 dir: tempfile::tempdir().unwrap(),
                 store: Store::open(data.path()).unwrap(),
                 _data: data,
             };
-            let mut history = Self {
+            let history = Self {
                 demo,
                 shas: Vec::new(),
             };
             history.git(0, &["init", "-q", "-b", "trunk"]);
+            history
+        }
+
+        /// The demo, a change of `hello`, one that only moves code, a new
+        /// file, and the end of `lonely`.
+        fn new() -> Self {
+            let mut history = Self::empty();
             history.demo.put("Cargo.toml", MANIFEST);
             history.demo.put("src/lib.rs", LIB);
             history.demo.put("src/helper.rs", HELPER);
@@ -1279,6 +1285,40 @@ mod ranges {
         assert_eq!(ask(format!("{one}..{one}")), "identical_endpoints");
         assert_eq!(ask(format!("{one}..{}", "0".repeat(40))), "missing_commit");
         assert_eq!(ask(format!("{one}..HEAD")), "missing_commit");
+    }
+
+    #[test]
+    fn a_deleted_symbol_of_a_repository_with_the_same_name_is_not_in_the_range() {
+        let history = History::new();
+        // `gone` ends in the range of the other history.
+        let mut other = History::empty();
+        other.demo.put("src/lib.rs", "pub fn gone() {}\n");
+        other.commit(150);
+        other.demo.put("src/lib.rs", "pub fn stays() {}\n");
+        other.commit(350);
+        let store = &history.demo.store;
+        // The name comes from the path of the remote.
+        let remotes =
+            [(&history, "one.example"), (&other, "two.example")].map(|(history, host)| {
+                let root = history.demo.dir.path();
+                let remote = format!("https://{host}/ada/same");
+                history.git(0, &["remote", "add", "origin", &remote]);
+                let repository = Repository::of(root, None);
+                Extractor::new(store, repository)
+                    .replay(root, None, |_| true)
+                    .unwrap();
+                remote
+            });
+        let question = RangeQuestion {
+            range: &format!("{}..{}", history.shas[1], history.shas[4]),
+            depth: None,
+            repo: Some(&remotes[0]),
+        };
+        let answer = range_radius(store, &question).unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        // Only `lonely`.
+        let removed = answer["range"]["removed_symbols"].as_array().unwrap();
+        assert_eq!(removed.len(), 1, "{removed:?}");
     }
 
     #[test]
