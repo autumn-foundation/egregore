@@ -751,7 +751,7 @@ fn is_continuation_line(line: &str) -> bool {
         return true;
     }
     let trimmed = line.trim_start();
-    if trimmed == "stack backtrace:" || trimmed.starts_with("note:") || trimmed.starts_with("at ") {
+    if trimmed == BACKTRACE_HEADER || trimmed.starts_with("note:") || trimmed.starts_with("at ") {
         return true;
     }
     // A non-indented backtrace frame: `<digits>: ...`.
@@ -766,6 +766,113 @@ fn is_continuation_line(line: &str) -> bool {
     false
 }
 
+/// First line of a backtrace that the Rust panic hook prints.
+const BACKTRACE_HEADER: &str = "stack backtrace:";
+
+/// The hint that std prints instead of a backtrace, for the first panic of a
+/// process only.
+const BACKTRACE_HINT_PREFIX: &str = "note: run with `RUST_BACKTRACE=";
+
+/// True for a panic header as Rust 1.73 and later print it (issue #765):
+/// `… panicked at <file>:<line>:<column>:`, with the message on the next line.
+///
+/// The older header has the message before the location and no final colon.
+fn is_modern_panic_header(line: &str) -> bool {
+    let Some((_, location)) = line.split_once("panicked at ") else {
+        return false;
+    };
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = location.trim_end().rsplitn(4, ':');
+    parts.next() == Some("")
+        && parts.next().is_some_and(is_number)
+        && parts.next().is_some_and(is_number)
+        && parts.next().is_some_and(|file| !file.is_empty())
+}
+
+/// How many of `rest`, the lines below a modern panic header, are its message.
+///
+/// The message is unmarked text of any length. When the backtrace or its hint
+/// follows, every line before that is the message. Otherwise nothing shows
+/// where it ends, so only the first line is taken; indented lines below it join
+/// as continuations. A timestamped line or another panic is never taken.
+fn panic_message_len(rest: &[&str]) -> usize {
+    for (len, line) in rest.iter().enumerate() {
+        if *line == BACKTRACE_HEADER || line.starts_with(BACKTRACE_HINT_PREFIX) {
+            return len;
+        }
+        if is_modern_panic_header(line) || parse_timestamp(line).is_some() {
+            return len.min(1);
+        }
+    }
+    rest.len().min(1)
+}
+
+/// One logical event of a plain-v1 log.
+struct PlainEvent<'a> {
+    /// One-based line the event starts on.
+    start_line: u64,
+    header: &'a str,
+    /// Every joined line; the fingerprint basis.
+    text: String,
+    /// `true` when `header` is a modern panic header.
+    modern_panic: bool,
+    /// Byte offset in `text` where backtrace frames can start. `None` when a
+    /// modern panic has no backtrace: its message can hold numbered lines (an
+    /// `anyhow` cause list) that only look like frames.
+    frames_from: Option<usize>,
+}
+
+impl PlainEvent<'_> {
+    fn push_line(&mut self, line: &str) {
+        self.text.push('\n');
+        self.text.push_str(line);
+    }
+}
+
+/// Groups the lines of a plain-v1 log into logical events.
+fn group_plain_events(text: &str) -> Vec<PlainEvent<'_>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut events: Vec<PlainEvent<'_>> = Vec::new();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
+        idx += 1;
+        if let Some(last) = events.last_mut()
+            && is_continuation_line(line)
+        {
+            if last.modern_panic {
+                // Only the first panic of a process has the hint, so in the
+                // template it would split one repeated panic in two.
+                if line.starts_with(BACKTRACE_HINT_PREFIX) {
+                    continue;
+                }
+                if line == BACKTRACE_HEADER {
+                    last.frames_from.get_or_insert(last.text.len());
+                }
+            }
+            last.push_line(line);
+            continue;
+        }
+        let modern_panic = is_modern_panic_header(line);
+        let mut event = PlainEvent {
+            start_line: idx as u64,
+            header: line,
+            text: line.to_owned(),
+            modern_panic,
+            frames_from: (!modern_panic).then_some(0),
+        };
+        if modern_panic {
+            let end = idx + panic_message_len(&lines[idx..]);
+            for message_line in &lines[idx..end] {
+                event.push_line(message_line);
+            }
+            idx = end;
+        }
+        events.push(event);
+    }
+    events
+}
+
 /// Parses a plain-v1 log into occurrences, grouping multi-line panic/backtrace
 /// continuations into one logical event.
 fn parse_plain(
@@ -774,34 +881,22 @@ fn parse_plain(
     tx_bucket: &str,
     repo_root: &Path,
 ) -> Vec<Occurrence> {
-    // (start_line, header, joined_text)
-    let mut events: Vec<(u64, String, String)> = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let one_based = (idx + 1) as u64;
-        if let Some(last) = events.last_mut()
-            && is_continuation_line(line)
-        {
-            last.2.push('\n');
-            last.2.push_str(line);
-            continue;
-        }
-        events.push((one_based, line.to_owned(), line.to_owned()));
-    }
-
     let mut occurrences = Vec::new();
-    for (start_line, header, full_text) in events {
-        let Some(severity) = severity_from_text(&header) else {
+    for event in group_plain_events(text) {
+        let Some(severity) = severity_from_text(event.header) else {
             continue;
         };
         let (valid_time, precise_time, valid_time_source, bucket_start, bucket_from_timestamp) =
-            resolve_time(parse_timestamp(&header), transaction_time, tx_bucket);
-        let (template, redacted) = fingerprint(&full_text);
-        let frames = parse_frames(&full_text, repo_root);
+            resolve_time(parse_timestamp(event.header), transaction_time, tx_bucket);
+        let (template, redacted) = fingerprint(&event.text);
+        let frames = event.frames_from.map_or_else(Vec::new, |from| {
+            parse_frames(&event.text[from..], repo_root)
+        });
         occurrences.push(Occurrence {
             severity,
             template,
             redacted,
-            source_line: start_line,
+            source_line: event.start_line,
             valid_time,
             precise_time,
             valid_time_source,
