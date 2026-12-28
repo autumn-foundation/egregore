@@ -278,9 +278,11 @@ pub struct CallSiteFact {
     /// by name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub calls_local_binding: bool,
-    /// Record IDs of the functions that a bare call names in the caller's own
-    /// module (issue #716): more than one only for `cfg` alternatives. When it
-    /// is not empty, nothing else in the repository can be the callee.
+    /// Record IDs of the functions of the caller's file that the call certainly
+    /// names: its own module's for a bare call (issue #716), those at the
+    /// written path for a path call (issue #739). More than one only for `cfg`
+    /// alternatives. When it is not empty, nothing else in the repository can
+    /// be the callee.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_functions: Vec<String>,
     /// Source span of the call expression.
@@ -297,6 +299,24 @@ impl CallSiteFact {
             || self.calls_local_binding
             || (self.call_kind == CallKind::Direct
                 && self.callee_path == Some(PathBinding::External))
+    }
+
+    /// The last segments that the callee's definition must have, or `None` when
+    /// the call names no owner: `[Widget, render]` for `ui::Widget::render()`,
+    /// for `self.render()` inside `impl Widget`, and for `w.render()` with
+    /// `w: &Widget`.
+    fn named_suffix(&self) -> Option<Vec<&str>> {
+        let name = self.callee_segments.last()?;
+        let owner = match self.call_kind {
+            CallKind::Direct => return None,
+            CallKind::Path => {
+                return (self.callee_segments.len() > 1)
+                    .then(|| self.callee_segments.iter().map(String::as_str).collect());
+            }
+            CallKind::SelfMethod => self.receiver_owner.as_deref()?,
+            CallKind::Method => qualified_leaf(self.receiver_type.as_deref()?),
+        };
+        Some(vec![owner, name])
     }
 }
 
@@ -610,31 +630,45 @@ impl FileFacts {
     /// to the repo-wide pass, because matching it by name alone is wrong.
     ///
     /// The textual pass links a simple name to the file's last definition of
-    /// it. A bare call can mean another one: its own module's function (issue
-    /// #716), or the function that an import names.
+    /// it. A call can mean another one: its own module's function (issue #716),
+    /// the function that an import or a path names, or the method of the type
+    /// that the call names (issue #739).
     pub(crate) fn textually_unmatchable_calls(&self) -> impl Iterator<Item = &CallSiteFact> {
-        let textual_targets: BTreeMap<&str, &DefinitionFact> = self
-            .definitions
-            .iter()
-            .map(|definition| (definition.simple_name.as_str(), definition))
-            .collect();
+        let mut by_name: BTreeMap<&str, Vec<&DefinitionFact>> = BTreeMap::new();
+        for definition in &self.definitions {
+            by_name
+                .entry(definition.simple_name.as_str())
+                .or_default()
+                .push(definition);
+        }
         self.call_sites.iter().filter(move |call| {
             if call.defies_name_match() {
                 return true;
             }
-            let target = call
+            let same_named = call
                 .callee_segments
                 .last()
-                .and_then(|name| textual_targets.get(name.as_str()));
-            let Some(target) = target.filter(|_| call.call_kind == CallKind::Direct) else {
+                .and_then(|name| by_name.get(name.as_str()));
+            let Some((target, earlier)) = same_named.and_then(|named| named.split_last()) else {
                 return false;
             };
-            match (call.own_functions.as_slice(), &call.callee_path) {
-                ([], None) => false,
-                ([], Some(PathBinding::InCrate(path))) => *path != target.qualified_name,
-                ([], Some(PathBinding::Named(_) | PathBinding::External)) => true,
-                (own, _) => own != [target.id.as_str()],
+            if !call.own_functions.is_empty() {
+                return call.own_functions != [target.id.as_str()];
             }
+            if call.call_kind == CallKind::Direct {
+                return match &call.callee_path {
+                    None => false,
+                    Some(PathBinding::InCrate(path)) => *path != target.qualified_name,
+                    Some(PathBinding::Named(_) | PathBinding::External) => true,
+                };
+            }
+            // The type that the call names has the method, and it is not (only)
+            // the last definition.
+            call.named_suffix().is_some_and(|suffix| {
+                earlier
+                    .iter()
+                    .any(|definition| segments_end_with(&definition.match_segments, &suffix))
+            })
         })
     }
 
@@ -751,7 +785,7 @@ pub fn parse_import_segments(name: &str) -> Vec<String> {
 /// the single file the group's module tree hangs off. Prefix-aware, so
 /// workspace members (`crates/foo/src/lib.rs`) classify exactly like
 /// single-crate layouts.
-fn is_crate_entry_file(path: &str) -> bool {
+pub(crate) fn is_crate_entry_file(path: &str) -> bool {
     let (_, remainder) = split_crate_prefix(path);
     let segments: Vec<&str> = remainder.iter().map(String::as_str).collect();
     let is_rs_file = |name: &str| {
@@ -2521,21 +2555,21 @@ fn walk_file_calls(
             );
             continue;
         }
-        // A function of the caller's own module is always in the caller's file,
-        // so this reads nothing from the repo-wide index.
+        // These functions are always in the caller's file, so this reads nothing
+        // from the repo-wide index.
         let own_functions: Vec<&DefinitionFact> = call
             .own_functions
             .iter()
             .filter_map(|id| definitions_by_id.get(id.as_str()).copied())
             .collect();
-        let calls_own_module = !own_functions.is_empty();
-        let candidates = if calls_own_module {
+        let calls_own_function = !own_functions.is_empty();
+        let candidates = if calls_own_function {
             own_functions
         } else {
             index.candidates(call, simple_name, caller_crate_root)
         };
         let resolution = match candidates.as_slice() {
-            [_] if calls_own_module => Some(CallResolution::Resolved),
+            [_] if calls_own_function => Some(CallResolution::Resolved),
             _ => index.call_resolution(call, &candidates, caller_crate_root),
         };
         let meaning = match (resolution, &call.dispatch_trait) {

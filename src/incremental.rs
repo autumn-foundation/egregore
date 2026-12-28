@@ -210,10 +210,13 @@ use crate::{
 /// 48 -> 49: redaction masks a quoted `KEY="..."` value whole in every
 /// spelling, and a quoted session cookie. A cache written before would replay
 /// the words that it kept; caches must rebuild.
+/// 49 -> 50: a path call carries the functions of its own file that it names
+/// (issue #739). A cache written before would keep the missing and wrong
+/// same-file edges of `super::f()`; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 49;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 50;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

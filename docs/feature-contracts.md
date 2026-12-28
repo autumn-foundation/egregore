@@ -835,6 +835,38 @@ glob import supplies the name in the other configuration. No record shape
 changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
 Tests: `tests/integration/call_callee_identity.rs`.
 
+### A path or a type picks the callee within one file (#739)
+
+The per-file text pass links a name to the file's last definition of it. When a
+call names an earlier one, that pass now stays silent and the repo-wide pass
+makes the edge, same-file target included:
+
+- `super::f()`, `crate::f()`, `self::a::f()`, `a::f()` and a call through an
+  imported module mean the function at that path. The extractor records its ID on
+  the call (`own_functions`, as for #716), and the edge is `resolved`.
+- `Self::go()`, `self.go()`, `A::go()` and `a.go()` with `a: &A` mean the method
+  of `A`, under the rules for the callee's owner above (#667).
+
+Before, such a call had an edge to the wrong definition or, in a function that has
+the callee's own name, no edge at all.
+
+A path call keeps the older rules when a module-level import binds a segment of
+the path (a `cfg` alternative), when a glob import in an enclosing block can bind
+its first segment, and for `crate::` in a file whose module path is unknown
+(`tests/common/mod.rs`). `#[cfg]` alternatives are `ambiguous` among themselves.
+
+Measured on aho-corasick, bstr, clap_builder, regex-automata, serde_json, syn and
+tokio (2026-12-28): 843 edges to the last definition are gone, and 783 `resolved`
+and 582 `ambiguous` edges to the named owner's own definitions are new. For 11 of
+the 843 no other edge replaces it; the callee is outside the graph or behind an
+import alias. On this repository 199 `resolved` edges are new.
+
+Honest limits: `super::f()` in an out-of-line `tests.rs` reaches another file, so
+it stays `ambiguous` among all functions named `f`. A receiver of unproven type
+still links only the last same-named method of its own file. No record shape
+changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 49 → 50.
+Tests: `tests/integration/call_callee_identity.rs`.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue

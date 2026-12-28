@@ -300,8 +300,9 @@ fn qualified_macro_call_survives_a_local_of_the_same_name() {
         ),
         ("src/m.rs", "pub fn walk() -> bool {\n    true\n}\n"),
     ]);
-    // Two functions are named `walk`, as for the same call outside a macro.
-    assert_eq!(scan.call("run", "walk"), Some("ambiguous"));
+    // `crate::walk` is one function, though `m` has a `walk` too (issue #739).
+    assert_eq!(scan.call("run", "walk"), Some("resolved"));
+    assert_eq!(scan.call("run", "m::walk"), None);
     assert_eq!(scan.call("elsewhere", "walk"), None);
 }
 
@@ -1112,6 +1113,95 @@ fn cfg_alternatives_of_the_own_function_are_the_only_candidates() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().all(|call| call["resolution"] == "ambiguous"));
     assert_eq!(scan.call("a::plain", "b::now"), None);
+}
+
+/// The issue #739 repro: a path names one function of the file, whichever of
+/// that name the file defines last.
+#[test]
+fn path_call_means_the_function_at_that_path_within_one_file() {
+    for path in ["super::f", "crate::f"] {
+        let source =
+            format!("pub fn f() {{}}\n\nmod t {{\n    fn f() {{\n        {path}()\n    }}\n}}\n");
+        let helper = scan(&[("src/lib.rs", &source)]);
+        assert_eq!(helper.call("t::f", "f"), Some("resolved"), "{path}");
+
+        let source = format!(
+            "pub fn f() {{}}\n\nmod t {{\n    fn f() {{}}\n\n    fn g() {{\n        {path}()\n    }}\n\n    fn in_macro() {{\n        assert_eq!({path}(), ());\n    }}\n\n    fn both() {{\n        f();\n        {path}();\n    }}\n}}\n"
+        );
+        let sibling = scan(&[("src/lib.rs", &source)]);
+        for caller in ["t::g", "t::in_macro"] {
+            assert_eq!(sibling.call(caller, "f"), Some("resolved"), "{path}");
+            assert_eq!(sibling.call(caller, "t::f"), None, "{path}");
+        }
+        assert_eq!(sibling.call("t::both", "f"), Some("resolved"), "{path}");
+        assert_eq!(sibling.call("t::both", "t::f"), Some("resolved"), "{path}");
+    }
+}
+
+/// The same for a path through a child module, `self` or an import.
+#[test]
+fn path_call_through_a_module_means_that_modules_function() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "mod a {\n    pub fn f() {}\n}\n\nmod b {\n    pub fn f() {}\n}\n\nfn child() {\n    a::f();\n}\n\nfn own() {\n    self::a::f();\n}\n\nmod c {\n    use crate::a as z;\n\n    fn alias() {\n        z::f();\n    }\n\n    fn local_alias() {\n        use super::a as y;\n        y::f();\n    }\n}\n",
+    )]);
+    for caller in ["child", "own", "c::alias", "c::local_alias"] {
+        assert_eq!(scan.call(caller, "a::f"), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(caller, "b::f"), None, "{caller}");
+    }
+    let mut ids: Vec<_> = scan.0.iter().map(|record| &record["id"]).collect();
+    let records = ids.len();
+    ids.sort_by_key(ToString::to_string);
+    ids.dedup();
+    assert_eq!(ids.len(), records, "each edge is stored once");
+}
+
+/// An import of the callee's name in the target module is a `cfg` alternative,
+/// and `crate::` in a shared test helper is not the helper file.
+#[test]
+fn path_call_yields_to_what_else_can_bind_the_name() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod b;\n#[cfg(unix)]\nfn f() {}\n#[cfg(not(unix))]\nuse b::f;\n\nmod t {\n    fn f() {}\n\n    fn g() {\n        super::f();\n    }\n}\n",
+        ),
+        ("src/b.rs", "pub fn f() {}\n"),
+        ("tests/it.rs", "mod common;\n\nfn setup() {}\n"),
+        (
+            "tests/common/mod.rs",
+            "fn setup() {}\n\npub fn go() {\n    crate::setup();\n}\n",
+        ),
+    ]);
+    assert_ne!(scan.call("t::g", "f"), Some("resolved"));
+    let source = scan.id("go");
+    assert!(!scan.0.iter().any(|record| {
+        record["label"] == "CALLS"
+            && record["source"] == source
+            && record["resolution"] == "resolved"
+    }));
+}
+
+/// A call that names a type reaches its method, though a later type of the
+/// file has a method of the same name.
+#[test]
+fn method_call_means_the_named_types_own_method_within_one_file() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\n\nimpl A {\n    pub fn go() {}\n\n    pub fn run(&self) {}\n\n    fn associated() {\n        Self::go();\n    }\n\n    fn receiver(&self) {\n        self.run();\n    }\n}\n\npub struct B;\n\nimpl B {\n    pub fn go() {}\n\n    pub fn run(&self) {}\n}\n\nmod m {\n    fn by_path() {\n        super::A::go();\n    }\n\n    fn typed(a: &super::A) {\n        a.run();\n    }\n}\n",
+    )]);
+    for (caller, method) in [
+        ("A::associated", "go"),
+        ("A::receiver", "run"),
+        ("m::by_path", "go"),
+        ("m::typed", "run"),
+    ] {
+        assert_eq!(
+            scan.call(caller, &format!("A::{method}")),
+            Some("resolved"),
+            "{caller}"
+        );
+        assert_eq!(scan.call(caller, &format!("B::{method}")), None, "{caller}");
+    }
 }
 
 /// A same-named function in a child module does not hide the root's import.
