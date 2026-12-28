@@ -195,23 +195,13 @@ diagnostic: a record that cannot be written never stops a service.
 ## Memory of a large store
 
 The daemon holds the graph. `eg serve` holds a copy only over a daemon that
-does not answer a tool itself (ADR 0024). The two tools of the explorer,
-`browse_nodes` and `node_neighbors`, need a few fields of each record, so over
-such a daemon they hold a slim copy, with the whole nodes as compressed text.
-The answers are the same.
+does not answer a tool itself (ADR 0024). Over a daemon without the verbs of
+the explorer, `browse_nodes` and `node_neighbors` read the store on each call
+and keep nothing, because they count and mark what the copy leaves out. Restart
+the daemon after an upgrade to avoid that.
 The daemon sends the records one at a time from a compressed copy, so an
 answer never exists as one text or one tree. A data feed reads the store
 only for a citation that a commit narrows.
-
-Over such an older daemon, on a store of 765,000 records (173,000 nodes,
-592,000 edges; Linux, 4 cores), the peak of both processes together:
-
-| Step | Full records | Slim copy |
-|---|---|---|
-| Daemon after its start | 3.8 GiB | 3.8 GiB |
-| First `browse_nodes` | 21 s, 5.5 GiB | 20 s, 4.3 GiB |
-| `browse_nodes` after two board feeds | 6.7 GiB | 5.6 GiB |
-| Held by `eg serve` between calls | 1.5 GiB | 0.3 GiB |
 
 `symbol_at` with `tx_as_of` makes the daemon rebuild every commit. It can need
 more memory than such a host has, so keep it off a large history store. A host

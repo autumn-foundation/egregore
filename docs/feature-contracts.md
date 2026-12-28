@@ -1950,6 +1950,21 @@ store snapshot as the records: one store copy and one engine open per answer
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
+### The explorer over a history store (#796)
+
+`browse_nodes` and `node_neighbors` show the version at `HEAD` of each node.
+Code that `HEAD` no longer has keeps its row, with its last version,
+`status: "deleted"` and `blast_radius: false`. An edge of the code that `HEAD`
+no longer has, such as a removed call, is there too, after the live edges, with
+`status: "deleted"`. `total`, `kinds`, `domains`, `counts` and `labels` include
+deleted rows, and `deleted_counts` says how many edges of a node are deleted.
+Commits, changes and every record outside the code graph are always `live`, and
+so are the edges to them. The head cut is the one of the other lanes
+(`current_view`, `head_anchored_view`). It runs over the nodes that an answer
+shows, so the count over the whole store still decodes no record. Where two
+repositories share a commit, each node follows the `HEAD` of its own. A test
+compares the rows and edges with a plain scan of `HEAD`.
+
 ### Daemon reads of a history store (#638)
 
 The daemon answers unpinned verbs from the head view of a `scan-history` store
@@ -3426,8 +3441,7 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
 store of 765,000 records peaks at 5.5 GiB over both processes, where it was
 killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and
-`node_neighbors` read it into a slim copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
-whole records take 1.5 GiB; the answers are the same. See "Memory of a large
+`node_neighbors` read it on each call and keep nothing. See "Memory of a large
 store" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
 at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
@@ -3467,7 +3481,7 @@ The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
 `blast_radius` itself (ADR 0024): it walks the stored edges from what the call names, reads only the
 records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
-commit is read whole. One read of more than 50,000 records runs at a time.
+commit is read whole, except for the two tools of the explorer. One read of more than 50,000 records runs at a time.
 What the freshness stamp reads is kept until the next write, so a burst of
 `search_code` calls reads it once.
 

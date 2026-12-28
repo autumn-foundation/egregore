@@ -534,19 +534,22 @@ fn unpinned_lanes_match_the_local_lane() {
     }
 }
 
+/// Renames `gone` in the working tree and refreshes the store.
+fn rename_gone_and_refresh(fx: &Fixture, data_dir: &Path) {
+    let repo = fx.root.join("repo");
+    let lib = fs::read_to_string(repo.join("src/lib.rs")).expect("read lib");
+    fs::write(
+        repo.join("src/lib.rs"),
+        lib.replace("pub fn gone()", "pub fn renamed()"),
+    )
+    .expect("edit lib");
+    let refresh = eg(&["refresh", utf8(&repo), "--data-dir", utf8(data_dir)]);
+    assert!(refresh.status.success(), "refresh failed: {refresh:?}");
+}
+
 #[test]
 fn a_symbol_retired_by_a_refresh_stays_searchable() {
-    let served = serve(|fx, data_dir| {
-        let repo = fx.root.join("repo");
-        let lib = fs::read_to_string(repo.join("src/lib.rs")).expect("read lib");
-        fs::write(
-            repo.join("src/lib.rs"),
-            lib.replace("pub fn gone()", "pub fn renamed()"),
-        )
-        .expect("edit lib");
-        let refresh = eg(&["refresh", utf8(&repo), "--data-dir", utf8(data_dir)]);
-        assert!(refresh.status.success(), "refresh failed: {refresh:?}");
-    });
+    let served = serve(rename_gone_and_refresh);
     for name in ["gone", "renamed", "user", "old::legacy"] {
         let result = served.verb("symbol_by_name", &json!({ "name": name }));
         let rows = facts_of_records(&result);
@@ -724,4 +727,44 @@ fn a_rebuild_that_outlasts_the_budget_is_a_query_timeout() {
             .unwrap_or_else(|| panic!("{verb} {params}: {error:#}"));
         assert_eq!(rejection.code, "query_timeout", "{verb} {params}");
     }
+}
+
+/// The rows of the explorer, against `eg query symbol` of each name: the same
+/// span, and deleted when that lane says so (issue #796).
+fn assert_explorer_matches_symbol_lane(served: &Served) -> usize {
+    let answer = served.verb("browse_nodes", &json!({ "kind": "Symbol", "limit": 200 }));
+    let payload = &answer["payload"];
+    assert!(payload["next_after"].is_null(), "one page: {payload}");
+    let rows = payload["nodes"].as_array().expect("rows");
+    assert!(!rows.is_empty());
+    let mut deleted = 0;
+    for row in rows {
+        let name = row["name"].as_str().expect("a name");
+        let (_, stdout) = served.query(&["symbol", name], false);
+        let lane = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSON"))
+            .find(|found| found["record_id"] == row["id"])
+            .unwrap_or_else(|| panic!("{name} is not in the symbol lane: {stdout}"));
+        for line in ["start_line", "end_line"] {
+            assert_eq!(row["span"][line], lane["span"][line], "{row}\n{lane}");
+        }
+        let gone = lane["status"] == "deleted";
+        assert_eq!(row["status"] == "deleted", gone, "{row}\n{lane}");
+        assert_eq!(row["blast_radius"], !gone, "{row}");
+        deleted += usize::from(gone);
+
+        let node = served.verb("node_neighbors", &json!({ "id": row["id"] }));
+        assert_eq!(&node["payload"]["node"], row, "both tools show one row");
+    }
+    deleted
+}
+
+#[test]
+fn the_explorer_shows_head_and_marks_deleted_code() {
+    let served = serve(|_, _| {});
+    let deleted = assert_explorer_matches_symbol_lane(&served);
+    assert!(deleted > 0);
+    let refreshed = serve(rename_gone_and_refresh);
+    assert_eq!(assert_explorer_matches_symbol_lane(&refreshed), deleted + 1);
 }

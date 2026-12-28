@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use aletheia_egregore::GraphRecord;
 use aletheia_egregore::code_search::{Embed, embeddable_text};
-use aletheia_egregore::explore;
+use aletheia_egregore::explore::Explorer;
 use aletheia_egregore::ir::{EmbeddingModel, NodeKind};
 use aletheia_egregore::query;
 use egregore_store::Store;
@@ -117,6 +117,7 @@ fn pages(
 
 /// `browse_nodes` for the kinds of code, for all of it and for some texts.
 pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> {
+    let explorer = Explorer::new(records.to_vec());
     let named = named(records);
     let step = named.len().div_ceil(4).max(1);
     let mut wrong = Vec::new();
@@ -158,13 +159,10 @@ pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> 
             let mut old = BTreeSet::new();
             for kind in old_kinds {
                 let (ids, _) = pages(|after| {
-                    Ok(explore::browse_nodes(
-                        records,
-                        &BrowseQuery {
-                            after,
-                            ..query(kind)
-                        },
-                    ))
+                    Ok(explorer.browse(&BrowseQuery {
+                        after,
+                        ..query(kind)
+                    }))
                 })?;
                 old.extend(ids);
             }
@@ -225,9 +223,10 @@ pub fn neighbors<'a>(
     store: &Store,
     handles: impl IntoIterator<Item = &'a str>,
 ) -> Outcome<Vec<String>> {
+    let explorer = Explorer::new(records.to_vec());
     let mut wrong = Vec::new();
     for handle in handles {
-        let old = links(&explore::node_neighbors(records, handle, Some(MOST_LINKS)));
+        let old = links(&explorer.neighbors(handle, Some(MOST_LINKS)));
         let new = links(&node_neighbors(store, handle, Some(MOST_LINKS))?);
         if old.is_some() && new.is_some() && old != new {
             wrong.push(format!(
