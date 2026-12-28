@@ -335,6 +335,8 @@ silently picks one; `unresolved` targets a `Diagnostic` carrying the redacted
 frame text, never an invented symbol; `path_only` targets the `File` node.
 Frames into stdlib/deps are classified `external` in a per-signature tally and
 mint no edge. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
+The output ingests into the `scan-history` store it was resolved in (#766): the
+edge has no commit, and the store links it to the newest version of the target.
 Frames are non-identity. A binding proves the frame NAMES the symbol, never that
 the symbol is at fault. Deterministic and byte-stable; raw log text never enters
 the graph. See `docs/cli/resolve-frames.md`.
