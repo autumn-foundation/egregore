@@ -113,6 +113,16 @@ impl Guess {
     }
 }
 
+/// The calls that no rule decides, between the seeds and other code.
+#[derive(Debug, Default)]
+struct Guesses {
+    /// The best one for each symbol at the other end. The rows show these.
+    best: BTreeMap<EntryId, Guess>,
+    /// Every one: the seed and the other end, which can be a seed too. One call
+    /// can mean several seeds, and a test of it then covers each of them.
+    pairs: BTreeMap<EntryId, BTreeSet<EntryId>>,
+}
+
 /// Rows of a group, cut, with the count of all of them.
 struct Rows {
     rows: Vec<Value>,
@@ -208,13 +218,13 @@ impl<'v, 's> Radius<'v, 's> {
             code[group.name()] = json!(rows.rows);
         }
         let mut counts = json!({ "radius": radius.len(), "code": shown });
-        let mut guessed_callers = BTreeMap::new();
+        let mut guessed_callers = Guesses::default();
         for (name, way) in [
             ("possible_callers", Way::In),
             ("possible_callees", Way::Out),
         ] {
             let guesses = self.guesses(way)?;
-            let rows = self.guess_rows(&guesses, way)?;
+            let rows = self.guess_rows(&guesses.best, way)?;
             cut(name, &rows, 1);
             counts[name] = json!(rows.total);
             code[name] = json!(rows.rows);
@@ -227,7 +237,7 @@ impl<'v, 's> Radius<'v, 's> {
         counts["outside_names"] = json!(outside.total);
         code["outside_names"] = json!(outside.rows);
 
-        let (covering, untested) = self.tests(&guessed_callers)?;
+        let (covering, untested) = self.tests(&guessed_callers.pairs)?;
         cut("covering_tests", &covering, BLAST_RADIUS_TEST_DEPTH);
         counts["tests"] = json!(covering.total);
         cut("untested_symbols", &untested, BLAST_RADIUS_TEST_DEPTH);
@@ -373,9 +383,10 @@ impl<'v, 's> Radius<'v, 's> {
 
     /// The nodes at the other end of the calls that nothing decided. A proven
     /// call of the same two symbols is not here.
-    fn guesses(&self, way: Way) -> Result<BTreeMap<EntryId, Guess>, ToolError> {
+    fn guesses(&self, way: Way) -> Result<Guesses, ToolError> {
         let store = self.view.store;
         let mut best: BTreeMap<EntryId, Guess> = BTreeMap::new();
+        let mut pairs: BTreeMap<EntryId, BTreeSet<EntryId>> = BTreeMap::new();
         // Many symbols of a file are in one set or call it.
         let mut sets: BTreeMap<EntryId, Rc<[EntryId]>> = BTreeMap::new();
         let (to_set, from_set) = match way {
@@ -394,7 +405,11 @@ impl<'v, 's> Radius<'v, 's> {
                 }
             }
             let mut guess = |other: EntryId, choices: Option<usize>| {
-                if other == from || self.seeds.contains(&other) || proven.contains(&other) {
+                if other == from || proven.contains(&other) {
+                    return;
+                }
+                pairs.entry(from).or_default().insert(other);
+                if self.seeds.contains(&other) {
                     return;
                 }
                 let guess = Guess { from, choices };
@@ -424,7 +439,7 @@ impl<'v, 's> Radius<'v, 's> {
                 }
             }
         }
-        Ok(best)
+        Ok(Guesses { best, pairs })
     }
 
     /// The names with no definition in the repository that the seeds use.
@@ -609,7 +624,10 @@ impl<'v, 's> Radius<'v, 's> {
     /// The tests that reach each changed symbol, and the symbols that none
     /// reaches. A test that needs one guess is there too, marked, because a
     /// symbol with only such tests is not untested.
-    fn tests(&self, guessed: &BTreeMap<EntryId, Guess>) -> Result<(Rows, Rows), ToolError> {
+    fn tests(
+        &self,
+        guessed: &BTreeMap<EntryId, BTreeSet<EntryId>>,
+    ) -> Result<(Rows, Rows), ToolError> {
         // Proven first, then the nearest.
         let mut found = Vec::new();
         let mut reached: BTreeSet<EntryId> = BTreeSet::new();
@@ -629,12 +647,9 @@ impl<'v, 's> Radius<'v, 's> {
                 }
             }
         }
-        let mut by_symbol: BTreeMap<EntryId, Vec<EntryId>> = BTreeMap::new();
-        for (&caller, guess) in guessed {
-            by_symbol.entry(guess.from).or_default().push(caller);
-        }
         let proven: BTreeSet<(EntryId, EntryId)> = found.iter().map(|row| (row.3, row.4)).collect();
-        for (symbol, callers) in by_symbol {
+        for (&symbol, callers) in guessed {
+            let callers: Vec<EntryId> = callers.iter().copied().collect();
             for (id, hop) in self.reach(&callers, 1)? {
                 if self.is_test(id)? && !proven.contains(&(symbol, id)) {
                     reached.insert(symbol);

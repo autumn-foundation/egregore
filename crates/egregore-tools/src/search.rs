@@ -56,6 +56,8 @@ struct State {
     index: VectorIndex,
     /// The version of each live symbol that was looked at.
     seen: HashMap<Arc<str>, ValidTime>,
+    /// The key after which the pass goes on.
+    next: String,
     /// The first pass is over.
     complete: bool,
     problem: Option<String>,
@@ -84,7 +86,7 @@ impl CodeVectors {
         model: &dyn Embed,
         mut go_on: impl FnMut() -> bool,
     ) -> Result<usize, VectorError> {
-        let mut after = String::new();
+        let mut after = self.read(|state| state.next.clone());
         let mut changed = 0;
         let view = View::new(store)?;
         loop {
@@ -94,6 +96,7 @@ impl CodeVectors {
                 .map_err(ToolError::from)?;
             let Some(last) = page.last() else {
                 self.change(|state| {
+                    state.next.clear();
                     state.complete = true;
                     state.problem = None;
                 });
@@ -101,6 +104,8 @@ impl CodeVectors {
             };
             last.key().clone_into(&mut after);
             changed += self.follow_page(&view, model, &page)?;
+            // Only now, so a page that fails is read again.
+            self.change(|state| state.next.clone_from(&after));
             if !go_on() {
                 return Ok(changed);
             }

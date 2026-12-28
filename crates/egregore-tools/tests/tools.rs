@@ -275,6 +275,47 @@ mod radius {
     }
 
     #[test]
+    fn a_guess_covers_each_symbol_that_it_can_mean() {
+        let demo = Demo::new();
+        // `x.fur()` can mean both methods, and the file has both. The second
+        // test is in the file itself.
+        demo.put(
+            "src/fur.rs",
+            "pub struct Lynx;\nimpl Lynx {\n    pub fn fur(&self) {}\n}\n\
+             pub struct Puma;\nimpl Puma {\n    pub fn fur(&self) {}\n}\n",
+        );
+        demo.put(
+            "src/lib.rs",
+            &format!(
+                "pub mod fur;\n{}",
+                LIB.replace(
+                    "    #[test]\n",
+                    "    fn soft<T>(x: &T) { x.fur(); }\n    #[test]\n    fn is_soft() { soft(&1); }\n    #[test]\n",
+                )
+            ),
+        );
+        demo.scan("demo", 20);
+        let answer = demo.radius("src/fur.rs");
+        assert_eq!(
+            answer["tests"]["untested_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["name"].as_str().unwrap().ends_with("fur"))
+                .count(),
+            0,
+            "{answer}"
+        );
+        let covering = answer["tests"]["covering"].as_array().unwrap();
+        let of_test: BTreeSet<&str> = covering
+            .iter()
+            .filter(|row| row["name"] == "tests::is_soft")
+            .map(|row| row["anchor_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(of_test.len(), 2, "{covering:?}");
+    }
+
+    #[test]
     fn a_file_stands_for_what_is_in_it() {
         let demo = Demo::new();
         let answer = demo.radius("src/lib.rs");
@@ -888,6 +929,33 @@ mod by_meaning {
         demo.scan("demo", 30);
         // Its vector is still there, but the store has the last word.
         assert!(!names(&ask("rude_words")["matches"]).contains(&"helper::rude_words"));
+    }
+
+    #[test]
+    fn a_pass_that_stops_goes_on_where_it_was() {
+        let demo = Demo::new();
+        let many: Vec<String> = (0..450)
+            .map(|n| format!("pub fn many_{n}() {{}}"))
+            .collect();
+        let many = many.join("\n");
+        demo.put("src/helper.rs", &format!("{HELPER}{many}"));
+        demo.scan("demo", 20);
+        let model = Words::default();
+        let whole = CodeVectors::default();
+        let all = whole.follow(&demo.store, &model, || true).unwrap();
+        let parts = CodeVectors::default();
+        let mut sum = 0;
+        for _ in 0..4 {
+            sum += parts.follow(&demo.store, &model, || false).unwrap();
+        }
+        assert_eq!(sum, all);
+        let ask = |vectors: &CodeVectors| {
+            let found = vectors.search(&demo.store, &model, "many_449", None, None);
+            found.unwrap()
+        };
+        assert_eq!(ask(&parts), ask(&whole));
+        assert_eq!(ask(&parts)["coverage"]["state"], "ready");
+        assert_eq!(parts.follow(&demo.store, &model, || true).unwrap(), 0);
     }
 
     #[test]
