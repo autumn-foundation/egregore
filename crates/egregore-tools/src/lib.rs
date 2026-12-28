@@ -2,7 +2,7 @@
 //!
 //! ADR `the-database-is-the-engine`, step 3. Each tool runs a few fixed
 //! queries, follows links from the nodes that they find, and formats rows. No
-//! tool loads a label to filter it here. [`questions::ALL`] lists the queries,
+//! tool loads a label to filter it here. [`questions::all`] lists the queries,
 //! and a test checks the plan of each one.
 //!
 //! The answers have the shape that `docs/schema/mcp.md` freezes. What is new

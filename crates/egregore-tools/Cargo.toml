@@ -21,6 +21,10 @@ thiserror = "2.0.18"
 egregore-extract = { path = "../egregore-extract" }
 tempfile = "3.27.0"
 
+# The budget measures memory with the allocator of `eg` (ADR 0022).
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dev-dependencies]
+tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

@@ -5,6 +5,7 @@ use std::fs;
 
 use aletheia_egregore::code_search::Embed;
 use aletheia_egregore::ir::EmbeddingModel;
+use aletheia_egregore::redaction::redact_code_graph_nodes;
 use egregore_extract::{Extractor, Repository};
 use egregore_store::schema::{Index, KEY};
 use egregore_store::{NodeLabel, Store, ValidTime, Value as Stored};
@@ -349,20 +350,21 @@ mod radius {
         let demo = Demo::new();
         let graph = aletheia_egregore::scan_repository_with_override(demo.dir.path(), Some("demo"))
             .unwrap();
-        let old = compare::Old::new(graph.records(), &demo.store).unwrap();
+        let mut records = graph.records().to_vec();
+        redact_code_graph_nodes(&mut records);
+        let old = compare::Old::new(&records, &demo.store).unwrap();
         for handle in old.sample(1_000) {
             for depth in 1..=3 {
                 let wrong = old.differences(&demo.store, handle, depth).unwrap();
                 assert!(wrong.is_empty(), "{}", wrong.join("\n"));
             }
         }
-        let records = graph.records();
         let handles = old.sample(1_000);
         for wrong in [
-            compare::others::symbols(records, &demo.store, 1_000).unwrap(),
-            compare::others::browsing(records, &demo.store).unwrap(),
-            compare::others::neighbors(records, &demo.store, handles).unwrap(),
-            compare::others::searched_texts(records, &demo.store).unwrap(),
+            compare::others::symbols(&records, &demo.store, 1_000).unwrap(),
+            compare::others::browsing(&records, &demo.store).unwrap(),
+            compare::others::neighbors(&records, &demo.store, handles).unwrap(),
+            compare::others::searched_texts(&records, &demo.store).unwrap(),
         ] {
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }

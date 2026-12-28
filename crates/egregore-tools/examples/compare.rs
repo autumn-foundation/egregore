@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use aletheia_egregore::redaction::redact_code_graph_nodes;
 use aletheia_egregore::scan_repository;
 use compare::{Old, Outcome, others};
 use egregore_extract::{Extractor, Repository};
@@ -20,9 +21,22 @@ fn differences(root: &Path, count: usize) -> Outcome<usize> {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path())?;
     Extractor::new(&store, Repository::of(root, None)).scan(root, ValidTime::now())?;
-    let graph = scan_repository(root)?;
-    let old = Old::new(graph.records(), &store)?;
+    let mut records = scan_repository(root)?.records().to_vec();
+    redact_code_graph_nodes(&mut records);
+    let old = Old::new(&records, &store)?;
+    let since = Instant::now();
+    let found = [
+        others::symbols(&records, &store, count)?,
+        others::browsing(&records, &store)?,
+        others::neighbors(&records, &store, old.sample(count.min(40)))?,
+        others::searched_texts(&records, &store)?,
+    ];
     let mut wrong = 0;
+    for difference in found.iter().flatten() {
+        println!("{difference}");
+        wrong += 1;
+    }
+    println!("the other tools took {:?}", since.elapsed());
     let mut slowest = Duration::ZERO;
     let mut asked = 0;
     for handle in old.sample(count) {
@@ -39,17 +53,6 @@ fn differences(root: &Path, count: usize) -> Outcome<usize> {
             println!("{difference}");
             wrong += 1;
         }
-    }
-    let sample = old.sample(count.min(40));
-    let found = [
-        others::symbols(graph.records(), &store, count)?,
-        others::browsing(graph.records(), &store)?,
-        others::neighbors(graph.records(), &store, sample)?,
-        others::searched_texts(graph.records(), &store)?,
-    ];
-    for difference in found.iter().flatten() {
-        println!("{difference}");
-        wrong += 1;
     }
     println!(
         "{}: {asked} of {} asked, {wrong} different, slowest answer {slowest:?}",

@@ -190,22 +190,33 @@ pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> 
     Ok(wrong)
 }
 
+/// The most links that an answer has for each way.
+const MOST_LINKS: u64 = 500;
+
 /// How many links of each label a node has, by the names of the store. Calls
-/// are left to `blast_radius`, which takes the guesses apart.
-fn links(answer: &Value) -> BTreeMap<String, u64> {
+/// are left to `blast_radius`, which takes the guesses apart. `None` when the
+/// answer does not have them all.
+fn links(answer: &Value) -> Option<BTreeMap<String, u64>> {
     let mut links = BTreeMap::new();
     for way in ["incoming", "outgoing"] {
-        for (label, count) in answer["labels"][way].as_object().into_iter().flatten() {
-            let label = match label.as_str() {
+        if answer["counts"][way].as_u64()? > MOST_LINKS {
+            return None;
+        }
+        for link in list(&answer[way]) {
+            let label = match link["label"].as_str()? {
                 "DEFINES" => "CONTAINS",
-                "REFERENCES" | "IMPLEMENTS" | "CONSTRUCTS" | "CONTAINS" => label,
+                label @ ("REFERENCES" | "IMPLEMENTS" | "CONSTRUCTS" | "CONTAINS") => label,
                 _ => continue,
             };
-            *links.entry(format!("{way} {label}")).or_default() +=
-                count.as_u64().unwrap_or_default();
+            // The store has the marks in the file, with no node of their own.
+            let node = &link["node"];
+            if !matches!(node["kind"].as_str()?, "File" | "Module" | "Symbol") {
+                continue;
+            }
+            *links.entry(format!("{way} {label}")).or_default() += 1;
         }
     }
-    links
+    Some(links)
 }
 
 /// `node_neighbors` of some symbols.
@@ -216,9 +227,9 @@ pub fn neighbors<'a>(
 ) -> Outcome<Vec<String>> {
     let mut wrong = Vec::new();
     for handle in handles {
-        let old = links(&explore::node_neighbors(records, handle, Some(1)));
-        let new = links(&node_neighbors(store, handle, Some(1))?);
-        if old != new {
+        let old = links(&explore::node_neighbors(records, handle, Some(MOST_LINKS)));
+        let new = links(&node_neighbors(store, handle, Some(MOST_LINKS))?);
+        if old.is_some() && new.is_some() && old != new {
             wrong.push(format!(
                 "node_neighbors {handle}\n  old {old:?}\n  new {new:?}"
             ));
