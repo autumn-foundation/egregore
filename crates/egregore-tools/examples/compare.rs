@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use aletheia_egregore::scan_repository;
-use compare::{Old, Outcome};
+use compare::{Old, Outcome, others};
 use egregore_extract::{Extractor, Repository};
 use egregore_store::{Store, ValidTime};
 use egregore_tools::{RadiusQuestion, blast_radius};
@@ -20,7 +20,8 @@ fn differences(root: &Path, count: usize) -> Outcome<usize> {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path())?;
     Extractor::new(&store, Repository::of(root, None)).scan(root, ValidTime::now())?;
-    let old = Old::new(scan_repository(root)?.records(), &store)?;
+    let graph = scan_repository(root)?;
+    let old = Old::new(graph.records(), &store)?;
     let mut wrong = 0;
     let mut slowest = Duration::ZERO;
     let mut asked = 0;
@@ -38,6 +39,17 @@ fn differences(root: &Path, count: usize) -> Outcome<usize> {
             println!("{difference}");
             wrong += 1;
         }
+    }
+    let sample = old.sample(count.min(40));
+    let found = [
+        others::symbols(graph.records(), &store, count)?,
+        others::browsing(graph.records(), &store)?,
+        others::neighbors(graph.records(), &store, sample)?,
+        others::searched_texts(graph.records(), &store)?,
+    ];
+    for difference in found.iter().flatten() {
+        println!("{difference}");
+        wrong += 1;
     }
     println!(
         "{}: {asked} of {} asked, {wrong} different, slowest answer {slowest:?}",

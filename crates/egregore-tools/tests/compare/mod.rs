@@ -20,6 +20,8 @@ use egregore_store::{EdgeLabel as StoreLabel, NodeLabel, NodeRef, Store};
 use egregore_tools::{RadiusQuestion, blast_radius};
 use serde_json::Value;
 
+pub mod others;
+
 pub type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// The rows of one group: key of the node, relation, direction and distance.

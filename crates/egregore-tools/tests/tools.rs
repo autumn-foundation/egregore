@@ -356,6 +356,16 @@ mod radius {
                 assert!(wrong.is_empty(), "{}", wrong.join("\n"));
             }
         }
+        let records = graph.records();
+        let handles = old.sample(1_000);
+        for wrong in [
+            compare::others::symbols(records, &demo.store, 1_000).unwrap(),
+            compare::others::browsing(records, &demo.store).unwrap(),
+            compare::others::neighbors(records, &demo.store, handles).unwrap(),
+            compare::others::searched_texts(records, &demo.store).unwrap(),
+        ] {
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
     }
 }
 

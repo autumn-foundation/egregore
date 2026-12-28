@@ -257,13 +257,16 @@ fn node_row(view: &View<'_>, entry: &Entry) -> Result<Value, ToolError> {
     let about = ["signature", "text", "summary", "doc"];
     let about = about.into_iter().find_map(|name| stored.text(name));
     let short = |text: &str| cut(text, ROW_SUMMARY_MAX_CHARS);
+    let path = view.path(entry)?;
+    // The name of a file is its path.
+    let name = title(entry).or_else(|| path.filter(|_| entry.label == NodeLabel::File));
     Ok(json!({
         "id": id_of(entry),
         "kind": entry.label.name(),
         "domain": domain(entry.label),
-        "name": title(entry).map(short),
+        "name": name.map(short),
         "symbol_kind": (entry.label == NodeLabel::Symbol).then(|| stored.text("kind").map(clean)).flatten(),
-        "path": view.path(entry)?.map(clean),
+        "path": path.map(clean),
         "span": view.span(entry)?.as_ref().map(row::lines),
         "repo": repo.map(id_of),
         "repo_display": repo.map(|repo| clean(repo_name(repo))),

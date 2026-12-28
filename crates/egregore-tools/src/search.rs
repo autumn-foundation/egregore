@@ -264,6 +264,10 @@ impl CodeVectors {
 /// The text that stands for a symbol, or `None` when it gets no vector.
 fn text(view: &View<'_>, symbol: &Entry) -> Result<Option<String>, ToolError> {
     let stored = &symbol.stored;
+    // Its text is that of everything in it, and each part has its own vector.
+    if handle::is_module(symbol) {
+        return Ok(None);
+    }
     // The function also takes a summary of the old store, where this line
     // starts the source.
     let source = format!("Source:\n{}", stored.text("source").unwrap_or_default());

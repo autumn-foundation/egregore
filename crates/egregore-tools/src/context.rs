@@ -167,12 +167,15 @@ fn context(view: &View<'_>, symbol: &Entry) -> Result<Value, ToolError> {
 }
 
 fn fact(view: &View<'_>, entry: &Entry) -> Result<Value, ToolError> {
+    let path = view.path(entry)?.map(row::clean);
+    // The name of a file is its path.
+    let name = entry.stored.text("name").map(row::clean);
     let mut fact = json!({
         "record_id": id_of(entry),
         "kind": entry.label.name(),
         "trust": "source_derived",
-        "name": entry.stored.text("name").map(row::clean),
-        "repo_relative_path": view.path(entry)?.map(row::clean),
+        "name": name.or_else(|| path.clone()),
+        "repo_relative_path": path,
         "span": view.span(entry)?.as_ref().map(row::span),
         "git_commit": view.commit(entry)?,
         "valid_time": row::time(entry.since),
