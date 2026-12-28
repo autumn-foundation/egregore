@@ -61,6 +61,8 @@ mod deps;
 mod diagnostics;
 #[cfg(all(test, feature = "embeddings"))]
 mod doc_command_drift;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_surface_map;
 mod doctor;
 mod drift;
 mod drift_reach;

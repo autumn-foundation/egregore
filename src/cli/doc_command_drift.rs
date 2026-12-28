@@ -32,7 +32,9 @@ use super::Cli;
 
 /// The full clap tree is deep enough to overflow the 2 MiB default stack of a
 /// debug test thread while it is built, so tree work runs on a larger stack.
-fn with_built_cli<T: Send + 'static>(f: impl FnOnce(&clap::Command) -> T + Send + 'static) -> T {
+pub(super) fn with_built_cli<T: Send + 'static>(
+    f: impl FnOnce(&clap::Command) -> T + Send + 'static,
+) -> T {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
