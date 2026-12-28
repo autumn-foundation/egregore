@@ -339,6 +339,58 @@ fn a_call_that_blocks_in_several_ways_is_one_row_with_every_kind() {
     assert_eq!(report.rows[0].reached_kinds, kinds);
 }
 
+/// Issue #803: `AssertUnwindSafe` wraps a closure and does not call it.
+#[test]
+fn a_closure_in_a_wrapper_runs_where_the_call_around_it_says() {
+    let ask = |body: &str| {
+        answer_of(&format!(
+            "use std::panic::{{AssertUnwindSafe, AssertUnwindSafe as Safe, catch_unwind}};\n\
+             fn off<F: FnOnce() + Send>(work: F) {{\n\
+                 tokio::task::spawn_blocking(AssertUnwindSafe(work));\n\
+             }}\n\
+             fn here<F: FnOnce()>(work: F) {{ catch_unwind(AssertUnwindSafe(work)).ok(); }}\n\
+             fn keep<F: FnOnce()>(work: F) {{ let _later = AssertUnwindSafe(work); }}\n\
+             pub async fn f() {{ {body} }}\n\
+             pub async fn anchor() {{ std::process::Command::new(\"git\").output(); }}\n"
+        ))
+        .expect("the anchor row")
+    };
+    // (rows, offloaded, unjudged), the row of `anchor` left out.
+    for (body, expected) in [
+        ("let _w = std::panic::AssertUnwindSafe(CLOSURE);", (0, 0, 1)),
+        (
+            "tokio::task::spawn_blocking(std::panic::AssertUnwindSafe(CLOSURE)).await;",
+            (0, 1, 0),
+        ),
+        (
+            "std::panic::catch_unwind(std::panic::AssertUnwindSafe(CLOSURE));",
+            (1, 0, 0),
+        ),
+        ("let _w = Safe(CLOSURE);", (0, 0, 1)),
+        (
+            "tokio::task::spawn_blocking(Safe(CLOSURE)).await;",
+            (0, 1, 0),
+        ),
+        ("catch_unwind(Safe(CLOSURE));", (1, 0, 0)),
+        ("off(AssertUnwindSafe(CLOSURE));", (0, 1, 0)),
+        ("off(CLOSURE);", (0, 1, 0)),
+        ("here(CLOSURE);", (1, 0, 0)),
+        ("keep(CLOSURE);", (0, 0, 1)),
+    ] {
+        let report = ask(&body.replace("CLOSURE", "|| std::thread::sleep(WAIT)"));
+        let coverage = &report.coverage;
+        assert_eq!(
+            (
+                report.total_row_count - 1,
+                coverage.offloaded_call_count,
+                coverage.unjudged_call_count
+            ),
+            expected,
+            "{body}"
+        );
+    }
+}
+
 /// `mcp::run_tool_off_the_workers` in this repository has this shape.
 #[test]
 fn a_closure_given_to_a_function_of_the_repository_runs_where_that_calls_it() {

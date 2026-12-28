@@ -136,7 +136,10 @@ const IMMEDIATE: [&str; 54] = [
 ];
 
 /// Functions that call their closure before they return.
-const IMMEDIATE_FUNCTIONS: [&str; 3] = ["AssertUnwindSafe", "catch_unwind", "scope"];
+const IMMEDIATE_FUNCTIONS: [&str; 2] = ["catch_unwind", "scope"];
+
+/// Wraps a closure and does not call it: the call around it says who does.
+const WRAPPER: &str = "AssertUnwindSafe";
 
 /// What a region is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,8 +155,8 @@ struct Region {
     /// The region around it; the body is its own.
     parent: usize,
     kind: RegionKind,
-    /// The call it is an argument of.
-    receiver: Option<Receiver>,
+    /// The calls it is an argument of: see [`receivers_of`].
+    receivers: Vec<Receiver>,
 }
 
 /// The last segment of `path`.
@@ -195,8 +198,8 @@ pub(super) struct Shape<T> {
     pub(super) sites: Vec<Site<T>>,
     /// Names of the parameters that take a closure.
     closures: BTreeSet<String>,
-    /// Where such a parameter is handed on, and to which call.
-    handed_on: Vec<(usize, Receiver)>,
+    /// Where such a parameter is handed on, and to which calls.
+    handed_on: Vec<(usize, Vec<Receiver>)>,
     /// The region of each macro whose calls were not read.
     unread_macros: Vec<usize>,
 }
@@ -295,6 +298,32 @@ fn receiver_of(argument: Node<'_>, source: &str) -> Option<Receiver> {
     })
 }
 
+/// The call `argument` is handed to, the call that one is an argument of, and
+/// so on outwards. All are kept because a wrapper may go by another name until
+/// [`Shape::resolve_names`]. A method is no wrapper, so it is the last.
+fn receivers_of(argument: Node<'_>, source: &str) -> Vec<Receiver> {
+    let mut receivers = Vec::new();
+    let mut inner = argument;
+    while let Some(receiver) = receiver_of(inner, source) {
+        let by_method = receiver.by_method;
+        receivers.push(receiver);
+        let call = inner.parent().and_then(|arguments| arguments.parent());
+        match call {
+            Some(call) if !by_method => inner = call,
+            _ => break,
+        }
+    }
+    receivers
+}
+
+/// The first of `receivers` that is not a wrapper: the call that decides where
+/// the closure runs. None when the closure is only wrapped.
+fn taker(receivers: &[Receiver]) -> Option<&Receiver> {
+    receivers
+        .iter()
+        .find(|receiver| receiver.by_method || receiver.name != WRAPPER)
+}
+
 /// A call as [`read`] shows it to its caller.
 pub(super) enum Call<'t, 's> {
     Node(Node<'t>),
@@ -328,7 +357,7 @@ pub(super) fn read<'t, T>(
         regions: vec![Region {
             parent: 0,
             kind: RegionKind::Body(body),
-            receiver: None,
+            receivers: Vec::new(),
         }],
         sites: Vec::new(),
         closures: parameters(function)
@@ -359,7 +388,7 @@ pub(super) fn read<'t, T>(
             shape.regions.push(Region {
                 parent: outer,
                 kind,
-                receiver: receiver_of(node, source),
+                receivers: receivers_of(node, source),
             });
             shape.regions.len() - 1
         });
@@ -374,8 +403,9 @@ pub(super) fn read<'t, T>(
                 }
             }
             "identifier" if shape.closures.contains(text(node, source)) => {
-                if let Some(receiver) = receiver_of(node, source) {
-                    shape.handed_on.push((region, receiver));
+                let receivers = receivers_of(node, source);
+                if !receivers.is_empty() {
+                    shape.handed_on.push((region, receivers));
                 }
             }
             _ => {}
@@ -429,8 +459,9 @@ impl<T> Shape<T> {
         let receivers = self
             .regions
             .iter_mut()
-            .filter_map(|region| region.receiver.as_mut())
-            .chain(self.handed_on.iter_mut().map(|(_, receiver)| receiver))
+            .map(|region| &mut region.receivers)
+            .chain(self.handed_on.iter_mut().map(|(_, receivers)| receivers))
+            .flatten()
             .map(|to| (&to.written, &mut to.name, to.by_method));
         for (written, name, by_method) in sites.chain(receivers) {
             if by_method {
@@ -525,10 +556,8 @@ impl<T> Shape<T> {
                 (_, None) => Class::Unjudged,
                 (RegionKind::Async(context), Some(outer)) => {
                     // `block_on` polls it on this very thread.
-                    let polled_here = region
-                        .receiver
-                        .as_ref()
-                        .is_some_and(|receiver| receiver.name == "block_on");
+                    let polled_here =
+                        taker(&region.receivers).is_some_and(|to| to.name == "block_on");
                     if polled_here && outer == Class::Offloaded {
                         Class::Offloaded
                     } else {
@@ -537,7 +566,7 @@ impl<T> Shape<T> {
                 }
                 (RegionKind::Closure, Some(Class::Offloaded)) => Class::Offloaded,
                 (RegionKind::Closure, Some(outer)) => {
-                    region.receiver.as_ref().map_or(Class::Unjudged, |to| {
+                    taker(&region.receivers).map_or(Class::Unjudged, |to| {
                         match helper(to).or_else(|| ClosureUse::by_name(to)) {
                             Some(ClosureUse::Offloads) => Class::Offloaded,
                             Some(ClosureUse::CallsHere) => outer,
@@ -568,7 +597,7 @@ impl<T> Shape<T> {
             .map(|site| on(site.region));
         let handed_on = self.handed_on.iter().map(|(region, to)| {
             // Off this thread at either step is off this thread.
-            Some(on(*region)?.max(ClosureUse::by_name(to)?))
+            Some(on(*region)?.max(ClosureUse::by_name(taker(to)?)?))
         });
         let uses: BTreeSet<Option<ClosureUse>> = called.chain(handed_on).collect();
         match uses.into_iter().collect::<Vec<_>>().as_slice() {
@@ -678,6 +707,26 @@ mod tests {
             ("pool.scope(|| x())", "x: unjudged"),
             ("let later = || x();", "x: unjudged"),
             ("std::panic::catch_unwind(|| x())", "x: async_fn"),
+            ("let later = AssertUnwindSafe(|| x());", "x: unjudged"),
+            ("register(AssertUnwindSafe(|| x()))", "x: unjudged"),
+            (
+                "catch_unwind(std::panic::AssertUnwindSafe(|| x()))",
+                "x: async_fn",
+            ),
+            ("spawn_blocking(AssertUnwindSafe(|| x()))", "x: offloaded"),
+            (
+                "spawn_blocking(AssertUnwindSafe(AssertUnwindSafe(|| x())))",
+                "x: offloaded",
+            ),
+            (
+                "Builder::new().spawn(AssertUnwindSafe(|| x()))",
+                "x: offloaded",
+            ),
+            ("spawn_blocking(register(|| x()))", "x: unjudged"),
+            (
+                "spawn_blocking(|| rt.block_on(AssertUnwindSafe(async { x() })))",
+                "x: offloaded",
+            ),
             ("std::future::poll_fn(|cx| x())", "x: poll_fn"),
             ("println!(\"{}\", x())", "x: async_fn"),
             ("spawn_blocking(|| assert!(all(x())))", "x: offloaded"),
