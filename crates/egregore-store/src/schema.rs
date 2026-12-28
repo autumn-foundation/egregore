@@ -260,6 +260,9 @@ const INGEST: &[Property] = &[
     fixed("version", Kind::Text, Index::None),
     plain("repo", Kind::Text),
     plain("commit", Kind::Text),
+    // Whether it read the commit again that the last one read. Then no code
+    // changed: what starts or ends at its time was read badly before.
+    plain("corrects", Kind::Flag),
     // `name version` for each parser.
     plain("parsers", Kind::Text),
     // Of a scan: the files that it saw and read, whether it saw all of them,
