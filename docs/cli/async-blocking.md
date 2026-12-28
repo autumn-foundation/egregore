@@ -84,7 +84,7 @@ code, except in a closure:
 
 `AssertUnwindSafe(..)` only wraps a closure: the call around it decides, as in
 `catch_unwind(AssertUnwindSafe(|| ..))`. With no call around it, the closure
-counts as a variable.
+counts as a variable. A closure called on the spot, `(|| ..)()`, runs there.
 
 An `async` block is async code wherever it is written, except one that is handed
 to `block_on` on a thread that may block.

@@ -350,6 +350,7 @@ fn a_closure_in_a_wrapper_runs_where_the_call_around_it_says() {
              }}\n\
              fn here<F: FnOnce()>(work: F) {{ catch_unwind(AssertUnwindSafe(work)).ok(); }}\n\
              fn keep<F: FnOnce()>(work: F) {{ let _later = AssertUnwindSafe(work); }}\n\
+             fn now<F: FnOnce()>(work: F) {{ AssertUnwindSafe(work)(); }}\n\
              pub async fn f() {{ {body} }}\n\
              pub async fn anchor() {{ std::process::Command::new(\"git\").output(); }}\n"
         ))
@@ -376,6 +377,9 @@ fn a_closure_in_a_wrapper_runs_where_the_call_around_it_says() {
         ("off(CLOSURE);", (0, 1, 0)),
         ("here(CLOSURE);", (1, 0, 0)),
         ("keep(CLOSURE);", (0, 0, 1)),
+        ("AssertUnwindSafe(CLOSURE)();", (1, 0, 0)),
+        ("Safe(CLOSURE)();", (1, 0, 0)),
+        ("now(CLOSURE);", (1, 0, 0)),
     ] {
         let report = ask(&body.replace("CLOSURE", "|| std::thread::sleep(WAIT)"));
         let coverage = &report.coverage;
