@@ -855,6 +855,7 @@ fn name_only_frame_citation_uses_commit_view_snapshot_not_first_in_slice() {
 }
 
 /// Runs `git` in `repo` at a fixed author and committer date.
+#[cfg(feature = "embedded-aletheiadb")]
 fn git_at(repo: &Path, date: &str, args: &[&str]) {
     let output = std::process::Command::new("git")
         .current_dir(repo)
@@ -872,6 +873,7 @@ fn git_at(repo: &Path, date: &str, args: &[&str]) {
 }
 
 /// Runs `eg` with `args` in `dir`, requires success, and returns stdout.
+#[cfg(feature = "embedded-aletheiadb")]
 fn eg_ok(dir: &Path, args: &[&str]) -> String {
     let output = egregore()
         .current_dir(dir)
@@ -890,6 +892,7 @@ fn eg_ok(dir: &Path, args: &[&str]) -> String {
 /// store go back into that store when the function has changed since it was
 /// written, for a frame at HEAD and for one pinned to an older commit. The
 /// rows stay when HEAD moves on.
+#[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn frames_resolved_in_a_history_store_go_back_into_it() {
     let ingest = ["--adapter", "embedded", "--data-dir", "store", "--no-index"];
