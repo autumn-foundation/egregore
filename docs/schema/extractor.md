@@ -55,6 +55,15 @@ The links of the file itself, such as its imports, count from the first line.
   and `ingested` of the `Repo`. A new problem, such as a file that no parser can
   read, is a change too. A file with a syntax error is read and is a problem as
   well (`syntax_error <path>`), because symbols of it can be missing.
+- A write of the commit that the store already has, with no dirty tree before or
+  now, is a [correction](store.md#how-a-write-works). The code is the same, so
+  only the extractor can differ. It is true from one microsecond after the last
+  write, whatever the clock says, and its `Ingest` node has `corrects: true`. A
+  version, or the end of an edge, at the time of such a node is not a change of
+  the code.
+- So a process that starts first writes the commit in `Repo.head`, and then the
+  next one. It has to read all files then anyway. If it skips this, the versions
+  of the next commit mix changes of the code with changes of the extractor.
 - A write that is not later than the last one starts one microsecond after it.
 - A write that fits in one transaction is all or nothing. A first scan of a large
   repository takes several. Each node is written with the link that holds it, and
