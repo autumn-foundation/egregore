@@ -93,7 +93,7 @@ What it does not improve:
 - The cost of a claim still grows with the number of commits: each `Commit` node
   is decoded, and the chain is built from them. At 400 commits this is a third
   of the write.
-- `plain` shows what is left on every write: `write_chunk_bulk` lists every edge
+- `plain` shows what is left on every write: `build_edge_index` reads every edge
   of the store to index them, also for a write of four records.
 
 The harness posted 985 writes to four stores, before and after: h100, one with a
