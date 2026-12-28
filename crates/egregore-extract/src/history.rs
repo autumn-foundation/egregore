@@ -52,7 +52,8 @@ impl Repository {
 impl Extractor<'_> {
     /// Writes the commits of the Git repository in `root` that the store does
     /// not have, the oldest first. `newest` limits how far back a first call
-    /// goes. `go_on` runs after each commit, with the number of those left. A
+    /// goes. A later call starts after the last commit that the store has, also
+    /// when that is further back. `go_on` runs after each commit, with the number of those left. A
     /// call that it stops has written whole commits, and the next call goes on
     /// after them.
     ///
@@ -69,11 +70,17 @@ impl Extractor<'_> {
         mut go_on: impl FnMut(usize) -> bool,
     ) -> Result<Replayed, ExtractError> {
         let mut commits = git::commits(root, newest)?;
-        let known = self.first_unknown(&commits)?;
-        let start = match known {
-            0 if self.has_code()? => commits.len().saturating_sub(1),
-            known => known,
-        };
+        let mut start = self.first_unknown(&commits)?;
+        if start == 0 && self.has_code()? {
+            // The last commit of the store can be older than the window.
+            if newest.is_some() {
+                commits = git::commits(root, None)?;
+                start = self.first_unknown(&commits)?;
+            }
+            if start == 0 {
+                start = commits.len().saturating_sub(1);
+            }
+        }
         let commits = commits.split_off(start);
         let mut replayed = Replayed {
             left: commits.len(),

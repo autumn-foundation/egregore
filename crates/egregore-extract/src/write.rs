@@ -224,6 +224,9 @@ impl<'a> Write<'a> {
             Some(Value::Integer(micros)) => Some(*micros),
             _ => None,
         };
+        // The store takes no time in the future, so a commit from there is true
+        // from now.
+        let at = at.min(ValidTime::now());
         // A later write needs a later time, or a read of the past is not exact.
         let at = last.map_or(at, |last| {
             ValidTime::from_micros(at.micros().max(last.saturating_add(1)))

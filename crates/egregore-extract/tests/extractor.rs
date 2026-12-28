@@ -718,6 +718,54 @@ mod history {
     }
 
     #[test]
+    fn commits_from_the_future_keep_their_own_code() {
+        let demo = Demo::with_history();
+        let future = ValidTime::now().micros() / 1_000_000 + 1_000_000;
+        for (later, trim) in [(0, "trim_start()"), (10, "trim_end()")] {
+            demo.put("src/greet.rs", &USE.replace("trim()", trim));
+            demo.commit(future + later, trim);
+        }
+        let store = demo.open();
+        let mut extractor = demo.extractor(&store);
+        extractor.replay(demo.dir.path(), None, all).unwrap();
+        demo.matches_a_scan(&extractor);
+        let commits = commits(&store);
+        for (commit, seconds) in commits[3..].iter().zip([future, future + 10]) {
+            assert_eq!(commit["committed"], Value::from(at(seconds).micros()));
+            let Value::Integer(time) = commit["time"] else {
+                panic!("{commit:?}");
+            };
+            let time = ValidTime::from_micros(time);
+            assert!(time <= ValidTime::now());
+            let node = named(&store, NodeLabel::Symbol, "greet::describe");
+            let then = store.get_at(&node, time).unwrap().and_then(Found::live);
+            let source = format!("{:?}", then.unwrap().properties["source"]);
+            let Value::Text(trim) = &commit["summary"] else {
+                panic!("{commit:?}");
+            };
+            assert!(source.contains(trim.as_str()), "{trim}: {source}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_ends_after_the_last_known_commit_leaves_no_gap() {
+        let demo = Demo::with_history();
+        let store = demo.open();
+        demo.extractor(&store)
+            .replay(demo.dir.path(), Some(2), all)
+            .unwrap();
+        for time in [400, 500, 600] {
+            demo.put("README.md", &format!("{time}\n"));
+            demo.commit(time, "more");
+        }
+        let mut extractor = demo.extractor(&store);
+        let done = extractor.replay(demo.dir.path(), Some(2), all).unwrap();
+        assert_eq!((done.written, done.left), (3, 0));
+        demo.matches_a_scan(&extractor);
+        assert_eq!(commits(&store).len(), 5);
+    }
+
+    #[test]
     fn a_push_that_replaces_commits_is_followed() {
         let demo = Demo::with_history();
         let store = demo.open();

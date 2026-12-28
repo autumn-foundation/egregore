@@ -74,9 +74,10 @@ not have, the oldest first.
   go through the mask for secrets.
 - The code of a commit and its node are true from `Commit.time`. When a clock
   goes back, that is one microsecond after the commit before it, and `committed`
-  has the time that Git gives.
+  has the time that Git gives. A commit from the future is true from now.
 - A call that stops half way goes on after its last commit. After a push that
   replaced commits, it goes on after the last one that is still there.
+- A limit on the number of commits is for the first call. A later one leaves no gap.
 - A store that was scanned before it knew a commit takes only the newest one. A
   write is never true before an earlier write.
 
