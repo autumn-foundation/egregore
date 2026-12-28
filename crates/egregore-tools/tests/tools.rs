@@ -268,9 +268,20 @@ mod radius {
 
         let dog = demo.radius("pets::Dog::name");
         assert_eq!(dog["code"]["direct_callers"], json!([]), "{dog}");
-        // Only the text links the `name` of the cat to this one, so it comes last.
+        // The cat declares a `name` too. That is no call of this one.
+        assert_eq!(names(&dog["code"]["possible_callers"]), ["pets::called"]);
+
+        // Only the text links this call to the dog, so it comes last.
+        demo.put(
+            "src/pets.rs",
+            &format!(
+                "{PETS}\npub fn asked(cat: &Cat) -> String {{\n    <Cat as Pet>::name(cat)\n}}\n"
+            ),
+        );
+        demo.scan("demo", 20);
+        let dog = demo.radius("pets::Dog::name");
         let guesses = &dog["code"]["possible_callers"];
-        assert_eq!(names(guesses), ["pets::called", "pets::Pet for Cat::name"]);
+        assert_eq!(names(guesses), ["pets::called", "pets::asked"]);
         assert_eq!(guesses[1]["resolution"], "text_match");
     }
 
