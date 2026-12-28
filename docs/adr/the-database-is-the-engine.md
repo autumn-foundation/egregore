@@ -159,7 +159,40 @@ question asks for it.
   already. The namespaces of ADR 0025 for side branches go away.
 - A deleted symbol gets a version with `live: false`. It stays searchable, and a
   file that returns continues on the same node.
-- Valid time on a node only goes forward. ADR 0025 point 6 stays.
+- Valid time on a node only goes forward. ADR 0025 point 6 stays, with the one
+  exception below.
+
+**A new extractor corrects, it does not change** (added 2026-12-28). A new
+extractor can read the same code otherwise. ADR 0025 refused that: "Such a
+history needs a new store". But `CACHE_SCHEMA_VERSION`, which counts changes of
+what the extractor says, went from 30 to 49 between 2026-12-10 and 2026-12-27,
+and the new store also holds records that no feed can send again. A new store
+each time is not an answer. Without a rule, each difference is a version that
+looks like a change of the code. So:
+
+- A write of the commit that the store already has, with no dirty tree, is a
+  correction. A node or edge that stays keeps its time, and the past reads the
+  better content. AletheiaDB does this itself: a write with the valid time of the
+  last version replaces it, and the old content stays at its transaction time.
+- What the old extractor missed or made up starts or ends at the time of the
+  correction. The `Ingest` node of that time says `corrects`.
+- A process that starts first writes the commit that the store has, then the next
+  one. A new extractor always comes with a new process, and that process reads
+  all files anyway.
+
+Measured on this repository, one commit, read by an older extractor and then by
+today's. "Older" is today's without one change:
+
+| Without this change | Symbols that looked changed, of 26,536 | Now |
+|---|---:|---:|
+| `complexity` on a symbol, a new fact | 19,642 | 0 |
+| Header and query credentials masked whole (2cf5c79e) | 6 | 0 |
+| Private keys masked whole (f6c88b82) | 1 | 0 |
+| Names too long together (8e1cb462), macro bindings (822f4e4c), star re-exports (9d55a297) | 0 | 0 |
+
+So most fixes touch little, and a new fact touches most symbols. For
+comparison, two days of real work here (76 commits) changed or added 2,067
+symbols.
 
 A question about the past finds the node by its key, name or path, which never
 change, and then reads that node at the time. This takes 4 µs. An `AS OF` query

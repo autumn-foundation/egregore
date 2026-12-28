@@ -1,7 +1,8 @@
 //! The write rule of the store (ADR `the-database-is-the-engine`): what one
 //! write does to one key, and what any run of writes leaves behind.
 //!
-//! `choose` and `next_time` mirror `crates/egregore-store/src/rule.rs`. The
+//! `choose`, `next_time` and `version_time` mirror
+//! `crates/egregore-store/src/rule.rs`. The
 //! bodies between the mirror markers must match that file token for token.
 
 use vstd::prelude::*;
@@ -66,6 +67,7 @@ pub const fn choose(stored: Stored, wanted: Wanted, same: bool) -> (r: Action)
 pub const fn next_time(asked: i64, now: i64, before: Option<i64>) -> (r: i64)
     ensures
         // Each version starts after the one before it.
+        before.is_some() ==> r >= before.unwrap(),
         before.is_some() && before.unwrap() < i64::MAX ==> r > before.unwrap(),
         // A time that is past the last version and not in the future stays.
         asked <= now && (before.is_none() || asked > before.unwrap()) ==> r == asked,
@@ -85,6 +87,36 @@ pub const fn next_time(asked: i64, now: i64, before: Option<i64>) -> (r: i64)
         _ => past,
     }
     // mirror-end next_time
+}
+
+// mirror: crates/egregore-store/src/rule.rs version_time
+pub const fn version_time(
+    corrects: bool,
+    stored: Stored,
+    wanted: Wanted,
+    asked: i64,
+    now: i64,
+    before: Option<i64>,
+) -> (r: i64)
+    ensures
+        // No version starts before the one before it.
+        before.is_some() ==> r >= before.unwrap(),
+        // Only a correction of a key that stays has the time of the version
+        // before it, and it always has.
+        corrects && stored == Stored::Live && wanted == Wanted::Present && before.is_some()
+            ==> r == before.unwrap(),
+        !(corrects && stored == Stored::Live && wanted == Wanted::Present) && before.is_some()
+            && before.unwrap() < i64::MAX ==> r > before.unwrap(),
+        // Any other write has the time that it has without corrections.
+        !(corrects && stored == Stored::Live && wanted == Wanted::Present) && asked <= now && (
+        before.is_none() || asked > before.unwrap()) ==> r == asked,
+{
+    // mirror-begin version_time
+    match (corrects, stored, wanted, before) {
+        (true, Stored::Live, Wanted::Present, Some(last)) => last,
+        _ => next_time(asked, now, before),
+    }
+    // mirror-end version_time
 }
 
 /// One node of the model. Its place in the store is its node id.
