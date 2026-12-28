@@ -750,3 +750,28 @@ frees it (`Graph::into_jsonl_lines`), then writes the lines. Call edges are
 built as the graph takes them, and `Graph::extend` grows the record list once
 for all of them. A record is 1,480 bytes wide, mostly fields that an edge
 never has, so the record list is still over half of what remains.
+
+## `eg scan`: same-named type check, baseline (2026-12-28, trunk `2b8eddb`)
+
+A Rust `impl` that names its trait or type without a path is resolved only when
+one type of the crate has that name. `ImplTargetIndex` checked this by reading
+the name of every trait, struct, enum and type alias in the graph, once per
+check. The checks grow with the `impl` blocks and each check grows with the
+types, so the cost grows with the square of the crate.
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
+scripts/perf/scan-callgrind.sh /path/to/bevy/crates/bevy_ecs \
+  --focus rust::bare_simple_name_is_ambiguous
+```
+
+| Workload | Types | Ir | Check, Ir | Share | Checks | Ir per check |
+|---|---:|---:|---:|---:|---:|---:|
+| bevy_ui | 167 | 2,606,722,191 | 73,059,581 | 2.80% | 804 | 90,870 |
+| bevy_render | 559 | 4,460,730,405 | 384,471,197 | 8.62% | 1,263 | 304,411 |
+| bevy_ecs | 2,275 | 22,408,986,568 | 4,886,694,506 | **21.81%** | 6,406 | 762,831 |
+| tokio | 1,380 | 26,315,424,754 | 1,801,948,530 | 6.85% | 6,403 | 281,423 |
+| ripgrep | 435 | 6,689,864,947 | 66,342,954 | 0.99% | 1,099 | 60,367 |
+| serde_json | 358 | 2,510,119,494 | 56,775,823 | 2.26% | 740 | 76,724 |
+
+The three bevy crates are at `bdeecf1` and tokio at `96a844a`.
