@@ -268,10 +268,126 @@ mod radius {
 
         let dog = demo.radius("pets::Dog::name");
         assert_eq!(dog["code"]["direct_callers"], json!([]), "{dog}");
-        // Only the text links the `name` of the cat to this one, so it comes last.
+        // Only the text links the `name` of the cat to this one, so it comes
+        // after a guess with the same evidence.
         let guesses = &dog["code"]["possible_callers"];
         assert_eq!(names(guesses), ["pets::called", "pets::Pet for Cat::name"]);
         assert_eq!(guesses[1]["resolution"], "text_match");
+    }
+
+    /// The names and the evidence of the possible callers, in their order.
+    fn possible(answer: &Value) -> Vec<(&str, &str)> {
+        let rows = answer["code"]["possible_callers"].as_array().unwrap();
+        rows.iter()
+            .map(|row| {
+                let text = |name: &str| row[name].as_str().unwrap();
+                (text("name"), text("evidence"))
+            })
+            .collect()
+    }
+
+    /// Callers of a method `purr`. By path, the worst guess comes first.
+    fn purring() -> Demo {
+        let demo = Demo::new();
+        demo.put(
+            "src/lib.rs",
+            "pub mod a_far;\npub mod b_import;\npub mod c_named;\npub mod d_home;\n",
+        );
+        let call = |name: &str| format!("pub fn {name}<T>(x: &T) {{ x.purr(); }}\n");
+        demo.put("src/a_far.rs", &call("far"));
+        demo.put(
+            "src/b_import.rs",
+            &format!("use crate::d_home::Lynx;\n{}", call("imports")),
+        );
+        demo.put(
+            "src/c_named.rs",
+            "pub fn names<T>(x: &T) { let _: Option<crate::d_home::Lynx> = None; x.purr(); }\n\
+             pub fn beside<T>(x: &T) { x.purr(); }\n",
+        );
+        demo.put(
+            "src/d_home.rs",
+            &format!(
+                "pub struct Lynx;\nimpl Lynx {{\n    pub fn purr(&self) {{}}\n}}\n\
+                 pub struct Puma;\nimpl Puma {{\n    pub fn purr(&self) {{}}\n}}\n{}\
+                 pub trait Tame {{\n    fn sit(&self);\n}}\n\
+                 pub fn sits<T: Tame>(x: &T) {{ x.sit(); }}\n",
+                call("home")
+            ),
+        );
+        demo.put(
+            "a_tool/Cargo.toml",
+            &MANIFEST.replace("\"demo\"", "\"a_tool\""),
+        );
+        // `Lynxes` is another name.
+        demo.put(
+            "a_tool/src/lib.rs",
+            &format!("pub struct Lynxes;\n{}", call("other_crate")),
+        );
+        demo.scan("demo", 20);
+        demo
+    }
+
+    #[test]
+    fn the_guess_with_the_best_evidence_comes_first() {
+        let demo = purring();
+        let answer = demo.radius("d_home::Lynx::purr");
+        assert_eq!(
+            possible(&answer),
+            [
+                ("c_named::names", "caller_names_owner"),
+                ("d_home::home", "same_file"),
+                ("b_import::imports", "file_names_owner"),
+                ("c_named::beside", "file_names_owner"),
+                ("a_far::far", "same_crate"),
+                ("other_crate", "name_only"),
+            ]
+        );
+        assert_eq!(answer["counts"]["possible_callers"], 6);
+    }
+
+    #[test]
+    fn a_guess_about_a_file_has_its_best_evidence() {
+        let demo = purring();
+        let answer = demo.radius("src/d_home.rs");
+        let code = &answer["code"]["possible_callers"];
+        assert_eq!(code[0]["name"], "c_named::names", "{code}");
+        assert_eq!(code[0]["evidence"], "caller_names_owner");
+        // It names one of the two types, so that is the guess.
+        let lynx = demo.radius("d_home::Lynx::purr");
+        assert_eq!(code[0]["anchor_id"], lynx["anchors"][0]["record_id"]);
+    }
+
+    #[test]
+    fn a_method_of_a_trait_is_owned_by_the_trait() {
+        let demo = purring();
+        demo.put(
+            "src/a_far.rs",
+            "pub fn near<T>(x: &T) { x.sit(); }\n\
+             pub fn tames<T>(x: &T) { let _: Option<&dyn crate::d_home::Tame> = None; x.sit(); }\n",
+        );
+        demo.put(
+            "src/z_far.rs",
+            "pub struct Rock;\nimpl Rock {\n    pub fn sit(&self) {}\n}\n",
+        );
+        demo.scan("demo", 30);
+        let answer = demo.radius("d_home::sit");
+        let guesses = possible(&answer);
+        assert!(
+            guesses.contains(&("a_far::tames", "caller_names_owner")),
+            "{guesses:?}"
+        );
+        assert!(
+            guesses.contains(&("a_far::near", "file_names_owner")),
+            "{guesses:?}"
+        );
+    }
+
+    #[test]
+    fn a_possible_callee_has_no_evidence() {
+        let demo = Demo::new();
+        let answer = demo.radius("pets::called");
+        let callees = answer["code"]["possible_callees"].as_array().unwrap();
+        assert!(callees.iter().all(|row| row.get("evidence").is_none()));
     }
 
     #[test]

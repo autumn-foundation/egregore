@@ -11,6 +11,7 @@
 mod at;
 mod context;
 mod error;
+mod evidence;
 mod explore;
 mod handle;
 mod query;

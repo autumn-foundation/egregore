@@ -24,6 +24,7 @@ use egregore_store::{EdgeLabel, NodeLabel, Store};
 use serde_json::{Value, json};
 
 use crate::error::ToolError;
+use crate::evidence::{Evidence, Judge};
 use crate::handle::{self, Target, is_module};
 use crate::row;
 use crate::view::{View, id_of};
@@ -104,12 +105,16 @@ struct Guess {
     /// How many symbols the call can mean. `None` when only the text shows the
     /// call.
     choices: Option<usize>,
+    /// What speaks for it. Only the possible callers have it, because #800
+    /// measured only them.
+    evidence: Option<Evidence>,
 }
 
 impl Guess {
-    /// A guess between two symbols says more than one between hundreds.
-    fn rank(self) -> usize {
-        self.choices.unwrap_or(usize::MAX)
+    /// The lowest comes first. With equal evidence, a guess between two symbols
+    /// says more than one between hundreds.
+    fn rank(self) -> (Option<Evidence>, usize) {
+        (self.evidence, self.choices.unwrap_or(usize::MAX))
     }
 }
 
@@ -385,12 +390,24 @@ impl<'v, 's> Radius<'v, 's> {
     /// seeds that nothing decided.
     fn guesses(&self, way: Way) -> Result<BTreeMap<EntryId, Guess>, ToolError> {
         let mut best: BTreeMap<EntryId, Guess> = BTreeMap::new();
+        let mut judge = match way {
+            Way::In => Some(Judge::new(self.view, &self.seeds)?),
+            Way::Out => None,
+        };
         for &from in &self.seeds {
             for &(other, choices) in self.possible(from, way)?.iter() {
                 if self.seeds.contains(&other) {
                     continue;
                 }
-                let guess = Guess { from, choices };
+                let evidence = match &mut judge {
+                    Some(judge) => Some(judge.evidence(other, from)?),
+                    None => None,
+                };
+                let guess = Guess {
+                    from,
+                    choices,
+                    evidence,
+                };
                 best.entry(other)
                     .and_modify(|best| {
                         if guess.rank() < best.rank() {
@@ -524,6 +541,9 @@ impl<'v, 's> Radius<'v, 's> {
                 row["choices"] = json!(choices);
             } else {
                 row["resolution"] = json!(BY_TEXT);
+            }
+            if let Some(evidence) = guess.evidence {
+                row["evidence"] = json!(evidence.name());
             }
             rows.push(row);
         }
