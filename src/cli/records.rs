@@ -925,6 +925,8 @@ pub(crate) fn load_drift_records(graph: &Path, limit: usize) -> Result<Vec<Graph
     indexed().map_or_else(|| load_records_from_jsonl(graph), Ok)
 }
 
+/// Refuses a `--data-dir` that is missing, empty or not a store, before a read
+/// copies and opens it.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn validate_existing_embedded_store(data_dir: &Path) -> Result<()> {
     match fs::read_dir(data_dir) {
@@ -943,10 +945,41 @@ pub(crate) fn validate_existing_embedded_store(data_dir: &Path) -> Result<()> {
                     data_dir.display()
                 );
             }
+            if !holds_embedded_store(data_dir) {
+                anyhow::bail!("{}", not_a_store_message(data_dir));
+            }
         }
         Err(_) => {}
     }
     Ok(())
+}
+
+/// Whether `data_dir` has a folder that every `AletheiaDB` open creates. One is
+/// enough: a store that lost the other is damaged, and the engine reports that.
+#[cfg(feature = "embedded-aletheiadb")]
+fn holds_embedded_store(data_dir: &Path) -> bool {
+    ["wal", "indexes"]
+        .iter()
+        .any(|name| data_dir.join(name).is_dir())
+}
+
+/// The engine opens any folder as a store without records, so without this
+/// refusal a wrong `--data-dir` reads as "no such symbol".
+#[cfg(feature = "embedded-aletheiadb")]
+fn not_a_store_message(data_dir: &Path) -> String {
+    let inner = data_dir.join(crate::project_config::default_data_dir());
+    let remedy = if holds_embedded_store(&inner) {
+        format!(
+            "the store is inside it: pass `--data-dir {}`",
+            inner.display()
+        )
+    } else {
+        "run `eg ingest --adapter embedded --data-dir <path>` first".to_owned()
+    };
+    format!(
+        "error: {} is not an embedded store (no `wal` or `indexes` folder) - {remedy}",
+        data_dir.display()
+    )
 }
 
 pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> {
