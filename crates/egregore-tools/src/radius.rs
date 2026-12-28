@@ -29,7 +29,7 @@ use crate::row;
 use crate::view::{View, id_of};
 
 /// The most rows of one group.
-const MOST_ROWS: usize = 200;
+const MOST_ROWS: usize = 1_000_000; // PROSPECT APPARATUS: the cut is lifted. NEVER MERGE.
 /// The most lines of a call that a row lists.
 const MOST_LINES: usize = 20;
 
