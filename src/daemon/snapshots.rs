@@ -66,6 +66,17 @@ impl StoredRecords {
         })
     }
 
+    /// Some records of the store, for [`Self::at_every_commit`].
+    pub(super) const fn part(records: Vec<GraphRecord>) -> Self {
+        Self {
+            records,
+            retired_nodes: Vec::new(),
+            retired_parents: BTreeMap::new(),
+            history: OnceLock::new(),
+            index: OnceLock::new(),
+        }
+    }
+
     /// The stored records. A record that did not change between two commits
     /// is here once, stamped with the commit that wrote it.
     pub(super) fn records(&self) -> &[GraphRecord] {
@@ -321,6 +332,14 @@ impl StoreSnapshots {
         read: impl FnOnce(&EmbeddedAletheiaSink) -> Result<StoredRecords, ApiError>,
     ) -> Result<(u64, Arc<StoredRecords>), ApiError> {
         self.snapshot(&self.stored, deadline, lock, read)
+    }
+
+    /// The stored records if they are kept and no write landed since. Never
+    /// reads the store or waits for a reader.
+    pub(super) fn stored_if_kept(&self) -> Option<Arc<StoredRecords>> {
+        let kept = self.stored.try_lock().ok()?;
+        let (at, stored) = kept.as_ref()?;
+        (*at == self.generation()).then(|| Arc::clone(stored))
     }
 
     /// The store at HEAD, from [`Self::stored`].

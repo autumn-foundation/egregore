@@ -23,6 +23,7 @@ symbols. The pins are in `scripts/perf/tool-answers-callgrind.sh`.
 | `pinned` | the same with `as_of_commit` |
 | `batch` | 20 claims about 20 symbols of the history |
 | `place` | a claim about a path, a span and a commit, with no record ID |
+| `kept` | `cited`, right after a question that read the whole store, which the daemon keeps until the next write |
 
 `Check` is the instructions of `validate_and_synthesize_evidence_edges`, which
 finds the version that a citation means. `Decoded` counts the records decoded
@@ -52,3 +53,54 @@ One claim about a symbol with history decodes every record of the store, to
 learn at which commits that one symbol is live. This is 94% of the write, and it
 grows with the store. A write makes the kept copy of the store out of date, so
 the next claim reads the store again.
+
+## Read the cited symbol and the commits only
+
+The state of one record at each commit follows from its own stored versions and
+from the delta chain, which is in the `Commit` nodes. So a citation by record ID
+now reads its targets, every `Commit` node and the repository of each, once for
+the batch (`EmbeddedAletheiaSink::read_with_commits`).
+
+These still read every record: a retraction, a link by place (`place`), and a
+store in which two repositories share a commit, because only the edges of the
+whole store then tell whose a record is.
+
+| Store | Write | Instructions | | Decoded | Allocator calls |
+| --- | --- | ---: | ---: | ---: | ---: |
+| h100 | cited | 2,479,925,872 → 180,536,775 | −92.7% | 72,073 → 217 | 1,942,981 → 237,021 |
+| h100 | pinned | 2,478,200,637 → 172,775,632 | −93.0% | 72,075 → 217 | 1,857,242 → 151,233 |
+| h100 | batch | 2,774,602,713 → 290,452,084 | −89.5% | 72,172 → 434 | 1,934,002 → 233,059 |
+| h100 | plain | 134,374,837 → 134,330,045 | 0.0% | 11 → 11 | 710,872 → 710,872 |
+| h100 | place | 2,460,382,144 → 2,452,824,824 | −0.3% | 72,070 → 72,070 | 2,513,211 → 2,513,211 |
+| h100 | kept | 171,706,680 → 170,863,503 | −0.5% | | |
+| h200 | cited | 2,762,654,786 → 219,963,005 | −92.0% | 78,017 → 418 | 2,190,173 → 287,865 |
+| h200 | pinned | 2,746,462,942 → 205,642,582 | −92.5% | 78,019 → 418 | 2,084,122 → 181,768 |
+| h200 | batch | 3,179,200,517 → 408,113,727 | −87.2% | 78,116 → 655 | 2,201,766 → 305,331 |
+| h200 | plain | 144,815,062 → 144,749,735 | 0.0% | 11 → 11 | 781,359 → 781,359 |
+| h200 | place | 2,716,945,327 → 2,711,685,238 | −0.2% | 78,014 → 78,014 | 2,812,297 → 2,812,297 |
+| h200 | kept | 192,485,039 → 192,588,843 | +0.1% | | |
+| h400 | cited | 4,691,583,972 → 394,068,044 | −91.6% | 117,520 → 822 | 3,749,895 → 482,534 |
+| h400 | pinned | 4,659,597,625 → 347,205,976 | −92.5% | 117,522 → 822 | 3,568,826 → 301,406 |
+| h400 | batch | 5,610,371,500 → 717,174,980 | −87.2% | 117,619 → 1,171 | 3,723,884 → 466,530 |
+| h400 | plain | 205,677,226 → 205,603,628 | 0.0% | 11 → 11 | 1,237,891 → 1,237,891 |
+| h400 | place | 4,618,531,539 → 4,618,552,000 | 0.0% | 117,517 → 117,517 | 4,733,515 → 4,733,515 |
+| h400 | kept | 322,701,790 → 321,466,254 | −0.4% | | |
+
+`kept` has no call counts: those of the question before it are in the same dump.
+
+What it does not improve:
+
+- The cost of a claim still grows with the number of commits: each `Commit` node
+  is decoded, and the chain is built from them. At 400 commits this is a third
+  of the write.
+- `plain` shows what is left on every write: `write_chunk_bulk` lists every edge
+  of the store to index them, also for a write of four records.
+
+The harness posted 985 writes to four stores, before and after: h100, one with a
+file that refreshes deleted and restored and with an evicted repository, one
+with a fork that shares its commits, and one with history as versions. They cite
+symbols, files, commits and repositories, with no pin and with pins to three
+commits, a commit and a target that are not there, and a batch that writes a
+newer version of what it cites. Every fifth write follows a question that reads
+the store. All answers, and all records of the stores after them, are
+byte-identical (sha256 `bfd36d41…`).

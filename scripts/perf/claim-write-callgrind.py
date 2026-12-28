@@ -18,6 +18,8 @@ For each size this script:
        decoded   records decoded from the store: calls of
                  `read_node_record_internal` and its two siblings;
        allocs    calls into the allocator.
+     For `kept`, a claim right after a question that read the store, only the
+     instructions mean something.
      The index persist that a daemon may run later is not in `apply_write`.
 
 With `--equivalence` it posts a wider set of writes, refused ones too, to an
@@ -31,7 +33,7 @@ Wall-clock is NOT a counter here (shared vCPUs).
 
 Usage:
   scripts/perf/claim-write-callgrind.py <corpus-dir> [--eg <path-to-eg>]
-      [--out-dir <dir>] [--sizes 100,200,400] [--equivalence]
+      [--out-dir <dir>] [--sizes 100,200,400] [--only <write>,..] [--equivalence]
 
 <corpus-dir> holds the same checkouts, at the same pins, as for
 `tool-answers-callgrind.sh`. Recorded numbers: docs/perf/claim-write-baselines.md.
@@ -166,23 +168,18 @@ class Harness:
 
     def build_shared(self, store, graph):
         """A fork: another repository with the same commits, and one more."""
-        fork = self.out / "fork"
-        shutil.rmtree(fork, ignore_errors=True)
-        run("git", "clone", "-q", self.corpus / "semver", fork)
+        fork = self.clone("fork", "https://example.invalid/fork/semver")
         with open(fork / "src/lib.rs", "a") as source:
             source.write("\npub fn only_in_the_fork() {}\n")
         dated = {**os.environ, "GIT_AUTHOR_DATE": WHEN, "GIT_COMMITTER_DATE": WHEN}
         run("git", "-C", fork, "-c", "user.name=l", "-c", "user.email=l@example.invalid",
             "commit", "-qam", "fork", env=dated)
-        forked = self.graph("fork", "scan-history", fork, "--max-commits", 60,
-                            "--repo-id-override", "ledger-fork")
+        forked = self.graph("fork", "scan-history", fork, "--max-commits", 60)
         self.ingest(store, [graph, forked])
 
     def build_churn(self, store, graph):
         """Refreshes that deleted, restored and deleted a file; an eviction."""
-        tree = self.out / "churn-tree"
-        shutil.rmtree(tree, ignore_errors=True)
-        run("git", "clone", "-q", self.corpus / "semver", tree)
+        tree = self.clone("churn-tree", "https://github.com/dtolnay/semver")
         churned = self.graph("churn", "scan-history", tree, "--max-commits", 40)
         itoa, serde_json, _ = self.scanned()
         self.ingest(store, [churned, itoa, serde_json, self.memory("churn", churned)])
@@ -196,6 +193,14 @@ class Harness:
         evicted = next(r["id"] for r in records_of(itoa) if r.get("kind") == "Repository")
         run(self.eg, "forget-repo", evicted, "--data-dir", store, "--reason", "offboarded",
             "--confirm")
+
+    def clone(self, name, origin):
+        """A clone of semver whose identity is `origin`, not a local path."""
+        tree = self.out / name
+        shutil.rmtree(tree, ignore_errors=True)
+        run("git", "clone", "-q", self.corpus / "semver", tree)
+        run("git", "-C", tree, "remote", "set-url", "origin", origin)
+        return tree
 
     # ---- the daemon -------------------------------------------------------
 
@@ -248,6 +253,15 @@ class Harness:
             time.sleep(1)
         return answer
 
+    def read_the_store(self):
+        """Asks a verb that reads the store, which the daemon then keeps until
+        the next write."""
+        answer = self.request("/v1/query", {
+            "request_id": "read", "verb": "symbol_by_name", "params": {"name": "Version"},
+            "budget": {"timeout_ms": 3600000}})
+        if not json.loads(answer).get("ok"):
+            sys.exit(answer)
+
     # ---- the writes -------------------------------------------------------
 
     def linked(self, name, target, **link):
@@ -279,6 +293,9 @@ class Harness:
         yield "place", self.linked(
             "place", symbol, target_repo_relative_path=node["repo_relative_path"],
             target_span=node["span"], target_git_commit=at)
+        # Last, and only its instructions count: the calls that its read of the
+        # store makes, outside `apply_write`, are in a later dump.
+        yield "kept", self.linked("kept", symbol)
 
     def more_writes(self, graph):
         """Every 40th symbol, file and commit, with and without a pin."""
@@ -302,11 +319,11 @@ class Harness:
 
     # ---- the two reports --------------------------------------------------
 
-    def counters(self, sizes):
+    def counters(self, sizes, only):
         print(f"{'store':<8} {'write':<8} {'Ir':>15} {'check_ir':>15} {'decoded':>9} {'allocs':>10}")
         for size in sizes:
             store, graph = self.store(f"h{size}")
-            writes = list(self.writes(graph))
+            writes = [write for write in self.writes(graph) if not only or write[0] in only]
             profile = self.out / f"cg.{self.port}.h{size}"
             for old in self.out.glob(f"{profile.name}*"):
                 old.unlink()
@@ -315,6 +332,8 @@ class Harness:
             # takes away those of opening the store.
             self.dump(daemon)
             for n, (label, records) in enumerate(writes, 2):
+                if label == "kept":
+                    self.read_the_store()
                 answer = json.loads(self.write(label, records))
                 if not answer.get("ok") or answer["result"]["failed"]:
                     sys.exit(f"{label}: {answer}")
@@ -340,6 +359,8 @@ class Harness:
                           for write in (*self.writes(each), *self.more_writes(each))]
                 daemon = self.serve(store)
                 for n, (label, records) in enumerate(writes):
+                    if n % 5 == 0:
+                        self.read_the_store()
                     answer = self.write(f"{n}.{label}", records)
                     out.write(f"== {name} {n} {label}\n{answer}\n")
                     answers += 1
@@ -389,6 +410,7 @@ def main():
     parser.add_argument("--eg", default="target/release/eg")
     parser.add_argument("--out-dir", default="/tmp/eg-claim-write-perf")
     parser.add_argument("--sizes", default="100,200,400")
+    parser.add_argument("--only", help="the writes to count, such as cited,batch")
     parser.add_argument("--port", type=int, default=47951)
     parser.add_argument("--equivalence", action="store_true")
     options = parser.parse_args()
@@ -397,7 +419,7 @@ def main():
     if options.equivalence:
         harness.equivalence(sizes)
     else:
-        harness.counters(sizes)
+        harness.counters(sizes, options.only and options.only.split(","))
 
 
 if __name__ == "__main__":

@@ -184,11 +184,7 @@ impl EmbeddedAletheiaSink {
     ///
     /// Returns an error when the store cannot read a node or edge.
     pub fn reach(&self, question: Question<'_>) -> AdapterResult<Reach> {
-        let mut walk = Walk {
-            sink: self,
-            picked: Selection::default(),
-            climbed: BTreeSet::new(),
-        };
+        let mut walk = Walk::of(self);
         // Two repositories that share a commit are told apart by every edge
         // of the store, so no part of it is enough.
         // A row of a node shows the stored version and its containers, which
@@ -255,6 +251,31 @@ impl EmbeddedAletheiaSink {
             }
         }
         Ok(Reach(Some(walk.picked)))
+    }
+
+    /// Whether two repositories of the store have a commit with the same SHA.
+    ///
+    /// Only every edge of the store then tells whose a record at that commit
+    /// is, so no part of the store does.
+    pub(crate) fn repositories_share_a_commit(&self) -> AdapterResult<bool> {
+        Walk::of(self).repositories_share_a_commit()
+    }
+
+    /// Every stored version of the nodes `ids`, and the commits of the store
+    /// with the repository of each.
+    ///
+    /// The commits say at which of them a version is live, so the state of
+    /// `ids` at every commit follows from these records as it does from
+    /// [`Self::read_all_records_physical`], unless
+    /// [`Self::repositories_share_a_commit`].
+    pub(crate) fn read_with_commits(
+        &self,
+        ids: &BTreeSet<String>,
+    ) -> AdapterResult<Vec<GraphRecord>> {
+        let mut walk = Walk::of(self);
+        walk.pick_kind(NodeKind::Commit)?;
+        walk.picked.nodes.extend(ids.iter().cloned());
+        self.read_physical(Some(&walk.picked), false)
     }
 
     /// The two fields of a stored node that name code: its evidence links and
@@ -351,7 +372,15 @@ struct Walk<'s> {
     climbed: BTreeSet<String>,
 }
 
-impl Walk<'_> {
+impl<'s> Walk<'s> {
+    fn of(sink: &'s EmbeddedAletheiaSink) -> Self {
+        Self {
+            sink,
+            picked: Selection::default(),
+            climbed: BTreeSet::new(),
+        }
+    }
+
     fn property(&self, node: NodeId, key: &str) -> AdapterResult<Option<String>> {
         self.sink
             .db
@@ -537,11 +566,16 @@ impl Walk<'_> {
 
     /// The commits, the repositories and what places the current one.
     fn frame(&mut self) -> AdapterResult<()> {
-        for kind in FRAME_KINDS {
-            for node in self.of_kind(kind) {
-                if let Some(id) = self.property(node, "codegraph_id")? {
-                    self.pick(&id)?;
-                }
+        FRAME_KINDS
+            .into_iter()
+            .try_for_each(|kind| self.pick_kind(kind))
+    }
+
+    /// [`Self::pick`] for every node of `kind`.
+    fn pick_kind(&mut self, kind: NodeKind) -> AdapterResult<()> {
+        for node in self.of_kind(kind) {
+            if let Some(id) = self.property(node, "codegraph_id")? {
+                self.pick(&id)?;
             }
         }
         Ok(())
