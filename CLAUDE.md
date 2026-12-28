@@ -17,6 +17,7 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
 - `docs/schema/store.md` — the new store (`crates/egregore-store`, ADR `the-database-is-the-engine`). `eg` does not use it yet. Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
 - `docs/schema/extractor.md` — how `crates/egregore-extract` reads code into that store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
+- `docs/schema/tools.md` — the code tools on that store (`crates/egregore-tools`) and how each answer differs from the one that `eg serve` gives today. A query of a tool is a constant in `questions.rs`; a test fails when its plan reads a whole label.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
 - `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.

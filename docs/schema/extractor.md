@@ -21,6 +21,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 | `CALLS`, ambiguous | `MAY_CALL` to a `Candidates` node |
 | `CALLS`, unresolved, and unsupported macros | `USES_OUTSIDE` to an `Outside` node, with `sites` |
 | `Import` | One `Import` node per text. The `IMPORTS` edge has `sites`, `scope` and `doc` |
+| Nothing | `MENTIONS` from an `Import` to each symbol of this repository that its text names |
 | `IMPORTS` of a file or a module | `IMPORTS` from the file, with `scope` |
 | `DependencyDeclaration` | `Dependency`, contained by the `File` of its manifest |
 | Producer, scan coverage, files that no parser could read | The `Ingest` node of the scan |

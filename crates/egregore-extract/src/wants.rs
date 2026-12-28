@@ -14,6 +14,7 @@ use aletheia_egregore::languages::cross_file::{
     FileFacts, cross_file_implements_records, cross_file_import_target_edges_for, merged_cfg_gates,
     out_of_line_cfg_gates, out_of_line_test_files,
 };
+use aletheia_egregore::query::{import_match_name, import_names};
 use egregore_store::pack::{Mark, Span, pack_lines, pack_marks, pack_sites};
 use egregore_store::{EdgeLabel, EdgeRef, NodeLabel, NodeRef, Properties, Value};
 
@@ -164,9 +165,20 @@ impl Tree {
                 ]),
             );
         }
+        let named = by_last_name(parsed);
         for import in parsed.values().flat_map(|file| &file.imports) {
+            let node = import_node(repository, &import.text);
+            if wants.nodes.contains_key(&node) {
+                continue;
+            }
+            for name in import_names(&import.text) {
+                for id in named.get(name).into_iter().flatten() {
+                    let target = key::node(NodeLabel::Symbol, id);
+                    wants.link(&node, EdgeLabel::Mentions, target, Properties::new());
+                }
+            }
             wants.put(
-                import_node(repository, &import.text),
+                node,
                 Properties::from([
                     ("name", Value::from(import.text.as_str())),
                     ("repo", repo()),
@@ -364,6 +376,22 @@ impl Tree {
         }
         import_texts(repository, parsed, only_test, &source, &places, wants);
     }
+}
+
+/// The record IDs of the symbols by the last part of their name, as an import
+/// names them. An import of a module has a link of its own.
+fn by_last_name(parsed: &BTreeMap<String, Parsed>) -> HashMap<&str, Vec<&str>> {
+    let mut named: HashMap<&str, Vec<&str>> = HashMap::new();
+    for symbol in parsed.values().flat_map(|file| &file.symbols) {
+        let is_module = symbol.properties.get("kind") == Some(&Value::from("module"));
+        if let (false, Some(Value::Text(name))) = (is_module, symbol.properties.get("name")) {
+            named
+                .entry(import_match_name(name))
+                .or_default()
+                .push(&symbol.id);
+        }
+    }
+    named
 }
 
 /// The links from each owner to the texts that it imports.

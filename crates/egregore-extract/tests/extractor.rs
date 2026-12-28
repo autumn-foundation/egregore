@@ -246,6 +246,30 @@ fn a_call_that_could_go_to_several_methods_is_one_link_to_a_set() {
 }
 
 #[test]
+fn the_text_of_an_import_names_each_symbol_with_that_name() {
+    let demo = Demo::new();
+    let group = "use crate::{Dog, shop::Cat as Pet, greet};\n";
+    demo.put("src/other.rs", group);
+    demo.put("src/shop.rs", "pub struct Cat;\n");
+    let store = demo.open();
+    demo.scan(&mut demo.extractor(&store), 1);
+    let import = |text| named(&store, NodeLabel::Import, text);
+    let text = |name| names(&store, &import(name), EdgeLabel::Mentions);
+
+    assert_eq!(text("crate::Cat"), ["Cat", "shop::Cat"]);
+    assert_eq!(
+        text("crate::{Dog, shop::Cat as Pet, greet}"),
+        ["Cat", "Dog", "greet::greet", "shop::Cat"],
+        "an alias hides nothing, and the module `greet` is no symbol"
+    );
+
+    // Its links follow the code that others change.
+    demo.delete("src/shop.rs");
+    demo.scan(&mut demo.extractor(&store), 2);
+    assert_eq!(text("crate::Cat"), ["Cat"]);
+}
+
+#[test]
 fn the_same_code_again_writes_nothing() {
     let demo = Demo::new();
     let store = demo.open();

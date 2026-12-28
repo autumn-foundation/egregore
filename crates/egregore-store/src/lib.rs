@@ -29,5 +29,6 @@ pub use batch::{Batch, EdgeRef, NodeRef};
 pub use error::StoreError;
 pub use schema::{EdgeLabel, NodeLabel};
 pub use store::{Found, Receipt, Store, Tally, Totals, Version};
+pub use store::{question, read};
 pub use time::ValidTime;
 pub use value::{Properties, Value};
