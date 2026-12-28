@@ -267,7 +267,7 @@ mod characterization_tests {
     };
 
     #[derive(Clone, Copy, Debug)]
-    enum Lane {
+    pub(super) enum Lane {
         Debt,
         Unwrap,
         Unsafe,
@@ -275,7 +275,7 @@ mod characterization_tests {
         Risk,
     }
 
-    const LANES: [Lane; 5] = [
+    pub(super) const LANES: [Lane; 5] = [
         Lane::Debt,
         Lane::Unwrap,
         Lane::Unsafe,
@@ -307,14 +307,14 @@ mod characterization_tests {
         }
     }
 
-    fn with_commit(record: GraphRecord, commit: Option<&str>) -> GraphRecord {
+    pub(super) fn with_commit(record: GraphRecord, commit: Option<&str>) -> GraphRecord {
         match commit {
             Some(sha) => record.with_temporal(temporal(sha)),
             None => record,
         }
     }
 
-    fn contains(source: &str, target: &str) -> GraphRecord {
+    pub(super) fn contains(source: &str, target: &str) -> GraphRecord {
         GraphRecord::edge(
             EdgeLabel::Contains,
             source.to_owned(),
@@ -324,7 +324,7 @@ mod characterization_tests {
         )
     }
 
-    fn repository(id: &str) -> GraphRecord {
+    pub(super) fn repository(id: &str) -> GraphRecord {
         GraphRecord::node(
             id.to_owned(),
             NodeKind::Repository,
@@ -336,7 +336,7 @@ mod characterization_tests {
     }
 
     /// A `File` node owned by `repo` through a `CONTAINS` edge.
-    fn file(repo: &str, id: &str, path: &str, commit: Option<&str>) -> Vec<GraphRecord> {
+    pub(super) fn file(repo: &str, id: &str, path: &str, commit: Option<&str>) -> Vec<GraphRecord> {
         let node = GraphRecord::node(
             id.to_owned(),
             NodeKind::File,
@@ -350,7 +350,7 @@ mod characterization_tests {
 
     /// The lane's own marker kind at `path`, contained by `file_id` the way the
     /// scanner wires it (no edge for `risk-markers`' `Diagnostic`).
-    fn marker(
+    pub(super) fn marker(
         lane: Lane,
         file_id: &str,
         id: &str,
@@ -397,7 +397,7 @@ mod characterization_tests {
         out
     }
 
-    fn tomb(deleted_id: &str) -> GraphRecord {
+    pub(super) fn tomb(deleted_id: &str) -> GraphRecord {
         GraphRecord::Tombstone {
             id: format!("tomb_{deleted_id}"),
             schema_version: SCHEMA_VERSION,
@@ -626,3 +626,6 @@ mod characterization_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod row_tests;
