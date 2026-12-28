@@ -818,6 +818,31 @@ mod history {
     }
 
     #[test]
+    fn a_branch_that_goes_back_to_a_known_commit_is_followed() {
+        let demo = Demo::with_history();
+        let store = demo.open();
+        demo.extractor(&store)
+            .replay(demo.dir.path(), None, all)
+            .unwrap();
+        let before = commits(&store);
+        demo.git(0, &["reset", "-q", "--hard", "HEAD~1"]);
+        let mut extractor = demo.extractor(&store);
+        let done = extractor.replay(demo.dir.path(), None, all).unwrap();
+        assert_eq!((done.written, done.left), (0, 0));
+        assert!(done.last.unwrap().at.is_some());
+        demo.matches_a_scan(&extractor);
+        assert_eq!(commits(&store), before);
+
+        let again = extractor.replay(demo.dir.path(), None, all).unwrap();
+        assert!(again.last.is_none());
+        // The commit that it left can come back.
+        demo.git(0, &["reset", "-q", "--hard", "HEAD@{1}"]);
+        extractor.replay(demo.dir.path(), None, all).unwrap();
+        demo.matches_a_scan(&extractor);
+        assert_eq!(commits(&store), before);
+    }
+
+    #[test]
     fn a_scanned_store_takes_the_newest_commit_only() {
         let demo = Demo::with_history();
         let store = demo.open();

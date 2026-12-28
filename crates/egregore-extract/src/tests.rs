@@ -1,7 +1,9 @@
 //! What a write leaves behind when it stops half way.
 
+use aletheia_egregore::git_command::git;
 use egregore_store::{EdgeLabel, Found, NodeLabel, Properties, Receipt, Store, ValidTime};
 
+use crate::git::{Commit, commits};
 use crate::history::Point;
 use crate::write::{Plan, Step, apply, parts};
 use crate::{Extractor, Repository, Snapshot};
@@ -97,6 +99,76 @@ fn a_commit_never_comes_without_its_parent() {
         });
         assert_eq!(with_link.count(), 1, "parts of {most}");
     }
+}
+
+/// Three commits, each with another function in the file.
+fn three_commits(root: &std::path::Path) -> Vec<Commit> {
+    let git = |args: &[&str]| {
+        let output = git()
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q", "-b", "trunk"]);
+    std::fs::create_dir(root.join("src")).unwrap();
+    for number in 0..3 {
+        let code = format!("{CODE}fn number_{number}() {{}}\n");
+        std::fs::write(root.join("src/lib.rs"), code).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "a change"]);
+    }
+    commits(root, None).unwrap()
+}
+
+/// Stops the first commit of a replay after each part. The next replay has
+/// every commit, and not only the newest.
+#[test]
+fn a_first_commit_that_stops_half_way_is_not_a_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let shas = three_commits(root.path());
+    let mut stops = 1;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut first = Extractor::new(&store, repository(&dir));
+        first.read("src/lib.rs", Some(CODE.as_bytes())).unwrap();
+        let snapshot = Snapshot {
+            commit: Some(shas[0].sha.clone()),
+            ..Snapshot::default()
+        };
+        let time = ValidTime::from_seconds(shas[0].time);
+        let point = Point {
+            node: repository(&dir).commit(&shas[0].sha),
+            parent: None,
+            time,
+            properties: Properties::from([
+                ("sha", shas[0].sha.as_str().into()),
+                ("repo", repository(&dir).node().key.as_str().into()),
+            ]),
+        };
+        let (plan, _) = first.plan(&snapshot, time, Some(point)).unwrap();
+        let parts = parts(&plan.steps, 8);
+        if stops == parts.len() {
+            break;
+        }
+        for part in &parts[..stops] {
+            apply(&store, part, plan.time, &mut Receipt::default()).unwrap();
+        }
+        // The window does not reach back to the commit that stopped.
+        let mut next = Extractor::new(&store, repository(&dir));
+        next.replay(root.path(), Some(1), |_| true).unwrap();
+        for commit in &shas {
+            let node = repository(&dir).commit(&commit.sha);
+            let found = store.get(&node).unwrap().and_then(Found::live);
+            assert!(found.is_some(), "after {stops} parts: {}", commit.sha);
+        }
+        stops += 1;
+    }
+    assert!(stops > 3);
 }
 
 /// Stops the removal of a file after each part. The next scan completes it.

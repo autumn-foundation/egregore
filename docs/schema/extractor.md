@@ -89,6 +89,9 @@ not have, the oldest first.
 - The first call of a process that has commits to write first reads the commit in
   `Repo.head` again, so a new extractor corrects it. When Git no longer has that
   commit, this step does not run.
+- When a branch goes back to a commit that the store has, the live code becomes
+  that of the commit. This is true from just after the last write, and
+  `Commit.time` does not change.
 - A limit on the number of commits is for the first call. A later one leaves no gap.
 - A store that was scanned before it knew a commit takes only the newest one. A
   write is never true before an earlier write.
