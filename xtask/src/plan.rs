@@ -115,7 +115,7 @@ pub fn xtask_self_test_args() -> Vec<String> {
     strings(&["test", "--package", "xtask", LOCKED])
 }
 
-/// The tests of the new store and of its extractor (ADR
+/// The tests of the new store, its extractor and its tools (ADR
 /// `the-database-is-the-engine`). They are not default members, so the test
 /// matrix does not run them.
 pub fn store_test_args() -> Vec<String> {
@@ -125,6 +125,8 @@ pub fn store_test_args() -> Vec<String> {
         "egregore-store",
         "--package",
         "egregore-extract",
+        "--package",
+        "egregore-tools",
         LOCKED,
     ])
 }
@@ -132,16 +134,21 @@ pub fn store_test_args() -> Vec<String> {
 /// The memory and open-time budget of the new store on a scan of this
 /// repository, in release mode: a debug build would gate the compiler settings.
 pub fn store_budget_args() -> Vec<String> {
-    extract_example_args("budget", &[])
+    example_args("egregore-extract", "budget", &[])
 }
 
 /// Compares what the new store has of this repository with `eg scan`.
 pub fn store_parity_args() -> Vec<String> {
-    extract_example_args("parity", &["--", "."])
+    example_args("egregore-extract", "parity", &["--", "."])
 }
 
-fn extract_example_args(example: &str, extra: &[&str]) -> Vec<String> {
-    let mut args = strings(&["run", "--release", "--package", "egregore-extract"]);
+/// The memory and the time of the answers of the new tools on this repository.
+pub fn store_tools_args() -> Vec<String> {
+    example_args("egregore-tools", "tools_budget", &[])
+}
+
+fn example_args(package: &str, example: &str, extra: &[&str]) -> Vec<String> {
+    let mut args = strings(&["run", "--release", "--package", package]);
     args.extend(strings(&["--example", example, LOCKED]));
     args.extend(strings(extra));
     args
@@ -321,6 +328,7 @@ mod tests {
             store_test_args(),
             store_budget_args(),
             store_parity_args(),
+            store_tools_args(),
             test_args(TestConfig::Default, 4, &[]),
             test_args(TestConfig::AllFeatures, 4, &strings(&["init::"])),
             orient_build_args(),

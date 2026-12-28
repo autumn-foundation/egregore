@@ -222,6 +222,7 @@ pub(crate) fn query_similar_cmd(
             None,
         ));
     }
+    validate_existing_embedded_store(data_dir)?;
     // Read-only: matches the other query lanes' lease-free store open.
     let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)?;
     check_similar_index_ready(&sink, data_dir)?;

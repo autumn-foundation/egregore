@@ -82,7 +82,9 @@ pub enum EdgeLabel {
     Imports,
     /// A type implements a trait or an interface.
     Implements,
-    /// Text names a symbol.
+    /// Text names a symbol. The text of an import names each symbol of the
+    /// repository with a name that it brings in, because no rule says which
+    /// one it means.
     Mentions,
     /// Code makes a value of a type.
     Constructs,
@@ -450,10 +452,10 @@ impl EdgeLabel {
             Self::Imports => {
                 matches!((source, target), (File | Symbol, Import | File | Symbol))
             }
+            Self::Mentions => matches!((source, target), (File | Symbol | Import, Symbol)),
             Self::Calls
             | Self::References
             | Self::Implements
-            | Self::Mentions
             | Self::Constructs
             | Self::RegistersRoute => matches!((source, target), (File | Symbol, Symbol)),
             Self::ParentOf => matches!((source, target), (Commit, Commit)),

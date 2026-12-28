@@ -72,9 +72,11 @@ jobs:
         with:
           key: store
           save-if: ${{ github.ref == 'refs/heads/trunk' }}
-      # The tests of crates/egregore-store and crates/egregore-extract, then
-      # the memory and open-time budget on a scan of this repository, and the
-      # comparison with `eg scan`. The limits are in the example `budget`.
+      # The tests of crates/egregore-store, crates/egregore-extract and
+      # crates/egregore-tools. Then the memory and open-time budget on a scan of
+      # this repository, the comparison with `eg scan`, and the memory and time
+      # of the tools. The limits are in the examples `budget`
+      # and `tools_budget`.
       - name: store tests and budget
         run: cargo --locked xtask store
 
