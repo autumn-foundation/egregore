@@ -131,6 +131,9 @@ stack backtrace:
   marks where the message ends, so only its first line and the indented lines
   below it are kept. One panic with several unindented message lines can thus
   be two signatures: Rust prints the hint only for the first panic of a process.
+- **An error is never read as message text.** Below the first message line, an
+  unindented line with a level (`FATAL`, `ERROR`, `WARN`) is its own event, also
+  when it was in fact part of the message.
 - **The hint is not part of the template**, so that first panic and its repeats
   are one signature.
 - **Frames are read only below `stack backtrace:`.** A numbered cause list in

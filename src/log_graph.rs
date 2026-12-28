@@ -794,7 +794,9 @@ fn is_modern_panic_header(line: &str) -> bool {
 /// The message is unmarked text of any length. When the backtrace or its hint
 /// follows, every line before that is the message. Otherwise nothing shows
 /// where it ends, so only the first line is taken; indented lines below it join
-/// as continuations. A timestamped line or another panic is never taken.
+/// as continuations. A timestamped line or another panic is never taken, nor is
+/// an unindented line with a log level below the first: hiding an error is worse
+/// than cutting a message short.
 fn panic_message_len(rest: &[&str]) -> usize {
     for (len, line) in rest.iter().enumerate() {
         if *line == BACKTRACE_HEADER || line.starts_with(BACKTRACE_HINT_PREFIX) {
@@ -802,6 +804,12 @@ fn panic_message_len(rest: &[&str]) -> usize {
         }
         if is_modern_panic_header(line) || parse_timestamp(line).is_some() {
             return len.min(1);
+        }
+        let has_level = ["FATAL", "ERROR", "WARN"]
+            .iter()
+            .any(|level| line.contains(level));
+        if len > 0 && has_level && !line.starts_with([' ', '\t']) {
+            return 1;
         }
     }
     rest.len().min(1)

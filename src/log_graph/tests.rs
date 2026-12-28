@@ -1180,6 +1180,20 @@ fn a_modern_panic_without_an_end_marker_takes_no_other_event() {
         assert!(t[1].contains("db down"));
     }
 
+    // So is an error with no timestamp, and its backtrace is its own.
+    let occs = plain_occurrences(&format!(
+        "{head}first\nERROR database unavailable\nstack backtrace:\n   0: db::connect\n"
+    ));
+    assert_eq!(occs.len(), 2);
+    assert!(occs[0].template.ends_with(":\nfirst"));
+    assert!(occs[0].frames.is_empty());
+    assert_eq!(occs[1].severity, Severity::Error);
+    assert_eq!(occs[1].frames.len(), 1);
+    // Straight below the header it is the message.
+    let t = templates(&format!("{head}ERROR in config\n"));
+    assert_eq!(t.len(), 1);
+    assert!(t[0].ends_with("ERROR in config"));
+
     // A header cut off by the next panic, or by the end of the log.
     assert_eq!(templates(&format!("{head}{head}first\n")).len(), 2);
     assert_eq!(templates(head).len(), 1);
