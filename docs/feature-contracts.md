@@ -2498,7 +2498,9 @@ process or socket operation. It parses each stored body and reads a closed list 
 `effects` lane: it is a cataloged API (`hop: 0`), or a function whose resolved `CALLS` reach one
 (`hop`, `witness`, `path_resolution`). `effect` is the worst one reached, in answer order `fs_write`,
 `process`, `network`, `fs_read`, `fs_remove` (removals, most often cleanup). A shape that an `Option` fits too is a row only when the API or the
-callee's signature says `Result`. Everything else is counted: `no_known_effect_count`,
+callee's signature says `Result`; there, a call of an `async fn` or an async runtime API without its
+own `.await` only drops a future that never ran, which is no dropped error and is not counted (#782).
+Everything else is counted: `no_known_effect_count`,
 `unjudged_count` (the failure path may report: a macro, a call with arguments, a named state),
 `test_drop_count` (unless `--include-tests`) and `unreadable_function_count`. `--from <name | record
 ID>` keeps the functions one function reaches. HEAD-anchored over history (head-view eligible, ADR
