@@ -427,6 +427,15 @@ fn a_plain_scan_lists_live_code_and_marks_what_a_refresh_retired() {
         "{answer:#}"
     );
 
+    // A second scan appended to the file replaces the versions of the first.
+    let first = fs::read_to_string(&cited.graph).expect("read graph");
+    fs::write(&cited.graph, format!("{first}{first}")).expect("append graph");
+    for flags in [&[][..], &["--at-head"]] {
+        let twice = cited.task_in_graph(flags);
+        assert_eq!(twice["source_facts"], answer["source_facts"], "{flags:?}");
+    }
+    fs::write(&cited.graph, first).expect("restore graph");
+
     let store = cited.store();
     fs::remove_file(repo.join("src/old.rs")).expect("remove old");
     eg_ok(&["refresh", utf8(&repo), "--data-dir", utf8(&store)]);

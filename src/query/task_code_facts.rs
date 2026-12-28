@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::{
     CorpusMode, RepositoryIndex, SymbolDeletion, as_of::worktree_retired_code_ids,
     deleted_symbols::deleted_code_matching, head_anchored_view, liveness::Liveness,
-    without_superseded_versions,
+    store_has_source_snapshot, without_superseded_versions,
 };
 use crate::ir::GraphRecord;
 
@@ -64,6 +64,12 @@ pub fn task_code_facts<'a>(
         return Vec::new();
     }
     let every_version = || records.iter().collect::<Vec<_>>();
+    // `--at-head` over a store that knows no `HEAD` asks for its default.
+    let mode = if mode == CorpusMode::HeadAnchored && !store_has_source_snapshot(records) {
+        CorpusMode::SingleSnapshot
+    } else {
+        mode
+    };
     // `None`: the corpus marks no deletion. Else whether it knows of commits.
     let (corpus, marks) = match mode {
         CorpusMode::HeadAnchored => (head_anchored_view(records, index), Some(true)),
