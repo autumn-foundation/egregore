@@ -46,11 +46,12 @@ pub(crate) fn scan(repo_path: &Path, out: &Path, args: &ResolvedScanArgs) -> Res
 
     print_scan_coverage(&graph);
 
-    let jsonl = graph
-        .to_jsonl()
+    let lines = graph
+        .into_jsonl_lines()
         .context("failed to serialize graph JSONL")?;
-    fs::write(out, jsonl)
+    crate::jsonl_sort::write_lines(out, &lines)
         .with_context(|| format!("failed to write graph JSONL to {}", out.display()))?;
+    drop(lines);
     // Producer-side sidecar build (issue #447): the graph just written is
     // the artifact targeted `--graph` queries will read, so build its
     // `<out>.idx` here instead of leaving every query to cold-scan until
@@ -390,16 +391,17 @@ fn scan_history_resumed_in_memory(
     let skipped = outcome.skipped;
     let graph = resumed_history_graph(outcome, &repository_id, args.raw_literals);
 
-    let jsonl = graph
-        .to_jsonl()
+    let lines = graph
+        .into_jsonl_lines()
         .context("failed to serialize history graph JSONL")?;
     // A zero-new-commit resume is a no-op: the frontier already holds the
     // converged record set, so `--out` is left untouched — never truncated or
     // rewritten, preserving its mtime — while the processed/skipped report
     // below still prints.
     if processed > 0 {
-        fs::write(out, jsonl)
+        crate::jsonl_sort::write_lines(out, &lines)
             .with_context(|| format!("failed to write history graph JSONL to {}", out.display()))?;
+        drop(lines);
         // The graph was rewritten, so refresh its sidecar too (issue
         // #447). The zero-new-commit path above writes nothing and builds
         // nothing: `--out` — and any sidecar state — stays untouched,

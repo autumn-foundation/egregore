@@ -162,6 +162,24 @@ impl ExternalLineSorter {
     }
 }
 
+/// Writes `lines` to `out` (replacing it) as the bytes `Graph::to_jsonl`
+/// joins them into, without building that text.
+///
+/// # Errors
+///
+/// Returns an IO error when `out` cannot be written.
+pub fn write_lines(out: &Path, lines: &[String]) -> std::io::Result<()> {
+    let mut writer = BufWriter::new(File::create(out)?);
+    if lines.is_empty() {
+        writer.write_all(b"\n")?;
+    }
+    for line in lines {
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()
+}
+
 fn write_line(writer: &mut impl Write, line: &str, path: &Path) -> Result<()> {
     writer
         .write_all(line.as_bytes())
@@ -281,6 +299,30 @@ mod tests {
         sorter.push("a".to_owned()).expect("push");
         sorter.finish(&out).expect("finish");
         assert_eq!(fs::read_to_string(&out).expect("read"), "a\nb\n");
+    }
+
+    #[test]
+    fn write_lines_writes_the_bytes_of_to_jsonl() {
+        use crate::ir::{EdgeLabel, Graph, GraphRecord};
+
+        let edge = |target: &str| {
+            GraphRecord::edge(
+                EdgeLabel::Calls,
+                "a".to_owned(),
+                target.to_owned(),
+                None,
+                format!("a calls {target}"),
+            )
+        };
+        for targets in [&[][..], &["b"], &["d", "b", "c", "b"]] {
+            let graph = Graph::from_records(targets.iter().map(|target| edge(target)).collect());
+            let expected = graph.to_jsonl().expect("jsonl");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let out = dir.path().join("graph.jsonl");
+            fs::write(&out, "older, longer text that must go").expect("seed");
+            write_lines(&out, &graph.into_jsonl_lines().expect("lines")).expect("write");
+            assert_eq!(fs::read_to_string(&out).expect("read"), expected);
+        }
     }
 
     /// Property-style sweep (no proptest dependency): many seeded random
