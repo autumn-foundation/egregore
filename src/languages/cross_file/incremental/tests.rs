@@ -328,7 +328,7 @@ fn incremental_matches_full_resolution_over_random_histories() {
                 "CALLS records diverged for tree {tree:#?}"
             );
             assert_eq!(
-                resolver.same_file(),
+                resolver.same_file_resolutions(),
                 &same_file_call_resolutions(&tree),
                 "same-file labels diverged for tree {tree:#?}"
             );
