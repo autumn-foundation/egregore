@@ -396,8 +396,94 @@ struct FrontierScan {
     tip: Option<HistoryReplayTipPayload>,
     tip_attached: bool,
     tip_repositories: BTreeSet<String>,
+    windows: Vec<crate::ir::HistoryReplayWindowPayload>,
+    /// A window belongs to another repository identity than this resume.
+    foreign_window: bool,
     language_tags: BTreeSet<&'static str>,
     needs_redaction: bool,
+}
+
+/// Where a resumed frontier ends.
+enum FrontierEnd {
+    /// At the tip of a full replay.
+    Tip(HistoryReplayTipPayload),
+    /// At the newest commit of a first-parent count window.
+    Window(crate::ir::HistoryReplayWindowPayload),
+}
+
+impl FrontierEnd {
+    /// The newest commit that the frontier covers.
+    fn sha(&self) -> &str {
+        match self {
+            Self::Tip(tip) => &tip.tip_sha,
+            Self::Window(window) => &window.newest_commit_sha,
+        }
+    }
+
+    /// How many commits the frontier covers.
+    const fn covered(&self) -> usize {
+        match self {
+            Self::Tip(tip) => tip.covered_commit_count,
+            Self::Window(window) => window.selected_commit_count,
+        }
+    }
+
+    /// The walk that made the frontier.
+    const fn walk(&self) -> HistoryWalk {
+        HistoryWalk::from_first_parent(match self {
+            Self::Tip(tip) => tip.first_parent,
+            Self::Window(window) => window.first_parent,
+        })
+    }
+
+    /// The ID of the node that says where the frontier ends. A resume
+    /// writes that node and its edge anew.
+    fn node_id(&self, repository_id: &str) -> String {
+        match self {
+            Self::Tip(_) => history_replay_tip_id(repository_id),
+            Self::Window(window) => history_replay_window_id(repository_id, window),
+        }
+    }
+
+    /// The node and edge of this end after a resume that added `new`
+    /// commits up to `head`.
+    fn moved_to(
+        self,
+        head: &GitCommit,
+        new: usize,
+        repository_id: &str,
+        transaction_time: &str,
+    ) -> (GraphRecord, GraphRecord) {
+        let covered = self.covered() + new;
+        match self {
+            Self::Tip(tip) => history_replay_tip_records(
+                repository_id,
+                head,
+                covered,
+                HistoryWalk::from_first_parent(tip.first_parent),
+                transaction_time,
+            ),
+            // The window keeps its oldest commit and grows, so it is the
+            // window that a fresh replay of `covered` commits records.
+            Self::Window(mut window) => {
+                window.selected_commit_count = covered;
+                window.max_commits = Some(covered);
+                window.newest_commit_sha.clone_from(&head.sha);
+                history_replay_window_records(repository_id, window, transaction_time)
+            }
+        }
+    }
+}
+
+/// The one window of `windows` that a resume can go on from: a count window
+/// of the first-parent chain. A topo window is not one, because a longer
+/// topo window can select other old commits. Several windows are not one
+/// chain.
+fn extendable_window(
+    mut windows: Vec<crate::ir::HistoryReplayWindowPayload>,
+) -> Option<crate::ir::HistoryReplayWindowPayload> {
+    let window = windows.pop()?;
+    (windows.is_empty() && window.window == "count" && window.first_parent).then_some(window)
 }
 
 /// Resumes a replay from the frontier at `frontier` straight to canonical
@@ -437,11 +523,65 @@ pub fn write_resumed_history_jsonl(
     out: &Path,
     run_budget_bytes: usize,
 ) -> Result<StreamedResume> {
+    write_resumed_jsonl(
+        repo_path.as_ref(),
+        repo_id_override,
+        frontier,
+        (walk, false),
+        raw_literals,
+        out,
+        run_budget_bytes,
+    )
+}
+
+/// [`write_resumed_history_jsonl`] of the first-parent chain that also goes
+/// on from a `--max-commits` window.
+///
+/// A window that slides starts at another commit each time, and its first
+/// commit is a full copy of the tree. So a store that is fed one window
+/// after the other takes a new full copy per run. This resume keeps the
+/// oldest commit of the window and adds only the new commits: a frontier of
+/// the newest `n` commits and `k` new ones give the bytes of a fresh
+/// `--max-commits n+k` replay.
+///
+/// # Errors
+///
+/// As [`write_resumed_history_jsonl`].
+pub fn write_extended_window_jsonl(
+    repo_path: impl AsRef<Path>,
+    repo_id_override: Option<&str>,
+    frontier: &Path,
+    raw_literals: bool,
+    out: &Path,
+    run_budget_bytes: usize,
+) -> Result<StreamedResume> {
+    write_resumed_jsonl(
+        repo_path.as_ref(),
+        repo_id_override,
+        frontier,
+        (HistoryWalk::FirstParent, true),
+        raw_literals,
+        out,
+        run_budget_bytes,
+    )
+}
+
+/// The streamed resume. With `extend_window`, a frontier without a tip may
+/// end at a window instead.
+#[allow(clippy::too_many_lines)]
+fn write_resumed_jsonl(
+    repo_root: &Path,
+    repo_id_override: Option<&str>,
+    frontier: &Path,
+    (walk, extend_window): (HistoryWalk, bool),
+    raw_literals: bool,
+    out: &Path,
+    run_budget_bytes: usize,
+) -> Result<StreamedResume> {
     use crate::redaction::redact_code_graph_memoized;
     use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
 
     std::sync::LazyLock::force(&PROCESS_STARTED_AT);
-    let repo_root = repo_path.as_ref();
     validate_repository(repo_root)?;
     let repo_identity = identity::compute_repository_identity(repo_root, repo_id_override);
     let (repository_id, repository) = repository_record_from_identity(&repo_identity);
@@ -464,6 +604,11 @@ pub fn write_resumed_history_jsonl(
                 scan.tip = Some(tip.clone());
             }
         }
+        if let Some(window) = record.history_replay_window() {
+            // The ID of a window folds in its repository.
+            scan.foreign_window |= record.id() != history_replay_window_id(&repository_id, window);
+            scan.windows.push(window.clone());
+        }
         if let GraphRecord::Edge {
             label: EdgeLabel::Contains,
             source,
@@ -483,7 +628,21 @@ pub fn write_resumed_history_jsonl(
         }
         Ok(())
     })?;
-    let Some(tip) = scan.tip.filter(|_| scan.tip_attached) else {
+    let end = match scan.tip.filter(|_| scan.tip_attached) {
+        Some(tip) => Some(FrontierEnd::Tip(tip)),
+        None if extend_window && scan.foreign_window => {
+            return Err(CodegraphError::HistoryResume {
+                code: "repository_identity_mismatch",
+                message: format!(
+                    "the window of resume frontier {} belongs to another repository than {repository_id}; resume points never cross repository identities",
+                    frontier.display(),
+                ),
+            });
+        }
+        None if extend_window => extendable_window(scan.windows).map(FrontierEnd::Window),
+        None => None,
+    };
+    let Some(end) = end else {
         let display = frontier.display();
         if !scan.tip_repositories.is_empty() && !scan.tip_repositories.contains(&repository_id) {
             return Err(CodegraphError::HistoryResume {
@@ -505,7 +664,7 @@ pub fn write_resumed_history_jsonl(
             ),
         });
     };
-    let frontier_walk = HistoryWalk::from_first_parent(tip.first_parent);
+    let frontier_walk = end.walk();
     if frontier_walk != walk {
         return Err(walk_mismatch(frontier, frontier_walk, walk));
     }
@@ -519,8 +678,8 @@ pub fn write_resumed_history_jsonl(
             InMemoryResumeReason::UnredactedRecords,
         ));
     }
-    if !tip_is_ancestor_of_head(repo_root, &tip.tip_sha)? {
-        let short = tip.tip_sha.chars().take(8).collect::<String>();
+    if !tip_is_ancestor_of_head(repo_root, end.sha())? {
+        let short = end.sha().chars().take(8).collect::<String>();
         return Err(CodegraphError::HistoryResume {
             code: "history_rewrite_detected",
             message: format!(
@@ -528,19 +687,26 @@ pub fn write_resumed_history_jsonl(
             ),
         });
     }
-    let replayed_shas = trunk_of(repo_root, walk, &tip.tip_sha)?;
-    let new_commits = list_new_commits(repo_root, &tip.tip_sha, walk)?;
+    let mut replayed_shas = trunk_of(repo_root, walk, end.sha())?;
+    if let (FrontierEnd::Window(window), Some(replayed)) = (&end, &mut replayed_shas) {
+        // The window never replayed the commits before its oldest one.
+        let range = format!("{}..HEAD", window.oldest_commit_sha);
+        let output = git_output(repo_root, &["rev-list", "--first-parent", &range])?;
+        *replayed = output.lines().map(|line| line.trim().to_owned()).collect();
+        replayed.insert(window.oldest_commit_sha.clone());
+    }
+    let new_commits = list_new_commits(repo_root, end.sha(), walk)?;
     if new_commits.is_empty() {
         // The frontier already holds the converged record set: `out` is
         // left untouched, as by the in-memory resume.
         return Ok(StreamedResume::Resumed {
             processed: 0,
-            skipped: tip.covered_commit_count,
+            skipped: end.covered(),
         });
     }
 
     // 2. The state the first new commit is encoded against.
-    let mut encoder = match scan.planner.resume_state(&repository_id, &tip.tip_sha) {
+    let mut encoder = match scan.planner.resume_state(&repository_id, end.sha()) {
         crate::history_delta::ResumeStatePlan::NoChain => crate::history_delta::DeltaEncoder::new(),
         crate::history_delta::ResumeStatePlan::NeedsOwners => {
             return Ok(StreamedResume::InMemory(
@@ -554,7 +720,7 @@ pub fn write_resumed_history_jsonl(
                 }
                 Ok(())
             })?;
-            crate::history_delta::DeltaEncoder::resume(tip.tip_sha.clone(), state.finish())
+            crate::history_delta::DeltaEncoder::resume(end.sha().to_owned(), state.finish())
         }
     };
 
@@ -615,17 +781,18 @@ pub fn write_resumed_history_jsonl(
     }
     let new_head = match stamp.head_sha {
         Some(sha) => commit_metadata(repo_root, &sha)?,
-        None => commit_metadata(repo_root, &tip.tip_sha)?,
+        None => commit_metadata(repo_root, end.sha())?,
     };
-    let (tip_node, tip_edge) = history_replay_tip_records(
-        &repository_id,
+    let skipped = end.covered();
+    let end_id = end.node_id(&repository_id);
+    let (end_node, end_edge) = end.moved_to(
         &new_head,
-        tip.covered_commit_count + new_commits.len(),
-        walk,
+        new_commits.len(),
+        &repository_id,
         &transaction_time,
     );
-    residual.push(tip_node);
-    residual.push(tip_edge);
+    residual.push(end_node);
+    residual.push(end_edge);
     crate::collect_language_tags(&residual, &mut language_tags);
     crate::redaction::redact_code_graph(&mut residual, raw_literals, &repository_id);
     spill_records(residual)?;
@@ -641,7 +808,7 @@ pub fn write_resumed_history_jsonl(
     let mut sorter =
         crate::jsonl_sort::ExternalLineSorter::new_in(spill_dir.path(), run_budget_bytes)?;
     for_each_frontier_record(frontier, |_, mut record| {
-        if is_frontier_stamp(&record, &repository_id, &tip_id) {
+        if is_frontier_stamp(&record, &repository_id, &end_id) {
             return Ok(());
         }
         clear_producer(&mut record);
@@ -664,7 +831,7 @@ pub fn write_resumed_history_jsonl(
     sorter.finish(out)?;
     Ok(StreamedResume::Resumed {
         processed: new_commits.len(),
-        skipped: tip.covered_commit_count,
+        skipped,
     })
 }
 
@@ -1233,6 +1400,44 @@ pub fn history_replay_window_id(
         parts.push("first-parent");
     }
     stable_id(&parts)
+}
+
+/// Builds the `HistoryReplayWindow` node of `payload` and its `Repository
+/// CONTAINS` edge (issue #256).
+fn history_replay_window_records(
+    repository_id: &str,
+    payload: crate::ir::HistoryReplayWindowPayload,
+    transaction_time: &str,
+) -> (GraphRecord, GraphRecord) {
+    let window_id = history_replay_window_id(repository_id, &payload);
+    let summary = format!(
+        "History replay window '{}' selected {} commit{}",
+        payload.window,
+        payload.selected_commit_count,
+        if payload.selected_commit_count == 1 {
+            ""
+        } else {
+            "s"
+        },
+    );
+    let node = GraphRecord::node(
+        window_id.clone(),
+        NodeKind::HistoryReplayWindow,
+        None,
+        None,
+        None,
+        summary,
+    )
+    .with_history_replay_window(payload)
+    .with_valid_time_inferred(transaction_time);
+    let edge = GraphRecord::edge(
+        EdgeLabel::Contains,
+        repository_id.to_owned(),
+        window_id,
+        Some("1.0".to_owned()),
+        "Repository contains history replay window summary".to_owned(),
+    );
+    (node, edge)
 }
 
 /// Builds the `HistoryReplayTip` node and its `Repository CONTAINS` edge for
@@ -2710,36 +2915,10 @@ fn replay_history_batches_with(
     // bounded store is never mistaken for full history.
     let resolved = resolve_window(repo_root, window, walk)?;
     if let Some(payload) = resolved.payload {
-        let window_id = history_replay_window_id(&repository_id, &payload);
-        let summary = format!(
-            "History replay window '{}' selected {} commit{}",
-            payload.window,
-            payload.selected_commit_count,
-            if payload.selected_commit_count == 1 {
-                ""
-            } else {
-                "s"
-            },
-        );
-        graph.push(
-            GraphRecord::node(
-                window_id.clone(),
-                NodeKind::HistoryReplayWindow,
-                None,
-                None,
-                None,
-                summary,
-            )
-            .with_history_replay_window(payload)
-            .with_valid_time_inferred(&transaction_time),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Contains,
-            repository_id.clone(),
-            window_id,
-            Some("1.0".to_owned()),
-            "Repository contains history replay window summary".to_owned(),
-        ));
+        let (node, edge) =
+            history_replay_window_records(&repository_id, payload, &transaction_time);
+        graph.push(node);
+        graph.push(edge);
     }
 
     // Replay memos (see `ReplayMemo`): a `Cargo.toml` is typically unchanged

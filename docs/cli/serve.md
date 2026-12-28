@@ -339,9 +339,15 @@ A run:
    that cannot resume (a force push) starts the steps again from the root.
    With a window
    (`--feed-max-commits` or the request's `max_commits`), a longer history
-   replays only its newest commits (`--max-commits`). Such an output is not a
-   frontier, so each run replays the window again, and step 3 still sends
-   only the lines that are new.
+   replays only its newest commits (`--max-commits`). The next run goes on
+   from that window (`--resume-from … --extend-window`): the window keeps its
+   oldest commit and grows by the new commits. A window that slides would
+   start at another commit in each run, and its first commit is a full copy
+   of the tree; on `littleguy` one new commit sent 290,000 of 815,000 records
+   again. A new window replays when more than `N` commits came since the last
+   run, when the bound grew, or when the history was rewritten. Its first
+   commit is one more full copy in the store. The end of the window and its
+   bound are in `<repo>.history.window`.
 3. Sends only the lines that are new since the last output to the daemon,
    with `eg ingest --adapter daemon` as agent `zerg-feed`. Lines are sorted
    and deterministic, so the set difference is exactly the new records.
@@ -377,7 +383,8 @@ the last output stays the frontier, so the next run sends the same new
 lines again (the daemon answers a repeated batch once), and the run
 fails with `error_code`:
 
-- `feed_memory_exceeded`: the child passed `--feed-max-rss-mib`.
+- `feed_memory_exceeded`: the child passed `--feed-max-rss-mib`, or the
+  host cannot hold what the step would add to the store.
 - `feed_timed_out`: the child ran past `--feed-timeout-secs`.
 - `feed_failed`: anything else, such as a failed clone.
 
@@ -391,7 +398,13 @@ limit included, falls back to the full replay.
 The host also has to keep room for the daemon. A child is stopped with
 `feed_memory_exceeded` when the host has less than 512 MiB available and
 the child holds more than that remainder. `eg serve` drops the records of
-its last read before a child runs. The memory cap reads `VmRSS` from
+its last read before a child runs. The daemon itself is not capped. At its
+peak an ingest takes about six bytes of memory in the daemon for each byte
+of new lines (4.9 to 6.6 on three steps of `littleguy`), so a step whose new
+lines need more than the host has available is not sent: the run fails with
+`feed_memory_exceeded`, and the daemon goes on. Without this check a long
+history took an 8 GB host down in each run. The way out is an empty store
+with fewer commits of history. The memory cap reads `VmRSS` from
 `/proc/<pid>/status`, so it applies on Linux only; elsewhere only the time
 limit applies. A child that grows past the cap and ends between two checks
 is not caught.

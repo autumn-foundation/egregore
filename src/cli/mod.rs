@@ -490,10 +490,18 @@ pub(crate) enum Commands {
         /// the commits that landed after it, and merges them with the
         /// frontier's records. The output is byte-identical to a fresh full
         /// replay. Cannot be combined with any window flag (`--max-commits`,
-        /// `--since`, `--from`, `--to`): a windowed store is not a valid
-        /// resume frontier.
+        /// `--since`, `--from`, `--to`). A windowed store is a frontier only
+        /// with `--extend-window`.
         #[arg(long)]
         resume_from: Option<PathBuf>,
+        /// Let `--resume-from` go on from a `--max-commits` window.
+        ///
+        /// The window keeps its oldest commit and grows by the new commits,
+        /// so nothing that it already holds is written again. The output is
+        /// that of a fresh `--max-commits` replay of all its commits. Needs
+        /// `--first-parent`, and a window that was made with it.
+        #[arg(long, requires = "resume_from", requires = "first_parent")]
+        extend_window: bool,
         /// Replay only the first-parent chain of HEAD (issue #651).
         ///
         /// Each commit is then delta-encoded against its first parent, and
@@ -8144,6 +8152,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             from,
             to,
             resume_from,
+            extend_window,
             first_parent,
             no_index,
         } => {
@@ -8154,7 +8163,14 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             args.to_rev = to;
             args.first_parent = first_parent;
             args.no_index = no_index;
-            scan_history(&repo_path, &out, &args, resume_from.as_deref())
+            let frontier = resume_from.as_deref().map(|path| {
+                if extend_window {
+                    ResumeFrom::HistoryOrWindow(path)
+                } else {
+                    ResumeFrom::History(path)
+                }
+            });
+            scan_history(&repo_path, &out, &args, frontier)
         }
         Commands::Config { action } => match action {
             ConfigAction::Show => config_show(),

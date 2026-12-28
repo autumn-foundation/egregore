@@ -15,7 +15,7 @@ use std::{
 };
 
 use aletheia_egregore::history::{
-    HistoryWalk, HistoryWindow, InMemoryResumeReason, StreamedResume,
+    HistoryWalk, HistoryWindow, InMemoryResumeReason, StreamedResume, write_extended_window_jsonl,
     write_repository_history_jsonl, write_resumed_history_jsonl,
 };
 
@@ -423,4 +423,93 @@ fn a_frontier_of_two_repositories_resumes_in_memory() {
         StreamedResume::InMemory(InMemoryResumeReason::SeveralRepositories)
     );
     assert!(!out.exists());
+}
+
+/// A first-parent replay of the newest `max_commits` commits.
+fn window(repo: &Path, max_commits: usize, walk: HistoryWalk, out: &Path) -> String {
+    write_repository_history_jsonl(
+        repo,
+        None,
+        &HistoryWindow::Count { max_commits },
+        walk,
+        false,
+        out,
+        usize::MAX,
+    )
+    .expect("windowed replay");
+    fs::read_to_string(out).expect("read window")
+}
+
+#[test]
+fn an_extended_window_writes_the_bytes_of_a_fresh_longer_window() {
+    let temp = tempfile::tempdir().expect("temp");
+    let repo = temp.path().join("repo");
+    seed_first_part(&repo);
+    let frontier = temp.path().join("frontier.jsonl");
+    window(&repo, 1, HistoryWalk::FirstParent, &frontier);
+    seed_second_part(&repo);
+
+    // Twice, so a frontier that already grew goes on too.
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "HEAD~2"]);
+    for (processed, skipped) in [(2, 1), (2, 3)] {
+        let outcome = write_extended_window_jsonl(&repo, None, &frontier, false, &frontier, 4096)
+            .expect("extended window");
+        assert_eq!(outcome, StreamedResume::Resumed { processed, skipped });
+        assert_eq!(
+            fs::read_to_string(&frontier).expect("frontier"),
+            window(
+                &repo,
+                processed + skipped,
+                HistoryWalk::FirstParent,
+                &temp.path().join("fresh.jsonl")
+            )
+        );
+        git(&repo, &["checkout", "-q", &head]);
+    }
+}
+
+#[test]
+fn only_an_extended_resume_takes_a_window_and_only_a_first_parent_one() {
+    let temp = tempfile::tempdir().expect("temp");
+    let repo = temp.path().join("repo");
+    seed_first_part(&repo);
+    let frontier = temp.path().join("frontier.jsonl");
+    let out = temp.path().join("out.jsonl");
+    let code = |result: aletheia_egregore::Result<StreamedResume>| match result {
+        Err(aletheia_egregore::CodegraphError::HistoryResume { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    window(&repo, 1, HistoryWalk::FirstParent, &frontier);
+    assert_eq!(
+        code(write_resumed_history_jsonl(
+            &repo,
+            None,
+            &frontier,
+            HistoryWalk::FirstParent,
+            false,
+            &out,
+            4096
+        )),
+        "no_resume_point"
+    );
+    assert_eq!(
+        code(write_extended_window_jsonl(
+            &repo,
+            Some("someone/else"),
+            &frontier,
+            false,
+            &out,
+            4096
+        )),
+        "repository_identity_mismatch"
+    );
+    window(&repo, 1, HistoryWalk::Topo, &frontier);
+    assert_eq!(
+        code(write_extended_window_jsonl(
+            &repo, None, &frontier, false, &out, 4096
+        )),
+        "no_resume_point"
+    );
+    assert!(!out.exists(), "a refusal writes nothing");
 }

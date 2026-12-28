@@ -3368,7 +3368,9 @@ daemon; `GET /feed/status` reports the last run per repository. A code
 feed run is bounded (#533): the full history replays by default, as `eg init`;
 with `--feed-max-commits` or a request's `max_commits` (which narrows, never
 widens: `invalid_max_commits`) a longer history replays its newest N commits
-and reports `history_window`, and every `eg` child is killed past `--feed-max-rss-mib`
+and reports `history_window`, and later runs extend that window
+(`scan-history --resume-from … --extend-window`) instead of sliding it. A step
+that the host cannot hold fails with `feed_memory_exceeded` before it is sent. Every `eg` child is killed past `--feed-max-rss-mib`
 (default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
 `error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
 resume never falls back to a full replay). A run moves in steps of

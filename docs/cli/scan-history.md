@@ -64,7 +64,8 @@ Every **windowed** replay records its resolved window as a stated,
 deterministic, queryable graph fact — one `HistoryReplayWindow` node,
 attached to its `Repository` by a `CONTAINS` edge (citable, never an orphan,
 accepted by `eg validate`). Windowed replays record **no** history-replay
-tip: a bounded store is never a valid resume frontier.
+tip, so a plain `--resume-from` refuses them. `--extend-window` goes on from
+one (see [below](#go-on-from-a-window---extend-window)).
 
 ```json
 {"record_type":"node","kind":"HistoryReplayWindow","id":"codegraph:v10:…",
@@ -157,8 +158,8 @@ Rules:
 * The frontier file must be readable JSONL, or the run fails with
   `invalid_frontier`.
 * The frontier must carry a tip for the repository being scanned, or the run
-  fails with `no_resume_point` (a windowed replay or a plain `scan` graph is
-  not a frontier).
+  fails with `no_resume_point` (a plain `scan` graph is not a frontier, and a
+  windowed replay is one only with `--extend-window`).
 * Resume points never cross repository identities
   (`repository_identity_mismatch`), even inside a shared multi-repo store.
 * If the stored tip is no longer an ancestor of `HEAD` — the history was
@@ -175,6 +176,25 @@ Every failure prints exactly one machine-readable JSON line on stderr and
 exits 2 without writing partial output. The tip check (`merge-base
 --is-ancestor`) and the range replay (`rev-list <tip>..HEAD`) read only
 committed Git objects; the checkout is never mutated.
+
+### Go on from a window: `--extend-window`
+
+```sh
+eg scan-history . --first-parent --max-commits 50 --out window.jsonl
+# …3 new commits later
+eg scan-history . --first-parent --resume-from window.jsonl --extend-window --out window.jsonl
+```
+
+The window keeps its oldest commit and grows by the new commits. The output is
+byte-identical to a fresh `--max-commits 53`, so only the new commits add
+records. A new `--max-commits 50` would start three commits later, and its
+first commit is a full copy of the tree.
+
+It needs `--first-parent`, and exactly one count window that was made with it.
+Any other frontier without a tip fails with `no_resume_point`, and so does a
+window made with `--raw-literals` that this run would redact: replay the window
+instead. A window of another repository identity fails with
+`repository_identity_mismatch`. A full frontier resumes as it does without the flag.
 
 ## The first-parent walk (`--first-parent`, issue #651)
 

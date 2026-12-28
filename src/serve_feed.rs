@@ -24,7 +24,9 @@
 //! time budget loses nothing. The status names how far it got.
 //!
 //! A run is bounded (issue #533). A repository whose history holds more
-//! commits than the window replays only its newest commits, and every `eg`
+//! commits than the window replays only its newest commits, and later runs add
+//! the new commits to that window. A step whose records the host cannot hold is
+//! refused before the daemon takes them. Every `eg`
 //! child of a run is watched: one that outgrows the memory cap or runs past
 //! the time limit is killed, and the run fails with a stable code in
 //! `/feed/status` instead of taking the host down with it.
@@ -91,6 +93,11 @@ const GIT_RETRY_PAUSE: Duration = Duration::from_secs(2);
 /// `eg serve` and a feed share one Sprite. Past its memory the whole
 /// container dies, so a feed must fail first.
 const HOST_MEMORY_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The memory that the daemon takes at the peak of an ingest for each byte of
+/// its records. Three steps of littleguy, 331 to 566 MB each, took 4.9 to 6.6
+/// (2026-12-28).
+const INGEST_BYTES_PER_DELTA_BYTE: u64 = 6;
 
 /// How often a watched child is checked.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -805,6 +812,29 @@ const fn starved_host(rss: u64, available: Option<u64>) -> Option<u64> {
     }
 }
 
+/// The failure of a step whose `delta` bytes of records need more memory in
+/// the daemon than the host has left.
+///
+/// No watch can stop the daemon as it stops a child: a host out of memory
+/// takes the daemon and this server down together, and the next run does
+/// the same again. So the step is refused before it is sent.
+fn too_large_for_host(delta: u64, available: Option<u64>) -> Option<FeedFailure> {
+    const MIB: u64 = 1024 * 1024;
+    let needs = delta.saturating_mul(INGEST_BYTES_PER_DELTA_BYTE);
+    let available = available.filter(|&available| available < needs)?;
+    Some(FeedFailure {
+        code: FEED_MEMORY_EXCEEDED,
+        message: format!(
+            "the next {} MiB of records need about {} MiB in the daemon, and the host has {} MiB \
+             left; start an empty store with fewer commits of history (max_commits), or give the \
+             host more memory",
+            delta / MIB,
+            needs / MIB,
+            available / MIB,
+        ),
+    })
+}
+
 /// The memory the host can still give, in bytes, where the platform tells.
 #[cfg(target_os = "linux")]
 fn available_bytes() -> Option<u64> {
@@ -1071,6 +1101,8 @@ enum Replay<'a> {
     Full,
     /// The commits after the tip of a full-history frontier.
     Resume(&'a Path),
+    /// The commits after the end of a frontier that can be a window.
+    ExtendWindow(&'a Path),
     /// The newest commits only.
     Newest(u32),
 }
@@ -1099,6 +1131,12 @@ fn scan_history(
         Replay::Full => {}
         Replay::Resume(frontier) => {
             command.arg("--resume-from").arg(frontier);
+        }
+        Replay::ExtendWindow(frontier) => {
+            command
+                .arg("--extend-window")
+                .arg("--resume-from")
+                .arg(frontier);
         }
         Replay::Newest(max_commits) => {
             command.arg("--max-commits").arg(max_commits.to_string());
@@ -1132,19 +1170,7 @@ fn run_code_feed(
             total_commits,
         });
     if let Some(bounded) = window {
-        // A history longer than the window replays its newest commits only
-        // (issue #533). A windowed output is no frontier, so it never
-        // resumes, and it keeps no tip; the set difference below still
-        // sends only new lines.
-        let _ = std::fs::remove_file(&paths.tip);
-        scan_history(
-            config,
-            request,
-            &paths.clone,
-            &paths.next,
-            Replay::Newest(bounded.max_commits),
-        )?;
-        let sent = send_step(config, slug, &paths, &paths.frontier)?;
+        let sent = feed_window(config, request, slug, &paths, &head, bounded.max_commits)?;
         return Ok(FeedOutcome {
             head,
             sent,
@@ -1185,14 +1211,120 @@ fn run_code_feed(
     })
 }
 
+/// Feeds the newest commits of a history that is longer than `max_commits`
+/// (issue #533). Answers the records sent.
+///
+/// The run goes on from the last one when it can. The window then keeps its
+/// oldest commit and grows by the new commits. A window that slides would
+/// start at another commit in each run, and its first commit is a full copy
+/// of the tree: the store would take one more copy per push.
+fn feed_window(
+    config: &FeedConfig,
+    request: &CodeFeedRequest,
+    slug: &str,
+    paths: &FeedPaths,
+    head: &str,
+    max_commits: u32,
+) -> Result<usize, FeedFailure> {
+    if let Some(end) = window_end(request, paths, max_commits)? {
+        if end.sha == head {
+            return Ok(0);
+        }
+        // A frontier that cannot go on gives way to a new window.
+        if scan_history(
+            config,
+            request,
+            &paths.clone,
+            &paths.next,
+            Replay::ExtendWindow(&paths.frontier),
+        )
+        .is_ok()
+        {
+            let sent = send_step(config, slug, paths, &paths.frontier)?;
+            match end.window {
+                Some(max_commits) => write_window(paths, head, max_commits)?,
+                None => write_tip(paths, head)?,
+            }
+            return Ok(sent);
+        }
+        let _ = std::fs::remove_file(&paths.next);
+    }
+    scan_history(
+        config,
+        request,
+        &paths.clone,
+        &paths.next,
+        Replay::Newest(max_commits),
+    )?;
+    // The files say where the old frontier ends, and it goes now.
+    let _ = std::fs::remove_file(&paths.tip);
+    let _ = std::fs::remove_file(&paths.window);
+    let sent = send_step(config, slug, paths, &paths.frontier)?;
+    write_window(paths, head, max_commits)?;
+    Ok(sent)
+}
+
+/// Where the last frontier ends.
+struct FrontierEnd {
+    /// Its newest commit.
+    sha: String,
+    /// The bound that its window was made with. `None` for a full history.
+    window: Option<u32>,
+}
+
+/// The end of the last frontier, when a feed of the newest `max_commits`
+/// commits can go on from it.
+///
+/// It cannot when the history was rewritten, when the window was made with
+/// a smaller bound, or when more than `max_commits` commits came since.
+fn window_end(
+    request: &CodeFeedRequest,
+    paths: &FeedPaths,
+    max_commits: u32,
+) -> Result<Option<FrontierEnd>, FeedFailure> {
+    if !paths.frontier.is_file() {
+        return Ok(None);
+    }
+    let end = if let Ok(window) = std::fs::read_to_string(&paths.window) {
+        let mut fields = window.split_whitespace();
+        let (Some(sha), Some(Ok(bound))) = (fields.next(), fields.next().map(str::parse::<u32>))
+        else {
+            return Ok(None);
+        };
+        FrontierEnd {
+            sha: sha.to_owned(),
+            window: Some(bound),
+        }
+    } else if let Ok(tip) = std::fs::read_to_string(&paths.tip) {
+        FrontierEnd {
+            sha: tip.trim().to_owned(),
+            window: None,
+        }
+    } else {
+        return Ok(None);
+    };
+    if end.sha.is_empty()
+        || end.window.is_some_and(|bound| bound < max_commits)
+        || !is_ancestor_of_head(request, &paths.clone, &end.sha)?
+    {
+        return Ok(None);
+    }
+    let new = trunk_count_at(request, &paths.clone, &format!("{}..HEAD", end.sha))?;
+    Ok((new <= u64::from(max_commits)).then_some(end))
+}
+
 /// The files of the code feed of one repository.
 struct FeedPaths {
     /// The clone.
     clone: PathBuf,
     /// The last full replay: the frontier that a resume starts from.
     frontier: PathBuf,
-    /// The commit that the frontier ends at.
+    /// The commit that the frontier ends at, when it is a full history.
     tip: PathBuf,
+    /// The commit that the frontier ends at and the bound it was made with,
+    /// when it is a window. A full feed reads only `tip`, so it never takes
+    /// a window for a full history.
+    window: PathBuf,
     /// The output of the replay in progress.
     next: PathBuf,
     /// The lines that a step sends.
@@ -1207,6 +1339,7 @@ impl FeedPaths {
             clone: dir.join(slug),
             frontier: dir.join(format!("{slug}.history.jsonl")),
             tip: dir.join(format!("{slug}.history.tip")),
+            window: dir.join(format!("{slug}.history.window")),
             next: dir.join(format!("{slug}.history.next.jsonl")),
             delta: dir.join(format!("{slug}.delta.jsonl")),
             old: dir.join(format!("{slug}.history.old.jsonl")),
@@ -1367,8 +1500,16 @@ fn replay_in_steps(
     }
 }
 
-/// Keeps `commit` as the tip of the frontier.
+/// Keeps `commit` as the end of a frontier that is a window of
+/// `max_commits`.
+fn write_window(paths: &FeedPaths, commit: &str, max_commits: u32) -> Result<(), FeedFailure> {
+    std::fs::write(&paths.window, format!("{commit} {max_commits}\n"))
+        .map_err(|error| FeedFailure::from(format!("write window: {error}")))
+}
+
+/// Keeps `commit` as the tip of a frontier that is a full history.
 fn write_tip(paths: &FeedPaths, commit: &str) -> Result<(), FeedFailure> {
+    let _ = std::fs::remove_file(&paths.window);
     std::fs::write(&paths.tip, format!("{commit}\n"))
         .map_err(|error| FeedFailure::from(format!("write tip: {error}")))
 }
@@ -1424,6 +1565,11 @@ fn send_step(
     let run_id = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let (sent, digest) = write_new_lines(previous, &paths.next, &paths.delta)?;
     if sent > 0 {
+        let bytes = std::fs::metadata(&paths.delta).map_or(0, |delta| delta.len());
+        if let Some(failure) = too_large_for_host(bytes, available_bytes()) {
+            let _ = std::fs::remove_file(&paths.delta);
+            return Err(failure);
+        }
         // A key names this step, not only its delta. A history that goes
         // back and returns makes the same delta again, and a key the
         // daemon has seen answers from its cache without a write.
@@ -1727,6 +1873,19 @@ mod tests {
         assert_eq!(starved_host(200 * MIB, Some(300 * MIB)), None);
         assert_eq!(starved_host(3000 * MIB, Some(600 * MIB)), None);
         assert_eq!(starved_host(3000 * MIB, None), None);
+    }
+
+    #[test]
+    fn a_step_that_the_host_cannot_hold_is_refused() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(too_large_for_host(500 * MIB, Some(3000 * MIB)), None);
+        assert_eq!(too_large_for_host(0, Some(0)), None);
+        // A platform that does not tell keeps the time limit only.
+        assert_eq!(too_large_for_host(500 * MIB, None), None);
+        let refused = too_large_for_host(500 * MIB, Some(2999 * MIB)).expect("refused");
+        assert!(refused.is_limit());
+        assert!(refused.message.contains("max_commits"), "{refused:?}");
+        assert!(refused.message.contains("3000 MiB"), "{refused:?}");
     }
 
     #[test]
