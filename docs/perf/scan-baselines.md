@@ -775,3 +775,23 @@ scripts/perf/scan-callgrind.sh /path/to/bevy/crates/bevy_ecs \
 | serde_json | 358 | 2,510,119,494 | 56,775,823 | 2.26% | 740 | 76,724 |
 
 The three bevy crates are at `bdeecf1` and tokio at `96a844a`.
+
+## `eg scan`: after: the same-named type check reads one name's entries
+
+Same harness, machine and session. The check asks the index that already groups
+the types by name (`ImplTargetIndex::with_leaf`), so a check no longer depends
+on how many types the crate has.
+
+| Workload | Ir before | Ir after | Δ Ir | Ir per check before → after | graph_sha256 |
+|---|---:|---:|---:|---:|---|
+| bevy_ui | 2,606,722,191 | 2,537,587,272 | −2.65% | 90,870 → 927 | unchanged |
+| bevy_render | 4,460,730,405 | 4,079,266,696 | **−8.55%** | 304,411 → 1,242 | unchanged |
+| bevy_ecs | 22,408,986,568 | 17,486,742,385 | **−21.97%** | 762,831 → 1,586 | unchanged |
+| tokio | 26,315,424,754 | 24,524,285,281 | **−6.81%** | 281,423 → 1,544 | unchanged |
+| ripgrep | 6,689,864,947 | 6,632,950,033 | −0.85% | 60,367 → 2,052 | unchanged |
+| serde_json | 2,510,119,494 | 2,457,412,623 | −2.10% | 76,724 → 1,496 | unchanged |
+
+A native `eg scan` of this repository (640,554 records) and
+`eg scan-history --max-commits 10` of serde_json give the same masked digest
+before and after. Test:
+`the_same_named_type_check_matches_a_count_over_the_whole_index`.

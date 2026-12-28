@@ -3401,17 +3401,19 @@ impl<'facts> ImplTargetIndex<'facts> {
         // cross-file ambiguity bounds can never drift a target-kind or a
         // counting rule apart. Only qualified names carrying at least one
         // impl-target-kind fact ([`is_impl_target_kind`]) are counted — a
-        // value-namespace collision never triggers the guard.
+        // value-namespace collision never triggers the guard. A name with
+        // another leaf never counts, so only this leaf's entries are read: the
+        // check runs for every bare `impl`, and reading the whole index each
+        // time made the pass quadratic in the size of the crate.
         crate::languages::rust::bare_simple_name_is_ambiguous(
             simple,
-            self.by_qualified
-                .iter()
+            self.with_leaf(simple)
                 .filter_map(|((root, qualified), facts)| {
-                    (*root == crate_root
+                    (root == crate_root
                         && facts
                             .iter()
                             .any(|fact| is_impl_target_kind(&fact.symbol_kind)))
-                    .then_some(*qualified)
+                    .then_some(qualified)
                 }),
         )
     }
@@ -6152,6 +6154,55 @@ mod tests {
         assert_eq!(index.with_leaf("Store").count(), 4);
         assert_eq!(qualified_leaf("a::b::Store"), "Store");
         assert_eq!(qualified_leaf("Store"), "Store");
+    }
+
+    #[test]
+    fn the_same_named_type_check_matches_a_count_over_the_whole_index() {
+        let mut facts_by_file = BTreeMap::new();
+        facts_by_file.insert(
+            "src/lib.rs".to_owned(),
+            FileFacts {
+                impl_targets: vec![
+                    impl_target("t1", "Store", &[], "struct"),
+                    impl_target("t2", "a::Store", &["a"], "trait"),
+                    // The same name in another crate does not count.
+                    impl_target("t3", "a::Only", &["a"], "enum"),
+                    impl_target_in("t4", "Only", &[], "struct", "bin/tool"),
+                    // Nor does a value.
+                    impl_target("t5", "Limit", &[], "type_alias"),
+                    impl_target("t6", "a::Limit", &["a"], "const"),
+                    // One name defined twice is one name.
+                    impl_target("t7", "Twice", &[], "struct"),
+                    impl_target("t8", "Twice", &[], "struct"),
+                    // Names that only end in the same letters.
+                    impl_target("t9", "a::MyStore", &["a"], "struct"),
+                ],
+                ..FileFacts::default()
+            },
+        );
+        let index = ImplTargetIndex::build(&facts_by_file);
+        let names = [
+            "Store", "Only", "Limit", "Twice", "MyStore", "Missing", "", "a::Store",
+        ];
+        for crate_root in ["lib", "bin/tool", "elsewhere"] {
+            for name in names {
+                let same_named = index
+                    .by_qualified
+                    .iter()
+                    .filter(|((root, _), _)| *root == crate_root)
+                    .filter(|((_, qualified), _)| qualified_leaf(qualified) == name)
+                    .filter(|(_, facts)| facts.iter().any(|f| is_impl_target_kind(&f.symbol_kind)))
+                    .count();
+                assert_eq!(
+                    index.bare_simple_name_is_ambiguous(crate_root, name),
+                    same_named > 1,
+                    "{name:?} in {crate_root}"
+                );
+            }
+        }
+        assert!(index.bare_simple_name_is_ambiguous("lib", "Store"));
+        assert!(!index.bare_simple_name_is_ambiguous("lib", "Only"));
+        assert!(!index.bare_simple_name_is_ambiguous("lib", "Limit"));
     }
 
     fn pending_impl(source_id: &str, trait_path: &str, module: &[&str]) -> PendingImplFact {
