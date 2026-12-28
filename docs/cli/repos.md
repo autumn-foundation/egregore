@@ -98,7 +98,8 @@ distinct, stable diagnostic (exit 0 — this is a report, not silent success):
 Fails with an operator-facing diagnostic that names the path, e.g.:
 
 ```
-Error: error: embedded store not found at ./nope - run `eg ingest --adapter embedded --data-dir <path>` first
+error: embedded store not found at ./nope - run `eg ingest --adapter embedded --data-dir <path>` first
+error: . is not an embedded store (no `wal` or `indexes` folder) - the store is inside it: pass `--data-dir ./.egregore`
 ```
 
 ## Text format (`--format text`)
