@@ -45,12 +45,10 @@ fn load_records_with_view(
     view: HistoryView,
     pins: Option<SpanPins>,
 ) -> Result<Vec<GraphRecord>> {
-    let previous = HISTORY_READ
-        .lock()
-        .ok()
-        .and_then(|selected| selected.clone());
+    let previous = command_history_read();
     select_history_read(HistoryRead {
         view,
+        names_commits: names_commits(),
         budget: usize::MAX,
         window: None,
         over_budget_advice: "",
@@ -97,6 +95,10 @@ pub(crate) fn load_blast_radius_records(
 pub(crate) struct HistoryRead {
     /// The view to rebuild.
     pub view: HistoryView,
+    /// Whether the query names a commit or an instant (`--at`, `--as-of`, a
+    /// commit range). Only such a read sees the history of a repository that
+    /// `eg forget-repo` evicted.
+    pub names_commits: bool,
     /// The most records the rebuild may emit; past it the read is refused
     /// before anything is built ([`HistoryReadOverBudget`]).
     pub budget: usize,
@@ -278,10 +280,22 @@ fn selected_history_read() -> Option<HistoryRead> {
     if std::env::var(HISTORY_VIEW_ENV).is_ok_and(|value| value == "every") {
         return None;
     }
+    command_history_read()
+}
+
+/// The read that [`select_history_read`] took, whatever [`HISTORY_VIEW_ENV`]
+/// says.
+fn command_history_read() -> Option<HistoryRead> {
     HISTORY_READ
         .lock()
         .ok()
         .and_then(|selected| selected.clone())
+}
+
+/// Whether this command's query names a commit or an instant
+/// ([`HistoryRead::names_commits`]).
+fn names_commits() -> bool {
+    command_history_read().is_some_and(|read| read.names_commits)
 }
 
 /// A history read refused because rebuilding it would emit more records than
@@ -554,10 +568,27 @@ fn read_planned(
         .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
 }
 
-/// Reads every record of an embedded store under this command's
-/// [`HistoryRead`] (budget-checked before the rebuild).
+/// The records of an embedded store that this command may answer from.
+///
+/// Every lane, audit and export that reads a store comes through here, so
+/// this is where an eviction (`eg forget-repo`) holds. A store re-emits the
+/// commit snapshots of an evicted repository for the reads that name a
+/// commit ([`HistoryRead::names_commits`]); every other read drops them.
 #[cfg(feature = "embedded-aletheiadb")]
 fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
+    let records = read_stored_records(sink)?;
+    Ok(if names_commits() {
+        records
+    } else {
+        crate::repo_evict::without_evicted_snapshots(records)
+    })
+}
+
+/// Reads every record of an embedded store under this command's
+/// [`HistoryRead`] (budget-checked before the rebuild), with the commit
+/// snapshots of evicted repositories.
+#[cfg(feature = "embedded-aletheiadb")]
+fn read_stored_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
     let read_err = |e| anyhow::anyhow!("failed to read from embedded store: {e}");
     let Some(read) = selected_history_read() else {
         return sink.read_all_records().map_err(read_err);
@@ -962,6 +993,17 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
         let _ = data_dir;
         anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
     }
+}
+
+/// [`load_records_from_db`] with the commit snapshots of evicted
+/// repositories: for `eg forget-repo` itself, whose plan discloses them, and
+/// for `eg init`, which must not take an evicted history for a missing one.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn load_records_with_evicted_history(data_dir: &Path) -> Result<Vec<GraphRecord>> {
+    validate_existing_embedded_store(data_dir)?;
+    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
+        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
+    read_stored_records(&sink)
 }
 
 /// What a working-tree refresh retired from an embedded store, which the
@@ -1720,6 +1762,7 @@ mod pinned_read_tests {
         fs::write(&graph, lines.join("\n")).expect("graph writes");
         let read = HistoryRead {
             view: pins.view(),
+            names_commits: false,
             budget: 0,
             window: None,
             over_budget_advice: "",
