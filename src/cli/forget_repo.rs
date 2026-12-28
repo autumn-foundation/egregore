@@ -35,7 +35,7 @@ pub(crate) fn forget_repo_cmd(
         // the store is left byte-for-byte untouched. The repository identity node
         // survives eviction, so the current-state view still resolves an
         // already-evicted repository for the no-op report.
-        let records = load_records_from_data_dir_readonly(data_dir)?;
+        let records = load_records_with_evicted_history(data_dir)?;
         let resolution_records = load_records_from_db_history_readonly(data_dir)?;
         let plan = match crate::repo_evict::plan_eviction(&records, &resolution_records, &req) {
             Ok(plan) => plan,

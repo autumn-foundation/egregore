@@ -11,7 +11,13 @@
 #
 # Usage:
 #   scripts/perf/scan-callgrind.sh <repo-dir> [--history <N>] [--dhat] [--strace]
+#                                  [--focus <function>]
 #                                  [--eg <path-to-eg>] [--out-dir <dir>]
+#
+# --focus <function> also prints the inclusive Ir of the function whose name
+# ends with <function> (`rust::bare_simple_name_is_ambiguous`), its share of
+# the scan and how often it was called. It needs a binary with line tables and
+# a function that was not inlined and does not recurse.
 #
 # --history <N> profiles `eg scan-history <repo> --max-commits <N>` instead of
 # `eg scan` (the history replay workload). --strace adds one run under
@@ -26,6 +32,9 @@
 #   caddy       https://github.com/caddyserver/caddy    e3716ae16d2b12a0a797f2d40e5e0d1b2411dc9f  (Go)
 #   zod         https://github.com/colinhacks/zod      e3309646b9165cffa3e0af305d9c01f6167bc2da
 #               (TypeScript: 515 source files, about 103k lines of .ts)
+#   bevy        https://github.com/bevyengine/bevy     bdeecf1d4d5277f2993d9da10d6ecd8f2ae4cacf
+#               (Rust with many types and trait impls: scan crates/bevy_ecs,
+#               crates/bevy_render and crates/bevy_ui for a series of sizes)
 #
 # Build the binary with line tables so callgrind_annotate can attribute cost:
 #   CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
@@ -37,6 +46,7 @@ repo=""
 dhat=0
 strace_run=0
 history=""
+focus=""
 eg_bin="target/release/eg"
 out_dir="${TMPDIR:-/tmp}/eg-scan-perf"
 while [[ $# -gt 0 ]]; do
@@ -44,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --dhat) dhat=1; shift ;;
     --strace) strace_run=1; shift ;;
     --history) history="$2"; shift 2 ;;
+    --focus) focus="$2"; shift 2 ;;
     --eg) eg_bin="$2"; shift 2 ;;
     --out-dir) out_dir="$2"; shift 2 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -51,7 +62,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ -z "$repo" ]]; then
-  echo "usage: $0 <repo-dir> [--history <N>] [--dhat] [--strace] [--eg <path>] [--out-dir <dir>]" >&2
+  echo "usage: $0 <repo-dir> [--history <N>] [--dhat] [--strace] [--focus <function>] [--eg <path>] [--out-dir <dir>]" >&2
   exit 2
 fi
 command -v valgrind >/dev/null || { echo "valgrind is required" >&2; exit 2; }
@@ -77,6 +88,29 @@ valgrind --tool=callgrind --callgrind-out-file="$cg_out" \
 ir="$(grep -E '^summary:' "$cg_out" | awk '{print $2}')"
 records="$(wc -l <"$out_dir/$name.callgrind.jsonl" | tr -d ' ')"
 echo "callgrind repo=$name head=$head_sha Ir=$ir records=$records graph_sha256=$(graph_digest "$out_dir/$name.callgrind.jsonl")"
+
+if [[ -n "$focus" ]]; then
+  callgrind_annotate --tree=caller --inclusive=yes --threshold=100 "$cg_out" 2>/dev/null \
+    | awk -v target="$focus" -v total="$ir" '
+        /^ *[0-9,]+ \( *[0-9.]+%\)  </ {
+          if (match($0, /\([0-9,]+x\)/)) {
+            n = substr($0, RSTART + 1, RLENGTH - 3); gsub(",", "", n); pending += n
+          }
+          next
+        }
+        /^ *[0-9,]+ \( *[0-9.]+%\)  \*  / {
+          line = $0; sub(/ \[[^][]*\]$/, "", line)
+          # Calls are listed only against the function itself, not against the
+          # inlined parts of it that other source files hold.
+          if (pending && substr(line, length(line) - length(target) + 1) == target) {
+            cost = $1; gsub(",", "", cost); sum += cost; calls += pending
+          }
+          pending = 0; next
+        }
+        /^$/ { pending = 0 }
+        END { printf "focus fn=%s Ir=%.0f share=%.2f%% calls=%d\n", target, sum, 100 * sum / total, calls }
+      '
+fi
 
 if [[ "$dhat" -eq 1 ]]; then
   dh_log="$out_dir/dhat.$name.log"
