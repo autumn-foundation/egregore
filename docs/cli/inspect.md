@@ -204,11 +204,13 @@ exit and an operator-facing diagnostic that names the path — it is never
 reported as a valid-but-empty store. This includes a directory that is
 non-empty on disk (engine index/runtime files exist) but holds zero Egregore
 records, e.g. after ingesting an empty JSONL or pointing `--data-dir` at a
-non-Egregore AletheiaDB directory:
+non-Egregore AletheiaDB directory. A folder without a store is refused before it is opened;
+when it has a store in its `.egregore`, the diagnostic names that path instead:
 
 ```
 error: embedded store not found at <path> - run `eg ingest --adapter embedded --data-dir <path>` first
 error: embedded store at <path> is empty - run `eg ingest --adapter embedded --data-dir <path>` first
+error: <path> is not an embedded store (no `wal` or `indexes` folder) - run `eg ingest --adapter embedded --data-dir <path>` first
 error: embedded store at <path> contains no Egregore records - run `eg ingest --adapter embedded --data-dir <path>` first
 ```
 
