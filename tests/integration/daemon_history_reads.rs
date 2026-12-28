@@ -559,6 +559,46 @@ fn a_symbol_retired_by_a_refresh_stays_searchable() {
     }
 }
 
+/// The rows of the explorer, against `eg query symbol` of each name: the same
+/// span, and deleted when that lane says so (issue #796).
+fn assert_explorer_matches_symbol_lane(served: &Served) -> usize {
+    let answer = served.verb("browse_nodes", &json!({ "kind": "Symbol", "limit": 200 }));
+    let payload = &answer["payload"];
+    assert!(payload["next_after"].is_null(), "one page: {payload}");
+    let rows = payload["nodes"].as_array().expect("rows");
+    assert!(!rows.is_empty());
+    let mut deleted = 0;
+    for row in rows {
+        let name = row["name"].as_str().expect("a name");
+        let (_, stdout) = served.query(&["symbol", name], false);
+        let lane = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSON"))
+            .find(|found| found["record_id"] == row["id"])
+            .unwrap_or_else(|| panic!("{name} is not in the symbol lane: {stdout}"));
+        for line in ["start_line", "end_line"] {
+            assert_eq!(row["span"][line], lane["span"][line], "{row}\n{lane}");
+        }
+        let gone = lane["status"] == "deleted";
+        assert_eq!(row["status"] == "deleted", gone, "{row}\n{lane}");
+        assert_eq!(row["blast_radius"], !gone, "{row}");
+        deleted += usize::from(gone);
+
+        let node = served.verb("node_neighbors", &json!({ "id": row["id"] }));
+        assert_eq!(&node["payload"]["node"], row, "both tools show one row");
+    }
+    deleted
+}
+
+#[test]
+fn the_explorer_shows_head_and_marks_deleted_code() {
+    let served = serve(|_, _| {});
+    let deleted = assert_explorer_matches_symbol_lane(&served);
+    assert!(deleted > 0);
+    let refreshed = serve(rename_gone_and_refresh);
+    assert_eq!(assert_explorer_matches_symbol_lane(&refreshed), deleted + 1);
+}
+
 /// Issue #711: the rows had no `role`, so `--role production` dropped them all.
 #[test]
 fn a_role_scope_keeps_live_past_and_deleted_production_symbols() {
@@ -727,44 +767,4 @@ fn a_rebuild_that_outlasts_the_budget_is_a_query_timeout() {
             .unwrap_or_else(|| panic!("{verb} {params}: {error:#}"));
         assert_eq!(rejection.code, "query_timeout", "{verb} {params}");
     }
-}
-
-/// The rows of the explorer, against `eg query symbol` of each name: the same
-/// span, and deleted when that lane says so (issue #796).
-fn assert_explorer_matches_symbol_lane(served: &Served) -> usize {
-    let answer = served.verb("browse_nodes", &json!({ "kind": "Symbol", "limit": 200 }));
-    let payload = &answer["payload"];
-    assert!(payload["next_after"].is_null(), "one page: {payload}");
-    let rows = payload["nodes"].as_array().expect("rows");
-    assert!(!rows.is_empty());
-    let mut deleted = 0;
-    for row in rows {
-        let name = row["name"].as_str().expect("a name");
-        let (_, stdout) = served.query(&["symbol", name], false);
-        let lane = stdout
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("JSON"))
-            .find(|found| found["record_id"] == row["id"])
-            .unwrap_or_else(|| panic!("{name} is not in the symbol lane: {stdout}"));
-        for line in ["start_line", "end_line"] {
-            assert_eq!(row["span"][line], lane["span"][line], "{row}\n{lane}");
-        }
-        let gone = lane["status"] == "deleted";
-        assert_eq!(row["status"] == "deleted", gone, "{row}\n{lane}");
-        assert_eq!(row["blast_radius"], !gone, "{row}");
-        deleted += usize::from(gone);
-
-        let node = served.verb("node_neighbors", &json!({ "id": row["id"] }));
-        assert_eq!(&node["payload"]["node"], row, "both tools show one row");
-    }
-    deleted
-}
-
-#[test]
-fn the_explorer_shows_head_and_marks_deleted_code() {
-    let served = serve(|_, _| {});
-    let deleted = assert_explorer_matches_symbol_lane(&served);
-    assert!(deleted > 0);
-    let refreshed = serve(rename_gone_and_refresh);
-    assert_eq!(assert_explorer_matches_symbol_lane(&refreshed), deleted + 1);
 }
