@@ -3,6 +3,12 @@
 //! Each property has a real type, so a query can filter on it. No property
 //! holds JSON. [`Batch`](crate::Batch) refuses a property that is not here.
 //!
+//! Where a text has several parts, each part has its own line. Data that only
+//! some questions read is packed; [`crate::pack`] reads and writes it.
+//!
+//! A property `repo` holds the key of the `Repo` node, because two
+//! repositories can have one name.
+//!
 //! The store adds three properties to each node. A caller never sets them:
 //!
 //! - `key`: the key of the node, unique in its label.
@@ -29,6 +35,10 @@ pub enum NodeLabel {
     Candidates,
     /// A name that has no definition in the repository.
     Outside,
+    /// The text of an import, shared by each place that has it.
+    Import,
+    /// A dependency that a manifest declares.
+    Dependency,
     /// A commit on the default branch.
     Commit,
     /// One run of the extractor or of a feed, with its tool and version.
@@ -54,7 +64,8 @@ pub enum NodeLabel {
 /// The label of an edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeLabel {
-    /// A repository holds a file, a file a symbol, a symbol a symbol.
+    /// A repository holds a file, a file or a symbol holds a symbol, and a
+    /// manifest holds a dependency.
     Contains,
     /// A proven call.
     Calls,
@@ -67,7 +78,7 @@ pub enum EdgeLabel {
     UsesOutside,
     /// A use that is not a call.
     References,
-    /// An import.
+    /// An import: of its text, and of the file or module that the text names.
     Imports,
     /// A type implements a trait or an interface.
     Implements,
@@ -141,17 +152,35 @@ const fn plain(name: &'static str, kind: Kind) -> Property {
 
 const REPO: &[Property] = &[
     fixed("name", Kind::Text, Index::None),
+    // What the identity of the repository comes from.
+    plain("identity", Kind::Text),
+    plain("remote", Kind::Text),
+    plain("root_commit", Kind::Text),
     plain("head", Kind::Text),
+    // Whether the files differ from `head`.
+    plain("dirty", Kind::Flag),
+    // The time of the last scan that changed something.
+    plain("ingested", Kind::Integer),
 ];
 
 const FILE: &[Property] = &[
     fixed("path", Kind::Text, Index::Ordered),
     plain("language", Kind::Text),
     plain("role", Kind::Text),
+    // The conditions under which the file is compiled, outermost first.
+    plain("cfg", Kind::Text),
+    // The package that owns the file and its manifest, or why there is none.
+    plain("package", Kind::Text),
+    plain("manifest", Kind::Text),
+    plain("no_package", Kind::Text),
     plain("content_hash", Kind::Text),
-    // The first and last line of each symbol in the file. A commit that moves
-    // every symbol adds one version here, and none to the symbols.
+    plain("line_count", Kind::Integer),
+    plain("size", Kind::Integer),
+    // The place of each symbol in the file. A commit that moves every symbol
+    // adds one version here, and none to the symbols.
     plain("lines", Kind::Bytes),
+    // Panics, unsafe code, lints turned off and notes of work to do.
+    plain("marks", Kind::Bytes),
 ];
 
 const SYMBOL: &[Property] = &[
@@ -159,10 +188,22 @@ const SYMBOL: &[Property] = &[
     fixed("short_name", Kind::Text, Index::Equal),
     fixed("path", Kind::Text, Index::Equal),
     plain("kind", Kind::Text),
+    // Which one it is, of several with one name in one file.
+    plain("ordinal", Kind::Integer),
     plain("visibility", Kind::Text),
     plain("signature", Kind::Text),
     plain("doc", Kind::Text),
     plain("role", Kind::Text),
+    plain("cfg", Kind::Text),
+    // How it runs with no call in the code, such as a test.
+    plain("entry_point", Kind::Text),
+    // `METHOD path` for each route that it answers.
+    plain("routes", Kind::Text),
+    plain("deprecated", Kind::Flag),
+    plain("deprecated_since", Kind::Text),
+    plain("deprecated_note", Kind::Text),
+    // The code without its layout and comments.
+    plain("source", Kind::Text),
     plain("body_hash", Kind::Text),
     Property {
         name: "complexity",
@@ -172,9 +213,38 @@ const SYMBOL: &[Property] = &[
     },
 ];
 
-const CANDIDATES: &[Property] = &[fixed("name", Kind::Text, Index::Equal)];
+const CANDIDATES: &[Property] = &[
+    fixed("name", Kind::Text, Index::Equal),
+    fixed("repo", Kind::Text, Index::None),
+    // `methods`, `functions` or `macros` for every one with the name, else
+    // `these`.
+    fixed("breadth", Kind::Text, Index::None),
+];
 
-const OUTSIDE: &[Property] = &[fixed("name", Kind::Text, Index::Ordered)];
+const OUTSIDE: &[Property] = &[
+    fixed("name", Kind::Text, Index::Ordered),
+    fixed("repo", Kind::Text, Index::None),
+    // `function`, `trait_method` or `macro`.
+    fixed("kind", Kind::Text, Index::None),
+];
+
+const IMPORT: &[Property] = &[
+    fixed("name", Kind::Text, Index::Ordered),
+    fixed("repo", Kind::Text, Index::None),
+];
+
+const DEPENDENCY: &[Property] = &[
+    fixed("name", Kind::Text, Index::Ordered),
+    fixed("path", Kind::Text, Index::None),
+    // The package that declares it, and as which kind, such as `dev`.
+    plain("package", Kind::Text),
+    plain("kind", Kind::Text),
+    plain("declared_as", Kind::Text),
+    plain("requirement", Kind::Text),
+    plain("resolved", Kind::Text),
+    // How `resolved` was found, or why it was not.
+    plain("resolution", Kind::Text),
+];
 
 const COMMIT: &[Property] = &[
     fixed("sha", Kind::Text, Index::Ordered),
@@ -188,7 +258,20 @@ const INGEST: &[Property] = &[
     fixed("time", Kind::Integer, Index::Ordered),
     fixed("tool", Kind::Text, Index::None),
     fixed("version", Kind::Text, Index::None),
+    plain("repo", Kind::Text),
     plain("commit", Kind::Text),
+    // `name version` for each parser.
+    plain("parsers", Kind::Text),
+    // Of a scan: the files that it saw and read, whether it saw all of them,
+    // and `extension count` for those that it does not read.
+    plain("files_walked", Kind::Integer),
+    plain("files_indexed", Kind::Integer),
+    plain("complete", Kind::Flag),
+    plain("skipped", Kind::Text),
+    // `reason path` for each file that it could not read.
+    plain("problems", Kind::Text),
+    // `class count` for the secrets that a marker replaced.
+    plain("redacted", Kind::Text),
 ];
 
 // Step 4 of the ADR adds the properties that each report needs.
@@ -198,19 +281,35 @@ const REPORT: &[Property] = &[
     plain("text", Kind::Text),
 ];
 
-/// The offsets of the lines where the source uses the target, packed. They
-/// count from the first line of the source, so an edge does not change when
-/// its source only moves.
+/// The places where the source uses the target, packed. They count from the
+/// start of the source, so an edge does not change when its source only moves.
+/// A call with no `sites` is a match of the text: the language has no resolver,
+/// or the parser saw no call there.
 const SITES: &[Property] = &[plain("sites", Kind::Bytes)];
+
+const IMPORTS: &[Property] = &[
+    plain("sites", Kind::Bytes),
+    // `production`, `test` or `both`: which code has the import.
+    plain("scope", Kind::Text),
+    plain("doc", Kind::Text),
+];
+
+const CONSTRUCTS: &[Property] = &[
+    plain("sites", Kind::Bytes),
+    // Whether one of the sites names every field, so a new one breaks it.
+    plain("exhaustive", Kind::Flag),
+];
 
 impl NodeLabel {
     /// Every label.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Repo,
         Self::File,
         Self::Symbol,
         Self::Candidates,
         Self::Outside,
+        Self::Import,
+        Self::Dependency,
         Self::Commit,
         Self::Ingest,
         Self::Task,
@@ -232,6 +331,8 @@ impl NodeLabel {
             Self::Symbol => "Symbol",
             Self::Candidates => "Candidates",
             Self::Outside => "Outside",
+            Self::Import => "Import",
+            Self::Dependency => "Dependency",
             Self::Commit => "Commit",
             Self::Ingest => "Ingest",
             Self::Task => "Task",
@@ -245,6 +346,12 @@ impl NodeLabel {
         }
     }
 
+    /// The label with this name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|label| label.name() == name)
+    }
+
     /// The properties that a caller can set.
     #[must_use]
     pub const fn properties(self) -> &'static [Property] {
@@ -254,6 +361,8 @@ impl NodeLabel {
             Self::Symbol => SYMBOL,
             Self::Candidates => CANDIDATES,
             Self::Outside => OUTSIDE,
+            Self::Import => IMPORT,
+            Self::Dependency => DEPENDENCY,
             Self::Commit => COMMIT,
             Self::Ingest => INGEST,
             Self::Task
@@ -304,6 +413,12 @@ impl EdgeLabel {
         }
     }
 
+    /// The label with this name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|label| label.name() == name)
+    }
+
     /// The properties that a caller can set.
     #[must_use]
     pub const fn properties(self) -> &'static [Property] {
@@ -312,10 +427,10 @@ impl EdgeLabel {
             | Self::MayCall
             | Self::UsesOutside
             | Self::References
-            | Self::Imports
             | Self::Mentions
-            | Self::Constructs
             | Self::RegistersRoute => SITES,
+            Self::Imports => IMPORTS,
+            Self::Constructs => CONSTRUCTS,
             Self::Contains | Self::Candidate | Self::Implements | Self::ParentOf => &[],
         }
     }
@@ -323,13 +438,18 @@ impl EdgeLabel {
     /// Whether an edge with this label can go from `source` to `target`.
     #[must_use]
     pub const fn joins(self, source: NodeLabel, target: NodeLabel) -> bool {
-        use NodeLabel::{Candidates, Commit, File, Outside, Repo, Symbol};
+        use NodeLabel::{Candidates, Commit, Dependency, File, Import, Outside, Repo, Symbol};
         match self {
-            Self::Contains => matches!((source, target), (Repo, File) | (File | Symbol, Symbol)),
+            Self::Contains => matches!(
+                (source, target),
+                (Repo, File) | (File | Symbol, Symbol) | (File, Dependency)
+            ),
             Self::MayCall => matches!((source, target), (File | Symbol, Candidates)),
             Self::Candidate => matches!((source, target), (Candidates, Symbol)),
             Self::UsesOutside => matches!((source, target), (File | Symbol, Outside)),
-            Self::Imports => matches!((source, target), (File | Symbol, File | Symbol)),
+            Self::Imports => {
+                matches!((source, target), (File | Symbol, Import | File | Symbol))
+            }
             Self::Calls
             | Self::References
             | Self::Implements

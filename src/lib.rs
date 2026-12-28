@@ -61,6 +61,8 @@ pub mod evidence_link_audit;
 pub mod evidence_pack;
 /// Browse the records of a store: the read side of an index explorer.
 pub mod explore;
+/// What the extractor of the new store reads from this crate.
+pub mod extract;
 /// The run and board post formats that zerg feeds to an index (ADR 0008).
 pub mod feed_formats;
 /// Operator-facing logical retraction of persisted records (issue #231).
@@ -777,7 +779,14 @@ pub(crate) fn reconcile_scan_coverage(graph: &Graph, tally: &mut fs::ScanCoverag
             _ => None,
         })
         .collect();
+    reconcile_indexed_paths(&indexed_paths, tally);
+}
 
+/// [`reconcile_scan_coverage`] for the paths that got a `File` node.
+pub(crate) fn reconcile_indexed_paths(
+    indexed_paths: &std::collections::BTreeSet<&str>,
+    tally: &mut fs::ScanCoverageTally,
+) {
     if tally.coverage_complete {
         // Re-derive the skip tally from the retained walked-but-skipped paths,
         // excluding any that a File-producing extractor indexed after the walk.
@@ -966,16 +975,27 @@ pub(crate) fn scan_source_file_records(
     source_file: &fs::SourceFile,
     repository_id: &str,
 ) -> Result<SourceFileScanOutcome> {
-    let repo_relative_path = source_file.repo_relative_path.clone();
-    let extension = fs::lowercased_extension(&source_file.path);
     // Read bytes, then decode: this single path covers BOTH the non-UTF-8 class
     // (a genuine text file in another encoding) and the adjacent unreadable
     // class (permission/io error) — skip and record rather than abort (issue
     // #438).
-    let Ok(bytes) = std::fs::read(&source_file.path) else {
+    let bytes = std::fs::read(&source_file.path).ok();
+    scan_source_bytes_records(source_file, bytes.as_deref(), repository_id)
+}
+
+/// [`scan_source_file_records`] for the content of a file, or for `None` when
+/// nobody can read it.
+pub(crate) fn scan_source_bytes_records(
+    source_file: &fs::SourceFile,
+    bytes: Option<&[u8]>,
+    repository_id: &str,
+) -> Result<SourceFileScanOutcome> {
+    let repo_relative_path = source_file.repo_relative_path.clone();
+    let extension = fs::lowercased_extension(&source_file.path);
+    let Some(bytes) = bytes else {
         return Ok(unreadable_skip_outcome(source_file, repository_id));
     };
-    let Ok(source) = std::str::from_utf8(&bytes) else {
+    let Ok(source) = std::str::from_utf8(bytes) else {
         return Ok(SourceFileScanOutcome::Skipped {
             diagnostic: Box::new(skipped_source_diagnostic(
                 repository_id,

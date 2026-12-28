@@ -400,4 +400,4 @@ impl IncrementalCallResolver {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

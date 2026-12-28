@@ -5,7 +5,8 @@
 Accepted, 2026-12-27. Mark asked for it: use the cursors and property indexes
 of AletheiaDB 0.6, and stop doing in Egregore what the database does.
 
-Step 1 of the plan is built: [the new store](../schema/store.md). When step 7 is
+Steps 1 and 2 of the plan are built: [the new store](../schema/store.md) and
+[its extractor](../schema/extractor.md). When step 7 is
 done, this replaces ADRs 0009, 0013, 0015, 0016, 0020, 0024, 0025 and
 0026, and the daemon half of ADR 0003. Those ADRs make whole-store reads
 cheaper. This one removes the whole-store reads.
@@ -135,8 +136,9 @@ rest.
 ### 2. A guess is stored once
 
 An unresolved call is `(caller)-[:MAY_CALL]->(Candidates)-[:CANDIDATE]->(symbol)`.
-Callers with the same possible targets share one `Candidates` node. No candidate
-is lost:
+Callers with the same possible targets share one `Candidates` node. The node is
+known by its rule and its name, such as every method `as_str`, so a new method
+changes one edge and no caller. No candidate is lost:
 
 | Repository | Guessed edges now | Sets | Edges after |
 |---|---:|---:|---:|
@@ -226,7 +228,8 @@ maps, deltas, head views, read plans, read copies and the sidecar index.
 - **`--graph` reads** load the file into an in-memory AletheiaDB store and run
   the same query. So a lane has one implementation.
 - **Facts that only some lanes read** keep a place. The lines of an outside call
-  are a property of its edge. The `producer` block is one node per ingest, for
+  are a property of its edge. Panics, unsafe code and lints turned off are one
+  packed property of the file. The `producer` block is one node per ingest, for
   `producer-drift`.
 
 ## Invariants
@@ -275,7 +278,8 @@ Each step is one pull request or a short series. The old path works until step 7
    store starts in a new directory next to the old one. Code is read again from
    Git. Decisions, failures, observations and other records that no feed can send
    again are copied from an export. The old directory stays until Mark says that
-   it can go.
+   it can go. The published package cannot name a crate that is not published, so
+   the store and the extractor move into it or are published first.
 6. **The other lanes and commands**, in groups: structure, history, inventory,
    memory and project, audits and evidence. Each group has the comparison of
    step 3. Until its group is done, a lane reads a store of the old layout, which

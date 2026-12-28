@@ -8,7 +8,7 @@ use aletheiadb::PropertyValue;
 pub type Properties = BTreeMap<&'static str, Value>;
 
 /// The value of one property.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     /// Text.
     Text(String),

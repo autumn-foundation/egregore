@@ -63,8 +63,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: store
-      # The tests of crates/egregore-store, then its memory and open-time
-      # budget on one fixed scan. The limits are in examples/budget.rs.
+      # The tests of crates/egregore-store and crates/egregore-extract, then
+      # the memory and open-time budget on a scan of this repository, and the
+      # comparison with `eg scan`. The limits are in the example `budget`.
       - name: store tests and budget
         run: cargo --locked xtask store
 

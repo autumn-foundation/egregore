@@ -18,6 +18,7 @@
 
 mod batch;
 mod error;
+pub mod pack;
 pub mod rule;
 pub mod schema;
 mod store;

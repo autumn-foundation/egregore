@@ -12,7 +12,7 @@ use crate::ir::SourceSpan;
 const REPO: &str = "repo:test";
 
 /// Deterministic LCG (the crate's property tests avoid a proptest dependency).
-struct Rng(u64);
+pub(in crate::languages::cross_file) struct Rng(pub(in crate::languages::cross_file) u64);
 
 impl Rng {
     fn below(&mut self, bound: usize) -> usize {
@@ -259,7 +259,7 @@ fn own_functions(facts: &FileFacts, name: &str) -> Vec<String> {
     functions.map(|definition| definition.id.clone()).collect()
 }
 
-fn random_tree(rng: &mut Rng) -> BTreeMap<String, FileFacts> {
+pub(in crate::languages::cross_file) fn random_tree(rng: &mut Rng) -> BTreeMap<String, FileFacts> {
     let mut tree = BTreeMap::new();
     for path in PATHS {
         if rng.below(5) > 0 {

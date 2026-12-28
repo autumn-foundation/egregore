@@ -1736,6 +1736,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "egregore-extract"
+version = "0.0.0"
+dependencies = [
+ "aletheia-egregore",
+ "blake3",
+ "egregore-store",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tikv-jemallocator",
+]
+
+[[package]]
 name = "egregore-store"
 version = "0.0.0"
 dependencies = [
@@ -1743,7 +1755,6 @@ dependencies = [
  "proptest",
  "tempfile",
  "thiserror 2.0.18",
- "tikv-jemallocator",
 ]
 
 [[package]]
