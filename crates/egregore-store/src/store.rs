@@ -54,6 +54,12 @@ pub enum Found {
 }
 
 impl Found {
+    const fn since(&self) -> ValidTime {
+        match self {
+            Self::Live(version) | Self::Deleted(version) => version.since,
+        }
+    }
+
     /// The node, unless it is deleted.
     #[must_use]
     pub fn live(self) -> Option<Version> {
@@ -232,7 +238,8 @@ impl Store {
         }
     }
 
-    /// Each version of the node, oldest first.
+    /// Each version of the node, oldest first. A version that a
+    /// [correction](Batch::correcting) replaced is not one of them.
     ///
     /// # Errors
     ///
@@ -241,12 +248,19 @@ impl Store {
         let Some(id) = self.id(node)? else {
             return Ok(Vec::new());
         };
-        self.db
-            .get_node_history(id)?
-            .versions
-            .iter()
-            .map(|version| found(node, &version.properties))
-            .collect()
+        let mut history: Vec<Found> = Vec::new();
+        for version in &self.db.get_node_history(id)?.versions {
+            let version = found(node, &version.properties)?;
+            // Only a correction has the time of the version before it.
+            if history
+                .last()
+                .is_some_and(|last| last.since() == version.since())
+            {
+                history.pop();
+            }
+            history.push(version);
+        }
+        Ok(history)
     }
 
     /// The properties of an edge that is there now.

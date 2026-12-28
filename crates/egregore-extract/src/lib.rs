@@ -275,6 +275,12 @@ impl<'s> Extractor<'s> {
     /// not after the last write of this repository, the write is true from one
     /// microsecond after that one.
     ///
+    /// When the store has the same commit and neither tree is dirty, no code
+    /// changed: the write [corrects](egregore_store::Batch::correcting) the
+    /// last one, and `at` does not count. So after a start, first write the
+    /// commit that the store has, and then the next one. Else a change of the
+    /// extractor looks like a change of the code.
+    ///
     /// A write that fits in one transaction is there completely or not at all.
     /// A larger one, such as a first scan, takes several. When it stops half
     /// way, the next write completes it.
@@ -302,13 +308,13 @@ impl<'s> Extractor<'s> {
         point: Option<history::Point>,
     ) -> Result<Report, ExtractError> {
         let (plan, files) = self.plan(snapshot, at, point)?;
-        let receipt = write::apply_all(self.store, &plan.steps, plan.at)?;
+        let receipt = write::apply_all(self.store, &plan.steps, plan.time)?;
         self.written = plan.written;
         Ok(Report {
             files,
             unread: self.unread.len(),
             receipt,
-            at: (!plan.steps.is_empty()).then_some(plan.at),
+            at: (!plan.steps.is_empty()).then_some(plan.time.at),
         })
     }
 

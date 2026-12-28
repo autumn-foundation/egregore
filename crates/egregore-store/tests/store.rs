@@ -118,6 +118,70 @@ fn a_change_is_a_version_from_its_time() {
 }
 
 #[test]
+fn a_correction_keeps_the_time_of_what_stays() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    for name in ["a", "b", "gone"] {
+        put(&store, 1, name, "one");
+    }
+    put(&store, 5, "a", "two");
+    let mut batch = Batch::new(at(5));
+    let sites = |site: u8| Properties::from([("sites", Value::from(vec![site]))]);
+    batch.link(calls("a", "b"), sites(1)).unwrap();
+    batch.link(calls("a", "gone"), sites(1)).unwrap();
+    store.apply(&batch).unwrap();
+
+    let mut batch = Batch::new(at(9)).correcting();
+    batch
+        .put(symbol("a"), content("a", "two, read better"))
+        .unwrap();
+    batch.put(symbol("new"), content("new", "one")).unwrap();
+    batch.remove(symbol("gone")).unwrap();
+    batch.link(calls("a", "b"), sites(2)).unwrap();
+    batch.link(calls("b", "a"), sites(1)).unwrap();
+    let receipt = store.apply(&batch).unwrap();
+    let tally = |created, updated, deleted| Tally {
+        created,
+        updated,
+        deleted,
+        unchanged: 0,
+    };
+    assert_eq!(receipt.nodes, tally(1, 1, 1));
+    assert_eq!(receipt.edges, tally(1, 1, 1));
+
+    let check = |store: &Store| {
+        let doc = |name: &str, seconds| {
+            let found = store.get_at(&symbol(name), at(seconds)).unwrap();
+            let version = found.and_then(Found::live)?;
+            Some((version.since, version.properties["doc"].clone()))
+        };
+        // What stays has its old time, and the past reads it better.
+        assert_eq!(doc("a", 4), Some((at(1), "one".into())));
+        assert_eq!(doc("a", 5), Some((at(5), "two, read better".into())));
+        assert_eq!(doc("a", 10), Some((at(5), "two, read better".into())));
+        assert_eq!(store.history(&symbol("a")).unwrap().len(), 2);
+        assert_eq!(
+            store.edge_at(&calls("a", "b"), at(5)).unwrap(),
+            Some(sites(2))
+        );
+        // What comes and what goes does so at the time of the correction.
+        assert_eq!(doc("new", 8), None);
+        assert_eq!(doc("new", 9), Some((at(9), "one".into())));
+        assert_eq!(doc("gone", 8), Some((at(1), "one".into())));
+        assert_eq!(doc("gone", 9), None);
+        assert_eq!(store.edge_at(&calls("b", "a"), at(8)).unwrap(), None);
+        assert!(store.edge_at(&calls("a", "gone"), at(8)).unwrap().is_some());
+        assert_eq!(store.edge_at(&calls("a", "gone"), at(9)).unwrap(), None);
+    };
+    check(&store);
+    // The same correction again says nothing new.
+    let again = store.apply(&batch).unwrap();
+    assert_eq!((again.nodes.versions(), again.edges.versions()), (0, 0));
+    drop(store);
+    check(&Store::open(dir.path()).unwrap());
+}
+
+#[test]
 fn a_write_takes_away_a_property_that_it_leaves_out() {
     let (_dir, store) = pair();
     let mut less = content("a", "");

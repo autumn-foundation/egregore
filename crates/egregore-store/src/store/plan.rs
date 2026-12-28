@@ -10,7 +10,7 @@ use aletheiadb::{
 use super::{Receipt, Store, Tally, all_known, state};
 use crate::batch::{Batch, EdgeRef, NodeRef};
 use crate::error::StoreError;
-use crate::rule::{Action, Stored, Wanted, choose, next_time};
+use crate::rule::{Action, Stored, Wanted, choose, next_time, version_time};
 use crate::schema::{EdgeLabel, KEY, LIVE, SINCE};
 use crate::time::ValidTime;
 use crate::value::Properties;
@@ -51,6 +51,7 @@ struct NewEdge {
 pub(super) struct Plan {
     pub(super) receipt: Receipt,
     at: Timestamp,
+    corrects: bool,
     new_nodes: Vec<NewNode>,
     changed_nodes: Vec<(NodeId, &'static str, PropertyMap, Timestamp)>,
     new_edges: Vec<NewEdge>,
@@ -75,6 +76,7 @@ impl Plan {
         let mut plan = Self {
             receipt: Receipt::default(),
             at: ValidTime::from_micros(next_time(batch.at.micros(), now.micros(), None)).stamp(),
+            corrects: batch.corrects,
             new_nodes: Vec::new(),
             changed_nodes: Vec::new(),
             new_edges: Vec::new(),
@@ -148,7 +150,7 @@ impl Plan {
             (Some(before), Some(wanted)) => equal(wanted, &before.properties, 3),
             _ => false,
         };
-        let at = ValidTime::from_micros(next_time(self.at.wallclock(), now.micros(), since));
+        let at = self.time(stored, wanted_state(wanted), now, since);
         let action = choose(stored, wanted_state(wanted), same);
         count(&mut self.receipt.nodes, action);
         match (action, id, wanted) {
@@ -282,8 +284,21 @@ impl Plan {
         now: ValidTime,
     ) -> Result<Timestamp, StoreError> {
         let before = Some(last_life(store, id)?.start().wallclock());
-        let at = next_time(self.at.wallclock(), now.micros(), before);
-        Ok(ValidTime::from_micros(at).stamp())
+        let at = self.time(Stored::Live, Wanted::Present, now, before);
+        Ok(at.stamp())
+    }
+
+    /// The time of the next version of a node or edge.
+    const fn time(
+        &self,
+        stored: Stored,
+        wanted: Wanted,
+        now: ValidTime,
+        before: Option<i64>,
+    ) -> ValidTime {
+        let asked = self.at.wallclock();
+        let at = version_time(self.corrects, stored, wanted, asked, now.micros(), before);
+        ValidTime::from_micros(at)
     }
 
     pub(super) fn write(&self, tx: &mut WriteTransaction) -> Result<(), StoreError> {

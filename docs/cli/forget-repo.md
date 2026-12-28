@@ -204,11 +204,15 @@ the `inspect` serving view). The union-corpus reads are covered too (issue #561)
 `query subsystem --all-history`, `query complexity` (union by default over a
 history store), `query near-clones --all-history`, and `query file --all-history` drop the evicted
 repository's snapshots, and any edge left pointing at one, before the lane runs.
+Every other command that reads a store through `--data-dir` drops the snapshots
+in the shared read itself: history lanes such as `query ownership`, every
+`--all-history` lane, `eg bundle export` and `eg export scip`. A new command
+gets this without a check of its own.
 Ordinary `forget` tombstones keep the issue #231 temporal exemption.
 
 **History is preserved.** The bytes stay in the store: an explicit historical
-`query symbol --at <commit>` (or `--as-of`) still resolves the evicted
-repository's snapshots. Eviction suppresses current-state lanes; it does not
+`query symbol --at <commit>` (or `--as-of`), or a query of a commit range such as
+`query deltas <base> <head>`, still resolves the evicted repository's snapshots. Eviction suppresses current-state lanes; it does not
 erase history. A re-ingest of the evicted repository revives its records under
 latest-write-wins (the eviction tombstone is superseded).
 

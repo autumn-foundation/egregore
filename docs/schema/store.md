@@ -40,9 +40,16 @@ A `Batch` says what must be there and what must be gone, from one moment.
 This table is `rule::choose`, and Verus proves what follows from it
 ([formal/verus](../../formal/verus/README.md)).
 
-- The versions of a node always go forward in time. When a commit date goes
+- The versions of a node go forward in time. When a commit date goes
   back, the version starts one microsecond after the one before it. A date in
   the future counts as now.
+- A batch can be a **correction**: the last write was wrong, and nothing changed
+  in the world. A node or edge that stays keeps the time of its last version, so
+  `since` still says when the code changed. A read of the past gives the better
+  content, and `Store::history` leaves out what it replaced. The replaced content
+  stays in the database at the time when it was written, so a correction removes
+  no secret. What was missing starts at the time of the correction, and what
+  should not be there ends then.
 - An edge that ends stays readable at the times before its end.
 - A batch that changes what an earlier one wrote needs a later time. A commit
   whose date is not later takes the time of the commit before it and one
