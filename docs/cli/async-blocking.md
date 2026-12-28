@@ -121,7 +121,8 @@ well.
 - `offloaded_call_count`, `unjudged_call_count`, `unproven_call_count`: above.
 - `unread_macro_count`: macros in async code whose calls are not read, because a
   closure or an `async` block among them, as `select!` often has, hides where
-  they run. The calls of every other macro run where the macro is.
+  they run. `stringify!` and `quote!` run nothing. The calls of every other
+  macro are taken to run where the macro is.
 - `depth_capped_call_count`: calls whose walk stopped at `--max-depth` and had
   found nothing. `test_row_count`: rows in test code, left out unless
   `--include-tests`.

@@ -804,6 +804,24 @@ fn a_call_in_a_macro_runs_where_the_macro_is() {
     );
 }
 
+/// `stringify!` and `quote!` run nothing of what they hold.
+#[test]
+fn a_quoting_macro_calls_nothing() {
+    for body in [
+        "let _s = stringify!(std::thread::sleep(WAIT));",
+        "let _s = core::stringify!(std::thread::sleep(WAIT));",
+        "let _t = quote! { std::fs::read(\"a\") };",
+        "println!(\"{}\", stringify!(std::thread::sleep(WAIT)));",
+    ] {
+        assert_eq!(body_rows(body), Vec::<String>::new(), "{body}");
+    }
+    // What stands beside it still runs.
+    assert_eq!(
+        body_rows("println!(\"{} {}\", stringify!(a), std::fs::read(p));"),
+        ["async_fn std::fs::read -> std::fs::read fs_read"]
+    );
+}
+
 #[test]
 fn macros_with_unread_code_are_counted() {
     let Err(AsyncBlockingError::NoBlockingCalls { coverage, .. }) = answer_of(

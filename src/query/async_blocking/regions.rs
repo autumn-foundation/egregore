@@ -66,6 +66,16 @@ const OFFLOADERS: [&str; 7] = [
     "unblock",
 ];
 
+/// Macros that turn their tokens into text or syntax and run none of them.
+const QUOTING: [&str; 6] = [
+    "format_ident",
+    "parse_quote",
+    "parse_quote_spanned",
+    "quote",
+    "quote_spanned",
+    "stringify",
+];
+
 /// Methods that call their closure on the thread they are called from, before
 /// they return or when their result is used.
 const IMMEDIATE: [&str; 54] = [
@@ -443,15 +453,27 @@ impl<T> Shape<T> {
         region: usize,
         judge: &mut impl FnMut(Call<'t, '_>) -> T,
     ) {
+        let is_quoting = |name: &str| QUOTING.contains(&last_name(&compact_path(name)));
+        if node
+            .child_by_field_name("macro")
+            .is_some_and(|name| is_quoting(text(name, source)))
+        {
+            return;
+        }
         let mut calls = Vec::new();
         let mut opaque = false;
         let mut pending = vec![node];
         while let Some(tree) = pending.pop() {
             let mut cursor = tree.walk();
+            let (mut name, mut before) = ("", "");
             for token in tree.children(&mut cursor) {
                 let word = text(token, source);
+                let quoted = before == "!" && is_quoting(name);
+                (name, before) = (before, word);
                 if token.kind() == "token_tree" {
-                    pending.push(token);
+                    if !quoted {
+                        pending.push(token);
+                    }
                 } else {
                     opaque |=
                         matches!(word, "|" | "||" | "async" | "fn") || OFFLOADERS.contains(&word);
