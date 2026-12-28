@@ -1,0 +1,411 @@
+saved_at	restored_at	run	workflow	scope	job	key	found	bytes
+2026-12-26T18:29:30Z	2026-12-26T18:25:07.0430758Z	51989474655	ci.yml	claude/project-thread-icfy5f	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T18:27:23Z	2026-12-26T18:25:08.0494335Z	51989474655	ci.yml	claude/project-thread-icfy5f	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T18:40:54Z	2026-12-26T18:25:08.2760917Z	51989474655	ci.yml	claude/project-thread-icfy5f	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T18:32:11Z	2026-12-26T18:25:08.3547122Z	51989474655	ci.yml	claude/project-thread-icfy5f	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T18:26:56Z	2026-12-26T18:25:09.4278710Z	51989474655	ci.yml	claude/project-thread-icfy5f	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T18:42:35Z	2026-12-26T18:25:09.5212317Z	51989474655	ci.yml	claude/project-thread-icfy5f	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T18:40:30Z	2026-12-26T18:25:11.0042253Z	51989474655	ci.yml	claude/project-thread-icfy5f	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T18:30:18Z	2026-12-26T18:27:38.1581278Z	51989783329	ci.yml	claude/project-thread-8i31y3	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T18:29:43Z	2026-12-26T18:27:40.2329859Z	51989783329	ci.yml	claude/project-thread-8i31y3	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T18:32:59Z	2026-12-26T18:31:23.1644795Z	51990200508	ci.yml	claude/project-thread-8i31y3	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T18:46:12Z	2026-12-26T18:31:24.0954603Z	51990200508	ci.yml	claude/project-thread-8i31y3	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T18:48:59Z	2026-12-26T18:31:25.1838767Z	51990200508	ci.yml	claude/project-thread-8i31y3	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T18:38:24Z	2026-12-26T18:31:26.8615071Z	51990200508	ci.yml	claude/project-thread-8i31y3	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T18:34:14Z	2026-12-26T18:31:27.2443085Z	51990200508	ci.yml	claude/project-thread-8i31y3	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T18:36:37Z	2026-12-26T18:31:27.4140644Z	51990200508	ci.yml	claude/project-thread-8i31y3	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T18:49:16Z	2026-12-26T18:31:27.8350371Z	51990200508	ci.yml	claude/project-thread-8i31y3	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T20:07:46Z	2026-12-26T20:03:43.8829790Z	52001251571	ci.yml	claude/project-thread-54ecvr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T20:16:21Z	2026-12-26T20:03:46.0827283Z	52001251571	ci.yml	claude/project-thread-54ecvr	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T20:05:28Z	2026-12-26T20:03:46.5240169Z	52001251571	ci.yml	claude/project-thread-54ecvr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T20:08:05Z	2026-12-26T20:03:47.3439529Z	52001251571	ci.yml	claude/project-thread-54ecvr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T20:21:38Z	2026-12-26T20:03:47.5981534Z	52001251571	ci.yml	claude/project-thread-54ecvr	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T20:19:58Z	2026-12-26T20:03:48.8267284Z	52001251571	ci.yml	claude/project-thread-54ecvr	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T20:06:28Z	2026-12-26T20:03:49.7061862Z	52001251571	ci.yml	claude/project-thread-54ecvr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T20:32:07Z	2026-12-26T20:29:48.2538781Z	52004358478	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T20:31:24Z	2026-12-26T20:29:48.3536739Z	52004358478	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T20:36:35Z	2026-12-26T20:29:52.0575757Z	52004358393	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-26T20:34:23Z	2026-12-26T20:32:55.2037286Z	52004712237	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T20:34:52Z	2026-12-26T20:32:56.2037789Z	52004712237	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T20:37:24Z	2026-12-26T20:32:57.9587833Z	52004712237	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T20:38:05Z	2026-12-26T20:32:58.4127306Z	52004712237	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T20:43:13Z	2026-12-26T20:36:56.7695184Z	52004712256	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-26T20:48:32Z	2026-12-26T20:43:32.4696653Z	52005777961	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-26T20:50:39Z	2026-12-26T20:45:09.2592174Z	52005777830	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T20:49:24Z	2026-12-26T20:45:09.5509831Z	52005777830	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T21:00:54Z	2026-12-26T20:45:10.4464045Z	52005777830	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T20:46:58Z	2026-12-26T20:45:10.6483334Z	52005777830	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T20:47:45Z	2026-12-26T20:45:11.2475235Z	52005777830	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T21:03:30Z	2026-12-26T20:45:11.4199726Z	52005777830	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T21:00:42Z	2026-12-26T20:45:12.4553268Z	52005777830	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T20:52:40Z	2026-12-26T20:50:23.8963840Z	52006769487	ci.yml	claude/project-thread-wwvqq5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T20:52:44Z	2026-12-26T20:50:42.3400766Z	52006769487	ci.yml	claude/project-thread-wwvqq5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T21:14:42Z	2026-12-26T20:55:54.5437738Z	52007369338	ci.yml	claude/project-thread-wwvqq5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T21:14:44Z	2026-12-26T20:55:54.7336297Z	52007369338	ci.yml	claude/project-thread-wwvqq5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T21:01:17Z	2026-12-26T20:55:55.1805464Z	52007369338	ci.yml	claude/project-thread-wwvqq5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T20:58:01Z	2026-12-26T20:55:56.1373450Z	52007369338	ci.yml	claude/project-thread-wwvqq5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T21:10:08Z	2026-12-26T20:55:56.2862291Z	52007369338	ci.yml	claude/project-thread-wwvqq5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T20:58:23Z	2026-12-26T20:55:56.5131463Z	52007369338	ci.yml	claude/project-thread-wwvqq5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T21:02:43Z	2026-12-26T20:55:56.9929645Z	52007369338	ci.yml	claude/project-thread-wwvqq5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T22:05:32Z	2026-12-26T22:03:12.7663636Z	52015073117	ci.yml	claude/project-thread-vxd3qn	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T22:08:01Z	2026-12-26T22:04:03.9823401Z	52015073117	ci.yml	claude/project-thread-vxd3qn	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T22:07:34Z	2026-12-26T22:05:32.0968707Z	52015073117	ci.yml	claude/project-thread-vxd3qn	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T22:21:37Z	2026-12-26T22:10:20.0912427Z	52015365090	ci.yml	claude/project-thread-dprsyr	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T22:11:50Z	2026-12-26T22:10:21.3020332Z	52015365090	ci.yml	claude/project-thread-dprsyr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T22:14:30Z	2026-12-26T22:10:23.8283128Z	52015365090	ci.yml	claude/project-thread-dprsyr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T22:13:44Z	2026-12-26T22:11:10.2759654Z	52015440716	ci.yml	claude/project-thread-4qhn9l	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T22:30:17Z	2026-12-26T22:11:36.4193767Z	52015440716	ci.yml	claude/project-thread-4qhn9l	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T22:28:50Z	2026-12-26T22:12:41.5320218Z	52015365090	ci.yml	claude/project-thread-dprsyr	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T22:30:36Z	2026-12-26T22:24:55.1562794Z	52015440716	ci.yml	claude/project-thread-4qhn9l	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T22:28:57Z	2026-12-26T22:26:15.2422747Z	52015365090	ci.yml	claude/project-thread-dprsyr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T22:45:42Z	2026-12-26T22:27:14.9405226Z	52015365090	ci.yml	claude/project-thread-dprsyr	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T22:35:09Z	2026-12-26T22:28:14.1830672Z	52015365090	ci.yml	claude/project-thread-dprsyr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T22:33:25Z	2026-12-26T22:28:26.1269042Z	52015440716	ci.yml	claude/project-thread-4qhn9l	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T22:45:35Z	2026-12-26T22:30:47.7852721Z	52015440716	ci.yml	claude/project-thread-4qhn9l	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T22:43:19Z	2026-12-26T22:30:58.0683969Z	52015440716	ci.yml	claude/project-thread-4qhn9l	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T22:33:27Z	2026-12-26T22:31:33.5703149Z	52015440716	ci.yml	claude/project-thread-4qhn9l	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T22:36:01Z	2026-12-26T22:33:11.6386480Z	52016395994	ci.yml	claude/project-thread-vxd3qn	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T22:51:50Z	2026-12-26T22:33:18.2401508Z	52016395994	ci.yml	claude/project-thread-vxd3qn	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T22:39:12Z	2026-12-26T22:33:45.5102832Z	52016395994	ci.yml	claude/project-thread-vxd3qn	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-26T22:35:56Z	2026-12-26T22:33:57.1500471Z	52016395994	ci.yml	claude/project-thread-vxd3qn	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-26T22:41:18Z	2026-12-26T22:37:24.1840446Z	52016395994	ci.yml	claude/project-thread-vxd3qn	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T22:58:00Z	2026-12-26T22:39:41.5087686Z	52016395994	ci.yml	claude/project-thread-vxd3qn	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-26T22:59:11Z	2026-12-26T22:40:33.6775907Z	52016395994	ci.yml	claude/project-thread-vxd3qn	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T23:41:54Z	2026-12-26T23:39:58.6314985Z	52025485213	ci.yml	claude/project-thread-vxd3qn	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T00:03:31Z	2026-12-26T23:45:03.2873710Z	52025485213	ci.yml	claude/project-thread-vxd3qn	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-26T23:50:01Z	2026-12-26T23:45:03.9550148Z	52025485213	ci.yml	claude/project-thread-vxd3qn	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-26T23:47:08Z	2026-12-26T23:45:12.6421780Z	52025485213	ci.yml	claude/project-thread-vxd3qn	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-26T23:58:59Z	2026-12-26T23:46:14.2093039Z	52025485213	ci.yml	claude/project-thread-vxd3qn	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-26T23:53:15Z	2026-12-26T23:47:26.6924755Z	52025485213	ci.yml	claude/project-thread-vxd3qn	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T00:00:25Z	2026-12-26T23:48:17.8307384Z	52025485213	ci.yml	claude/project-thread-vxd3qn	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T00:16:57Z	2026-12-27T00:12:17.3834060Z	52029693116	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T00:17:51Z	2026-12-27T00:12:49.7263508Z	52029693139	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T00:31:23Z	2026-12-27T00:18:21.6582172Z	52029693116	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T00:21:00Z	2026-12-27T00:19:05.1032471Z	52029693116	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T00:24:17Z	2026-12-27T00:19:43.0519103Z	52029693116	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T00:36:44Z	2026-12-27T00:20:51.9720422Z	52029693116	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T00:24:51Z	2026-12-27T00:22:05.6134923Z	52029693116	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T00:37:48Z	2026-12-27T00:22:10.1360901Z	52029693116	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T00:24:47Z	2026-12-27T00:23:14.9391780Z	52030594266	ci.yml	claude/project-thread-wwvqq5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T00:30:16Z	2026-12-27T00:27:56.6945521Z	52031407153	ci.yml	claude/project-thread-wwvqq5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T00:33:05Z	2026-12-27T00:28:13.1792793Z	52031407153	ci.yml	claude/project-thread-wwvqq5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T00:47:33Z	2026-12-27T00:28:47.0879389Z	52031407153	ci.yml	claude/project-thread-wwvqq5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T00:47:46Z	2026-12-27T00:28:47.1363956Z	52031407153	ci.yml	claude/project-thread-wwvqq5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T00:31:54Z	2026-12-27T00:30:04.1084245Z	52031407153	ci.yml	claude/project-thread-wwvqq5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T00:34:23Z	2026-12-27T00:30:24.7747683Z	52031407153	ci.yml	claude/project-thread-wwvqq5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T00:47:50Z	2026-12-27T00:31:42.0768349Z	52031407153	ci.yml	claude/project-thread-wwvqq5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T01:20:13Z	2026-12-27T01:17:23.2282164Z	52036735529	ci.yml	claude/project-thread-54ecvr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T01:22:43Z	2026-12-27T01:17:29.6209622Z	52036735529	ci.yml	claude/project-thread-54ecvr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T01:20:27Z	2026-12-27T01:18:21.8292311Z	52036735529	ci.yml	claude/project-thread-54ecvr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T01:35:14Z	2026-12-27T01:18:45.9854812Z	52036735529	ci.yml	claude/project-thread-54ecvr	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T01:31:48Z	2026-12-27T01:19:42.4086564Z	52036735529	ci.yml	claude/project-thread-54ecvr	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T01:36:53Z	2026-12-27T01:19:45.5746063Z	52036735529	ci.yml	claude/project-thread-54ecvr	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T01:26:36Z	2026-12-27T01:19:48.1923666Z	52036735529	ci.yml	claude/project-thread-54ecvr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T01:45:20Z	2026-12-27T01:43:12.2896591Z	52039603462	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T01:53:00Z	2026-12-27T01:47:55.4940242Z	52039571471	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T01:55:59Z	2026-12-27T01:53:43.8750268Z	52039955824	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T02:10:44Z	2026-12-27T01:54:10.1350808Z	52039955824	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T01:59:37Z	2026-12-27T01:54:15.2018722Z	52039955824	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T01:56:04Z	2026-12-27T01:54:18.0274022Z	52039955824	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T02:10:42Z	2026-12-27T01:54:25.8206067Z	52039955824	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T02:13:26Z	2026-12-27T01:54:40.4235268Z	52039955824	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T01:59:11Z	2026-12-27T01:55:02.0470127Z	52039955824	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T02:02:52Z	2026-12-27T01:57:14.4974986Z	52039955840	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T02:25:33Z	2026-12-27T02:20:24.5186449Z	52043550578	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T02:22:43Z	2026-12-27T02:20:47.2731699Z	52043550578	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T02:39:59Z	2026-12-27T02:20:48.6125249Z	52043550578	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T02:37:21Z	2026-12-27T02:20:51.0107602Z	52043550578	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T02:23:38Z	2026-12-27T02:21:01.1779374Z	52043550578	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T02:27:17Z	2026-12-27T02:21:35.4219659Z	52043550578	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T02:33:05Z	2026-12-27T02:21:53.5890204Z	52043550602	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T02:36:55Z	2026-12-27T02:21:56.3395680Z	52043550578	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T06:29:25Z	2026-12-27T06:27:25.7383981Z	52068805331	ci.yml	claude/project-thread-74fdog	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T06:29:16Z	2026-12-27T06:27:27.2793071Z	52068805331	ci.yml	claude/project-thread-74fdog	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T06:32:30Z	2026-12-27T06:27:28.6344191Z	52068805331	ci.yml	claude/project-thread-74fdog	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T06:34:41Z	2026-12-27T06:27:31.2936661Z	52068805331	ci.yml	claude/project-thread-74fdog	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T06:43:40Z	2026-12-27T06:39:54.5581983Z	52070070644	ci.yml	claude/project-thread-74fdog	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T06:52:38Z	2026-12-27T06:39:55.9621046Z	52070070644	ci.yml	claude/project-thread-74fdog	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T06:42:02Z	2026-12-27T06:39:56.9938161Z	52070070644	ci.yml	claude/project-thread-74fdog	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T06:54:22Z	2026-12-27T06:39:57.1798178Z	52070070644	ci.yml	claude/project-thread-74fdog	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T06:46:53Z	2026-12-27T06:39:58.5378387Z	52070070644	ci.yml	claude/project-thread-74fdog	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T06:42:34Z	2026-12-27T06:39:59.0439047Z	52070070644	ci.yml	claude/project-thread-74fdog	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T06:58:52Z	2026-12-27T06:39:59.9657415Z	52070070644	ci.yml	claude/project-thread-74fdog	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T08:47:46Z	2026-12-27T08:31:46.2421581Z	52081827093	ci.yml	claude/project-thread-ofggq5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T08:50:50Z	2026-12-27T08:31:46.6474524Z	52081827093	ci.yml	claude/project-thread-ofggq5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T08:33:51Z	2026-12-27T08:31:46.7897885Z	52081827093	ci.yml	claude/project-thread-ofggq5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T08:51:10Z	2026-12-27T08:31:47.1618983Z	52081827093	ci.yml	claude/project-thread-ofggq5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T08:37:05Z	2026-12-27T08:31:47.3148775Z	52081827093	ci.yml	claude/project-thread-ofggq5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T08:38:52Z	2026-12-27T08:31:47.9881253Z	52081827093	ci.yml	claude/project-thread-ofggq5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T08:34:18Z	2026-12-27T08:31:48.0263104Z	52081827093	ci.yml	claude/project-thread-ofggq5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T11:08:39Z	2026-12-27T11:06:34.1853809Z	52099172348	ci.yml	claude/project-thread-9ph6fr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T11:10:43Z	2026-12-27T11:06:35.6735843Z	52099172348	ci.yml	claude/project-thread-9ph6fr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T11:08:30Z	2026-12-27T11:06:37.9390053Z	52099172348	ci.yml	claude/project-thread-9ph6fr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T11:13:08Z	2026-12-27T11:06:38.2010798Z	52099172348	ci.yml	claude/project-thread-9ph6fr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T11:20:11Z	2026-12-27T11:18:15.5376970Z	52100463440	ci.yml	claude/project-thread-9ph6fr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T11:22:46Z	2026-12-27T11:18:16.5743641Z	52100463440	ci.yml	claude/project-thread-9ph6fr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T11:20:26Z	2026-12-27T11:18:19.4109801Z	52100463440	ci.yml	claude/project-thread-9ph6fr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T11:23:17Z	2026-12-27T11:18:20.6885692Z	52100463440	ci.yml	claude/project-thread-9ph6fr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T11:32:17Z	2026-12-27T11:28:47.2024309Z	52101658032	ci.yml	claude/project-thread-9ph6fr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T11:31:08Z	2026-12-27T11:28:47.4468836Z	52101658032	ci.yml	claude/project-thread-9ph6fr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T11:34:17Z	2026-12-27T11:28:48.2931367Z	52101658032	ci.yml	claude/project-thread-9ph6fr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T11:30:42Z	2026-12-27T11:28:49.6153622Z	52101658032	ci.yml	claude/project-thread-9ph6fr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T11:53:41Z	2026-12-27T11:40:49.1983042Z	52103006375	ci.yml	claude/project-thread-9ph6fr	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T11:53:54Z	2026-12-27T11:40:50.0159167Z	52103006375	ci.yml	claude/project-thread-9ph6fr	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T11:42:33Z	2026-12-27T11:40:50.1786338Z	52103006375	ci.yml	claude/project-thread-9ph6fr	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T11:45:23Z	2026-12-27T11:40:50.2325914Z	52103006375	ci.yml	claude/project-thread-9ph6fr	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T11:58:06Z	2026-12-27T11:40:50.3928571Z	52103006375	ci.yml	claude/project-thread-9ph6fr	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T11:46:33Z	2026-12-27T11:40:51.8713655Z	52103006375	ci.yml	claude/project-thread-9ph6fr	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T11:43:27Z	2026-12-27T11:40:52.6043981Z	52103006375	ci.yml	claude/project-thread-9ph6fr	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T18:24:06Z	2026-12-27T18:19:54.3933599Z	52151386389	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T18:24:56Z	2026-12-27T18:20:03.1461439Z	52151392036	ci.yml	claude/project-thread-vg99dc	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T18:22:25Z	2026-12-27T18:20:17.2587730Z	52151392036	ci.yml	claude/project-thread-vg99dc	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T18:23:00Z	2026-12-27T18:21:00.6608407Z	52151439533	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T18:24:55Z	2026-12-27T18:21:42.2853154Z	52151618727	ci.yml	claude/project-thread-35abw9	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	partial	1052335071
+2026-12-27T18:24:09Z	2026-12-27T18:22:17.1872335Z	52151392036	ci.yml	claude/project-thread-vg99dc	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T18:39:04Z	2026-12-27T18:22:23.7399336Z	52151439533	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T18:27:32Z	2026-12-27T18:22:23.8583663Z	52151439533	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T18:24:22Z	2026-12-27T18:22:33.8613864Z	52151618727	ci.yml	claude/project-thread-35abw9	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	partial	634061703
+2026-12-27T18:42:23Z	2026-12-27T18:22:48.3641139Z	52151618727	ci.yml	claude/project-thread-35abw9	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	partial	1067029593
+2026-12-27T18:29:30Z	2026-12-27T18:22:54.3628224Z	52151618727	ci.yml	claude/project-thread-35abw9	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	partial	608567756
+2026-12-27T18:42:28Z	2026-12-27T18:22:54.5812593Z	52151618727	ci.yml	claude/project-thread-35abw9	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	partial	1063226549
+2026-12-27T18:28:47Z	2026-12-27T18:22:54.8536536Z	52151618727	ci.yml	claude/project-thread-35abw9	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	partial	815315900
+2026-12-27T18:25:06Z	2026-12-27T18:22:55.8706917Z	52151439533	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T18:42:10Z	2026-12-27T18:22:58.4796757Z	52151439533	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T18:43:14Z	2026-12-27T18:22:58.8879510Z	52151618727	ci.yml	claude/project-thread-35abw9	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	partial	1067014322
+2026-12-27T18:28:20Z	2026-12-27T18:23:05.0191612Z	52151439533	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T18:39:32Z	2026-12-27T18:23:08.0518386Z	52151439533	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T18:29:44Z	2026-12-27T18:24:28.5982682Z	52151439542	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T18:39:57Z	2026-12-27T18:27:43.0614083Z	52152350630	ci.yml	claude/project-thread-vg99dc	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-3a421d1a	full	1031536518
+2026-12-27T18:29:51Z	2026-12-27T18:27:43.4890243Z	52152350630	ci.yml	claude/project-thread-vg99dc	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-3a421d1a	full	1021123620
+2026-12-27T18:47:07Z	2026-12-27T18:27:44.7172367Z	52152350630	ci.yml	claude/project-thread-vg99dc	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-3a421d1a	full	1034162607
+2026-12-27T18:29:37Z	2026-12-27T18:27:44.8508467Z	52152350630	ci.yml	claude/project-thread-vg99dc	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-3a421d1a	full	628359820
+2026-12-27T18:44:23Z	2026-12-27T18:27:45.5567269Z	52152350630	ci.yml	claude/project-thread-vg99dc	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-3a421d1a	full	1061924707
+2026-12-27T18:34:21Z	2026-12-27T18:27:47.5961813Z	52152350630	ci.yml	claude/project-thread-vg99dc	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-3a421d1a	full	581874634
+2026-12-27T18:32:48Z	2026-12-27T18:27:56.2989303Z	52152350630	ci.yml	claude/project-thread-vg99dc	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-3a421d1a	full	795108696
+2026-12-27T18:57:30Z	2026-12-27T18:51:17.6878748Z	52154999871	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-3a421d1a	full	791590160
+2026-12-27T18:55:12Z	2026-12-27T18:52:57.5460537Z	52155148851	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	partial	634116771
+2026-12-27T18:56:13Z	2026-12-27T18:52:59.0029491Z	52155148851	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	partial	1052308557
+2026-12-27T18:58:53Z	2026-12-27T18:53:39.4223108Z	52155148851	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	partial	815278101
+2026-12-27T19:00:26Z	2026-12-27T18:53:47.5759732Z	52155148851	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	partial	608570234
+2026-12-27T19:13:33Z	2026-12-27T18:54:04.5293904Z	52155148851	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	partial	1067135651
+2026-12-27T19:12:31Z	2026-12-27T18:54:06.1072334Z	52155148851	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	partial	1063228412
+2026-12-27T19:13:06Z	2026-12-27T18:54:47.1469735Z	52155148851	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	partial	1067076227
+2026-12-27T19:00:20Z	2026-12-27T18:57:45.6063970Z	52155959018	ci.yml	claude/project-thread-35abw9	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	full	1052308557
+2026-12-27T19:04:14Z	2026-12-27T18:57:57.2712942Z	52155148820	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-448a7b29	partial	812320964
+2026-12-27T19:13:57Z	2026-12-27T19:00:23.8022176Z	52155959018	ci.yml	claude/project-thread-35abw9	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	partial	1067087915
+2026-12-27T19:07:39Z	2026-12-27T19:00:31.3772529Z	52155959018	ci.yml	claude/project-thread-35abw9	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	full	608570234
+2026-12-27T19:02:04Z	2026-12-27T19:00:31.3781472Z	52155959018	ci.yml	claude/project-thread-35abw9	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T19:03:22Z	2026-12-27T19:00:49.9515980Z	52156022790	ci.yml	claude/project-thread-xtb7h3	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	full	1052308557
+2026-12-27T19:07:53Z	2026-12-27T19:00:51.5529707Z	52156022790	ci.yml	claude/project-thread-xtb7h3	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	full	608570234
+2026-12-27T19:05:51Z	2026-12-27T19:00:54.4846101Z	52155959018	ci.yml	claude/project-thread-35abw9	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T19:18:26Z	2026-12-27T19:01:17.5462527Z	52155959018	ci.yml	claude/project-thread-35abw9	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	partial	1063239481
+2026-12-27T19:18:40Z	2026-12-27T19:01:20.1077737Z	52155959018	ci.yml	claude/project-thread-35abw9	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	partial	1067139343
+2026-12-27T19:14:58Z	2026-12-27T19:01:28.1554000Z	52156022790	ci.yml	claude/project-thread-xtb7h3	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	partial	1067086644
+2026-12-27T19:18:57Z	2026-12-27T19:01:54.7080582Z	52156022790	ci.yml	claude/project-thread-xtb7h3	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	partial	1067146383
+2026-12-27T19:15:39Z	2026-12-27T19:02:41.6088280Z	52156022790	ci.yml	claude/project-thread-xtb7h3	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	partial	1063238048
+2026-12-27T19:04:40Z	2026-12-27T19:02:48.8947506Z	52156022790	ci.yml	claude/project-thread-xtb7h3	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T19:08:03Z	2026-12-27T19:02:51.6327292Z	52156022790	ci.yml	claude/project-thread-xtb7h3	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T19:35:35Z	2026-12-27T19:23:01.3862661Z	52159116594	ci.yml	claude/project-thread-jgsjy7	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	full	1067076227
+2026-12-27T19:35:22Z	2026-12-27T19:23:01.5079002Z	52159116594	ci.yml	claude/project-thread-jgsjy7	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	full	1067135651
+2026-12-27T19:24:59Z	2026-12-27T19:23:02.3560901Z	52159116594	ci.yml	claude/project-thread-jgsjy7	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T19:30:53Z	2026-12-27T19:23:03.2305919Z	52159116594	ci.yml	claude/project-thread-jgsjy7	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	miss	583971939
+2026-12-27T19:36:31Z	2026-12-27T19:23:03.4713825Z	52159116594	ci.yml	claude/project-thread-jgsjy7	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	full	1063228412
+2026-12-27T19:31:00Z	2026-12-27T19:23:05.1151074Z	52159116594	ci.yml	claude/project-thread-jgsjy7	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	miss	1024386255
+2026-12-27T19:27:49Z	2026-12-27T19:23:05.4392223Z	52159116594	ci.yml	claude/project-thread-jgsjy7	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T19:37:08Z	2026-12-27T19:31:37.0692816Z	52160137348	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	miss	1024345025
+2026-12-27T19:36:47Z	2026-12-27T19:31:39.5076844Z	52160137348	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T19:42:36Z	2026-12-27T19:31:40.8011593Z	52160137348	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	miss	584130657
+2026-12-27T19:33:48Z	2026-12-27T19:31:40.8542418Z	52160137348	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T19:39:21Z	2026-12-27T19:35:56.9192470Z	52160671324	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T19:37:44Z	2026-12-27T19:35:58.3528554Z	52160671324	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T19:48:15Z	2026-12-27T19:35:59.3589322Z	52160671324	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	full	1063228412
+2026-12-27T19:53:33Z	2026-12-27T19:36:02.0848438Z	52160671359	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-448a7b29	miss	793111665
+2026-12-27T19:44:53Z	2026-12-27T19:36:02.6872830Z	52160671324	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	miss	584083616
+2026-12-27T19:44:31Z	2026-12-27T19:36:03.0535763Z	52160671324	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	miss	1024374553
+2026-12-27T19:52:34Z	2026-12-27T19:36:03.1601390Z	52160671324	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	full	1067076227
+2026-12-27T19:52:36Z	2026-12-27T19:36:06.0548865Z	52160671324	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	full	1067135651
+2026-12-27T19:46:24Z	2026-12-27T19:44:01.1412188Z	52161586332	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	full	1024345025
+2026-12-27T19:51:07Z	2026-12-27T19:44:01.7335494Z	52161586332	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	full	584130657
+2026-12-27T19:46:04Z	2026-12-27T19:44:02.6005888Z	52161586332	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T19:48:54Z	2026-12-27T19:44:04.0194780Z	52161586332	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T19:57:19Z	2026-12-27T19:54:50.5811745Z	52162851979	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	full	1024345025
+2026-12-27T19:57:05Z	2026-12-27T19:54:50.8818188Z	52162851979	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T20:03:05Z	2026-12-27T19:58:50.2470467Z	52163317699	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T20:00:50Z	2026-12-27T19:58:50.7892388Z	52163317699	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	full	1024345025
+2026-12-27T20:11:45Z	2026-12-27T19:58:52.1313341Z	52163317699	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	full	1067135651
+2026-12-27T20:04:33Z	2026-12-27T19:58:52.7010742Z	52163317699	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	full	584130657
+2026-12-27T20:17:44Z	2026-12-27T19:58:54.5752695Z	52163317699	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	full	1067076227
+2026-12-27T20:01:00Z	2026-12-27T19:58:54.8617359Z	52163317699	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T20:15:45Z	2026-12-27T19:58:55.8334899Z	52163317699	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	full	1063228412
+2026-12-27T21:05:59Z	2026-12-27T20:53:29.7539690Z	52169915006	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-448a7b29	full	1063228412
+2026-12-27T20:58:46Z	2026-12-27T20:53:31.1732768Z	52169914833	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-448a7b29	full	793111665
+2026-12-27T20:56:08Z	2026-12-27T20:53:31.4338160Z	52169915006	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-448a7b29	full	1024374553
+2026-12-27T21:07:18Z	2026-12-27T20:53:31.4593241Z	52169915006	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-448a7b29	full	1067076227
+2026-12-27T21:00:32Z	2026-12-27T20:53:31.4798690Z	52169915006	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-448a7b29	full	584083616
+2026-12-27T20:55:36Z	2026-12-27T20:53:31.4801003Z	52169915006	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-448a7b29	full	634116771
+2026-12-27T21:08:32Z	2026-12-27T20:53:31.9038147Z	52169915006	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-448a7b29	full	1067135651
+2026-12-27T20:58:37Z	2026-12-27T20:53:33.0579561Z	52169915006	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-448a7b29	full	815278101
+2026-12-27T21:18:07Z	2026-12-27T21:17:12.7450440Z	52172773491	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-916ea262	miss	187649816
+2026-12-27T21:18:59Z	2026-12-27T21:17:13.3022005Z	52172773491	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-916ea262	partial	634927999
+2026-12-27T21:20:18Z	2026-12-27T21:17:15.5778376Z	52172773491	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-916ea262	partial	1024551931
+2026-12-27T21:26:45Z	2026-12-27T21:21:56.0426124Z	52173314214	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-916ea262	partial	814980252
+2026-12-27T21:29:58Z	2026-12-27T21:21:57.1989195Z	52173314214	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-916ea262	miss	638467081
+2026-12-27T21:29:25Z	2026-12-27T21:21:58.1263919Z	52173314214	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-916ea262	partial	584426669
+2026-12-27T21:24:32Z	2026-12-27T21:21:58.1522508Z	52173314214	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-916ea262	full	1024551931
+2026-12-27T21:22:47Z	2026-12-27T21:22:01.5520805Z	52173314214	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-916ea262	full	187649816
+2026-12-27T21:24:05Z	2026-12-27T21:22:17.8114155Z	52173314214	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-916ea262	full	634927999
+2026-12-27T21:36:44Z	2026-12-27T21:32:32.1797209Z	52174582796	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-916ea262	full	584426669
+2026-12-27T21:33:05Z	2026-12-27T21:32:32.2539466Z	52174582796	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-916ea262	full	187649816
+2026-12-27T21:34:34Z	2026-12-27T21:32:33.2203253Z	52174582796	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-916ea262	full	1024551931
+2026-12-27T21:45:15Z	2026-12-27T21:32:34.0226885Z	52174582796	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-916ea262	partial	1063570460
+2026-12-27T21:33:36Z	2026-12-27T21:32:34.1125561Z	52174582796	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-916ea262	full	638467081
+2026-12-27T21:37:31Z	2026-12-27T21:32:36.4622832Z	52174582796	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-916ea262	full	814980252
+2026-12-27T21:50:48Z	2026-12-27T21:32:36.6900885Z	52174582796	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-916ea262	partial	1067203636
+2026-12-27T21:34:34Z	2026-12-27T21:32:37.1521603Z	52174582796	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-916ea262	full	634927999
+2026-12-27T21:50:54Z	2026-12-27T21:32:38.3036605Z	52174582796	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-916ea262	partial	1067217477
+2026-12-27T22:49:10Z	2026-12-27T22:48:23.7368619Z	52183530771	ci.yml	trunk	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-916ea262	miss	187654980
+2026-12-27T22:53:48Z	2026-12-27T22:48:24.4904713Z	52183530771	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-916ea262	miss	630617773
+2026-12-27T22:56:59Z	2026-12-27T22:48:25.3826333Z	52183530771	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-916ea262	miss	584566813
+2026-12-27T23:07:49Z	2026-12-27T22:48:26.6456288Z	52183530771	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-916ea262	partial	1067222197
+2026-12-27T23:07:26Z	2026-12-27T22:48:27.8440121Z	52183530771	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-916ea262	partial	1067237444
+2026-12-27T23:05:51Z	2026-12-27T22:48:27.9460333Z	52183530771	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-916ea262	partial	1063564789
+2026-12-27T22:56:41Z	2026-12-27T22:48:29.0518119Z	52183530771	ci.yml	trunk	new store	v0-rust-store-store-Linux-x64-c0bd9597-916ea262	miss	638636403
+2026-12-27T22:57:07Z	2026-12-27T22:48:29.3808879Z	52183530771	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-916ea262	miss	1024823371
+2026-12-27T23:06:00Z	2026-12-27T22:48:29.5476525Z	52183530651	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-916ea262	miss	793295539
+2026-12-27T23:02:10Z	2026-12-27T22:48:33.2320287Z	52183530771	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-916ea262	miss	797031900
+2026-12-27T23:38:45Z	2026-12-27T23:25:30.2276360Z	52187827384	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	partial	1067207884
+2026-12-27T23:37:13Z	2026-12-27T23:25:30.4985295Z	52187827384	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	partial	1063549009
+2026-12-27T23:31:22Z	2026-12-27T23:25:31.2519439Z	52187827384	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	partial	584481785
+2026-12-27T23:27:42Z	2026-12-27T23:25:32.6030273Z	52187827384	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	partial	630535897
+2026-12-27T23:28:23Z	2026-12-27T23:25:33.1026677Z	52187827384	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	partial	1024663169
+2026-12-27T23:33:43Z	2026-12-27T23:25:33.6503963Z	52187827384	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	partial	937623083
+2026-12-27T23:30:45Z	2026-12-27T23:25:33.6718267Z	52187827384	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	partial	796887271
+2026-12-27T23:26:26Z	2026-12-27T23:25:35.4248936Z	52187827384	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	partial	187576367
+2026-12-27T23:45:24Z	2026-12-27T23:25:36.4345926Z	52187827384	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	partial	1067222111
+2026-12-27T23:50:30Z	2026-12-27T23:46:15.2926876Z	52190148044	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	full	796887271
+2026-12-27T23:48:24Z	2026-12-27T23:46:16.4656118Z	52190148044	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	full	630535897
+2026-12-27T23:52:43Z	2026-12-27T23:46:19.1759143Z	52190148044	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	full	937623083
+2026-12-27T23:47:11Z	2026-12-27T23:46:19.3161043Z	52190148044	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187576367
+2026-12-27T23:48:59Z	2026-12-27T23:46:19.4438211Z	52190148044	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	full	1024663169
+2026-12-27T23:57:24Z	2026-12-27T23:53:16.6648214Z	52190882238	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	full	584481785
+2026-12-27T23:55:28Z	2026-12-27T23:53:18.0473457Z	52190882238	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	full	1024663169
+2026-12-28T00:09:32Z	2026-12-27T23:53:19.5404269Z	52190882238	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	full	1067222111
+2026-12-28T00:07:13Z	2026-12-27T23:53:20.1559846Z	52190882238	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	full	1067207884
+2026-12-27T23:55:28Z	2026-12-27T23:53:20.1790873Z	52190882238	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	full	630535897
+2026-12-27T23:58:38Z	2026-12-27T23:53:20.3230541Z	52190882238	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	full	796887271
+2026-12-28T00:01:21Z	2026-12-27T23:53:21.4612479Z	52190882238	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	full	937623083
+2026-12-27T23:54:05Z	2026-12-27T23:53:21.7605711Z	52190882238	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187576367
+2026-12-28T00:12:14Z	2026-12-27T23:53:22.1664012Z	52190882238	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	full	1063549009
+2026-12-28T00:37:09Z	2026-12-28T00:22:02.2789844Z	52194317838	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	miss	1034936387
+2026-12-28T00:22:42Z	2026-12-28T00:22:02.7775081Z	52194317838	ci.yml	trunk	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	partial	187552178
+2026-12-28T00:26:52Z	2026-12-28T00:22:04.1421592Z	52194317838	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	miss	630645688
+2026-12-28T00:30:39Z	2026-12-28T00:22:05.1999712Z	52194317838	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	miss	1024762271
+2026-12-28T00:36:17Z	2026-12-28T00:22:05.8326607Z	52194317838	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	partial	1067212594
+2026-12-28T00:27:25Z	2026-12-28T00:22:05.9089053Z	52194317838	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	partial	796928530
+2026-12-28T00:32:19Z	2026-12-28T00:22:07.7788721Z	52194317838	ci.yml	trunk	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	partial	937570185
+2026-12-28T00:47:05Z	2026-12-28T00:22:07.8787232Z	52194317838	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	1037371993
+2026-12-28T00:31:26Z	2026-12-28T00:22:10.3960818Z	52194317838	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	584445933
+2026-12-28T00:40:44Z	2026-12-28T00:22:14.4961347Z	52194317772	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-cd5aaf10	miss	793317177
+2026-12-28T01:00:08Z	2026-12-28T00:57:49.6384502Z	52198102676	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	full	1024762271
+2026-12-28T01:14:44Z	2026-12-28T00:57:50.8441144Z	52198102676	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	full	1067212594
+2026-12-28T01:02:55Z	2026-12-28T00:57:51.6352649Z	52198076338	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-cd5aaf10	full	793317177
+2026-12-28T01:02:26Z	2026-12-28T00:57:52.2771584Z	52198102676	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	full	584445933
+2026-12-28T00:59:59Z	2026-12-28T00:58:04.7839105Z	52198102676	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	full	630645688
+2026-12-28T01:06:37Z	2026-12-28T00:58:14.9255685Z	52198102676	ci.yml	trunk	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	full	937570185
+2026-12-28T01:03:27Z	2026-12-28T00:58:24.4733647Z	52198102676	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	full	796928530
+2026-12-28T00:59:03Z	2026-12-28T00:58:29.5962705Z	52198102676	ci.yml	trunk	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187552178
+2026-12-28T01:11:27Z	2026-12-28T00:58:33.5811020Z	52198102676	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	full	1037371993
+2026-12-28T01:17:40Z	2026-12-28T00:58:35.4872138Z	52198102676	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	full	1034936387
+2026-12-28T01:11:14Z	2026-12-28T01:05:02.3350627Z	52198102728	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-cd5aaf10	full	793317177
+2026-12-28T01:41:15Z	2026-12-28T01:40:31.8417502Z	52203771432	ci.yml	claude/project-thread-35abw9	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187552178
+2026-12-28T01:50:02Z	2026-12-28T01:46:26.7045307Z	52204459469	ci.yml	claude/project-thread-35abw9	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	full	796928530
+2026-12-28T02:06:44Z	2026-12-28T01:47:54.8051648Z	52204459469	ci.yml	claude/project-thread-35abw9	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	full	1067212594
+2026-12-28T01:48:31Z	2026-12-28T01:47:57.4715921Z	52204459469	ci.yml	claude/project-thread-35abw9	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187552178
+2026-12-28T01:54:19Z	2026-12-28T01:47:57.8816987Z	52204459469	ci.yml	claude/project-thread-35abw9	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	full	937570185
+2026-12-28T01:51:49Z	2026-12-28T01:48:57.1818793Z	52204459469	ci.yml	claude/project-thread-35abw9	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	full	1024762271
+2026-12-28T01:54:54Z	2026-12-28T01:50:21.0794901Z	52204459469	ci.yml	claude/project-thread-35abw9	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	full	584445933
+2026-12-28T01:53:30Z	2026-12-28T01:51:28.8156344Z	52204459469	ci.yml	claude/project-thread-35abw9	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	full	630645688
+2026-12-28T02:04:35Z	2026-12-28T01:51:45.1798582Z	52204459469	ci.yml	claude/project-thread-35abw9	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	full	1034936387
+2026-12-28T02:08:40Z	2026-12-28T01:52:02.2735115Z	52204459469	ci.yml	claude/project-thread-35abw9	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	full	1037371993
+2026-12-28T01:55:36Z	2026-12-28T01:52:44.9889046Z	52204789332	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-4f4199ae	partial	1024658395
+2026-12-28T02:11:38Z	2026-12-28T01:52:47.6511671Z	52204789332	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-4f4199ae	partial	1034829209
+2026-12-28T01:54:41Z	2026-12-28T01:53:01.6741569Z	52204789332	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-4f4199ae	partial	635807859
+2026-12-28T02:05:45Z	2026-12-28T01:53:02.8264334Z	52204789332	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-4f4199ae	partial	1037257300
+2026-12-28T01:58:34Z	2026-12-28T01:53:15.3385860Z	52204789332	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-4f4199ae	partial	584400193
+2026-12-28T01:58:13Z	2026-12-28T01:53:22.3559592Z	52204789332	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-4f4199ae	partial	796933106
+2026-12-28T02:02:09Z	2026-12-28T01:53:23.2170261Z	52204789332	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-4f4199ae	partial	981925180
+2026-12-28T01:54:59Z	2026-12-28T01:54:09.1531795Z	52204789332	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-4f4199ae	partial	187591345
+2026-12-28T02:07:17Z	2026-12-28T01:54:36.3609605Z	52204789332	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-4f4199ae	partial	1067216752
+2026-12-28T02:34:16Z	2026-12-28T02:33:33.4073194Z	52209830510	ci.yml	trunk	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187552178
+2026-12-28T02:46:07Z	2026-12-28T02:40:03.1752123Z	52209830510	ci.yml	trunk	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	miss	1024697602
+2026-12-28T03:00:30Z	2026-12-28T02:40:05.1789017Z	52209830510	ci.yml	trunk	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	miss	1034945622
+2026-12-28T02:57:55Z	2026-12-28T02:40:29.4776660Z	52209830497	release.yml	trunk	Linux x86_64 eg	v0-rust-linux-Linux-x64-c0bd9597-cd5aaf10	miss	793394717
+2026-12-28T02:48:26Z	2026-12-28T02:40:55.7121224Z	52209830510	ci.yml	trunk	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	miss	630607745
+2026-12-28T03:05:55Z	2026-12-28T02:40:58.1677930Z	52209830510	ci.yml	trunk	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	1037369802
+2026-12-28T02:44:47Z	2026-12-28T02:41:00.4940957Z	52209830510	ci.yml	trunk	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	full	796928530
+2026-12-28T02:50:20Z	2026-12-28T02:41:36.2062624Z	52209830510	ci.yml	trunk	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	584617751
+2026-12-28T02:59:30Z	2026-12-28T02:42:25.2681969Z	52209830510	ci.yml	trunk	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	full	1067212594
+2026-12-28T02:50:15Z	2026-12-28T02:42:33.6040352Z	52209830510	ci.yml	trunk	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	full	937570185
+2026-12-28T02:54:19Z	2026-12-28T02:45:27.8769426Z	52210632737	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-4f4199ae	full	981925180
+2026-12-28T02:53:26Z	2026-12-28T02:48:13.1149101Z	52210632737	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-4f4199ae	full	796933106
+2026-12-28T03:06:48Z	2026-12-28T02:49:58.4254367Z	52210632737	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-4f4199ae	full	1034829209
+2026-12-28T03:06:50Z	2026-12-28T02:50:22.4287458Z	52210632737	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-4f4199ae	full	1037257300
+2026-12-28T02:56:51Z	2026-12-28T02:54:06.8878516Z	52210632737	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-4f4199ae	partial	1024598817
+2026-12-28T02:55:03Z	2026-12-28T02:54:11.3007856Z	52210632737	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-4f4199ae	partial	187594621
+2026-12-28T03:13:18Z	2026-12-28T02:54:13.8673437Z	52210632737	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-4f4199ae	full	1067216752
+2026-12-28T02:56:25Z	2026-12-28T02:54:44.4425648Z	52210632737	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-4f4199ae	partial	635782637
+2026-12-28T03:02:14Z	2026-12-28T02:54:53.8494683Z	52210632737	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-4f4199ae	full	584400193
+2026-12-28T03:24:52Z	2026-12-28T03:22:40.9114404Z	52216068309	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-4f4199ae	full	635782637
+2026-12-28T03:23:16Z	2026-12-28T03:22:41.7432953Z	52216068309	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-4f4199ae	full	187594621
+2026-12-28T03:27:47Z	2026-12-28T03:25:06.6538700Z	52216068309	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-4f4199ae	full	1024598817
+2026-12-28T03:31:44Z	2026-12-28T03:27:03.9176846Z	52216068309	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-4f4199ae	full	796933106
+2026-12-28T03:35:52Z	2026-12-28T03:30:23.0299753Z	52216068309	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-4f4199ae	full	584400193
+2026-12-28T03:42:53Z	2026-12-28T03:32:00.6177750Z	52216068309	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-4f4199ae	miss	795298266
+2026-12-28T04:02:29Z	2026-12-28T03:57:23.0345446Z	52219529944	ci.yml	claude/project-thread-dm6xw5	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-4f4199ae	full	796933106
+2026-12-28T04:01:41Z	2026-12-28T03:58:58.3740511Z	52219529944	ci.yml	claude/project-thread-dm6xw5	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-4f4199ae	full	1024598817
+2026-12-28T04:05:55Z	2026-12-28T03:59:15.9784401Z	52219529944	ci.yml	claude/project-thread-dm6xw5	new store	v0-rust-store-store-Linux-x64-c0bd9597-4f4199ae	full	795298266
+2026-12-28T04:18:02Z	2026-12-28T03:59:21.5920287Z	52219529944	ci.yml	claude/project-thread-dm6xw5	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-4f4199ae	full	1034829209
+2026-12-28T04:12:30Z	2026-12-28T04:00:05.4844800Z	52219529944	ci.yml	claude/project-thread-dm6xw5	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-4f4199ae	full	1067216752
+2026-12-28T04:01:24Z	2026-12-28T04:00:31.6455334Z	52219529944	ci.yml	claude/project-thread-dm6xw5	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-4f4199ae	full	187594621
+2026-12-28T04:02:46Z	2026-12-28T04:00:35.8937409Z	52219529944	ci.yml	claude/project-thread-dm6xw5	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-4f4199ae	full	635782637
+2026-12-28T04:05:33Z	2026-12-28T04:00:59.7494884Z	52219529944	ci.yml	claude/project-thread-dm6xw5	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-4f4199ae	full	584400193
+2026-12-28T04:14:09Z	2026-12-28T04:01:28.1678801Z	52219529944	ci.yml	claude/project-thread-dm6xw5	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-4f4199ae	full	1037257300
+2026-12-28T06:47:54Z	2026-12-28T06:38:10.7432013Z	52240696533	ci.yml	claude/project-thread-mdjm3y	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	584451886
+2026-12-28T06:42:18Z	2026-12-28T06:41:26.5577915Z	52240696533	ci.yml	claude/project-thread-mdjm3y	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	miss	187633939
+2026-12-28T06:50:26Z	2026-12-28T06:43:27.9052110Z	52240696533	ci.yml	claude/project-thread-mdjm3y	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	miss	1024685320
+2026-12-28T06:56:29Z	2026-12-28T06:53:53.8544996Z	52243007255	ci.yml	claude/project-thread-mdjm3y	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	full	1024685320
+2026-12-28T07:11:00Z	2026-12-28T06:53:59.2453809Z	52243007255	ci.yml	claude/project-thread-mdjm3y	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	full	1037369802
+2026-12-28T06:57:46Z	2026-12-28T06:55:42.6039887Z	52243007255	ci.yml	claude/project-thread-mdjm3y	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	full	630593859
+2026-12-28T07:10:41Z	2026-12-28T06:57:04.3459149Z	52243007255	ci.yml	claude/project-thread-mdjm3y	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	full	1034945622
+2026-12-28T07:21:40Z	2026-12-28T06:57:22.8961397Z	52243007255	ci.yml	claude/project-thread-mdjm3y	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	miss	1037318963
+2026-12-28T07:03:07Z	2026-12-28T06:57:28.6561294Z	52243007255	ci.yml	claude/project-thread-mdjm3y	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	full	584451886
+2026-12-28T07:13:04Z	2026-12-28T06:57:45.6867614Z	52243007255	ci.yml	claude/project-thread-mdjm3y	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	miss	793314462
+2026-12-28T07:13:38Z	2026-12-28T06:57:49.2729769Z	52243007255	ci.yml	claude/project-thread-mdjm3y	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	miss	796832979
+2026-12-28T06:58:55Z	2026-12-28T06:58:21.6867113Z	52243007255	ci.yml	claude/project-thread-mdjm3y	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	full	187633939
+2026-12-28T07:34:58Z	2026-12-28T07:26:50.8262363Z	52247729741	ci.yml	claude/project-thread-g10be4	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	miss	1024746181
+2026-12-28T07:42:34Z	2026-12-28T07:28:01.8747650Z	52247729741	ci.yml	claude/project-thread-g10be4	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	miss	793587518
+2026-12-28T07:46:37Z	2026-12-28T07:29:22.5070087Z	52247729741	ci.yml	claude/project-thread-g10be4	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	full	1037369802
+2026-12-28T07:48:39Z	2026-12-28T07:29:22.8867010Z	52247729741	ci.yml	claude/project-thread-g10be4	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	full	1034945622
+2026-12-28T07:30:40Z	2026-12-28T07:29:45.6923040Z	52247729741	ci.yml	claude/project-thread-g10be4	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	miss	187624872
+2026-12-28T07:35:25Z	2026-12-28T07:29:48.4800089Z	52247729741	ci.yml	claude/project-thread-g10be4	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	miss	630600407
+2026-12-28T07:37:29Z	2026-12-28T07:29:55.0209328Z	52247729741	ci.yml	claude/project-thread-g10be4	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	584466547
+2026-12-28T07:51:23Z	2026-12-28T07:29:57.5437496Z	52247729741	ci.yml	claude/project-thread-g10be4	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	miss	1037277758
+2026-12-28T07:47:12Z	2026-12-28T07:30:27.0567177Z	52247729741	ci.yml	claude/project-thread-g10be4	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	miss	796866906
+2026-12-28T08:24:42Z	2026-12-28T08:23:56.4813598Z	52256111425	ci.yml	claude/project-thread-xhstmi	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-186edeab	miss	187772036
+2026-12-28T08:47:32Z	2026-12-28T08:24:12.4733263Z	52256111425	ci.yml	claude/project-thread-xhstmi	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-186edeab	partial	1317477468
+2026-12-28T08:29:09Z	2026-12-28T08:24:19.3024143Z	52256111425	ci.yml	claude/project-thread-xhstmi	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-186edeab	miss	631792486
+2026-12-28T08:37:44Z	2026-12-28T08:25:40.6549818Z	52256111425	ci.yml	claude/project-thread-xhstmi	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-186edeab	miss	797136737
+2026-12-28T08:44:42Z	2026-12-28T08:25:51.0134765Z	52256111425	ci.yml	claude/project-thread-xhstmi	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-186edeab	partial	1321650461
+2026-12-28T08:34:16Z	2026-12-28T08:25:53.4139974Z	52256111425	ci.yml	claude/project-thread-xhstmi	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-186edeab	miss	588599439
+2026-12-28T08:32:01Z	2026-12-28T08:25:54.3410651Z	52256111425	ci.yml	claude/project-thread-xhstmi	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-186edeab	miss	1026547848
+2026-12-28T08:47:04Z	2026-12-28T08:25:54.9049880Z	52256111425	ci.yml	claude/project-thread-xhstmi	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-186edeab	miss	1038803078
+2026-12-28T08:40:57Z	2026-12-28T08:26:01.1830929Z	52256111425	ci.yml	claude/project-thread-xhstmi	new store	v0-rust-store-store-Linux-x64-c0bd9597-186edeab	miss	801197578
+2026-12-28T09:22:52Z	2026-12-28T09:12:02.2845572Z	52263513429	ci.yml	claude/project-thread-jsl51a	cold query-latency budget	v0-rust-query-latency-query-latency-Linux-x64-c0bd9597-cd5aaf10	miss	796939240
+2026-12-28T09:28:12Z	2026-12-28T09:12:03.2825033Z	52263513429	ci.yml	claude/project-thread-jsl51a	test (nova)	v0-rust-nova-test-Linux-x64-c0bd9597-cd5aaf10	miss	1037266726
+2026-12-28T09:27:51Z	2026-12-28T09:12:04.0078083Z	52263513429	ci.yml	claude/project-thread-jsl51a	test (all-features)	v0-rust-all-features-test-Linux-x64-c0bd9597-cd5aaf10	full	1037369802
+2026-12-28T09:18:55Z	2026-12-28T09:12:06.2371279Z	52263513429	ci.yml	claude/project-thread-jsl51a	fmt + clippy	v0-rust-fmt-clippy-Linux-x64-c0bd9597-cd5aaf10	miss	630495790
+2026-12-28T09:22:54Z	2026-12-28T09:12:06.7631571Z	52263513429	ci.yml	claude/project-thread-jsl51a	test (no-default-features)	v0-rust-no-default-features-test-Linux-x64-c0bd9597-cd5aaf10	miss	584585248
+2026-12-28T09:29:14Z	2026-12-28T09:12:06.9754194Z	52263513429	ci.yml	claude/project-thread-jsl51a	test (default)	v0-rust-default-test-Linux-x64-c0bd9597-cd5aaf10	full	1034945622
+2026-12-28T09:25:07Z	2026-12-28T09:12:07.0261254Z	52263513429	ci.yml	claude/project-thread-jsl51a	new store	v0-rust-store-store-Linux-x64-c0bd9597-cd5aaf10	miss	793360417
+2026-12-28T09:20:39Z	2026-12-28T09:12:07.6118744Z	52263513429	ci.yml	claude/project-thread-jsl51a	structural query latency budget + scaling gate	v0-rust-query-budget-query-budget-Linux-x64-c0bd9597-cd5aaf10	miss	1024774408
+2026-12-28T09:13:09Z	2026-12-28T09:12:09.2774516Z	52263513429	ci.yml	claude/project-thread-jsl51a	Verus proofs	v0-rust-proofs-proofs-Linux-x64-c0bd9597-cd5aaf10	miss	187608947
