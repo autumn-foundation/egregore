@@ -614,6 +614,10 @@ fn a_step_the_lane_does_not_know_is_unclear() {
         "let list = &mut *all; list.truncate(usize::from(*k));",
         // The last item under one key stays.
         "out.insert(0, *k);",
+        "*out.entry(0).or_insert(*k) = *k;",
+        "let slot = out.entry(0).or_insert(*k); *slot = *k;",
+        // And here the first one.
+        "out.entry(0).or_insert(*k);",
         // The last `clear` wins.
         "out.clear(); out.insert(*k, 1);",
     ]
@@ -647,6 +651,7 @@ fn a_step_the_lane_does_not_know_is_unclear() {
         "let n = out.entry(*k).or_default(); *n += 1;",
         "let slot = out.entry(*k).or_default(); *slot = 1;",
         "if let Some(n) = out.get_mut(k) { *n = 1; }",
+        "*out.entry(*k).or_insert(*k) = *k;",
         "let mut one = vec![*k]; one.push(1); one.sort(); assert!(!one.is_empty()); drop(one);",
         "out.insert(*k, u8::try_from(format!(\"{k}\").len()).unwrap());",
     ]

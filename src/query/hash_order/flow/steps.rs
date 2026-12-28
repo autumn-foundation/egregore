@@ -521,19 +521,44 @@ impl<'t> Body<'t, '_, '_> {
 
     /// Whether `target` is one slot per item, like an insert under its key:
     /// `out[k]`, `*out.entry(k).or_default()`, or a name for one of these.
+    /// Only the index or the key counts, not a value such as `or_insert(k)`.
     fn is_slot_of_item(&self, target: Node<'t>, body: Node<'t>) -> bool {
-        let mut slotted = false;
-        each_node(target, &mut |node| {
-            slotted |= matches!(node.kind(), "index_expression" | "arguments")
-                && self.mentions_bound_in(node, body);
-            true
-        });
-        slotted
-            || root_name(target)
-                .and_then(|root| self.binding_of(root))
-                .filter(|binding| binding.from >= body.start_byte())
-                .and_then(|binding| self.borrows(binding))
-                .is_some_and(|value| self.is_slot_of_item(value, body))
+        let mut node = target;
+        loop {
+            let (inner, key) = match node.kind() {
+                "index_expression" => (node.named_child(0), node.named_child(1)),
+                "field_expression" | "reference_expression" => {
+                    (node.child_by_field_name("value"), None)
+                }
+                "parenthesized_expression" | "unary_expression" | "try_expression" => {
+                    (node.named_child(0), None)
+                }
+                "call_expression" => {
+                    let Some((receiver, method)) = method_call(node) else {
+                        return false;
+                    };
+                    let key = matches!(self.text(method), "entry" | "get_mut" | "index_mut")
+                        .then(|| node.child_by_field_name("arguments")?.named_child(0))
+                        .flatten();
+                    (Some(receiver), key)
+                }
+                "identifier" => {
+                    return self
+                        .binding_of(node)
+                        .filter(|binding| binding.from >= body.start_byte())
+                        .and_then(|binding| self.borrows(binding))
+                        .is_some_and(|value| self.is_slot_of_item(value, body));
+                }
+                _ => return false,
+            };
+            if key.is_some_and(|key| self.mentions_bound_in(key, body)) {
+                return true;
+            }
+            let Some(inner) = inner else {
+                return false;
+            };
+            node = inner;
+        }
     }
 
     /// Whether a method called on `receiver`, or a function given it, can
@@ -932,6 +957,15 @@ impl<'t> Body<'t, '_, '_> {
                 Step::AddsTo(receiver)
             }
             "entry" | "retain" => Step::AddsTo(receiver),
+            // One key for every item: the first one stays.
+            "or_insert" | "or_insert_with"
+                if !self.is_slot_of_item(receiver, body)
+                    && call
+                        .child_by_field_name("arguments")
+                        .is_some_and(|value| self.mentions_bound_in(value, body)) =>
+            {
+                Step::Known(LOOP_EFFECT)
+            }
             _ if lends(method) => Step::Known(SETTLED),
             _ if writes_through_shared(method)
                 || (!only_reads(method) && self.can_change(receiver))
