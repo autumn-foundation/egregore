@@ -44,6 +44,7 @@ pub(crate) fn risk_cmd(
 fn load_base_graph(path: &Path) -> Result<Vec<GraphRecord>> {
     select_history_read(HistoryRead {
         view: HistoryView::Head,
+        names_commits: false,
         budget: usize::MAX,
         window: None,
         over_budget_advice: "",

@@ -2308,7 +2308,11 @@ they are a DOCUMENTED residual gap disclosed in the report's `temporal_snapshots
 #472 then suppressed active eviction targets (snapshots included) from `symbol`/`symbols`/`context`/
 `deps`/`transitive-callers`/`inspect`, and #561 extended that to the union-corpus lanes
 (`subsystem --all-history`, `complexity`, `near-clones --all-history`, `file --all-history`) via
-`repo_evict::without_evicted_records`; the snapshots stay readable only through `--at`/`--as-of`.
+`repo_evict::without_evicted_records`. The shared store read (`read_store_records` in
+`src/cli/records.rs`) now drops them for every command, so `ownership`, `diagram`,
+`belief-timeline`, the other `--all-history` lanes, `bundle export` and `export scip` hold the
+eviction too. The snapshots stay readable only by a query that names a commit: `--at`, `--as-of`
+or a commit range.
 See `docs/cli/forget-repo.md`.
 
 ## Inventory and triage lanes

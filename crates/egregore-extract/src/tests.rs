@@ -2,7 +2,7 @@
 
 use egregore_store::{Found, NodeLabel, Receipt, Store, ValidTime};
 
-use crate::write::{Step, apply, parts};
+use crate::write::{Plan, Step, apply, parts};
 use crate::{Extractor, Repository, Snapshot};
 
 const CODE: &str = "\
@@ -54,7 +54,7 @@ fn a_scan_that_stops_half_way_leaves_nothing_that_the_next_one_misses() {
         // As small as parts get. A node and its link stay together.
         let parts = parts(&plan.steps, 2);
         for part in &parts[..stops] {
-            apply(&store, part, plan.at, &mut Receipt::default()).unwrap();
+            apply(&store, part, plan.time, &mut Receipt::default()).unwrap();
         }
         let mut next = Extractor::new(&store, repository(&dir));
         next.write(&Snapshot::default(), ValidTime::from_seconds(2))
@@ -89,7 +89,7 @@ fn a_removal_that_stops_half_way_is_completed() {
         let parts = parts(&plan.steps, 1);
         for part in &parts[..stops] {
             let mut receipt = Receipt::default();
-            apply(&store, part, plan.at, &mut receipt).unwrap();
+            apply(&store, part, plan.time, &mut receipt).unwrap();
             // A removed node has at most the link that holds it.
             assert!(receipt.edges.deleted <= 1, "{part:?}");
         }
@@ -106,4 +106,63 @@ fn a_removal_that_stops_half_way_is_completed() {
         stops += 1;
     }
     assert!(stops > 20);
+}
+
+fn write(store: &Store, dir: &tempfile::TempDir, code: &str, sha: &str, seconds: i64) -> Plan {
+    let mut extractor = Extractor::new(store, repository(dir));
+    extractor.read("src/lib.rs", Some(code.as_bytes())).unwrap();
+    let snapshot = Snapshot {
+        commit: Some(sha.to_owned()),
+        ..Snapshot::default()
+    };
+    let at = ValidTime::from_seconds(seconds);
+    extractor.plan(&snapshot, at).unwrap().0
+}
+
+/// The times of the versions of `Dog`, which each text says otherwise.
+fn times(store: &Store) -> Vec<ValidTime> {
+    let dog = store
+        .with(NodeLabel::Symbol, "name", &"Dog".into())
+        .unwrap();
+    let history = store.history(&dog[0]).unwrap().into_iter();
+    history.filter_map(Found::live).map(|v| v.since).collect()
+}
+
+/// Stops the second write after each part. Then the next process writes the
+/// same again. A correction stays one, and a commit never becomes one.
+#[test]
+fn a_write_that_stops_half_way_is_completed_as_what_it_was() {
+    let changed = CODE.replace("pub struct Dog", "/// Barks.\npub struct Dog");
+    let at = ValidTime::from_seconds;
+    for (sha, wanted) in [("c1", 1), ("c2", 2)] {
+        let mut stops = 0;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let mut receipt = Receipt::default();
+            let all = |plan: &Plan, receipt: &mut Receipt| {
+                apply(&store, &plan.steps, plan.time, receipt).unwrap();
+            };
+            all(&write(&store, &dir, CODE, "c1", 1), &mut receipt);
+            let plan = write(&store, &dir, &changed, sha, 2);
+            assert_eq!(plan.time.corrects, sha == "c1");
+            let parts = parts(&plan.steps, 2);
+            for part in &parts[..stops] {
+                apply(&store, part, plan.time, &mut receipt).unwrap();
+            }
+            all(&write(&store, &dir, &changed, sha, 3), &mut receipt);
+            let times = times(&store);
+            if wanted == 1 {
+                assert_eq!(times, [at(1)], "after {stops} parts");
+            } else {
+                assert_eq!(times.len(), 2, "after {stops} parts");
+                assert!(times[1] >= at(2), "after {stops} parts: {times:?}");
+            }
+            if stops == parts.len() {
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > 5);
+    }
 }

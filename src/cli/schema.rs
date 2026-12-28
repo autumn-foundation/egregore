@@ -3,7 +3,7 @@
 //! Emits JSON Schema (draft 2020-12) documents for every persisted
 //! `(domain, kind, schema_version)` record contract, derived from the Rust
 //! types in `src/ir.rs` via the [`crate::schema_export`] registry. See
-//! `docs/cli/schema.md` and `docs/schema/README.md`.
+//! `docs/cli/schema.md` and `docs/schema/schema-versioning.md`.
 
 use super::*;
 use crate::schema_export::{all_schema_refs, schema_document, schema_json};

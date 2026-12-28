@@ -17,6 +17,9 @@ use crate::wants::Wants;
 /// one transaction.
 const MOST_STEPS: usize = 40_000;
 
+/// The property of an `Ingest` node that says that it is a correction.
+const CORRECTS: &str = "corrects";
+
 /// The labels of the nodes that files share.
 const SHARED: [NodeLabel; 3] = [NodeLabel::Candidates, NodeLabel::Outside, NodeLabel::Import];
 
@@ -40,8 +43,16 @@ struct Shared {
 pub struct Plan {
     /// Empty when the store has it all.
     pub steps: Vec<Step>,
-    pub at: ValidTime,
+    pub time: Time,
     pub written: Written,
+}
+
+/// When a write is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time {
+    pub at: ValidTime,
+    /// Whether it only [corrects](Batch::correcting) the last write.
+    pub corrects: bool,
 }
 
 /// One change of the store.
@@ -202,8 +213,13 @@ impl<'a> Write<'a> {
         self.gone.extend(gone.cloned().map(Step::Remove));
     }
 
-    /// Everything, with the node of the repository. When something changed, the
-    /// last step puts an `Ingest` node.
+    /// Everything, with the node of the repository and, when something changed,
+    /// an `Ingest` node.
+    ///
+    /// When the store has this commit already, the code is the same and only
+    /// the extractor can differ. Then the write is a correction, true from one
+    /// microsecond after the last write. A later time could be after the next
+    /// commit, which would then lose its own.
     pub fn plan(
         mut self,
         mut repo: Properties,
@@ -222,10 +238,23 @@ impl<'a> Write<'a> {
             Some(Value::Integer(micros)) => Some(*micros),
             _ => None,
         };
+        // When the last write stopped half way, it has no such node.
+        let last_ingest = match last {
+            Some(last) => live(self.store, &ingest_node(self.repository, last))?,
+            None => None,
+        };
+        let corrects =
+            last_ingest.is_some() && before.as_ref().is_some_and(|b| same_commit(b, &repo));
         // A later write needs a later time, or a read of the past is not exact.
         let at = last.map_or(at, |last| {
-            ValidTime::from_micros(at.micros().max(last.saturating_add(1)))
+            let next = last.saturating_add(1);
+            ValidTime::from_micros(if corrects {
+                next
+            } else {
+                at.micros().max(next)
+            })
         });
+        let time = Time { at, corrects };
 
         let mut steps = self.files;
         steps.append(&mut self.shared);
@@ -235,23 +264,50 @@ impl<'a> Write<'a> {
         if let Some(last) = last {
             repo.insert("ingested", Value::from(last));
             ingest.insert("time", Value::from(last));
-            // A scan can see a new problem and no new code. And when the last
-            // write stopped half way, it has no such node.
-            let same = before.as_ref() == Some(&repo)
-                && live(self.store, &ingest_node(self.repository, last))?.as_ref() == Some(&ingest);
-            if same && !changes(self.store, &steps, at)? {
+            // A scan can see a new problem and no new code.
+            let same_ingest = last_ingest.is_some_and(|mut last| {
+                last.remove(CORRECTS);
+                last == ingest
+            });
+            let same = before.as_ref() == Some(&repo) && same_ingest;
+            if same && !changes(self.store, &steps, time)? {
                 steps.clear();
                 let written = self.written;
-                return Ok(Plan { steps, at, written });
+                return Ok(Plan {
+                    steps,
+                    time,
+                    written,
+                });
             }
+        }
+        if corrects {
+            ingest.insert(CORRECTS, Value::from(true));
         }
         repo.insert("ingested", Value::from(at.micros()));
         ingest.insert("time", Value::from(at.micros()));
-        steps.insert(0, Step::Put(node, repo));
-        steps.push(Step::Put(ingest_node(self.repository, at.micros()), ingest));
+        let ingest = Step::Put(ingest_node(self.repository, at.micros()), ingest);
+        if corrects {
+            // The repository is there. When this write stops half way, it still
+            // names the last one, and the next scan is a correction again.
+            steps.extend([ingest, Step::Put(node, repo)]);
+        } else {
+            steps.insert(0, Step::Put(node, repo));
+            steps.push(ingest);
+        }
         let written = self.written;
-        Ok(Plan { steps, at, written })
+        Ok(Plan {
+            steps,
+            time,
+            written,
+        })
     }
+}
+
+/// Whether two states of the `Repo` node have the code of one commit.
+fn same_commit(before: &Properties, after: &Properties) -> bool {
+    let clean = |repo: &Properties| repo.get("dirty") == Some(&Value::from(false));
+    let head = after.get("head");
+    head.is_some() && before.get("head") == head && clean(before) && clean(after)
 }
 
 /// The node of the scan of a repository at a time.
@@ -294,9 +350,9 @@ impl Stored {
 }
 
 /// Whether any of `steps` needs a write.
-fn changes(store: &Store, steps: &[Step], at: ValidTime) -> Result<bool, ExtractError> {
+fn changes(store: &Store, steps: &[Step], time: Time) -> Result<bool, ExtractError> {
     for part in steps.chunks(MOST_STEPS) {
-        let receipt = store.preview(&batch(part, at)?)?;
+        let receipt = store.preview(&batch(part, time)?)?;
         if receipt.nodes.versions() + receipt.edges.versions() > 0 {
             // A later part can link to a node that this one makes.
             return Ok(true);
@@ -305,8 +361,11 @@ fn changes(store: &Store, steps: &[Step], at: ValidTime) -> Result<bool, Extract
     Ok(false)
 }
 
-fn batch(steps: &[Step], at: ValidTime) -> Result<Batch, StoreError> {
-    let mut batch = Batch::new(at);
+fn batch(steps: &[Step], time: Time) -> Result<Batch, StoreError> {
+    let mut batch = Batch::new(time.at);
+    if time.corrects {
+        batch = batch.correcting();
+    }
     for step in steps.iter().cloned() {
         match step {
             Step::Put(node, properties) => batch.put(node, properties)?,
@@ -344,10 +403,10 @@ fn cut(steps: &[Step], most: usize) -> usize {
 }
 
 /// Writes the steps, one transaction for each part.
-pub fn apply_all(store: &Store, steps: &[Step], at: ValidTime) -> Result<Receipt, ExtractError> {
+pub fn apply_all(store: &Store, steps: &[Step], time: Time) -> Result<Receipt, ExtractError> {
     let mut receipt = Receipt::default();
     for part in parts(steps, MOST_STEPS) {
-        apply(store, part, at, &mut receipt)?;
+        apply(store, part, time, &mut receipt)?;
     }
     Ok(receipt)
 }
@@ -357,10 +416,10 @@ pub fn apply_all(store: &Store, steps: &[Step], at: ValidTime) -> Result<Receipt
 pub fn apply(
     store: &Store,
     steps: &[Step],
-    at: ValidTime,
+    time: Time,
     receipt: &mut Receipt,
 ) -> Result<(), ExtractError> {
-    match store.apply(&batch(steps, at)?) {
+    match store.apply(&batch(steps, time)?) {
         Ok(done) => {
             add(&mut receipt.nodes, done.nodes);
             add(&mut receipt.edges, done.edges);
@@ -368,7 +427,7 @@ pub fn apply(
         }
         Err(StoreError::TooLarge { .. }) if steps.len() > 1 => {
             for half in parts(steps, steps.len().div_ceil(2)) {
-                apply(store, half, at, receipt)?;
+                apply(store, half, time, receipt)?;
             }
             Ok(())
         }
