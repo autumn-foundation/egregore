@@ -15,15 +15,16 @@
 //! record says its kind, its path, its name and the ends of an edge, so the
 //! newest version tells them for all. The ID of a record that is deleted now
 //! is still there. The `CHANGED_IN` edges of such a history are not stored:
-//! [`Walk::hops`] adds them.
+//! [`Walk::hops`] and [`Walk::every_hop`] add them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::aletheiadb::{EdgeId, NodeId};
+use ::aletheiadb::{Edge, EdgeId, GLOBAL_INTERNER, Node, NodeId};
+use serde::de::DeserializeOwned;
 
 use super::{AdapterResult, EmbeddedAletheiaSink, node_label, read_back_error};
 use crate::{
-    ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, SpanCode},
+    ir::{EdgeLabel, EvidenceLink, GraphRecord, LogPayload, NodeKind, SpanCode},
     query::{
         BLAST_RADIUS_TEST_DEPTH, IMPACT_INBOUND_LABELS, IMPACT_INBOUND_WALK_LABELS,
         IMPACT_OUTBOUND_LABELS, import_match_name, import_names_any,
@@ -132,6 +133,50 @@ enum Direction {
     Out,
 }
 
+/// The hops of one node, by the record ID of the edge. The first hop with an
+/// ID stays.
+struct Hops {
+    direction: Direction,
+    met: BTreeMap<String, Hop>,
+}
+
+impl Hops {
+    const fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            met: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, hop: Hop) {
+        self.met.entry(hop.edge.clone()).or_insert(hop);
+    }
+
+    /// Adds a stored edge, if it names its record and its far end.
+    fn meet(&mut self, stored: &Edge, label: EdgeLabel) {
+        let text = |key: &str| {
+            stored
+                .get_property(key)
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        };
+        let far = match self.direction {
+            Direction::In => text("source_codegraph_id"),
+            Direction::Out => text("target_codegraph_id"),
+        };
+        if let (Some(edge), Some(far)) = (text("codegraph_id"), far) {
+            self.add(Hop { edge, label, far });
+        }
+    }
+}
+
+/// The label of a stored edge; `None` when this build does not know it.
+fn label_of(edge: &Edge) -> Option<EdgeLabel> {
+    GLOBAL_INTERNER
+        .resolve_with(edge.label, EdgeLabel::from_relation)
+        .flatten()
+}
+
 impl EmbeddedAletheiaSink {
     /// What the answer to `question` reads.
     ///
@@ -185,7 +230,7 @@ impl EmbeddedAletheiaSink {
             Question::Neighbors { id } => {
                 walk.pick_owned(id)?;
                 for direction in [Direction::In, Direction::Out] {
-                    for hop in walk.hops(id, &EdgeLabel::ALL, direction)? {
+                    for hop in walk.every_hop(id, direction)? {
                         walk.picked.edges.insert(hop.edge);
                         walk.pick_owned(&hop.far)?;
                     }
@@ -212,6 +257,20 @@ impl EmbeddedAletheiaSink {
         Ok(Reach(Some(walk.picked)))
     }
 
+    /// The two fields of a stored node that name code: its evidence links and
+    /// its log payload. The rest of the record is not decoded.
+    fn links_and_log(
+        &self,
+        id: &str,
+        node: NodeId,
+    ) -> AdapterResult<(Option<Vec<EvidenceLink>>, Option<LogPayload>)> {
+        let node = self
+            .view_node(node)
+            .map_err(|error| read_back_error(id, error.to_string()))?;
+        let links = json_property(id, &node, "evidence_links_json")?;
+        Ok((links, json_property(id, &node, "log_json")?))
+    }
+
     /// How many records the store has taken: two reads with the same count
     /// read the same store.
     #[must_use]
@@ -232,6 +291,23 @@ impl EmbeddedAletheiaSink {
     }
 }
 
+/// The value of a property that holds JSON text; `None` without the property.
+fn json_property<T: DeserializeOwned>(
+    id: &str,
+    node: &Node,
+    key: &str,
+) -> AdapterResult<Option<T>> {
+    let Some(value) = node.get_property(key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| read_back_error(id, format!("embedded property {key} is not a string")))?;
+    serde_json::from_str(text)
+        .map(Some)
+        .map_err(|error| read_back_error(id, format!("{key} invalid: {error}")))
+}
+
 /// The code locations that span signatures name.
 #[derive(Default)]
 struct SpanCodes {
@@ -240,8 +316,8 @@ struct SpanCodes {
 }
 
 impl SpanCodes {
-    fn add(&mut self, record: &GraphRecord) {
-        let Some(LogPayload::SpanSignature(span)) = record.log_payload() else {
+    fn add(&mut self, log: Option<&LogPayload>) {
+        let Some(LogPayload::SpanSignature(span)) = log else {
             return;
         };
         match &span.code {
@@ -317,61 +393,85 @@ impl Walk<'_> {
         labels: &[EdgeLabel],
         direction: Direction,
     ) -> AdapterResult<Vec<Hop>> {
-        let failed = |error: ::aletheiadb::Error| read_back_error("reach", error.to_string());
-        let mut hops: BTreeMap<String, Hop> = BTreeMap::new();
+        let mut hops = Hops::new(direction);
         for node in self.nodes_of(id) {
             for &label in labels {
                 let db = &self.sink.db;
-                let edges: Vec<EdgeId> = match direction {
+                let edges = match direction {
                     Direction::In => db.get_incoming_edges_with_label(node, label.as_str()),
                     Direction::Out => db.get_outgoing_edges_with_label(node, label.as_str()),
                 };
-                for edge in self.sink.stored_edges(edges) {
-                    let stored = self.sink.view_edge(edge).map_err(failed)?;
-                    let text = |key: &str| {
-                        stored
-                            .get_property(key)
-                            .and_then(|value| value.as_str())
-                            .map(str::to_owned)
-                    };
-                    let far = match direction {
-                        Direction::In => text("source_codegraph_id"),
-                        Direction::Out => text("target_codegraph_id"),
-                    };
-                    if let (Some(edge), Some(far)) = (text("codegraph_id"), far) {
-                        hops.entry(edge.clone()).or_insert(Hop { edge, label, far });
-                    }
+                for stored in self.view_edges(edges) {
+                    hops.meet(&stored?, label);
                 }
             }
         }
         if labels.contains(&EdgeLabel::ChangedIn) {
-            let history = &self.sink.history;
+            self.meet_changed_in(&mut hops, id);
+        }
+        Ok(hops.met.into_values().collect())
+    }
+
+    /// The edges with any label at any version of `id`: [`Self::hops`] with
+    /// every label, in one question to the store for each version.
+    fn every_hop(&self, id: &str, direction: Direction) -> AdapterResult<Vec<Hop>> {
+        let mut hops = Hops::new(direction);
+        for node in self.nodes_of(id) {
+            let db = &self.sink.db;
             let edges = match direction {
-                Direction::In => history.changed_in_to(id),
-                Direction::Out => history.changed_in_of(id),
+                Direction::In => db.get_incoming_edges(node),
+                Direction::Out => db.get_outgoing_edges(node),
             };
-            for edge in edges {
-                if let GraphRecord::Edge {
-                    id,
-                    label,
-                    source,
-                    target,
-                    ..
-                } = edge
-                {
-                    let far = match direction {
-                        Direction::In => source,
-                        Direction::Out => target,
-                    };
-                    hops.entry(id.clone()).or_insert(Hop {
-                        edge: id,
-                        label,
-                        far,
-                    });
-                }
+            let mut labeled: Vec<(EdgeLabel, Edge)> = Vec::with_capacity(edges.len());
+            for stored in self.view_edges(edges) {
+                let stored = stored?;
+                labeled.extend(label_of(&stored).map(|label| (label, stored)));
+            }
+            // Of two edges with one record ID, `hops` keeps the first by label.
+            labeled.sort_by_key(|&(label, _)| label);
+            for (label, stored) in labeled {
+                hops.meet(&stored, label);
             }
         }
-        Ok(hops.into_values().collect())
+        self.meet_changed_in(&mut hops, id);
+        Ok(hops.met.into_values().collect())
+    }
+
+    fn view_edges(&self, edges: Vec<EdgeId>) -> impl Iterator<Item = AdapterResult<Edge>> {
+        self.sink.stored_edges(edges).into_iter().map(|edge| {
+            self.sink
+                .view_edge(edge)
+                .map_err(|error| read_back_error("reach", error.to_string()))
+        })
+    }
+
+    /// Adds the `CHANGED_IN` edges of a versioned history.
+    fn meet_changed_in(&self, hops: &mut Hops, id: &str) {
+        let history = &self.sink.history;
+        let edges = match hops.direction {
+            Direction::In => history.changed_in_to(id),
+            Direction::Out => history.changed_in_of(id),
+        };
+        for edge in edges {
+            if let GraphRecord::Edge {
+                id,
+                label,
+                source,
+                target,
+                ..
+            } = edge
+            {
+                let far = match hops.direction {
+                    Direction::In => source,
+                    Direction::Out => target,
+                };
+                hops.add(Hop {
+                    edge: id,
+                    label,
+                    far,
+                });
+            }
+        }
     }
 
     /// Picks a node and every container above it, which say who owns it.
@@ -601,20 +701,18 @@ impl Walk<'_> {
                 if !self.sink.is_known_node(&id, node)? {
                     continue;
                 }
-                let record = self.sink.read_node_record(&id, node)?;
-                if let GraphRecord::Node { evidence_links, .. } = &record {
-                    for link in evidence_links.iter().flatten() {
-                        if let Some(target) = &link.target_record_id
-                            && target.starts_with(CODE_PREFIX)
-                        {
-                            self.pick(target)?;
-                        }
+                let (links, log) = self.sink.links_and_log(&id, node)?;
+                for link in links.iter().flatten() {
+                    if let Some(target) = &link.target_record_id
+                        && target.starts_with(CODE_PREFIX)
+                    {
+                        self.pick(target)?;
                     }
                 }
-                span_code.add(&record);
+                span_code.add(log.as_ref());
             }
             for direction in [Direction::In, Direction::Out] {
-                for hop in self.hops(&id, &EdgeLabel::ALL, direction)? {
+                for hop in self.every_hop(&id, direction)? {
                     self.pick_hop(&hop)?;
                 }
             }
@@ -631,7 +729,7 @@ impl Walk<'_> {
                     continue;
                 };
                 if kind == NodeKind::SpanSignature && self.sink.is_known_node(&id, node)? {
-                    span_code.add(&self.sink.read_node_record(&id, node)?);
+                    span_code.add(self.sink.links_and_log(&id, node)?.1.as_ref());
                 }
                 self.picked.nodes.insert(id);
             }
@@ -694,7 +792,7 @@ impl Walk<'_> {
         // The frame holds every file, so an edge between a picked symbol and
         // its file counts as one inside the set.
         for id in found {
-            for hop in self.hops(&id, &EdgeLabel::ALL, Direction::Out)? {
+            for hop in self.every_hop(&id, Direction::Out)? {
                 if self.picked.nodes.contains(&hop.far) {
                     self.picked.edges.insert(hop.edge);
                 }
