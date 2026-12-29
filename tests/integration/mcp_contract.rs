@@ -338,10 +338,8 @@ fn inspect_store_success_conforms_to_published_schema() {
 #[test]
 fn browse_nodes_success_conforms_to_published_schema() {
     let records = fixture_records();
-    let mut payload = aletheia_egregore::explore::browse_nodes(
-        &records,
-        &aletheia_egregore::explore::BrowseQuery::default(),
-    );
+    let explorer = aletheia_egregore::explore::Explorer::new(records.clone());
+    let mut payload = explorer.browse(&aletheia_egregore::explore::BrowseQuery::default());
     assert_eq!(payload["ok"], Value::from(true));
     stamp_freshness_on_payload(&mut payload, &records, Path::new("."), None);
     let schema = response_schema("browse_nodes").expect("schema must exist");
@@ -351,12 +349,13 @@ fn browse_nodes_success_conforms_to_published_schema() {
 #[test]
 fn node_neighbors_success_conforms_to_published_schema() {
     let records = fixture_records();
-    let mut payload = aletheia_egregore::explore::node_neighbors(&records, "sym-1", None);
+    let explorer = aletheia_egregore::explore::Explorer::new(records.clone());
+    let mut payload = explorer.neighbors("sym-1", None);
     assert_eq!(payload["ok"], Value::from(true));
     stamp_freshness_on_payload(&mut payload, &records, Path::new("."), None);
     let schema = response_schema("node_neighbors").expect("schema must exist");
     assert_valid(&schema, &payload, "node_neighbors success");
-    let missing = aletheia_egregore::explore::node_neighbors(&records, "no-such-id", None);
+    let missing = explorer.neighbors("no-such-id", None);
     assert_valid(&error_schema(), &missing, "node_neighbors no_match");
 }
 

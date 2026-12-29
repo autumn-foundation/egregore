@@ -21,7 +21,7 @@ use crate::{
         blast_radius::{parse_range, range_anchors},
     },
     current_view::current_view,
-    explore::{self, BrowseQuery, ListedPage},
+    explore::{BrowseQuery, Explorer, ListedPage},
     ir::{GraphRecord, NodeKind},
     mcp::{self, SymbolAtSelector},
     query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, HandleScope, RepositoryIndex},
@@ -367,11 +367,12 @@ pub(super) fn browse_nodes(args: &QueryVerbArgs<'_>, state: &ServerState) -> Htt
             Ok((listed, reach))
         })?;
         check_query_budget(args.started, args.budget)?;
+        let explorer = Explorer::new(stored);
         let payload = match listed {
-            Ok(listed) => listed.answer(&stored),
+            Ok(listed) => listed.answer(&explorer),
             Err(refusal) => refusal,
         };
-        Ok(tool_answer(payload, stored))
+        Ok(tool_answer(payload, explorer.into_records()))
     })
 }
 
@@ -381,7 +382,8 @@ pub(super) fn node_neighbors(args: &QueryVerbArgs<'_>, state: &ServerState) -> H
         let id = required(args, "id")?.trim();
         let limit = count(args, "limit")?;
         over(Question::Neighbors { id }, args, state, |stored, _| {
-            tool_answer(explore::node_neighbors(&stored, id, limit), stored)
+            let explorer = Explorer::new(stored);
+            tool_answer(explorer.neighbors(id, limit), explorer.into_records())
         })
     })
 }

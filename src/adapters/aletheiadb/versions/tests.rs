@@ -84,6 +84,37 @@ impl Repo {
     pub(in crate::adapters::aletheiadb) fn scan_all(&self, name: &str) -> PathBuf {
         self.scan(name, &ScanWindow::Full, HistoryWalk::Topo)
     }
+
+    /// The history up to `back` commits before `HEAD`, as another repository
+    /// with the ID `name`, and the code at its own `HEAD`.
+    pub(in crate::adapters::aletheiadb) fn fork(
+        &self,
+        name: &str,
+        back: usize,
+    ) -> (PathBuf, Vec<GraphRecord>) {
+        self.git(&["checkout", "-q", "--detach", &format!("HEAD~{back}")], "");
+        let out = self.file(name);
+        let window = ScanWindow::Full;
+        let walk = HistoryWalk::Topo;
+        write_repository_history_jsonl(
+            self.path(),
+            Some(name),
+            &window,
+            walk,
+            false,
+            &out,
+            1 << 24,
+        )
+        .expect("the history scans");
+        let head = crate::scan_repository_with_override(self.path(), Some(name));
+        (out, head.expect("the code scans").records().to_vec())
+    }
+
+    /// The code at `HEAD`, scanned with no history.
+    pub(in crate::adapters::aletheiadb) fn scan_head(&self) -> Vec<GraphRecord> {
+        let graph = crate::scan_repository(self.path()).expect("the code scans");
+        graph.records().to_vec()
+    }
 }
 
 /// Branches from an old commit, a merge of newer code into a branch, a merge

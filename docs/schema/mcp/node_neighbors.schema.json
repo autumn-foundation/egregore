@@ -11,6 +11,14 @@
       ],
       "type": "object"
     },
+    "deleted_counts": {
+      "additionalProperties": true,
+      "required": [
+        "outgoing",
+        "incoming"
+      ],
+      "type": "object"
+    },
     "disclaimer": {
       "type": "string"
     },
@@ -146,11 +154,19 @@
           },
           "node": {
             "type": "object"
+          },
+          "status": {
+            "enum": [
+              "live",
+              "deleted"
+            ],
+            "type": "string"
           }
         },
         "required": [
           "edge_id",
           "label",
+          "status",
           "node"
         ],
         "type": "object"
@@ -208,6 +224,13 @@
             "null"
           ]
         },
+        "status": {
+          "enum": [
+            "live",
+            "deleted"
+          ],
+          "type": "string"
+        },
         "summary": {
           "type": "string"
         },
@@ -222,6 +245,7 @@
         "domain",
         "summary",
         "versions",
+        "status",
         "blast_radius"
       ],
       "type": "object"
@@ -241,11 +265,19 @@
           },
           "node": {
             "type": "object"
+          },
+          "status": {
+            "enum": [
+              "live",
+              "deleted"
+            ],
+            "type": "string"
           }
         },
         "required": [
           "edge_id",
           "label",
+          "status",
           "node"
         ],
         "type": "object"
@@ -260,6 +292,7 @@
     "outgoing",
     "incoming",
     "counts",
+    "deleted_counts",
     "labels",
     "limit",
     "disclaimer",

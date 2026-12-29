@@ -391,11 +391,13 @@ Arguments: `{ "handle"?: string, "range"?: string, "depth"?: integer,
 ### `browse_nodes` and `node_neighbors`
 
 The read side of the zerg index explorer (`src/explore.rs`). `browse_nodes`
-lists one page of the live nodes that match `text`, `kind`, `domain` and
+lists one page of the nodes that match `text`, `kind`, `domain` and
 `repo`, sorted by record ID, with `next_after` for the next page and the
 counts of each kind and domain. `node_neighbors` returns one node by `id`,
 its stored fields, and the edges in and out of it with a row for the node at
-the other end. See `docs/schema/mcp.md` §4.12 and §4.13.
+the other end. Over a history store both show the version at `HEAD`. Code and
+edges that `HEAD` no longer has stay in the answer, with `status: "deleted"`.
+See `docs/schema/mcp.md` §4.12 and §4.13.
 
 Arguments: `{ "text"?: string, "kind"?: string, "domain"?: string,
 "repo"?: string, "after"?: string, "limit"?: integer }` and `{ "id": string,

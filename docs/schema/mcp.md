@@ -608,10 +608,14 @@ is never evidence for itself. The write rules of §4.6 hold.
 
 ### 4.12 `browse_nodes`
 
-Browse the live nodes of the store, for the index explorer of zerg
-(`src/explore.rs`). The latest write of each id wins, and an id whose latest
-write is a tombstone is gone. A history store keeps several versions of one
-id; the row counts them in `versions`.
+Browse the nodes of the store, for the index explorer of zerg
+(`src/explore.rs`). Each id has one row. A history store keeps several versions
+of one id: the row shows the one at `HEAD` and counts them in `versions`.
+
+Code that `HEAD` no longer has keeps its row, so that it can be found. The row
+shows its last version, with `status: "deleted"`. `eg query symbol` says how it
+was deleted. A commit, a task or a log is never `deleted`. Code that only a
+plain scan wrote, and that a tombstone then removed, is gone.
 
 **Inputs**
 
@@ -633,19 +637,20 @@ id; the row counts them in `versions`.
 | `ok` | `true` | stable | |
 | `outcome` | `"matched"` \| `"no_match"` | stable | |
 | `query` | object | stable | The echoed filters, the resolved repository ID and the clamped `limit` |
-| `total` | integer | stable | Every match, not only the page |
+| `total` | integer | stable | Every match, not only the page; deleted code counts |
 | `nodes` | array | stable | Node rows (below), sorted by record ID |
 | `next_after` | string \| null | stable | Pass as `after` for the next page; `null` on the last page |
-| `kinds`, `domains` | object | stable | Counts among the nodes that match `text` and `repo`, before the `kind` and `domain` filters |
+| `kinds`, `domains` | object | stable | Counts among the nodes that match `text` and `repo`, before the `kind` and `domain` filters; deleted code counts |
 | `repositories` | array | stable | `{id, display}` of each repository of the store |
 | `disclaimer` | string | stable | |
 | `freshness` | object | stable | §6 |
 
 A node row is `{id, kind, domain, name, symbol_kind, path, span: {start_line,
-end_line}, repo, repo_display, summary, versions, blast_radius}`. `name`
+end_line}, repo, repo_display, summary, versions, status, blast_radius}`. `name`
 falls back to a task title. `summary` and `name` are capped at 240
-characters with a `…` marker. `blast_radius` is `true` for a `File` or a
-`Symbol`, which `blast_radius` takes as a handle. Every string is
+characters with a `…` marker. `status` is `live` or `deleted`. `blast_radius`
+is `true` for a live `File` or `Symbol`, which `blast_radius` takes as a
+handle. Every string is
 control-sanitized; a record ID is never cut.
 
 **Errors**: `unknown_repository_selector`, `ambiguous_repository_selector`,
@@ -673,16 +678,17 @@ of zerg (`src/explore.rs`).
 |---|---|---|---|
 | `ok` | `true` | stable | |
 | `node` | object | stable | The node row of §4.12 |
-| `fields` | object | provisional | The stored record; strings control-sanitized, each capped at 4000 characters with a `…` marker |
-| `outgoing`, `incoming` | array | stable | `{edge_id, label, node}`, sorted by label then the other ID; `node` is a node row, or `{id, missing: true}` when the other end is gone |
+| `fields` | object | provisional | The version that the row shows, whole; strings control-sanitized, each capped at 4000 characters with a `…` marker |
+| `outgoing`, `incoming` | array | stable | `{edge_id, label, status, node}`: live edges first, then by label and the other ID. `status` is `deleted` for an edge of the code that `HEAD` no longer has, such as a removed call. `node` is a node row, or `{id, missing: true}` when the store does not hold the other end |
 | `counts` | object | stable | `outgoing` and `incoming`: every edge, before `limit` |
+| `deleted_counts` | object | stable | `outgoing` and `incoming`: how many of `counts` are deleted edges |
 | `labels` | object | stable | `outgoing` and `incoming`: the count of each label |
 | `limit` | integer | stable | The clamped limit |
 | `disclaimer` | string | stable | |
 | `freshness` | object | stable | §6 |
 
-**Errors**: `missing_argument` (no `id`), `no_match` (no live node has the
-ID), plus the daemon codes.
+**Errors**: `missing_argument` (no `id`), `no_match` (the store holds no node
+with the ID), plus the daemon codes.
 
 ---
 

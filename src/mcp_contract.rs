@@ -972,12 +972,17 @@ fn failure_history_schema() -> Value {
     merge_objects(schema, body)
 }
 
+/// Whether `HEAD` still has a node or an edge.
+fn status_schema() -> Value {
+    json!({ "type": "string", "enum": ["live", "deleted"] })
+}
+
 /// One node row of `browse_nodes` and `node_neighbors`.
 fn explore_row_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": true,
-        "required": ["id", "kind", "domain", "summary", "versions", "blast_radius"],
+        "required": ["id", "kind", "domain", "summary", "versions", "status", "blast_radius"],
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string" },
@@ -988,6 +993,7 @@ fn explore_row_schema() -> Value {
             "repo_display": { "type": ["string", "null"] },
             "summary": { "type": "string" },
             "versions": { "type": "integer", "minimum": 1 },
+            "status": status_schema(),
             "blast_radius": { "type": "boolean" }
         }
     })
@@ -996,7 +1002,7 @@ fn explore_row_schema() -> Value {
 fn browse_nodes_schema() -> Value {
     let schema = schema_head(
         "browse_nodes",
-        "One page of the live nodes of the store that match a text, kind, domain and repository, with facet counts (the zerg index explorer).",
+        "One page of the nodes of the store that match a text, kind, domain and repository, with facet counts (the zerg index explorer).",
     );
     let counts = json!({ "type": "object", "additionalProperties": { "type": "integer" } });
     let body = json!({
@@ -1087,10 +1093,11 @@ fn node_neighbors_schema() -> Value {
         "items": {
             "type": "object",
             "additionalProperties": true,
-            "required": ["edge_id", "label", "node"],
+            "required": ["edge_id", "label", "status", "node"],
             "properties": {
                 "edge_id": { "type": "string" },
                 "label": { "type": "string" },
+                "status": status_schema(),
                 "node": { "type": "object" }
             }
         }
@@ -1104,8 +1111,8 @@ fn node_neighbors_schema() -> Value {
         "type": "object",
         "additionalProperties": true,
         "required": [
-            "ok", "node", "fields", "outgoing", "incoming", "counts", "labels",
-            "limit", "disclaimer", "freshness"
+            "ok", "node", "fields", "outgoing", "incoming", "counts",
+            "deleted_counts", "labels", "limit", "disclaimer", "freshness"
         ],
         "properties": {
             "ok": { "const": true },
@@ -1114,6 +1121,7 @@ fn node_neighbors_schema() -> Value {
             "outgoing": edges,
             "incoming": edges,
             "counts": pair,
+            "deleted_counts": pair,
             "labels": pair,
             "limit": { "type": "integer", "minimum": 1 },
             "disclaimer": { "type": "string" },
