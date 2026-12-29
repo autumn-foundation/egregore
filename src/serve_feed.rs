@@ -31,6 +31,10 @@
 //! the time limit is killed, and the run fails with a stable code in
 //! `/feed/status` instead of taking the host down with it.
 //!
+//! With `eg serve --engine` a run writes each commit to the store of this
+//! process instead ([`feed_engine`]). It has no steps, no output files and no
+//! child but Git.
+//!
 //! The git credential rides in the request and reaches git through its
 //! environment only (`GIT_CONFIG_*`), so it is never on a command line, in a
 //! file, or in the status answer.
@@ -52,6 +56,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::service::{Engine, versions};
+use crate::github::import::ImportOptions;
+use crate::github::state::State;
 use crate::records_cache::RecordsCache;
 use crate::sprite_task::{self, Keeper};
 
@@ -473,6 +480,9 @@ pub struct FeedConfig {
     /// The records the read tools keep between calls. A feed frees them:
     /// they are gigabytes on a large store, and its write replaces them.
     pub records: Arc<RecordsCache>,
+    /// The store, when this process has it open. The feeds then write to it
+    /// and neither start an `eg` child nor call a daemon.
+    pub engine: Option<Arc<Engine>>,
 }
 
 /// The feed runs of one `eg serve`.
@@ -1169,6 +1179,15 @@ fn run_code_feed(
             max_commits,
             total_commits,
         });
+    if let Some(engine) = &config.engine {
+        let history = EngineHistory {
+            head,
+            total_commits,
+            window,
+            started,
+        };
+        return feed_engine(engine, config, request, &paths.clone, history);
+    }
     if let Some(bounded) = window {
         let sent = feed_window(config, request, slug, &paths, &head, bounded.max_commits)?;
         return Ok(FeedOutcome {
@@ -1208,6 +1227,94 @@ fn run_code_feed(
         sent,
         window: None,
         progress,
+    })
+}
+
+/// The history that a run gives to a store of this process.
+struct EngineHistory {
+    head: String,
+    total_commits: u64,
+    window: Option<HistoryWindowStatus>,
+    started: Instant,
+}
+
+/// Writes the new commits of `clone` to the store of this process.
+///
+/// It stops after a commit when the budget of the run ends, and the next run
+/// goes on from there. A run that stops for memory fails, so that somebody
+/// hears of it, and keeps its commits too.
+fn feed_engine(
+    engine: &Engine,
+    config: &FeedConfig,
+    request: &CodeFeedRequest,
+    clone: &Path,
+    history: EngineHistory,
+) -> Result<FeedOutcome, FeedFailure> {
+    let limits = &config.limits;
+    let most_commits = limits
+        .max_steps
+        .map(|steps| u64::from(steps) * u64::from(limits.step_commits.max(1)));
+    let newest = history
+        .window
+        .map(|window| usize::try_from(window.max_commits).unwrap_or(usize::MAX));
+    let mut written = 0;
+    let mut starved = None;
+    let replayed = engine
+        .code(clone, &request.repo, newest, |_| {
+            written += 1;
+            starved = engine_memory(limits);
+            starved.is_none()
+                && history.started.elapsed() < limits.timeout
+                && most_commits.is_none_or(|most| written < most)
+        })
+        .map_err(|error| FeedFailure::from(error.to_string()))?;
+    if let Some(failure) = starved {
+        return Err(failure);
+    }
+    let left = u64::try_from(replayed.left).unwrap_or(u64::MAX);
+    // The commits of a run are those of the first-parent chain, so the last
+    // one that it wrote is that many parents back.
+    let head = if left == 0 {
+        history.head
+    } else {
+        let last = format!("HEAD~{left}");
+        let sha = run(
+            git(request)
+                .arg("-C")
+                .arg(clone)
+                .args(["rev-parse", "--verify", &last]),
+            "git rev-parse",
+        )?;
+        sha.trim().to_owned()
+    };
+    Ok(FeedOutcome {
+        head,
+        sent: versions(&replayed.receipt),
+        window: history.window,
+        progress: (left > 0).then(|| HistoryProgress {
+            replayed_commits: history.total_commits.saturating_sub(left),
+            total_commits: history.total_commits,
+        }),
+    })
+}
+
+/// The failure of a run in this process that has too little memory to go on.
+fn engine_memory(limits: &FeedLimits) -> Option<FeedFailure> {
+    const MIB: u64 = 1024 * 1024;
+    let used = resident_bytes(std::process::id())?;
+    let message = if used > limits.max_rss_bytes {
+        format!(
+            "eg serve holds {} MiB, over its limit of {} MiB",
+            used / MIB,
+            limits.max_rss_bytes / MIB
+        )
+    } else {
+        let left = starved_host(used, available_bytes())?;
+        format!("the host has {} MiB of memory left", left / MIB)
+    };
+    Some(FeedFailure {
+        code: FEED_MEMORY_EXCEEDED,
+        message: format!("{message}; the next run goes on after the last commit"),
     })
 }
 
@@ -1615,7 +1722,10 @@ fn run_github_feed(
     if state.exists() {
         std::fs::copy(&state, &staged).map_err(|error| format!("state copy: {error}"))?;
     }
-    let result = import_and_send(config, request, (&out, &staged), slug, run_id);
+    let result = config.engine.as_ref().map_or_else(
+        || import_and_send(config, request, (&out, &staged), slug, run_id),
+        |engine| import_to_engine(engine, request, &staged),
+    );
     let _ = std::fs::remove_file(&out);
     match result {
         Ok(sent) => {
@@ -1629,6 +1739,34 @@ fn run_github_feed(
             Err(error)
         }
     }
+}
+
+/// Imports one repository into the store of this process, with the state file
+/// `state`. Answers how many versions are new.
+fn import_to_engine(
+    engine: &Engine,
+    request: &GithubFeedRequest,
+    state: &Path,
+) -> Result<usize, String> {
+    let before = State::load_or_fresh(state, &request.repo, &request.api_base);
+    let options = ImportOptions {
+        source_repo: &request.repo,
+        api_base: request.api_base.clone(),
+        // The token stays in this process. The environment of a process can
+        // be read by others of the same user.
+        token: Some(&request.token),
+        token_file: None,
+        code_graph: None,
+        transaction_time: None,
+        no_backoff: false,
+    };
+    let (done, after) = engine
+        .github(&options, before)
+        .map_err(|error| error.to_string())?;
+    after
+        .save(state)
+        .map_err(|error| format!("state: {error}"))?;
+    Ok(versions(&done.receipt))
 }
 
 /// Imports one repository into `out` with the state file `state`, and
@@ -1696,6 +1834,7 @@ mod tests {
             eg: PathBuf::from("eg"),
             limits: FeedLimits::default(),
             records: Arc::new(RecordsCache::new()),
+            engine: None,
         };
         let feeds = Arc::new(Feeds::with_keeper(config, keeper.clone()));
         let (finish, wait) = std::sync::mpsc::channel::<()>();

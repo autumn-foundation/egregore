@@ -507,6 +507,7 @@ fn github_gives_tasks_and_reviews() {
     let options = ImportOptions {
         source_repo: "acme/app",
         api_base: base.clone(),
+        token: None,
         token_file: None,
         code_graph: None,
         transaction_time: Some("2026-02-01T00:00:00Z".to_owned()),

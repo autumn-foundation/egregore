@@ -1,9 +1,9 @@
 # The new store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/store`. **Nothing in `eg` uses it yet.** [The
+in `src/engine/store`. `eg serve --engine` uses it, and no other command yet. [The
 extractor](extractor.md) writes code to it, the feeds write
-[reports](reports.md), and [the tools](tools.md) read both. Until step 5, `--data-dir` means a store
+[reports](reports.md), and [the tools](tools.md) read both. Everywhere else `--data-dir` means a store
 of the old layout ([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds

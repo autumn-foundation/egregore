@@ -2,7 +2,7 @@
 
 Step 2 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
 in `src/engine/extract`. It reads the code of a repository into
-[the new store](store.md). **Nothing in `eg` uses it yet.**
+[the new store](store.md). `eg serve --engine` feeds a store with it.
 
 The parsers and the rules that resolve calls are those of `eg scan`. The
 extractor drops the records of a file before it reads the next one, and keeps

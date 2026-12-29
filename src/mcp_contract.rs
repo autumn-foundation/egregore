@@ -46,7 +46,7 @@ pub const MCP_CONTRACT_VERSION: u32 = 1;
 /// Tool names covered by the frozen contract, in `tool_router` registration
 /// order. Any new MCP tool (e.g. #181, #182) must extend this
 /// list and register its schema here before it ships.
-pub const MCP_CONTRACT_TOOLS: [&str; 14] = [
+pub const MCP_CONTRACT_TOOLS: [&str; 15] = [
     "inspect_store",
     "symbol_context",
     "task_evidence",
@@ -59,6 +59,7 @@ pub const MCP_CONTRACT_TOOLS: [&str; 14] = [
     "browse_nodes",
     "node_neighbors",
     "hot_paths",
+    "query",
     "record_failure",
     "record_decision",
 ];
@@ -90,6 +91,7 @@ pub fn response_schema(tool_name: &str) -> Option<Value> {
         "browse_nodes" => Some(browse_nodes_schema()),
         "node_neighbors" => Some(node_neighbors_schema()),
         "hot_paths" => Some(hot_paths_schema()),
+        "query" => Some(query_schema()),
         "record_failure" => Some(agent_write_schema(
             "record_failure",
             "Live-authored agent failure recorded into the agent_memory domain (ADR 0008).",
@@ -1081,6 +1083,40 @@ fn hot_paths_schema() -> Value {
         }
     });
     merge_objects(schema, body)
+}
+
+/// `query` has two answers: a page of rows, or what one can ask about.
+fn query_schema() -> Value {
+    let mut schema = schema_head(
+        "query",
+        "The rows of a question that an agent wrote, or the labels of the store when the call names none (eg serve --engine).",
+    );
+    schema["oneOf"] = json!([
+        {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["ok", "rows", "cursor", "store_changed", "disclaimer"],
+            "properties": {
+                "ok": { "const": true },
+                "rows": { "type": "array", "items": { "type": "object" } },
+                "cursor": { "type": ["string", "null"] },
+                "store_changed": { "type": "boolean" },
+                "disclaimer": { "type": "string" }
+            }
+        },
+        {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["ok", "nodes", "links", "notes"],
+            "properties": {
+                "ok": { "const": true },
+                "nodes": { "type": "object" },
+                "links": { "type": "object" },
+                "notes": { "type": "array", "items": { "type": "string" } }
+            }
+        }
+    ]);
+    schema
 }
 
 fn node_neighbors_schema() -> Value {

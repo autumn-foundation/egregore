@@ -830,7 +830,36 @@ mod the_explorer {
         });
         assert_eq!(plain["nodes"], scoped["nodes"]);
         assert_eq!(plain["total"], scoped["total"]);
-        assert!(!names(&plain["nodes"]).contains(&"lonely"));
+        assert!(names(&plain["nodes"]).contains(&"lonely"));
+    }
+
+    #[test]
+    fn deleted_code_is_found_and_marked() {
+        let demo = Demo::new();
+        let lonely = BrowseQuery {
+            text: Some("lonely"),
+            kind: Some("Symbol"),
+            ..BrowseQuery::default()
+        };
+        let before = demo.browse(&lonely)["nodes"][0].clone();
+        assert_eq!(before["status"], "live");
+        demo.put("src/lib.rs", &LIB.replace("pub fn lonely() {}\n", ""));
+        demo.scan("demo", 20);
+        let answer = demo.browse(&lonely);
+        assert_eq!(answer["total"], 1);
+        let row = &answer["nodes"][0];
+        assert_eq!(row["status"], "deleted");
+        assert_eq!(row["blast_radius"], false);
+        for field in ["id", "path", "repo", "span", "name"] {
+            assert_eq!(row[field], before[field], "{field}");
+        }
+        let id = row["id"].as_str().unwrap();
+        let answer = node_neighbors(&demo.store, id, None).unwrap();
+        assert_eq!(answer["node"], *row);
+        assert_eq!(answer["labels"]["incoming"]["CONTAINS"], 1);
+        assert_eq!(answer["deleted_counts"], answer["counts"]);
+        assert_eq!(answer["incoming"][0]["status"], "deleted");
+        assert_eq!(answer["incoming"][0]["node"]["status"], "live");
     }
 
     #[test]

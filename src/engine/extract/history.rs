@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::engine::store::{Found, NodeLabel, NodeRef, Properties, ValidTime, Value};
+use crate::engine::store::{Found, NodeLabel, NodeRef, Properties, Receipt, ValidTime, Value};
 use crate::extract::language_of;
 use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts};
 use crate::redaction::redact_secret_spans;
@@ -28,6 +28,8 @@ pub struct Replayed {
     pub left: usize,
     /// What the last write did.
     pub last: Option<Report>,
+    /// What all of the writes did together.
+    pub receipt: Receipt,
 }
 
 /// A commit to write, next to the code.
@@ -101,6 +103,7 @@ impl Extractor<'_> {
                 Some(self.write_tree_of(root, head)?)
             };
             return Ok(Replayed {
+                receipt: last.map(|last| last.receipt).unwrap_or_default(),
                 last,
                 ..Replayed::default()
             });
@@ -127,6 +130,8 @@ impl Extractor<'_> {
             before = files;
             replayed.written += 1;
             replayed.left -= 1;
+            replayed.receipt.nodes.add(report.receipt.nodes);
+            replayed.receipt.edges.add(report.receipt.edges);
             replayed.last = Some(report);
             if replayed.left > 0 && !go_on(replayed.left) {
                 break;

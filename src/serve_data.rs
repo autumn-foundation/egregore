@@ -33,6 +33,8 @@
 use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
 
 use crate::daemon::{DaemonBusy, DaemonClient, DaemonWritePending, FeedDomain};
+use crate::engine::extract::feeds::{self, FeedError};
+use crate::engine::service::Engine;
 use crate::ir::GraphRecord;
 
 use crate::feed_formats::{self, FeedLineError};
@@ -161,6 +163,9 @@ impl DataFeeds {
         let Ok(_guard) = self.running.try_lock() else {
             return Err(DataError::Busy);
         };
+        if let Some(engine) = &self.config.engine {
+            return write_to_engine(engine, feed, query, body);
+        }
         let jsonl = match feed {
             DataFeed::Runs => feed_formats::import_littleguy_runs(body)
                 .map_err(DataError::Invalid)?
@@ -267,6 +272,39 @@ impl DataFeeds {
             .map_err(|error| failed(&format!("repository record: {error}")))?;
         Ok(format!("{line}\n{jsonl}"))
     }
+}
+
+/// Writes one batch to the store of this process, and answers how many
+/// versions of nodes and links are new.
+fn write_to_engine(
+    engine: &Engine,
+    feed: DataFeed,
+    query: &str,
+    body: &str,
+) -> Result<usize, DataError> {
+    let written = match feed {
+        DataFeed::Runs => engine.feed(|store| feeds::runs(store, body)),
+        DataFeed::Board => engine.feed(|store| feeds::board(store, body)),
+        DataFeed::Project => engine.feed(|store| feeds::project(store, body)),
+        DataFeed::Logs => {
+            let agent = query_agent(query)?;
+            engine.feed(|store| feeds::logs(store, &agent, body))
+        }
+        DataFeed::Spans => {
+            let repo = query_repo(query)?;
+            engine.feed(|store| feeds::spans(store, repo.as_deref(), body))
+        }
+    };
+    written.map_err(|error| match error {
+        FeedError::Line(line) => DataError::Invalid(line),
+        FeedError::Agent => DataError::BadRequest("invalid_agent"),
+        FeedError::Repo => DataError::BadRequest("invalid_repo"),
+        FeedError::Log => DataError::BadRequest("invalid_log"),
+        FeedError::Header => DataError::BadRequest("invalid_project"),
+        error @ (FeedError::Github(_) | FeedError::Write(_) | FeedError::File(_)) => {
+            failed(&error.to_string())
+        }
+    })
 }
 
 /// Sends the records of a JSONL batch to the daemon that owns `data_dir`,

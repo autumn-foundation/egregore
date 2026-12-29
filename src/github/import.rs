@@ -34,6 +34,10 @@ pub struct ImportOptions<'a> {
     pub source_repo: &'a str,
     /// API base URL (override for tests; defaults to `api.github.com`).
     pub api_base: String,
+    /// The token to use. Without one, the import looks for a token of the
+    /// host. A caller that names the API base must give it, or that token goes
+    /// to an address that the host did not choose.
+    pub token: Option<&'a str>,
     /// Optional `--token-file` path.
     pub token_file: Option<&'a Path>,
     /// Optional seeded code-graph JSONL for `TOUCHES_FILE` resolution.
@@ -81,7 +85,10 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
         .clone()
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
 
-    let token = auth::resolve_token(opts.token_file);
+    let token = opts
+        .token
+        .map(str::to_owned)
+        .or_else(|| auth::resolve_token(opts.token_file));
     let client = {
         let c = Client::new(opts.api_base.clone(), token);
         if opts.no_backoff {

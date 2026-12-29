@@ -292,12 +292,27 @@ macro_rules! of_each_label {
             }
         }
 
-        /// Every live node of a label, one at a time.
+        /// How many nodes a label has, deleted ones too.
+        #[must_use]
+        pub const fn count_all(label: NodeLabel) -> Question {
+            let text = match label {
+                $(NodeLabel::$label => concat!(
+                    "MATCH (n:", stringify!($label), ") RETURN count(n)",
+                ),)+
+            };
+            Question {
+                text,
+                parameters: &[],
+                reads: Reads::WholeCode("the answer counts them all"),
+            }
+        }
+
+        /// Every node of a label, deleted ones too, one at a time.
         #[must_use]
         pub const fn every(label: NodeLabel) -> Question {
             let text = match label {
                 $(NodeLabel::$label => concat!(
-                    "MATCH (n:", stringify!($label), ") WHERE n.live = true RETURN n",
+                    "MATCH (n:", stringify!($label), ") RETURN n",
                 ),)+
             };
             Question {
@@ -365,7 +380,13 @@ pub fn all() -> Vec<Question> {
     ];
     all.extend(ATTEMPTS_OF);
     for label in NodeLabel::ALL {
-        all.extend([page(label), any(label), count(label), every(label)]);
+        all.extend([
+            page(label),
+            any(label),
+            count(label),
+            count_all(label),
+            every(label),
+        ]);
     }
     all
 }

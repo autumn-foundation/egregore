@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::engine::store::pack::Span;
 use crate::engine::store::question::Cell;
 use crate::engine::store::read::{Entry, Way};
-use crate::engine::store::{EdgeLabel, NodeLabel, Store, Value as Stored};
+use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime, Value as Stored};
 use crate::explore::{
     BROWSE_DEFAULT_LIMIT, BROWSE_MAX_LIMIT, BrowseQuery, DISCLAIMER, FIELD_MAX_CHARS,
     NEIGHBORS_DEFAULT_LIMIT, NEIGHBORS_MAX_LIMIT, ROW_SUMMARY_MAX_CHARS,
@@ -16,7 +16,7 @@ use crate::engine::tools::error::ToolError;
 use crate::engine::tools::handle;
 use crate::engine::tools::questions;
 use crate::engine::tools::row::{self, clean, cut};
-use crate::engine::tools::view::{View, by_id, id_of, repo_name};
+use crate::engine::tools::view::{View, by_id, id_of, inside, repo_name};
 
 /// Labels as their IDs sort.
 fn labels() -> Vec<NodeLabel> {
@@ -52,6 +52,12 @@ pub const fn domain(label: NodeLabel) -> &'static str {
     }
 }
 
+/// Whether an answer shows a node. Deleted code stays, so that a person can
+/// find it. Another node that is deleted was taken back.
+fn shows(entry: &Entry) -> bool {
+    entry.live || domain(entry.label) == "codegraph"
+}
+
 /// The matches of a question, as the nodes go by.
 struct Listing {
     limit: usize,
@@ -85,8 +91,8 @@ impl Listing {
     }
 }
 
-/// Answers `browse_nodes`: the live nodes that match, a page at a time, with
-/// the count of each kind and domain.
+/// Answers `browse_nodes`: the nodes that match, a page at a time, with the
+/// count of each kind and domain. Deleted code is there with its last content.
 ///
 /// # Errors
 ///
@@ -120,7 +126,12 @@ pub fn browse_nodes(store: &Store, query: &BrowseQuery<'_>) -> Result<Value, Too
         .filter(|text| !text.is_empty());
     if needle.is_none() && scope.is_none() {
         for label in labels() {
-            let count = store.count(questions::count(label).text, &[])?;
+            let question = if domain(label) == "codegraph" {
+                questions::count_all(label)
+            } else {
+                questions::count(label)
+            };
+            let count = store.count(question.text, &[])?;
             listing.counts.insert(label, count);
             if wanted(label) {
                 pages(store, label, &mut listing)?;
@@ -130,10 +141,14 @@ pub fn browse_nodes(store: &Store, query: &BrowseQuery<'_>) -> Result<Value, Too
         for label in labels() {
             let mut failed = None;
             store.visit(questions::every(label).text, &[], |entry| {
-                let matches = needle.as_deref().is_none_or(|text| has(&entry, text));
+                let matches =
+                    shows(&entry) && needle.as_deref().is_none_or(|text| has(&entry, text));
                 let inside = || match scope {
                     None => Ok(true),
-                    Some(repo) => Ok(view.owner(&entry)?.map(Entry::key) == Some(repo.key())),
+                    Some(repo) => {
+                        let owner = view.owner_at(&entry, last_time(&entry))?;
+                        Ok(owner.map(Entry::key) == Some(repo.key()))
+                    }
                 };
                 match matches.then(inside) {
                     Some(Ok(true)) => {
@@ -168,7 +183,7 @@ fn pages(store: &Store, label: NodeLabel, listing: &mut Listing) -> Result<(), T
             return Ok(());
         };
         last.key().clone_into(&mut from);
-        for entry in found.into_iter().filter(|entry| entry.live) {
+        for entry in found.into_iter().filter(shows) {
             listing.keep(entry);
         }
     }
@@ -260,11 +275,18 @@ fn has(entry: &Entry, text: &str) -> bool {
 
 fn node_row(view: &View<'_>, entry: &Entry) -> Result<Value, ToolError> {
     let stored = &entry.stored;
-    let repo = view.owner(entry)?;
+    let last = last_time(entry);
+    let repo = view.owner_at(entry, last)?;
     let about = ["signature", "text", "summary", "doc"];
     let about = about.into_iter().find_map(|name| stored.text(name));
     let short = |text: &str| cut(text, ROW_SUMMARY_MAX_CHARS);
-    let path = view.path(entry)?;
+    let path = stored
+        .text("path")
+        .map(|path| repo.and_then(|repo| inside(repo, path)).unwrap_or(path));
+    let span = match last {
+        Some(last) if entry.label == NodeLabel::Symbol => view.span_at(entry, last, None)?,
+        _ => view.span(entry)?,
+    };
     // The name of a file is its path.
     let name = title(entry).or_else(|| path.filter(|_| entry.label == NodeLabel::File));
     Ok(json!({
@@ -274,17 +296,28 @@ fn node_row(view: &View<'_>, entry: &Entry) -> Result<Value, ToolError> {
         "name": name.map(short),
         "symbol_kind": (entry.label == NodeLabel::Symbol).then(|| stored.text("kind").map(clean)).flatten(),
         "path": path.map(clean),
-        "span": view.span(entry)?.as_ref().map(row::lines),
+        "span": span.as_ref().map(row::lines),
         "repo": repo.map(id_of),
         "repo_display": repo.map(|repo| clean(repo_name(repo))),
         "summary": about.map(short).unwrap_or_default(),
         "versions": view.store.versions(entry.id())?,
-        "blast_radius": matches!(entry.label, NodeLabel::File | NodeLabel::Symbol),
+        "status": status(entry),
+        "blast_radius": entry.live && matches!(entry.label, NodeLabel::File | NodeLabel::Symbol),
     }))
 }
 
-/// Answers `node_neighbors`: one live node, its content, and its links both
-/// ways, at most `limit` of each.
+const fn status(entry: &Entry) -> &'static str {
+    if entry.live { "live" } else { "deleted" }
+}
+
+/// The last moment of a deleted node. Its links and its place ended with it, so
+/// they are read as they were then. `None` for a live one.
+fn last_time(entry: &Entry) -> Option<ValidTime> {
+    (!entry.live).then(|| ValidTime::from_micros(entry.since.micros() - 1))
+}
+
+/// Answers `node_neighbors`: one node, its content, and its links both ways, at
+/// most `limit` of each. Deleted code has the links that it had at its end.
 ///
 /// # Errors
 ///
@@ -297,7 +330,7 @@ pub fn node_neighbors(store: &Store, id: &str, limit: Option<u64>) -> Result<Val
         return Ok(row::error("missing_argument", Some(message), about));
     }
     let view = View::new(store)?;
-    let Some(entry) = by_id(store, id)?.filter(|entry| entry.live) else {
+    let Some(entry) = by_id(store, id)?.filter(shows) else {
         return Ok(row::error("no_match", None, json!({ "id": clean(id) })));
     };
     let limit = limit.map_or(NEIGHBORS_DEFAULT_LIMIT, |limit| {
@@ -307,7 +340,10 @@ pub fn node_neighbors(store: &Store, id: &str, limit: Option<u64>) -> Result<Val
     });
     let outgoing = links(&view, &entry, Way::Out, limit)?;
     let incoming = links(&view, &entry, Way::In, limit)?;
-    let place = view.span(&entry)?;
+    let place = match last_time(&entry) {
+        Some(last) if entry.label == NodeLabel::Symbol => view.span_at(&entry, last, None)?,
+        _ => view.span(&entry)?,
+    };
     let fields: Map<String, Value> = entry
         .stored
         .properties()
@@ -325,6 +361,11 @@ pub fn node_neighbors(store: &Store, id: &str, limit: Option<u64>) -> Result<Val
         "outgoing": outgoing.rows,
         "incoming": incoming.rows,
         "counts": { "outgoing": outgoing.total, "incoming": incoming.total },
+        // The store has a node with its links of one time, so all have its status.
+        "deleted_counts": {
+            "outgoing": if entry.live { 0 } else { outgoing.total },
+            "incoming": if entry.live { 0 } else { incoming.total },
+        },
         "labels": { "outgoing": outgoing.labels, "incoming": incoming.labels },
         "limit": limit,
         "disclaimer": DISCLAIMER,
@@ -350,7 +391,10 @@ fn links(view: &View<'_>, entry: &Entry, way: Way, limit: usize) -> Result<Links
         labels: BTreeMap::new(),
     };
     for label in labels {
-        let arrows = view.store.arrows(entry.id(), way, label)?;
+        let arrows = match last_time(entry) {
+            Some(last) => view.store.arrows_at(entry.id(), way, label, last)?,
+            None => view.store.arrows(entry.id(), way, label)?,
+        };
         if arrows.is_empty() {
             continue;
         }
@@ -373,6 +417,7 @@ fn links(view: &View<'_>, entry: &Entry, way: Way, limit: usize) -> Result<Links
             links.rows.push(json!({
                 "edge_id": row::link_id(source, label, target),
                 "label": label.name(),
+                "status": status(entry),
                 "node": node_row(view, &other)?,
             }));
         }

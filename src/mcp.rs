@@ -70,8 +70,8 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolRequestParams, CallToolResult, Extensions, Implementation, ServerCapabilities,
-        ServerInfo,
+        CallToolRequestParams, CallToolResult, Extensions, Implementation, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerInfo,
     },
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -81,6 +81,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+use crate::engine::service::Engine;
+use crate::engine::tools::{self, Asked, AtQuestion, Evidence, RadiusQuestion, RangeQuestion};
 pub use crate::evidence_answers::{
     HotPathsArgs, domain_category, tool_failure_history_from_records, tool_hot_paths_from_records,
     tool_symbol_context_from_records, tool_symbol_context_from_records_with_candidate,
@@ -418,6 +420,23 @@ pub struct RecordDecisionArgs {
     pub data_dir: Option<String>,
 }
 
+/// Parameters for the `query` tool of `eg serve --engine`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct QueryArgs {
+    /// The query. Without it and `cursor`, the answer lists the labels, their
+    /// properties, the links and an example.
+    pub text: Option<String>,
+    /// `cypher` (default) or `aql`.
+    pub language: Option<String>,
+    /// Values for the `$name` parameters of a Cypher query: texts, whole
+    /// numbers, and yes or no.
+    pub parameters: Option<serde_json::Map<String, Value>>,
+    /// The `cursor` of the page before.
+    pub cursor: Option<String>,
+    /// Rows of a page: 100, at most 1,000.
+    pub limit: Option<u64>,
+}
+
 // ── MCP server ────────────────────────────────────────────────────────────────
 
 /// MCP server that exposes the Egregore evidence-query and semantic-search
@@ -441,6 +460,9 @@ pub struct EgregoreMcpServer {
     records: Arc<RecordsCache>,
     /// Drops `records` once no call has run for a while.
     idle: Option<Arc<IdleRecords>>,
+    /// The store, when this process has it open. Every tool then asks it, and
+    /// no daemon is called.
+    engine: Option<Arc<Engine>>,
 }
 
 /// How many tool calls run at once in one server.
@@ -651,6 +673,20 @@ impl EgregoreMcpServer {
         self
     }
 
+    /// The tools that this server can answer.
+    fn tools(&self) -> Vec<rmcp::model::Tool> {
+        let mut tools = Self::tool_router().list_all();
+        tools.retain(|tool| tool.name != "query" || self.engine.is_some());
+        tools
+    }
+
+    /// Answers every tool from `engine`, when there is one.
+    #[must_use]
+    pub(crate) fn with_engine(mut self, engine: Option<Arc<Engine>>) -> Self {
+        self.engine = engine;
+        self
+    }
+
     /// Drops the kept records once no tool call has run for [`KEEP_IDLE`].
     /// Call it last: it watches the records that the server holds now.
     #[must_use]
@@ -776,6 +812,35 @@ fn stamp_mcp_producer(outcome: &mut crate::evidence::EvidenceWriteOutcome, obser
             | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone().into()),
         }
     }
+}
+
+/// An argument, or nothing. The tool then says which one is missing.
+fn said(text: Option<&String>) -> &str {
+    text.map(String::as_str).unwrap_or_default()
+}
+
+/// The author of a claim, from the arguments that the three writers share.
+macro_rules! engine_author {
+    ($args:expr) => {
+        tools::Author {
+            agent: said($args.agent_id.as_ref()),
+            kind: said($args.agent_kind.as_ref()),
+            session: said($args.session_id.as_ref()),
+            observed_at: said($args.observed_at.as_ref()),
+            source: said($args.source_handle.as_ref()),
+        }
+    };
+}
+
+fn engine_evidence(targets: Option<&[RecordObservationEvidenceTarget]>) -> Vec<Evidence<'_>> {
+    let targets = targets.unwrap_or_default().iter();
+    targets
+        .map(|target| Evidence {
+            id: said(target.target_record_id.as_ref()),
+            domain: said(target.target_domain.as_ref()),
+            commit: target.as_of_commit.as_deref(),
+        })
+        .collect()
 }
 
 fn required_arg(field: &str, value: Option<&str>) -> Result<String, ProvenanceError> {
@@ -951,6 +1016,7 @@ impl EgregoreMcpServer {
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
             records: Arc::new(RecordsCache::new()),
             idle: None,
+            engine: None,
         }
     }
 
@@ -966,6 +1032,7 @@ impl EgregoreMcpServer {
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
             records: Arc::new(RecordsCache::new()),
             idle: None,
+            engine: None,
         }
     }
 
@@ -979,6 +1046,10 @@ impl EgregoreMcpServer {
             trust in the cited handles. Requires a running local daemon.")]
     #[must_use]
     pub fn inspect_store(&self, Parameters(args): Parameters<InspectStoreArgs>) -> String {
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, tools::inspect_store);
+        }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         Self::answer_or(&data_dir, &repo_path, "inspect_store", &json!({}), || {
@@ -1023,6 +1094,12 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("symbol_name");
             return serde_json::to_string(&err).unwrap_or_default();
         }
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, |store| {
+                tools::symbol_context(store, &args.symbol_name, args.candidate.as_deref())
+            });
+        }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let (name, candidate) = (args.symbol_name.as_str(), args.candidate.as_deref());
@@ -1049,6 +1126,12 @@ impl EgregoreMcpServer {
             working-tree state) so agents can gate trust in the cited handles.")]
     #[must_use]
     pub fn task_evidence(&self, Parameters(args): Parameters<TaskEvidenceArgs>) -> String {
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, |store| {
+                tools::task_evidence(store, &args.id_or_handle)
+            });
+        }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let params = json!({ "handle": args.id_or_handle });
@@ -1068,6 +1151,11 @@ impl EgregoreMcpServer {
             daemon.")]
     #[must_use]
     pub fn store_freshness(&self, Parameters(args): Parameters<StoreFreshnessArgs>) -> String {
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            // The verdict that every answer carries is the whole answer.
+            return engine.answer(&repo_path, |_| Ok(json!({ "ok": true })));
+        }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         self.answer(
@@ -1119,6 +1207,12 @@ impl EgregoreMcpServer {
         if args.handle.is_empty() {
             let err = missing_argument_error("handle");
             return serde_json::to_string(&err).unwrap_or_default();
+        }
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, |store| {
+                tools::failure_history(store, &args.handle)
+            });
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
@@ -1187,6 +1281,18 @@ impl EgregoreMcpServer {
             }
             Ok(None) => {}
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
+        }
+        if let Some(engine) = &self.engine {
+            let evidence = engine_evidence(args.evidence.as_deref());
+            return engine.record(|store| {
+                let claim = tools::Observation {
+                    author: engine_author!(args),
+                    text: said(args.text.as_ref()),
+                    confidence: args.confidence,
+                    evidence: &evidence,
+                };
+                tools::record_observation(store, &claim)
+            });
         }
         let req = match record_observation_request_from_args(&args) {
             Ok(req) => req,
@@ -1272,6 +1378,24 @@ impl EgregoreMcpServer {
         if trimmed.is_empty() {
             let err = missing_argument_error("query");
             return serde_json::to_string(&err).unwrap_or_default();
+        }
+        if let Some(engine) = &self.engine {
+            let given = |text: Option<&String>| text.is_some_and(|text| !text.trim().is_empty());
+            if given(args.tx_as_of.as_ref()) {
+                // The vectors are those of the code of now.
+                return json!({
+                    "ok": false,
+                    "error": {
+                        "code": "unsupported_combination",
+                        "message": "search_code answers about the code of now; \
+                                    ask symbol_at with tx_as_of for one symbol",
+                    },
+                })
+                .to_string();
+            }
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            let repo = args.repo.as_deref().filter(|repo| !repo.trim().is_empty());
+            return engine.search_code(&repo_path, trimmed, args.limit, repo);
         }
         // A malformed instant fails before any daemon or model I/O.
         let tx_as_of = match search_code_tx_as_of(args.tx_as_of.as_deref()) {
@@ -1403,6 +1527,19 @@ impl EgregoreMcpServer {
     )]
     #[must_use]
     pub fn symbol_at(&self, Parameters(args): Parameters<SymbolAtArgs>) -> String {
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, |store| {
+                let question = AtQuestion {
+                    name: &args.symbol_name,
+                    commit: args.commit.as_deref(),
+                    as_of: args.as_of.as_deref(),
+                    tx_as_of: args.tx_as_of.as_deref(),
+                    candidate: args.candidate.as_deref(),
+                };
+                tools::symbol_at(store, &question)
+            });
+        }
         if args.symbol_name.is_empty() {
             return serde_json::to_string(&missing_argument_error("symbol_name"))
                 .unwrap_or_default();
@@ -1489,6 +1626,30 @@ impl EgregoreMcpServer {
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let handle = args.handle.as_deref().filter(|handle| !handle.is_empty());
         let range = args.range.as_deref().filter(|range| !range.is_empty());
+        // Both or neither is an error that the code below answers without a
+        // read.
+        if let (Some(engine), true) = (&self.engine, handle.is_some() != range.is_some()) {
+            let depth = args
+                .depth
+                .map(|depth| usize::try_from(depth).unwrap_or(usize::MAX));
+            let repo = args.repo.as_deref();
+            return engine.answer(&repo_path, |store| match (handle, range) {
+                (_, Some(range)) => {
+                    tools::range_radius(store, &RangeQuestion { range, depth, repo })
+                }
+                (handle, None) => {
+                    let handle = handle.unwrap_or_default();
+                    tools::blast_radius(
+                        store,
+                        &RadiusQuestion {
+                            handle,
+                            depth,
+                            repo,
+                        },
+                    )
+                }
+            });
+        }
         if let (Some(handle), None) = (handle, range) {
             let params = json!({ "handle": handle, "depth": args.depth, "repo": args.repo });
             return self.answer(&data_dir, &repo_path, "blast_radius", &params, |records| {
@@ -1557,6 +1718,9 @@ impl EgregoreMcpServer {
             after: args.after.as_deref(),
             limit: args.limit,
         };
+        if let Some(engine) = &self.engine {
+            return engine.answer(&repo_path, |store| tools::browse_nodes(store, &query));
+        }
         Self::explore(
             &data_dir,
             &repo_path,
@@ -1588,6 +1752,12 @@ impl EgregoreMcpServer {
             the stable envelope (no_match, missing_argument).")]
     #[must_use]
     pub fn node_neighbors(&self, Parameters(args): Parameters<NodeNeighborsArgs>) -> String {
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, |store| {
+                tools::node_neighbors(store, &args.id, args.limit)
+            });
+        }
         if args.id.trim().is_empty() {
             return serde_json::to_string(&missing_argument_error("id")).unwrap_or_default();
         }
@@ -1620,6 +1790,10 @@ impl EgregoreMcpServer {
             observations are leads, never verification.")]
     #[must_use]
     pub fn hot_paths(&self, Parameters(args): Parameters<HotPathsArgs>) -> String {
+        if let Some(engine) = &self.engine {
+            let repo_path = self.repo_path_for(args.repo_path.as_deref());
+            return engine.answer(&repo_path, |store| tools::hot_paths(store, &args));
+        }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         self.answer(
@@ -1629,6 +1803,32 @@ impl EgregoreMcpServer {
             &hot_paths_params(&args),
             |records| tool_hot_paths_from_records(records, &args),
         )
+    }
+
+    /// Answers a question that an agent writes itself (`docs/schema/tools.md`).
+    /// Only a server with an open store lists it.
+    #[tool(description = "Ask your own read-only question about the store, in \
+            Cypher or AQL. Call it without arguments first: it lists the \
+            labels, their properties, the links and an example. Use it when \
+            no other tool answers the question. `parameters` fills `$name` in \
+            a Cypher query. A long answer comes in pages: pass the `cursor` \
+            of one page to get the next. Rows hold deleted nodes too, so ask \
+            for `live = true` to leave them out. Rows are leads, never proof.")]
+    #[must_use]
+    pub fn query(&self, Parameters(args): Parameters<QueryArgs>) -> String {
+        let Some(engine) = &self.engine else {
+            let message = "the query tool needs eg serve --engine";
+            let error = json!({ "code": "query_unavailable", "message": message });
+            return json!({ "ok": false, "error": error }).to_string();
+        };
+        let parameters = args.parameters.map(Value::Object);
+        engine.query(&Asked {
+            text: args.text.as_deref(),
+            language: args.language.as_deref(),
+            parameters: parameters.as_ref(),
+            cursor: args.cursor.as_deref(),
+            limit: args.limit,
+        })
     }
 
     /// Records a live-authored failure into the `agent_memory` domain
@@ -1658,6 +1858,21 @@ impl EgregoreMcpServer {
             }
             Ok(None) => {}
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
+        }
+        if let Some(engine) = &self.engine {
+            return engine.record(|store| {
+                let ids = |ids: &Option<Vec<String>>| ids.clone().unwrap_or_default();
+                let (failed_on, tasks) = (ids(&args.failed_on), ids(&args.references_task));
+                let claim = tools::Failure {
+                    author: engine_author!(args),
+                    kind: said(args.failure_kind.as_ref()),
+                    text: said(args.text.as_ref()),
+                    exit_code: args.exit_code,
+                    failed_on: &failed_on.iter().map(String::as_str).collect::<Vec<_>>(),
+                    tasks: &tasks.iter().map(String::as_str).collect::<Vec<_>>(),
+                };
+                tools::record_failure(store, &claim)
+            });
         }
         let outcome = match record_failure_outcome_from_args(&args) {
             Ok(outcome) => outcome,
@@ -1701,6 +1916,20 @@ impl EgregoreMcpServer {
             Ok(None) => {}
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
         }
+        if let Some(engine) = &self.engine {
+            let evidence = engine_evidence(args.evidence.as_deref());
+            return engine.record(|store| {
+                let claim = tools::Decision {
+                    author: engine_author!(args),
+                    text: said(args.decision_text.as_ref()),
+                    rationale: said(args.rationale_summary.as_ref()),
+                    scope: said(args.scope.as_ref()),
+                    confidence: args.confidence,
+                    evidence: &evidence,
+                };
+                tools::record_decision(store, &claim)
+            });
+        }
         let outcome = match record_decision_outcome_from_args(&args) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1737,7 +1966,24 @@ impl ServerHandler for EgregoreMcpServer {
         .await?
     }
 
+    /// The tools that this server can answer.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools()))
+    }
+
     fn get_info(&self) -> ServerInfo {
+        let access = if self.engine.is_some() {
+            "The server has the store open itself, so no daemon is needed. When \
+             no other tool answers a question, `query` takes one that you write \
+             in Cypher or AQL; call it without arguments first. "
+        } else {
+            "Connect to a running local daemon (`eg daemon`) to query the \
+             code-graph, agent observations, and task evidence. "
+        };
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("egregore", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
@@ -1748,8 +1994,7 @@ impl ServerHandler for EgregoreMcpServer {
                 into the `agent_memory` domain (they enforce the same \
                 provenance contract as `eg write observation|failure|decision` \
                 and can never write into the deterministic codegraph domain). \
-                Connect to a running local daemon (`eg daemon`) to query the \
-                code-graph, agent observations, and task evidence. \
+                {access}\
                 `search_code` answers natural-language code questions against \
                 the embedded vector index and returns the same ranked \
                 matches as `eg query semantic`, including the \
@@ -3475,6 +3720,20 @@ mod tests {
         assert!(lacks("missing_field", "missing field params.handle"));
         assert!(!lacks("bad_request", "params.range must be BASE..HEAD"));
         assert!(!lacks("query_timeout", "over the budget"));
+    }
+
+    #[test]
+    fn a_server_without_an_open_store_has_no_query_tool() {
+        let server = EgregoreMcpServer::new(PathBuf::from("/nonexistent"));
+        let names: Vec<_> = server.tools().into_iter().map(|tool| tool.name).collect();
+        assert_eq!(names.len(), 14, "{names:?}");
+        assert!(!names.iter().any(|name| name == "query"));
+        // A client can still name it.
+        let answer = server.query(Parameters(QueryArgs::default()));
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["error"]["code"], "query_unavailable");
+        let told = server.get_info().instructions.unwrap();
+        assert!(told.contains("eg daemon") && !told.contains("Cypher"));
     }
 
     #[test]
