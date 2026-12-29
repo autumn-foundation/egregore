@@ -1,7 +1,8 @@
 //! Issue #613: a process killed during the first index persist after a restart
 //! left a store whose records resolved to unrelated strings, and one such
-//! record blocked every later write. Covers the string table that now keeps
-//! its order across restarts, and `eg repair run --records`.
+//! record blocked every later write. `AletheiaDB` keeps the order of its string
+//! table since 0.5.0, and the kill tests here hold it to that. Also covers
+//! `eg repair run --records`.
 //!
 //! The string interner is shared by a whole process, so every step here that
 //! needs a restart runs the binary.

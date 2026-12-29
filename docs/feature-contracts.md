@@ -289,7 +289,7 @@ record ID only when it has the form of a known domain, and never a stored value.
 Every decode error names the record's domain, its storage ID and this command.
 HONEST LIMITS: a wrong string that still decodes is not found, and content comes
 back only by ingesting the source again. The cause, a kill between the renames of
-the string table and the graph file, is prevented by ADR 0018. See
+the string table and the graph file, is prevented by `AletheiaDB` since 0.5.0 (ADR 0018). See
 `docs/cli/repair.md`.
 
 ## Runtime logs

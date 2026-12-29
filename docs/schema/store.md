@@ -15,7 +15,7 @@ The store adds three properties to each node:
 
 | Property | Meaning |
 |---|---|
-| `key` | The key, unique in the label. It has an ordered index |
+| `key` | The key, unique in the label: the database refuses a second node with it. It has an ordered index |
 | `live` | `false` when the node is deleted. A query that wants the current code must ask for `live: true` |
 | `since` | The time from which this version is true, in microseconds |
 

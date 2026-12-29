@@ -45,7 +45,6 @@ pub use code_texts::{CodeCursor, CodeText};
 pub use neighborhood::{Question, Reach};
 mod overview;
 mod physical;
-mod string_table;
 mod undecodable;
 mod versions;
 
@@ -801,7 +800,6 @@ impl EmbeddedAletheiaSink {
         let resolved = crate::encrypted_store::resolve_encryption_config(data_dir)
             .map_err(|error| error.to_adapter_error())?;
         config.encryption = resolved.config;
-        string_table::pin_string_ids(&config);
         let db = ::aletheiadb::AletheiaDB::with_unified_config(config).map_err(|error| {
             // Issue #54: the key material loaded (checked pre-open), so a
             // failed open under an encrypted marker means a wrong key.
