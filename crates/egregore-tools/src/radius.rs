@@ -162,7 +162,7 @@ pub fn blast_radius(store: &Store, question: &RadiusQuestion<'_>) -> Result<Valu
     Ok(answer)
 }
 
-struct Radius<'v, 's> {
+pub struct Radius<'v, 's> {
     view: &'v View<'s>,
     anchors: &'v [Entry],
     anchor_ids: BTreeSet<EntryId>,
@@ -179,7 +179,7 @@ struct Radius<'v, 's> {
 }
 
 impl<'v, 's> Radius<'v, 's> {
-    fn new(view: &'v View<'s>, target: &'v Target) -> Result<Self, ToolError> {
+    pub fn new(view: &'v View<'s>, target: &'v Target) -> Result<Self, ToolError> {
         let anchor_ids: BTreeSet<EntryId> = target.anchors.iter().map(Entry::id).collect();
         let mut seeds = anchor_ids.clone();
         for anchor in &target.anchors {
@@ -198,7 +198,7 @@ impl<'v, 's> Radius<'v, 's> {
         })
     }
 
-    fn answer(&self, depth: usize) -> Result<Value, ToolError> {
+    pub fn answer(&self, depth: usize) -> Result<Value, ToolError> {
         let walked = self.walk(depth)?;
         let mut radius: BTreeSet<EntryId> = self.seeds.clone();
         let mut code = json!({});

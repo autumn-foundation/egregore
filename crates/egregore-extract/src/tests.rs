@@ -1,7 +1,8 @@
 //! What a write leaves behind when it stops half way.
 
-use egregore_store::{Found, NodeLabel, Receipt, Store, ValidTime};
+use egregore_store::{EdgeLabel, Found, NodeLabel, Properties, Receipt, Store, ValidTime};
 
+use crate::history::Point;
 use crate::write::{Plan, Step, apply, parts};
 use crate::{Extractor, Repository, Snapshot};
 
@@ -49,7 +50,7 @@ fn a_scan_that_stops_half_way_leaves_nothing_that_the_next_one_misses() {
         let mut first = Extractor::new(&store, repository(&dir));
         first.read("src/lib.rs", Some(CODE.as_bytes())).unwrap();
         let (plan, _) = first
-            .plan(&Snapshot::default(), ValidTime::from_seconds(1))
+            .plan(&Snapshot::default(), ValidTime::from_seconds(1), None)
             .unwrap();
         // As small as parts get. A node and its link stay together.
         let parts = parts(&plan.steps, 2);
@@ -70,6 +71,34 @@ fn a_scan_that_stops_half_way_leaves_nothing_that_the_next_one_misses() {
     assert!(stops > 10);
 }
 
+/// A replay skips a commit that the store has, so its link must be there too.
+#[test]
+fn a_commit_never_comes_without_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let repository = repository(&dir);
+    let point = Point {
+        node: repository.commit("b"),
+        parent: Some(repository.commit("a")),
+        time: ValidTime::from_seconds(1),
+        properties: Properties::new(),
+    };
+    let mut extractor = Extractor::new(&store, repository);
+    extractor.read("src/lib.rs", Some(CODE.as_bytes())).unwrap();
+    let (plan, _) = extractor
+        .plan(&Snapshot::default(), point.time, Some(point))
+        .unwrap();
+    for most in 2..plan.steps.len() {
+        let with_link = parts(&plan.steps, most).into_iter().filter(|part| {
+            let put = |step: &Step| matches!(step, Step::Put(n, _) if n.label == NodeLabel::Commit);
+            let link =
+                |step: &Step| matches!(step, Step::Link(e, _) if e.label == EdgeLabel::ParentOf);
+            part.iter().any(put) && part.iter().any(link)
+        });
+        assert_eq!(with_link.count(), 1, "parts of {most}");
+    }
+}
+
 /// Stops the removal of a file after each part. The next scan completes it.
 #[test]
 fn a_removal_that_stops_half_way_is_completed() {
@@ -84,7 +113,7 @@ fn a_removal_that_stops_half_way_is_completed() {
             .unwrap();
         extractor.forget("src/lib.rs");
         let (plan, _) = extractor
-            .plan(&Snapshot::default(), ValidTime::from_seconds(2))
+            .plan(&Snapshot::default(), ValidTime::from_seconds(2), None)
             .unwrap();
         let parts = parts(&plan.steps, 1);
         for part in &parts[..stops] {
@@ -116,7 +145,7 @@ fn write(store: &Store, dir: &tempfile::TempDir, code: &str, sha: &str, seconds:
         ..Snapshot::default()
     };
     let at = ValidTime::from_seconds(seconds);
-    extractor.plan(&snapshot, at).unwrap().0
+    extractor.plan(&snapshot, at, None).unwrap().0
 }
 
 /// The times of the versions of `Dog`, which each text says otherwise.

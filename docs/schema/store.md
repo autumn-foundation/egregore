@@ -61,7 +61,7 @@ This table is `rule::choose`, and Verus proves what follows from it
 ## How a read works
 
 - `Store::entry`, `arrows` and `read_entry` read one node or its links, now or at
-  a time (`entry_at`).
+  a time (`entry_at`, `arrows_at`).
 - `Store::ask` runs a fixed Cypher text with parameters and returns nodes.
   `visit` does the same and gives them one at a time. `explain` returns the plan.
 - `Store::question` runs a text that a person or an agent wrote, in Cypher or

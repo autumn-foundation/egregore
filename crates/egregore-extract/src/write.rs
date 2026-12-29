@@ -9,6 +9,7 @@ use egregore_store::{
 
 use crate::Repository;
 use crate::error::ExtractError;
+use crate::history::Point;
 use crate::key;
 use crate::wants::Wants;
 
@@ -214,7 +215,7 @@ impl<'a> Write<'a> {
     }
 
     /// Everything, with the node of the repository and, when something changed,
-    /// an `Ingest` node.
+    /// an `Ingest` node. A commit is always a change.
     ///
     /// When the store has this commit already, the code is the same and only
     /// the extractor can differ. Then the write is a correction, true from one
@@ -225,6 +226,7 @@ impl<'a> Write<'a> {
         mut repo: Properties,
         mut ingest: Properties,
         at: ValidTime,
+        point: Option<Point>,
     ) -> Result<Plan, ExtractError> {
         for file in std::mem::take(&mut self.unnamed) {
             // When it comes back, its last digest says nothing.
@@ -238,6 +240,9 @@ impl<'a> Write<'a> {
             Some(Value::Integer(micros)) => Some(*micros),
             _ => None,
         };
+        // The store takes no time in the future, so a commit from there is true
+        // from now.
+        let at = at.min(ValidTime::now());
         // When the last write stopped half way, it has no such node.
         let last_ingest = match last {
             Some(last) => live(self.store, &ingest_node(self.repository, last))?,
@@ -261,7 +266,18 @@ impl<'a> Write<'a> {
         steps.append(&mut self.edges);
         steps.append(&mut self.gone);
         steps.append(&mut self.shared_gone);
-        if let Some(last) = last {
+        if let Some(point) = point {
+            let mut properties = point.properties;
+            properties.insert("time", Value::from(at.micros()));
+            if point.time != at {
+                properties.insert("committed", Value::from(point.time.micros()));
+            }
+            // Last, so a commit that the store has is there completely.
+            steps.push(Step::Put(point.node.clone(), properties));
+            let link = |parent| EdgeRef::new(parent, EdgeLabel::ParentOf, point.node);
+            let link = point.parent.map(link);
+            steps.extend(link.map(|link| Step::Link(link, Properties::new())));
+        } else if let Some(last) = last {
             repo.insert("ingested", Value::from(last));
             ingest.insert("time", Value::from(last));
             // A scan can see a new problem and no new code.
@@ -305,9 +321,12 @@ impl<'a> Write<'a> {
 
 /// Whether two states of the `Repo` node have the code of one commit.
 fn same_commit(before: &Properties, after: &Properties) -> bool {
-    let clean = |repo: &Properties| repo.get("dirty") == Some(&Value::from(false));
     let head = after.get("head");
-    head.is_some() && before.get("head") == head && clean(before) && clean(after)
+    head.is_some() && before.get("head") == head && is_clean(before) && is_clean(after)
+}
+
+fn is_clean(repo: &Properties) -> bool {
+    repo.get("dirty") == Some(&Value::from(false))
 }
 
 /// The node of the scan of a repository at a time.
@@ -315,6 +334,41 @@ fn ingest_node(repository: &Repository, micros: i64) -> NodeRef {
     let parts = [repository.node().key, micros.to_string()];
     let parts = parts.each_ref().map(String::as_str);
     NodeRef::new(NodeLabel::Ingest, key::of_parts(NodeLabel::Ingest, &parts))
+}
+
+/// What the last write of a repository left behind.
+#[derive(Debug)]
+pub struct LastWrite {
+    /// The commit whose code it wrote.
+    pub head: Option<String>,
+    /// Whether the code was that of the commit.
+    pub clean: bool,
+    /// Whether it came to its end.
+    pub whole: bool,
+}
+
+/// The last write of a repository, or `None` when the store has nothing of it.
+pub fn last_write(
+    store: &Store,
+    repository: &Repository,
+) -> Result<Option<LastWrite>, ExtractError> {
+    let Some(repo) = live(store, &repository.node())? else {
+        return Ok(None);
+    };
+    let head = match repo.get("head") {
+        Some(Value::Text(sha)) => Some(sha.clone()),
+        _ => None,
+    };
+    // A write that stopped half way has no such node.
+    let whole = match repo.get("ingested") {
+        Some(Value::Integer(micros)) => live(store, &ingest_node(repository, *micros))?.is_some(),
+        _ => false,
+    };
+    Ok(Some(LastWrite {
+        head,
+        clean: is_clean(&repo),
+        whole,
+    }))
 }
 
 fn live(store: &Store, node: &NodeRef) -> Result<Option<Properties>, StoreError> {
@@ -378,7 +432,7 @@ fn batch(steps: &[Step], time: Time) -> Result<Batch, StoreError> {
 }
 
 /// The steps in parts of `most` or fewer. No part ends between a node and the
-/// link that holds it.
+/// link that holds it, or between a commit and the link to its parent.
 pub fn parts(steps: &[Step], most: usize) -> Vec<&[Step]> {
     let mut parts = Vec::new();
     let mut rest = steps;
@@ -393,7 +447,7 @@ pub fn parts(steps: &[Step], most: usize) -> Vec<&[Step]> {
 fn cut(steps: &[Step], most: usize) -> usize {
     let holds = matches!(
         steps.get(most),
-        Some(Step::Link(edge, _)) if edge.label == EdgeLabel::Contains
+        Some(Step::Link(edge, _)) if matches!(edge.label, EdgeLabel::Contains | EdgeLabel::ParentOf)
     );
     if holds && most > 1 {
         most - 1

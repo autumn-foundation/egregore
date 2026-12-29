@@ -69,6 +69,42 @@ The links of the file itself, such as its imports, count from the first line.
   removed after everything in it. So a scan that stops half way leaves nothing
   that the next one does not find.
 
+## How history is read
+
+`Extractor::replay` writes the commits of a Git repository that the store does
+not have, the oldest first.
+
+- The commits are the first parents of `HEAD`. What a merge brought in is one
+  step.
+- It reads Git objects and never touches the checkout. Between two commits it
+  reads only the files that differ.
+- A commit is one `Commit` node, with `PARENT_OF` from the commit before it.
+  `changed` lists each file that differs, code or not. The subject and the author
+  go through the mask for secrets.
+- The code of a commit and its node are true from `Commit.time`. When a clock
+  goes back, that is one microsecond after the commit before it, and `committed`
+  has the time that Git gives. A commit from the future is true from now.
+- A call that stops half way goes on after its last commit. After a push that
+  replaced commits, it goes on after the last one that is still there.
+- The first call of a process that has commits to write first reads the commit in
+  `Repo.head` again, so a new extractor corrects it. When Git no longer has that
+  commit, this step does not run.
+- A limit on the number of commits is for the first call. A later one leaves no gap.
+- A store that was scanned before it knew a commit takes only the newest one. A
+  write is never true before an earlier write.
+
+On 2026-12-28, 4 cores:
+
+| | Commits | Time | First commit | Memory after an open |
+|---|---:|---:|---:|---:|
+| mercer | 21 | 2.4 s | 0.1 s | 53 MB |
+| zerg | 60 | 35 s | 4 s | 267 MB |
+| egregore | 40 | 73 s | 11 s | 447 MB |
+
+```powershell
+cargo run --release -p egregore-extract --example replay -- <dir> [newest]
+```
+
 ## The comparison with `eg scan`
 
 `cargo xtask store` scans this repository both ways and compares every file,
