@@ -169,7 +169,8 @@ see:
 - a guard kept in a struct, and what a function does with a guard it gets by
   value: it does not count as held there;
 - an async lock whose future is kept in a variable and awaited later, and a guard
-  that a variable gets after its `let mut g = None;`;
+  that a variable gets after its `let mut g = None;` or from the last expression
+  of an `if` branch;
 - waiting for a condition variable, a channel, `join()` or a semaphore while a
   lock is held;
 - trait-object and generic dispatch, functions passed by name, and calls of one

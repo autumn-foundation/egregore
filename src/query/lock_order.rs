@@ -930,9 +930,14 @@ impl<'a> Flow<'a, '_> {
                 let [(target, _)] = read.targets.get(*call)?.as_slice() else {
                     return None;
                 };
+                let call = read.locking.calls.get(*call)?;
+                let callee = self.read.get(target)?;
+                // Without `.await` there is a future, and no guard yet.
+                if callee.is_async && !call.is_awaited {
+                    return None;
+                }
                 let (lock, mode) = self.guards.get(target)?;
-                let lock =
-                    seen_by_caller(lock, self.read.get(target)?, read.locking.calls.get(*call)?)?;
+                let lock = seen_by_caller(lock, callee, call)?;
                 Some((lock, *mode))
             }
         }

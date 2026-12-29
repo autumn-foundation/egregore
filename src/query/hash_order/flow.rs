@@ -130,6 +130,8 @@ enum Step {
 /// One name bound inside the function.
 struct Binding<'t> {
     name: &'t str,
+    /// Where the name stands in its pattern.
+    at: usize,
     /// Bytes where the name is visible.
     from: usize,
     to: usize,
@@ -448,6 +450,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                         };
                         found.push(Binding {
                             name: text(part, self.source),
+                            at: part.start_byte(),
                             from,
                             to,
                             mutable: is_mut(node)
@@ -520,6 +523,13 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             .iter()
             .filter(|b| b.name == name && b.from <= at && at < b.to)
             .max_by_key(|b| b.from)
+    }
+
+    /// Which variable the name at `node` is: where the pattern that binds it
+    /// has the name. `None` when the function does not bind it.
+    pub(in crate::query) fn bound_at(&self, node: Node<'t>) -> Option<usize> {
+        let binding = self.lookup(self.text(node), node.start_byte())?;
+        Some(binding.at)
     }
 
     /// Where the value of the name at `node` comes from.

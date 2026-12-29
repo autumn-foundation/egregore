@@ -260,6 +260,73 @@ fn a_released_guard_is_not_held() {
             "let g = self.a.lock().unwrap(); let h = g; drop(h); self.b.lock().unwrap();",
             false,
         ),
+        (
+            "let g = self.a.lock().unwrap(); keep(g); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let mut g = self.a.lock().unwrap(); g = self.cv.wait(g).unwrap(); self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); let k = self.cv.wait(g).unwrap(); drop(k); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let mut g = self.a.lock().unwrap(); drop(g); g = self.a.lock().unwrap(); self.b.lock().unwrap();",
+            true,
+        ),
+    ] {
+        let expected: &[&str] = if held { &[A_THEN_B] } else { &[] };
+        assert_eq!(body_rows(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_guard_is_followed_from_variable_to_variable() {
+    for (body, held) in [
+        // A variable of the same name is another one.
+        (
+            "let g = self.a.lock().unwrap(); { let g = 1; drop(g); } self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); { let mut g = 1; g = 2; } self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); { let h = g; } self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); drop(Some(g)); self.b.lock().unwrap();",
+            false,
+        ),
+        // A block yields its last expression and ends the rest.
+        (
+            "let g = { self.a.lock().unwrap() }; self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = { let h = self.a.lock().unwrap(); cond(); h }; self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = unsafe { Some(self.a.lock().unwrap()) }; self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); let h = { let k = g; k }; drop(h); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let n = { self.a.lock().unwrap().len() }; self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let n = { self.a.lock().unwrap(); }; self.b.lock().unwrap();",
+            false,
+        ),
         // Another value ends the guard, and only after it is worked out.
         (
             "let mut g = Some(self.a.lock().unwrap()); g = None; self.b.lock().unwrap();",
@@ -284,22 +351,6 @@ fn a_released_guard_is_not_held() {
         ),
         (
             "let g = self.a.lock().unwrap(); let g = dbg!(g); self.b.lock().unwrap();",
-            true,
-        ),
-        (
-            "let g = self.a.lock().unwrap(); keep(g); self.b.lock().unwrap();",
-            false,
-        ),
-        (
-            "let mut g = self.a.lock().unwrap(); g = self.cv.wait(g).unwrap(); self.b.lock().unwrap();",
-            true,
-        ),
-        (
-            "let g = self.a.lock().unwrap(); let k = self.cv.wait(g).unwrap(); drop(k); self.b.lock().unwrap();",
-            false,
-        ),
-        (
-            "let mut g = self.a.lock().unwrap(); drop(g); g = self.a.lock().unwrap(); self.b.lock().unwrap();",
             true,
         ),
     ] {
@@ -985,6 +1036,12 @@ fn an_async_lock_is_taken_when_it_is_awaited() {
          impl S {\n\
          pub async fn f(&self) { let g = self.a.lock().await; let later = self.b.lock(); }\n\
          pub async fn g(&self) { let g = self.a.lock().await; let later = ONE.lock(); take(&self.b).await; }\n\
+         async fn hold(&self) -> tokio::sync::MutexGuard<'_, u8> { self.a.lock().await }\n\
+         pub async fn i(&self) { let later = self.hold(); self.b.lock().await; }\n\
+         pub async fn j(&self) { let g = self.hold().await; ONE.lock().await; }\n\
          pub async fn h(&self) { let g = self.b.lock().await; ONE.lock().await; }\n}\n";
-    assert_eq!(rows_of(by_path), ["consistent S.b > ONE @ h"]);
+    assert_eq!(
+        rows_of(by_path),
+        ["consistent S.a > ONE @ j", "consistent S.b > ONE @ h"]
+    );
 }

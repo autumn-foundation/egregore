@@ -357,8 +357,9 @@ fn bound_names<'t>(pattern: Node<'t>, found: &mut Vec<Node<'t>>) {
 struct Live<'t> {
     guard: usize,
     /// The expression that yields it.
-    node: usize,
-    variable: Option<&'t str>,
+    node: Node<'t>,
+    /// The variable that holds it, by [`Body::bound_at`].
+    variable: Option<usize>,
     /// Whether the variable is what `wait_timeout` returns: the guard is its
     /// first part.
     in_pair: bool,
@@ -366,8 +367,8 @@ struct Live<'t> {
 }
 
 /// A guard variable that an expression hands on.
-struct GivenBack<'t> {
-    from: &'t str,
+struct GivenBack {
+    from: usize,
     /// See [`Live::in_pair`].
     in_pair: bool,
 }
@@ -431,7 +432,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         self.found.guards.push(guard);
         self.live.push(Live {
             guard: self.found.guards.len() - 1,
-            node: node.id(),
+            node,
             variable: None,
             in_pair: false,
             released: false,
@@ -510,7 +511,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
     // ── guards and their names ──────────────────────────────────────────────
 
     /// The expressions in `value` whose guards the value itself holds.
-    fn guard_sources(&self, value: Node<'t>, found: &mut Vec<usize>) {
+    fn guard_sources(&self, value: Node<'t>, found: &mut Vec<Node<'t>>) {
         let source = self.body.source;
         let value = peel(value, source);
         match value.kind() {
@@ -523,10 +524,16 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                             self.guard_sources(argument, found);
                         }
                     }
-                    _ => found.push(value.id()),
+                    _ => found.push(value),
                 }
             }
-            "tuple_expression" | "array_expression" => {
+            "identifier" => found.push(value),
+            "block" => {
+                if let Some(tail) = self.tail(value) {
+                    self.guard_sources(tail, found);
+                }
+            }
+            "tuple_expression" | "array_expression" | "unsafe_block" | "expression_statement" => {
                 for part in children(value) {
                     self.guard_sources(part, found);
                 }
@@ -612,19 +619,19 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
     }
 
     /// Gives the guards from `sources` the names that `pattern` binds.
-    fn name_guards(&mut self, sources: &[usize], pattern: Node<'t>) {
+    fn name_guards(&mut self, sources: &[Node<'t>], pattern: Node<'t>) {
         let mut names = Vec::new();
         bound_names(pattern, &mut names);
         for (at, source) in sources.iter().enumerate() {
             let name = names.get(at).or_else(|| names.first());
-            let name = name.map(|name| self.text(*name));
+            let name = name.map(Node::start_byte);
             for live in self.live.iter_mut().filter(|live| live.node == *source) {
                 live.variable = name;
             }
         }
     }
 
-    fn variable(&mut self, name: &str) -> Option<&mut Live<'t>> {
+    fn variable(&mut self, name: usize) -> Option<&mut Live<'t>> {
         self.live
             .iter_mut()
             .rev()
@@ -633,9 +640,9 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
 
     /// The guard variable that `value` hands on, itself (`guard`, or `pair.0`)
     /// or through a function that gives it back: `condvar.wait(guard)`.
-    fn given_back(&self, value: Node<'t>) -> Option<GivenBack<'t>> {
+    fn given_back(&self, value: Node<'t>) -> Option<GivenBack> {
         let value = peel(value, self.body.source);
-        let known = |name: &'t str| {
+        let known = |name: usize| {
             self.live
                 .iter()
                 .rev()
@@ -647,14 +654,14 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         };
         match value.kind() {
             "identifier" => {
-                let name = self.text(value);
+                let name = self.body.bound_at(value)?;
                 known(name).map(|live| GivenBack {
                     from: name,
                     in_pair: live.in_pair,
                 })
             }
             "field_expression" => {
-                let name = self.text(value.child_by_field_name("value")?);
+                let name = self.body.bound_at(value.child_by_field_name("value")?)?;
                 let is_guard = self.text(value.child_by_field_name("field")?) == "0";
                 (is_guard && known(name)?.in_pair).then(|| plain(name))
             }
@@ -668,8 +675,8 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 children(value.child_by_field_name("arguments")?)
                     .into_iter()
                     .filter(|argument| argument.kind() == "identifier")
-                    .map(|argument| self.text(argument))
-                    .find(|argument| known(argument).is_some())
+                    .filter_map(|argument| self.body.bound_at(argument))
+                    .find(|argument| known(*argument).is_some())
                     .map(|from| GivenBack {
                         from,
                         in_pair: name.starts_with("wait_timeout"),
@@ -679,7 +686,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
     }
 
     /// Lets the guard variable `given.from` go on as `to`.
-    fn hand_over(&mut self, given: &GivenBack<'t>, to: Option<&'t str>, in_pair: bool) {
+    fn hand_over(&mut self, given: &GivenBack, to: Option<usize>, in_pair: bool) {
         if let Some(live) = self.variable(given.from) {
             live.released = false;
             live.variable = to;
@@ -701,17 +708,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             "macro_invocation" => {
                 self.found.unread_macros += usize::from(may_lock(self.text(node)));
             }
-            "block" => {
-                let base = self.live.len();
-                for child in children(node) {
-                    if child.kind() == "let_declaration" {
-                        self.visit_let(child);
-                    } else {
-                        self.scoped(child);
-                    }
-                }
-                self.live.truncate(base);
-            }
+            "block" => self.visit_block(node),
             "if_expression" => self.visit_if(node),
             "while_expression" | "for_expression" => {
                 let base = self.live.len();
@@ -768,12 +765,55 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
     }
 
     /// Of the guards after the first `base`, keeps those from `sources`.
-    fn keep(&mut self, base: usize, sources: &[usize]) {
+    fn keep(&mut self, base: usize, sources: &[Node<'t>]) {
         let mut at = 0;
         self.live.retain(|live| {
             at += 1;
             at <= base || sources.contains(&live.node)
         });
+    }
+
+    /// Reads a block. What its last expression yields goes on after it; all
+    /// other guards of the block end with it.
+    fn visit_block(&mut self, node: Node<'t>) {
+        let base = self.live.len();
+        let tail = self.tail(node);
+        for child in children(node) {
+            if child.kind() == "let_declaration" {
+                self.visit_let(child);
+            } else if Some(child) == tail {
+                self.visit(child);
+            } else {
+                self.scoped(child);
+            }
+        }
+        let mut sources = Vec::new();
+        if let Some(tail) = tail {
+            self.guard_sources(tail, &mut sources);
+        }
+        for source in &sources {
+            if let Some(live) = self
+                .body
+                .bound_at(*source)
+                .and_then(|variable| self.variable(variable))
+            {
+                live.node = *source;
+                live.variable = None;
+            }
+        }
+        self.keep(base, &sources);
+        // `{ let own = guard; }` took one from outside with it.
+        for live in &mut self.live {
+            live.released |= live
+                .variable
+                .is_some_and(|variable| node.byte_range().contains(&variable));
+        }
+    }
+
+    /// The expression whose value is that of `block`.
+    fn tail(&self, block: Node<'t>) -> Option<Node<'t>> {
+        last_child(block)
+            .filter(|last| last.kind() != "let_declaration" && !self.text(*last).ends_with(';'))
     }
 
     fn visit_let(&mut self, node: Node<'t>) {
@@ -803,7 +843,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         if let Some(given) = given_back {
             let mut names = Vec::new();
             bound_names(pattern, &mut names);
-            let to = names.first().map(|name| self.text(*name));
+            let to = names.first().map(Node::start_byte);
             // `let (guard, timeout) = ..` takes the pair apart.
             let in_pair = given.in_pair && pattern.kind() != "tuple_pattern";
             self.hand_over(&given, to, in_pair);
@@ -821,18 +861,18 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         let given_back = self.given_back(right);
         let base = self.live.len();
         self.visit(right);
-        let name = self.text(left);
+        let name = (left.kind() == "identifier")
+            .then(|| self.body.bound_at(left))
+            .flatten();
         if let Some(given) = given_back {
             // What the variable held until now ends here.
-            if given.from != name
-                && left.kind() == "identifier"
+            if let Some(name) = name.filter(|name| *name != given.from)
                 && let Some(old) = self.variable(name)
             {
                 old.released = true;
                 old.variable = None;
             }
-            let to = (left.kind() == "identifier").then_some(name);
-            self.hand_over(&given, to, given.in_pair);
+            self.hand_over(&given, name, given.in_pair);
             return;
         }
         let mut sources = Vec::new();
@@ -841,17 +881,16 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             .iter()
             .find(|live| sources.contains(&live.node))
             .map(|live| live.guard);
+        let Some(live) = name.and_then(|name| self.variable(name)) else {
+            return;
+        };
         // The old guard ends when the new one is there.
-        if let Some(new) = new
-            && let Some(live) = self.variable(name)
-        {
+        if let Some(new) = new {
             live.guard = new;
             live.released = false;
             self.live
                 .retain(|live| live.guard != new || live.variable.is_some());
-        } else if new.is_none()
-            && let Some(live) = self.variable(name)
-        {
+        } else {
             // `g = None` drops what `g` held.
             live.released = true;
         }
@@ -1029,6 +1068,17 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         }
     }
 
+    /// Ends the guard that the variable at `name` holds.
+    fn release(&mut self, name: Node<'t>) {
+        if let Some(live) = self
+            .body
+            .bound_at(name)
+            .and_then(|variable| self.variable(variable))
+        {
+            live.released = true;
+        }
+    }
+
     /// Ends the guards that `arguments` hand on by value: what the callee does
     /// with one is not known, so it does not count as held there.
     fn end_moved(&mut self, arguments: &[Node<'t>]) {
@@ -1037,11 +1087,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             match value.kind() {
                 // `drop((guard, rest))`
                 "tuple_expression" => moved.extend(children(value)),
-                "identifier" => {
-                    if let Some(live) = self.variable(self.text(value)) {
-                        live.released = true;
-                    }
-                }
+                "identifier" => self.release(value),
                 _ => {
                     let mut sources = Vec::new();
                     if value.kind() != "reference_expression" {
@@ -1049,6 +1095,12 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     }
                     for live in &mut self.live {
                         live.released |= sources.contains(&live.node);
+                    }
+                    // `Some(guard)`
+                    for source in sources {
+                        if source.kind() == "identifier" {
+                            self.release(source);
+                        }
                     }
                 }
             }
@@ -1210,7 +1262,7 @@ enum Branch<'t> {
     Skip,
     Code(Node<'t>),
     /// A `match` arm, with the expressions whose guards it can name.
-    Arm(Node<'t>, Vec<usize>),
+    Arm(Node<'t>, Vec<Node<'t>>),
 }
 
 /// Whether the future that `node` makes runs in the same expression: awaited
