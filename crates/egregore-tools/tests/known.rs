@@ -395,4 +395,18 @@ fn a_radius_has_the_spans_of_its_code() {
     // The hour of 1 December is before the window.
     assert_eq!(shown, [("busy", 9), ("quiet", 2)], "{answer}");
     assert_eq!(answer["counts"]["runtime_spans"], 2);
+
+    let busy = rows.iter().find(|row| row["name"] == "busy").unwrap();
+    // The ID that a feed gives it ends with the same key.
+    let id = busy["record_id"].as_str().unwrap();
+    let id = id.replace("SpanSignature:", "log:v1:");
+    let gone = json!({
+        "record_type": "tombstone", "id": "log:v1:gone", "schema_version": 1,
+        "deleted_id": id, "summary": "removed",
+    });
+    let gone = GraphRecord::from_json_str(&gone.to_string()).unwrap();
+    write_reports(&demo.store, &[gone], None, Dangling::Refuse).unwrap();
+    let answer = blast_radius(&demo.store, &question).unwrap();
+    assert_eq!(answer["runtime"][0]["name"], "quiet", "{answer}");
+    assert_eq!(answer["counts"]["runtime_spans"], 1);
 }

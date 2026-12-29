@@ -6,8 +6,8 @@ use aletheia_egregore::evidence_answers::tool_hot_paths_from_records;
 use aletheia_egregore::feed_formats::pick_repository_id;
 use aletheia_egregore::git_command::git;
 use aletheia_egregore::history::scan_repository_history_with_override;
-use aletheia_egregore::ir::GraphRecord;
-use egregore_extract::{Extractor, Repository, feeds};
+use aletheia_egregore::ir::{GraphRecord, LogPayload};
+use egregore_extract::{Dangling, Extractor, Repository, feeds, write_reports};
 use egregore_store::Store;
 use egregore_tools::{HotPathsArgs, hot_paths};
 use serde_json::{Value, json};
@@ -97,6 +97,28 @@ impl Demo {
         let id = repo.map(pick_repository_id).unwrap_or_default();
         let graph = aletheia_egregore::feed_formats::import_span_rollups(&lines, &id).unwrap();
         self.records.extend_from_slice(graph.records());
+    }
+
+    /// Deletes a kind of span in both. Its hours stay.
+    fn delete(&mut self, name: &str) {
+        let gone = |record: &&GraphRecord| match record.log_payload() {
+            Some(LogPayload::SpanSignature(span)) => span.name == name,
+            _ => false,
+        };
+        let id = self.records.iter().find(gone).unwrap().id().to_owned();
+        let line = json!({
+            "record_type": "tombstone", "id": format!("log:v1:gone-{name}"),
+            "schema_version": 1, "deleted_id": id, "summary": "removed",
+        });
+        let line = GraphRecord::from_json_str(&line.to_string()).unwrap();
+        write_reports(
+            &self.store,
+            std::slice::from_ref(&line),
+            None,
+            Dangling::Refuse,
+        )
+        .unwrap();
+        self.records.push(line);
     }
 
     /// Asks both, and fails when they do not say the same.
@@ -256,4 +278,20 @@ fn a_store_with_no_or_old_spans_says_so() {
         ..asked()
     });
     assert_eq!(answer["diagnostics"], json!(["no_rows_in_window"]));
+}
+
+#[test]
+fn a_deleted_kind_of_span_has_no_row() {
+    let mut demo = Demo::new();
+    let hour = "2026-12-13T22:00:00Z";
+    demo.add(
+        Some(NAME),
+        &["gone", "stays"].map(|name| span(name, None, &line(1), hour, 1)),
+    );
+    demo.delete("gone");
+    let answer = demo.same(&asked());
+    assert_eq!(answer["rows"][0]["name"], "stays", "{answer}");
+    assert_eq!(answer["total_rows"], 1);
+    demo.delete("stays");
+    demo.same(&asked());
 }

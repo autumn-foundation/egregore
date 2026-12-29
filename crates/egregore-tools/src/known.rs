@@ -307,6 +307,7 @@ impl<'v, 's> Named<'v, 's> {
             let with = [("function", Stored::from(function.as_str()))];
             found.extend(questions::SPANS_NAMED.ask(store, &with)?);
         }
+        found.retain(|span| span.live);
         found.sort_by_key(Entry::id);
         found.dedup_by_key(|span| span.id());
         let keys: BTreeSet<&str> = found.iter().map(Entry::key).collect();

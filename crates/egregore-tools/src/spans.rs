@@ -152,9 +152,12 @@ fn signature_id(hour: &GraphRecord) -> Option<&str> {
     }
 }
 
+/// Whether a kind of span is live and in the scope. A deleted one keeps its
+/// hours, which hold other kinds too.
 fn within(span: &Entry, scope: Option<&Entry>, options: &HotPathsOptions<'_>) -> bool {
     let file = span.stored.text("file");
-    scope.is_none_or(|repo| span.stored.text("repo") == Some(repo.key()))
+    span.live
+        && scope.is_none_or(|repo| span.stored.text("repo") == Some(repo.key()))
         && options
             .under
             .is_none_or(|under| file.is_some_and(|file| file.starts_with(under)))
