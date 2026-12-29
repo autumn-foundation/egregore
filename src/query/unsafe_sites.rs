@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
-
-use super::inventory_scope::InventoryView;
-use super::{RepositoryIndex, path_is_under_prefix};
+use super::RepositoryIndex;
+use super::inventory_scope::{InventoryView, symbols_by_path};
 use crate::ir::{GraphRecord, NodeKind};
 
 // ── Unsafe-code surface inventory (issue #222) ───────────────────────────────
@@ -66,182 +64,32 @@ pub fn unsafe_sites<'a>(
     let view = InventoryView::resolve(records, path_prefix, at, index, repo)?;
     view.require_scope(records, NodeKind::UnsafeSite)?;
 
-    // 4. Symbol spans per path, for enclosing-symbol resolution.
-    //
-    // Coalesce non-temporal Symbol versions to the latest write per id (issue
-    // #432): over an append-only `--graph` a symbol revived AFTER its own
-    // tombstone leaves several physical writes whose spans can differ, and the
-    // embedded `--data-dir` read exposes only the latest. Without coalescing, a
-    // STALE pre-tombstone span could be accepted as the enclosing symbol (the
-    // `same_file_version` current-view check reads only liveness, not version
-    // recency), diverging from `--data-dir`. History-backed (temporal) versions
-    // are kept individually — `same_file_version` already keys them by commit.
-    let latest_symbol: BTreeMap<&str, usize> = records
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| match r {
-            GraphRecord::Node {
-                kind: NodeKind::Symbol,
-                id,
-                temporal: None,
-                span: Some(_),
-                repo_relative_path: Some(_),
+    // 4-5. The latest write of each marker in scope, in row order, with the
+    //      innermost symbol that encloses it.
+    let symbols = symbols_by_path(records);
+    let sites = view
+        .markers(records, NodeKind::UnsafeSite)
+        .into_iter()
+        .filter_map(|record| {
+            let GraphRecord::Node {
+                name: Some(site_kind),
                 ..
-            } => Some((id.as_str(), i)),
-            _ => None,
+            } = record
+            else {
+                return None;
+            };
+            Some(UnsafeSiteLead {
+                record,
+                site_kind,
+                enclosing_symbol: view.innermost_enclosing(&symbols, record),
+            })
         })
         .collect();
-    let mut symbols_by_path: BTreeMap<&str, Vec<&GraphRecord>> = BTreeMap::new();
-    for (i, record) in records.iter().enumerate() {
-        if let GraphRecord::Node {
-            kind: NodeKind::Symbol,
-            id,
-            repo_relative_path: Some(path),
-            span: Some(_),
-            temporal,
-            ..
-        } = record
-        {
-            if temporal.is_none() && latest_symbol.get(id.as_str()) != Some(&i) {
-                continue;
-            }
-            symbols_by_path
-                .entry(path.as_str())
-                .or_default()
-                .push(record);
-        }
-    }
-
-    let same_file_version = |site: &GraphRecord, symbol: &GraphRecord| -> bool {
-        let site_commit = match site {
-            GraphRecord::Node { temporal, .. } => temporal.as_ref().map(|t| t.git_commit.as_str()),
-            _ => None,
-        };
-        let symbol_commit = match symbol {
-            GraphRecord::Node { temporal, .. } => temporal.as_ref().map(|t| t.git_commit.as_str()),
-            _ => None,
-        };
-        match (site_commit, symbol_commit) {
-            (Some(site_sha), Some(symbol_sha)) => site_sha == symbol_sha,
-            (None, None) => !view.is_tombstoned(symbol.id()),
-            _ => false,
-        }
-    };
-
-    // Latest-write-wins coalescing (issue #432): over an append-only `--graph`
-    // the same non-temporal `UnsafeSite` id can appear as several physical writes
-    // — a re-ingest, or a re-add after a tombstone. The embedded `--data-dir`
-    // read collapses these to the latest version, so emit only the latest write
-    // per id here too; without this the lane over-counts one live site as several
-    // rows (the mirror of the pre-fix tombstone under-count). Temporal history
-    // versions are keyed by commit and kept individually.
-    let latest_nontemporal: BTreeMap<&str, usize> = records
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| match r {
-            GraphRecord::Node {
-                kind: NodeKind::UnsafeSite,
-                id,
-                temporal: None,
-                ..
-            } => Some((id.as_str(), i)),
-            _ => None,
-        })
-        .collect();
-
-    // 5. Collect, resolve enclosing symbols, and order deterministically.
-    let mut sites: Vec<UnsafeSiteLead<'a>> = Vec::new();
-    for (record_index, record) in records.iter().enumerate() {
-        let GraphRecord::Node {
-            kind: NodeKind::UnsafeSite,
-            id,
-            name: Some(site_kind),
-            repo_relative_path: Some(path),
-            span: Some(site_span),
-            temporal,
-            ..
-        } = record
-        else {
-            continue;
-        };
-        if temporal.is_none() && latest_nontemporal.get(id.as_str()) != Some(&record_index) {
-            continue;
-        }
-        if !view.owned_by_repo(record) || !view.in_selected_view(record) {
-            continue;
-        }
-        if let Some(prefix) = view.prefix
-            && !path_is_under_prefix(path.as_str(), prefix)
-        {
-            continue;
-        }
-
-        let enclosing_symbol = symbols_by_path
-            .get(path.as_str())
-            .into_iter()
-            .flatten()
-            .filter(|symbol| {
-                let GraphRecord::Node {
-                    span: Some(symbol_span),
-                    ..
-                } = symbol
-                else {
-                    return false;
-                };
-                symbol_span.start_byte <= site_span.start_byte
-                    && site_span.end_byte <= symbol_span.end_byte
-                    && same_file_version(record, symbol)
-                    // Repository-boundary honesty: two repositories can share
-                    // a repo-relative path (and, for clones of one history,
-                    // even a commit SHA), so the enclosing symbol must belong
-                    // to the site's own repository — never a same-path symbol
-                    // from another repository.
-                    && index.owner_of(symbol.id()) == index.owner_of(record.id())
-            })
-            .min_by(|a, b| {
-                let width = |r: &GraphRecord| match r {
-                    GraphRecord::Node {
-                        span: Some(span), ..
-                    } => span.end_byte - span.start_byte,
-                    _ => usize::MAX,
-                };
-                width(a).cmp(&width(b)).then_with(|| a.id().cmp(b.id()))
-            })
-            .copied();
-
-        sites.push(UnsafeSiteLead {
-            record,
-            site_kind,
-            enclosing_symbol,
-        });
-    }
-
-    sites.sort_by(|a, b| unsafe_site_sort_key(a).cmp(&unsafe_site_sort_key(b)));
 
     Ok(UnsafeSitesInventory {
         sites,
         at_commit: view.at_commit,
     })
-}
-
-/// Deterministic ordering key for unsafe-site rows:
-/// `(repo_relative_path, span.start_byte, git_commit, record_id)`.
-fn unsafe_site_sort_key<'k>(site: &UnsafeSiteLead<'k>) -> (&'k str, usize, &'k str, &'k str) {
-    match site.record {
-        GraphRecord::Node {
-            repo_relative_path,
-            span,
-            temporal,
-            id,
-            ..
-        } => (
-            repo_relative_path.as_deref().unwrap_or(""),
-            span.map_or(0, |s| s.start_byte),
-            temporal.as_ref().map_or("", |t| t.git_commit.as_str()),
-            id.as_str(),
-        ),
-        _ => ("", 0, "", ""),
-    }
 }
 
 #[cfg(test)]

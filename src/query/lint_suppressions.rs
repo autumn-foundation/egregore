@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use super::inventory_scope::InventoryView;
-use super::{RepositoryIndex, path_is_under_prefix};
+use super::RepositoryIndex;
+use super::inventory_scope::{InventoryView, symbols_by_path};
 use crate::ir::{GraphRecord, LintSuppressionScope, NodeKind};
 
 // ── Lint-suppression inventory (issue #227) ─────────────────────────────────
@@ -83,50 +83,7 @@ pub fn lint_suppressions<'a>(
     view.require_scope(records, NodeKind::LintSuppression)?;
 
     // 4. Symbol spans per path, for enclosing-symbol resolution.
-    //
-    // Coalesce non-temporal Symbol versions to the latest write per id (issue
-    // #432): over an append-only `--graph` a symbol revived AFTER its own
-    // tombstone leaves several physical writes whose spans can differ, and the
-    // embedded `--data-dir` read exposes only the latest. Without coalescing, a
-    // STALE pre-tombstone span could be accepted as the enclosing symbol (the
-    // `same_file_version` current-view check reads only liveness, not version
-    // recency), diverging from `--data-dir`. History-backed (temporal) versions
-    // are kept individually — `same_file_version` already keys them by commit.
-    let latest_symbol: BTreeMap<&str, usize> = records
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| match r {
-            GraphRecord::Node {
-                kind: NodeKind::Symbol,
-                id,
-                temporal: None,
-                span: Some(_),
-                repo_relative_path: Some(_),
-                ..
-            } => Some((id.as_str(), i)),
-            _ => None,
-        })
-        .collect();
-    let mut symbols_by_path: BTreeMap<&str, Vec<&GraphRecord>> = BTreeMap::new();
-    for (i, record) in records.iter().enumerate() {
-        if let GraphRecord::Node {
-            kind: NodeKind::Symbol,
-            id,
-            repo_relative_path: Some(path),
-            span: Some(_),
-            temporal,
-            ..
-        } = record
-        {
-            if temporal.is_none() && latest_symbol.get(id.as_str()) != Some(&i) {
-                continue;
-            }
-            symbols_by_path
-                .entry(path.as_str())
-                .or_default()
-                .push(record);
-        }
-    }
+    let symbols = symbols_by_path(records);
 
     // Module/Import nodes per path, for the outer-attribute blocker check:
     // an outer `#[allow]` whose nearest following item is a `use` or `mod`
@@ -149,69 +106,18 @@ pub fn lint_suppressions<'a>(
         }
     }
 
-    let same_file_version = |row: &GraphRecord, symbol: &GraphRecord| -> bool {
-        let row_commit = match row {
-            GraphRecord::Node { temporal, .. } => temporal.as_ref().map(|t| t.git_commit.as_str()),
-            _ => None,
-        };
-        let symbol_commit = match symbol {
-            GraphRecord::Node { temporal, .. } => temporal.as_ref().map(|t| t.git_commit.as_str()),
-            _ => None,
-        };
-        match (row_commit, symbol_commit) {
-            (Some(row_sha), Some(symbol_sha)) => row_sha == symbol_sha,
-            (None, None) => !view.is_tombstoned(symbol.id()),
-            _ => false,
-        }
-    };
-
-    // Latest-write-wins coalescing (issue #432): over an append-only `--graph`
-    // the same non-temporal `LintSuppression` id can appear as several physical
-    // writes — a re-ingest, or a re-add after a tombstone. The embedded
-    // `--data-dir` read collapses these to the latest version, so emit only the
-    // latest write per id here too; without this the lane over-counts one live
-    // suppression as several rows (the mirror of the pre-fix tombstone under-count).
-    // Temporal history versions are keyed by commit and kept individually.
-    let latest_nontemporal: BTreeMap<&str, usize> = records
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| match r {
-            GraphRecord::Node {
-                kind: NodeKind::LintSuppression,
-                id,
-                temporal: None,
-                ..
-            } => Some((id.as_str(), i)),
-            _ => None,
-        })
-        .collect();
-
-    // 5. Collect, resolve enclosing symbols, and order deterministically.
+    // 5. The latest write of each suppression in scope, in row order.
     let mut suppressions: Vec<LintSuppressionRow<'a>> = Vec::new();
-    for (record_index, record) in records.iter().enumerate() {
+    for record in view.markers(records, NodeKind::LintSuppression) {
         let GraphRecord::Node {
-            kind: NodeKind::LintSuppression,
-            id,
             lint_suppression: Some(facts),
             repo_relative_path: Some(path),
             span: Some(suppression_span),
-            temporal,
             ..
         } = record
         else {
             continue;
         };
-        if temporal.is_none() && latest_nontemporal.get(id.as_str()) != Some(&record_index) {
-            continue;
-        }
-        if !view.owned_by_repo(record) || !view.in_selected_view(record) {
-            continue;
-        }
-        if let Some(prefix) = view.prefix
-            && !path_is_under_prefix(path.as_str(), prefix)
-        {
-            continue;
-        }
 
         // Enclosing-symbol resolution (issue #227): an inner `#![allow(...)]`
         // applies to the *enclosing* item, so it resolves by span containment
@@ -223,40 +129,9 @@ pub fn lint_suppressions<'a>(
         // candidate means the attribute annotates the nearer node, not a
         // symbol, and the row honestly reports no enclosing symbol.
         let enclosing_symbol = if facts.is_inner || facts.scope != LintSuppressionScope::Item {
-            symbols_by_path
-                .get(path.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|symbol| {
-                    let GraphRecord::Node {
-                        span: Some(symbol_span),
-                        ..
-                    } = symbol
-                    else {
-                        return false;
-                    };
-                    symbol_span.start_byte <= suppression_span.start_byte
-                        && suppression_span.end_byte <= symbol_span.end_byte
-                        && same_file_version(record, symbol)
-                        // Repository-boundary honesty: two repositories can share
-                        // a repo-relative path (and, for clones of one history,
-                        // even a commit SHA), so the enclosing symbol must belong
-                        // to the suppression's own repository — never a same-path
-                        // symbol from another repository.
-                        && index.owner_of(symbol.id()) == index.owner_of(record.id())
-                })
-                .min_by(|a, b| {
-                    let width = |r: &GraphRecord| match r {
-                        GraphRecord::Node {
-                            span: Some(span), ..
-                        } => span.end_byte - span.start_byte,
-                        _ => usize::MAX,
-                    };
-                    width(a).cmp(&width(b)).then_with(|| a.id().cmp(b.id()))
-                })
-                .copied()
+            view.innermost_enclosing(&symbols, record)
         } else {
-            let candidate = symbols_by_path
+            let candidate = symbols
                 .get(path.as_str())
                 .into_iter()
                 .flatten()
@@ -269,8 +144,7 @@ pub fn lint_suppressions<'a>(
                         return false;
                     };
                     symbol_span.start_byte >= suppression_span.end_byte
-                        && same_file_version(record, symbol)
-                        && index.owner_of(symbol.id()) == index.owner_of(record.id())
+                        && view.same_file_version(record, symbol)
                 })
                 .min_by(|a, b| {
                     let start = |r: &GraphRecord| match r {
@@ -303,8 +177,7 @@ pub fn lint_suppressions<'a>(
                         };
                         blocker_span.start_byte > suppression_span.end_byte
                             && blocker_span.start_byte < candidate_start
-                            && same_file_version(record, blocker)
-                            && index.owner_of(blocker.id()) == index.owner_of(record.id())
+                            && view.same_file_version(record, blocker)
                     });
                 (!blocked).then_some(symbol)
             })
@@ -319,34 +192,10 @@ pub fn lint_suppressions<'a>(
         });
     }
 
-    suppressions.sort_by(|a, b| lint_suppression_sort_key(a).cmp(&lint_suppression_sort_key(b)));
-
     Ok(LintSuppressionInventory {
         suppressions,
         at_commit: view.at_commit,
     })
-}
-
-/// Deterministic ordering key for lint-suppression rows:
-/// `(repo_relative_path, span.start_byte, git_commit, record_id)`.
-fn lint_suppression_sort_key<'k>(
-    row: &LintSuppressionRow<'k>,
-) -> (&'k str, usize, &'k str, &'k str) {
-    match row.record {
-        GraphRecord::Node {
-            repo_relative_path,
-            span,
-            temporal,
-            id,
-            ..
-        } => (
-            repo_relative_path.as_deref().unwrap_or(""),
-            span.map_or(0, |s| s.start_byte),
-            temporal.as_ref().map_or("", |t| t.git_commit.as_str()),
-            id.as_str(),
-        ),
-        _ => ("", 0, "", ""),
-    }
 }
 
 #[cfg(test)]
