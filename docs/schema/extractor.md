@@ -51,6 +51,9 @@ The links of the file itself, such as its imports, count from the first line.
 
 - It compares each file with what the store has, and writes the difference. The
   same code again writes nothing, also from a new process.
+- When no read file and no package of a manifest differs from the last write, an
+  extractor does not work out again what the code means. So a commit of the docs
+  costs little ([numbers](../perf/store-replay-baselines.md)).
 - A write that changes something adds one `Ingest` node, and sets `head`, `dirty`
   and `ingested` of the `Repo`. A new problem, such as a file that no parser can
   read, is a change too. A file with a syntax error is read and is a problem as

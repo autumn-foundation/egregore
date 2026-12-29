@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use aletheia_egregore::crate_attribution::ManifestPackageFact;
 use egregore_store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, StoreError,
     Tally, ValidTime, Value,
@@ -31,6 +32,9 @@ pub struct Written {
     /// The digest of the wants of each file.
     files: HashMap<NodeRef, [u8; 32]>,
     shared: Option<Shared>,
+    /// The manifests next to the read files. `None` when a file was read or
+    /// forgotten since. What the code means depends on nothing else.
+    pub manifests: Option<Vec<ManifestPackageFact>>,
 }
 
 #[derive(Debug)]
@@ -114,6 +118,11 @@ impl<'a> Write<'a> {
             gone: Vec::new(),
             shared_gone: Vec::new(),
         })
+    }
+
+    /// The tree has this file, and it is as the last write left it.
+    pub fn same_file(&mut self, file: &NodeRef) {
+        self.unnamed.remove(file);
     }
 
     /// The tree has this file, with these nodes and links.
