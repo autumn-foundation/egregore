@@ -7,11 +7,69 @@ measure again before you call it fixed.
 
 ## The verdict path
 
-A pull request waits on the seven jobs of `.github/workflows/ci.yml`, all on
+A pull request waits on the nine jobs of `.github/workflows/ci.yml`, all on
 `ubuntu-latest` (4 vCPU, 16 GB for this public repository), all in parallel.
-The slowest job is the critical path. Means over the last 15 successful CI
-runs (2026-12-11 to 2026-12-14), from the GitHub Actions job and step
-timestamps:
+The slowest job is the critical path. Mean job wall time over the 42
+successful CI runs from 2026-12-26 18:00 to 2026-12-28 10:00 UTC, by what the
+job found in the build cache:
+
+| Job | Full hit | Partial hit | Miss |
+| --- | --- | --- | --- |
+| `test (default)` | 998 s | 1027 s | 1077 s |
+| `test (nova)` | 974 s | 1062 s | 1258 s |
+| `test (all-features)` | 956 s | 1000 s | 1510 s |
+| `new store` | 416 s | 556 s | 805 s |
+| `test (no-default-features)` | 358 s | 380 s | 539 s |
+| `cold query-latency budget` | 296 s | 331 s | 843 s |
+| `structural query latency budget + scaling gate` | 162 s | 192 s | 481 s |
+| `fmt + clippy` | 128 s | 127 s | 362 s |
+| `Verus proofs` | 51 s | 61 s | 65 s |
+
+The test cells' own time varies with the runner that they get: the
+integration binary takes 460 s to 850 s on the same tests. So compare means,
+and not one run with another.
+
+### Build caches: only trunk saves them
+
+GitHub keeps 10 GiB of caches for this repository and evicts the least
+recently used. One set (a cache for each job of `ci.yml`, the release job's
+and the embedding model) is about 8.2 GB since the `new store` and `Verus
+proofs` jobs came on 2026-12-27. Until 2026-12-28 pull requests saved caches
+too. A cache that a pull request saves can be read by that pull request only,
+so each copy pushed out one of trunk's, the next pull request missed, built
+every dependency again and saved one more copy. From 2026-12-28 06:00 every
+pull request ran with 3 to 7 misses out of 9.
+
+A miss in an embeddings-enabled test cell makes the critical path 1374 s
+instead of 1109 s (means of 6 and 36 runs). A run with five or more misses
+uses 104 job-minutes instead of 67.
+
+Now every `rust-cache` step has `save-if` for trunk only, and
+`plan::tests::only_trunk_saves_a_ci_build_cache` in `xtask` fails when one
+does not. A pull request that changes `Cargo.lock` or a manifest still
+restores trunk's cache as a partial hit, and builds the changed crates on
+each push.
+
+`docs/ci/cache_replay.py` replays the caches of real runs under either rule:
+
+```bash
+python3 docs/ci/cache_replay.py collect --since 2026-12-26T18:00 > events.tsv
+python3 docs/ci/cache_replay.py replay docs/ci/cache-events-2026-12-28.tsv --save all
+python3 docs/ci/cache_replay.py replay docs/ci/cache-events-2026-12-28.tsv --save trunk
+```
+
+| 392 cache restores of `ci.yml` | Full | Partial | Miss |
+| --- | --- | --- | --- |
+| in the job logs | 283 | 57 | 52 |
+| replay, every run saves (agrees with the log on 377) | 277 | 55 | 60 |
+| replay, only trunk saves | 271 | 114 | 7 |
+
+The last row is a prediction. To check it, collect the events again after the
+rule has been on trunk for a day.
+
+### Timings of 2026-12-11 to 2026-12-14
+
+Means over 15 successful CI runs, when there were seven jobs:
 
 | Job | Job wall time (mean / max) | Main step (mean) |
 | --- | --- | --- |
@@ -102,6 +160,24 @@ the defect deterministically instead of waiting for a 1-in-100 run):
   different second on every call and run the whole integration binary. Before:
   exactly two tests red (the two above), 4540 passed. After: green.
 
+### Census 2026-12-21 to 2026-12-28
+
+358 `CI` runs: 177 green, 163 cancelled by newer pushes, 18 failed, none
+re-run. Nothing in this table is open on trunk.
+
+| Test | Failures seen | Signature | Mechanism | Status |
+| --- | --- | --- | --- | --- |
+| `scan_logs::log_outside_the_repo_stores_its_file_name_and_never_its_host_path` | 11 runs of 11 branches, all on 2026-12-22 | the sets of `log:v3:` IDs of two scans differ | wall clock: a log line with no timestamp takes the time of the scan into its ID | fixed by `608f7d6` (IDs compared for timestamped lines only) |
+| `serve::both_services_say_why_they_stop_and_how_the_last_run_ended` | 1 (trunk, `e2813d2`) | `last_phase` is `starting`, not `serving` | **product** race: `eg serve` printed `listening` before it recorded that it serves, so a kill in between left the wrong phase | fixed by `57c0862` in the product |
+| `serve_feed::a_redelivered_batch_adds_nothing_in_any_feed` | 1 run, 2 cells | `Task` and `ExternalLink` count 2, not 1 | a real failure on its branch, fixed there (`963f68b`) | (branch) |
+| `daemon::daemon_ingest_takes_a_graph_that_repeats_a_record_id` | 1 run, 1 cell | the last write of the import does not stand | copies of one ID came in an order that varied, fixed on its branch (`600e461`) | (branch) |
+| `git_config_command_exec::*` | 1 run, all 4 cells | the repository's program ran | a real failure on its branch | (branch) |
+
+The other three failed runs did not compile: one branch without the
+`embeddings` feature, and trunk twice (`c633788`, `4031dad`, 2026-12-23).
+Each merged pull request was green alone; the merge of them was not. CI tests
+a pull request on the trunk of its last push, so this class stays possible.
+
 ## Local measurements (2026-12-14, trunk `deb46ea`)
 
 Taken on a 4-core, 15 GB container, the same shape as the CI runner.
@@ -132,6 +208,30 @@ that blocks it (`init::init_bootstraps_git_repo_with_real_embeddings`,
 `semantic_drift_calibration::eval_drift_calibrates_successfully_and_is_deterministic_across_five_runs`).
 They pass on CI, which reaches the Hub and caches the model. Skip them with
 `--skip <name>` when measuring offline; never count them as flakes.
+
+## Local measurements (2026-12-28, trunk `2b8eddb`)
+
+One shuffled run of every binary of each config at 4 threads, on the same kind
+of container as above: a canary for order dependence, not a flake rate. The
+five Hub tests are skipped.
+
+| Config | Seed | Tests | Failures | Wall time |
+| --- | --- | --- | --- | --- |
+| `default` | 3001 | 7996 | 0 | 724 s |
+| `nova` | 4001 | 7997 | 0 | 702 s |
+| `all-features` | 5001 | 7997 | 0 | 674 s |
+| `no-default-features` | 6001 | 6464 | 0 | 307 s |
+
+The lib unit tests are the fastest-growing part of the critical path: 28 s on
+2026-12-14, 108 s to 198 s now on CI, 139 s here at 4 threads. Few tests own
+it (`--report-time`; the time includes the wait for the two permits of
+`embedded_store_gate`):
+
+| Test (in `adapters::aletheiadb`) | In the suite | Alone |
+| --- | --- | --- |
+| `bulk_tests::only_a_current_state_write_revives_a_tombstoned_edge` | 115 s | 20 s (3 s of CPU: it opens 162 stores and waits for the disk) |
+| `neighborhood::tests::a_partial_read_answers_as_a_full_read_does` | 58 s | 36 s |
+| `neighborhood::tests::a_partial_read_of_versions_is_a_partial_read_of_copies` | 42 s | not measured |
 
 ## Quarantine ledger
 

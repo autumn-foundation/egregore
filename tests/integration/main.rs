@@ -22,6 +22,7 @@ mod allocator;
 mod ambiguous_time_views;
 mod antigravity;
 mod asof_file_symbols;
+mod async_blocking;
 mod author_attribution_doc;
 mod autoindex;
 mod bare_name_suggestions;
