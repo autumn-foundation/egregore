@@ -1342,6 +1342,8 @@ Failures are stable, machine-readable JSON on stderr with exit code `1`:
   drift`, `eg query semantic`) stay usable in a multi-repo store: every row
   carries `repository_id` and `repository`, and colliding rows from different
   repositories are returned side by side — never merged across the boundary.
+  `eg query orient` gives each repository its own module tree
+  ([`orient.md`](orient.md)).
 - **Unscoped single-answer time views** (`eg query symbol --as-of`, `--at`)
   fail closed on a collision with
   `{"code":"ambiguous_repository","repositories":[…]}` and exit `1`, because a

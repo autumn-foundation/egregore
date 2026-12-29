@@ -24,6 +24,26 @@ Read-only and byte-identical across runs on an unchanged graph.
   code-edge count (`CONTAINS`, `DEFINES`, `IMPORTS`, `REFERENCES`, `CALLS`,
   `IMPLEMENTS`, `MENTIONS`, `CONSTRUCTS`, `REGISTERS_ROUTE`), ties by record ID.
 
+## Several repositories in one store
+
+Without `--repo` the map covers every repository in the store and keeps them
+apart, because two of them can hold the same path (issue #778):
+
+* Each repository has its own module tree. `module_tree` lists them one after
+  the other, by repository handle, then ID, so it can hold two top-level nodes
+  with the same `path`.
+* Entry points, top-level tree nodes and top referenced symbols carry
+  `repository_id` and `repository`, also when the store holds one repository.
+  The fields are absent when the graph does not say who owns a row. A node
+  below the top level belongs to the repository of its top-level node.
+* Text output with several repositories prints a `Repository <name> (<id>):`
+  line above each tree and `[<name>]` after the other rows. Rows without an
+  owner say `unattributed`.
+* `--limit` applies to the whole ranking, so a large repository can fill it.
+  Use `--repo <id>` for the map of one repository.
+
+The order of ingestion does not change the answer.
+
 ## `--depth` (dogfooding follow-up to #532)
 
 Cuts the module tree at `N` levels (`1` = top-level entries only; `0` is read
@@ -54,6 +74,8 @@ each. Same rule as `eg query load-bearing`.
 
 ## Honest limits
 
+* A symbol without a recorded owner counts toward the file at its path when one
+  repository has that path. When several do, no attributed file counts it.
 * The map reflects what the scan indexed: pin `[scan] exclude` in
   `egregore.toml` to keep fixture crates and corpora out of it (see
   `docs/cli/scan.md`, "Operator scan scope").
