@@ -275,7 +275,7 @@ fn is_borrowing_macro(node: Node<'_>, name: &str) -> bool {
 /// tree then holds what they run. `parse` reads a body, if it can.
 pub(super) fn with_macros_as_calls(source: &str, parse: impl Fn(&str) -> Option<Tree>) -> String {
     let mut best = source.to_owned();
-    if !may_lock(source) {
+    if !source.contains("!(") {
         return best;
     }
     // Each round uncovers the macros inside those of the round before.
@@ -631,11 +631,11 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         }
     }
 
-    fn variable(&mut self, name: usize) -> Option<&mut Live<'t>> {
+    /// The guards that `variable` holds.
+    fn held_by(&mut self, variable: usize) -> impl Iterator<Item = &mut Live<'t>> {
         self.live
             .iter_mut()
-            .rev()
-            .find(|live| live.variable == Some(name))
+            .filter(move |live| live.variable == Some(variable))
     }
 
     /// The guard variable that `value` hands on, itself (`guard`, or `pair.0`)
@@ -687,7 +687,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
 
     /// Lets the guard variable `given.from` go on as `to`.
     fn hand_over(&mut self, given: &GivenBack, to: Option<usize>, in_pair: bool) {
-        if let Some(live) = self.variable(given.from) {
+        for live in self.held_by(given.from) {
             live.released = false;
             live.variable = to;
             live.in_pair = in_pair;
@@ -792,11 +792,10 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             self.guard_sources(tail, &mut sources);
         }
         for source in &sources {
-            if let Some(live) = self
-                .body
-                .bound_at(*source)
-                .and_then(|variable| self.variable(variable))
-            {
+            let Some(variable) = self.body.bound_at(*source) else {
+                continue;
+            };
+            for live in self.held_by(variable) {
                 live.node = *source;
                 live.variable = None;
             }
@@ -866,34 +865,32 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             .flatten();
         if let Some(given) = given_back {
             // What the variable held until now ends here.
-            if let Some(name) = name.filter(|name| *name != given.from)
-                && let Some(old) = self.variable(name)
-            {
-                old.released = true;
-                old.variable = None;
+            if let Some(name) = name.filter(|name| *name != given.from) {
+                for old in self.held_by(name) {
+                    old.released = true;
+                    old.variable = None;
+                }
             }
             self.hand_over(&given, name, given.in_pair);
             return;
         }
         let mut sources = Vec::new();
         self.guard_sources(right, &mut sources);
-        let new = self.live[base..]
+        // What the variable held ends when the new value is there: a new guard
+        // takes the place of an old one, and `g = None` leaves none.
+        let Some(name) = name else { return };
+        let mut new = self.live[base..]
             .iter()
-            .find(|live| sources.contains(&live.node))
-            .map(|live| live.guard);
-        let Some(live) = name.and_then(|name| self.variable(name)) else {
-            return;
-        };
-        // The old guard ends when the new one is there.
-        if let Some(new) = new {
-            live.guard = new;
-            live.released = false;
-            self.live
-                .retain(|live| live.guard != new || live.variable.is_some());
-        } else {
-            // `g = None` drops what `g` held.
-            live.released = true;
+            .filter(|live| sources.contains(&live.node))
+            .map(|live| live.guard)
+            .collect::<Vec<_>>()
+            .into_iter();
+        for live in self.held_by(name) {
+            let next = new.next();
+            live.released = next.is_none();
+            live.guard = next.unwrap_or(live.guard);
         }
+        self.live.truncate(base);
     }
 
     /// Reads the condition of an `if` or `while`. What an `if let` looks at
@@ -1070,12 +1067,10 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
 
     /// Ends the guard that the variable at `name` holds.
     fn release(&mut self, name: Node<'t>) {
-        if let Some(live) = self
-            .body
-            .bound_at(name)
-            .and_then(|variable| self.variable(variable))
-        {
-            live.released = true;
+        if let Some(variable) = self.body.bound_at(name) {
+            for live in self.held_by(variable) {
+                live.released = true;
+            }
         }
     }
 

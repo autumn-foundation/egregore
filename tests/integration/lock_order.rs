@@ -302,6 +302,19 @@ fn a_guard_is_followed_from_variable_to_variable() {
             "let g = self.a.lock().unwrap(); drop(Some(g)); self.b.lock().unwrap();",
             false,
         ),
+        // One variable may hold several guards.
+        (
+            "let g = (self.a.lock().unwrap(), self.w.try_read()); drop(g); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let mut g = (self.a.lock().unwrap(), self.w.try_read()); g = none(); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let g = (self.a.lock().unwrap(), self.a.try_lock()); let h = g; drop(h); self.b.lock().unwrap();",
+            false,
+        ),
         // A block yields its last expression and ends the rest.
         (
             "let g = { self.a.lock().unwrap() }; self.b.lock().unwrap();",
@@ -471,9 +484,18 @@ fn a_function_that_returns_a_guard_takes_the_lock_for_its_caller() {
          fn hold(&self) -> MutexGuard<'_, Vec<u8>> {{ self.a.lock().unwrap_or_else(PoisonError::into_inner) }}\n\
          fn count(&self) -> usize {{ self.a.lock().unwrap().len() }}\n\
          pub fn held(&self) {{ let g = self.hold(); self.b.lock().unwrap(); }}\n\
+         fn b(&self) -> u8 {{ *self.b.lock().unwrap() }}\n\
+         pub fn a_print(&self) {{ let g = self.hold(); println!(\"{{}}\", self.b()); }}\n\
          pub fn free(&self) {{ let g = self.count(); self.w.write().unwrap(); }}\n}}\n"
     );
-    assert_eq!(rows_of(&source), ["consistent S.a > S.b @ held"]);
+    let report = ask(
+        &scan_files(&[("src/lib.rs", &source)]),
+        &LockOrderOptions::default(),
+    )
+    .expect("orders");
+    assert_eq!(lines(&report), ["consistent S.a > S.b @ held"]);
+    // `held`, and `a_print` through a macro and no lock method of its own.
+    assert_eq!(report.rows[0].function_count, 2);
 }
 
 #[test]
