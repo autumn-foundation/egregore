@@ -22,6 +22,7 @@ symbols. The pins are in `scripts/perf/tool-answers-callgrind.sh`.
 | `cited` | a claim about a symbol of the history |
 | `pinned` | the same with `as_of_commit` |
 | `batch` | 20 claims about 20 symbols of the history |
+| `resent` | `batch` again, which the store holds already |
 | `place` | a claim about a path, a span and a commit, with no record ID |
 | `kept` | `cited`, right after a question that read the whole store, which the daemon keeps until the next write |
 
@@ -104,3 +105,37 @@ commits, a commit and a target that are not there, and a batch that writes a
 newer version of what it cites. Every fifth write follows a question that reads
 the store. All answers, and all records of the stores after them, are
 byte-identical (sha256 `bfd36d41…`).
+
+## Baseline of the edge index (trunk e4fb2a4, AletheiaDB 0.6.0)
+
+`Edges` counts the edges read from the engine (`AletheiaDB::get_edge`). `resent`
+is `batch` posted a second time, as a feed does when it catches up: the store
+holds all of it.
+
+| Store | Write | Instructions | Edges | Decoded | Allocator calls |
+| --- | --- | ---: | ---: | ---: | ---: |
+| h100 | plain | 130,235,947 | 54,496 | 11 | 697,408 |
+| h100 | cited | 175,671,170 | 54,797 | 217 | 232,543 |
+| h100 | pinned | 168,607,179 | 54,798 | 217 | 148,113 |
+| h100 | batch | 283,382,521 | 54,818 | 434 | 229,839 |
+| h100 | resent | 276,816,757 | 54,878 | 472 | 220,531 |
+| h100 | place | 2,425,896,677 | 163,444 | 70,759 | 1,825,976 |
+| h100 | kept | 162,005,969 | | | |
+| h200 | plain | 140,772,015 | 58,827 | 11 | 767,755 |
+| h200 | cited | 214,966,606 | 59,428 | 418 | 276,323 |
+| h200 | pinned | 200,903,054 | 59,429 | 418 | 178,563 |
+| h200 | batch | 392,347,853 | 59,449 | 655 | 310,187 |
+| h200 | resent | 381,675,476 | 59,509 | 693 | 298,976 |
+| h200 | place | 2,697,996,460 | 176,437 | 76,695 | 2,050,756 |
+| h200 | kept | 174,918,327 | | | |
+| h400 | plain | 200,470,110 | 82,538 | 11 | 1,223,101 |
+| h400 | cited | 387,092,620 | 83,739 | 822 | 477,956 |
+| h400 | pinned | 340,609,171 | 83,740 | 822 | 301,568 |
+| h400 | batch | 692,547,025 | 83,760 | 1,171 | 461,240 |
+| h400 | resent | 682,187,420 | 83,820 | 1,209 | 450,718 |
+| h400 | place | 4,595,143,707 | 247,568 | 116,220 | 3,533,435 |
+| h400 | kept | 268,949,483 | | | |
+
+Every write reads every edge of the store. `write_chunk_bulk_pass`, where
+`build_edge_index` does it, is 86.9% of `plain`, 66.9% of `cited`, 43.2% of
+`batch` and 41.8% of `resent` at h100.
