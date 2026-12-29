@@ -64,6 +64,11 @@ const SPELLINGS: &[(&str, &str)] = &[
         "git fetch https://bot:p@WardenAt0009@git.example.com/team/app.git",
         "WardenAt0009",
     ),
+    // The user name is a token that another part of the detector knows.
+    (
+        "git clone https://ghp_abcdefghijklmnopqrstuvwxyz0123456789:WardenBoth0010@git.example.com/app.git",
+        "WardenBoth0010",
+    ),
 ];
 
 /// Text that looks like a login in a URL and is none.
