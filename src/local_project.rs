@@ -224,6 +224,23 @@ pub fn import_local_tasks(
     })
 }
 
+/// The project slug in the header of a local task file.
+///
+/// `None` when the first line is not a header, or its slug is not 1 to 64 of
+/// `a-z`, `0-9`, `-`, `_` and `.`. A slug is also the name of a file.
+#[must_use]
+pub fn header_slug(text: &str) -> Option<String> {
+    let first = text.lines().find(|line| !line.trim().is_empty())?;
+    let header: serde_json::Value = serde_json::from_str(first).ok()?;
+    if header.get("kind")?.as_str()? != "header" {
+        return None;
+    }
+    let slug = header.get("project_slug")?.as_str()?;
+    let safe = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b);
+    let ok = (1..=64).contains(&slug.len()) && !matches!(slug, "." | "..");
+    (ok && slug.bytes().all(safe)).then(|| slug.to_owned())
+}
+
 const VALID_TASK_STATUSES: &[&str] = &[
     "open",
     "in_progress",
@@ -266,6 +283,23 @@ pub fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// The text that [`percent_encode`] made `text` from. `None` when nothing did.
+#[must_use]
+pub fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = text.bytes();
+    let mut out = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        out.push(if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            let (high, low) = (digit()?, digit()?);
+            u8::try_from(high * 16 + low).ok()?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Hashless source identity handle: `<encoded_path>:<encoded_local_id>`.
@@ -2381,4 +2415,31 @@ fn emit_external_link_record(
         summary: format!("'{}' has ExternalLink", link.parent_local_id),
         producer: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{percent_decode, percent_encode};
+
+    #[test]
+    fn a_decoded_handle_is_the_text_that_was_encoded() {
+        for text in [
+            "",
+            "a-Z.0_~",
+            "docs/a b.jsonl",
+            "100%",
+            "%2F",
+            "naïve ü:1\n",
+        ] {
+            assert_eq!(percent_decode(&percent_encode(text)).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_text_that_nothing_encoded_has_no_decoding() {
+        // Too short, no hex digits, and bytes that are no text.
+        for text in ["%", "a%2", "%zz", "%+1", "%FF"] {
+            assert_eq!(percent_decode(text), None, "{text}");
+        }
+    }
 }

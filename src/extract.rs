@@ -1,6 +1,6 @@
 //! What the extractor of the new store reads from this crate.
 //!
-//! `crates/egregore-extract` writes code to the store of ADR
+//! `src/engine/extract` writes code to the store of ADR
 //! `the-database-is-the-engine`. It has the same parsers and the same rules as
 //! a scan, through the functions here and through
 //! [`languages::cross_file`](crate::languages::cross_file). It never builds a

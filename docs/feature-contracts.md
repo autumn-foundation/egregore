@@ -2597,6 +2597,29 @@ eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` / `ambigu
 not in the source, and synchronous functions that a framework calls from async code are seen only with
 `--entry`. See `docs/cli/async-blocking.md`.
 
+### `eg query lock-order`
+
+`eg query lock-order` lists the orders in which Rust code takes two locks: `then` is taken while a
+guard of `first` is alive. It walks each stored body in the order it runs, with the scopes of Rust's
+guards (bindings, statement temporaries, `match` / `if let` / `while let` / `for`, `drop`, moves,
+condition variables), and joins the functions by the least fixpoint of what each takes, through
+calls, returned guards, locks passed as arguments and closures that a function runs under its own
+lock. A lock is a declaration: a struct field, a `static`, or a function that returns one. Row
+`verdict`, in answer order: `cycle` (other orders lead from `then` back to `first`), `relock` (the
+very lock that is held), `same_declaration` (perhaps another instance), `consistent`. A row has both
+modes (`exclusive` / `shared`), the best chain as `hop` and `witness`, `named_by` when a caller passes
+the locks in, `function_count`, and `path_resolution`: `resolved`, `stated` (the graph has several
+candidates and the source states the receiver's type or the module of one) or `ambiguous` (only with
+`--include-ambiguous`). `cycles` names every cycle whatever the filters keep. Counted, not guessed:
+`unnamed_acquisition_count`, `unproven_call_count`, `unread_macro_count`,
+`unreadable_function_count`, `test_order_count` (unless `--include-tests`), `depth_capped`.
+`--edition 2021` reads `if let .. else` as before edition 2024. HEAD-anchored over history (head-view
+eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `ambiguous_lock` / bad `--repo`; 2
+`no_rust_functions` / `scope_not_found` / `no_match` (`--lock` names nothing) / `no_locks` /
+`no_lock_orders`. Leads, never proof (`disclaimer`): that two threads run the orders at once is not
+in the source, and neither a missing row nor a missing cycle proves safety. See
+`docs/cli/lock-order.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
@@ -3537,6 +3560,12 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `service_stop`, and the start line says how the last run ended (`last_run`:
 `none`, `clean`, `failed`, `unclean` with `last_phase` and `same_boot`, or
 `unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
+`eg serve --engine` needs no daemon: it opens a store of the new layout itself
+(`src/engine/service.rs`), the feeds write to it and every tool asks it, also
+`query`, which takes Cypher or AQL. It refuses a store of the daemon. `--embed`
+(with `--engine` only) makes the vectors of `search_code`. The GitHub token of a
+request goes to the API base of that request only, and a token of the host never
+does. See "One service" in `docs/cli/serve.md` and `docs/schema/tools.md`.
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
 store of 765,000 records peaks at 5.5 GiB over both processes, where it was
 killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and

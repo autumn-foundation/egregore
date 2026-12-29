@@ -635,6 +635,51 @@ fn another_scan_of_the_same_commits_writes_nothing() {
     assert_eq!(sink.stored_node_ids().len(), nodes);
 }
 
+/// The store keeps an ordinary edge that starts at a placed symbol once,
+/// however often a batch brings it.
+#[test]
+fn an_edge_from_a_placed_symbol_is_written_once() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut sink = open(&repo.file("versions"));
+    place(&mut sink, &graph);
+    let placed = records(&graph)
+        .into_iter()
+        .find(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::Symbol,
+                    ..
+                }
+            ) && sink.history.node_at(record.id(), None).is_some()
+        })
+        .expect("a placed symbol");
+    let mut claim = GraphRecord::node(
+        "agent_memory:v1:claim".to_owned(),
+        NodeKind::Observation,
+        None,
+        None,
+        None,
+        "claim".to_owned(),
+    );
+    if let GraphRecord::Node { schema_version, .. } = &mut claim {
+        *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
+    }
+    let edge = GraphRecord::agent_memory_edge(
+        EdgeLabel::Observes,
+        placed.id().to_owned(),
+        claim.id().to_owned(),
+        None,
+        "claimed by".to_owned(),
+    );
+    let batch = [claim, edge];
+    let first = ingest_records(&batch, &mut sink);
+    assert!(first.is_success(), "{:?}", first.failures);
+    let again = ingest_records(&batch, &mut sink);
+    assert_eq!((again.inserted, again.unchanged), (0, 2));
+}
+
 /// A reader that keeps the last record of an ID gets the newest observation,
 /// whether a scan of the tree went in before the history or after it.
 #[test]

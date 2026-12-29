@@ -159,7 +159,7 @@ struct Region {
 }
 
 /// The last segment of `path`.
-pub(super) fn last_name(path: &str) -> &str {
+pub(in crate::query) fn last_name(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
@@ -222,7 +222,7 @@ pub(super) fn function_item(root: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The parameters of `function` as (name, type) nodes.
-pub(super) fn parameters(function: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
+pub(in crate::query) fn parameters(function: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
     let Some(list) = function.child_by_field_name("parameters") else {
         return Vec::new();
     };
@@ -654,6 +654,17 @@ pub(super) enum ClosureUse {
     CallsHere,
     /// Calls it on a thread that may block.
     Offloads,
+}
+
+/// Whether something called `name` runs a closure at once, on the thread and
+/// at the place it is called from. `None` when that is not known.
+pub(in crate::query) fn runs_closure_here(name: &str, by_method: bool) -> Option<bool> {
+    ClosureUse::by_name(&Receiver {
+        written: String::new(),
+        name: name.to_owned(),
+        by_method,
+    })
+    .map(|closure_use| closure_use == ClosureUse::CallsHere)
 }
 
 impl ClosureUse {

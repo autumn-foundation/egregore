@@ -1,8 +1,8 @@
 # The extractor of the new store
 
 Step 2 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `crates/egregore-extract`. It reads the code of a repository into
-[the new store](store.md). **Nothing in `eg` uses it yet.**
+in `src/engine/extract`. It reads the code of a repository into
+[the new store](store.md). `eg serve --engine` feeds a store with it.
 
 The parsers and the rules that resolve calls are those of `eg scan`. The
 extractor drops the records of a file before it reads the next one, and keeps
@@ -31,7 +31,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 secret in a source, a signature or a doc, as `eg scan` does, and
 `Ingest.redacted` counts them. There is no `--raw-literals` here.
 
-`egregore_store::pack` reads and writes the packed values. Sites count from the
+`engine::store::pack` reads and writes the packed values. Sites count from the
 start of the symbol that has the edge, so code that only moves changes no edge.
 The links of the file itself, such as its imports, count from the first line.
 
@@ -90,6 +90,9 @@ not have, the oldest first.
 - The first call of a process that has commits to write first reads the commit in
   `Repo.head` again, so a new extractor corrects it. When Git no longer has that
   commit, this step does not run.
+- When a branch goes back to a commit that the store has, the live code becomes
+  that of the commit. This is true from just after the last write, and
+  `Commit.time` does not change.
 - A limit on the number of commits is for the first call. A later one leaves no gap.
 - A store that was scanned before it knew a commit takes only the newest one. A
   write is never true before an earlier write.
@@ -103,7 +106,7 @@ On 2026-12-28, 4 cores:
 | egregore | 40 | 73 s | 11 s | 447 MB |
 
 ```powershell
-cargo run --release -p egregore-extract --example replay -- <dir> [newest]
+cargo run --release --example engine_replay -- <dir> [newest]
 ```
 
 ## The comparison with `eg scan`
@@ -134,5 +137,5 @@ store on a machine with 16 GB.
 To compare another repository:
 
 ```powershell
-cargo run --release -p egregore-extract --example parity -- <dir>
+cargo run --release --example engine_parity -- <dir>
 ```
