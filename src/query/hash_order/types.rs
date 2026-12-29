@@ -69,7 +69,7 @@ pub(in crate::query) enum Class {
 #[derive(Debug, Clone)]
 pub(in crate::query) struct Ty<'a> {
     pub(super) class: Class,
-    /// Full path for [`Class::Hash`], else the last segment as written.
+    /// Full path for [`Class::Hash`] and [`ASYNC_LOCKS`], else the last segment as written.
     pub(in crate::query) name: String,
     pub(in crate::query) args: Vec<Self>,
     /// The file whose names the type is written in.
@@ -92,11 +92,32 @@ pub(in crate::query) enum LockKind {
 /// Cells that hold one value, made on first use.
 const LAZY_CELLS: [&str; 5] = ["LazyLock", "OnceLock", "Lazy", "OnceCell", "OnceBox"];
 
+/// Locks whose lock methods return a future: nothing is taken before `.await`.
+/// Their types keep the full path as name.
+const ASYNC_LOCKS: [&str; 8] = [
+    "tokio::sync::Mutex",
+    "tokio::sync::RwLock",
+    "async_lock::Mutex",
+    "async_lock::RwLock",
+    "async_std::sync::Mutex",
+    "async_std::sync::RwLock",
+    "futures::lock::Mutex",
+    "futures_util::lock::Mutex",
+];
+
 impl Ty<'_> {
+    /// Whether this is a lock that is taken with `.await`, itself or in a lazy
+    /// cell.
+    pub(in crate::query) fn is_async_lock(&self) -> bool {
+        ASYNC_LOCKS.contains(&self.name.as_str())
+            || (LAZY_CELLS.contains(&self.name.as_str())
+                && self.args.first().is_some_and(Self::is_async_lock))
+    }
+
     /// The kind of lock this is, itself or in a lazy cell, and the type of
     /// what it guards.
     pub(in crate::query) fn lock(&self) -> Option<(LockKind, Option<&Self>)> {
-        let kind = match self.name.as_str() {
+        let kind = match self.name.rsplit("::").next().unwrap_or_default() {
             "Mutex" | "FairMutex" => LockKind::Mutex,
             "RwLock" => LockKind::RwLock,
             "ReentrantMutex" | "ReentrantLock" => LockKind::Reentrant,
@@ -287,6 +308,8 @@ impl<'a, 'g> TypeReader<'a, 'g> {
             Callee::Imported(path, _) => {
                 if RANDOM_ORDER.contains(&path.as_str()) {
                     (Class::Hash, path)
+                } else if ASYNC_LOCKS.contains(&path.as_str()) {
+                    (class_of_name(&last(&path)), path)
                 } else {
                     (class_of_name(&last(&path)), last(&path))
                 }
@@ -296,9 +319,13 @@ impl<'a, 'g> TypeReader<'a, 'g> {
                 if RANDOM_ORDER.contains(&path) {
                     (Class::Hash, path.to_owned())
                 } else {
-                    let name = last(path);
+                    let name = if ASYNC_LOCKS.contains(&path) {
+                        path.to_owned()
+                    } else {
+                        last(path)
+                    };
                     (
-                        hash_like(path).unwrap_or_else(|| class_of_name(&name)),
+                        hash_like(path).unwrap_or_else(|| class_of_name(&last(path))),
                         name,
                     )
                 }

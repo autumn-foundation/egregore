@@ -260,6 +260,32 @@ fn a_released_guard_is_not_held() {
             "let g = self.a.lock().unwrap(); let h = g; drop(h); self.b.lock().unwrap();",
             false,
         ),
+        // Another value ends the guard, and only after it is worked out.
+        (
+            "let mut g = Some(self.a.lock().unwrap()); g = None; self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let mut g = Some(self.a.lock().unwrap()); g = none(self.b.lock().unwrap());",
+            true,
+        ),
+        // Printing borrows, `dbg!` takes and gives back.
+        (
+            "let g = self.a.lock().unwrap(); println!(\"{}\", g); self.b.lock().unwrap();",
+            true,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); println(g); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); dbg!(g); self.b.lock().unwrap();",
+            false,
+        ),
+        (
+            "let g = self.a.lock().unwrap(); let g = dbg!(g); self.b.lock().unwrap();",
+            true,
+        ),
         (
             "let g = self.a.lock().unwrap(); keep(g); self.b.lock().unwrap();",
             false,
@@ -923,4 +949,42 @@ fn a_method_called_by_path_gets_self_as_its_first_argument() {
             "consistent S.w > S.b @ lock > take",
         ]
     );
+}
+
+#[test]
+fn an_async_lock_is_taken_when_it_is_awaited() {
+    let rows = |lock: &str, body: &str| {
+        rows_of(&format!(
+            "use {lock};\npub struct S {{ a: Mutex<u8>, b: Mutex<u8> }}\n\
+             impl S {{ pub async fn f(&self) {{ let g = self.a.try_lock(); {body} }} }}\n"
+        ))
+    };
+    for (lock, body, taken) in [
+        ("tokio::sync::Mutex", "self.b.lock().await;", true),
+        ("tokio::sync::Mutex", "let later = self.b.lock();", false),
+        (
+            "tokio::sync::Mutex",
+            "let h = self.b.blocking_lock();",
+            true,
+        ),
+        (
+            "tokio::sync::Mutex",
+            "timeout(LIMIT, self.b.lock()).await;",
+            true,
+        ),
+        ("futures::lock::Mutex", "let later = self.b.lock();", false),
+        ("parking_lot::Mutex", "let h = self.b.lock();", true),
+        ("std::sync::Mutex", "let h = self.b.lock();", true),
+    ] {
+        let expected: &[&str] = if taken { &[A_THEN_B] } else { &[] };
+        assert_eq!(rows(lock, body), expected, "{lock}: {body}");
+    }
+    let by_path = "pub struct S { a: tokio::sync::Mutex<u8>, b: tokio::sync::Mutex<u8> }\n\
+         static ONE: std::sync::LazyLock<tokio::sync::Mutex<u8>> = make();\n\
+         async fn take(x: &tokio::sync::Mutex<u8>) { let later = x.lock(); }\n\
+         impl S {\n\
+         pub async fn f(&self) { let g = self.a.lock().await; let later = self.b.lock(); }\n\
+         pub async fn g(&self) { let g = self.a.lock().await; let later = ONE.lock(); take(&self.b).await; }\n\
+         pub async fn h(&self) { let g = self.b.lock().await; ONE.lock().await; }\n}\n";
+    assert_eq!(rows_of(by_path), ["consistent S.b > ONE @ h"]);
 }

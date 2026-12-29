@@ -22,8 +22,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::guards::{
-    Argument, Call, EVERYWHERE, Event, Lock, LockRef, Locking, Mode, Names, Source, Walker,
-    lock_behind, may_lock, with_macros_as_calls,
+    Argument, Call, Declared, EVERYWHERE, Event, Lock, LockRef, Locking, Mode, Names, Source,
+    Walker, lock_behind, may_lock, with_macros_as_calls,
 };
 use super::async_blocking::regions::{last_name, parameters};
 use super::dropped_errors::{spaced, text};
@@ -561,10 +561,11 @@ struct BodyNames<'w, 'a, 'g> {
 }
 
 impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
-    fn field(&self, owner: &Ty<'a>, field: &str) -> Option<usize> {
+    fn field(&self, owner: &Ty<'a>, field: &str) -> Option<Declared> {
         let world = self.world;
         let (repo, _) = self.file;
-        let (kind, _) = world.types.field(owner, field, repo)?.lock()?;
+        let ty = world.types.field(owner, field, repo)?;
+        let (kind, _) = ty.lock()?;
         let declared = world.types.declared(owner, repo)?;
         let owner = world
             .structs
@@ -572,10 +573,13 @@ impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
             .iter()
             .find(|known| known.path == declared.path)?;
         let fact = owner.lock(format!("{}.{field}", owner.name), kind, "field");
-        Some(world.locks.borrow_mut().number(fact, kind))
+        Some(Declared {
+            number: world.locks.borrow_mut().number(fact, kind),
+            is_async: ty.is_async_lock(),
+        })
     }
 
-    fn global(&self, path: &str) -> Option<usize> {
+    fn global(&self, path: &str) -> Option<Declared> {
         let world = self.world;
         let (repo, file) = self.file;
         let named = world.statics.get(&(repo, last_name(path)))?;
@@ -608,10 +612,13 @@ impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
         let ty = world.types.read(ty, found.body, (repo, found.path));
         let (kind, _) = ty.lock()?;
         let fact = found.lock(found.name.to_owned(), kind, "static");
-        Some(world.locks.borrow_mut().number(fact, kind))
+        Some(Declared {
+            number: world.locks.borrow_mut().number(fact, kind),
+            is_async: ty.is_async_lock(),
+        })
     }
 
-    fn returned(&self, name: &str) -> Option<usize> {
+    fn returned(&self, name: &str) -> Option<Declared> {
         let world = self.world;
         let callees = world.callees(self.id, name, Some(name), None);
         let [(id, _)] = callees.as_slice() else {
@@ -631,7 +638,10 @@ impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
             repo_relative_path: function.path.to_owned(),
             span: function.span,
         };
-        Some(world.locks.borrow_mut().number(fact, kind))
+        Some(Declared {
+            number: world.locks.borrow_mut().number(fact, kind),
+            is_async: ty.is_async_lock(),
+        })
     }
 
     fn callee(&self, name: &str, path: Option<&str>, receiver: Option<&str>) -> Option<bool> {

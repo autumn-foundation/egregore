@@ -140,15 +140,24 @@ pub(super) struct Locking {
     pub(super) unread_macros: usize,
 }
 
+/// A declared lock.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Declared {
+    /// Its number in the lane's table.
+    pub(super) number: usize,
+    /// Whether it is taken with `.await`.
+    pub(super) is_async: bool,
+}
+
 /// What the lane knows and one body does not.
 pub(super) trait Names<'a> {
     /// The number of the lock that `field` of the type `owner` is.
-    fn field(&self, owner: &Ty<'a>, field: &str) -> Option<usize>;
+    fn field(&self, owner: &Ty<'a>, field: &str) -> Option<Declared>;
     /// The number of the lock in the `static` written `path`.
-    fn global(&self, path: &str) -> Option<usize>;
+    fn global(&self, path: &str) -> Option<Declared>;
     /// The number of the lock that the repository function called `name`,
     /// which takes no argument, returns.
-    fn returned(&self, name: &str) -> Option<usize>;
+    fn returned(&self, name: &str) -> Option<Declared>;
     /// Whether a call is one of a function of the repository, and whether that
     /// one returns a lock guard. `None` when it is not.
     fn callee(&self, name: &str, path: Option<&str>, receiver: Option<&str>) -> Option<bool>;
@@ -170,6 +179,9 @@ const LOCK_METHODS: [LockMethod; 10] = [
     ("try_write", Mode::Exclusive, false),
 ];
 
+/// Of these, the ones that only make a future on an async lock.
+const RETURN_FUTURE: [&str; 4] = ["lock", "lock_owned", "read", "write"];
+
 /// Methods whose result still holds the guard that their receiver holds.
 const HAND_ON: [&str; 8] = [
     "expect",
@@ -183,9 +195,10 @@ const HAND_ON: [&str; 8] = [
 ];
 
 /// Functions that take a guard by value and give one back.
-const GIVE_BACK: [&str; 10] = [
+const GIVE_BACK: [&str; 11] = [
     "Ok",
     "Some",
+    "dbg",
     "downgrade",
     "map",
     "try_map",
@@ -247,6 +260,15 @@ const EXPRESSION_MACROS: [&str; 26] = [
     "write",
     "writeln",
 ];
+
+/// Whether the call `node` was a macro that borrows its arguments, before
+/// [`with_macros_as_calls`] put a space where its `!` was.
+fn is_borrowing_macro(node: Node<'_>, name: &str) -> bool {
+    let has_gap = callee(node)
+        .zip(node.child_by_field_name("arguments"))
+        .is_some_and(|(path, arguments)| path.end_byte() < arguments.start_byte());
+    has_gap && name != "dbg" && EXPRESSION_MACROS.contains(&name)
+}
 
 /// `source` with the macros of [`EXPRESSION_MACROS`] written as calls, of the
 /// same length: `assert!(a.lock())` becomes `assert (a.lock())`. The syntax
@@ -827,6 +849,11 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             live.released = false;
             self.live
                 .retain(|live| live.guard != new || live.variable.is_some());
+        } else if new.is_none()
+            && let Some(live) = self.variable(name)
+        {
+            // `g = None` drops what `g` held.
+            live.released = true;
         }
     }
 
@@ -943,14 +970,18 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             read.push(self.visit_argument(*argument, &name, by_method, is_ours));
         }
 
-        // `Some(guard)` is still the guard.
-        if !matches!(name.as_str(), "Ok" | "Some") {
+        // `Some(guard)` is still the guard, and `println!` only borrows it.
+        if !matches!(name.as_str(), "Ok" | "Some") && !is_borrowing_macro(node, &name) {
             self.end_moved(&arguments);
         }
 
         if let Some((receiver, method)) = lock_call(node, source)
-            && let Some(lock) = self.lock_of(receiver, MAX_STEPS)
+            && let Some((lock, is_async)) = self.lock_of(receiver, MAX_STEPS)
         {
+            // Not awaited, the call only makes a future.
+            if is_async && RETURN_FUTURE.contains(&method.0) && !is_awaited(node) {
+                return;
+            }
             let guard = Guard {
                 source: Source::Lock(lock),
                 mode: method.1,
@@ -972,9 +1003,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     |(receiver, ..)| self.text(*receiver).to_owned(),
                 ),
                 arguments: read,
-                is_awaited: node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "await_expression"),
+                is_awaited: is_awaited(node),
                 path,
                 name: name.clone(),
             });
@@ -1051,7 +1080,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             return Argument::default();
         }
         Argument {
-            lock: self.lock_of(argument, MAX_STEPS),
+            lock: self.lock_of(argument, MAX_STEPS).map(|(lock, _)| lock),
             place: self.place_of(argument, MAX_STEPS),
             closure: None,
             parameter: self.parameter_of(argument),
@@ -1119,13 +1148,16 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         }
     }
 
-    /// The lock that `node` is.
-    fn lock_of(&self, node: Node<'t>, steps: usize) -> Option<LockRef> {
+    /// The lock that `node` is, and whether it is taken with `.await`.
+    fn lock_of(&self, node: Node<'t>, steps: usize) -> Option<(LockRef, bool)> {
         let steps = steps.checked_sub(1)?;
         let node = self.unshared(node);
-        let once = |number| LockRef {
-            lock: Lock::Declared(number),
-            place: Some(EVERYWHERE.to_owned()),
+        let once = |known: Declared| {
+            let lock = LockRef {
+                lock: Lock::Declared(known.number),
+                place: Some(EVERYWHERE.to_owned()),
+            };
+            (lock, known.is_async)
         };
         match node.kind() {
             "identifier" => match self.body.origin(node) {
@@ -1134,10 +1166,11 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     let (_, ty) = *parameters(self.body.function).get(parameter)?;
                     let ty = self.body.types.read(ty, self.body.source, self.body.file);
                     ty.lock()?;
-                    Some(LockRef {
+                    let lock = LockRef {
                         lock: Lock::Parameter(parameter),
                         place: Some(self.text(node).to_owned()),
-                    })
+                    };
+                    Some((lock, ty.is_async_lock()))
                 }
                 Origin::Value(value) => self.lock_of(value, steps),
                 Origin::Free => self.names.global(self.text(node)).map(once),
@@ -1147,11 +1180,12 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             "field_expression" => {
                 let owner = node.child_by_field_name("value")?;
                 let field = self.text(node.child_by_field_name("field")?);
-                let number = self.names.field(&self.body.type_of(owner)?, field)?;
-                Some(LockRef {
-                    lock: Lock::Declared(number),
+                let known = self.names.field(&self.body.type_of(owner)?, field)?;
+                let lock = LockRef {
+                    lock: Lock::Declared(known.number),
                     place: self.place_of(node, MAX_STEPS),
-                })
+                };
+                Some((lock, known.is_async))
             }
             "call_expression" => match method_call(node, self.body.source) {
                 // A lazy cell makes its lock on first use.
@@ -1177,6 +1211,24 @@ enum Branch<'t> {
     Code(Node<'t>),
     /// A `match` arm, with the expressions whose guards it can name.
     Arm(Node<'t>, Vec<usize>),
+}
+
+/// Whether the future that `node` makes runs in the same expression: awaited
+/// itself, or as part of what is, as in `timeout(limit, lock.lock()).await`.
+fn is_awaited(node: Node<'_>) -> bool {
+    let mut around = node.parent();
+    while let Some(outer) = around {
+        match outer.kind() {
+            "await_expression" => return true,
+            "arguments"
+            | "call_expression"
+            | "field_expression"
+            | "parenthesized_expression"
+            | "reference_expression" => around = outer.parent(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The named children that are code.

@@ -81,6 +81,8 @@ Each stored body is read in the order it runs, with Rust's own scopes:
 | `if let Some(x) = m.lock().unwrap().pop() { .. } else { .. }` | in the body; in the `else` only before edition 2024 (`--edition 2021`) |
 | `if m.lock().unwrap().is_empty() { .. }`, an operand of `&&` or `\|\|` | only in the condition |
 | `g = condvar.wait(g).unwrap()` | still held after it |
+| `g = None` | until then |
+| `m.lock()` of an async lock (`tokio`, `async_lock`, `async_std`, `futures`) | only with an `.await` around it in the same expression |
 
 Where branches meet, a guard counts as held only when every branch that goes on
 still holds it. After `if done { drop(g); return; }` it is held; after
@@ -166,6 +168,8 @@ see:
 - locks in local variables, lists and tuples, and those of dependencies;
 - a guard kept in a struct, and what a function does with a guard it gets by
   value: it does not count as held there;
+- an async lock whose future is kept in a variable and awaited later, and a guard
+  that a variable gets after its `let mut g = None;`;
 - waiting for a condition variable, a channel, `join()` or a semaphore while a
   lock is held;
 - trait-object and generic dispatch, functions passed by name, and calls of one
