@@ -128,7 +128,7 @@ pub fn extract_file_source(
             path: file.path.clone(),
         });
     }
-    super::common::walk_within_budget(
+    let facts = super::common::walk_within_budget(
         root,
         &file.path,
         |node| inherited_gate(node, source),
@@ -154,7 +154,9 @@ pub fn extract_file_source(
             extractor.facts.file_cfg_gates = extractor.file_cfg_gates.clone();
             Ok(extractor.facts)
         },
-    )
+    )?;
+    super::common::record_syntax_errors(&tree, file, file_id, repository_id, "rust", graph);
+    Ok(facts)
 }
 
 /// Tree-sitter node kinds whose text never yields reference edges (issue #134):

@@ -5,11 +5,12 @@ use std::{
     path::Path,
 };
 
-use tree_sitter::{Node, TreeCursor};
+use tree_sitter::{Node, Tree, TreeCursor};
 
 use crate::{
     error::{CodegraphError, Result},
-    ir::{EdgeLabel, Graph, GraphRecord, SourceSpan, stable_id},
+    fs::SourceFile,
+    ir::{EdgeLabel, Graph, GraphRecord, NodeKind, SourceSpan, stable_id},
 };
 
 /// Deepest syntax-tree nesting the extractors walk on the CALLER's stack.
@@ -321,6 +322,79 @@ pub fn walk_within_budget<R: Send>(
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     })
+}
+
+/// Name of the `Diagnostic` marker of a file that did not parse cleanly.
+pub const SYNTAX_ERROR: &str = "syntax_error";
+
+/// Records that `tree` holds syntax errors, if it does (issue #777).
+///
+/// Tree-sitter recovers from an error by leaving out what it cannot read, and
+/// declarations near the error can be left out with it. The extractor cannot
+/// name what it did not see, so the file gets one `Diagnostic` whose span is
+/// the first place that did not parse. One marker per file, however many
+/// errors there are: a badly broken file must not flood the graph, and the
+/// record ID stays the same while the errors move.
+///
+/// Call this only after the extractor's walk succeeded: a file that is skipped
+/// has a skip diagnostic instead.
+pub fn record_syntax_errors(
+    tree: &Tree,
+    file: &SourceFile,
+    file_id: &str,
+    repository_id: &str,
+    language: &'static str,
+    graph: &mut Graph,
+) {
+    let Some((first, places)) = syntax_errors(tree) else {
+        return;
+    };
+    let path = &file.repo_relative_path;
+    // The shape of a macro marker's ID, so every reader that finds the
+    // repository of a marker by its ID finds this one's too.
+    let id = stable_id(&["node", "diagnostic", repository_id, path, SYNTAX_ERROR, "0"]);
+    let noun = if places == 1 { "place" } else { "places" };
+    graph.push(GraphRecord::syntax_node(
+        id.clone(),
+        NodeKind::Diagnostic,
+        path.clone(),
+        span(first),
+        SYNTAX_ERROR.to_owned(),
+        language,
+        format!(
+            "syntax error: {places} {noun} in this file did not parse, \
+             symbols can be missing"
+        ),
+    ));
+    add_graph_edge(
+        graph,
+        EdgeLabel::Contains,
+        file_id.to_owned(),
+        id,
+        format!("{path} contains a syntax error"),
+    );
+}
+
+/// The first outermost `ERROR` or `MISSING` node of `tree`, and how many there
+/// are. Enters only subtrees that hold an error, and never recurses.
+fn syntax_errors(tree: &Tree) -> Option<(Node<'_>, usize)> {
+    let mut cursor = tree.walk();
+    let mut first = None;
+    let mut places = 0_usize;
+    loop {
+        let node = cursor.node();
+        if node.is_error() || node.is_missing() {
+            first.get_or_insert(node);
+            places += 1;
+        } else if node.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return first.map(|node| (node, places));
+            }
+        }
+    }
 }
 
 /// A recorded symbol body used to emit cross-symbol reference edges.
