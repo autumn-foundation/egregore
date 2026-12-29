@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::ir::{EdgeLabel, GraphRecord, NodeKind, TemporalMetadata};
+use crate::ir::{
+    EdgeLabel, GraphRecord, NodeKind, SnapshotHead, SourceSnapshotPayload, TemporalMetadata,
+};
 
 fn temporal(sha: &str, parent: Option<&str>, second: u32) -> TemporalMetadata {
     TemporalMetadata {
@@ -1246,6 +1248,112 @@ fn head_view_drops_superseded_versions_and_keeps_deleted_ones() {
     );
 }
 
+/// The `Repository` node of [`REPO`], stamped with the checkout HEAD `sha`.
+fn stamped_repository(sha: &str) -> GraphRecord {
+    GraphRecord::node(
+        REPO.to_owned(),
+        NodeKind::Repository,
+        None,
+        None,
+        None,
+        REPO.to_owned(),
+    )
+    .with_source_snapshot(SourceSnapshotPayload {
+        head: SnapshotHead::Commit {
+            sha: sha.to_owned(),
+        },
+        dirty: false,
+        repository_id: REPO.to_owned(),
+        scanned_at: "2026-01-01T00:00:00Z".to_owned(),
+    })
+}
+
+/// A history whose commits branch at random: each one follows any earlier
+/// commit. Returns the commits, the parent of each, and the encoded graph.
+fn random_branches(
+    next: &mut impl FnMut(usize) -> usize,
+) -> (Vec<Commit>, Vec<Option<usize>>, Vec<GraphRecord>) {
+    let mut commits: Vec<Commit> = Vec::new();
+    let mut parents = Vec::new();
+    let mut graph = Vec::new();
+    for (index, tree) in random_trees(next).into_iter().enumerate() {
+        let parent = (index > 0).then(|| next(index));
+        // The tree at this place of a straight history, with its own SHA.
+        let mut commit = history(REPO, &[tree]).remove(0);
+        commit.sha = format!("{REPO}-c{index}");
+        let t = temporal(
+            &commit.sha,
+            parent.map(|parent| commits[parent].sha.as_str()),
+            u32::try_from(index).unwrap_or(0),
+        );
+        let changes = commit.records.split_off(2);
+        commit.records = vec![
+            commit_node(REPO, &commit.sha, &t),
+            repo_contains_commit(REPO, &commit.sha),
+        ];
+        commit
+            .records
+            .extend(changes.into_iter().map(|r| r.with_temporal(t.clone())));
+        let mut encoder = parent.map_or_else(DeltaEncoder::new, |parent| {
+            let base = commits[parent].sha.clone();
+            let state = chain_state_at(&graph, REPO, &base).expect("the state of the parent");
+            DeltaEncoder::resume(base, state)
+        });
+        graph.extend(encoder.encode_commit(&commit.sha, commit.records.clone()));
+        commits.push(commit);
+        parents.push(parent);
+    }
+    (commits, parents, graph)
+}
+
+/// Issue #779: the head view of a graph with branches is the state at the
+/// stamped HEAD, wherever that is, plus the last version on each line of what
+/// HEAD does not have.
+#[test]
+fn head_view_is_the_state_at_the_stamped_head_of_a_branched_history() {
+    let mut next = lcg(0x0779);
+    let mut behind = 0;
+    for round in 0..300 {
+        let (commits, parents, mut graph) = random_branches(&mut next);
+        let head = next(commits.len());
+        behind += usize::from(parents.contains(&Some(head)));
+        // An earlier ingest left another HEAD; the last write counts.
+        graph.insert(0, stamped_repository(&commits[next(commits.len())].sha));
+        graph.push(stamped_repository(&commits[head].sha));
+
+        let ids = |commit: usize| -> HashSet<&str> {
+            commits[commit]
+                .records
+                .iter()
+                .map(GraphRecord::id)
+                .collect()
+        };
+        let at_head = ids(head);
+        let mut expected = commits[head].records.clone();
+        for (index, commit) in commits.iter().enumerate() {
+            let kids: Vec<HashSet<&str>> = (0..commits.len())
+                .filter(|&kid| parents[kid] == Some(index))
+                .map(ids)
+                .collect();
+            expected.extend(
+                commit
+                    .records
+                    .iter()
+                    .filter(|record| kept_when_retired(record))
+                    .filter(|record| !at_head.contains(record.id()))
+                    .filter(|record| {
+                        kids.is_empty() || kids.iter().any(|kid| !kid.contains(record.id()))
+                    })
+                    .cloned(),
+            );
+        }
+        let view = materialize_head_view_in_file_order(graph.clone());
+        assert_eq!(stamped(&view), stamped(&expected), "round {round}");
+        assert_eq!(planned(&graph), Some(view), "round {round}");
+    }
+    assert!(behind > 50, "HEAD is often behind another commit: {behind}");
+}
+
 /// [`HistoryReadPlanner`] over `records` under `view`, as the streaming
 /// loader runs it.
 fn planned_view(records: &[GraphRecord], view: &HistoryView) -> Option<Vec<GraphRecord>> {
@@ -1863,6 +1971,7 @@ fn one_record_of_each_kind() -> Vec<GraphRecord> {
 #[test]
 fn a_stub_read_from_a_line_equals_the_stub_of_its_record() {
     let mut records = one_record_of_each_kind();
+    records.push(stamped_repository("c0"));
     let mut next = lcg(0x0652);
     for _ in 0..50 {
         records.extend(mixed_random_graph(&mut next));

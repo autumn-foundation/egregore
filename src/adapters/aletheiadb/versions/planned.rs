@@ -16,7 +16,7 @@ use crate::history_delta::{
     RepositoryCoverage, StoreReadPlan, UnreadRecord, WindowGap,
 };
 use crate::history_lines::{CommitNo, RecordNo};
-use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
+use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SnapshotHead};
 use std::collections::{BTreeSet, HashMap};
 
 /// A stored record that is decoded already, or a version that is not.
@@ -68,7 +68,7 @@ impl EmbeddedAletheiaSink {
         if !self.has_versioned_history() || !self.history.commits.iter().all(is_whole) {
             return Ok(None);
         }
-        let shows_changes = self.commits_that_show_changes(view);
+        let shows_changes = self.commits_that_show_changes(view)?;
         let mut read = PlannedRead {
             sink: self,
             view: view.clone(),
@@ -94,11 +94,16 @@ impl EmbeddedAletheiaSink {
     /// These edges are more than half of a history, and each is there at its
     /// own commit only. One of them has to stand for the others, because the
     /// order of a store read asks whether a commit has edges.
-    fn commits_that_show_changes(&self, view: &HistoryView) -> Option<BTreeSet<CommitNo>> {
+    fn commits_that_show_changes(
+        &self,
+        view: &HistoryView,
+    ) -> AdapterResult<Option<BTreeSet<CommitNo>>> {
         let history = &self.history;
-        match view {
-            // The last commit of each chain. A later commit retires them.
+        Ok(match view {
+            // The checked-out commit, and the last commit of each chain, which
+            // stands for it when it is not here. A later commit retires them.
             HistoryView::Head => {
+                let heads = self.stamped_heads()?;
                 let followed: BTreeSet<CommitNo> = history
                     .commits
                     .iter()
@@ -106,8 +111,10 @@ impl EmbeddedAletheiaSink {
                     .collect();
                 let last = (0..)
                     .zip(&history.commits)
-                    .map(|(commit, _)| commit)
-                    .filter(|commit| !followed.contains(commit));
+                    .filter(|(commit, stored)| {
+                        !followed.contains(commit) || heads.contains(&*stored.sha)
+                    })
+                    .map(|(commit, _)| commit);
                 Some(last.collect())
             }
             HistoryView::Window(window)
@@ -118,7 +125,21 @@ impl EmbeddedAletheiaSink {
                 Some(BTreeSet::new())
             }
             HistoryView::Window(_) | HistoryView::EveryCommit => None,
+        })
+    }
+
+    /// The commits that the `Repository` nodes are stamped with.
+    fn stamped_heads(&self) -> AdapterResult<BTreeSet<String>> {
+        let mut heads = BTreeSet::new();
+        for repository in self.stored_repository_ids()? {
+            if let Some(record) = self.read_back(&repository)?
+                && let Some(snapshot) = record.source_snapshot()
+                && let SnapshotHead::Commit { sha } = &snapshot.head
+            {
+                heads.insert(sha.clone());
+            }
         }
+        Ok(heads)
     }
 
     /// The kind of a versioned record, and its ends if it is a containment.
